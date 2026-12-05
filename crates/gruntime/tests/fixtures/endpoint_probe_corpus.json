@@ -9,7 +9,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -305,7 +305,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -606,7 +606,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -903,7 +903,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1008,7 +1008,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1118,7 +1118,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1224,7 +1224,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1388,7 +1388,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/\"k3\" \\ \u00e9\u007f",
     "name": "openrouter",
     "protocol": "openai-compatible",
@@ -1493,7 +1493,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1525,7 +1525,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1558,7 +1558,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1591,7 +1591,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1625,7 +1625,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1659,7 +1659,7 @@
    "codex_installed": false,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1759,7 +1759,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1781,7 +1781,7 @@
      {
       "exit": 1,
       "mode": "exec",
-      "stderr": "rejected synthetic-probe-key, then synthetic-probe-key again"
+      "stderr": "rejected sk-Q7vX2mK9pL4tR8wZ, then sk-Q7vX2mK9pL4tR8wZ again"
      }
     ],
     "http": []
@@ -1792,7 +1792,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -1847,7 +1847,7 @@
      {
       "exit": 1,
       "mode": "exec",
-      "stderr": "rejected synthetic-probe-key"
+      "stderr": "rejected sk-Q7vX2mK9pL4tR8wZ"
      },
      {
       "mode": "app-server",
@@ -1864,7 +1864,7 @@
        {
         "error": {
          "code": -32000,
-         "message": "bad synthetic-probe-key"
+         "message": "bad sk-Q7vX2mK9pL4tR8wZ"
         },
         "method": "thread/start"
        }
@@ -1896,7 +1896,7 @@
           "jsonrpc": "2.0",
           "method": "item/agentMessage/delta",
           "params": {
-           "delta": "The key is synthetic-probe-key",
+           "delta": "The key is sk-Q7vX2mK9pL4tR8wZ",
            "threadId": "thread-1",
            "turnId": "turn-1"
           }
@@ -1932,7 +1932,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2045,7 +2045,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2158,7 +2158,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2271,7 +2271,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2319,7 +2319,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2352,7 +2352,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2799,7 +2799,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2934,7 +2934,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -2988,10 +2988,10 @@
         "delay": 0.3,
         "error": {
          "code": -32000,
-         "message": "refused synthetic-probe-key"
+         "message": "refused sk-Q7vX2mK9pL4tR8wZ"
         },
         "method": "initialize",
-        "stderr": "  cannot use synthetic-probe-key\n"
+        "stderr": "  cannot use sk-Q7vX2mK9pL4tR8wZ\n"
        }
       ]
      },
@@ -3060,7 +3060,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -3186,7 +3186,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -3308,7 +3308,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -3450,7 +3450,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -3611,7 +3611,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -3772,7 +3772,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -3932,7 +3932,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -4090,7 +4090,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -4227,7 +4227,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -4363,7 +4363,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -4624,7 +4624,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -4805,7 +4805,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -4998,7 +4998,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -5232,7 +5232,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -5525,7 +5525,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -5836,7 +5836,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6213,7 +6213,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6319,7 +6319,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6425,7 +6425,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6534,7 +6534,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6640,7 +6640,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6742,7 +6742,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6776,7 +6776,122 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic/k3",
+    "name": "k3_test-2x",
+    "protocol": "openai-compatible",
+    "tool_chat": true,
+    "wire_api": "responses"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     0
+    ],
+    "outcome": {
+     "error": "Responses endpoint activation timed out after 3 seconds"
+    }
+   },
+   "name": "responses_timeout_during_codex_exec_slow_to_stop",
+   "scenario": {
+    "codex": [
+     {
+      "delay": 60,
+      "last_message": "GOBBY_K3_TEXT_OK",
+      "mode": "exec",
+      "term_delay": 1.0
+     }
+    ],
+    "http": []
+   },
+   "timeout_seconds": 3.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://endpoint.invalid/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic/k3",
+    "name": "k3_test-2x",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "responses"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     10,
+     11,
+     18
+    ],
+    "outcome": {
+     "error": "Responses endpoint activation timed out after 5 seconds"
+    }
+   },
+   "name": "responses_timeout_during_turn_slow_to_stop",
+   "scenario": {
+    "codex": [
+     {
+      "last_message": "GOBBY_K3_TEXT_OK\n",
+      "mode": "exec"
+     },
+     {
+      "last_message": " {\"ok\": true}\n",
+      "mode": "exec"
+     },
+     {
+      "mode": "app-server",
+      "steps": [
+       {
+        "method": "initialize",
+        "result": {
+         "userAgent": "fake-codex"
+        }
+       },
+       {
+        "method": "initialized"
+       },
+       {
+        "method": "thread/start",
+        "result": {
+         "thread": {
+          "id": "thread-1",
+          "modelProvider": "gobby_endpoint_k3_test-2x"
+         }
+        }
+       },
+       {
+        "after": [],
+        "method": "turn/start",
+        "result": {
+         "turn": {
+          "id": "turn-1",
+          "status": "inProgress"
+         }
+        }
+       },
+       {
+        "method": "turn/interrupt",
+        "result": {}
+       }
+      ],
+      "term_delay": 1.0
+     }
+    ],
+    "http": []
+   },
+   "timeout_seconds": 5.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://endpoint.invalid/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6856,7 +6971,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "https://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic/k3",
     "name": "k3_test-2x",
     "protocol": "openai-compatible",
@@ -6932,7 +7047,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7052,7 +7167,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7179,7 +7294,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7295,7 +7410,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7386,7 +7501,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7484,7 +7599,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7571,7 +7686,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7667,7 +7782,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7763,7 +7878,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7858,7 +7973,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -7894,7 +8009,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -8052,7 +8167,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -8172,7 +8287,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -8303,7 +8418,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -8441,7 +8556,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -8568,7 +8683,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -8670,7 +8785,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -8779,7 +8894,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -8877,7 +8992,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -8984,7 +9099,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -9091,7 +9206,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -9197,7 +9312,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -9244,7 +9359,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -9424,7 +9539,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -9555,7 +9670,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -9648,7 +9763,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -9747,7 +9862,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -9834,7 +9949,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -9922,7 +10037,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10017,7 +10132,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10100,7 +10215,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10193,7 +10308,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10286,7 +10401,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10378,7 +10493,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10414,7 +10529,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10543,7 +10658,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://endpoint.invalid/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -10636,7 +10751,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -10705,7 +10820,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -10780,7 +10895,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -10851,7 +10966,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -10915,7 +11030,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -10986,7 +11101,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -11053,7 +11168,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -11122,7 +11237,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -11191,7 +11306,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -11259,7 +11374,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -11295,7 +11410,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -11400,7 +11515,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://endpoint.invalid",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -11469,7 +11584,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -11584,7 +11699,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -11691,7 +11806,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -11817,7 +11932,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -11935,7 +12050,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/proxy/v1/",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12026,7 +12141,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12117,7 +12232,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12163,7 +12278,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12209,7 +12324,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12242,7 +12357,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12274,7 +12389,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12306,7 +12421,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12328,7 +12443,7 @@
     "http": [
      {
       "status": 400,
-      "text": "rejected synthetic-probe-key, then synthetic-probe-key"
+      "text": "rejected sk-Q7vX2mK9pL4tR8wZ, then sk-Q7vX2mK9pL4tR8wZ"
      }
     ]
    },
@@ -12338,7 +12453,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12400,15 +12515,15 @@
      },
      {
       "status": 400,
-      "text": "json rejected synthetic-probe-key"
+      "text": "json rejected sk-Q7vX2mK9pL4tR8wZ"
      },
      {
       "status": 400,
-      "text": "tools rejected synthetic-probe-key"
+      "text": "tools rejected sk-Q7vX2mK9pL4tR8wZ"
      },
      {
       "status": 400,
-      "text": "vision rejected synthetic-probe-key"
+      "text": "vision rejected sk-Q7vX2mK9pL4tR8wZ"
      }
     ]
    },
@@ -12418,7 +12533,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12520,7 +12635,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12625,7 +12740,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12727,7 +12842,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12769,7 +12884,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12877,7 +12992,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -12975,7 +13090,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -13070,7 +13185,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -13165,7 +13280,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "openai-compatible",
@@ -13212,7 +13327,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -13245,7 +13360,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -13321,7 +13436,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -13355,7 +13470,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -13457,7 +13572,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "lmstudio",
@@ -13514,7 +13629,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -13547,7 +13662,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -13607,7 +13722,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -13641,7 +13756,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -13719,7 +13834,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "ollama",
@@ -13776,7 +13891,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "auto",
     "name": "chat-test",
     "protocol": "vllm",
@@ -13878,7 +13993,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "auto",
     "name": "chat-test",
     "protocol": "vllm",
@@ -13912,7 +14027,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "auto",
     "name": "chat-test",
     "protocol": "vllm",
@@ -13953,7 +14068,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "it's absent",
     "name": "chat-test",
     "protocol": "vllm",
@@ -13994,7 +14109,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "served-a",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14027,7 +14142,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": " served-b ",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14137,7 +14252,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/proxy/",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14239,7 +14354,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14275,7 +14390,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14311,7 +14426,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14345,7 +14460,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14376,7 +14491,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14409,7 +14524,7 @@
    "codex_installed": true,
    "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
-    "api_key": "synthetic-probe-key",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
     "protocol": "vllm",
@@ -14443,6 +14558,704 @@
     ]
    },
    "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     19,
+     20,
+     22
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "openai-compatible_tls_ca_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_ca_not_configured",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     19,
+     20,
+     22
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "openai-compatible_tls_ca_in_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "certs"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_ca_in_ssl_cert_dir_under_other_name",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "unhashed"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "vllm",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     31,
+     19,
+     20,
+     22
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "vllm_tls_ca_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "data": [
+        {
+         "id": "synthetic-chat"
+        }
+       ],
+       "object": "list"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "vllm",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Cannot connect to local vllm endpoint at https://127.0.0.1:{port}/v1: "
+     }
+    }
+   },
+   "name": "vllm_tls_ca_not_configured",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "lmstudio",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     34,
+     35,
+     36
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "lmstudio_tls_ca_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "output": [
+        {
+         "content": "blue green red",
+         "type": "reasoning"
+        },
+        {
+         "content": "GOBBY_K3_TEXT_OK.",
+         "type": "message"
+        }
+       ],
+       "stats": {
+        "input_tokens": 1
+       }
+      }
+     },
+     {
+      "json": {
+       "output": [
+        {
+         "content": "blue green red",
+         "type": "reasoning"
+        },
+        {
+         "content": "{\"ok\": true}",
+         "type": "message"
+        }
+       ],
+       "stats": {
+        "input_tokens": 1
+       }
+      }
+     },
+     {
+      "json": {
+       "output": [
+        {
+         "content": "blue green red",
+         "type": "reasoning"
+        },
+        {
+         "content": "{color}",
+         "type": "message"
+        }
+       ],
+       "stats": {
+        "input_tokens": 1
+       }
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "lmstudio",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "lmstudio_tls_ca_not_configured",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     43,
+     44,
+     45
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "ollama_tls_ca_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "GOBBY_K3_TEXT_OK.",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{\"ok\": true}",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{color}",
+        "role": "assistant"
+       }
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_ca_not_configured",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     43,
+     44,
+     45
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "ollama_tls_ca_in_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "GOBBY_K3_TEXT_OK.",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{\"ok\": true}",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{color}",
+        "role": "assistant"
+       }
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "certs"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_ca_in_ssl_cert_dir_under_other_name",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "unhashed"
+   }
   }
  ],
  "g_format": [
@@ -14695,7 +15508,7 @@
     "CARGO_MANIFEST_DIR set": false,
     "CODEX_HOME": null,
     "GOBBY_AGENT_API_TOKEN set": false,
-    "GOBBY_CODEX_ENDPOINT_API_KEY": "synthetic-probe-key",
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
     "GOBBY_HOOKS_DISABLED": "1",
     "GOBBY_PROBE_INHERITED": "from the base environment"
    },
@@ -14738,7 +15551,7 @@
     "CARGO_MANIFEST_DIR set": false,
     "CODEX_HOME": null,
     "GOBBY_AGENT_API_TOKEN set": false,
-    "GOBBY_CODEX_ENDPOINT_API_KEY": "synthetic-probe-key",
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
     "GOBBY_HOOKS_DISABLED": "1",
     "GOBBY_PROBE_INHERITED": "from the base environment"
    },
@@ -14770,7 +15583,7 @@
     "CARGO_MANIFEST_DIR set": false,
     "CODEX_HOME": "codex-endpoints/k3_test-2x",
     "GOBBY_AGENT_API_TOKEN set": false,
-    "GOBBY_CODEX_ENDPOINT_API_KEY": "synthetic-probe-key",
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
     "GOBBY_HOOKS_DISABLED": "1",
     "GOBBY_PROBE_INHERITED": "from the base environment"
    }
@@ -14934,7 +15747,7 @@
     "CARGO_MANIFEST_DIR set": false,
     "CODEX_HOME": null,
     "GOBBY_AGENT_API_TOKEN set": false,
-    "GOBBY_CODEX_ENDPOINT_API_KEY": "synthetic-probe-key",
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
     "GOBBY_HOOKS_DISABLED": "1",
     "GOBBY_PROBE_INHERITED": "from the base environment"
    },
@@ -14977,7 +15790,7 @@
     "CARGO_MANIFEST_DIR set": false,
     "CODEX_HOME": null,
     "GOBBY_AGENT_API_TOKEN set": false,
-    "GOBBY_CODEX_ENDPOINT_API_KEY": "synthetic-probe-key",
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
     "GOBBY_HOOKS_DISABLED": "1",
     "GOBBY_PROBE_INHERITED": "from the base environment"
    },
@@ -15009,7 +15822,7 @@
     "CARGO_MANIFEST_DIR set": false,
     "CODEX_HOME": "codex-endpoints/openrouter",
     "GOBBY_AGENT_API_TOKEN set": false,
-    "GOBBY_CODEX_ENDPOINT_API_KEY": "synthetic-probe-key",
+    "GOBBY_CODEX_ENDPOINT_API_KEY": "sk-Q7vX2mK9pL4tR8wZ",
     "GOBBY_HOOKS_DISABLED": "1",
     "GOBBY_PROBE_INHERITED": "from the base environment"
    }
@@ -15060,7 +15873,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15081,7 +15894,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15105,7 +15918,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15142,7 +15955,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15288,7 +16101,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15309,7 +16122,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15333,7 +16146,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15370,7 +16183,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15402,7 +16215,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": null,
     "method": "GET",
     "path": "/v1/models"
@@ -15418,7 +16231,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": null,
     "method": "GET",
     "path": "http://endpoint.invalid/v1/models"
@@ -15426,7 +16239,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "input": "Reply with exactly GOBBY_K3_TEXT_OK.",
      "max_output_tokens": 64,
@@ -15441,7 +16254,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "input": "Reply with JSON {\"ok\": true} and nothing else.",
      "max_output_tokens": 64,
@@ -15456,7 +16269,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "input": [
       {
@@ -15534,7 +16347,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "input": "Reply with exactly GOBBY_K3_TEXT_OK.",
      "max_output_tokens": 64,
@@ -15549,7 +16362,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "input": "Reply with JSON {\"ok\": true} and nothing else.",
      "max_output_tokens": 64,
@@ -15564,7 +16377,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "input": [
       {
@@ -15746,7 +16559,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15767,7 +16580,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15791,7 +16604,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15823,7 +16636,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15844,7 +16657,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15865,7 +16678,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15889,7 +16702,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15921,7 +16734,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15942,7 +16755,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15966,7 +16779,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": {
      "max_tokens": 64,
      "messages": [
@@ -15998,7 +16811,7 @@
   },
   {
    "http": {
-    "authorization": "Bearer synthetic-probe-key",
+    "authorization": "Bearer sk-Q7vX2mK9pL4tR8wZ",
     "body": null,
     "method": "GET",
     "path": "/proxy/v1/models"

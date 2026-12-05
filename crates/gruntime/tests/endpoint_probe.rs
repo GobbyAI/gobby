@@ -7,7 +7,12 @@
 //!
 //! Each probe runs in a child process of its own with a new environment, as Python's does.
 //! A client that looks outside its [`Host`] finds no `codex`, no home of the operator and no
-//! credential there, and its proxy is the fake endpoint.
+//! credential there, and its proxy is the fake endpoint. A case's `trust` variables name its
+//! endpoint's CA in that environment too, where Python's HTTP library reads them.
+//!
+//! No outcome may show eight characters of the API key in a row. Where Python shows part of
+//! a key, the port differs on purpose, so those cases are this suite's own
+//! ([`no_outcome_shows_part_of_the_key`]) and not the corpus's.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -32,9 +37,14 @@ const PROCESS_START: Duration = Duration::from_secs(30);
 /// Set in a child process to the directory of the case that it probes.
 const CHILD_CASE: &str = "GOBBY_PROBE_CHILD_CASE";
 const CORPUS_TEST: &str = "endpoint_probe::corpus_wire_logs_equal_python";
+const KEY_TEST: &str = "endpoint_probe::no_outcome_shows_part_of_the_key";
 const PROCESS_EXIT: Duration = Duration::from_secs(10);
 /// How much of a differing log value a failure shows.
 const SHOWN_CHARACTERS: usize = 160;
+/// The most characters of the API key in a row that an outcome may show.
+const KEY_WINDOW: usize = 8;
+/// The corpus's synthetic key, which no other text of a case holds eight characters of.
+const KEY: &str = "sk-Q7vX2mK9pL4tR8wZ";
 
 #[derive(Deserialize)]
 struct Corpus {
@@ -52,12 +62,22 @@ struct GVector {
 
 #[derive(Deserialize)]
 struct Case {
+    #[serde(flatten)]
+    inputs: Inputs,
+    expected: Expected,
+}
+
+/// What a case gives the chain and the fakes.
+#[derive(Deserialize)]
+struct Inputs {
     name: String,
     endpoint: Endpoint,
     timeout_seconds: f64,
     codex_installed: bool,
     scenario: Scenario,
-    expected: Expected,
+    /// Environment variables of the child process that name a path in the case directory.
+    #[serde(default)]
+    trust: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -75,6 +95,9 @@ struct Endpoint {
 struct Scenario {
     codex: Vec<Value>,
     http: Vec<Value>,
+    /// The fake endpoint serves HTTPS with a CA of its own.
+    #[serde(default)]
+    tls: bool,
 }
 
 /// What a child process is to probe, in `call.json`.
@@ -95,11 +118,29 @@ type Found = (
 );
 
 /// What a child process found, in `answer.json`. The result is absent when the chain was
-/// still running at its limit.
+/// still running at its limit. `alive_at_return` lists the `codex` processes that were
+/// still running when a chain that timed out returned.
 #[derive(Deserialize, Serialize)]
 struct Answer {
     result: Option<Result<Found, String>>,
     delays: Vec<f64>,
+    alive_at_return: Vec<String>,
+}
+
+/// What one run of a case showed.
+struct Run {
+    result: Option<Result<ProbeOutcome, ProbeError>>,
+    delays: Vec<f64>,
+    alive_at_return: Vec<String>,
+    port: Option<String>,
+    colors: Vec<String>,
+    log: Vec<Value>,
+    /// Every fake process, the endpoint included.
+    pids: Vec<String>,
+    servers: usize,
+    /// The fakes still running after the chain answered.
+    left: Vec<String>,
+    limit: Duration,
 }
 
 #[derive(Deserialize)]
@@ -196,8 +237,8 @@ fn shell_quoted(value: &str) -> String {
 /// Writes the case's directories and scenario, and returns its host environment. The shim
 /// is the only `codex` on its `PATH`; an earlier entry holds one that is not executable.
 fn environment(
-    corpus: &Corpus,
-    case: &Case,
+    base_env: &BTreeMap<String, String>,
+    case: &Inputs,
     directory: &Path,
     python: &str,
 ) -> Result<Vec<(String, String)>> {
@@ -225,8 +266,7 @@ fn environment(
         serde_json::to_vec(&case.scenario)?,
     )?;
     let inside = |name: &str| directory.join(name).to_string_lossy().into_owned();
-    Ok(corpus
-        .base_env
+    Ok(base_env
         .clone()
         .into_iter()
         .chain(
@@ -274,15 +314,21 @@ async fn serve(python: &str, directory: &Path) -> Result<(tokio::process::Child,
     Ok((server, port))
 }
 
-/// Starts the child process that probes the call in `directory`. Its environment is new:
-/// `PATH` and both homes are an empty directory, and the proxy is the fake endpoint. The
-/// child ends when its stdin closes, so what a chain leaves behind can finish first.
-fn spawn_child(directory: &Path, port: Option<&str>) -> Result<tokio::process::Child> {
+/// Starts the child process that probes the call in `directory`, as the test `test`. Its
+/// environment is new: `PATH` and both homes are an empty directory, the proxy is the fake
+/// endpoint, and each `trust` variable names its path in `directory`. The child ends when
+/// its stdin closes, so what a chain leaves behind can finish first.
+fn spawn_child(
+    directory: &Path,
+    port: Option<&str>,
+    trust: &BTreeMap<String, String>,
+    test: &str,
+) -> Result<tokio::process::Child> {
     let output = std::fs::File::create(directory.join("child.out"))?;
     let outside = directory.join("outside");
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
-        .args([CORPUS_TEST, "--exact", "--nocapture"])
+        .args([test, "--exact", "--nocapture"])
         .current_dir(&outside)
         .env_clear()
         .env(CHILD_CASE, directory)
@@ -299,6 +345,9 @@ fn spawn_child(directory: &Path, port: Option<&str>) -> Result<tokio::process::C
         .kill_on_drop(true);
     if let Some(port) = port {
         command.env("HTTP_PROXY", format!("http://127.0.0.1:{port}"));
+    }
+    for (name, path) in trust {
+        command.env(name, directory.join(path));
     }
     Ok(command.spawn()?)
 }
@@ -334,6 +383,14 @@ async fn answer_call(directory: &Path) -> Result<()> {
     };
     let limit = chain_limit(call.timeout_seconds);
     let result = tokio::time::timeout(limit, probe(&host, &endpoint, call.timeout_seconds)).await;
+    // Python answers a deadline after the processes of its chain have ended.
+    let timed_out =
+        matches!(&result, Ok(Err(ProbeError(text))) if text.contains("timed out after"));
+    let alive_at_return = if timed_out {
+        running(&lines(directory.join("codex-pids"))?).await?
+    } else {
+        Vec::new()
+    };
     let result = result.ok().map(|result| match result {
         Ok(found) => Ok((
             found.probed_model,
@@ -346,7 +403,12 @@ async fn answer_call(directory: &Path) -> Result<()> {
     });
     let delays = delays.lock().expect("no sleep panicked").clone();
     let part = directory.join("answer.part");
-    std::fs::write(&part, serde_json::to_vec(&Answer { result, delays })?)?;
+    let answer = Answer {
+        result,
+        delays,
+        alive_at_return,
+    };
+    std::fs::write(&part, serde_json::to_vec(&answer)?)?;
     std::fs::rename(part, directory.join("answer.json"))?;
     tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()))
         .await??;
@@ -371,7 +433,8 @@ async fn running(pids: &[String]) -> Result<Vec<String>> {
     if pids.is_empty() {
         return Ok(Vec::new());
     }
-    let output = tokio::process::Command::new("ps")
+    // An absolute path: a child process's `PATH` holds no programs.
+    let output = tokio::process::Command::new("/bin/ps")
         .args(["-o", "pid=", "-p", &pids.join(",")])
         .output()
         .await
@@ -511,11 +574,16 @@ fn value_difference(expected: Option<&Value>, actual: Option<&Value>, at: &str) 
     })
 }
 
-/// Runs one case in a new directory and returns how it differs from Python.
-async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<Vec<String>> {
+/// Runs one case in a new directory, its probe in a child process running as `test`.
+async fn run_case(
+    base_env: &BTreeMap<String, String>,
+    case: &Inputs,
+    python: &str,
+    test: &str,
+) -> Result<Run> {
     let temporary = tempfile::tempdir()?;
     let directory = temporary.path().canonicalize()?;
-    let env = environment(corpus, case, &directory, python)?;
+    let env = environment(base_env, case, &directory, python)?;
     let (server, port) = if case.endpoint.wire_api == "responses" {
         (None, None)
     } else {
@@ -533,7 +601,7 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
     };
     std::fs::write(directory.join("call.json"), serde_json::to_vec(&call)?)?;
 
-    let mut child = spawn_child(&directory, port.as_deref())?;
+    let mut child = spawn_child(&directory, port.as_deref(), &case.trust, test)?;
     let limit = chain_limit(case.timeout_seconds);
     let answer = written(
         &directory.join("answer.json"),
@@ -550,7 +618,11 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
     let left = end_fakes(&pids).await?;
     drop(child.stdin.take());
     let ended = tokio::time::timeout(PROCESS_EXIT, child.wait()).await;
-    let Answer { result, delays } = answer
+    let Answer {
+        result,
+        delays,
+        alive_at_return,
+    } = answer
         .and_then(|text| Ok(serde_json::from_str(&text)?))
         .with_context(|| {
             let output = std::fs::read_to_string(directory.join("child.out"));
@@ -560,45 +632,92 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
         ended.context("the child did not end")??.success(),
         "the child failed after its answer"
     );
-
-    let mut differences = Vec::new();
-    match result {
-        Some(result) => {
-            let actual = result.map_err(ProbeError).map(
-                |(probed_model, input_modalities, probed_json, probed_tools, diagnostics)| {
-                    ProbeOutcome {
-                        probed_model,
-                        input_modalities,
-                        probed_json,
-                        probed_tools,
-                        diagnostics,
-                    }
-                },
-            );
-            let colors = lines(directory.join("colors"))?;
-            differences.extend(outcome_differences(
-                &case.expected.outcome,
-                &actual,
-                port.as_deref(),
-                colors.last().map(String::as_str),
-            ));
-            // A prefix says nothing about the words after it, so the key is searched for.
-            let shown = match &actual {
-                Ok(outcome) => format!("{outcome:?}"),
-                Err(ProbeError(text)) => text.clone(),
-            };
-            let key = case.endpoint.api_key.as_deref();
-            let key = key.filter(|key| !key.is_empty());
-            if key.is_some_and(|key| shown.contains(key)) {
-                differences.push("the outcome shows the API key".to_owned());
-            }
-        }
-        None => differences.push(format!("the chain was still running after {limit:?}")),
-    }
+    let result = result.map(|result| {
+        result.map_err(ProbeError).map(
+            |(probed_model, input_modalities, probed_json, probed_tools, diagnostics)| {
+                ProbeOutcome {
+                    probed_model,
+                    input_modalities,
+                    probed_json,
+                    probed_tools,
+                    diagnostics,
+                }
+            },
+        )
+    });
     let log = lines(directory.join("log.jsonl"))?
         .iter()
         .map(|line| serde_json::from_str(line))
         .collect::<Result<Vec<Value>, _>>()?;
+    Ok(Run {
+        result,
+        delays,
+        alive_at_return,
+        port,
+        colors: lines(directory.join("colors"))?,
+        log,
+        pids,
+        servers,
+        left,
+        limit,
+    })
+}
+
+/// Whether `shown` holds [`KEY_WINDOW`] characters of `key` in a row, or all of a shorter
+/// key.
+fn shows_part_of(shown: &str, key: Option<&str>) -> bool {
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return false;
+    };
+    let characters: Vec<char> = key.chars().collect();
+    characters
+        .windows(KEY_WINDOW.min(characters.len()))
+        .any(|window| shown.contains(&window.iter().collect::<String>()))
+}
+
+/// The differences that every case is checked for: the chain answered, showed no part of
+/// the key, had ended its `codex` processes when a deadline returned, and left no fake
+/// running.
+fn run_differences(case: &Inputs, run: &Run) -> Vec<String> {
+    let mut differences = Vec::new();
+    match &run.result {
+        Some(actual) => {
+            // A prefix says nothing about the words after it, so the key is searched for.
+            let shown = match actual {
+                Ok(outcome) => format!("{outcome:?}"),
+                Err(ProbeError(text)) => text.clone(),
+            };
+            if shows_part_of(&shown, case.endpoint.api_key.as_deref()) {
+                differences.push("the outcome shows part of the API key".to_owned());
+            }
+        }
+        None => differences.push(format!("the chain was still running after {:?}", run.limit)),
+    }
+    if !run.alive_at_return.is_empty() {
+        differences.push(format!(
+            "codex processes {:?} were alive when probe() returned",
+            run.alive_at_return
+        ));
+    }
+    if !run.left.is_empty() {
+        differences.push(format!("{} fakes were left running", run.left.len()));
+    }
+    differences
+}
+
+/// Runs one case in a new directory and returns how it differs from Python.
+async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<Vec<String>> {
+    let inputs = &case.inputs;
+    let run = run_case(&corpus.base_env, inputs, python, CORPUS_TEST).await?;
+    let mut differences = run_differences(inputs, &run);
+    if let Some(actual) = &run.result {
+        differences.extend(outcome_differences(
+            &case.expected.outcome,
+            actual,
+            run.port.as_deref(),
+            run.colors.last().map(String::as_str),
+        ));
+    }
     let expected_log = case
         .expected
         .log
@@ -608,35 +727,34 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
             entry.with_context(|| format!("the corpus has no log entry {index}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    if log.len() != expected_log.len() {
+    if run.log.len() != expected_log.len() {
         differences.push(format!(
             "the log has {} entries, not {}",
-            log.len(),
+            run.log.len(),
             expected_log.len()
         ));
     }
-    differences.extend((0..log.len().max(expected_log.len())).find_map(|index| {
-        let expected = expected_log.get(index).copied();
-        value_difference(expected, log.get(index), &format!("log entry {index}"))
-    }));
-    if delays != case.expected.delays {
+    differences.extend(
+        (0..run.log.len().max(expected_log.len())).find_map(|index| {
+            let expected = expected_log.get(index).copied();
+            value_difference(expected, run.log.get(index), &format!("log entry {index}"))
+        }),
+    );
+    if run.delays != case.expected.delays {
         differences.push(format!(
-            "delays are {delays:?}, not {:?}",
-            case.expected.delays
+            "delays are {:?}, not {:?}",
+            run.delays, case.expected.delays
         ));
     }
-    let descendants = case
+    let descendants = inputs
         .scenario
         .codex
         .iter()
         .filter(|entry| entry.get("descendant").is_some())
         .count();
-    let scripted = servers + case.scenario.codex.len() + descendants;
-    if pids.len() != scripted {
-        differences.push(format!("{} fakes ran, not {scripted}", pids.len()));
-    }
-    if !left.is_empty() {
-        differences.push(format!("{} fakes were left running", left.len()));
+    let scripted = run.servers + inputs.scenario.codex.len() + descendants;
+    if run.pids.len() != scripted {
+        differences.push(format!("{} fakes ran, not {scripted}", run.pids.len()));
     }
     Ok(differences)
 }
@@ -657,7 +775,7 @@ async fn corpus_wire_logs_equal_python() -> Result<()> {
                 Err(error) => vec![format!("the case did not run: {error:#}")],
             };
             (!differences.is_empty())
-                .then(|| format!("{}:\n    {}", case.name, differences.join("\n    ")))
+                .then(|| format!("{}:\n    {}", case.inputs.name, differences.join("\n    ")))
         })
         .buffered(PARALLEL_CASES)
         .filter_map(std::future::ready)
@@ -669,6 +787,179 @@ async fn corpus_wire_logs_equal_python() -> Result<()> {
         "{} of {} cases differ from Python:\n{}",
         failures.len(),
         corpus.cases.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
+/// How a case of [`no_outcome_shows_part_of_the_key`] ends.
+#[derive(Debug, PartialEq)]
+enum Ending {
+    /// Activated, with a diagnostic from the vision probe alone.
+    VisionDegraded,
+    Failed,
+}
+
+/// A chat-completions reply that says `content`.
+fn completion(content: &str) -> Value {
+    serde_json::json!({"json": {
+        "choices": [{
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {"content": content, "role": "assistant"},
+        }],
+        "created": 0,
+        "id": "completion-1",
+        "model": "synthetic-chat",
+        "object": "chat.completion",
+    }})
+}
+
+/// A vLLM catalog that serves `ids`.
+fn catalog(ids: &[String]) -> Value {
+    let data: Vec<Value> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+    serde_json::json!({"json": {"data": data, "object": "list"}})
+}
+
+/// A chat-completions case against the fake endpoint, the endpoint's `model` scripted with
+/// `http`.
+fn chat_case(name: &str, protocol: &str, model: &str, http: Vec<Value>) -> Result<Inputs> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "name": name,
+        "endpoint": {
+            "name": "chat-test",
+            "protocol": protocol,
+            "wire_api": "chat-completions",
+            "api_base": "http://127.0.0.1:{port}/v1",
+            "model": model,
+            "api_key": KEY,
+            "tool_chat": false,
+        },
+        "timeout_seconds": 60.0,
+        "codex_installed": true,
+        "scenario": {"codex": [], "http": http},
+    }))?)
+}
+
+/// The cases in which Python shows part of the key, each with how it ends natively.
+fn key_cases() -> Result<Vec<(Inputs, Ending)>> {
+    let tail = &KEY[KEY.len() - 12..];
+    // The app-server's stderr is cut to its last 300 characters, which hold `tail`.
+    let stderr = format!(
+        "dropped {}{KEY}{}",
+        "p".repeat(20),
+        "z".repeat(300 - tail.len())
+    );
+    let exec = |reply: &str| serde_json::json!({"mode": "exec", "last_message": reply});
+    let app_server = serde_json::json!({"mode": "app-server", "steps": [{
+        "method": "initialize",
+        "delay": 0.3,
+        "error": {"code": -32000, "message": "refused"},
+        "stderr": stderr,
+    }]});
+    let responses: Inputs = serde_json::from_value(serde_json::json!({
+        "name": "app_server_stderr_cut_inside_the_key",
+        "endpoint": {
+            "name": "k3_test-2x",
+            "protocol": "openai-compatible",
+            "wire_api": "responses",
+            "api_base": "https://endpoint.invalid/v1",
+            "model": "synthetic/k3",
+            "api_key": KEY,
+            "tool_chat": false,
+        },
+        "timeout_seconds": 60.0,
+        "codex_installed": true,
+        "scenario": {
+            "codex": [exec("GOBBY_K3_TEXT_OK\n"), exec(" {\"ok\": true}\n"), app_server],
+            "http": [],
+        },
+    }))?;
+    let text = completion("GOBBY_K3_TEXT_OK.");
+    let json = completion("{\"ok\": true}");
+    // The reply is quoted to its first 80 characters, which hold the key's first 10.
+    let reply = format!("{}{KEY}", "a".repeat(70));
+    let vision_reply = chat_case(
+        "vision_reply_cut_inside_the_key",
+        "openai-compatible",
+        "synthetic-chat",
+        vec![text.clone(), json.clone(), completion(&reply)],
+    )?;
+    let served = |prefix: &str| format!("{prefix}{KEY}");
+    let auto_two = chat_case(
+        "auto_catalog_lists_the_key",
+        "vllm",
+        "auto",
+        vec![catalog(&[served("a-"), "b".to_owned()])],
+    )?;
+    let auto_one = chat_case(
+        "auto_served_model_holds_the_key",
+        "vllm",
+        "auto",
+        vec![catalog(&[served("m-")]), text, json, completion("{color}")],
+    )?;
+    let not_served = chat_case(
+        "unserved_model_catalog_lists_the_key",
+        "vllm",
+        "wanted",
+        vec![catalog(&[served("x-")])],
+    )?;
+    Ok(vec![
+        (responses, Ending::VisionDegraded),
+        (vision_reply, Ending::VisionDegraded),
+        (auto_two, Ending::Failed),
+        (auto_one, Ending::Failed),
+        (not_served, Ending::Failed),
+    ])
+}
+
+/// Where Python cuts a text before it hides the key, or never hides it (a vLLM catalog's
+/// error and served model), the port hides the key first and refuses a served model that
+/// holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_outcome_shows_part_of_the_key() -> Result<()> {
+    if let Some(directory) = std::env::var_os(CHILD_CASE) {
+        return answer_call(Path::new(&directory)).await;
+    }
+    let base_env = &corpus()?.base_env;
+    let python = &python()?;
+    let cases = key_cases()?;
+    let failures: Vec<String> = futures_util::stream::iter(&cases)
+        .map(|(case, ending)| async move {
+            let differences = match run_case(base_env, case, python, KEY_TEST).await {
+                Ok(run) => {
+                    let mut differences = run_differences(case, &run);
+                    let found = match &run.result {
+                        Some(Ok(outcome)) => {
+                            let probes: Vec<&str> = outcome
+                                .diagnostics
+                                .iter()
+                                .map(|(probe, _)| probe.as_str())
+                                .collect();
+                            (probes == ["vision"]).then_some(Ending::VisionDegraded)
+                        }
+                        Some(Err(_)) => Some(Ending::Failed),
+                        None => None,
+                    };
+                    if found.as_ref() != Some(ending) {
+                        differences.push(format!("ended as {:?}, not {ending:?}", run.result));
+                    }
+                    differences
+                }
+                Err(error) => vec![format!("the case did not run: {error:#}")],
+            };
+            (!differences.is_empty())
+                .then(|| format!("{}:\n    {}", case.name, differences.join("\n    ")))
+        })
+        .buffered(PARALLEL_CASES)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases differ:\n{}",
+        failures.len(),
+        cases.len(),
         failures.join("\n")
     );
     Ok(())

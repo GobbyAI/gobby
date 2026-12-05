@@ -20,7 +20,12 @@ too.
 
 The environment of a chat case names the fake endpoint as its HTTP proxy and exempts
 127.0.0.1. The ``environment_proxy`` cases have a base that only the proxy can answer; in
-every other case a proxied request would show in the log.
+every other case a proxied request would show in the log. A ``tls`` case's endpoint serves
+HTTPS with a CA made at its start, and its ``trust`` names that CA in ``SSL_CERT_FILE`` or
+``SSL_CERT_DIR``, as a path relative to the case directory.
+
+A chain that ran into its deadline must have ended every ``codex`` process it started when
+it answers.
 
 The chains repeat most of their requests, so ``log_entries`` holds each distinct entry once
 and a case's ``log`` lists their indexes; ``expected_log`` resolves them. ``base_env`` is the
@@ -70,8 +75,10 @@ FIXTURES = REPO_ROOT / "crates" / "gruntime" / "tests" / "fixtures"
 FAKES = FIXTURES / "probe_fakes.py"
 OUTPUT = FIXTURES / "endpoint_probe_corpus.json"
 
-# Synthetic: nothing outside the fakes sees it. It matches none of the chain's patterns.
-API_KEY = "synthetic-probe-key"
+# Synthetic: nothing outside the fakes sees it. It matches none of the chain's patterns,
+# and no eight characters of it occur in any other text of the corpus, so a suite can look
+# for parts of it.
+API_KEY = "sk-Q7vX2mK9pL4tR8wZ"
 BASE_ENV = {
     "GOBBY_AGENT_API_TOKEN": "synthetic-agent-token",
     "GOBBY_HOOKS_DISABLED": "0",
@@ -99,15 +106,25 @@ class Case:
     timeout_seconds: float = 60.0
     codex_installed: bool = True
     library_text: dict[str, str] = field(default_factory=dict)
+    # The fake endpoint serves HTTPS with a CA of its own.
+    tls: bool = False
+    # Environment variables that name a file or directory in the case directory.
+    trust: dict[str, str] = field(default_factory=dict)
 
     def inputs(self) -> Json:
-        return {
+        scenario: Json = {"codex": list(self.codex), "http": list(self.http)}
+        if self.tls:
+            scenario["tls"] = True
+        inputs = {
             "name": self.name,
             "endpoint": self.endpoint,
             "timeout_seconds": self.timeout_seconds,
             "codex_installed": self.codex_installed,
-            "scenario": {"codex": list(self.codex), "http": list(self.http)},
+            "scenario": scenario,
         }
+        if self.trust:
+            inputs["trust"] = self.trust
+        return inputs
 
 
 # --- Codex: the Responses chain ---------------------------------------------------------
@@ -545,6 +562,31 @@ def _responses_cases() -> Iterator[Case]:
         fails=True,
         timeout_seconds=3.0,
     )
+    # A process that takes a second to exit after SIGTERM is gone before the chain answers.
+    yield _codex(
+        "timeout_during_codex_exec_slow_to_stop",
+        text=(_exec(delay=60, last_message=TEXT_OK, term_delay=1.0),),
+        fails=True,
+        timeout_seconds=3.0,
+    )
+    yield Case(
+        "responses_timeout_during_turn_slow_to_stop",
+        _responses(tool_chat=False),
+        codex=(
+            CODEX_TEXT,
+            CODEX_JSON,
+            {
+                **_app_server(
+                    _thread("start"),
+                    {**_turn(), "after": []},
+                    {"method": "turn/interrupt", "result": {}},
+                ),
+                "term_delay": 1.0,
+            },
+        ),
+        fails=True,
+        timeout_seconds=5.0,
+    )
     yield Case(
         "responses_timeout_during_turn",
         _responses(tool_chat=False),
@@ -963,12 +1005,48 @@ def _vllm_cases() -> Iterator[Case]:
     yield refused("catalog_timeout", MODEL, {"delay": 30, **_catalog(MODEL)})
 
 
+def _tls_cases() -> Iterator[Case]:
+    """HTTPS endpoints whose CA only the roots that the environment names hold."""
+    for protocol, base in _CHAT_BASES.items():
+        endpoint = _chat_endpoint(
+            protocol, tool_chat=False, api_base=base.replace("http://", "https://")
+        )
+        options: Json = {"tool_chat": False, "endpoint": endpoint, "tls": True}
+        unreachable = (
+            f"Cannot connect to local vllm endpoint at {endpoint['api_base']}: "
+            if protocol == "vllm"
+            else _FATAL_PREFIX
+        )
+        refused: Json = {
+            "catalog": (),
+            "text": (),
+            "fails": True,
+            "library_text": {"error": unreachable},
+        }
+        yield _chat(
+            protocol, "tls_ca_in_ssl_cert_file", trust={"SSL_CERT_FILE": "ca.pem"}, **options
+        )
+        yield _chat(protocol, "tls_ca_not_configured", **refused, **options)
+        if protocol in ("openai-compatible", "ollama"):
+            yield _chat(
+                protocol, "tls_ca_in_ssl_cert_dir", trust={"SSL_CERT_DIR": "certs"}, **options
+            )
+            yield _chat(
+                protocol,
+                "tls_ca_in_ssl_cert_dir_under_other_name",
+                trust={"SSL_CERT_DIR": "unhashed"},
+                **refused,
+                **options,
+            )
+
+
 CASES: tuple[Case, ...] = (
     *_responses_cases(),
     *_each_protocol_cases(),
     *_openai_cases(),
     *_local_cases(),
     *_vllm_cases(),
+    *_tls_cases(),
 )
 
 G_FORMAT_VALUES: tuple[float, ...] = (
@@ -1004,6 +1082,7 @@ def _environment(case: Case, case_dir: Path) -> dict[str, str]:
     if case.codex_installed:
         _write_shim(case_dir / "bin", case_dir)
     return {
+        **{name: str(case_dir / path) for name, path in case.trust.items()},
         **BASE_ENV,
         "PATH": f"{case_dir / 'decoy'}{os.pathsep}{case_dir / 'bin'}",
         "HOME": str(case_dir / "user"),
@@ -1189,6 +1268,11 @@ async def record_case(case: Case, case_dir: Path) -> Json:
                 with _fake_endpoint(case_dir) as port:
                     os.environ["HTTP_PROXY"] = f"http://127.0.0.1:{port}"
                     result, delays = await _run_chain(case, port, case_dir / "home")
+        # A chain that ran into its deadline answers after its processes have ended.
+        if isinstance(result, EndpointActivationError) and "timed out after" in str(result):
+            alive = [pid for pid in _lines(case_dir / "codex-pids") if _is_running(int(pid))]
+            if alive:
+                raise AssertionError(f"{case.name}: codex {alive} outlived the chain's deadline")
     finally:
         processes = _end_fakes(case_dir)
     expected = {
