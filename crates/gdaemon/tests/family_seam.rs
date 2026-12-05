@@ -778,7 +778,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["health", "projects", "ws_native"]);
+    assert_eq!(scoped, ["cron", "health", "projects", "ws_native"]);
 }
 
 #[test]
