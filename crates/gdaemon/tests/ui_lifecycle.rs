@@ -1126,6 +1126,34 @@ impl Drop for Previous {
     }
 }
 
+#[tokio::test]
+async fn stopped_start_leaves_the_previous_server_and_its_record() {
+    let fixture = Fixture::new();
+    let mut previous = Previous::start(&fixture, "checkout/web").await;
+    let record = std::fs::read(fixture.pid_file()).expect("read the previous PID record");
+    std::fs::remove_file(fixture.pid_file()).expect("replace the PID record with a pipe");
+    let mut held = HeldAtPidFile::new(&fixture);
+    let daemon = fixture.dev_daemon().await;
+    daemon.activate().await;
+    held.reached().await;
+
+    let failures = daemon.deactivate().await;
+    let mut writer = held.writer.take().expect("startup opened the PID pipe");
+    std::fs::remove_file(fixture.pid_file()).expect("unlink the open pipe");
+    drop(held);
+    std::fs::write(fixture.pid_file(), &record).expect("restore the previous PID record");
+    writer.write_all(&record).expect("release the old PID read");
+    drop(writer);
+    start_is_over().await;
+
+    let observed = (
+        failures,
+        !previous.has_ended(),
+        std::fs::read(fixture.pid_file()).ok(),
+    );
+    assert_eq!(observed, (Vec::new(), true, Some(record)));
+}
+
 /// Python starts Vite in `ui.web_dir`, but looks for the folder of a previous server without the
 /// configuration (`src/gobby/cli/utils_ui.py:378`). So it stops one in the checkout's web folder,
 /// and refuses one in the configured folder.
