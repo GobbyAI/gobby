@@ -15,6 +15,14 @@ SELECTED = re.compile(
     r"(?:MCP gobby-(?:worktrees|clones):\S+"
     r"|HTTP \S+ /api/source-control/(?:worktrees|clones)(?:/\S+)?)"
 )
+HTTP_CALLERS = {
+    "api_key",
+    "break_glass",
+    "ordinary_cookie",
+    "managed_cookie",
+    "agent_token",
+    "missing",
+}
 
 
 @pytest.mark.unit
@@ -35,6 +43,17 @@ def test_checkout_corpus_covers_every_selected_ledger_row() -> None:
     missing = sorted(selected - recorded)
     assert not missing, "Missing checkout oracle identities:\n" + "\n".join(missing)
     assert recorded == selected
+
+    for identity in sorted(key for key in selected if key.startswith("HTTP ")):
+        admission = [case for case in cases if case["identity"] == identity and "caller" in case]
+        missing_callers = HTTP_CALLERS - {case["caller"] for case in admission}
+        assert not missing_callers, f"{identity}: missing admission cases {sorted(missing_callers)}"
+        for case in admission:
+            envelope = case["envelope"]
+            assert type(envelope.get("status")) is int and "body" in envelope, (
+                identity,
+                case["caller"],
+            )
 
     schemas = document["schemas"]
     assert set(schemas) == {identity for identity in selected if identity.startswith("MCP ")}
