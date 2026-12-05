@@ -7473,6 +7473,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 
 <!-- gport:kept found:RULE-1A -->
 - Not fixed, by the operator's order to stop fixing Python: `_positional_checkout_is_path` (src/gobby/hooks/_normalization_git.py:198) gives its `git ls-files` call 1 second and returns `None` when the call times out. Git exit statuses 0 and 1 yield `true` and `false` respectively. This is the suspected cause, not proven, of one `test_python_normalizer_replays_fixture_vectors` failure on a loaded host on 2026-12-03 (vector `fixture-_normalization_git._positional_checkout_is_path-missing`, expected `false`). The test passed alone and in the next run of the file.
+- The frozen `crates/gdaemon/src/front_door/registry.rs` imports `RULES` and adds it to the alphabetical `FAMILIES` list so the front door can discover the dormant `/api/rules` family. Default routing stays Proxy. The native router is empty and claims no requests. `rules_registration` covers Proxy, Native and Compare routing.
 <!-- gport:end found:RULE-1A -->
 
 ### RULE-N1
