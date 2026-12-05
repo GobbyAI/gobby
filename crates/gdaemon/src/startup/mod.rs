@@ -61,6 +61,8 @@
 //! initialize phases. A task a hook spawns is not joined before bind or `finish`, so work that
 //! must precede admission belongs in the hook's own awaited body, not in the task it spawns.
 
+#[cfg(test)]
+mod diagnostics;
 pub mod family;
 pub mod gate;
 pub mod hub;
