@@ -1083,7 +1083,8 @@
         "^HTTP POST /api/mcp/tools/(call|schema)$",
         "^HTTP GET /api/mcp/tools$",
         "^HTTP GET /api/mcp/\\{server_name\\}/tools$",
-        "^HTTP POST /api/mcp/\\{server_name\\}/tools/\\{tool_name\\}$"
+        "^HTTP POST /api/mcp/\\{server_name\\}/tools/\\{tool_name\\}$",
+        "^HTTP POST /api/internal/mcp-compat/tools/(call|context|list|schema)$"
       ],
       "engines": [
         "mcp_proxy core (REST tool routes, compatibility backend, preflight hand-off)",
