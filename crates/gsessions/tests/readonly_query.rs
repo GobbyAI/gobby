@@ -287,6 +287,38 @@ fn an_interval_in_another_style_is_an_error() -> Result<()> {
 }
 
 #[test]
+fn inherited_display_settings_do_not_change_the_answer() -> Result<()> {
+    // Plain columns answer as Python does under the defaults.
+    const COLUMNS: &str = "SELECT '2026-02-03'::date AS day,
+                                  '2026-02-03 04:05:06'::timestamp AS moment,
+                                  '\\x00ff41'::bytea AS bytes";
+    // Two recorded differences (message 6aa5411e). Python fails on the first under a
+    // non-ISO DateStyle and renders the second in the hub's style.
+    const ZONED: &str = "SELECT '2026-02-03 04:05:06+00'::timestamptz AS v";
+    const CASTS: &str = "SELECT '2026-02-03'::date::text AS day, '\\x00ff41'::bytea::text AS bytes";
+    with_fixture(async |pool| {
+        let mut expected = Vec::new();
+        for sql in [COLUMNS, ZONED] {
+            let answer = query_readonly(pool, sql, &[], None).await?;
+            assert_eq!(answer["success"], json!(true), "{sql}: {answer}");
+            expected.push(answer);
+        }
+        let casts = json!([{"day": "2026-02-03", "bytes": "\\x00ff41"}]);
+        for style in ["SQL, DMY", "Postgres, MDY", "German, DMY"] {
+            let set = format!("SET DateStyle = '{style}'; SET bytea_output = escape");
+            pool.get().await?.batch_execute(&set).await?;
+            for (sql, expected) in [COLUMNS, ZONED].into_iter().zip(&expected) {
+                let answer = query_readonly(pool, sql, &[], None).await?;
+                assert_eq!(&answer, expected, "{style}, {sql}");
+            }
+            let answer = query_readonly(pool, CASTS, &[], None).await?;
+            assert_eq!(answer["rows"], casts, "{style}: {answer}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn a_placeholder_cannot_hide_a_call_from_the_guard() -> Result<()> {
     // Bound, `$%s$` becomes `$$1$`, which opens a dollar quote.
     const HIDDEN: &str =
