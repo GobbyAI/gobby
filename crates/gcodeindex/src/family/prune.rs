@@ -10,6 +10,7 @@ use gobby_core::config::{
 use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::PoolError;
+use gobby_runtime::active_credentials::ActiveCredentials;
 use serde_json::{Map, Value, json};
 
 use super::detail;
@@ -75,15 +76,15 @@ async fn run(context: &FamilyContext, request: Request) -> Result<GlobalPruneOut
         .collect(),
     );
     let indexing = resolve_indexing_config_from_source(&mut source).map_err(|_| failed())?;
-    let qdrant = resolve_qdrant_config(&mut source);
-    if qdrant
-        .as_ref()
-        .is_some_and(|config| config.api_key.is_none())
+    let mut qdrant = resolve_qdrant_config(&mut source);
+    if let Some(config) = &mut qdrant
+        && config.api_key.is_none()
         && values
             .get(QDRANT_API_KEY)
             .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
     {
-        return Err(unavailable());
+        let key = stored_qdrant_key(context, active.revision).await;
+        config.api_key = Some(key.ok_or_else(unavailable)?);
     }
     let home = context.home().to_path_buf();
 
@@ -124,6 +125,17 @@ async fn run(context: &FamilyContext, request: Request) -> Result<GlobalPruneOut
         })
         .map_err(|_| failed())?;
     result.await.map_err(|_| failed())?
+}
+
+/// The Qdrant key sealed in the configuration this prune read, while that one is still active.
+async fn stored_qdrant_key(context: &FamilyContext, revision: i64) -> Option<String> {
+    context
+        .extension::<ActiveCredentials>()?
+        .resolve(revision, &[QDRANT_API_KEY])
+        .await
+        .ok()?
+        .remove(QDRANT_API_KEY)?
+        .filter(|key| !key.is_empty())
 }
 
 fn configured_retention(values: &Map<String, Value>) -> Result<u32, Response> {
