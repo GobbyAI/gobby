@@ -271,48 +271,66 @@ impl<T> Scoped<T> {
 pub enum ListScope {
     /// Every project's rows.
     All,
-    /// Only this project's rows.
+    /// This project's rows and the global rows.
     Project(String),
 }
 
-/// The object `lookup` resolves, with the project it belongs to, admitted for the caller
-/// of `parts`. A caller that was not admitted is refused before `lookup` runs. A confined
-/// caller is served the object only when it belongs to the caller's project: an object of
-/// another project, an unresolved object and a failed lookup all read as missing, so the
-/// answer never reveals that an object exists. Every other caller is served what the
-/// lookup resolved, a missing object reading as missing and a failed lookup as a 500.
+/// The object `lookup` resolves, with the project it belongs to (`None` for a global
+/// object), admitted for the caller of `parts`. A caller that was not admitted is refused
+/// before `lookup` runs. A confined caller is served an object of its own project or a
+/// global one: an object of another project, an unresolved object and a failed lookup all
+/// read as missing, so the answer never reveals that an object exists. Every other caller
+/// is served what the lookup resolved, a missing object reading as missing and a failed
+/// lookup as a 500.
+///
+/// Which object a name resolves to is the lookup's choice: a family whose Python prefers
+/// the project's object over a global one of the same name resolves in that order. A
+/// family whose Python never serves a global object resolves none, so `lookup` never
+/// returns one.
 pub async fn scoped_get<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Scoped<T>, Refusal>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Option<(T, String)>, E>>,
+    Fut: Future<Output = Result<Option<(T, Option<String>)>, E>>,
 {
     let confined = guarded(parts)?;
     match (lookup().await, confined) {
-        (Ok(Some((object, project))), Some(claim)) if project == claim => Ok(Scoped(object)),
+        (Ok(Some((object, project))), Some(claim)) if visible(project.as_deref(), claim) => {
+            Ok(Scoped(object))
+        }
         (Ok(Some((object, _))), None) => Ok(Scoped(object)),
         (Err(_), None) => Err(lookup_failed()),
         _ => Err(Refusal::not_found()),
     }
 }
 
-/// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to,
-/// filtered for the caller of `parts`. A caller that was not admitted is refused before
-/// `lookup` runs. A confined caller's lookup is asked for the caller's project and every
-/// row of another project is dropped; every other caller's lookup is asked for every
-/// project and its rows are served as returned. A failed lookup reads as a 500.
+/// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to
+/// (`None` for a global row), filtered for the caller of `parts`. A caller that was not
+/// admitted is refused before `lookup` runs. A confined caller's lookup is asked for the
+/// caller's project; its rows and the global rows are served and every row of another
+/// project is dropped. Every other caller's lookup is asked for every project and its rows
+/// are served as returned. A failed lookup reads as a 500.
+///
+/// A family whose Python lists no global rows for a confined caller leaves them out in
+/// its own lookup, since the guard serves every global row the lookup returns.
 pub async fn scoped_list<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Vec<Scoped<T>>, Refusal>
 where
     F: FnOnce(ListScope) -> Fut,
-    Fut: Future<Output = Result<Vec<(T, String)>, E>>,
+    Fut: Future<Output = Result<Vec<(T, Option<String>)>, E>>,
 {
     let confined = guarded(parts)?;
     let scope = confined.map_or(ListScope::All, |claim| ListScope::Project(claim.to_owned()));
     let rows = lookup(scope).await.map_err(|_| lookup_failed())?;
     Ok(rows
         .into_iter()
-        .filter(|(_, project)| confined.is_none_or(|claim| project == claim))
+        .filter(|(_, project)| confined.is_none_or(|claim| visible(project.as_deref(), claim)))
         .map(|(object, _)| Scoped(object))
         .collect())
+}
+
+/// Whether a confined caller holding `claim` may see an object of `project`: one of its
+/// own project, or a global one (`None`).
+fn visible(project: Option<&str>, claim: &str) -> bool {
+    project.is_none_or(|project| project == claim)
 }
 
 /// The project a confined caller of `parts` is held to, `None` for any other admitted

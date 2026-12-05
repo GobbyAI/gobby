@@ -1,4 +1,4 @@
-version: "1.2.0"
+version: "1.3.0"
 tags: [worker-safety, enforcement, default, gobby]
 
 rules:
@@ -15,7 +15,7 @@ rules:
           (?x)(^|(?<=[;&|(\x60\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*
           (?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?rm[ \t]+
           (?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*
-          (?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)(?=\s|$)
+          (?:-[A-Za-z]*[rR][A-Za-z]*|--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive))(?=\s|$)
         # This exception checks command text. A symlinked ancestor can redirect rm,
         # and GNU chmod follows a symlink operand. Check the path and confirm the
         # worktree is gone before using this exception to remove a leftover cache.
@@ -96,7 +96,7 @@ rules:
           (?x)(^|(?<=[;&|(\x60\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*
           (?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:chmod|chown)[ \t]+
           (?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*
-          (?:-[A-Za-z]*R[A-Za-z]*|--recursive)(?=\s|$)
+          (?:-[A-Za-z]*R[A-Za-z]*|--(?:rec|recu|recur|recurs|recursi|recursiv|recursive))(?=\s|$)
         when: *block_unless_exact_cargo_cache_command
         reason: "Recursive permission changes are not allowed. Ask the user for permission to disable this rule if you need to proceed."
 
