@@ -2813,6 +2813,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-source"
+version = "0.5.0"
+
+[[package]]
 name = "gobby-templates"
 version = "0.5.0"
 dependencies = [
