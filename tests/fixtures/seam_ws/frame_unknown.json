@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "seam_ws_unknown",
+  "kind": "ws",
+  "family": "seam_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:7aee9040e8d116804c46043d0acb1ac1dfe610bb"
+  ],
+  "ledger_key": "WS message synthetic_unknown",
+  "invocation": {
+    "frames": [
+      "{\"type\":\"synthetic_unknown\"}"
+    ]
+  },
+  "response": [
+    "{\"type\": \"error\", \"code\": \"ERROR\", \"message\": \"Unknown message type: synthetic_unknown\"}"
+  ],
+  "normalizers": {},
+  "mask": []
+}
