@@ -411,6 +411,42 @@ fn get_session_lists_task_refs_by_role() {
     });
 }
 
+#[test]
+fn get_session_reads_python_digits_in_bare_and_hashed_sequences() {
+    fixture(false, async |pool| {
+        let registry = production_registry(&ServeDeps { pool }).expect("production MCP registry");
+        let get = async |reference: &str| {
+            registry
+                .call(
+                    MCP_SERVER,
+                    "get_session",
+                    ToolContext {
+                        project_id: Some(PROJECT.into()),
+                        ..ToolContext::default()
+                    },
+                    json!({"session_id": reference}),
+                )
+                .await
+                .expect("get_session reply")
+        };
+        // Python's `isdigit` and `int` read ARABIC-INDIC DIGIT ONE as 1 (session_resolution.py).
+        let expected = get("#1").await;
+        assert_eq!(expected["id"], SESSION);
+        for reference in ["\u{661}", "#\u{661}"] {
+            assert_eq!(get(reference).await, expected, "{reference:?}");
+        }
+        // The qualified form is ASCII `[0-9]+`, and `int` refuses SUPERSCRIPT TWO, which
+        // `isdigit` accepts; get_session reports both as not found.
+        for reference in ["lookup-home#\u{661}", "#\u{b2}"] {
+            assert_eq!(
+                get(reference).await,
+                json!({"error": format!("Session {reference} not found"), "found": false}),
+                "{reference:?}"
+            );
+        }
+    });
+}
+
 #[tokio::test]
 async fn native_schemas_match_the_recorded_hashes() {
     let pool = Pool::build(
