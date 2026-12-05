@@ -1,18 +1,14 @@
-//! Python's pre-dispatch argument check of a `call_tool` (tool_execution.py:499-543): for a
-//! tool whose input schema is not empty, the caller's session and project fill the
-//! required `session_id` and `project_id` the arguments lack, Python's type-only checker
-//! reads the arguments (argument_validation.py:168-199), and a refusal answers Python's
-//! schema guidance (schema_guidance.py:68-96) before anything is dispatched or recorded.
+//! Python's pre-dispatch argument check of a `call_tool` (tool_execution.py:499-543): the
+//! caller's session and project fill the required `session_id` and `project_id` the
+//! arguments lack, Python's type-only checker reads the arguments
+//! (argument_validation.py:168-199), and a refusal answers Python's schema guidance
+//! (schema_guidance.py:68-96) before anything is dispatched or recorded. Every call is
+//! checked: Python skips a tool whose input schema is empty (`if input_schema:`,
+//! tool_execution.py:547-549), and that skip is not ported (ruling 32).
 
 use serde_json::{Map, Value, json};
 
 use super::py_text::{equal, repr, str_repr};
-
-/// Whether Python checks a call against `schema`: only a schema that is not empty
-/// (`if input_schema:`, tool_execution.py:507).
-pub(super) fn applies(schema: &Value) -> bool {
-    schema.as_object().is_some_and(|schema| !schema.is_empty())
-}
 
 /// Fills a `session_id` or `project_id` that `schema` lists as required and `arguments`
 /// lack with the caller's, when the caller has one (tool_execution.py:133-164).
@@ -40,7 +36,9 @@ pub(super) fn inject(
 
 /// Python's `check_arguments`: one error per argument outside the schema's `properties`
 /// or failing its property's type or enum, in argument order, then one per missing
-/// required property, in the schema's order.
+/// required property, in the schema's order. Every key outside `properties` is refused,
+/// whatever the schema's `additionalProperties` says, as Python's checker ignores it; a
+/// tool that wants free-form keys nests them under a named property.
 pub(super) fn check(arguments: &Map<String, Value>, schema: &Value) -> Vec<String> {
     let empty = Map::new();
     let properties = schema
