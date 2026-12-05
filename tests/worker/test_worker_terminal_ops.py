@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -20,7 +20,7 @@ from gobby.terminals import termination, web_spawn
 from gobby.terminals.composer_ledger import LedgerRead
 from gobby.terminals.host_client import HostCommandError
 from gobby.terminals.leases import TerminalLeaseRegistry
-from gobby.terminals.runtime import TerminalWriteError
+from gobby.terminals.runtime import Delivered, SnapshotMode, SnapshotResult, TerminalWriteError
 from gobby.terminals.web_spawn import WebSpawnResult
 from gobby.terminals.write_coordinator import WriteCoordinator
 from gobby.worker.decode import DecodeError
@@ -242,6 +242,131 @@ def _call(owner: object, name: str, params: dict[str, object]) -> Any:
             return await answer
 
     return asyncio.run(run())
+
+
+def test_capture_terminal_preserves_snapshot_and_nullable_byte_counts() -> None:
+    terminal = make_memory_terminal()
+    snapshot = SnapshotResult("first\nsecond", True, None, 12)
+    captures: list[tuple[str, int, SnapshotMode]] = []
+
+    class CaptureRuntime(FakeRuntime):
+        async def snapshot(
+            self, row: Terminal, lines: int = 50, *, mode: SnapshotMode = "text"
+        ) -> SnapshotResult:
+            captures.append((row.id, lines, mode))
+            return snapshot
+
+    result = _call(
+        _owner(row=terminal, runtime=CaptureRuntime()),
+        "capture_terminal",
+        {"terminal_id": terminal.id, "lines": 2},
+    )
+
+    assert captures == [(terminal.id, 2, "text")]
+    assert encode_value(result) == encode_value(snapshot)
+
+
+def test_send_keys_worker_gate_refuses_when_no_terminal_can_be_inspected() -> None:
+    response = encode_value(
+        _call(
+            SimpleNamespace(terminal_manager=None, terminal_runtime_registry=None),
+            "send_keys_target_refusal",
+            {
+                "session_id": "33333333-3333-4333-8333-333333333333",
+                "terminal_context": None,
+                "clear_held": False,
+                "composer_gate": True,
+            },
+        )
+    )
+
+    assert isinstance(response, dict)
+    assert response["code"] == "send_keys_target_unconfirmed"
+    assert "cannot be inspected" in response["message"]
+    assert response["recovery"] is None
+
+
+def test_worker_recipient_policy_withholds_recipient_of_an_unknown_sender() -> None:
+    sender = "33333333-3333-4333-8333-333333333333"
+    recipient = "44444444-4444-4444-8444-444444444444"
+    requested: list[object] = []
+
+    def fetchall(_sql: str, params: object) -> list[dict[str, object]]:
+        requested.append(params)
+        return []
+
+    db = SimpleNamespace(fetchall=fetchall)
+    result = encode_value(
+        _call(
+            SimpleNamespace(session_manager=SimpleNamespace(db=db)),
+            "recipient_policy",
+            {"sender_id": sender, "recipient_ids": [recipient]},
+        )
+    )
+
+    assert requested == [([sender, recipient],)]
+    assert isinstance(result, dict)
+    assert result["withheld"] == [recipient]
+
+
+def test_worker_tool_write_preserves_coordinator_idempotency() -> None:
+    terminal = make_memory_terminal()
+    runtime = FakeRuntime()
+    coordinator = WriteCoordinator(
+        MemoryTerminalStore(terminal),
+        runtime_registry(runtime),
+        lease_registry=TerminalLeaseRegistry(daemon_epoch="test-epoch"),
+    )
+    owner = SimpleNamespace(write_coordinator=coordinator)
+    request = {
+        "terminal_id": terminal.id,
+        "action_key": "mcp-send-keys:fixture:retry-me",
+        "origin": "daemon",
+        "kind": "text",
+        "payload": "test input",
+        "submit": True,
+        "idempotency_key": "retry-me",
+    }
+
+    first = _call(owner, "write_terminal", {"request": request})
+    replay = _call(owner, "write_terminal", {"request": request})
+    conflict = _call(owner, "write_terminal", {"request": {**request, "payload": "changed text"}})
+
+    assert first == replay == Delivered()
+    assert conflict["code"] == "idempotency_conflict"
+    assert conflict["error"]
+    assert runtime.write_log == [("text", "test input\n")]
+
+
+@pytest.mark.parametrize("stage", ["none", "partial"])
+def test_worker_tool_write_preserves_the_terminal_error_stage(
+    stage: Literal["none", "partial"],
+) -> None:
+    terminal = make_memory_terminal()
+    error = TerminalWriteError(stage=stage)
+    runtime = FakeRuntime(raise_on_write=error)
+    coordinator = WriteCoordinator(
+        MemoryTerminalStore(terminal),
+        runtime_registry(runtime),
+        lease_registry=TerminalLeaseRegistry(daemon_epoch="test-epoch"),
+    )
+
+    result = _call(
+        SimpleNamespace(write_coordinator=coordinator),
+        "write_terminal",
+        {
+            "request": {
+                "terminal_id": terminal.id,
+                "action_key": "mcp-send-keys:fixture:write-error",
+                "origin": "daemon",
+                "kind": "text",
+                "payload": "test input",
+            }
+        },
+    )
+
+    assert result["stage"] == stage
+    assert result["error"] == str(error)
 
 
 SPAWN: dict[str, object] = {
