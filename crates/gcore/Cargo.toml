@@ -114,6 +114,10 @@ name = "schema_contract"
 path = "tests/schema_contract.rs"
 
 [[test]]
+name = "presence_contract"
+path = "tests/presence_contract.rs"
+
+[[test]]
 name = "acp_clients_wire"
 path = "tests/acp_clients_wire.rs"
 required-features = ["acp-client"]
