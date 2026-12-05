@@ -4,9 +4,12 @@
 //!
 //! `fixtures/probe_fakes.py` plays both, for Python and for this suite. The host's `PATH`
 //! holds the fake `codex` only, and the fake endpoint listens on 127.0.0.1.
+//!
+//! Each probe runs in a child process of its own with a new environment, as Python's does.
+//! A client that looks outside its [`Host`] finds no `codex`, no home of the operator and no
+//! credential there, and its proxy is the fake endpoint.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,7 +20,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use gobby_runtime::probe::{Host, ProbeEndpoint, ProbeError, ProbeOutcome, probe};
 use gobby_runtime::pystr::format_g;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const CORPUS: &str = include_str!("fixtures/endpoint_probe_corpus.json");
@@ -25,7 +28,10 @@ const FAKES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/probe_f
 const PARALLEL_CASES: usize = 4;
 /// How long past its own deadline a chain may run before its case fails.
 const CHAIN_GRACE: Duration = Duration::from_secs(30);
-const SERVER_START: Duration = Duration::from_secs(30);
+const PROCESS_START: Duration = Duration::from_secs(30);
+/// Set in a child process to the directory of the case that it probes.
+const CHILD_CASE: &str = "GOBBY_PROBE_CHILD_CASE";
+const CORPUS_TEST: &str = "endpoint_probe::corpus_wire_logs_equal_python";
 const PROCESS_EXIT: Duration = Duration::from_secs(10);
 /// How much of a differing log value a failure shows.
 const SHOWN_CHARACTERS: usize = 160;
@@ -54,7 +60,7 @@ struct Case {
     expected: Expected,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Endpoint {
     name: String,
     protocol: String,
@@ -65,10 +71,35 @@ struct Endpoint {
     tool_chat: bool,
 }
 
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Scenario {
     codex: Vec<Value>,
     http: Vec<Value>,
+}
+
+/// What a child process is to probe, in `call.json`.
+#[derive(Deserialize, Serialize)]
+struct Call {
+    endpoint: Endpoint,
+    env: Vec<(String, String)>,
+    timeout_seconds: f64,
+}
+
+/// The members of a [`ProbeOutcome`], in its order.
+type Found = (
+    String,
+    Vec<String>,
+    bool,
+    Option<bool>,
+    Vec<(String, String)>,
+);
+
+/// What a child process found, in `answer.json`. The result is absent when the chain was
+/// still running at its limit.
+#[derive(Deserialize, Serialize)]
+struct Answer {
+    result: Option<Result<Found, String>>,
+    delays: Vec<f64>,
 }
 
 #[derive(Deserialize)]
@@ -169,8 +200,8 @@ fn environment(
     case: &Case,
     directory: &Path,
     python: &str,
-) -> Result<Vec<(OsString, OsString)>> {
-    for name in ["home", "user", "bin", "decoy"] {
+) -> Result<Vec<(String, String)>> {
+    for name in ["home", "user", "bin", "decoy", "outside"] {
         std::fs::create_dir(directory.join(name))?;
     }
     std::fs::write(directory.join("decoy/codex"), "not a program\n")?;
@@ -193,19 +224,40 @@ fn environment(
         directory.join("scenario.json"),
         serde_json::to_vec(&case.scenario)?,
     )?;
-    let path = std::env::join_paths([directory.join("decoy"), directory.join("bin")])?;
+    let inside = |name: &str| directory.join(name).to_string_lossy().into_owned();
     Ok(corpus
         .base_env
-        .iter()
-        .map(|(name, value)| (name.into(), value.into()))
-        .chain([
-            ("PATH".into(), path),
-            ("HOME".into(), directory.join("user").into()),
-            ("GOBBY_HOME".into(), directory.join("home").into()),
-            ("GOBBY_TEST_PROTECT".into(), "1".into()),
-            ("NO_PROXY".into(), "127.0.0.1".into()),
-        ])
+        .clone()
+        .into_iter()
+        .chain(
+            [
+                ("PATH", format!("{}:{}", inside("decoy"), inside("bin"))),
+                ("HOME", inside("user")),
+                ("GOBBY_HOME", inside("home")),
+                ("GOBBY_TEST_PROTECT", "1".to_owned()),
+                ("NO_PROXY", "127.0.0.1".to_owned()),
+            ]
+            .map(|(name, value)| (name.to_owned(), value)),
+        )
         .collect())
+}
+
+/// Waits until `process` has written the file at `path`, and returns its text.
+async fn written(
+    path: &Path,
+    process: &mut tokio::process::Child,
+    limit: Duration,
+) -> Result<String> {
+    let deadline = Instant::now() + limit;
+    while !path.exists() {
+        ensure!(
+            process.try_wait()?.is_none() && Instant::now() < deadline,
+            "{} was not written",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(std::fs::read_to_string(path)?)
 }
 
 /// Starts the fake HTTP endpoint and returns it with its port.
@@ -218,16 +270,91 @@ async fn serve(python: &str, directory: &Path) -> Result<(tokio::process::Child,
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let deadline = Instant::now() + SERVER_START;
-    let port = directory.join("port");
-    while !port.exists() {
-        ensure!(
-            server.try_wait()?.is_none() && Instant::now() < deadline,
-            "the fake endpoint did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let port = written(&directory.join("port"), &mut server, PROCESS_START).await?;
+    Ok((server, port))
+}
+
+/// Starts the child process that probes the call in `directory`. Its environment is new:
+/// `PATH` and both homes are an empty directory, and the proxy is the fake endpoint. The
+/// child ends when its stdin closes, so what a chain leaves behind can finish first.
+fn spawn_child(directory: &Path, port: Option<&str>) -> Result<tokio::process::Child> {
+    let output = std::fs::File::create(directory.join("child.out"))?;
+    let outside = directory.join("outside");
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command
+        .args([CORPUS_TEST, "--exact", "--nocapture"])
+        .current_dir(&outside)
+        .env_clear()
+        .env(CHILD_CASE, directory)
+        .env("PATH", &outside)
+        .env("HOME", &outside)
+        .env("GOBBY_HOME", &outside)
+        .env("GOBBY_TEST_PROTECT", "1")
+        // The fake reports this one when a `codex` process inherits it.
+        .env("CARGO_MANIFEST_DIR", &outside)
+        .env("NO_PROXY", "127.0.0.1")
+        .stdin(Stdio::piped())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .kill_on_drop(true);
+    if let Some(port) = port {
+        command.env("HTTP_PROXY", format!("http://127.0.0.1:{port}"));
     }
-    Ok((server, std::fs::read_to_string(port)?))
+    Ok(command.spawn()?)
+}
+
+/// Probes the call in `directory`, writes the answer there and waits for the end of stdin.
+async fn answer_call(directory: &Path) -> Result<()> {
+    let call: Call = serde_json::from_slice(&std::fs::read(directory.join("call.json"))?)?;
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&delays);
+    let host = Host {
+        env: call
+            .env
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+        home: directory.join("home"),
+        sleep: Arc::new(move |delay| {
+            recorded
+                .lock()
+                .expect("no other sleep panicked")
+                .push(delay.as_secs_f64());
+            Box::pin(tokio::task::yield_now())
+        }),
+    };
+    let endpoint = ProbeEndpoint {
+        name: call.endpoint.name,
+        protocol: call.endpoint.protocol,
+        wire_api: call.endpoint.wire_api,
+        api_base: call.endpoint.api_base,
+        model: call.endpoint.model,
+        api_key: call.endpoint.api_key,
+        tool_chat: call.endpoint.tool_chat,
+    };
+    let limit = chain_limit(call.timeout_seconds);
+    let result = tokio::time::timeout(limit, probe(&host, &endpoint, call.timeout_seconds)).await;
+    let result = result.ok().map(|result| match result {
+        Ok(found) => Ok((
+            found.probed_model,
+            found.input_modalities,
+            found.probed_json,
+            found.probed_tools,
+            found.diagnostics,
+        )),
+        Err(ProbeError(text)) => Err(text),
+    });
+    let delays = delays.lock().expect("no sleep panicked").clone();
+    let part = directory.join("answer.part");
+    std::fs::write(&part, serde_json::to_vec(&Answer { result, delays })?)?;
+    std::fs::rename(part, directory.join("answer.json"))?;
+    tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()))
+        .await??;
+    Ok(())
+}
+
+fn chain_limit(timeout_seconds: f64) -> Duration {
+    Duration::from_secs_f64(timeout_seconds) + CHAIN_GRACE
 }
 
 /// The lines of a file that a fake appends to. A fake that never ran wrote none.
@@ -389,46 +516,31 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
     let temporary = tempfile::tempdir()?;
     let directory = temporary.path().canonicalize()?;
     let env = environment(corpus, case, &directory, python)?;
-    let delays = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&delays);
-    let host = Host {
-        env,
-        home: directory.join("home"),
-        sleep: Arc::new(move |delay| {
-            recorded
-                .lock()
-                .expect("no other sleep panicked")
-                .push(delay.as_secs_f64());
-            Box::pin(tokio::task::yield_now())
-        }),
-    };
     let (server, port) = if case.endpoint.wire_api == "responses" {
         (None, None)
     } else {
         let (server, port) = serve(python, &directory).await?;
         (Some(server), Some(port))
     };
-    let Endpoint {
-        name,
-        protocol,
-        wire_api,
-        api_base,
-        model,
-        api_key,
-        tool_chat,
-    } = &case.endpoint;
-    let endpoint = ProbeEndpoint {
-        name: name.clone(),
-        protocol: protocol.clone(),
-        wire_api: wire_api.clone(),
-        api_base: api_base.replace("{port}", port.as_deref().unwrap_or("{port}")),
-        model: model.clone(),
-        api_key: api_key.clone(),
-        tool_chat: *tool_chat,
+    let mut endpoint = case.endpoint.clone();
+    if let Some(port) = &port {
+        endpoint.api_base = endpoint.api_base.replace("{port}", port);
+    }
+    let call = Call {
+        endpoint,
+        env,
+        timeout_seconds: case.timeout_seconds,
     };
+    std::fs::write(directory.join("call.json"), serde_json::to_vec(&call)?)?;
 
-    let limit = Duration::from_secs_f64(case.timeout_seconds) + CHAIN_GRACE;
-    let result = tokio::time::timeout(limit, probe(&host, &endpoint, case.timeout_seconds)).await;
+    let mut child = spawn_child(&directory, port.as_deref())?;
+    let limit = chain_limit(case.timeout_seconds);
+    let answer = written(
+        &directory.join("answer.json"),
+        &mut child,
+        limit + PROCESS_START,
+    )
+    .await;
 
     let servers = usize::from(server.is_some());
     if let Some(mut server) = server {
@@ -436,10 +548,33 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
     }
     let pids = lines(directory.join("pids"))?;
     let left = end_fakes(&pids).await?;
+    drop(child.stdin.take());
+    let ended = tokio::time::timeout(PROCESS_EXIT, child.wait()).await;
+    let Answer { result, delays } = answer
+        .and_then(|text| Ok(serde_json::from_str(&text)?))
+        .with_context(|| {
+            let output = std::fs::read_to_string(directory.join("child.out"));
+            format!("the child did not answer: {}", output.unwrap_or_default())
+        })?;
+    ensure!(
+        ended.context("the child did not end")??.success(),
+        "the child failed after its answer"
+    );
 
     let mut differences = Vec::new();
     match result {
-        Ok(actual) => {
+        Some(result) => {
+            let actual = result.map_err(ProbeError).map(
+                |(probed_model, input_modalities, probed_json, probed_tools, diagnostics)| {
+                    ProbeOutcome {
+                        probed_model,
+                        input_modalities,
+                        probed_json,
+                        probed_tools,
+                        diagnostics,
+                    }
+                },
+            );
             let colors = lines(directory.join("colors"))?;
             differences.extend(outcome_differences(
                 &case.expected.outcome,
@@ -452,12 +587,13 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
                 Ok(outcome) => format!("{outcome:?}"),
                 Err(ProbeError(text)) => text.clone(),
             };
-            let key = api_key.as_deref().filter(|key| !key.is_empty());
+            let key = case.endpoint.api_key.as_deref();
+            let key = key.filter(|key| !key.is_empty());
             if key.is_some_and(|key| shown.contains(key)) {
                 differences.push("the outcome shows the API key".to_owned());
             }
         }
-        Err(_) => differences.push(format!("the chain was still running after {limit:?}")),
+        None => differences.push(format!("the chain was still running after {limit:?}")),
     }
     let log = lines(directory.join("log.jsonl"))?
         .iter()
@@ -483,7 +619,6 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
         let expected = expected_log.get(index).copied();
         value_difference(expected, log.get(index), &format!("log entry {index}"))
     }));
-    let delays = delays.lock().expect("no sleep panicked").clone();
     if delays != case.expected.delays {
         differences.push(format!(
             "delays are {delays:?}, not {:?}",
@@ -508,6 +643,9 @@ async fn case_differences(corpus: &Corpus, case: &Case, python: &str) -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn corpus_wire_logs_equal_python() -> Result<()> {
+    if let Some(directory) = std::env::var_os(CHILD_CASE) {
+        return answer_call(Path::new(&directory)).await;
+    }
     let corpus = corpus()?;
     let python = python()?;
     ensure!(!corpus.cases.is_empty(), "the corpus holds no case");

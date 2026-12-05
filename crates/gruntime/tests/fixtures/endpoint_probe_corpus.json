@@ -8051,6 +8051,126 @@
   {
    "codex_installed": true,
    "endpoint": {
+    "api_base": "http://endpoint.invalid/v1",
+    "api_key": "synthetic-probe-key",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": true,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     27,
+     28,
+     29,
+     30
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true
+    }
+   },
+   "name": "openai-compatible_environment_proxy",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
     "api_key": "synthetic-probe-key",
     "model": "synthetic-chat",
@@ -8062,7 +8182,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      21,
@@ -8193,7 +8313,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      21,
@@ -8331,7 +8451,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      21,
@@ -8458,7 +8578,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      22
@@ -8560,7 +8680,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      22
@@ -8669,7 +8789,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      22
@@ -8767,7 +8887,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      22
@@ -8874,7 +8994,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      22
@@ -8981,7 +9101,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      22
@@ -9087,7 +9207,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19
     ],
     "outcome": {
@@ -9134,7 +9254,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19
     ],
     "outcome": {
@@ -9183,7 +9303,7 @@
    "expected": {
     "delays": [],
     "log": [
-     28,
+     32,
      23,
      24,
      25,
@@ -9303,6 +9423,137 @@
   {
    "codex_installed": true,
    "endpoint": {
+    "api_base": "http://endpoint.invalid/v1",
+    "api_key": "synthetic-probe-key",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "vllm",
+    "tool_chat": true,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     33,
+     27,
+     28,
+     29,
+     30
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": true
+    }
+   },
+   "name": "vllm_environment_proxy",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "data": [
+        {
+         "id": "synthetic-chat"
+        }
+       ],
+       "object": "list"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+           {
+            "function": {
+             "arguments": "{}",
+             "name": "gobby_probe_tool"
+            },
+            "id": "call-1",
+            "type": "function"
+           }
+          ]
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ]
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
     "api_base": "http://127.0.0.1:{port}/v1",
     "api_key": "synthetic-probe-key",
     "model": "synthetic-chat",
@@ -9314,9 +9565,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -9407,9 +9658,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -9506,9 +9757,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -9593,9 +9844,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [],
@@ -9681,9 +9932,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -9776,9 +10027,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -9859,9 +10110,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -9952,9 +10203,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -10045,9 +10296,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [
@@ -10137,7 +10388,7 @@
    "expected": {
     "delays": [],
     "log": [
-     29
+     34
     ],
     "outcome": {
      "error": "Chat-completions endpoint authentication failed; verify the configured secret"
@@ -10173,7 +10424,7 @@
    "expected": {
     "delays": [],
     "log": [
-     29
+     34
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: Client error '400 Bad Request' for url 'http://127.0.0.1:{port}/api/v1/chat'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400"
@@ -10209,9 +10460,9 @@
    "expected": {
     "delays": [],
     "log": [
-     32,
-     33,
-     34
+     37,
+     38,
+     39
     ],
     "outcome": {
      "diagnostics": [
@@ -10291,6 +10542,99 @@
   {
    "codex_installed": true,
    "endpoint": {
+    "api_base": "http://endpoint.invalid/v1",
+    "api_key": "synthetic-probe-key",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "lmstudio",
+    "tool_chat": true,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     40,
+     41,
+     42
+    ],
+    "outcome": {
+     "diagnostics": [
+      [
+       "tools",
+       "Endpoint adapter has no client for tool probing"
+      ]
+     ],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": false
+    }
+   },
+   "name": "lmstudio_environment_proxy",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "output": [
+        {
+         "content": "blue green red",
+         "type": "reasoning"
+        },
+        {
+         "content": "GOBBY_K3_TEXT_OK.",
+         "type": "message"
+        }
+       ],
+       "stats": {
+        "input_tokens": 1
+       }
+      }
+     },
+     {
+      "json": {
+       "output": [
+        {
+         "content": "blue green red",
+         "type": "reasoning"
+        },
+        {
+         "content": "{\"ok\": true}",
+         "type": "message"
+        }
+       ],
+       "stats": {
+        "input_tokens": 1
+       }
+      }
+     },
+     {
+      "json": {
+       "output": [
+        {
+         "content": "blue green red",
+         "type": "reasoning"
+        },
+        {
+         "content": "{color}",
+         "type": "message"
+        }
+       ],
+       "stats": {
+        "input_tokens": 1
+       }
+      }
+     }
+    ]
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
     "api_base": "http://127.0.0.1:{port}",
     "api_key": "synthetic-probe-key",
     "model": "synthetic-chat",
@@ -10302,9 +10646,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10371,9 +10715,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10446,9 +10790,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10517,9 +10861,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [],
@@ -10581,9 +10925,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10652,9 +10996,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10719,9 +11063,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10788,9 +11132,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10857,9 +11201,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -10925,7 +11269,7 @@
    "expected": {
     "delays": [],
     "log": [
-     35
+     43
     ],
     "outcome": {
      "error": "Chat-completions endpoint authentication failed; verify the configured secret"
@@ -10961,7 +11305,7 @@
    "expected": {
     "delays": [],
     "log": [
-     35
+     43
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: Client error '400 Bad Request' for url 'http://127.0.0.1:{port}/api/chat'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400"
@@ -10997,9 +11341,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [
@@ -11018,6 +11362,75 @@
     }
    },
    "name": "ollama_keyless",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "GOBBY_K3_TEXT_OK.",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{\"ok\": true}",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{color}",
+        "role": "assistant"
+       }
+      }
+     }
+    ]
+   },
+   "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "http://endpoint.invalid",
+    "api_key": "synthetic-probe-key",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": true,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     46,
+     47,
+     48
+    ],
+    "outcome": {
+     "diagnostics": [
+      [
+       "tools",
+       "Endpoint adapter has no client for tool probing"
+      ]
+     ],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": false
+    }
+   },
+   "name": "ollama_environment_proxy",
    "scenario": {
     "codex": [],
     "http": [
@@ -11288,7 +11701,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      21,
@@ -11414,7 +11827,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
+     31,
      19,
      20,
      21,
@@ -11532,9 +11945,9 @@
    "expected": {
     "delays": [],
     "log": [
-     38,
-     39,
-     40
+     49,
+     50,
+     51
     ],
     "outcome": {
      "diagnostics": [],
@@ -12475,7 +12888,7 @@
     "delays": [],
     "log": [
      19,
-     41,
+     52,
      20,
      22
     ],
@@ -12809,7 +13222,7 @@
    "expected": {
     "delays": [],
     "log": [
-     29
+     34
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: LM Studio returned a non-object response"
@@ -12842,9 +13255,9 @@
    "expected": {
     "delays": [],
     "log": [
-     29,
-     30,
-     31
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [],
@@ -12918,7 +13331,7 @@
    "expected": {
     "delays": [],
     "log": [
-     29
+     34
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: Redirect response '307 Temporary Redirect' for url 'http://127.0.0.1:{port}/api/v1/chat'\nRedirect location: '/moved'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/307"
@@ -12954,10 +13367,10 @@
      1.0
     ],
     "log": [
-     29,
-     29,
-     30,
-     31
+     34,
+     34,
+     35,
+     36
     ],
     "outcome": {
      "diagnostics": [],
@@ -13057,9 +13470,9 @@
      1.0
     ],
     "log": [
-     29,
-     29,
-     29
+     34,
+     34,
+     34
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: Server error '503 Service Unavailable' for url 'http://127.0.0.1:{port}/api/v1/chat'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503"
@@ -13111,7 +13524,7 @@
    "expected": {
     "delays": [],
     "log": [
-     35
+     43
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: Ollama returned a non-object response"
@@ -13144,9 +13557,9 @@
    "expected": {
     "delays": [],
     "log": [
-     35,
-     36,
-     37
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [],
@@ -13204,7 +13617,7 @@
    "expected": {
     "delays": [],
     "log": [
-     35
+     43
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: Redirect response '307 Temporary Redirect' for url 'http://127.0.0.1:{port}/api/chat'\nRedirect location: '/moved'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/307"
@@ -13240,10 +13653,10 @@
      1.0
     ],
     "log": [
-     35,
-     35,
-     36,
-     37
+     43,
+     43,
+     44,
+     45
     ],
     "outcome": {
      "diagnostics": [],
@@ -13319,9 +13732,9 @@
      1.0
     ],
     "log": [
-     35,
-     35,
-     35
+     43,
+     43,
+     43
     ],
     "outcome": {
      "error": "Chat-completions endpoint activation failed: Server error '503 Service Unavailable' for url 'http://127.0.0.1:{port}/api/chat'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503"
@@ -13373,10 +13786,10 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
-     42,
-     43,
-     44
+     31,
+     53,
+     54,
+     55
     ],
     "outcome": {
      "diagnostics": [],
@@ -13475,7 +13888,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "model: auto requires exactly one served vLLM model; found 0: (none)"
@@ -13509,7 +13922,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "model: auto requires exactly one served vLLM model; found 2: served-a, served-b"
@@ -13550,7 +13963,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "vLLM endpoint at http://127.0.0.1:{port}/v1 does not serve model \"it's absent\". Served models: served-a, served-b"
@@ -13591,7 +14004,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "vLLM endpoint at http://127.0.0.1:{port}/v1 does not serve model 'served-a'. Served models: (none)"
@@ -13624,10 +14037,10 @@
    "expected": {
     "delays": [],
     "log": [
-     27,
-     45,
-     46,
-     47
+     31,
+     56,
+     57,
+     58
     ],
     "outcome": {
      "diagnostics": [],
@@ -13734,10 +14147,10 @@
    "expected": {
     "delays": [],
     "log": [
-     48,
-     38,
-     39,
-     40
+     59,
+     49,
+     50,
+     51
     ],
     "outcome": {
      "diagnostics": [],
@@ -13836,7 +14249,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "Local vllm endpoint returned error: 401"
@@ -13872,7 +14285,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "Local vllm endpoint returned error: 503"
@@ -13908,7 +14321,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "Local vllm endpoint returned error: 307"
@@ -13942,7 +14355,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "vLLM endpoint at http://127.0.0.1:{port}/v1 returned invalid model catalog JSON"
@@ -13973,7 +14386,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": {
@@ -14006,7 +14419,7 @@
    "expected": {
     "delays": [],
     "log": [
-     27
+     31
     ],
     "outcome": {
      "error": "Timed out waiting for the vllm endpoint at http://127.0.0.1:{port}/v1 to answer GET http://127.0.0.1:{port}/v1/models."
@@ -14478,7 +14891,7 @@
        "type": "text"
       },
       {
-       "path": "<probe image>",
+       "path": "<probe image as file>",
        "type": "localImage"
       }
      ],
@@ -14741,7 +15154,7 @@
        "content": [
         {
          "image_url": {
-          "url": "<probe image>"
+          "url": "<probe image as data URL>"
          },
          "type": "image_url"
         },
@@ -14855,7 +15268,7 @@
        "content": [
         {
          "image_url": {
-          "url": "<probe image>"
+          "url": "<probe image as data URL>"
          },
          "type": "image_url"
         },
@@ -14876,6 +15289,120 @@
   {
    "http": {
     "authorization": "Bearer synthetic-probe-key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with exactly GOBBY_K3_TEXT_OK.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat"
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a helpful assistant. Respond with valid JSON.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with JSON {\"ok\": true} and nothing else.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "response_format": {
+      "type": "json_object"
+     }
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "Call gobby_probe_tool now.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "tool_choice": {
+      "function": {
+       "name": "gobby_probe_tool"
+      },
+      "type": "function"
+     },
+     "tools": [
+      {
+       "function": {
+        "description": "Report that the tool-call probe succeeded.",
+        "name": "gobby_probe_tool",
+        "parameters": {
+         "additionalProperties": false,
+         "properties": {},
+         "type": "object"
+        }
+       },
+       "type": "function"
+      }
+     ]
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
+    "body": {
+     "max_tokens": 64,
+     "messages": [
+      {
+       "content": "You are a vision assistant.",
+       "role": "system"
+      },
+      {
+       "content": [
+        {
+         "image_url": {
+          "url": "<probe image as data URL>"
+         },
+         "type": "image_url"
+        },
+        {
+         "text": "The attached image is a single solid color. Reply with exactly one word naming that color: red, green, or blue.",
+         "type": "text"
+        }
+       ],
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat"
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/v1/chat/completions"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
     "body": null,
     "method": "GET",
     "path": "/v1/models"
@@ -14887,6 +15414,14 @@
     "body": null,
     "method": "GET",
     "path": "/v1/models"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
+    "body": null,
+    "method": "GET",
+    "path": "http://endpoint.invalid/v1/models"
    }
   },
   {
@@ -14925,7 +15460,7 @@
     "body": {
      "input": [
       {
-       "data_url": "<probe image>",
+       "data_url": "<probe image as data URL>",
        "type": "image"
       },
       {
@@ -14979,7 +15514,7 @@
     "body": {
      "input": [
       {
-       "data_url": "<probe image>",
+       "data_url": "<probe image as data URL>",
        "type": "image"
       },
       {
@@ -14995,6 +15530,60 @@
     },
     "method": "POST",
     "path": "/api/v1/chat"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
+    "body": {
+     "input": "Reply with exactly GOBBY_K3_TEXT_OK.",
+     "max_output_tokens": 64,
+     "model": "synthetic-chat",
+     "store": false,
+     "stream": false,
+     "system_prompt": "You are a helpful assistant."
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/api/v1/chat"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
+    "body": {
+     "input": "Reply with JSON {\"ok\": true} and nothing else.",
+     "max_output_tokens": 64,
+     "model": "synthetic-chat",
+     "store": false,
+     "stream": false,
+     "system_prompt": "You are a helpful assistant. Respond with valid JSON."
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/api/v1/chat"
+   }
+  },
+  {
+   "http": {
+    "authorization": "Bearer synthetic-probe-key",
+    "body": {
+     "input": [
+      {
+       "data_url": "<probe image as data URL>",
+       "type": "image"
+      },
+      {
+       "content": "The attached image is a single solid color. Reply with exactly one word naming that color: red, green, or blue.",
+       "type": "message"
+      }
+     ],
+     "max_output_tokens": 64,
+     "model": "synthetic-chat",
+     "store": false,
+     "stream": false,
+     "system_prompt": "You are a vision assistant."
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/api/v1/chat"
    }
   },
   {
@@ -15061,7 +15650,7 @@
       {
        "content": "The attached image is a single solid color. Reply with exactly one word naming that color: red, green, or blue.",
        "images": [
-        "<probe image>"
+        "<probe image as base64>"
        ],
        "role": "user"
       }
@@ -15074,6 +15663,85 @@
     },
     "method": "POST",
     "path": "/api/chat"
+   }
+  },
+  {
+   "http": {
+    "authorization": null,
+    "body": {
+     "keep_alive": -1,
+     "messages": [
+      {
+       "content": "You are a helpful assistant.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with exactly GOBBY_K3_TEXT_OK.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "options": {
+      "num_predict": 64
+     },
+     "stream": false
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/api/chat"
+   }
+  },
+  {
+   "http": {
+    "authorization": null,
+    "body": {
+     "format": "json",
+     "keep_alive": -1,
+     "messages": [
+      {
+       "content": "You are a helpful assistant. Respond with valid JSON.",
+       "role": "system"
+      },
+      {
+       "content": "Reply with JSON {\"ok\": true} and nothing else.",
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "options": {
+      "num_predict": 64
+     },
+     "stream": false
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/api/chat"
+   }
+  },
+  {
+   "http": {
+    "authorization": null,
+    "body": {
+     "keep_alive": -1,
+     "messages": [
+      {
+       "content": "You are a vision assistant.",
+       "role": "system"
+      },
+      {
+       "content": "The attached image is a single solid color. Reply with exactly one word naming that color: red, green, or blue.",
+       "images": [
+        "<probe image as base64>"
+       ],
+       "role": "user"
+      }
+     ],
+     "model": "synthetic-chat",
+     "options": {
+      "num_predict": 64
+     },
+     "stream": false
+    },
+    "method": "POST",
+    "path": "http://endpoint.invalid/api/chat"
    }
   },
   {
@@ -15135,7 +15803,7 @@
        "content": [
         {
          "image_url": {
-          "url": "<probe image>"
+          "url": "<probe image as data URL>"
          },
          "type": "image_url"
         },
@@ -15233,7 +15901,7 @@
        "content": [
         {
          "image_url": {
-          "url": "<probe image>"
+          "url": "<probe image as data URL>"
          },
          "type": "image_url"
         },
@@ -15310,7 +15978,7 @@
        "content": [
         {
          "image_url": {
-          "url": "<probe image>"
+          "url": "<probe image as data URL>"
          },
          "type": "image_url"
         },

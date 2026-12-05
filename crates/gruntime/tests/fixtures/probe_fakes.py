@@ -30,9 +30,12 @@ answered, or ``none`` without a valid one, and ``{other_color}`` another probe c
 ``<case dir>/log.jsonl`` gets one line per ``codex`` process, JSON-RPC line and HTTP
 request. It holds no path, port or pid: ``--output-last-message`` is reduced to its file
 name, ``CODEX_HOME`` is relative to ``<case dir>/home``, and a probe image becomes
-``<probe image>``, or ``<invalid image>`` when it is not a 64x64 8-bit RGB PNG of one probe
-colour whose rows use filter 0. Pids go to ``<case dir>/pids`` and colours to
-``<case dir>/colors``.
+``<probe image as FORM>``, or ``<invalid image as FORM>`` when it is not a 64x64 8-bit RGB PNG
+of one probe colour whose rows use filter 0. FORM is how the client sent it: ``data URL``,
+``base64`` or ``file``. Pids go to ``<case dir>/pids`` and colours to ``<case dir>/colors``.
+
+A request that comes through a proxy has its whole URL as ``path``, so the log shows whether
+the client used the proxy that its environment names.
 """
 
 from __future__ import annotations
@@ -112,18 +115,23 @@ def _png_color(data: bytes) -> str | None:
     return None
 
 
-def _image_bytes(text: str) -> bytes | None:
-    """Return the bytes of a string that carries a PNG, or None for any other string."""
+def _image(text: str) -> tuple[str, bytes] | None:
+    """Return the form and bytes of a string that carries a PNG, or None for any other string."""
+    if text.startswith(_DATA_URL):
+        form, encoded = "data URL", text[len(_DATA_URL) :]
+    elif text.startswith("iVBORw0KGgo"):
+        form, encoded = "base64", text
+    elif text.startswith("/") and text.endswith(".png"):
+        form, encoded = "file", ""
+    else:
+        return None
     try:
-        if text.startswith(_DATA_URL):
-            return base64.b64decode(text[len(_DATA_URL) :], validate=True)
-        if text.startswith("iVBORw0KGgo"):
-            return base64.b64decode(text, validate=True)
-        if text.startswith("/") and text.endswith(".png"):
-            return Path(text).read_bytes()
+        data = (
+            Path(text).read_bytes() if form == "file" else base64.b64decode(encoded, validate=True)
+        )
     except (OSError, ValueError):
-        return b""
-    return None
+        data = b""
+    return form, data
 
 
 def _shown(value: Any, colors: list[str]) -> Any:
@@ -132,14 +140,15 @@ def _shown(value: Any, colors: list[str]) -> Any:
         return {key: _shown(item, colors) for key, item in value.items()}
     if isinstance(value, list):
         return [_shown(item, colors) for item in value]
-    data = _image_bytes(value) if isinstance(value, str) else None
-    if data is None:
+    image = _image(value) if isinstance(value, str) else None
+    if image is None:
         return value
+    form, data = image
     color = _png_color(data)
     if color is None:
-        return "<invalid image>"
+        return f"<invalid image as {form}>"
     colors.append(color)
-    return "<probe image>"
+    return f"<probe image as {form}>"
 
 
 def _filled(value: Any, color: str) -> Any:

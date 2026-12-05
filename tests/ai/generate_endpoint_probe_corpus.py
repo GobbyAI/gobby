@@ -18,6 +18,10 @@ says. In an outcome the fake endpoint's port is written ``{port}``, the probe im
 them in from ``port`` and ``colors`` in the case directory. ``api_base`` carries ``{port}``
 too.
 
+The environment of a chat case names the fake endpoint as its HTTP proxy and exempts
+127.0.0.1. The ``environment_proxy`` cases have a base that only the proxy can answer; in
+every other case a proxied request would show in the log.
+
 The chains repeat most of their requests, so ``log_entries`` holds each distinct entry once
 and a case's ``log`` lists their indexes; ``expected_log`` resolves them. ``base_env`` is the
 part of the environment that every case shares and that holds no path.
@@ -733,6 +737,12 @@ def _each_protocol_cases() -> Iterator[Case]:
             library_text={"error": f"{_FATAL_PREFIX}{_SDK_PREFIX}"} if sdk else {},
         )
         yield _chat(protocol, "keyless", endpoint=_chat_endpoint(protocol, api_key=None))
+        proxied = _CHAT_BASES[protocol].replace("127.0.0.1:{port}", "endpoint.invalid")
+        yield _chat(
+            protocol,
+            "environment_proxy",
+            endpoint=_chat_endpoint(protocol, api_base=proxied),
+        )
     for protocol in ("openai-compatible", "vllm"):
         yield _chat(
             protocol,
@@ -1177,6 +1187,7 @@ async def record_case(case: Case, case_dir: Path) -> Json:
                 result, delays = await _run_chain(case, port, case_dir / "home")
             else:
                 with _fake_endpoint(case_dir) as port:
+                    os.environ["HTTP_PROXY"] = f"http://127.0.0.1:{port}"
                     result, delays = await _run_chain(case, port, case_dir / "home")
     finally:
         processes = _end_fakes(case_dir)
