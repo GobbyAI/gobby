@@ -3,6 +3,7 @@
   "cases": [
     "health_ok.json",
     "health_backend_down.json",
+    "cron_list_missing_auth.json",
     "terminal_backend_down.json",
     "config_schema.json",
     "config_values.json",
@@ -24,6 +25,10 @@
     "runtime_signed_backend_down.json"
   ],
   "families": {
+    "cron": {
+      "parity": "native",
+      "origin": "python"
+    },
     "admin_lifecycle": {
       "parity": "native",
       "origin": "python"
