@@ -33,6 +33,16 @@ fn collect_effects() -> (StatusSink, Arc<Mutex<Vec<StatusEffects>>>) {
     (sink, effects)
 }
 
+fn assert_session_updated(effects: &Mutex<Vec<StatusEffects>>, session_id: Uuid) {
+    let mut effects = effects.lock().expect("hook effects");
+    assert_eq!(effects.len(), 1);
+    let effect = effects.pop().expect("session update effect");
+    assert_eq!(effect.session_id, session_id);
+    assert_eq!(effect.project_id, PROJECT);
+    assert_eq!(effect.event, "session_updated");
+    assert!(effect.transition.is_none());
+}
+
 async fn variables(pool: &Pool, id: Uuid) -> Result<Value> {
     Ok(pool
         .transaction(None, async |tx| -> Result<_, TransactionError> {
@@ -263,8 +273,10 @@ fn hook_mutation_counters_match_storage() -> Result<()> {
             Ok(())
         })
         .await?;
-        let (sink, _) = collect_effects();
+        let (sink, effects) = collect_effects();
+        let (summary_sink, summary_effects) = collect_effects();
         let rows = HookRows::new(&pool, &sink, None);
+        let summaries = HookRows::new(&pool, &summary_sink, None);
         let (patched, summarized) = tokio::try_join!(
             rows.update(
                 SESSION,
@@ -274,7 +286,7 @@ fn hook_mutation_counters_match_storage() -> Result<()> {
                     ..HookSessionPatch::default()
                 }
             ),
-            rows.update_summary(
+            summaries.update_summary(
                 SESSION,
                 Some("/isolated/summary.md"),
                 Some("Recorded summary")
@@ -282,6 +294,8 @@ fn hook_mutation_counters_match_storage() -> Result<()> {
         )?;
         assert!(patched.is_some());
         assert!(summarized.is_some());
+        assert_session_updated(&effects, SESSION);
+        assert_session_updated(&summary_effects, SESSION);
         assert!(rows.reset_transcript_processed(SESSION).await?.is_some());
         assert!(rows.mark_had_edits(SESSION).await?.is_some());
         assert!(
@@ -330,6 +344,7 @@ fn hook_mutation_counters_match_storage() -> Result<()> {
             .await?
         );
         let row = rows.get(SESSION).await?.expect("persisted counter row");
+        assert!(effects.lock().expect("hook effects").is_empty());
         assert_eq!(
             row.transcript_path.as_deref(),
             Some("/isolated/rollout.jsonl")
@@ -450,6 +465,104 @@ fn contested_expiry_and_revival_match_storage() -> Result<()> {
             .filter_map(|effect| effect.transition.as_ref().map(|item| item.status.clone()))
             .collect::<Vec<_>>();
         assert_eq!(transitions, ["paused", "expired", "active", "idle"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn hook_revival_refuses_other_owners_and_revives_before_handoff() -> Result<()> {
+    with_session("expired", async |pool| {
+        let pid = std::process::id();
+        let process = gobby_core::process_identity::process_birth_identity(pid)
+            .expect("the running test process has a birth timestamp");
+        let terminal = Uuid::new_v4();
+        let holder = Uuid::new_v4();
+        let context = json!({
+            "gobby_terminal_id": terminal,
+            "parent_pid": pid,
+            "parent_create_time": process.created_at,
+        });
+        let client = pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+                &[&SESSION, &context],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO sessions
+                (id, external_id, machine_id, source, project_id, seq_num,
+                 status, session_type, terminal_context, parent_session_id)
+             VALUES ($1, 'live-cli-holder', $2, 'codex', $3, 10, 'active', 'terminal', $4, NULL)",
+                &[&holder, &MACHINE, &PROJECT, &context],
+            )
+            .await?;
+
+        let (sink, effects) = collect_effects();
+        let binding = FixtureTerminal::default();
+        let rows = HookRows::new(&pool, &sink, Some(&binding));
+        let refused = rows
+            .revive_expired_terminal_session(SESSION, None)
+            .await?
+            .expect("expired row with a live CLI holder");
+        assert_eq!(refused.status.as_deref(), Some("expired"));
+        assert!(binding.0.lock().expect("terminal calls").is_empty());
+        assert!(effects.lock().expect("hook effects").is_empty());
+
+        client
+            .execute("DELETE FROM sessions WHERE id = $1", &[&holder])
+            .await?;
+        client
+            .execute(
+                "UPDATE session_variables
+             SET variables = jsonb_set(variables, '{fresh_session_retired}', 'true')
+             WHERE session_id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let refused = rows
+            .revive_expired_terminal_session(SESSION, None)
+            .await?
+            .expect("retired row");
+        assert_eq!(refused.status.as_deref(), Some("expired"));
+        assert!(binding.0.lock().expect("terminal calls").is_empty());
+        assert!(effects.lock().expect("hook effects").is_empty());
+
+        client
+            .execute(
+                "UPDATE session_variables SET variables = variables - 'fresh_session_retired'
+             WHERE session_id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        drop(client);
+        assert!(
+            rows.update_session_status(SESSION, "awaiting_handoff", false)
+                .await?
+        );
+        let row = rows.get(SESSION).await?.expect("revived handoff row");
+        assert_eq!(row.status.as_deref(), Some("awaiting_handoff"));
+        assert_eq!(variables(&pool, SESSION).await?, json!({"keep": true}));
+        assert_eq!(
+            *binding.0.lock().expect("terminal calls"),
+            [(terminal.to_string(), SESSION, PROJECT)]
+        );
+        let observed = effects.lock().expect("hook effects");
+        assert_eq!(observed.len(), 2);
+        for (effect, status) in observed.iter().zip(["active", "awaiting_handoff"]) {
+            assert_eq!(effect.session_id, SESSION);
+            assert_eq!(effect.project_id, PROJECT);
+            assert_eq!(effect.event, "session_updated");
+            assert_eq!(
+                effect
+                    .transition
+                    .as_ref()
+                    .expect("status transition")
+                    .status,
+                status
+            );
+        }
         Ok(())
     })
 }
@@ -618,6 +731,7 @@ fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
             .backfill_terminal_context(fixture.successor, backfill.as_object(), Some(&current))
             .await?
             .expect("backfilled row");
+        assert_session_updated(&effects, fixture.successor);
         let terminal = Uuid::new_v4();
         assert_eq!(
             backfilled.terminal_context.as_ref().expect("context")["keep"],
@@ -632,6 +746,7 @@ fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
             .settle_terminal_context(fixture.successor, settled, "attach_state", "pending")
             .await?
             .expect("pending settlement");
+        assert_session_updated(&effects, fixture.successor);
         assert_eq!(
             won.terminal_context.expect("settled context")["gobby_terminal_id"],
             terminal.to_string()
@@ -641,10 +756,12 @@ fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
                 .await?
                 .is_none()
         );
+        assert!(effects.lock().expect("hook effects").is_empty());
         let cleared = rows
             .clear_gobby_terminal_id(fixture.successor)
             .await?
             .expect("cleared row");
+        assert_session_updated(&effects, fixture.successor);
         let context = cleared.terminal_context.expect("preserved process");
         assert!(context.get("gobby_terminal_id").is_none());
         assert_eq!(context["parent_pid"], 410);

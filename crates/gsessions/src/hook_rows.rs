@@ -55,7 +55,7 @@ pub struct HookSessionPatch<'a> {
     pub external_id: Option<&'a str>,
     pub transcript_path: Option<Option<&'a str>>,
     pub status: Option<&'a str>,
-    pub model: Option<Option<&'a str>>,
+    pub model: Option<&'a str>,
     pub reasoning_effort: Option<Option<&'a str>>,
 }
 
@@ -189,6 +189,7 @@ impl<'a> HookRows<'a> {
         Err(unavailable())
     }
 
+    /// Update the supplied summary fields. `None` leaves the corresponding field unchanged.
     pub async fn update_summary(
         &self,
         _session_id: Uuid,
