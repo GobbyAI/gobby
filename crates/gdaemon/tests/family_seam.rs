@@ -729,7 +729,11 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 6, "one family per line in FAMILIES");
+    assert_eq!(
+        entries.len(),
+        FAMILIES.len(),
+        "one family per line in FAMILIES"
+    );
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -779,7 +783,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["health", "projects", "ws_native"]);
+    assert_eq!(scoped, ["cron", "health", "projects", "ws_native"]);
 }
 
 #[test]

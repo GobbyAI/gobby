@@ -70,6 +70,9 @@ mod cli_contract;
 #[path = "compare.rs"]
 mod compare;
 
+#[path = "cron_browser.rs"]
+mod cron_browser;
+
 #[allow(dead_code)]
 #[path = "../../gcron/tests/support/mod.rs"]
 mod cron_fixture;

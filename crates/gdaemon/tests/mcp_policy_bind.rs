@@ -36,6 +36,7 @@ use gobby_daemon::mcp::surface::GatewayMount;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
+use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
     CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Gap, Probe, SESSION, api_key_owner, auth,
     json_response, send, stub_backend,
@@ -58,6 +59,8 @@ struct Effects {
 
 struct Family(Arc<Effects>);
 
+fixture_args!(EchoArgs { "input" });
+
 impl ToolFamily for Family {
     fn server(&self) -> ToolServer {
         let effects = Arc::clone(&self.0);
@@ -67,7 +70,7 @@ impl ToolFamily for Family {
             vec![ToolDefinition::new(
                 TOOL,
                 "Fixture echo",
-                move |context: ToolContext, arguments: Value| {
+                move |context: ToolContext, EchoArgs(arguments)| {
                     effects.dispatches.fetch_add(1, Ordering::SeqCst);
                     effects
                         .principals
