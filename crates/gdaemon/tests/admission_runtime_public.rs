@@ -82,7 +82,7 @@ fn vectors() -> Value {
     serde_json::from_str(AGENT_TOKEN_VECTORS).expect("the agent token vectors parse")
 }
 
-fn signing_key() -> [u8; 32] {
+pub(super) fn signing_key() -> [u8; 32] {
     let document = vectors();
     let hex = document["signing_key_hex"]
         .as_str()
