@@ -717,13 +717,23 @@ def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
     command_arguments = (
         r"""(?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*"""
     )
-    for name, command, recursive_flag in (
-        ("synthetic-cache-delete", "rm", "[rR]"),
-        ("synthetic-cache-permissions", "(?:chmod|chown)", "R"),
+    for name, command, short_flag, long_flag in (
+        (
+            "synthetic-cache-delete",
+            "rm",
+            "[rR]",
+            "--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive)",
+        ),
+        (
+            "synthetic-cache-permissions",
+            "(?:chmod|chown)",
+            "R",
+            "--(?:rec|recu|recur|recurs|recursi|recursiv|recursive)",
+        ),
     ):
         pattern = (
             rf"{command_prefix}{command}[ \t]+{command_arguments}"
-            rf"(?:-[A-Za-z]*{recursive_flag}[A-Za-z]*|--recursive)(?=\s|$)"
+            rf"(?:-[A-Za-z]*{short_flag}[A-Za-z]*|{long_flag})(?=\s|$)"
         )
         _insert_rule(
             manager,
