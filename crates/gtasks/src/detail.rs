@@ -322,42 +322,38 @@ async fn brief_card(client: &Client, task: Map<String, Value>) -> Result<Value, 
         Value::Null => json!([]),
         value => value.clone(),
     };
-    let mut card = Map::new();
-    for key in [
-        "ref",
-        "id",
-        "seq_num",
-        "title",
-        "task_type",
-        "category",
-        "priority",
-        "path_cache",
-        "description",
-        "validation_criteria",
-        "parent_task_id",
-        "created_at",
-        "updated_at",
-        "assigned_agent",
-        "implementation_domain",
-    ] {
-        card.insert(key.into(), task[key].clone());
-    }
-    card.insert("labels".into(), list("labels"));
-    card.insert("additional_skills".into(), list("additional_skills"));
-    card.insert("state".into(), state_payload(&task));
-    card.insert(
-        "dependencies".into(),
-        json!({"blocked_by": blocked_summaries, "blocking": blocking_summaries}),
-    );
+    // The key order of `task_summary_payload` (`_formatters.py:145-170`).
+    let mut card = json!({
+        "ref": task["ref"],
+        "id": task["id"],
+        "seq_num": task["seq_num"],
+        "title": task["title"],
+        "task_type": task["task_type"],
+        "category": task["category"],
+        "priority": task["priority"],
+        "path_cache": task["path_cache"],
+        "description": task["description"],
+        "validation_criteria": task["validation_criteria"],
+        "labels": list("labels"),
+        "parent_task_id": task["parent_task_id"],
+        "created_at": task["created_at"],
+        "updated_at": task["updated_at"],
+        "state": state_payload(&task),
+        "dependencies": {"blocked_by": blocked_summaries, "blocking": blocking_summaries},
+        "assigned_agent": task["assigned_agent"],
+        "implementation_domain": task["implementation_domain"],
+        "additional_skills": list("additional_skills"),
+    });
+    // `model_dump(include=...)` keeps the model's field order (`tasks/attestations.py:38-80`).
     const BRIEF_ATTESTATION: [&str; 8] = [
-        "id",
         "kind",
         "result",
         "summary",
+        "reference",
+        "supersedes_id",
+        "id",
         "sequence",
         "session_id",
-        "supersedes_id",
-        "reference",
     ];
     let attestations = attestations(client, &task_id)
         .await?
@@ -370,8 +366,8 @@ async fn brief_card(client: &Client, task: Map<String, Value>) -> Result<Value, 
                 .into()
         })
         .collect::<Vec<Value>>();
-    card.insert("attestations".into(), Value::Array(attestations));
-    Ok(Value::Object(card))
+    card["attestations"] = Value::Array(attestations);
+    Ok(card)
 }
 
 /// `candidate_sent_times` for one task (`storage/tasks/_queries.py:208-241`).
@@ -435,7 +431,7 @@ pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Val
 
 /// `list_attestations` as `model_dump(mode="json")` records in sequence order
 /// (`tasks/attestations.py:73-202`). Bodies are stored `model_dump_json()` output, so each
-/// record is its stored body with absent defaults filled.
+/// record is its stored body with absent defaults filled, in the model's field order.
 async fn attestations(client: &Client, task_id: &str) -> Result<Vec<Value>, ReadError> {
     let rows = client
         .query(
@@ -503,7 +499,32 @@ fn stored_attestation(row: &Row) -> Result<Value, ReadError> {
     ] {
         record.entry(key).or_insert(default);
     }
-    Ok(Value::Object(record))
+    // `model_dump` writes the model's field order (`tasks/attestations.py:38-80`). Each key
+    // moves with its value unchanged; a key the model does not name follows them.
+    let mut ordered = Map::new();
+    for key in [
+        "kind",
+        "result",
+        "summary",
+        "evidence",
+        "reference",
+        "supersedes_id",
+        "idempotency_key",
+        "id",
+        "task_id",
+        "sequence",
+        "session_id",
+        "agent_definition",
+        "agent_definition_hash",
+        "agent_capabilities",
+        "created_at",
+    ] {
+        if let Some(value) = record.remove(key) {
+            ordered.insert(key.to_owned(), value);
+        }
+    }
+    ordered.append(&mut record);
+    Ok(Value::Object(ordered))
 }
 
 /// `_is_canonical_uuid` (`tasks/attestations.py:168-172`).

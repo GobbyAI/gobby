@@ -28,6 +28,7 @@ import gobby
 from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
 from gobby.providers.version_gate import AGY_UNPUBLISHED_REASON, peek_agy_support
 from gobby.runner import main, run_gobby
+from gobby.runner_backend import supervisor_write_token
 from gobby.runner_init import StartRefusal
 from gobby.runtime_grants.lease_view import RuntimeLeaseView
 from gobby.servers._app_lifecycle import create_lifespan
@@ -438,6 +439,63 @@ async def test_run_gobby_passes_config_path_and_verbose(
     # The launch epoch arms the fence and is the one epoch the lease view may bind.
     assert write_fence.armed_epoch() == LAUNCH_EPOCH
     assert leases[0].expected_epoch == LAUNCH_EPOCH
+
+
+async def _token_once_it_is(expected: str | None) -> str | None:
+    """The token when it becomes ``expected``, or whatever it still is at the bound."""
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(REPLY_TIMEOUT_SECONDS):
+            while supervisor_write_token() != expected:
+                await asyncio.sleep(0.01)
+    return supervisor_write_token()
+
+
+@UNIX_MARKED_START
+@pytest.mark.parametrize("gdaemon_dies", [False, True], ids=["worker-ends", "pipe-eof"])
+async def test_a_marked_start_holds_the_pipe_token_and_never_writes_a_stop_marker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gdaemon_dies: bool
+) -> None:
+    """The native WS bind needs gdaemon's token; the channel's end, not the pipe's, stops a worker."""
+    monkeypatch.setattr("gobby.utils.local_token._daemon_bootstrap", None)
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
+    config_path = tmp_path / "bootstrap.yaml"
+    config_path.write_text(
+        f"database_url: postgresql://localhost/gobby\nfiles_home: {tmp_path / 'files'}\n",
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr("gobby.runner_backend._supervisor_fd", read_fd)
+    tokens: list[str | None] = []
+
+    async def serve(_boot: WorkerBoot, **_kwargs: object) -> None:
+        nonlocal write_fd
+        os.write(write_fd, b"start-token\n")
+        tokens.append(await _token_once_it_is("start-token"))
+        if gdaemon_dies:
+            os.close(write_fd)
+            write_fd = -1
+            tokens.append(await _token_once_it_is(None))
+
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", serve)
+    try:
+        with patch("gobby.runner_backend.write_shutdown_intent") as marker:
+            await run_gobby(
+                config_path=config_path,
+                worker=WorkerBoot(
+                    channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+                ),
+            )
+    finally:
+        if write_fd != -1:
+            os.close(write_fd)
+
+    assert tokens == (["start-token", None] if gdaemon_dies else ["start-token"])
+    marker.assert_not_called()
+    # The reader ends with the worker: no token is held and the pipe is closed.
+    assert supervisor_write_token() is None
+    with pytest.raises(OSError):
+        os.fstat(read_fd)
 
 
 async def test_a_marked_start_provisions_break_glass_before_serving(

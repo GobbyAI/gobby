@@ -52,6 +52,7 @@ use crate::mcp_intercept::{
     bearer_key, json_response, send,
 };
 use crate::mcp_rest::{AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home};
+use crate::mcp_rest_cancel::Park;
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 const SERVER: &str = "fixture-compare";
@@ -59,6 +60,8 @@ const KEY: &str = "fixture-compare-key";
 const READ: &str = "read_sample";
 const WRITE: &str = "write_sample";
 const DEFAULT: &str = "default_sample";
+/// A registered read-only tool with no table entry, so it is Proxy.
+const PROXIED: &str = "proxied_sample";
 /// A read-only tool whose answer is the principal it runs under.
 const PRINCIPAL: &str = "principal_sample";
 
@@ -128,6 +131,7 @@ impl ToolFamily for Family {
                 tool(READ).brief("Native description.").read_only(true),
                 tool(WRITE).read_only(false),
                 tool(DEFAULT),
+                tool(PROXIED).read_only(true),
             ]
             .into_iter()
             .chain(self.1.then(|| self.principal()))
@@ -205,12 +209,18 @@ async fn endpoint_call(
         None if request["tool_name"] == PRINCIPAL => ("dict", json!({"principal": "operator"})),
         None => ("dict", json!({"ok": "python answer"})),
     };
+    // Python resolves these two samples, as it resolves a reference or an alias.
+    let (tool, arguments) = match request["arguments"]["sample"].as_str() {
+        Some("short") => (request["tool_name"].clone(), json!({"sample": "resolved"})),
+        Some("elsewhere") => (json!(PROXIED), request["arguments"].clone()),
+        _ => (request["tool_name"].clone(), request["arguments"].clone()),
+    };
     json_response(
         200,
         &json!({
             "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": result_type,
-            "server_name": request["server_name"], "tool_name": request["tool_name"],
-            "arguments": request["arguments"], "effective_session_id": CALLER_SESSION,
+            "server_name": request["server_name"], "tool_name": tool,
+            "arguments": arguments, "effective_session_id": CALLER_SESSION,
             "project_id": CALLER_PROJECT, "result": result,
         }),
     )
@@ -357,6 +367,8 @@ struct Fixture {
     door: FrontDoor,
     home: tempfile::TempDir,
     trace: Arc<Trace>,
+    /// Inside the endpoint's call, before it runs.
+    endpoint: Arc<Park>,
     /// Every schema request the stand-in served, Python's route and the endpoint's, in order.
     schemas: Arc<Trace>,
     /// Every schema lease written, by Rust's store and where Python's route writes its own.
@@ -400,11 +412,19 @@ impl Fixture {
         let python_leases = Arc::clone(&leases);
         let python_list = Arc::new(Mutex::new((200, listed())));
         let server_list = Arc::clone(&python_list);
+        let endpoint_park: Arc<Park> = Arc::default();
+        let park = Arc::clone(&endpoint_park);
         // One stand-in serves the endpoint and Python's own routes; the door relays to it.
         let router = Router::new()
             .route(
                 COMPAT_CALL_PATH,
-                post(move |state, bytes| endpoint_call(state, bytes, tool_result.clone())),
+                post(move |state, bytes| {
+                    let (park, tool_result) = (Arc::clone(&park), tool_result.clone());
+                    async move {
+                        park.pass().await;
+                        endpoint_call(state, bytes, tool_result).await
+                    }
+                }),
             )
             .route(
                 "/api/internal/mcp-compat/tools/context",
@@ -540,6 +560,7 @@ impl Fixture {
             door: FrontDoor::new(state.clone(), routes),
             home,
             trace,
+            endpoint: endpoint_park,
             schemas,
             leases,
             python_list,
@@ -740,6 +761,40 @@ async fn read_compares_the_decided_call_and_completes_the_python_answer_once() {
     assert_eq!(record.outcome, Outcome::Diff);
 }
 
+/// A Compare read whose `/mcp` connection drops while the endpoint runs it still finishes:
+/// Python's answer is completed once and compared with the native read.
+#[tokio::test]
+async fn a_compare_read_outlives_its_dropped_connection() {
+    let fixture = Fixture::new().await;
+    fixture.endpoint.arm();
+    let arguments = json!({"tool_name": READ, "arguments": {"sample": "original"}});
+    tokio::select! {
+        answer = fixture.mcp("call_tool", arguments) => {
+            panic!("the call answered before its connection dropped: {answer}")
+        }
+        () = fixture.endpoint.reached() => {}
+    }
+    fixture.endpoint.open();
+    let mut events = Vec::new();
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        while !["native", "complete"]
+            .iter()
+            .all(|step| events.iter().any(|(event, _)| event == step))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            events.extend(fixture.trace.take());
+        }
+    })
+    .await;
+    let mut steps: Vec<_> = events.iter().map(|(event, _)| *event).collect();
+    steps.sort_unstable();
+    assert_eq!(
+        (finished.is_ok(), steps),
+        (true, vec!["complete", "endpoint", "native", "policy"])
+    );
+    assert_eq!(fixture.wait_for_record().await.outcome, Outcome::Diff);
+}
+
 #[tokio::test]
 async fn compare_mcp_shapes_the_legacy_tool_result_after_completion() {
     let tool_result = json!({
@@ -879,6 +934,36 @@ async fn rest_reads_take_one_admit_and_skip_the_policy_for_an_unmarked_key() {
 #[tokio::test]
 async fn rest_answers_while_the_native_read_is_hanging() {
     assert_eq!(rest_read(true).await, Outcome::NativeError);
+}
+
+/// An unmarked read is compared as Python ran it. One that Python resolved to a tool with no
+/// Compare entry answers Python's result and runs no native read.
+#[tokio::test]
+async fn an_unmarked_read_is_compared_as_the_endpoint_ran_it() {
+    let fixture = Fixture::new().await;
+    for sample in ["elsewhere", "short"] {
+        let call = json!({
+            "server_name": SERVER, "tool_name": READ, "arguments": {"sample": sample},
+        });
+        let (status, answer) = fixture
+            .rest(Method::POST, "/api/mcp/tools/call", Some(call))
+            .await;
+        assert_eq!(status, 200, "{sample}: {answer}");
+        assert!(
+            answer.to_string().contains("python answer"),
+            "{sample}: {answer}"
+        );
+    }
+    fixture.wait_for_record().await;
+    let native: Vec<Value> = fixture
+        .trace
+        .take()
+        .into_iter()
+        .filter(|(name, _)| *name == "native")
+        .map(|(_, read)| read["sample"].clone())
+        .collect();
+    assert_eq!(native, [json!("resolved")]);
+    assert_eq!(fixture.records().len(), 1);
 }
 
 /// One unmarked REST read of the Compare tool through the call entry, then the same call id

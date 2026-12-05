@@ -94,9 +94,11 @@ default, no gateway row is registered and Python's own `/mcp` and REST routes an
 
 The compatibility endpoint reaches the internal registries, external servers through
 `MCPClientManager`, and tools named through the `gobby` proxy namespace. It runs no rule
-pass. Discovery does not call it: on REST and on `/mcp`, listing a server and reading the
-schema of a Proxy or Compare tool still go to Python's own routes. Native entries are laid
-over Python's list, and a Native schema is answered from the registry.
+pass. Discovery of a Proxy tool does not call it: on REST and on `/mcp`, listing a server and
+reading a schema still go to Python's own routes. Discovery of a Compare tool depends on the
+surface. On REST it goes to Python's own routes. On `/mcp` the gateway calls the endpoint's
+`tools/list` and `tools/schema`, and falls back to Python's `/mcp` when that fails. Native
+entries are laid over Python's list, and a Native schema is answered from the registry.
 
 Move tools in steps that preserve the public server name. A move that goes wrong is
 fixed forward. Remove Python registration only after native activation smoke passes.
@@ -122,6 +124,13 @@ A decided Proxy call is a prepared call. The op issues a single-use policy ticke
 the deciding worker process, that binds the decided names, arguments, scope and concrete
 target. The endpoint redeems the ticket, runs no pre-pass step again, and refuses a target
 that was removed or replaced since the decision.
+
+The reply to a decided call must name the decided server and tool and carry every decided
+argument unchanged. It may add `session_id` and `project_id`. On `gobby-agents:spawn_agent`
+and `gobby-agents:evaluate_spawn` it may also fill an absent or falsy `parent_session_id` with
+the effective session. Any other difference answers `DISPATCH_IDENTITY_MISMATCH`. A REST call
+that no policy pass decided has no decided target: Python resolves its server, tool and
+arguments, and the gateway completes the call the reply names.
 
 ### Trust model of the compatibility endpoint
 

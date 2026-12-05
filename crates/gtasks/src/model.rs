@@ -36,12 +36,62 @@ const BRIEF: &[&str] = &[
     "id",
 ];
 
+/// The key order of `Task.to_dict` (`storage/tasks/_models.py:364-411`).
+const FULL: &[&str] = &[
+    "ref",
+    "project_id",
+    "title",
+    "state",
+    "priority",
+    "task_type",
+    "created_at",
+    "updated_at",
+    "description",
+    "parent_task_id",
+    "created_in_session_id",
+    "claimed_by_session_id",
+    "delegated_to_session_id",
+    "delegated_by_session_id",
+    "delegation_reason",
+    "delegated_at",
+    "closed_in_session_id",
+    "closed_commit_sha",
+    "closed_at",
+    "labels",
+    "closed_reason",
+    "review_status",
+    "review_feedback",
+    "category",
+    "validation_criteria",
+    "review_fail_count",
+    "review_epoch",
+    "validation_override_reason",
+    "merge_in_progress",
+    "blocked_by_merge",
+    "commits",
+    "escalated_at",
+    "escalation_reason",
+    "is_escalated",
+    "seq_num",
+    "path_cache",
+    "start_date",
+    "due_date",
+    "assigned_agent",
+    "implementation_domain",
+    "additional_skills",
+    "id",
+];
+
+/// The named fields, in the order of `keys`.
+fn ordered(fields: &Fields, keys: &[&str]) -> Fields {
+    keys.iter()
+        .map(|key| ((*key).to_owned(), fields[*key].clone()))
+        .collect()
+}
+
 pub fn task_projections(row: &Row) -> Result<(Value, Value), Error> {
     let fields = task_fields(row)?;
-    let brief = BRIEF
-        .iter()
-        .map(|key| ((*key).to_owned(), fields[*key].clone()))
-        .collect();
+    let brief = ordered(&fields, BRIEF);
     Ok((Value::Object(fields), Value::Object(brief)))
 }
 
@@ -133,7 +183,7 @@ fn task_fields(row: &Row) -> Result<Fields, Error> {
         default_if_absent::<i32>(row, "review_epoch", json!(1))?,
     );
     fields.insert("state".into(), task_state(row, &fields)?);
-    Ok(fields)
+    Ok(ordered(&fields, FULL))
 }
 
 fn default_if_absent<T: FromSqlOwned + serde::Serialize>(

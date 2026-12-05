@@ -198,12 +198,11 @@ fn task_detail_matches_python() -> Result<()> {
         // Full record: Task.to_dict plus dependency rows, candidate time, receipts and
         // attestations (_crud.py:455-470, storage/tasks/_models.py:364-410).
         let full = get_task(&client, "#3", PROJECT, false).await?;
-        let mut keys: Vec<&str> = full
+        let keys: Vec<&str> = full
             .as_object()
             .map(|map| map.keys().map(String::as_str).collect())
             .unwrap_or_default();
-        keys.sort_unstable();
-        let mut expected = vec![
+        let expected = vec![
             "ref",
             "project_id",
             "title",
@@ -251,7 +250,6 @@ fn task_detail_matches_python() -> Result<()> {
             "receipts",
             "attestations",
         ];
-        expected.sort_unstable();
         assert_eq!(keys, expected);
         assert_eq!(full["ref"], "#3");
         assert_eq!(full["project_id"], PROJECT);
@@ -293,6 +291,86 @@ fn task_detail_matches_python() -> Result<()> {
             task_comments(&client, ROOT, 2, 2).await?,
             json!({"comments": [comment("c3", 3, "third")], "count": 1, "total": 3}),
         );
+        Ok(())
+    })
+}
+
+/// `Task.to_dict` as GET /api/tasks/{id} recorded it, without the route's owner reference:
+/// an agent reads the answer as JSON text, so the key order is part of it.
+#[test]
+fn the_full_task_keeps_pythons_key_order() -> Result<()> {
+    with_database(async |client| {
+        let project = "0d1ba09c-adbb-5592-a7b5-53e7534b6ebc";
+        let case = case!("tasks_http_get_uuid");
+        replay(&client, case, project).await?;
+        let mut body = serde_json::from_str::<Value>(case.1)?["response"]["body"].clone();
+        // The last key, so removing it moves no other key.
+        body.as_object_mut()
+            .map(|map| map.remove("owner_session_ref"));
+        let mut full = get_task(
+            &client,
+            "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e0501",
+            project,
+            false,
+        )
+        .await?;
+        if let Some(map) = full.as_object_mut() {
+            map.retain(|key, _| body.get(key).is_some());
+        }
+        assert_eq!(full, body);
+        assert_eq!(full.to_string(), body.to_string());
+        Ok(())
+    })
+}
+
+const ATTESTED: &str = "c5ea7dd0-e6c4-5a8a-b779-cd2924f6f2f1";
+
+/// Replay the recorded attestation case and return its recorded records. The seed stores
+/// `created_at` as `+00:00`, which Python answers as `Z`; every writer of a body stores `Z`
+/// (docs/port/record.md), so the replay stores what they store.
+async fn attested(client: &Client) -> Result<Value> {
+    seed_machines(client).await?;
+    let (name, json, sql) = case!("tasks_mcp_list_attestations_ok");
+    let sql = sql.replace("'2026-01-01T00:00:00+00:00'", "'2026-01-01T00:00:00Z'");
+    replay(client, (name, json, sql.as_str()), ATTESTED).await?;
+    Ok(recorded(json)["result"]["attestations"].clone())
+}
+
+#[test]
+fn full_attestations_keep_pythons_key_order() -> Result<()> {
+    with_database(async |client| {
+        let expected = attested(&client).await?;
+        let answer = get_task(&client, "#1", ATTESTED, false).await?["attestations"].clone();
+        assert_eq!(answer, expected);
+        assert_eq!(answer.to_string(), expected.to_string());
+        Ok(())
+    })
+}
+
+#[test]
+fn brief_attestations_keep_pythons_key_order() -> Result<()> {
+    with_database(async |client| {
+        let mut expected = attested(&client).await?;
+        // `model_dump(include=...)` keeps the model's field order
+        // (`mcp_proxy/tools/tasks/_formatters.py:189-203`).
+        let brief = [
+            "kind",
+            "result",
+            "summary",
+            "reference",
+            "supersedes_id",
+            "id",
+            "sequence",
+            "session_id",
+        ];
+        for record in expected.as_array_mut().into_iter().flatten() {
+            if let Some(map) = record.as_object_mut() {
+                map.retain(|key, _| brief.contains(&key.as_str()));
+            }
+        }
+        let answer = get_task(&client, "#1", ATTESTED, true).await?["attestations"].clone();
+        assert_eq!(answer, expected);
+        assert_eq!(answer.to_string(), expected.to_string());
         Ok(())
     })
 }
