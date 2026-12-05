@@ -30,8 +30,11 @@ const BOUNDS: &str = "
     SELECT set_config(name, LEAST(5000, NULLIF(setting::bigint, 0))::text, true)
     FROM pg_settings WHERE name IN ('statement_timeout', 'lock_timeout')";
 /// The guard reads plain strings with `standard_conforming_strings` on, so it is pinned.
-const QUERY_ROLE: &str =
-    "SET LOCAL ROLE gobby_query_readonly; SET LOCAL standard_conforming_strings = on";
+/// The value reader takes dates in ISO and bytea in hex, so those are pinned too (ruling
+/// acb4ba35). `DateStyle = ISO` keeps the inherited field order for input.
+const QUERY_ROLE: &str = "SET LOCAL ROLE gobby_query_readonly; \
+     SET LOCAL standard_conforming_strings = on; \
+     SET LOCAL DateStyle = ISO; SET LOCAL bytea_output = hex";
 
 const CREDENTIAL_COLUMNS: &str = "
     SELECT table_name::text, column_name::text FROM information_schema.columns
@@ -121,7 +124,7 @@ async fn run(
     let wrapped = format!("SELECT * FROM (\n{statement}\n) AS readonly_result LIMIT {limit}");
     let (wrapped, params) = bind(&wrapped, params)?;
     // Binding changes the text: `$%s$` becomes `$$1$`, which opens a dollar quote. So the
-    // names are judged again in the text the server reads. Python judges only the first.
+    // names are judged again in the text the server reads.
     if let Some(message) = name_refusal(&wrapped, &[], &catalog) {
         return Err(QueryError::Refused(message));
     }
