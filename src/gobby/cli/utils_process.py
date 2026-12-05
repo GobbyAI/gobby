@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import time
+from pathlib import Path
 from typing import Any
 
 import click
@@ -127,8 +128,43 @@ def wait_for_port_available(port: int, host: str = "localhost", timeout: float =
     return False
 
 
+# A process is checked against its ancestors only this far up, so a cycle cannot loop.
+_HOME_ANCESTOR_LIMIT = 8
+
+
+def _process_home(proc: psutil.Process) -> Path | None:
+    """The Gobby home a process runs under, or ``None`` when it cannot be read.
+
+    Only the ``GOBBY_HOME`` and ``HOME`` values are read. A process with neither, such as a
+    worker's node child, takes its nearest ancestor's home.
+    """
+    current: psutil.Process | None = proc
+    for _ in range(_HOME_ANCESTOR_LIMIT):
+        if current is None:
+            return None
+        try:
+            environ = current.environ()
+        except (psutil.Error, OSError):
+            return None
+        gobby_home = (environ.get("GOBBY_HOME") or "").strip()
+        if gobby_home:
+            return Path(gobby_home).expanduser()
+        user_home = (environ.get("HOME") or "").strip()
+        if user_home:
+            return Path(user_home) / ".gobby"
+        try:
+            current = current.parent()
+        except (psutil.Error, OSError):
+            return None
+    return None
+
+
 def kill_all_gobby_daemons() -> int:
-    """Find and kill all gobby daemon processes."""
+    """Find and kill the daemon processes of the Gobby home being stopped.
+
+    A matched process is stopped when it holds this home's daemon port or runs under this
+    home. A process whose home cannot be read is left running and named by PID.
+    """
     deps = facade()
 
     if is_test_protect_enabled():
@@ -200,8 +236,17 @@ def kill_all_gobby_daemons() -> int:
             if not is_gobby_daemon:
                 is_gobby_daemon = owns_daemon_port and has_gobby_daemon_marker
 
+            if is_gobby_daemon and not owns_daemon_port:
+                # Another home's daemon or test worker is not ours to stop.
+                proc_home = _process_home(proc)
+                if proc_home is None:
+                    click.echo(f"Not stopping gobby process {proc.pid}: its home cannot be read")
+                    continue
+                if os.path.realpath(proc_home) != os.path.realpath(deps.get_gobby_home()):
+                    continue
+
             if is_gobby_daemon:
-                click.echo(f"Found gobby daemon (PID {proc.pid}): {cmdline_str[:100]}")
+                click.echo(f"Found gobby daemon (PID {proc.pid})")
 
                 from gobby.runner_maintenance import write_shutdown_source
                 from gobby.shutdown_intent import ShutdownIntent
