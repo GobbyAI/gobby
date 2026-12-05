@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use axum::Router;
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
+use gobby_core::admission::BrowserScope;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
@@ -11,6 +12,7 @@ use gobby_core::route_family::{BoxFut, ProxiedCheck, RouteFamily};
 use uuid::Uuid;
 
 use crate::admission::ManualAdmission;
+use crate::browser::CronScope;
 use crate::http::{self, Route};
 use crate::output_files::OutputFiles;
 use crate::protection::ProtectedService;
@@ -100,6 +102,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CronFamily {
             && parts.uri.path() == http::PROTECTED_RUNS
             && self.protected().is_some())
             || Route::of(parts).is_some()
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&CronScope)
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {

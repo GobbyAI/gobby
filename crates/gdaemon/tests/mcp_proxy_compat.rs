@@ -58,6 +58,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
+use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
     CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Gap, Probe, SESSION, api_key_owner, auth,
     send, stub_backend,
@@ -304,6 +305,8 @@ impl Family {
     }
 }
 
+fixture_args!(RustOnlyArgs { "title" });
+
 impl ToolFamily for Family {
     fn server(&self) -> ToolServer {
         let (echo, large, rust_only) = (
@@ -334,7 +337,7 @@ impl ToolFamily for Family {
                 ToolDefinition::new(
                     "rust_only_tool",
                     "A Native tool the Python registry lacks",
-                    move |context: ToolContext, arguments: Value| {
+                    move |context: ToolContext, RustOnlyArgs(arguments)| {
                         Family::note(&rust_only, "rust_only_tool", &context, &arguments);
                         async move { Ok(json!({"success": true, "rust_only": arguments})) }
                     },

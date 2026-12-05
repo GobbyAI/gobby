@@ -1,4 +1,5 @@
 pub mod admission;
+mod browser;
 mod compare;
 pub mod display;
 pub mod executor;
