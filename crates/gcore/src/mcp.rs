@@ -38,9 +38,19 @@ pub enum ToolCaller {
     ApiKey { user_id: String },
     /// An unconfined browser session, with the signed-in user.
     Browser { user_id: String },
-    /// An agent or session bearer, with the owner of the machine its verified claims name.
-    /// No user means that owner is unknown, which grants no ownership.
-    Agent { user_id: Option<String> },
+    /// A session's own bearer, the token kind `session`. `session_id` is the session its
+    /// verified claims name, which can differ from [`ToolContext::session_id`], the session
+    /// the call is dispatched for. `user_id` is the owner of the machine the claims name; no
+    /// user means that owner is unknown, which grants no ownership.
+    Session {
+        session_id: String,
+        user_id: Option<String>,
+    },
+    /// An agent bearer of any other token kind, with the same two facts as `Session`.
+    Agent {
+        session_id: String,
+        user_id: Option<String>,
+    },
     /// Execution the daemon owns, with the caller scope of the request that launched it.
     DaemonOwned { launcher: LauncherScope },
 }
