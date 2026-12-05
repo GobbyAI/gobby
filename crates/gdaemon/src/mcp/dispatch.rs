@@ -22,6 +22,8 @@ pub struct CallContext {
     /// The call's authority, created from the verified credential; `None` when the
     /// request yielded none.
     pub effect_authority: Option<EffectAuthority>,
+    /// Whether the call is the CLI's own internal call, which the policy pass is told.
+    pub cli_internal: bool,
     /// The one instant the policy pass must answer by, set by the dispatcher.
     pub policy_not_after: OnceLock<tokio::time::Instant>,
     /// What the policy decision was made under, set by the policy.
@@ -38,6 +40,7 @@ impl CallContext {
             session_id: session_id.into(),
             project_id,
             effect_authority: None,
+            cli_internal: false,
             policy_not_after: OnceLock::new(),
             policy_stamp: OnceLock::new(),
             authorized_scope: OnceLock::new(),
@@ -47,6 +50,12 @@ impl CallContext {
     /// This context carrying `authority`.
     pub fn with_authority(mut self, authority: EffectAuthority) -> Self {
         self.effect_authority = Some(authority);
+        self
+    }
+
+    /// This context marked as the CLI's own internal call or not.
+    pub fn with_cli_internal(mut self, cli_internal: bool) -> Self {
+        self.cli_internal = cli_internal;
         self
     }
 }

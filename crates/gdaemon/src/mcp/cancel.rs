@@ -25,7 +25,9 @@
 //!
 //! [`CallEntry`] is the call entry a scoped route binds: it resolves the caller context,
 //! runs the policy pass of a Native call, admits the call, and only then invokes the Native
-//! handler or sends the call upstream.
+//! handler or sends the call upstream. An admitted Native call, and a REST call sent through
+//! the Proxy backend, runs in its own task, so a request that goes away stops neither its
+//! dispatch nor the steps after it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -42,11 +44,13 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, EffectAuthority};
+use super::compat_client::CompatError;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
-use super::intercept::{self, Invoked, NativeTools};
+use super::intercept::{self, Invoked, NativeTools, Target};
 use super::preflight::Served;
-use super::routing::Dispatch;
+use super::proxy_backend::{self, ProxyCall, RestAnswer, Surface};
+use super::routing::{Backend, Dispatch};
 
 /// The request header naming a call's client-chosen id.
 pub const CALL_ID_HEADER: &str = "x-gobby-call-id";
@@ -468,7 +472,7 @@ impl CallEntry {
             }
             None => canonical,
         };
-        let _running = match self.cancel.admit(call.scope, call.call_id) {
+        let running = match self.cancel.admit(call.scope, call.call_id) {
             Ok(running) => running,
             Err(refused) => return Some(refused.payload(&canonical.server, &canonical.tool)),
         };
@@ -482,26 +486,16 @@ impl CallEntry {
         if policy.is_none() {
             return Some(self.upstream.send(call.inbound, &context, &canonical).await);
         }
-        let result = self
-            .native(
-                &context,
-                NativeLeg {
-                    served: Served::RestCall,
-                    caller: &caller,
-                    call: &canonical,
-                    enforce: true,
-                    offload: true,
-                },
-            )
-            .await;
-        if let Some(leases) = self.tools.leases()
-            && intercept::latches_schema_lease(&result)
-        {
-            leases
-                .record(&context.session_id, &canonical.server, &canonical.tool)
-                .await;
-        }
-        Some(result)
+        let leg = NativeLeg {
+            served: Served::RestCall,
+            caller,
+            call: canonical,
+            enforce: true,
+            offload: true,
+            cli_internal: false,
+            intent: None,
+        };
+        Some(self.native(context, leg, running).await)
     }
 
     /// The result of `call`, made in process by daemon-owned execution.
@@ -536,70 +530,232 @@ impl CallEntry {
         if context.authorized_scope.set(scope).is_err() {
             return super::call_tool::failure("the in-process call has no single scope");
         }
-        let _running = match self.cancel.admit(None, None) {
+        let running = match self.cancel.admit(None, None) {
             Ok(running) => running,
             Err(refused) => return refused.payload(&canonical.server, &canonical.tool),
         };
-        self.native(
-            &context,
-            NativeLeg {
-                served: Served::InProcess,
-                caller: &canonical,
-                call: &canonical,
-                enforce: false,
-                offload: false,
+        let leg = NativeLeg {
+            served: Served::InProcess,
+            caller: canonical.clone(),
+            call: canonical,
+            enforce: false,
+            offload: false,
+            cli_internal: false,
+            intent: None,
+        };
+        self.native(context, leg, running).await
+    }
+
+    /// The result of a REST route's `call`, in the context the route built.
+    ///
+    /// The policy pass runs first when the route says it runs: the table's policy for a
+    /// Native tool, the Proxy backend's resolving policy for any other. Then the call is
+    /// admitted, a decision under a replaced generation authorizes nothing, and the call is
+    /// dispatched natively or through the Proxy backend. A Proxy call with no pass is sent
+    /// undecided, and its scope is the pair the endpoint dispatched in. Under the pass, an
+    /// `INVALID_ARGUMENTS` result carrying a schema records the tool's schema lease. From the
+    /// dispatch to the lease the call runs in its own task, which holds its registration.
+    pub async fn call_rest(&self, call: RestEntryCall<'_>) -> RestAnswer {
+        let RestEntryCall {
+            inbound,
+            scope,
+            call_id,
+            context,
+            served,
+            pass_runs,
+            offload,
+            cli_internal,
+            intent,
+            timeout,
+            body,
+            call: canonical,
+        } = call;
+        let caller = canonical.clone();
+        let table = self.tools.table();
+        let proxy = self.tools.proxy();
+        let (policy, native) = match table.backend(&canonical.server, &canonical.tool) {
+            Backend::Native => match table.dispatch(&canonical.server, &canonical.tool) {
+                Dispatch::Native(policy) => (Some(policy), true),
+                Dispatch::Proxy => (None, true),
             },
-        )
-        .await
+            Backend::Compare | Backend::Proxy => {
+                (proxy.map(|proxy| Arc::clone(proxy.policy())), false)
+            }
+        };
+        let Some(policy) = policy else {
+            return RestAnswer::plain(proxy_backend::error_answer(
+                &canonical,
+                &CompatError::Unavailable,
+            ));
+        };
+        let (canonical, target) = if pass_runs {
+            let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
+            match intercept::policy_route(table, &*policy, &context, canonical, proxy.is_some())
+                .await
+            {
+                Ok(routed) => routed,
+                Err(payload) => {
+                    // An invalid-call answer's lease derives from the policy's reply, so it
+                    // is written only while that decision's generation stands.
+                    if let Some(leases) = self.tools.leases()
+                        && intercept::latches_schema_lease(&payload)
+                    {
+                        if intercept::admits_effect(&*policy, &context) {
+                            leases.record(&context.session_id, &server, &tool).await;
+                        } else {
+                            leases.skip(&server, &tool);
+                        }
+                    }
+                    return RestAnswer::plain(payload);
+                }
+            }
+        } else if native {
+            (canonical, Target::Native)
+        } else {
+            (canonical, Target::Proxy)
+        };
+        let running = match self.cancel.admit(scope, call_id) {
+            Ok(running) => running,
+            Err(refused) => {
+                return RestAnswer::plain(refused.payload(&canonical.server, &canonical.tool));
+            }
+        };
+        // A decision made under a generation since replaced authorizes no effect.
+        if !intercept::admits_effect(&*policy, &context) {
+            return RestAnswer::plain(super::call_tool::failure("policy evaluation unavailable"));
+        }
+        match (target, proxy) {
+            (Target::Proxy, Some(proxy)) => {
+                let (tools, proxy) = (Arc::clone(&self.tools), Arc::clone(proxy));
+                let (inbound, body) = (inbound.clone(), body.clone());
+                let intent = intent.map(str::to_owned);
+                let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
+                let work = async move {
+                    let _running = running;
+                    let leg = proxy_backend::RestLeg {
+                        proxy: ProxyCall {
+                            inbound: &inbound,
+                            context: &context,
+                            call: &canonical,
+                            session_ref: "",
+                            project_ref: None,
+                            timeout,
+                            surface: Surface::Rest {
+                                body: &body,
+                                cli_internal,
+                            },
+                        },
+                        caller: &caller,
+                        served,
+                        enforce: pass_runs,
+                        offload,
+                        intent: intent.as_deref(),
+                    };
+                    let compared = tools.table().backend(&canonical.server, &canonical.tool)
+                        == Backend::Compare;
+                    let answer = match tools.compare.as_ref().filter(|_| compared) {
+                        Some(compare) => compare.rest(&tools, &proxy, leg).await,
+                        None => {
+                            proxy_backend::dispatch_rest(&proxy, &**tools.post_dispatch(), leg)
+                                .await
+                        }
+                    };
+                    if pass_runs
+                        && let Some(leases) = tools.leases()
+                        && intercept::latches_schema_lease(&answer.result)
+                    {
+                        leases
+                            .record(&context.session_id, &canonical.server, &canonical.tool)
+                            .await;
+                    }
+                    answer
+                };
+                intercept::detached(&server, &tool, work)
+                    .await
+                    .unwrap_or_else(RestAnswer::plain)
+            }
+            (Target::Proxy, None) => RestAnswer::plain(proxy_backend::error_answer(
+                &canonical,
+                &CompatError::Unavailable,
+            )),
+            (Target::Native, _) => {
+                let leg = NativeLeg {
+                    served,
+                    caller,
+                    call: canonical,
+                    enforce: pass_runs,
+                    offload,
+                    cli_internal,
+                    intent: intent.map(str::to_owned),
+                };
+                RestAnswer::plain(self.native(context, leg, running).await)
+            }
+        }
     }
 
     /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
     /// handler is given the authorized scope's session and dispatch project when the call
     /// carries a scope, else the context's pair, and that pair is what completion checks.
-    /// The post-dispatch hook runs only for a call past Python's own argument check.
-    async fn native(&self, context: &CallContext, leg: NativeLeg<'_>) -> Value {
-        let (session_id, project_id) = match context.authorized_scope.get() {
-            Some(scope) => (
-                scope.session_id().map(str::to_owned),
-                scope.dispatch_project_id().map(str::to_owned),
-            ),
-            None => (Some(context.session_id.clone()), context.project_id.clone()),
-        };
-        let tool_context = ToolContext {
-            session_id: session_id.clone(),
-            project_id: project_id.clone(),
-            ..ToolContext::default()
-        };
-        match intercept::invoke(
-            self.tools.registry(),
-            &leg.call.server,
-            &leg.call.tool,
-            tool_context,
-            Value::Object(leg.call.arguments.clone()),
-            self.metrics_pool.as_deref(),
-        )
-        .await
-        {
-            Invoked::Dispatched(result) => {
-                let finish = Finish {
-                    served: leg.served,
-                    context,
-                    caller: leg.caller,
-                    fin: leg.call,
-                    dispatched_pair: DispatchedPair {
-                        session_id: session_id.as_deref(),
-                        project_id: project_id.as_deref(),
-                    },
-                    enforce: leg.enforce,
-                    offload: leg.offload,
-                    cli_internal: false,
-                    intent: None,
-                    form: ResultForm::Plain,
-                };
-                completion::finish(&**self.tools.post_dispatch(), finish, result).await
+    /// Its principal is the one the `/mcp` intercept gives for the same authority. The
+    /// post-dispatch hook runs only for a call past Python's own argument check.
+    ///
+    /// The call runs in its own task, which holds `running` until the call has completed and
+    /// its schema lease is recorded.
+    async fn native(&self, context: CallContext, leg: NativeLeg, running: Running) -> Value {
+        let (tools, metrics_pool) = (Arc::clone(&self.tools), self.metrics_pool.clone());
+        let (server, tool) = (leg.call.server.clone(), leg.call.tool.clone());
+        let work = async move {
+            let _running = running;
+            let (session_id, project_id) = intercept::handler_pair(&context);
+            let tool_context = ToolContext {
+                session_id: session_id.clone(),
+                project_id: project_id.clone(),
+                principal: intercept::handler_principal(&context),
+                intent: leg.intent.clone(),
+                ..ToolContext::default()
+            };
+            let invoked = intercept::invoke(
+                tools.registry(),
+                &leg.call.server,
+                &leg.call.tool,
+                tool_context,
+                Value::Object(leg.call.arguments.clone()),
+                metrics_pool.as_deref(),
+            );
+            let result = match invoked.await {
+                Invoked::Dispatched(result) => {
+                    let finish = Finish {
+                        served: leg.served,
+                        context: &context,
+                        caller: &leg.caller,
+                        fin: &leg.call,
+                        dispatched_pair: DispatchedPair {
+                            session_id: session_id.as_deref(),
+                            project_id: project_id.as_deref(),
+                        },
+                        enforce: leg.enforce,
+                        offload: leg.offload,
+                        cli_internal: leg.cli_internal,
+                        intent: leg.intent.as_deref(),
+                        form: ResultForm::Plain,
+                    };
+                    completion::finish(&**tools.post_dispatch(), finish, result).await
+                }
+                Invoked::Refused(refusal) => refusal,
+            };
+            if leg.enforce
+                && let Some(leases) = tools.leases()
+                && intercept::latches_schema_lease(&result)
+            {
+                leases
+                    .record(&context.session_id, &leg.call.server, &leg.call.tool)
+                    .await;
             }
-            Invoked::Refused(refusal) => refusal,
-        }
+            result
+        };
+        intercept::detached(&server, &tool, work)
+            .await
+            .unwrap_or_else(|failure| failure)
     }
 }
 
@@ -615,13 +771,43 @@ pub struct InProcessCall<'a> {
     pub call: CanonicalCall,
 }
 
+/// One call a REST route presents to a [`CallEntry`].
+pub struct RestEntryCall<'a> {
+    /// The inbound request the call arrived on.
+    pub inbound: &'a Parts,
+    /// The caller's cancel namespace.
+    pub scope: Option<&'a Scope>,
+    /// The call's client-chosen id.
+    pub call_id: Option<&'a str>,
+    /// The call's context: its authority, and the scope when no pass runs on a Native call.
+    pub context: CallContext,
+    /// The route the call arrived on.
+    pub served: Served,
+    /// Whether the policy pass runs.
+    pub pass_runs: bool,
+    /// Whether a large result is offloaded.
+    pub offload: bool,
+    /// Whether the call is a CLI's internal call.
+    pub cli_internal: bool,
+    /// The intent the call names.
+    pub intent: Option<&'a str>,
+    /// The tool timeout a Proxy call is sent with, in seconds.
+    pub timeout: Option<f64>,
+    /// The route's request body.
+    pub body: &'a Value,
+    /// The call.
+    pub call: CanonicalCall,
+}
+
 /// How a call entry dispatches one Native call.
-struct NativeLeg<'a> {
+struct NativeLeg {
     served: Served,
-    caller: &'a CanonicalCall,
-    call: &'a CanonicalCall,
+    caller: CanonicalCall,
+    call: CanonicalCall,
     enforce: bool,
     offload: bool,
+    cli_internal: bool,
+    intent: Option<String>,
 }
 
 #[cfg(test)]

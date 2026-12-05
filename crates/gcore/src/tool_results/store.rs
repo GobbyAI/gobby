@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
+use crate::postgres_pool::{Pool, TransactionError};
 use crate::search::{BM25_SCORE_FUNCTION, sanitize_pg_search_query};
 use crate::tool_results::config::{KEY_PREFIX, MapConfigSource};
 use crate::tool_results::envelope::IntentMatch;
@@ -66,7 +67,7 @@ pub enum StoreError {
     /// The save carried no project.
     #[error("project context is unavailable")]
     EmptyProject,
-    /// The database refused a statement, or a value does not fit its column.
+    /// The database or its write fence refused, or a value does not fit its column.
     #[error("tool result storage failed: {0}")]
     Database(String),
 }
@@ -76,6 +77,15 @@ impl From<tokio_postgres::Error> for StoreError {
         match error.as_db_error() {
             Some(db) => Self::Database(db.to_string()),
             None => Self::Database(error.to_string()),
+        }
+    }
+}
+
+impl From<TransactionError> for StoreError {
+    fn from(error: TransactionError) -> Self {
+        match error {
+            TransactionError::Server(error) => error.into(),
+            other => Self::Database(other.to_string()),
         }
     }
 }
@@ -208,11 +218,9 @@ pub fn chunk_content(text: &str, chunk_chars: usize) -> Vec<Chunk> {
     chunker.chunks
 }
 
-/// Writes one `tool_results` row and its chunks in one transaction.
-pub async fn save(
-    client: &mut impl GenericClient,
-    req: &SaveRequest<'_>,
-) -> Result<StoredResult, StoreError> {
+/// Writes one `tool_results` row and its chunks in one transaction of `pool`, which the
+/// pool's write fence guards.
+pub async fn save(pool: &Pool, req: &SaveRequest<'_>) -> Result<StoredResult, StoreError> {
     if req.project_id.is_empty() {
         return Err(StoreError::EmptyProject);
     }
@@ -222,9 +230,19 @@ pub async fn save(
     let chunks = chunk_content(req.content, req.chunk_chars);
     let result_id = Uuid::new_v4();
 
-    let transaction = client.transaction().await?;
-    transaction
-        .execute(
+    let mut ordinals: Vec<i32> = Vec::with_capacity(chunks.len());
+    let mut starts: Vec<i32> = Vec::with_capacity(chunks.len());
+    let mut ends: Vec<i32> = Vec::with_capacity(chunks.len());
+    let mut texts: Vec<&str> = Vec::with_capacity(chunks.len());
+    for (ordinal, chunk) in chunks.iter().enumerate() {
+        ordinals.push(column_value(ordinal, "ordinal")?);
+        starts.push(column_value(chunk.start, "start_offset")?);
+        ends.push(column_value(chunk.end, "end_offset")?);
+        texts.push(&chunk.text);
+    }
+
+    pool.transaction(None, async |txn| {
+        txn.execute(
             "INSERT INTO tool_results (id, project_id, session_id, server_name, tool_name, \
              content, content_kind, total_chars, stored_chars) VALUES ($1, $2::text::uuid, \
              $3::text::uuid, $4, $5, $6, $7, $8, $9)",
@@ -241,33 +259,16 @@ pub async fn save(
             ],
         )
         .await?;
-    if !chunks.is_empty() {
-        let insert = transaction
-            .prepare(
-                "INSERT INTO tool_result_chunks (id, result_id, ordinal, start_offset, \
-                 end_offset, content) VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .await?;
-        for (ordinal, chunk) in chunks.iter().enumerate() {
-            let ordinal: i32 = column_value(ordinal, "ordinal")?;
-            let start: i32 = column_value(chunk.start, "start_offset")?;
-            let end: i32 = column_value(chunk.end, "end_offset")?;
-            transaction
-                .execute(
-                    &insert,
-                    &[
-                        &Uuid::new_v4(),
-                        &result_id,
-                        &ordinal,
-                        &start,
-                        &end,
-                        &chunk.text,
-                    ],
-                )
-                .await?;
-        }
-    }
-    transaction.commit().await?;
+        txn.execute(
+            "INSERT INTO tool_result_chunks (id, result_id, ordinal, start_offset, end_offset, \
+             content) SELECT gen_random_uuid(), $1::uuid, chunk.* \
+             FROM unnest($2::int4[], $3::int4[], $4::int4[], $5::text[]) AS chunk",
+            &[&result_id, &ordinals, &starts, &ends, &texts],
+        )
+        .await?;
+        Ok::<_, StoreError>(())
+    })
+    .await?;
     Ok(StoredResult {
         result_id: result_id.to_string(),
         stored_chars,

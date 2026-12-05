@@ -182,6 +182,8 @@ enum Ep {
     Echo(Value, fn(&mut Value)),
     /// Answers exactly this reply.
     Reply(Value),
+    /// Answers this status with this body.
+    Status(u16, Value),
     /// As [`Ep::Echo`] with this result and no tweak, after this long.
     Slow(Duration, Value),
     /// Reads the request and closes without answering.
@@ -224,22 +226,23 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
                     .expect("the send log")
                     .push(json!({"target": target, "body": request}));
                 let step = steps.lock().expect("the endpoint script").pop_front();
-                let reply = match step {
+                let (status, reply) = match step {
                     Some(Ep::Echo(result, tweak)) => {
                         let mut reply = echoed(&request, result);
                         tweak(&mut reply);
-                        reply
+                        (200, reply)
                     }
-                    Some(Ep::Reply(reply)) => reply,
+                    Some(Ep::Reply(reply)) => (200, reply),
+                    Some(Ep::Status(status, reply)) => (status, reply),
                     Some(Ep::Slow(delay, result)) => {
                         tokio::time::sleep(delay).await;
-                        echoed(&request, result)
+                        (200, echoed(&request, result))
                     }
                     Some(Ep::Lost) | None => return,
                 };
                 let bytes = reply.to_string();
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     bytes.len()
                 );
                 let _ = stream.write_all(head.as_bytes()).await;
@@ -951,6 +954,27 @@ fn a_lost_reply_answers_that_the_call_may_have_run_with_no_after_phase() {
     assert!(hub.stored().is_empty());
 }
 
+/// The endpoint can fail unexpectedly after it dispatched, so its 5xx answers that the call
+/// may have run. A 4xx comes before any dispatch and answers the refusal.
+#[test]
+fn an_endpoint_failure_answers_that_the_call_may_have_run() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        for (status, answer) in [
+            (500, "Error: the call may have run; its reply was lost"),
+            (502, "Error: the call may have run; its reply was lost"),
+            (409, "Error: the compatibility endpoint refused the call"),
+        ] {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+            fixture.endpoint(Ep::Status(status, json!({"error": "fixture"})));
+            let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+            assert_eq!(text(&result), answer, "{status}");
+            assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{status}");
+        }
+    });
+}
+
 /// The first wait tool the wrapper contract names: a call the wrapper guards with a limit.
 fn wait_tool() -> String {
     let contract: Value = serde_json::from_str(include_str!(concat!(
@@ -1000,6 +1024,54 @@ fn the_wrapper_limit_bounds_the_endpoint_wait_and_never_cuts_off_completion() {
         // The endpoint's late reply arrives with nobody waiting; nothing completes it.
         tokio::time::sleep(past_the_limit).await;
         assert_eq!(times_out.log.events(), ["op before", "endpoint"]);
+    });
+}
+
+/// A Proxy call whose connection drops while the endpoint runs it still finishes, with or
+/// without the wrapper's limit: the after phase runs once, and the schema lease the
+/// endpoint's argument error unlocks is written.
+#[test]
+fn a_proxy_call_outlives_its_dropped_connection() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let mut observed = Vec::new();
+        let rows = [
+            ("remote_tool".to_owned(), json!({})),
+            (wait_tool(), json!({"timeout": 120})),
+        ];
+        for (tool, arguments) in rows {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, &tool, arguments.clone()));
+            let refusal = json!({
+                "success": false, "error": "fixture refusal", "error_code": "INVALID_ARGUMENTS",
+                "schema": {"type": "object"},
+            });
+            fixture.endpoint(Ep::Slow(Duration::from_secs(1), refusal));
+            tokio::select! {
+                answer = fixture.call(REMOTE, &tool, arguments, None) => {
+                    panic!("the call answered before its connection dropped: {answer:?}")
+                }
+                () = async {
+                    while fixture.sends().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            let leased = tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.log.leases.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            observed.push((leased.is_ok(), fixture.log.events()));
+        }
+        let finished = (
+            true,
+            ["op before", "endpoint", "op after"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        assert_eq!(observed, [finished.clone(), finished]);
     });
 }
 
@@ -1181,7 +1253,10 @@ fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
                 .call(REMOTE, "remote_tool", json!({"q": 1}), None)
                 .await;
             if mismatched {
-                assert_eq!(text(&result), "Error: dispatch identity mismatch");
+                assert_eq!(
+                    text(&result),
+                    "Error: the call ran; dispatch identity mismatch"
+                );
                 assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
             } else {
                 assert_eq!(result["isError"], false, "{result}");
@@ -1190,6 +1265,89 @@ fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
                     fixture.log.ops()[1]["final"]["arguments"],
                     json!({"q": 1, "session_id": CALLER_SESSION, "project_id": DISPATCH_PROJECT})
                 );
+            }
+        }
+    });
+}
+
+/// Python fills `parent_session_id` in with the effective session for the two agent spawn
+/// tools when the decided value is absent or falsy. That one change is accepted, and the
+/// after phase gets it. A replaced truthy value, another value than the effective session, a
+/// reply with no effective session, and any other server or tool answer the mismatch.
+#[test]
+fn only_pythons_parent_session_injection_is_accepted() {
+    type Tweak = fn(&mut Value);
+    const AGENTS: &str = "gobby-agents";
+    const SPAWN: &str = "spawn_agent";
+    fn parent(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = json!(CALLER_SESSION);
+    }
+    fn other_parent(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = json!(OTHER_SESSION);
+    }
+    fn no_session(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = Value::Null;
+        reply["effective_session_id"] = Value::Null;
+    }
+    fn empty_session(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = json!("");
+        reply["effective_session_id"] = json!("");
+    }
+    let absent = || json!({"q": 1});
+    let given = |value: Value| json!({"q": 1, "parent_session_id": value});
+    let mut cases: Vec<(&str, &str, Value, Tweak, bool)> = vec![
+        (AGENTS, SPAWN, absent(), parent, true),
+        (AGENTS, "evaluate_spawn", absent(), parent, true),
+    ];
+    for falsy in [
+        Value::Null,
+        json!(false),
+        json!(0),
+        json!(0.0),
+        json!(""),
+        json!([]),
+        json!({}),
+    ] {
+        cases.push((AGENTS, SPAWN, given(falsy), parent, true));
+    }
+    for truthy in [
+        json!(OTHER_SESSION),
+        json!(true),
+        json!(1),
+        json!([0]),
+        json!("0"),
+    ] {
+        cases.push((AGENTS, SPAWN, given(truthy), parent, false));
+    }
+    cases.extend([
+        (AGENTS, SPAWN, absent(), other_parent as Tweak, false),
+        (AGENTS, SPAWN, absent(), no_session, false),
+        (AGENTS, SPAWN, absent(), empty_session, false),
+        (AGENTS, "other_tool", absent(), parent, false),
+        (REMOTE, SPAWN, absent(), parent, false),
+    ]);
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        for (server, tool, decided, tweak, accepted) in cases {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(server, tool, decided.clone()));
+            fixture.endpoint(Ep::Echo(json!({"success": true}), tweak));
+            let (_, result) = fixture.call(server, tool, decided.clone(), None).await;
+            let case = format!("{server}:{tool} {decided}: {result}");
+            if accepted {
+                assert_eq!(result["isError"], false, "{case}");
+                assert_eq!(
+                    fixture.log.ops()[1]["final"]["arguments"],
+                    json!({"q": 1, "parent_session_id": CALLER_SESSION}),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    text(&result),
+                    "Error: the call ran; dispatch identity mismatch",
+                    "{case}"
+                );
+                assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{case}");
             }
         }
     });
@@ -1230,7 +1388,10 @@ fn a_reply_in_another_pair_answers_dispatch_scope_mismatch() {
                 0,
                 "no lease latched"
             );
-            assert_eq!(text(&result), "Error: dispatch scope mismatch");
+            assert_eq!(
+                text(&result),
+                "Error: the call ran; dispatch scope mismatch"
+            );
             assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
         }
     });

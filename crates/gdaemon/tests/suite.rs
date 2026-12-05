@@ -8,6 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod admin_lifecycle;
 mod fixture_database;
 
 #[path = "fixtures/host_process.rs"]
@@ -107,6 +109,10 @@ mod mcp_cancel;
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
+#[cfg(unix)]
+#[path = "mcp_compare_tools.rs"]
+mod mcp_compare_tools;
+
 #[path = "mcp_completion.rs"]
 mod mcp_completion;
 
@@ -120,8 +126,17 @@ mod mcp_gateway;
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
+#[path = "mcp_gw2_agent.rs"]
+mod mcp_gw2_agent;
+
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_replay.rs"]
+mod mcp_gw2_replay;
+
+#[path = "mcp_gw2_stdio.rs"]
+mod mcp_gw2_stdio;
 
 #[path = "mcp_hosts.rs"]
 mod mcp_hosts;
@@ -147,6 +162,14 @@ mod mcp_proxy_compat;
 
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
+
+#[cfg(unix)]
+#[path = "mcp_rest.rs"]
+mod mcp_rest;
+
+#[cfg(unix)]
+#[path = "mcp_rest_cancel.rs"]
+mod mcp_rest_cancel;
 
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
@@ -257,3 +280,6 @@ mod ws_envelope_golden;
 
 #[path = "ws_golden_proxy.rs"]
 mod ws_golden_proxy;
+
+#[path = "write_fence_scan.rs"]
+mod write_fence_scan;

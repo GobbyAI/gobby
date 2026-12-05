@@ -267,6 +267,7 @@ impl Native {
                 home: self.signing_home.path().to_owned(),
                 authority: Arc::new(EveryAgentLive),
                 bearer: agent_run_bearer(),
+                identity: agent_run_identity(),
             })
         } else {
             Presents::AsRecorded
@@ -278,17 +279,32 @@ impl Native {
 /// The key [`agent_run_bearer`] is signed with.
 const SIGNING_KEY: [u8; 32] = [9; 32];
 
+/// The session, project and run [`agent_run_bearer`] claims.
+const AGENT_SESSION: &str = "4d000000-0000-4000-8000-000000000001";
+const AGENT_PROJECT: &str = "4d000000-0000-4000-8000-000000000002";
+const AGENT_RUN: &str = "4d000000-0000-4000-8000-000000000004";
+
+/// The identity headers the recorder sends beside an agent-run token: its run, its session
+/// and its caller project.
+fn agent_run_identity() -> Vec<(&'static str, String)> {
+    vec![
+        ("x-gobby-agent-run-id", AGENT_RUN.to_owned()),
+        ("x-gobby-session-id", AGENT_SESSION.to_owned()),
+        ("x-gobby-project-id", AGENT_PROJECT.to_owned()),
+    ]
+}
+
 /// A well-signed agent-run bearer, live for years, as Python issues one for a run.
 fn agent_run_bearer() -> String {
     let token = mint_agent_token(
         &SIGNING_KEY,
         &AgentTokenClaims {
-            session_id: "4d000000-0000-4000-8000-000000000001",
-            project_id: "4d000000-0000-4000-8000-000000000002",
+            session_id: AGENT_SESSION,
+            project_id: AGENT_PROJECT,
             machine_id: "4d000000-0000-4000-8000-000000000003",
             iat: 1_700_000_000,
             exp: 4_000_000_000,
-            agent_run_id: Some("4d000000-0000-4000-8000-000000000004"),
+            agent_run_id: Some(AGENT_RUN),
             managed_execution_id: None,
             kind: Some("agent_run"),
         },

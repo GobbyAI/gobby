@@ -412,6 +412,7 @@ async fn each_class_reaches_the_endpoint_with_its_credential_the_proof_and_no_cl
                 session_id: Some(SESSION.into()),
                 project_id: Some(PROJECT.into()),
                 dispatch_project_id: Some(PROJECT.into()),
+                server_resolution: None,
             }),
             vec![Received {
                 method: "POST".into(),
@@ -1350,11 +1351,11 @@ async fn a_request_of_exactly_the_bound_is_sent_and_the_authority_overhead_alone
             .len();
     let bound = REQUEST_MAX_BYTES;
 
-    let exact = padded_to(&call_req(Some(5.0)), 0, bound);
+    let exact = padded_to(&call_req(None), 0, bound);
     let call = client.call(&parts, exact).await.map(|r| r.reply);
     let call_sent: Vec<usize> = take(&seen).iter().map(|r| r.body.len()).collect();
 
-    let owned_exact = padded_to(&daemon_body(&call_req(Some(5.0))), added, bound);
+    let owned_exact = padded_to(&daemon_body(&call_req(None)), added, bound);
     let owned = client
         .call_daemon_owned(&authority, owned_exact)
         .await
@@ -1362,7 +1363,7 @@ async fn a_request_of_exactly_the_bound_is_sent_and_the_authority_overhead_alone
     let owned_sent: Vec<usize> = take(&seen).iter().map(|r| r.body.len()).collect();
 
     // The body alone is exactly the bound; only the authority the forward adds passes it.
-    let over = padded_to(&daemon_body(&call_req(Some(5.0))), 0, bound);
+    let over = padded_to(&daemon_body(&call_req(None)), 0, bound);
     let refused = client
         .call_daemon_owned(&authority, over)
         .await

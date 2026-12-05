@@ -14,7 +14,12 @@ and the compatibility endpoint's dispatch project, and appends one JSON line per
   compatibility endpoint runs) is visible as ``in_op`` false;
 - ``{"event": "dispatch", "server_id", "tool_name"}`` when an external tool is called;
 - ``{"event": "endpoint_project", "project_id"}`` when the compatibility endpoint derives the
-  project a call dispatches in.
+  project a call dispatches in;
+- ``{"event": "resolved_project", "project_id"}`` when Python's own dispatch looks an external
+  server up, with the project it looks in;
+- ``{"event": "context_request"}`` and ``{"event": "call_request"}`` when a caller-context
+  request or a call reaches the compatibility endpoint's gate, before any check of it, so a
+  refused one is recorded too. They hold nothing of the request.
 
 It also gives the tests what they need to drive the backend directly and to observe it:
 
@@ -247,6 +252,29 @@ def install(home: Path) -> None:
         return project
 
     patch.object(compat, "_dispatch_project", recorded_project).start()
+
+    original_gate = compat.CompatGate.__call__
+    arrivals = {
+        f"{compat.COMPAT_PREFIX}/tools/context": "context_request",
+        compat.COMPAT_CALL_PATH: "call_request",
+    }
+
+    @functools.wraps(original_gate)
+    async def recorded_gate(self: Any, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope["path"] in arrivals:
+            _append(home, {"event": arrivals[scope["path"]]})
+        await original_gate(self, scope, receive, send)
+
+    patch.object(compat.CompatGate, "__call__", recorded_gate).start()
+
+    original_resolve = tool_execution.resolve_dispatch_server
+
+    @functools.wraps(original_resolve)
+    def recorded_resolve(*args: Any, project_id: str) -> Any:
+        _append(home, {"event": "resolved_project", "project_id": project_id})
+        return original_resolve(*args, project_id=project_id)
+
+    patch.object(tool_execution, "resolve_dispatch_server", recorded_resolve).start()
 
     original_setup = registries.setup_internal_registries
 

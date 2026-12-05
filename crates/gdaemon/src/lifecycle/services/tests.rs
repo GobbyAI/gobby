@@ -588,7 +588,7 @@ async fn a_first_spawn_drains_from_the_start_bind_instant() {
         &QuietRow,
     )
     .await;
-    let mut expected = first_ops(17);
+    let mut expected = first_ops(16);
     expected.extend([DRAIN.to_owned(), CLASSIFY.to_owned()]);
     assert_eq!(ops(&channel), expected);
     assert_eq!(drained_horizon(&channel), Some(json!(BIND_MS)));
@@ -618,7 +618,7 @@ async fn a_respawn_drains_from_the_listener_bound_instant() {
         &QuietRow,
     )
     .await;
-    let mut expected = first_ops(17);
+    let mut expected = first_ops(16);
     expected.extend([DRAIN.to_owned(), CLASSIFY.to_owned()]);
     assert_eq!(ops(&channel), expected);
     let outcome = result.expect("a healthy respawn returns Ok");

@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.150"
+version = "0.1.152"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.127"
+version = "1.9.129"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.179"
+version = "0.4.181"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2551,6 +2551,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fancy-regex",
+ "form_urlencoded",
  "futures-util",
  "gobby-core",
  "gobby-projects",
@@ -2591,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.89"
+version = "0.9.92"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2611,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.54"
+version = "0.1.56"
 dependencies = [
  "anyhow",
  "clap",
@@ -2666,10 +2667,16 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "http-body-util",
+ "icu_casemap",
+ "icu_locale_core",
+ "icu_normalizer",
+ "icu_properties",
  "log",
+ "num-bigint",
  "openssl",
  "postgres",
  "rand 0.8.6",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -2679,6 +2686,7 @@ dependencies = [
  "tower-service",
  "url",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
