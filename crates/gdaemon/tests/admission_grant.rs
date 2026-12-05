@@ -9,7 +9,7 @@
 //! the class.
 
 #[path = "support/grant_claimant.rs"]
-mod grant_claimant;
+pub(crate) mod grant_claimant;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;

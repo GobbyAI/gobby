@@ -33,7 +33,7 @@ const TEST_USER: &str = "20000000-0000-4000-8000-000000000001";
 /// any eight hex digits stand for it.
 const RUN_TOKEN: &str = "a1a1a1a1";
 /// The deployment's fencing epoch and config revision, as a fresh recorder daemon publishes them.
-const FENCING_EPOCH: i64 = 1;
+pub(super) const FENCING_EPOCH: i64 = 1;
 const CONFIG_REVISION: i64 = 1;
 /// The recorder's managed execution lifetime (`recorder_v3_seeds.EXECUTION_LIFETIME`).
 const EXECUTION_LIFETIME_SECONDS: i64 = 3600;

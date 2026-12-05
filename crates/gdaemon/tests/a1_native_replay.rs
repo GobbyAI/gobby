@@ -20,16 +20,22 @@ mod seed;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Method, Request};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use gobby_core::admission::CallerClass;
+use gobby_core::admission::grant::{BrokerOperation, GrantRequirement, RequiredCapability};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::grant::presentation::{sign_grant, signature_matches};
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
+    config_channel,
+};
+use gobby_core::grant::presentation::{decode_grant_header, sign_grant, signature_matches};
 use gobby_core::grant::{
     AGENT_RUN_HEADER, CALLER_PROJECT_HEADER, GRANT_HEADER, GrantBundle, MANAGED_EXECUTION_HEADER,
     SESSION_HEADER, TARGET_PROJECT_HEADER, encode_grant_header, expected_schema_identity,
@@ -37,16 +43,18 @@ use gobby_core::grant::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
-use gobby_daemon::front_door::admission::agent::HubAgentAuthority;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::agent::{HubAgentAuthority, LookupError};
 use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
+use gobby_daemon::front_door::admission::grant::{GrantContext, GrantService, GrantTable};
 use gobby_daemon::front_door::admission::grant_route::match_grant_route;
 use gobby_daemon::front_door::auth::{AuthState, KeyResolver, PostgresKeyResolver};
 use gobby_daemon::front_door::compare::CompareLog;
 use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::registry::selectable;
+use gobby_daemon::front_door::registry::{selectable, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_test_support::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, request_target};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -57,6 +65,7 @@ use rand::RngCore as _;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
+use crate::admission_grant::grant_claimant::{GrantClaimant, Served};
 use crate::fixture_database::migrated_database;
 use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use crate::http_replay::compare::{first_difference, normalized_document, recorded_document};
@@ -101,9 +110,219 @@ const TOOL_TTL_SECONDS: i64 = 300;
 /// `recorder_v3_credentials.EXPIRED_GRANT_MARGIN_SECONDS`.
 const EXPIRED_GRANT_MARGIN_SECONDS: i64 = 60;
 
-/// The test claimants that bind the runtime-grant class on the grant routes (R38.6). Empty until
-/// the commit that binds a test claimant turns `native_leg_grant_routes` green.
-const GRANT_CLAIMANTS: &[&dyn RouteFamily<FrontDoorState>] = &[];
+/// Every `_GRANT_ROUTES` row (grant_auth.py:85-163) with Python's requirement, for the test
+/// claimant that binds the runtime-grant class on the grant routes (R38.6).
+static GRANT_ROWS: [GrantRequirement; 11] = [
+    grant_row(
+        Method::POST,
+        "/api/embeddings",
+        true,
+        "embed",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/embeddings/status",
+        false,
+        "embed",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/embeddings/doctor",
+        false,
+        "embed",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/llm/status",
+        false,
+        "text_generate",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/llm/generate",
+        true,
+        "text_generate",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/llm/chat/completions",
+        true,
+        "tool_chat",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/voice/status",
+        false,
+        "audio_transcribe",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/voice/transcribe",
+        true,
+        "audio_transcribe",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/code-index/graph/clear",
+        true,
+        "falkordb",
+        None,
+        Some(("clear_projection", "POST")),
+    ),
+    grant_row(
+        Method::POST,
+        "/api/code-index/graph/rebuild",
+        true,
+        "falkordb",
+        None,
+        Some(("rebuild_projection", "POST")),
+    ),
+    grant_row(
+        Method::POST,
+        "/api/code-index/invalidate",
+        true,
+        "qdrant",
+        None,
+        Some(("invalidate_projection", "POST")),
+    ),
+];
+
+/// One grant row; a broker operation (its kind and method) names the row's own path.
+const fn grant_row(
+    method: Method,
+    path: &'static str,
+    effectful: bool,
+    name: &'static str,
+    mode: Option<&'static str>,
+    operation: Option<(&'static str, &'static str)>,
+) -> GrantRequirement {
+    let operation = match operation {
+        Some((kind, operation_method)) => Some(BrokerOperation {
+            kind,
+            method: operation_method,
+            path,
+        }),
+        None => None,
+    };
+    GrantRequirement {
+        method,
+        path,
+        effectful,
+        required: RequiredCapability {
+            name,
+            mode,
+            operation,
+        },
+    }
+}
+
+/// The test claimant binding [`GRANT_ROWS`]. No production family binds the runtime-grant class.
+fn grant_claimant() -> &'static GrantClaimant {
+    static CLAIMANT: OnceLock<&'static GrantClaimant> = OnceLock::new();
+    CLAIMANT.get_or_init(|| {
+        GrantClaimant::leak_with(
+            "grant_claimant",
+            &[
+                "/api/embeddings",
+                "/api/llm",
+                "/api/voice",
+                "/api/code-index",
+            ],
+            &GRANT_ROWS,
+            &[],
+        )
+    })
+}
+
+/// The admission a claimant-served success must show.
+#[derive(Clone, Copy, Debug)]
+enum Admits {
+    /// A runtime-grant caller whose principal kind and project are the presented grant's.
+    PresentedGrant,
+    /// A caller of this class.
+    Class(CallerClass),
+}
+
+/// The grant-group cases Python recorded as a success. The claimant serves them, but no native
+/// family serves their bodies yet: the owning family's replay proves those. While the claimant
+/// serves one, its body and the body-derived headers are left out of the comparison and the
+/// claimant's record must show exactly the listed admission instead.
+const CLAIMANT_SUCCESSES: [(&str, Admits); 4] = [
+    ("a1_runtime_grant_presented_ok", Admits::PresentedGrant),
+    (
+        "callers_get_embeddings_doctor_grant_for_seat",
+        Admits::PresentedGrant,
+    ),
+    (
+        "callers_get_embeddings_status_grant_for_seat",
+        Admits::PresentedGrant,
+    ),
+    (
+        "callers_browser_embeddings_status",
+        Admits::Class(CallerClass::Browser),
+    ),
+];
+
+/// The headers a success's body decides, which the claimant's own body would decide instead.
+const BODY_HEADERS: [&str; 2] = ["content-type", "content-length"];
+
+/// The admission summary [`Admits`] expects of a case sent with `headers`, as the claimant's
+/// `summary` writes it: a prefix for a grant (the bearer follows), the whole line for a class.
+fn expected_admission(admits: Admits, headers: &[(String, String)]) -> Result<String, String> {
+    match admits {
+        Admits::PresentedGrant => {
+            let raw = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(GRANT_HEADER))
+                .map(|(_, value)| value)
+                .ok_or("the case presents no grant")?;
+            let grant = decode_grant_header(raw).map_err(|error| error.to_string())?;
+            Ok(format!(
+                "grant {:?} {} ",
+                grant.principal.kind, grant.principal.project_id
+            ))
+        }
+        Admits::Class(class) => Ok(format!("{class:?}")),
+    }
+}
+
+/// Whether the claimant served exactly one request, admitted as `expected` says.
+fn served_once(served: &[Served], expected: &str) -> Result<(), String> {
+    let [(summary, _)] = served else {
+        return Err(format!(
+            "the claimant served {} requests, not one",
+            served.len()
+        ));
+    };
+    let matches = if expected.ends_with(' ') {
+        summary.starts_with(expected)
+    } else {
+        summary == expected
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "the claimant admitted {summary:?}, not {expected:?}"
+        ))
+    }
+}
 
 /// The replay groups, each turned green by its own later commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -942,12 +1161,14 @@ fn side_snapshots(case: &Case, home: &Path) -> Result<Vec<BTreeMap<String, Strin
 
 /// The comparison of one native answer against its recording, as `classify` compares a replay:
 /// the recorded side with its masks, the observed side normalized by the case's rules. The
-/// recording's vector store token stands for the URL the run published.
+/// recording's vector store token stands for the URL the run published. A `bodiless` comparison
+/// leaves the body and [`BODY_HEADERS`] out on both sides.
 fn compare(
     case: &Case,
     observed: &Value,
     db_delta: &[Value],
     side_effects: &[Value],
+    bodiless: bool,
 ) -> Result<Option<String>, String> {
     let window = open_window();
     let recorded_db = recorded_db_delta(case).map_err(|error| format!("{error:?}"))?;
@@ -966,15 +1187,29 @@ fn compare(
         *identity =
             serde_json::to_value(expected_schema_identity()).map_err(|error| error.to_string())?;
     }
-    let expected = normalize_document(
+    let mut expected = normalize_document(
         &recorded_document(case, &recorded, &recorded_db, &recorded_side),
         &case.mask,
         &[],
         &window,
     )
     .map_err(|error| format!("{error:?}"))?;
-    let actual = normalized_document(case, observed, db_delta, side_effects, &window)
+    let mut actual = normalized_document(case, observed, db_delta, side_effects, &window)
         .map_err(|error| format!("{error:?}"))?;
+    if bodiless {
+        for document in [&mut expected, &mut actual] {
+            let response = document
+                .get_mut("response")
+                .and_then(Value::as_object_mut)
+                .ok_or("a comparison document carries a response")?;
+            response.remove("body");
+            if let Some(headers) = response.get_mut("headers").and_then(Value::as_object_mut) {
+                for name in BODY_HEADERS {
+                    headers.remove(name);
+                }
+            }
+        }
+    }
     Ok(first_difference(&expected, &actual).map(|pointer| {
         let at = |document: &Value| document.pointer(&pointer).cloned().unwrap_or(Value::Null);
         format!(
@@ -1055,7 +1290,10 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
         Minted::Headers(headers) => headers,
         Minted::Proxied(reason) => return Ok(Outcome::NotNative(reason)),
     };
+    let claimant = grant_claimant();
+    claimant.take_served();
     let answer = exchange(run.door, &spec, &headers).await;
+    let served = claimant.take_served();
     if answer.proxied() {
         return Ok(Outcome::NotNative(format!(
             "proxied: no native claim on {} {}",
@@ -1063,6 +1301,21 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
             spec["path"].as_str().unwrap_or_default()
         )));
     }
+    // A listed success is bodiless only while the claimant served it; a case a production family
+    // serves compares in full.
+    let admits = CLAIMANT_SUCCESSES
+        .iter()
+        .find(|(name, _)| *name == case.name)
+        .map(|&(_, admits)| admits);
+    let bodiless = match admits {
+        Some(admits) if !served.is_empty() => {
+            if let Err(difference) = served_once(&served, &expected_admission(admits, &headers)?) {
+                return Ok(Outcome::Diff(difference));
+            }
+            true
+        }
+        _ => false,
+    };
     let window = open_window();
     let mut db_delta = Vec::new();
     for (entry, before) in case.db_delta.iter().zip(&before) {
@@ -1089,10 +1342,12 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
     let document = write_confined(&answer.document(case.cors_headers)?, declarations(), &held)
         .map_err(|error| format!("{error:?}"))?;
     let observed = contract_body_placeholders(document, &lengths, &case.b64json_answers);
-    Ok(match compare(case, &observed, &db_delta, &side_effects)? {
-        None => Outcome::Match,
-        Some(difference) => Outcome::Diff(difference),
-    })
+    Ok(
+        match compare(case, &observed, &db_delta, &side_effects, bodiless)? {
+            None => Outcome::Match,
+            Some(difference) => Outcome::Diff(difference),
+        },
+    )
 }
 
 /// A tool seat seeded as `case_name`: its handshake request and its credential's headers.
@@ -1126,13 +1381,20 @@ pub(super) async fn tool_handshake(
 }
 
 /// [`hub_door`] with the runtime family routed Native and a dead backend.
+/// A door with test claimants (`extra`) also binds their grant rows and presents grants to the
+/// run's seeded deployment row signed with `grant_secret`; every other door is [`hub_door`]'s.
 fn native_door(
     pool: &Arc<Pool>,
     home: &Path,
     extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    grant_secret: &str,
 ) -> FrontDoor {
     let backend = DEAD_BACKEND.parse().expect("the dead backend address");
-    hub_door(pool, home, extra, backend, RouteBackend::Native)
+    let grants = (!extra.is_empty()).then(|| RunGrants {
+        deployment_token: gobby_core::grant::deployment_token(home),
+        signing_secret: grant_secret.to_owned(),
+    });
+    door(pool, home, extra, backend, RouteBackend::Native, grants)
 }
 
 /// The production front door over the run: every selectable family plus `extra`, the runtime
@@ -1144,6 +1406,19 @@ pub(super) fn hub_door(
     extra: &[&'static dyn RouteFamily<FrontDoorState>],
     backend: SocketAddr,
     runtime: RouteBackend,
+) -> FrontDoor {
+    door(pool, home, extra, backend, runtime, None)
+}
+
+/// [`hub_door`], with `grants` and the grant table of its families in the family context when
+/// `grants` is given.
+fn door(
+    pool: &Arc<Pool>,
+    home: &Path,
+    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    backend: SocketAddr,
+    runtime: RouteBackend,
+    grants: Option<RunGrants>,
 ) -> FrontDoor {
     let resolver: Arc<dyn KeyResolver> = Arc::new(PostgresKeyResolver::new(Arc::clone(pool)));
     let auth = Arc::new(
@@ -1163,9 +1438,63 @@ pub(super) fn hub_door(
     }
     let mut families = selectable(Some(pool), home);
     families.extend_from_slice(extra);
+    if let Some(grants) = grants {
+        let table = GrantTable::build(&families, &surfaces())
+            .unwrap_or_else(|error| panic!("the claimants' grant table: {error}"));
+        state.context = Arc::new(grant_context(table, grants));
+    }
     let routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
     let table = RouteTable::new(&families, &routes, &state);
     FrontDoor::new(state, table)
+}
+
+/// The grant service of a door with test claimants: the run's seeded deployment row is its
+/// signing context, as Python's grant service holds it. No production grant service exists yet,
+/// and Python's durable revocation callback (servers.py:577-595) is not ported, so no generation
+/// reads revoked; no grant-group recording presents a revoked generation.
+struct RunGrants {
+    deployment_token: String,
+    signing_secret: String,
+}
+
+impl GrantService for RunGrants {
+    fn context(&self) -> Option<GrantContext> {
+        Some(GrantContext {
+            deployment_token: self.deployment_token.clone(),
+            fencing_epoch: seed::FENCING_EPOCH,
+            signing_secret: self.signing_secret.clone(),
+            local_machine_id: Some(MACHINE.to_owned()),
+        })
+    }
+
+    fn principal_revoked<'a>(
+        &'a self,
+        _grant: &'a GrantBundle,
+    ) -> BoxFut<'a, Result<bool, LookupError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+/// An unconfigured family context carrying `table` and `grants`.
+fn grant_context(table: GrantTable, grants: RunGrants) -> FamilyContext {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = ContextExtensions::new();
+    extensions.insert(table);
+    let service: Arc<dyn GrantService> = Arc::new(grants);
+    extensions.insert(service);
+    FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: PathBuf::new(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
 }
 
 pub(super) fn run_pool(url: &str) -> Arc<Pool> {
@@ -1205,9 +1534,10 @@ async fn in_run<T>(
         db.batch_execute("SET TIME ZONE 'UTC'")
             .await
             .map_err(|error| error.to_string())?;
-        seed::seed_run(&db, home, url, &operator, &random_text(), &break_glass).await?;
+        let grant_secret = random_text();
+        seed::seed_run(&db, home, url, &operator, &grant_secret, &break_glass).await?;
         let pool = run_pool(url);
-        let door = native_door(&pool, home, extra);
+        let door = native_door(&pool, home, extra, &grant_secret);
         let run = RunContext {
             door: &door,
             db: &db,
@@ -1510,15 +1840,86 @@ fn native_leg_config() {
     );
 }
 
-/// The runtime-grant routes. [`GRANT_CLAIMANTS`] stays empty until a test claimant binds the
-/// runtime-grant class (R38.6), so every grant route reaches the down backend until then.
+/// The runtime-grant routes, through the test claimant binding every grant row (R38.6). The
+/// listed successes compare without their bodies while the claimant serves them.
 #[test]
 fn native_leg_grant_routes() {
-    let outcomes = replay_group(Group::GrantRoutes, GRANT_CLAIMANTS);
+    let claimant: &'static dyn RouteFamily<FrontDoorState> = grant_claimant();
+    let outcomes = replay_group(Group::GrantRoutes, &[claimant]);
     assert_native(
         Group::GrantRoutes,
         &outcomes,
-        "no family binds the runtime-grant class yet",
+        "a grant route reached the down backend",
+    );
+}
+
+/// [`CLAIMANT_SUCCESSES`] is exactly the grant-group cases Python recorded as a 2xx: a recorded
+/// success outside it fails, and so does a listed name that is absent or not recorded 2xx.
+#[test]
+fn claimant_successes_are_the_recorded_grant_successes() {
+    let recorded: BTreeSet<String> = group_cases(Group::GrantRoutes)
+        .into_iter()
+        .filter(|case| {
+            let status = case
+                .response
+                .as_ref()
+                .and_then(|response| response["status"].as_u64())
+                .expect("a grant case records a status");
+            (200..300).contains(&status)
+        })
+        .map(|case| case.name)
+        .collect();
+    let listed: BTreeSet<String> = CLAIMANT_SUCCESSES
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        listed.len(),
+        CLAIMANT_SUCCESSES.len(),
+        "a name is listed twice"
+    );
+    assert_eq!(listed, recorded);
+}
+
+/// The admission check that stands in for body equality refuses each wrong record for its own
+/// reason, and accepts the right one.
+#[test]
+fn served_once_refuses_every_wrong_admission_record() {
+    let grant = "grant AgentRun 11111111-0000-4000-8000-000000000001 ";
+    let served = |summaries: &[&str]| -> Vec<Served> {
+        summaries
+            .iter()
+            .map(|summary| ((*summary).to_owned(), None))
+            .collect()
+    };
+    let admitted = "grant AgentRun 11111111-0000-4000-8000-000000000001 agent agent_run";
+    assert_eq!(served_once(&served(&[admitted]), grant), Ok(()));
+    assert_eq!(served_once(&served(&["Browser"]), "Browser"), Ok(()));
+    let wrong_kind = "grant Interactive 11111111-0000-4000-8000-000000000001 operator -";
+    assert_eq!(
+        served_once(&served(&[wrong_kind]), grant),
+        Err(format!(
+            "the claimant admitted {wrong_kind:?}, not {grant:?}"
+        ))
+    );
+    let wrong_project = "grant AgentRun 22222222-0000-4000-8000-000000000002 agent agent_run";
+    assert_eq!(
+        served_once(&served(&[wrong_project]), grant),
+        Err(format!(
+            "the claimant admitted {wrong_project:?}, not {grant:?}"
+        ))
+    );
+    assert_eq!(
+        served_once(&served(&["ApiKey"]), "Browser"),
+        Err("the claimant admitted \"ApiKey\", not \"Browser\"".to_owned())
+    );
+    assert_eq!(
+        served_once(&served(&[]), grant),
+        Err("the claimant served 0 requests, not one".to_owned())
+    );
+    assert_eq!(
+        served_once(&served(&[admitted, admitted]), grant),
+        Err("the claimant served 2 requests, not one".to_owned())
     );
 }
 
