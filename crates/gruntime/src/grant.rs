@@ -138,7 +138,7 @@ pub(crate) fn malformed_grant() -> Response<Body> {
 pub(crate) fn hub_failed(error: impl Into<Box<dyn Error + Send + Sync>>) -> Response<Body> {
     let error = error.into();
     if is_pool_unavailable(&*error) {
-        eprintln!("gdaemon runtime: hub temporarily unavailable");
+        tracing::warn!(target: "gobby.runtime", "gdaemon runtime: hub temporarily unavailable");
         let (status, body) = hub_unavailable();
         return json_response(status, body);
     }
@@ -146,7 +146,10 @@ pub(crate) fn hub_failed(error: impl Into<Box<dyn Error + Send + Sync>>) -> Resp
 }
 
 pub(crate) fn internal(error: impl Debug) -> Response<Body> {
-    eprintln!("gdaemon runtime: grant presentation failed: {error:?}");
+    tracing::error!(
+        target: "gobby.runtime",
+        "gdaemon runtime: grant presentation failed: {error:?}"
+    );
     json_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({"status": "error", "message": "Internal server error", "error_logged": true}),

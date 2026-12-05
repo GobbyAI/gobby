@@ -89,7 +89,7 @@ enum Subject {
 
 fn local_machine(state: &RuntimeState) -> Result<Uuid, Box<Response<Body>>> {
     let machine = read_machine_id_from_home(&state.home).map_err(|error| {
-        eprintln!("gdaemon runtime: machine id unreadable: {error}");
+        tracing::error!(target: "gobby.runtime", "gdaemon runtime: machine id unreadable: {error}");
         Box::new(grant_unavailable())
     })?;
     Uuid::parse_str(machine.trim()).map_err(|_| Box::new(grant_unavailable()))

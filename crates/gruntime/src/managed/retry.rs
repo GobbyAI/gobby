@@ -89,7 +89,8 @@ async fn retried(
             .await
         {
             Err(error) if error.is_transient() => {
-                log::warn!(
+                tracing::warn!(
+                    target: "gobby.runtime",
                     "managed credential rotation transient failure for {}; retrying in {delay:?}: {error}",
                     request.managed_execution_id
                 );

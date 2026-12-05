@@ -67,7 +67,8 @@ pub fn materialize_bootstrap(
     replace_private_file(&bootstrap_path, ".bootstrap-", payload.as_bytes())
         .map_err(|_| issuance())?;
     if let Err(error) = File::open(&execution_root).and_then(|directory| directory.sync_all()) {
-        log::warn!(
+        tracing::warn!(
+            target: "gobby.runtime",
             "managed bootstrap directory sync failed after the rename: {}",
             error.kind()
         );

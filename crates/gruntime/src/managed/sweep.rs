@@ -84,7 +84,10 @@ pub async fn rotate_due_on_hub(
     let signing = read_fence(&pool, &deployment_token)
         .await
         .unwrap_or_else(|error| {
-            log::error!("Managed credential rotation has no grant signing context: {error}");
+            tracing::error!(
+                target: "gobby.runtime",
+                "Managed credential rotation has no grant signing context: {error}"
+            );
             None
         })
         .filter(|fence| !fence.secret.is_empty())
@@ -133,7 +136,10 @@ impl ManagedCredentials {
             match self.issue_attempt(request, Some(context)).await? {
                 Ok(credential) => credentials.push(credential),
                 Err(error) => {
-                    log::error!("Managed credential recovery failed for {execution}: {error}");
+                    tracing::error!(
+                        target: "gobby.runtime",
+                        "Managed credential recovery failed for {execution}: {error}"
+                    );
                 }
             }
         }
@@ -168,7 +174,10 @@ impl ManagedCredentials {
                 Ok(credential) => credentials.extend(credential),
                 // One principal that keeps failing must not leave the ones after it to expire.
                 Err(error @ (RotationError::Issuance(_) | RotationError::IssuanceOutage(..))) => {
-                    log::error!("Managed credential rotation failed for {execution}: {error}");
+                    tracing::error!(
+                        target: "gobby.runtime",
+                        "Managed credential rotation failed for {execution}: {error}"
+                    );
                 }
                 Err(error) => return Err(error),
             }

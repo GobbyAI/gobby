@@ -398,7 +398,8 @@ async fn issue_for_agent(
         renew_maintenance(credentials, renewal, expires_at, launch_signing)
             .await
             .map_err(|error| {
-                eprintln!(
+                tracing::error!(
+                    target: "gobby.runtime",
                     "gdaemon runtime: maintenance renewal failed for {execution_id}: {error}"
                 );
                 Box::new(credential_failed())
@@ -461,7 +462,10 @@ fn managed_refusal(error: &RotationError) -> Response<Body> {
             rejection("claims_mismatch", &error.to_string())
         }
         _ => {
-            eprintln!("gdaemon runtime: grant credential issuance failed: {error}");
+            tracing::error!(
+                target: "gobby.runtime",
+                "gdaemon runtime: grant credential issuance failed: {error}"
+            );
             credential_failed()
         }
     }
@@ -470,7 +474,7 @@ fn managed_refusal(error: &RotationError) -> Response<Body> {
 /// The daemon's own machine, as the file and as the UUID the issuer keys on.
 fn local_machine(home: &Path) -> Result<(String, Uuid), Box<Response<Body>>> {
     let machine = read_machine_id_from_home(home).map_err(|error| {
-        eprintln!("gdaemon runtime: machine id unreadable: {error}");
+        tracing::error!(target: "gobby.runtime", "gdaemon runtime: machine id unreadable: {error}");
         grant_unavailable()
     })?;
     let uuid = Uuid::parse_str(&machine).map_err(|_| grant_unavailable())?;
