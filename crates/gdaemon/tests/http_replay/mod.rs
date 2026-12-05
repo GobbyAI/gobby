@@ -853,7 +853,7 @@ pub(crate) fn no_waivers() -> WaiverManifest {
 
 /// A manifest's cases as a proxied leg replays them. A waiver covers only the native answer, so a
 /// proxied leg must still answer the Python recording of a waived case.
-fn proxied_cases(manifest: &Path) -> Vec<Case> {
+pub(crate) fn proxied_cases(manifest: &Path) -> Vec<Case> {
     let mut cases = corpus::load_manifest(manifest).expect("manifest");
     for case in &mut cases {
         case.waiver = None;
