@@ -675,6 +675,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "admin_lifecycle",
             "health",
             "projects",
+            "sessions",
             "startup_progress",
             "tasks",
             "terminal_ws"
@@ -728,7 +729,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 5, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 7, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -792,6 +793,7 @@ fn families_list_holds_no_surface() {
             "admin_lifecycle",
             "health",
             "projects",
+            "sessions",
             "startup_progress",
             "tasks",
             "terminal_ws"
@@ -1285,6 +1287,7 @@ fn activation_plan_excludes_surfaces() {
             "admin_lifecycle",
             "health",
             "projects",
+            "sessions",
             "startup_progress",
             "tasks",
             "terminal_ws"
@@ -1326,6 +1329,7 @@ async fn composition_preserves_startup() {
             "admin_lifecycle",
             "health",
             "projects",
+            "sessions",
             "startup_progress",
             "tasks",
             "terminal_ws"
@@ -1352,6 +1356,7 @@ async fn composition_preserves_startup() {
                 "admin_lifecycle",
                 "health",
                 "projects",
+                "sessions",
                 "startup_progress",
                 "tasks",
                 "terminal_ws",
