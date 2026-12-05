@@ -24,6 +24,10 @@ use crate::lifecycle::worker_ops::tests::{Answer, rig};
 use crate::mcp::caller_sessions::HubCallerSessions;
 use crate::mcp::intercept::CallerSessions;
 
+#[cfg(unix)]
+#[path = "replay.rs"]
+mod replay;
+
 const USER: &str = "26000000-0000-4000-8000-000000000001";
 const MACHINE: &str = "26000000-0000-4000-8000-000000000002";
 const PROJECT: &str = "26000000-0000-4000-8000-000000000003";
@@ -40,7 +44,7 @@ enum State<'a> {
     Transcript(&'a Path),
 }
 
-fn database(key: &str, state: State<'_>) -> Result<Option<RunDatabase>> {
+fn open_database() -> Result<Option<RunDatabase>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => return Ok(None),
@@ -52,7 +56,7 @@ fn database(key: &str, state: State<'_>) -> Result<Option<RunDatabase>> {
     );
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
-    let run = start_migrated_run_database(
+    Ok(Some(start_migrated_run_database(
         &guard,
         identity.runner_protocol_version,
         &identity.root_hash,
@@ -61,28 +65,45 @@ fn database(key: &str, state: State<'_>) -> Result<Option<RunDatabase>> {
             SchemaRunner::new(&mut client, "public")?.apply()?;
             Ok(())
         },
-    )?;
-    let mut client = connect_readwrite_without_grant(run.url())?;
-    client.batch_execute(&format!(
+    )?))
+}
+
+fn seed_api_key(client: &mut postgres::Client, key: &str, machine: &str) -> Result<()> {
+    client.execute(
         "INSERT INTO users (id, email, name, password_hash)
-         VALUES ('{USER}', 'terminal@example.test', 'Fixture', 'fixture');
-         INSERT INTO machines (id, hostname, owner_user_id)
-         VALUES ('{MACHINE}', 'terminal-fixture', '{USER}');
-         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'Terminal fixture');
-         INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
-         VALUES ('{CALLER}', 'terminal-sender', '{MACHINE}', 'codex', '{PROJECT}', 'active'),
-                ('{TARGET}', 'terminal-recipient', '{MACHINE}', 'codex', '{PROJECT}', 'active');"
-    ))?;
+         VALUES ($1::text::uuid, 'terminal@example.test', 'Fixture', 'fixture')",
+        &[&USER],
+    )?;
+    client.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         VALUES ($1::text::uuid, 'terminal-fixture', $2::text::uuid)",
+        &[&machine, &USER],
+    )?;
     client.execute(
         "INSERT INTO api_keys (id, user_id, machine_id, key_hash, key_hint, label)
          VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3, $4, 'terminal fixture')",
         &[
             &USER,
-            &MACHINE,
+            &machine,
             &api_key_format::hash(key),
             &api_key_format::hint(key),
         ],
     )?;
+    Ok(())
+}
+
+fn database(key: &str, state: State<'_>) -> Result<Option<RunDatabase>> {
+    let Some(run) = open_database()? else {
+        return Ok(None);
+    };
+    let mut client = connect_readwrite_without_grant(run.url())?;
+    seed_api_key(&mut client, key, MACHINE)?;
+    client.batch_execute(&format!(
+        "INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'Terminal fixture');
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+         VALUES ('{CALLER}', 'terminal-sender', '{MACHINE}', 'codex', '{PROJECT}', 'active'),
+                ('{TARGET}', 'terminal-recipient', '{MACHINE}', 'codex', '{PROJECT}', 'active');"
+    ))?;
     match state {
         State::Sessions => {}
         State::LiveTerminal => insert_terminal(&mut client, MACHINE)?,
@@ -186,14 +207,7 @@ fn invoke(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let pool = Arc::new(Pool::build(
-            run.url(),
-            PoolSettings {
-                max_size: 4,
-                application_name: "gobby-gdaemon-terminal-tools-test".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?);
+        let pool = pool_for(&run)?;
         let context = verified_context(Arc::clone(&pool), &key).await?;
         let script = rig(answers);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
@@ -206,6 +220,17 @@ fn invoke(
             frames: script.worker.frames(),
         }))
     })
+}
+
+fn pool_for(run: &RunDatabase) -> Result<Arc<Pool>> {
+    Ok(Arc::new(Pool::build(
+        run.url(),
+        PoolSettings {
+            max_size: 4,
+            application_name: "gobby-gdaemon-terminal-tools-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?))
 }
 
 #[test]
