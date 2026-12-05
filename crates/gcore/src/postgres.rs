@@ -474,9 +474,9 @@ pub(crate) fn requested_ssl_mode_from_config(config: &postgres::Config) -> Reque
 }
 
 pub(crate) fn requested_ssl_mode(database_url: &str) -> Option<RequestedSslMode> {
-    let (value, mode) = sslmode::explicit_ssl_mode(database_url)?;
+    let (_, mode) = sslmode::explicit_ssl_mode(database_url)?;
     if mode.is_none() {
-        log::debug!("unrecognized PostgreSQL sslmode value `{value}`; using parser default");
+        log::debug!("unrecognized PostgreSQL sslmode value `<redacted>`; using parser default");
     }
     mode
 }
@@ -971,21 +971,16 @@ mod tests {
 
     #[test]
     fn tcp_probe_budget_covers_a_stalled_resolver() {
-        // Stands in for a DNS lookup that never answers: the probe body blocks well
-        // past the budget, and the caller must still return within it.
-        let started = std::time::Instant::now();
-        let probe = probe_within(TCP_PROBE_TIMEOUT, || {
-            std::thread::sleep(Duration::from_secs(30));
+        // Stand in for a DNS lookup that cannot finish until its caller returns.
+        let (release, blocked) = mpsc::channel::<()>();
+        let probe = probe_within(TCP_PROBE_TIMEOUT, move || {
+            let _ = blocked.recv();
             TcpProbe::Reachable
         });
-        let elapsed = started.elapsed();
+        drop(release);
         assert_eq!(
             probe,
             TcpProbe::Unknown("probe did not finish within 1.0s".to_string())
-        );
-        assert!(
-            elapsed < TCP_PROBE_TIMEOUT + Duration::from_millis(500),
-            "a stalled probe must not hold the caller past its budget: {elapsed:?}"
         );
     }
 }

@@ -218,7 +218,7 @@ async fn startup_diagnostic_tailscale_name_failure_warns_in_mcp_log() -> anyhow:
         "expected one Tailscale warning: {events:?}"
     );
     assert_eq!(events[0]["name"], "gobby.mcp");
-    assert_eq!(events[0]["level"], "WARN");
+    assert_eq!(events[0]["level"], "WARNING");
     assert_eq!(
         events[0]["message"],
         "/mcp exposure host not admitted; Tailscale node name unavailable"

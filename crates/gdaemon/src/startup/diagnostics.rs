@@ -19,6 +19,7 @@ enum Diagnostic {
     #[cfg(any(unix, test))]
     UnrecognizedSslMode,
     TlsFallback(TlsFallback),
+    TailscaleNodeNameUnavailable,
     InvalidPort {
         key: String,
         error: ParseIntError,
@@ -36,6 +37,10 @@ pub(crate) struct StartupDiagnostics {
 }
 
 impl StartupDiagnostics {
+    pub(crate) fn tailscale_node_name_unavailable(&self) {
+        self.record(Diagnostic::TailscaleNodeNameUnavailable);
+    }
+
     #[cfg(any(unix, test))]
     pub(crate) fn build_serve_pool(&self, url: &str) -> anyhow::Result<Pool> {
         let pool = crate::native_pools::build_serve(url)?;
@@ -91,6 +96,10 @@ impl StartupDiagnostics {
                 Diagnostic::TlsFallback(error) => tracing::debug!(
                     target: TARGET,
                     "PostgreSQL sslmode=prefer TLS attempt failed; retrying without TLS: {error}"
+                ),
+                Diagnostic::TailscaleNodeNameUnavailable => tracing::warn!(
+                    target: "gobby.mcp",
+                    "/mcp exposure host not admitted; Tailscale node name unavailable"
                 ),
                 Diagnostic::InvalidPort {
                     key,

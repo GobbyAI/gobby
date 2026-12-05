@@ -400,6 +400,7 @@ where
         ));
         extensions.insert(tools);
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
+        extensions.insert(diagnostics.clone());
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
