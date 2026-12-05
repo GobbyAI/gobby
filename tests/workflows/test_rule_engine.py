@@ -717,13 +717,23 @@ def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
     command_arguments = (
         r"""(?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*"""
     )
-    for name, command, recursive_flag in (
-        ("synthetic-cache-delete", "rm", "[rR]"),
-        ("synthetic-cache-permissions", "(?:chmod|chown)", "R"),
+    for name, command, short_flag, long_flag in (
+        (
+            "synthetic-cache-delete",
+            "rm",
+            "[rR]",
+            "--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive)",
+        ),
+        (
+            "synthetic-cache-permissions",
+            "(?:chmod|chown)",
+            "R",
+            "--(?:rec|recu|recur|recurs|recursi|recursiv|recursive)",
+        ),
     ):
         pattern = (
             rf"{command_prefix}{command}[ \t]+{command_arguments}"
-            rf"(?:-[A-Za-z]*{recursive_flag}[A-Za-z]*|--recursive)(?=\s|$)"
+            rf"(?:-[A-Za-z]*{short_flag}[A-Za-z]*|{long_flag})(?=\s|$)"
         )
         _insert_rule(
             manager,
@@ -825,6 +835,8 @@ async def test_cache_maintenance_rejects_other_commands(
         "rm -frf",
         "rm -f -r",
         "rm -r -f",
+        "rm --r",
+        "rm --rec",
         "rm --recursive",
         "rm -f --recursive",
         r"\rm -rf",
@@ -834,6 +846,8 @@ async def test_cache_maintenance_rejects_other_commands(
         "command rm -rf",
         "sudo rm -rf",
         "xargs rm -rf",
+        "chmod --rec u+w",
+        "chmod --recur u+w",
         "chmod --recursive u+w",
         "chmod -f --recursive u+w",
         "chmod -fR u+w",
@@ -846,6 +860,7 @@ async def test_cache_maintenance_rejects_other_commands(
         "command chmod -R u+w",
         "sudo chmod -R u+w",
         "xargs chmod -R u+w",
+        "chown --rec owner",
         "chown --recursive owner",
         "xargs chown -R owner",
     ],
