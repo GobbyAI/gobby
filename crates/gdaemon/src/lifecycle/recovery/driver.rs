@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
@@ -29,6 +29,7 @@ pub(crate) use order::has_no_work;
 /// Runs the recovery order for each spawn of one supervisor process.
 pub struct RecoveryDriver {
     admission: Option<AdmissionWriter>,
+    cron_lease: Mutex<Option<Arc<crate::cron_runtime::CronLease>>>,
     /// The compiled order.
     order: &'static [SlotSpec],
     /// The frozen native registrations.
@@ -129,6 +130,7 @@ impl RecoveryDriver {
     ) -> Self {
         Self {
             admission: None,
+            cron_lease: Mutex::new(None),
             order,
             native,
             entries,

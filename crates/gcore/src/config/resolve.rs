@@ -106,6 +106,16 @@ pub trait ConfigSource {
 
     /// Resolve interpolation patterns in a config value.
     fn resolve_value(&mut self, value: &str) -> anyhow::Result<String>;
+
+    /// Report a rejected port and the resulting default.
+    fn warn_invalid_port(&mut self, key: &str, error: std::num::ParseIntError, default: u16) {
+        log::warn!("invalid port for config key {key:?}: {error}; using default {default}");
+    }
+
+    /// Report a value that could not be resolved.
+    fn warn_failed_resolution(&mut self, key: &str, error: &anyhow::Error) {
+        log::warn!("failed to resolve config key {key:?}: {error}");
+    }
 }
 
 /// Generic primary/fallback source for non-env layered configuration.
@@ -533,9 +543,7 @@ fn resolve_config_port(source: &mut impl ConfigSource, config_key: &str, default
     match resolved.parse::<u16>() {
         Ok(port) => port,
         Err(error) => {
-            log::warn!(
-                "invalid port for config key {config_key:?}: {error}; using default {default}"
-            );
+            source.warn_invalid_port(config_key, error, default);
             default
         }
     }
@@ -552,7 +560,7 @@ fn resolve_non_empty(
     let resolved = match source.resolve_value(value) {
         Ok(resolved) => resolved,
         Err(error) => {
-            log::warn!("failed to resolve config key {source_key:?}: {error}");
+            source.warn_failed_resolution(source_key, &error);
             return None;
         }
     };

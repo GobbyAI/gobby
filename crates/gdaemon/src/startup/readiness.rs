@@ -107,8 +107,24 @@ impl ReadinessConfig {
     pub fn from_values(
         revision: i64,
         test_mode: bool,
+        values: BTreeMap<String, String>,
+        falkor_password: Option<RedactedSecret>,
+    ) -> Self {
+        Self::from_values_with_source(
+            revision,
+            test_mode,
+            values,
+            falkor_password,
+            DaemonServedConfig::new,
+        )
+    }
+
+    pub(super) fn from_values_with_source<S: gobby_core::config::ConfigSource>(
+        revision: i64,
+        test_mode: bool,
         mut values: BTreeMap<String, String>,
         falkor_password: Option<RedactedSecret>,
+        source: impl FnOnce(i64, BTreeMap<String, String>) -> S,
     ) -> Self {
         values.remove(FALKOR_PASSWORD_KEY);
         values.remove(TEST_MODE_KEY);
@@ -119,7 +135,7 @@ impl ReadinessConfig {
             values.insert(FALKOR_HOST_KEY.to_owned(), DEFAULT_FALKOR_HOST.to_owned());
         }
         let graph = values.get(FALKOR_GRAPH_KEY).cloned();
-        let mut source = DaemonServedConfig::new(revision, values);
+        let mut source = source(revision, values);
         let qdrant_url = resolve_qdrant_config(&mut source).and_then(|qdrant| qdrant.url);
         // With a usable host the resolver always answers; port 0 would only fail the probe.
         let (falkor_host, falkor_port) = resolve_falkordb_config(&mut source).map_or_else(
@@ -233,11 +249,25 @@ pub trait ReadinessConfigReader {
 pub struct StoredConfigReader {
     pool: Arc<Pool>,
     secrets: SecretStore,
+    diagnostics: Option<super::diagnostics::StartupDiagnostics>,
 }
 
 impl StoredConfigReader {
     pub fn new(pool: Arc<Pool>, secrets: SecretStore) -> Self {
-        Self { pool, secrets }
+        Self {
+            pool,
+            secrets,
+            diagnostics: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_startup_diagnostics(
+        mut self,
+        diagnostics: super::diagnostics::StartupDiagnostics,
+    ) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
     }
 
     /// The revision and the [`KEYS`] rows in one read-only snapshot, released before it returns.
@@ -323,8 +353,12 @@ impl ReadinessConfigReader for StoredConfigReader {
             .into_iter()
             .filter_map(|(key, value)| value.map(|value| (key, value)))
             .collect();
-        let config = ReadinessConfig::from_values(revision, test_mode, values, password);
-        Ok(config)
+        Ok(match &self.diagnostics {
+            Some(diagnostics) => {
+                diagnostics.readiness_config(revision, test_mode, values, password)
+            }
+            None => ReadinessConfig::from_values(revision, test_mode, values, password),
+        })
     }
 }
 
