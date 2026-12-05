@@ -9,11 +9,9 @@
 //! through the REST routes' fixture door instead, whose Python is a stand-in.
 //!
 //! The corpus's stdio MCP cases replay through the same workspace-built gmcp driver over the
-//! stdio transport. No stdio case replays equal yet: each difference from the Python recording
-//! is a tracked divergence below, and its test asserts the difference exactly, so the test
-//! fails once gmcp's answer changes.
+//! stdio transport. The tests compare the whole recorded Python reply, accounting only for
+//! the approved omission in the unbound-credential text tracked below.
 
-use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -45,23 +43,22 @@ use crate::http_replay::corpus::{self, Case, Kind};
 use crate::http_replay::{Transports, mcp_session, observe, open_window, v3_manifest};
 use crate::mcp_intercept::CALLER_PROJECT;
 
-/// A difference between gmcp's stdio answer and Python's recorded one, tracked until gmcp's
-/// answer changes.
+/// An approved difference between gmcp's stdio answer and Python's recording.
 struct Divergence {
     /// The stdio corpus cases whose replay shows the difference.
     cases: &'static [&'static str],
     /// What differs.
     difference: &'static str,
-    /// Who changes gmcp's answer.
+    /// Who owns gmcp's answer.
     owner: &'static str,
-    /// The checkpoint the difference blocks.
-    blocks: &'static str,
+    /// The checkpoint that tracks the approved difference.
+    checkpoint: &'static str,
     /// The gmcp source of the answer.
     source: &'static str,
 }
 
-/// The stdio cases whose only difference is gmcp's `resultType` key.
-const RESULT_TYPE_ONLY: [&str; 5] = [
+/// The successful project and MCP server calls replayed by this module.
+const SUCCESSFUL_CASES: [&str; 5] = [
     "projects_stdio_init_project_named",
     "mux_stdio_list_mcp_servers",
     "mux_stdio_add_mcp_server",
@@ -80,42 +77,13 @@ const UNBOUND: [&str; 4] = [
 /// The stdio case that calls `init_project` with no arguments.
 const INIT_PROJECT_NO_ARGUMENTS: [&str; 1] = ["projects_stdio_init_project"];
 
-/// Every stdio corpus case, by the divergences its replay shows.
-const DIVERGENCES: [Divergence; 3] = [
-    Divergence {
-        cases: &[
-            "mcp_stdio_gobby_list_tools",
-            "projects_stdio_init_project",
-            "projects_stdio_init_project_named",
-            "mux_stdio_list_mcp_servers",
-            "mux_stdio_add_mcp_server",
-            "mux_stdio_add_mcp_server_unbound",
-            "mux_stdio_remove_mcp_server",
-            "mux_stdio_remove_mcp_server_unbound",
-            "mux_stdio_import_mcp_server",
-            "mux_stdio_import_mcp_server_unbound",
-        ],
-        difference: "gmcp's JSON-RPC result carries resultType \"complete\"; Python's carries none",
-        owner: "MCP-CRATE",
-        blocks: "CP-WAVE5-CUT",
-        source: "crates/gmcp (the rmcp CallToolResult it serializes)",
-    },
-    Divergence {
-        cases: &UNBOUND,
-        difference: "the session_credential_unbound refusal's error text is gmcp's, not Python's",
-        owner: "MCP-CRATE",
-        blocks: "CP-WAVE5-CUT",
-        source: "crates/gmcp/src/daemon.rs unbound_refusal",
-    },
-    Divergence {
-        cases: &INIT_PROJECT_NO_ARGUMENTS,
-        difference: "init_project with no arguments answers gmcp's CLI-access refusal, where Python \
-                     answers its argument validation error with isError true",
-        owner: "MCP-CRATE",
-        blocks: "CP-WAVE5-CUT",
-        source: "crates/gmcp/src/tools.rs init_project",
-    },
-];
+const DIVERGENCES: [Divergence; 1] = [Divergence {
+    cases: &UNBOUND,
+    difference: "session_credential_unbound omits Python's sentence about shared app-server binding",
+    owner: "MCP-CRATE",
+    checkpoint: "CP-WAVE5-CUT",
+    source: "crates/gmcp/src/daemon.rs unbound_refusal",
+}];
 
 /// Python's recorded refusal text for a client with no session-bound credential.
 const PYTHON_UNBOUND: &str = "no session credential is bound to this CLI process; the \
@@ -124,15 +92,8 @@ const PYTHON_UNBOUND: &str = "no session credential is bound to this CLI process
     with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)";
 
 /// gmcp's refusal text for a client with no session-bound credential.
-const GMCP_UNBOUND: &str = "this session has no session-bound credential, so the request was \
-    not sent; start the session from its CLI so its SessionStart hook stores one. A Codex \
-    thread on Codex's shared app-server binds once its start has registered it to that worker \
-    and its session exists; if it still cannot, relaunch it with `codex resume --no-daemon \
-    <session id>` (or `codex --no-daemon`)";
-
-/// gmcp's `init_project` answer, whatever its arguments.
-const GMCP_INIT_PROJECT: &str = "Project initialization requires CLI access. Use 'gobby init' \
-    command instead.";
+const GMCP_UNBOUND: &str = "no session credential is bound to this CLI process; the \
+    session's SessionStart hook must run from this CLI before its MCP tools can act.";
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -180,21 +141,13 @@ fn replayed(gmcp: &GmcpStdio, names: &[&str]) -> Vec<(String, Value, Value)> {
     })
 }
 
-/// `answer` with gmcp's `resultType` key added to its result.
-fn with_result_type(answer: &Value) -> Value {
-    let mut answer = answer.clone();
-    answer["result"]["resultType"] = json!("complete");
-    answer
-}
-
-/// gmcp's whole answer to the unbound case `name`, whose Python answer is `recorded`: the
-/// recording with gmcp's refusal text in place of Python's, and `resultType` added.
+/// The recorded unbound reply with Python's shared app-server sentence omitted.
 pub(crate) fn unbound_answer(name: &str, recorded: &Value) -> Value {
     assert_eq!(
         recorded["result"]["structuredContent"]["error"], PYTHON_UNBOUND,
         "{name}: Python's refusal text"
     );
-    let mut expected = with_result_type(recorded);
+    let mut expected = recorded.clone();
     expected["result"]["structuredContent"]["error"] = json!(GMCP_UNBOUND);
     let text = recorded["result"]["content"][0]["text"]
         .as_str()
@@ -213,16 +166,9 @@ fn teardown(harness: Arc<GatewayHarness>) {
 
 #[test]
 fn every_stdio_case_is_tracked_with_its_owner_and_checkpoint() {
-    let all: BTreeSet<&str> = DIVERGENCES[0].cases.iter().copied().collect();
     let cases: Vec<String> = stdio_cases().into_iter().map(|case| case.name).collect();
-    assert_eq!(cases.len(), 10, "ten stdio corpus cases");
-    assert_eq!(
-        cases.iter().map(String::as_str).collect::<BTreeSet<_>>(),
-        all,
-        "every stdio case shows the result-type divergence"
-    );
-    // Lists, not sets, so a case named twice differs. The driver refuses a replay this table
-    // does not name, so the table is every replay there is.
+    assert_eq!(cases.len(), 11, "eleven stdio corpus cases");
+    // Compare sorted lists so duplicate ownership entries fail just like missing entries.
     let mut owned: Vec<&str> = STDIO_REPLAYS.iter().map(|(case, _)| *case).collect();
     owned.sort_unstable();
     let mut recorded: Vec<&str> = cases.iter().map(String::as_str).collect();
@@ -232,7 +178,8 @@ fn every_stdio_case_is_tracked_with_its_owner_and_checkpoint() {
         assert!(
             !divergence.difference.is_empty()
                 && divergence.owner == "MCP-CRATE"
-                && divergence.blocks == "CP-WAVE5-CUT"
+                && divergence.checkpoint == "CP-WAVE5-CUT"
+                && divergence.cases.iter().all(|case| recorded.contains(case))
                 && !divergence.source.is_empty(),
             "{} names its owner and checkpoint",
             divergence.difference
@@ -321,11 +268,11 @@ fn lines_that_are_not_the_reply_do_not_extend_the_deadline() {
 }
 
 #[test]
-fn stdio_cases_differ_from_python_only_by_gmcps_result_type() {
+fn successful_stdio_cases_match_pythons_recordings() {
     // The listing case was recorded on a daemon carrying its family's startup fixtures.
     let family = stdio_cases()
         .into_iter()
-        .find(|case| case.name == RESULT_TYPE_ONLY[1])
+        .find(|case| case.name == "mux_stdio_list_mcp_servers")
         .expect("the listing case")
         .family;
     let harness = Arc::new(GatewayHarness::start(HarnessOptions {
@@ -335,23 +282,15 @@ fn stdio_cases_differ_from_python_only_by_gmcps_result_type() {
         })),
         ..HarnessOptions::default()
     }));
-    let replayed = replayed(&harness.gmcp_stdio(), &RESULT_TYPE_ONLY);
+    let replayed = replayed(&harness.gmcp_stdio(), &SUCCESSFUL_CASES);
     teardown(harness);
     for (name, observed, recorded) in replayed {
-        assert!(
-            recorded["result"].get("resultType").is_none(),
-            "{name}: Python's answer has no resultType"
-        );
-        assert_eq!(
-            observed,
-            with_result_type(&recorded),
-            "{name}: gmcp answers the recording with resultType added"
-        );
+        assert_eq!(observed, recorded, "{name}: Python's recorded answer");
     }
 }
 
 #[test]
-fn unbound_stdio_cases_answer_gmcps_refusal_text() {
+fn unbound_stdio_cases_omit_only_the_shared_app_server_sentence() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
     // The first unbound case replays in the HTTP replay driver's stdio transport test.
     let replayed = replayed(&harness.gmcp_stdio(), &UNBOUND[1..]);
@@ -360,13 +299,13 @@ fn unbound_stdio_cases_answer_gmcps_refusal_text() {
         assert_eq!(
             observed,
             unbound_answer(&name, &recorded),
-            "{name}: gmcp's refusal text"
+            "{name}: Python's recorded refusal with the approved omission"
         );
     }
 }
 
 #[test]
-fn init_project_without_arguments_answers_gmcps_refusal() {
+fn init_project_without_arguments_matches_pythons_validation_error() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
     let replayed = replayed(&harness.gmcp_stdio(), &INIT_PROJECT_NO_ARGUMENTS);
     teardown(harness);
@@ -387,19 +326,9 @@ fn init_project_without_arguments_answers_gmcps_refusal() {
         }}),
         "{name}: Python's validation error"
     );
-    let refusal = json!({"success": false, "error": GMCP_INIT_PROJECT});
     assert_eq!(
-        observed,
-        &json!({"jsonrpc": "2.0", "id": 2, "result": {
-            "resultType": "complete",
-            "content": [{
-                "type": "text",
-                "text": serde_json::to_string_pretty(&refusal).expect("a JSON refusal"),
-            }],
-            "structuredContent": refusal,
-            "isError": false,
-        }}),
-        "{name}: gmcp's CLI-access refusal"
+        observed, recorded,
+        "{name}: Python's recorded validation error"
     );
 }
 
@@ -516,7 +445,6 @@ fn meta_tool_answers(wait_tool: &str) -> [Value; 4] {
 /// value differs.
 fn gmcp_reply(answer: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": 2, "result": {
-        "resultType": "complete",
         "content": [{
             "type": "text",
             "text": serde_json::to_string_pretty(answer).expect("a JSON answer"),
@@ -549,14 +477,9 @@ fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
     teardown(harness);
 
     for ((name, arguments), (gmcp_answer, python_answer)) in calls.iter().zip(&answers) {
-        assert!(
-            python_answer["result"].get("resultType").is_none(),
-            "{name} {arguments}: Python's stdio server answers without resultType: {python_answer}"
-        );
         assert_eq!(
-            *gmcp_answer,
-            with_result_type(python_answer),
-            "{name} {arguments}: gmcp answers as Python's stdio server plus its resultType"
+            gmcp_answer, python_answer,
+            "{name} {arguments}: gmcp matches Python's stdio reply"
         );
     }
     let replies: Vec<Value> = answers.into_iter().map(|(gmcp, _)| gmcp).collect();
