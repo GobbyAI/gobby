@@ -216,3 +216,15 @@ filter = '''package(gobby-daemon) & binary(suite) & (
     test(/^service_lifecycle::/)
 )'''
 setup = ['gdaemon-test-gterm', 'gdaemon-test-prereqs']
+
+# The stdio MCP tests run gmcp. Build it before any test's timeout starts, because a
+# build inside a test waits on the target directory's lock.
+[scripts.setup.gdaemon-test-gmcp]
+command = ["cargo", "build", "-p", "gobby-mcp", "--bin", "gmcp"]
+
+[[profile.default.scripts]]
+filter = '''package(gobby-daemon) & binary(suite) & (
+    test(/^mcp_gw2_stdio::/) |
+    test(=http_replay::mcp_session_tests::a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http)
+)'''
+setup = 'gdaemon-test-gmcp'

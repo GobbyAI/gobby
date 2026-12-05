@@ -184,7 +184,7 @@ impl FrontDoorState {
 }
 
 impl FrontDoorState {
-    pub(super) fn backend_unavailable(&self) -> Response<Body> {
+    pub(crate) fn backend_unavailable(&self) -> Response<Body> {
         health::unavailable_with_admission(
             self.target,
             self.backend_state,

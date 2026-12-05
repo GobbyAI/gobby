@@ -522,3 +522,6 @@ pub mod channel;
 
 pub mod fixture_isolation;
 pub mod gw2_harness;
+
+#[cfg(unix)]
+pub(crate) mod rest_fixture;

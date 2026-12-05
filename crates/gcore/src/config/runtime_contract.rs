@@ -212,7 +212,7 @@ pub(super) fn value_policy(key: &str) -> Option<ValuePolicy> {
 
 /// The config model's declared default of an exact key. A pattern's `default` is the
 /// whole map, so a single pattern entry has none.
-pub(super) fn declared_default(key: &str) -> Option<&'static Value> {
+pub fn exact_key_default(key: &str) -> Option<&'static Value> {
     match resolve(key)? {
         Resolved::Exact(spec) => spec.meta.default.as_ref(),
         Resolved::Pattern(_) => None,
@@ -339,16 +339,6 @@ pub fn is_secret_reference_key(key: &str) -> bool {
             .patterns
             .iter()
             .any(|spec| spec.matches(key) && spec.reference_secrecy_for(key))
-}
-
-/// The contract's default value for the exact key `key`, or `None` when `key` is not an
-/// exact key of the contract (or the contract records no default for it).
-pub fn exact_key_default(key: &str) -> Option<&'static serde_json::Value> {
-    contract()
-        .exact_keys
-        .iter()
-        .find(|spec| spec.key == key)
-        .and_then(|spec| spec.meta.default.as_ref())
 }
 
 pub fn runtime_contract_codec_vectors() -> &'static [CodecVector] {

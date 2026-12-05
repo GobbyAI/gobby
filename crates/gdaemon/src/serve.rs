@@ -47,8 +47,6 @@ use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
-use crate::lifecycle::backend::BackendConfig;
-#[cfg(unix)]
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
 use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
@@ -75,6 +73,8 @@ use gobby_runtime::secrets::SecretStore;
 pub use doors::serve_doors;
 #[cfg(unix)]
 use doors::{shutdown_signal, signal_stop};
+#[cfg(unix)]
+use routed::{RoutedActivation, routed_backend_command};
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -735,17 +735,6 @@ pub fn browser_testing_for(
     }
 }
 
-/// The backend command whose handler rotates the log files it shares with gdaemon, if any.
-#[cfg(unix)]
-fn routed_backend_command(form: StartForm, home: &Path) -> Result<Option<String>> {
-    if form == StartForm::NoWorker {
-        return Ok(None);
-    }
-    let command = BackendConfig::from_environment(home)?.command;
-    let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
-    Ok(Some(command.join(" ")))
-}
-
 #[cfg(unix)]
 async fn owner_run(
     state: Arc<crate::state::RuntimeState>,
@@ -759,74 +748,6 @@ async fn owner_run(
     state
         .run(supervisor, shutdown, bootstrap, terminals, home, families)
         .await
-}
-
-/// Routed logging for a hub or standalone start. It activates only after the first
-/// successful configuration read; until then the pre-configuration sink (stderr) stays.
-#[cfg(unix)]
-struct RoutedActivation {
-    settings: crate::logging::LogSettings,
-    backend_command: Option<String>,
-    start_warnings: Vec<String>,
-    config: tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
-}
-
-/// The epoch applier task, and the signal the poller fires on its first successful read
-/// when activation waits for it.
-#[cfg(unix)]
-type RoutedTasks = (
-    Option<tokio::task::JoinHandle<()>>,
-    Option<tokio::sync::oneshot::Sender<()>>,
-);
-
-#[cfg(unix)]
-impl RoutedActivation {
-    /// When the start's own read succeeded, activates now, so files that cannot be opened
-    /// fail the start. Otherwise a task waits for the poller's first successful read and
-    /// activates then; a failure there is reported on stderr and the pre-configuration
-    /// sink stays. Each path activates, applies the current epoch, replays the start's
-    /// warnings, then follows the epochs.
-    async fn start(self, config_read: bool) -> Result<RoutedTasks> {
-        let Self {
-            settings,
-            backend_command,
-            start_warnings,
-            mut config,
-        } = self;
-        // The files open under the epoch current at activation; the applier then applies
-        // that epoch from the same channel and reports its rejected settings.
-        let activate = move |current: gobby_core::family::ConfigEpoch| {
-            crate::logging::activate_at(
-                settings,
-                backend_command.as_deref(),
-                &current.active_values,
-            )
-        };
-        if config_read {
-            crate::family_start::activate_after_first_read(None, config.clone(), activate).await?;
-            let applier = crate::logging::epoch::spawn_applier(config);
-            crate::family_start::replay_start_warnings(&start_warnings);
-            return Ok((Some(applier), None));
-        }
-        let (signal, readable) = tokio::sync::oneshot::channel();
-        let applier = tokio::spawn(async move {
-            let gate = config.clone();
-            match crate::family_start::activate_after_first_read(Some(readable), gate, activate)
-                .await
-            {
-                Ok(()) => {
-                    crate::logging::epoch::apply_current(&mut config);
-                    crate::family_start::replay_start_warnings(&start_warnings);
-                    crate::logging::epoch::follow(config).await;
-                }
-                Err(error) => crate::logging::raw_stderr(&format!(
-                    "gdaemon serve: routed logging did not activate; records stay on stderr: \
-                     {error:#}"
-                )),
-            }
-        });
-        Ok((Some(applier), Some(signal)))
-    }
 }
 
 /// Load front-door bootstrap; the contained corpus uses the unsupervised entry.
@@ -1028,6 +949,8 @@ mod admin_ports;
 mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
+#[cfg(unix)]
+mod routed;
 
 #[cfg(test)]
 mod tests;

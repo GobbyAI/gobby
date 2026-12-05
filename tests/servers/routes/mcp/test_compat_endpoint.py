@@ -47,6 +47,7 @@ from gobby.mcp_proxy.services.output_repair import (
     get_schema_index,
     repair_call_result,
 )
+from gobby.mcp_proxy.services.server_resolution import manager_of
 from gobby.mcp_proxy.tools.communications import create_communications_registry
 from gobby.mcp_proxy.tools.internal import InternalRegistryManager, InternalToolRegistry
 from gobby.mcp_proxy.wait_tools import (
@@ -1030,6 +1031,63 @@ async def test_context_dispatch_project_prefers_the_sessions_project(world: Worl
     assert reply.status == 200, reply.body
     assert reply.json()["session_id"] == world.session_id
     assert reply.json()["dispatch_project_id"] == world.project_id
+
+
+async def test_context_on_rest_carries_the_call_routes_server_checks(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A REST body naming a server and tool gets the call route's two server checks, each
+    the one Python's own route makes for that body, which is the oracle."""
+    service = world.tools.tool_proxy
+    world.server.mcp_manager = manager_of(service)
+
+    async def checks(body: dict[str, Any], credential: Mapping[str, str]) -> Any:
+        payload = {"surface": "rest", "arguments": {}, "body": body}
+        reply = await _compat(world, "tools/context", payload, credential)
+        assert reply.status == 200, reply.body
+        return reply.json().get("server_resolution")
+
+    # The caller's global scope resolves no project server: the route answers unknown.
+    global_body = {"server_name": EXTERNAL_SERVER, "tool_name": "x", "scope": "global"}
+    assert await checks(global_body, world.operator_bare) == {"route": None, "unresolved": None}
+    oracle = await _python_route(world, {**global_body, "arguments": {}}, world.operator_bare)
+    assert oracle.json() == {
+        "success": False,
+        "error": f"Unknown MCP server: '{EXTERNAL_SERVER}'",
+    }
+
+    # The route resolves a name by its config, and holds an internal server as known.
+    upper = {"server_name": EXTERNAL_SERVER.upper(), "tool_name": "x"}
+    assert await checks(upper, world.agent) == {"route": EXTERNAL_SERVER, "unresolved": None}
+    internal = {"server_name": FIXTURE_SERVER, "tool_name": "echo"}
+    assert await checks(internal, world.agent) == {"route": FIXTURE_SERVER, "unresolved": None}
+
+    # The route resolves the server but the service, aliasing it first, does not.
+    monkeypatch.setattr(service, "_SERVER_SUGGESTIONS", {EXTERNAL_SERVER: "compat-missing"})
+    aliased = {"server_name": EXTERNAL_SERVER, "tool_name": "x"}
+    missed = tool_execution._unknown_server_result(
+        service, "compat-missing", "x", project_id=world.project_id
+    )
+    assert await checks(aliased, world.agent) == {"route": EXTERNAL_SERVER, "unresolved": missed}
+    oracle = await _python_route(world, {**aliased, "arguments": {}}, world.agent)
+    assert oracle.json()["error"] == missed["error"]
+    assert oracle.json()["error_code"] == missed["error_code"]
+
+    # A null or empty server id names no server, as on the route: the name is checked.
+    for absent in (None, ""):
+        unknown = {**global_body, "server_id": absent}
+        assert await checks(unknown, world.operator_bare) == {"route": None, "unresolved": None}
+        oracle = await _python_route(world, {**unknown, "arguments": {}}, world.operator_bare)
+        assert oracle.json()["error"] == f"Unknown MCP server: '{EXTERNAL_SERVER}'"
+        unresolved = {**aliased, "server_id": absent}
+        assert await checks(unresolved, world.agent) == {
+            "route": EXTERNAL_SERVER,
+            "unresolved": missed,
+        }
+
+    # A body naming a server id, or no tool, carries no checks.
+    assert await checks({"server_id": "an-id", "tool_name": "x"}, world.agent) is None
+    assert await checks({"server_name": EXTERNAL_SERVER}, world.agent) is None
 
 
 async def test_context_on_mcp_resolves_the_session_reference_with_the_principal_bound(
