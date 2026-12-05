@@ -18,15 +18,20 @@ import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
 from gobby.worker.decode import Int, Optional, Str, StrArray
 from gobby.worker.facade import WorkerFacade
 from gobby.worker.gate import phase_scope
 from gobby.worker.ops import OPS
-from gobby.worker.periodic import steps
+from gobby.worker.periodic import agents, families, maintenance, steps
 from gobby.worker.periodic.runtime import (
     ERROR_CAP,
     AttemptRunner,
@@ -277,6 +282,130 @@ async def test_schedule_returns_each_group_plan_given_bound_natives(
     }
     assert effects.calls == []
     assert effects.captures == 0
+
+
+async def _record_selection_case(
+    runners: list[AttemptRunner],
+    groups: Sequence[GroupDef],
+    clock: FakeClock,
+    bound: list[str],
+    attempts: Sequence[tuple[str, int, int]],
+) -> Reply:
+    runner = build(runners, groups, clock)
+    schedule = {
+        "request": {"generation": GENERATION, "bound_natives": bound},
+        "reply": runner.schedule(bound),
+    }
+    rows = {
+        definition.name: {
+            "first_run_ms": first_run_ms(definition.first_run),
+            "partition": [
+                {**segment.to_json(), "steps": list(segment.steps)}
+                for segment in segment_plan([step.name for step in definition.steps], bound)
+            ],
+        }
+        for definition in groups
+    }
+    calls = []
+    for name, seq, segment in attempts:
+        attempt_id = attempt(name, seq)
+        request = {"group": name, "attempt": attempt_id, "segment": segment}
+        start_request = {**request, "deadline_ms": None, "skip_scopes": []}
+        start = await start_after_wait(runner, clock, 0.125, name, attempt_id, segment, None)
+        result = await settle(runner, name, attempt_id, segment)
+        calls.append(
+            {
+                "start": {"request": start_request, "reply": start},
+                "poll": {"request": request, "reply": result},
+            }
+        )
+    return {"schedule": schedule, "rows": rows, "calls": calls}
+
+
+async def record_native_selection_vectors(runners: list[AttemptRunner]) -> Reply:
+    """Record the worker boundary with fake owners and a fixed monotonic clock per case."""
+    effects = Effects()
+    clock = FakeClock()
+    mixed = group(
+        effects,
+        ALPHA,
+        [
+            step(effects, "a1", clock=clock, takes=0.25),
+            step(effects, "a2"),
+            step(effects, "a3", fail="synthetic step failed", skip_rest_on_error=True),
+        ],
+    )
+    sole = group(effects, BETA, [step(effects, "b1")], first_run=FixedDelay(delay_ms=5_000))
+
+    manager = SimpleNamespace(
+        reconcile_stores=AsyncMock(
+            side_effect=[
+                {},
+                RuntimeError("synthetic memory failure"),
+                {"qdrant": {"error": "offline"}},
+            ]
+        )
+    )
+    memory_owner = SimpleNamespace(
+        bootstrap_config=SimpleNamespace(run_mode=lambda: "hub"),
+        database=Mock(),
+        memory_manager=manager,
+        config_runtime=SimpleNamespace(capture=lambda: SimpleNamespace(services={})),
+    )
+    memory = next(row for row in maintenance.groups(memory_owner) if row.name == "memory-reconcile")
+
+    (monitor,) = agents.groups(SimpleNamespace(agent_lifecycle_monitor=AsyncMock()))
+    # Keep the worker declaration's order and timing, replacing the monitor bodies with probes.
+    monitor = replace(
+        monitor,
+        steps=tuple(replace(row, body=step(effects, row.name).body) for row in monitor.steps),
+    )
+    monitor_natives = [row.name for row in monitor.steps[:2]]
+
+    refresh_config = SimpleNamespace(provider_capabilities=SimpleNamespace(refresh_enabled=False))
+    refresh_snapshot = SimpleNamespace(snapshot=SimpleNamespace(active=refresh_config))
+    refresh_owner = SimpleNamespace(
+        config_runtime=SimpleNamespace(capture=lambda: refresh_snapshot),
+        http_server=SimpleNamespace(
+            services=SimpleNamespace(
+                provider_capability_service=Mock(spec=CapabilityRefreshCoordinator)
+            )
+        ),
+    )
+
+    return {
+        "version": 1,
+        "vectors": {
+            "empty_bound": await _record_selection_case(
+                runners, [sole], FakeClock(), [], [(BETA, 1, 0)]
+            ),
+            "sole_split": await _record_selection_case(
+                runners, [sole], FakeClock(), ["b1"], [(BETA, 1, 0)]
+            ),
+            "mixed_split": await _record_selection_case(
+                runners, [mixed, sole], clock, ["a2"], [(ALPHA, 1, 0), (ALPHA, 1, 2)]
+            ),
+            "memory_offset": await _record_selection_case(
+                runners, [memory], FakeClock(), [], [(memory.name, seq, 0) for seq in (1, 2, 3)]
+            ),
+            "agent_monitor_order": await _record_selection_case(
+                runners, [monitor], FakeClock(), monitor_natives, [(monitor.name, 1, 2)]
+            ),
+            "disabled_omitted_row": await _record_selection_case(
+                runners,
+                families.groups(refresh_owner),
+                FakeClock(),
+                [families.CAPABILITY_REFRESH],
+                [(families.CAPABILITY_REFRESH, 1, 0)],
+            ),
+        },
+    }
+
+
+async def test_recorded_native_selection_vectors_match_worker(runners: list[AttemptRunner]) -> None:
+    path = Path(__file__).resolve().parents[1] / "contracts/periodic/cases/native_selection.json"
+    expected = json.loads(path.read_text(encoding="utf-8"))
+    assert await record_native_selection_vectors(runners) == expected
 
 
 # periodic.start and periodic.poll
