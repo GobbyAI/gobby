@@ -3,7 +3,9 @@
 //! Operations are synchronous, bounded local filesystem work. Lifecycle callers
 //! must run them outside async executor threads. A claim owns its flock descriptor;
 //! it is never handed to a child. Dropping/releasing preserves the PID record, as
-//! Python does, and never removes another owner's lock file.
+//! Python does, and never removes another owner's lock file. Dropping a held daemon
+//! claim also removes `gobby.pid` while the flock is still held, but only when it
+//! names this process, as Python's exit cleanup does.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -96,6 +98,24 @@ impl PidFileClaim {
         self.release();
         Ok(view)
     }
+}
+
+impl Drop for PidFileClaim {
+    /// Runs before the descriptor field drops, so no successor can claim and write its own
+    /// `gobby.pid` in between. A released claim (a service reservation) removes nothing.
+    fn drop(&mut self) {
+        if self.file.is_some() && self.role == Role::Daemon && names_this_process(&self.pid_file) {
+            // Best effort, as Python's cleanup: a failed unlink leaves the record readable.
+            let _ = fs::remove_file(&self.pid_file);
+        }
+    }
+}
+
+fn names_this_process(pid_file: &Path) -> bool {
+    fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        == Some(std::process::id())
 }
 
 fn invalid(message: &str) -> io::Error {

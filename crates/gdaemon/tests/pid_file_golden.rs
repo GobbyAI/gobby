@@ -102,8 +102,50 @@ fn exclusive_roles_preserve_winner_and_release_is_idempotent() -> anyhow::Result
     assert_eq!(fs::read_to_string(&path)?, std::process::id().to_string());
     assert_eq!(probe_daemon_lock(&path)?, ProbeState::Daemon);
     drop(daemon);
-    assert!(path.exists());
+    assert!(
+        !path.exists(),
+        "dropping the daemon claim removes the gobby.pid that names this process"
+    );
     assert_eq!(probe_daemon_lock(&path)?, ProbeState::Absent);
+    Ok(())
+}
+
+/// Dropping a daemon claim removes only a gobby.pid that names this process; a successor's
+/// gobby.pid stays.
+#[test]
+fn dropping_a_daemon_claim_keeps_a_pid_file_naming_another_process() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let daemon = claim_pid_file(&path, Role::Daemon)?.expect("daemon claim");
+    fs::write(&path, "1")?;
+    drop(daemon);
+    assert_eq!(fs::read_to_string(&path)?, "1");
+    Ok(())
+}
+
+/// A maintenance claim never writes or removes gobby.pid, even one that names this process.
+#[test]
+fn dropping_a_maintenance_claim_keeps_the_pid_file() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    fs::write(&path, std::process::id().to_string())?;
+    let maintenance = claim_pid_file(&path, Role::Maintenance)?.expect("maintenance claim");
+    drop(maintenance);
+    assert_eq!(fs::read_to_string(&path)?, std::process::id().to_string());
+    Ok(())
+}
+
+/// Handing a daemon claim to a service reservation releases it without removing gobby.pid, as
+/// Python's reservation conversion leaves it.
+#[test]
+fn a_service_reservation_keeps_the_pid_file() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let mut daemon = claim_pid_file(&path, Role::Daemon)?.expect("daemon claim");
+    daemon.into_service_reservation("launchd")?;
+    drop(daemon);
+    assert_eq!(fs::read_to_string(&path)?, std::process::id().to_string());
+    assert_eq!(cancel_service_reservation(&path)?, ProbeState::Absent);
     Ok(())
 }
 
@@ -213,6 +255,10 @@ fn nonce_conversion_is_one_shot_and_preserves_mismatches() -> anyhow::Result<()>
         json!({"status":"converted","pid":std::process::id()})
     );
     drop(claim);
+    assert!(
+        !path.exists(),
+        "dropping the converted service claim removes the gobby.pid that names this process"
+    );
     fs::write(&reserved.nonce_path, &reserved.nonce)?;
     assert!(convert_or_acquire_service_claim(&path, Some(&reserved.nonce_path)).is_err());
     assert_eq!(probe_daemon_lock(&path)?, ProbeState::Absent);
