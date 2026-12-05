@@ -1388,6 +1388,55 @@ async fn failures_are_bounded_and_leave_no_residue() {
     assert_eq!(status(&head), 503, "after shutdown: {head}");
 }
 
+/// A bridged socket with no agreed typed caller runs no hooks, yet shutdown returns only once
+/// its public 1001 is written and its private leg is told to close. The daemon's runtime ends
+/// as soon as shutdown returns, as the process does, so a close left to a later poll is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_returns_after_a_raw_bridged_socket_closes_both_sides() {
+    let (bridge, mut legs) = stub_bridge().await;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<(SocketAddr, String)>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("daemon runtime");
+        runtime.block_on(async move {
+            let mut h = Harness::serve(bridge, mpsc::unbounded_channel().1).await;
+            let generation = h.bind().await;
+            let _ = ready_tx.send((h.public, generation));
+            let _ = stop_rx.await;
+            h.native.shutdown().await;
+        });
+        // The runtime drops here, with every socket task that shutdown did not wait for.
+    });
+    let (public, generation) = within("the daemon serves", ready_rx)
+        .await
+        .expect("the daemon thread runs");
+    let connecting = tokio::spawn(handshake(public, upgrade_request(DIRECT, &[])));
+    let mut leg = within("private leg opens", legs.recv())
+        .await
+        .expect("stub bridge is listening");
+    leg.send(Message::text(ready_frame(&generation))).await;
+    let (stream, head, rest) = within("public response", connecting)
+        .await
+        .expect("handshake task");
+    let mut public = Public::upgraded(stream, head, rest).await;
+    leg.welcome(&mut public).await;
+
+    stop_tx.send(()).expect("the daemon waits for its stop");
+    within("the daemon ends", tokio::task::spawn_blocking(move || daemon.join()))
+        .await
+        .expect("join task")
+        .expect("the daemon thread ends cleanly");
+    assert_eq!(
+        public.close("the public close").await,
+        (1001, "Server shutting down".to_owned())
+    );
+    let closed = leg.next("the private close").await;
+    assert_eq!(close_code_of(&closed, "the private close"), 1001);
+}
+
 /// Once shutdown has begun, a socket stays open and relays until its worker connection ends. It
 /// then closes as a shutdown closes it, however that connection ended.
 #[tokio::test]

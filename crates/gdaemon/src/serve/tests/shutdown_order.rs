@@ -19,6 +19,7 @@ use super::*;
 use crate::front_door::auth::{KeyIdentity, ResolveFuture};
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::stop::budget::{T4_SERVICES, TEARDOWN_END};
 use crate::lifecycle::stop::control::{StopIntent, StopRequest};
 use crate::state::RuntimeState;
 use crate::websocket::broker::BroadcastBroker;
@@ -42,6 +43,8 @@ struct Probe {
     owner: watch::Receiver<BackendStatus>,
     /// Lets the durable claim finish, once the disconnect hook ran.
     disconnected: Notify,
+    /// The disconnect hook never returns.
+    hangs: bool,
 }
 
 impl Probe {
@@ -89,6 +92,9 @@ impl WsLifecyclePort for Probe {
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
             self.saw(Step::Disconnected(reason, self.owner_runs()));
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
             self.disconnected.notify_one();
             Ok(())
         })
@@ -160,7 +166,14 @@ enum Stop {
     Signal(RunnerMode),
     /// A stop an HTTP route committed.
     Http,
+    /// An HTTP stop committed [`CUT_AFTER`] before its socket cut, while the disconnect hook
+    /// never returns.
+    HttpExpiring,
 }
+
+/// How long after an [`Stop::HttpExpiring`] commit its socket shutdown is cut: after the
+/// family's deactivation, so the hook has started.
+const CUT_AFTER: Duration = Duration::from_secs(1);
 
 /// Serves one leg-free socket with durable work in flight, stops the daemon as `stop` says,
 /// and returns the family's shutdown steps and the socket's last frame.
@@ -168,7 +181,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
     let home = tempfile::tempdir()?;
     let runner = match stop {
         Stop::Signal(runner) => runner,
-        Stop::Http => RunnerMode::Rust,
+        Stop::Http | Stop::HttpExpiring => RunnerMode::Rust,
     };
     let claim =
         claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("test PID claim")?;
@@ -182,6 +195,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
         steps,
         owner: supervisor.subscribe(),
         disconnected: Notify::new(),
+        hangs: matches!(stop, Stop::HttpExpiring),
     }))));
     let families: &'static [&'static dyn RouteFamily<FrontDoorState>] =
         Box::leak(Box::new([family as &dyn RouteFamily<FrontDoorState>]));
@@ -280,6 +294,7 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
     };
     let committed = (runner == RunnerMode::Rust).then(|| control.clone());
     let served = serve_owned(owner, doors, Vec::new(), signal_stop(arrived, committed));
+    let mut teardown = None;
     let client = async {
         anyhow::ensure!(seen.recv().await == Some(Step::Activated));
         status
@@ -305,14 +320,19 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
             Stop::Signal(_) => {
                 let _ = signalled.send(());
             }
-            Stop::Http => {
+            Stop::Http | Stop::HttpExpiring => {
                 let request = StopRequest {
                     intent: StopIntent::Stop,
                     drain_terminals: false,
                     source: "http_shutdown",
                     marker: None,
                 };
-                let reservation = control.begin(tokio::time::Instant::now());
+                let mut t0 = tokio::time::Instant::now();
+                if matches!(stop, Stop::HttpExpiring) {
+                    t0 -= TEARDOWN_END - T4_SERVICES - CUT_AFTER;
+                    teardown = Some(t0 + TEARDOWN_END);
+                }
+                let reservation = control.begin(t0);
                 anyhow::ensure!(
                     reservation.is_ok_and(|reservation| reservation.hand_off(request).is_ok()),
                     "the running supervisor receives the committed stop"
@@ -326,6 +346,13 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
     })
     .await
     .context("the stop did not end")??;
+    if let Some(teardown) = teardown {
+        let late = tokio::time::Instant::now().saturating_duration_since(teardown);
+        anyhow::ensure!(
+            late.is_zero(),
+            "serve ended {late:?} after the stop's teardown end"
+        );
+    }
     anyhow::ensure!(by_signal == matches!(stop, Stop::Signal(_)), "{stop:?}");
     let mut shutdown = Vec::new();
     while let Ok(step) = seen.try_recv() {
@@ -368,5 +395,24 @@ async fn a_rust_runner_signal_stop_deactivates_families_before_sockets_disconnec
 async fn an_http_stop_drains_sockets_before_the_owner_ends() -> Result<()> {
     let stopped = stopped_by(Stop::Http).await?;
     assert_eq!(stopped, in_order());
+    Ok(())
+}
+
+/// The owner cuts a socket shutdown that waits on a hook, and serve then leaves that hook to
+/// the process end: it neither waits on it again nor outlasts the stop's teardown end.
+#[tokio::test]
+async fn a_cut_socket_shutdown_keeps_the_stop_inside_its_teardown_end() -> Result<()> {
+    let (steps, last) = stopped_by(Stop::HttpExpiring).await?;
+    assert!(
+        matches!(
+            steps.as_slice(),
+            [
+                Step::Deactivated { owner: true },
+                Step::Disconnected(WsDisconnectReason::DaemonShutdown, _),
+            ]
+        ),
+        "{steps:?}"
+    );
+    assert_eq!(last, in_order().1);
     Ok(())
 }
