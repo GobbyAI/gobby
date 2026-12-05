@@ -15,6 +15,7 @@ import psutil
 
 from gobby.cli.utils_runtime import facade
 from gobby.config.bootstrap import (
+    DEFAULT_DAEMON_BIND_HOST,
     DEFAULT_DAEMON_PORT,
     DEFAULT_WEBSOCKET_PORT,
     BootstrapConfigError,
@@ -132,11 +133,17 @@ def wait_for_port_available(port: int, host: str = "localhost", timeout: float =
 _HOME_ANCESTOR_LIMIT = 8
 
 
-def _process_home(proc: psutil.Process) -> Path | None:
-    """The Gobby home a process runs under, or ``None`` when it cannot be read.
+def _absolute(value: str) -> Path | None:
+    path = Path(value)
+    return path if path.is_absolute() else None
 
-    Only the ``GOBBY_HOME`` and ``HOME`` values are read. A process with neither, such as a
-    worker's node child, takes its nearest ancestor's home.
+
+def _process_home(proc: psutil.Process) -> Path | None:
+    """The Gobby home a process runs under, or ``None`` when it cannot be proven.
+
+    Only the ``GOBBY_HOME`` and ``HOME`` values are read, raw, as the process reads them. A
+    value that depends on the process's working directory proves nothing. A process with
+    neither, such as a worker's node child, takes its nearest ancestor's home.
     """
     current: psutil.Process | None = proc
     for _ in range(_HOME_ANCESTOR_LIMIT):
@@ -146,12 +153,17 @@ def _process_home(proc: psutil.Process) -> Path | None:
             environ = current.environ()
         except (psutil.Error, OSError):
             return None
-        gobby_home = (environ.get("GOBBY_HOME") or "").strip()
-        if gobby_home:
-            return Path(gobby_home).expanduser()
-        user_home = (environ.get("HOME") or "").strip()
-        if user_home:
-            return Path(user_home) / ".gobby"
+        gobby_home = environ.get("GOBBY_HOME", "")
+        user_home = environ.get("HOME", "")
+        if gobby_home.strip():
+            if gobby_home == "~" or gobby_home.startswith("~/"):
+                if _absolute(user_home) is None:
+                    return None
+                gobby_home = user_home + gobby_home[1:]
+            return _absolute(gobby_home)
+        if user_home.strip():
+            home = _absolute(user_home)
+            return None if home is None else home / ".gobby"
         try:
             current = current.parent()
         except (psutil.Error, OSError):
@@ -175,9 +187,12 @@ def kill_all_gobby_daemons() -> int:
         config = load_bootstrap(resolve_database_url=False)
         http_port = int(config.daemon_port)
         ws_port = int(config.websocket_port)
+        bind_host = config.bind_host
     except (BootstrapConfigError, AttributeError, OSError, TypeError, ValueError):
         http_port = DEFAULT_DAEMON_PORT
         ws_port = DEFAULT_WEBSOCKET_PORT
+        bind_host = DEFAULT_DAEMON_BIND_HOST
+    listen_ip = "127.0.0.1" if bind_host == "localhost" else bind_host
 
     killed_count = 0
     current_pid = os.getpid()
@@ -212,14 +227,19 @@ def kill_all_gobby_daemons() -> int:
                 or "gobby_client.runner" in cmdline_str
                 or ("gobby" in process_name and "daemon" in cmdline_lower)
             )
+            # Only a listener on this home's bind address and port proves ownership.
             owns_daemon_port = False
             try:
-                connections = process_connections(proc)
-                for conn in connections:
-                    if hasattr(conn, "laddr") and conn.laddr:
-                        if conn.laddr.port in [http_port, ws_port]:
-                            owns_daemon_port = True
-                            break
+                for conn in process_connections(proc, kind="tcp"):
+                    laddr = getattr(conn, "laddr", None)
+                    if (
+                        conn.status == psutil.CONN_LISTEN
+                        and laddr
+                        and laddr.port in (http_port, ws_port)
+                        and laddr.ip == listen_ip
+                    ):
+                        owns_daemon_port = True
+                        break
             except (psutil.AccessDenied, psutil.NoSuchProcess):
                 pass
             except ProcessConnectionsUnavailable:

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import psutil
+import pytest
 
 from gobby.cli.utils import kill_all_gobby_daemons
 
@@ -20,7 +21,13 @@ HTTP_PORT = 60887
 WS_PORT = 60888
 
 
-def _runner(pid: int, environ: dict[str, str] | Exception, port: int | None = None) -> MagicMock:
+def _runner(
+    pid: int,
+    environ: dict[str, str] | Exception,
+    port: int | None = None,
+    status: str = psutil.CONN_LISTEN,
+    ip: str = "127.0.0.1",
+) -> MagicMock:
     proc = MagicMock()
     proc.pid = pid
     proc.info = {"name": "python3"}
@@ -32,6 +39,8 @@ def _runner(pid: int, environ: dict[str, str] | Exception, port: int | None = No
     connections = []
     if port is not None:
         conn = MagicMock()
+        conn.status = status
+        conn.laddr.ip = ip
         conn.laddr.port = port
         connections.append(conn)
     proc.net_connections.return_value = connections
@@ -39,15 +48,18 @@ def _runner(pid: int, environ: dict[str, str] | Exception, port: int | None = No
     return proc
 
 
-def _stop(home: Path, procs: list[MagicMock]) -> int:
-    count, _ = _stop_with_output(home, procs)
+def _stop(home: Path, procs: list[MagicMock], bind_host: str = "127.0.0.1") -> int:
+    count, _ = _stop_with_output(home, procs, bind_host)
     return count
 
 
-def _stop_with_output(home: Path, procs: list[MagicMock]) -> tuple[int, list[str]]:
+def _stop_with_output(
+    home: Path, procs: list[MagicMock], bind_host: str = "127.0.0.1"
+) -> tuple[int, list[str]]:
     config = MagicMock()
     config.daemon_port = HTTP_PORT
     config.websocket_port = WS_PORT
+    config.bind_host = bind_host
     parent = MagicMock()
     parent.parent.return_value = None
     parent.pid = 1
@@ -127,3 +139,65 @@ def test_a_child_with_no_home_variables_takes_its_parents_home(tmp_path: Path) -
     worker.send_signal.assert_called_once_with(signal.SIGTERM)
     child.send_signal.assert_called_once_with(signal.SIGTERM)
     stray.send_signal.assert_not_called()
+
+
+def test_a_gobby_home_with_trailing_whitespace_is_another_home(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    theirs = _runner(20011, {"GOBBY_HOME": f"{home} "})
+
+    assert _stop(home, [theirs]) == 0
+    theirs.send_signal.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [{"GOBBY_HOME": "home"}, {"HOME": "user"}, {"GOBBY_HOME": "~/home"}],
+    ids=["relative-gobby-home", "relative-home", "tilde-without-home"],
+)
+def test_a_home_that_depends_on_the_process_cwd_is_not_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, environ: dict[str, str]
+) -> None:
+    # Read from this CLI's working directory and HOME, each value names the home being stopped.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = tmp_path / ("user/.gobby" if "HOME" in environ else "home")
+    proc = _runner(20012, environ)
+
+    count, output = _stop_with_output(home, [proc])
+
+    assert count == 0
+    proc.send_signal.assert_not_called()
+    assert output == ["Not stopping gobby process 20012: its home cannot be read"]
+
+
+def test_a_tilde_gobby_home_expands_with_the_process_home(tmp_path: Path) -> None:
+    user_home = tmp_path / "user"
+    ours = _runner(20013, {"GOBBY_HOME": "~/.gobby-seat", "HOME": str(user_home)})
+
+    assert _stop(user_home / ".gobby-seat", [ours]) == 1
+    ours.send_signal.assert_called_once_with(signal.SIGTERM)
+
+
+def test_an_established_connection_on_this_homes_port_is_not_ownership(tmp_path: Path) -> None:
+    other = tmp_path / "seat-test-home"
+    client = _runner(
+        20014, {"GOBBY_HOME": str(other)}, port=HTTP_PORT, status=psutil.CONN_ESTABLISHED
+    )
+
+    assert _stop(tmp_path / "home", [client]) == 0
+    client.send_signal.assert_not_called()
+
+
+def test_a_listener_on_another_address_is_not_ownership(tmp_path: Path) -> None:
+    other = tmp_path / "seat-test-home"
+    listener = _runner(20015, {"GOBBY_HOME": str(other)}, port=HTTP_PORT, ip="10.0.0.5")
+
+    assert _stop(tmp_path / "home", [listener]) == 0
+    listener.send_signal.assert_not_called()
+
+
+def test_a_localhost_bind_host_owns_the_loopback_listener(tmp_path: Path) -> None:
+    listener = _runner(20016, psutil.AccessDenied(20016), port=WS_PORT)
+
+    assert _stop(tmp_path / "home", [listener], bind_host="localhost") == 1
+    listener.send_signal.assert_called_once_with(signal.SIGTERM)
