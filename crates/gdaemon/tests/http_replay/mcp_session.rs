@@ -57,7 +57,7 @@ use super::normalize::Window;
 use super::{DriverError, expanded, recorded_response, self_db_delta, self_side_effects};
 
 /// The longest one message may take to answer.
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The protocol version the recorder's `initialize` requests.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -72,10 +72,10 @@ const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const ACCEPT: &str = "application/json, text/event-stream";
 
 /// The JSON-RPC id of `initialize`.
-const INITIALIZE_ID: i64 = 1;
+pub(super) const INITIALIZE_ID: i64 = 1;
 
 /// The JSON-RPC id of `tools/call`.
-const CALL_ID: i64 = 2;
+pub(super) const CALL_ID: i64 = 2;
 
 /// The session id the self-replay stub issues.
 const STUB_SESSION_ID: &str = "replay-session";
@@ -179,11 +179,11 @@ pub(crate) fn transport(case: &Case) -> Option<&str> {
     case.invocation.as_ref()?.get("transport")?.as_str()
 }
 
-/// Whether differential mode runs `case`: an HTTP case, or an MCP case over the http transport.
+/// Whether differential mode has a replay leg for this case.
 pub(super) fn differential_admits(case: &Case) -> bool {
     match case.kind {
         Kind::Http => true,
-        Kind::Mcp => transport(case) == Some("http"),
+        Kind::Mcp => transport(case) == Some("http") || super::mcp_stdio::admits(case),
         Kind::Ws | Kind::Cli => false,
     }
 }
@@ -207,7 +207,7 @@ fn shape(detail: impl Into<String>) -> DifferentialError {
     DifferentialError::Shape(detail.into())
 }
 
-fn initialize_message() -> Value {
+pub(super) fn initialize_message() -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": INITIALIZE_ID,
@@ -220,11 +220,11 @@ fn initialize_message() -> Value {
     })
 }
 
-fn initialized_message() -> Value {
+pub(super) fn initialized_message() -> Value {
     json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
 }
 
-fn call_message(invocation: &Value) -> Value {
+pub(super) fn call_message(invocation: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": CALL_ID,
