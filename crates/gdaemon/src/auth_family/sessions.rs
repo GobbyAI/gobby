@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use gobby_core::admission::py_strip;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use uuid::Uuid;
@@ -87,18 +87,23 @@ impl AuthSessions {
         // The column keeps microseconds, so the returned expiry is the stored one.
         let expires_at = whole_micros(SystemTime::now() + ttl)?;
         let hash = token_hash(&token);
-        let client = self.pool.get().await?;
-        client
-            .execute(
-                "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
-                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5)",
-                &[&id, &user, &hash, &expires_at, &remember_me],
-            )
+        self.pool
+            .transaction(None, async |txn| {
+                txn.execute(
+                    "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5)",
+                    &[&id, &user, &hash, &expires_at, &remember_me],
+                )
+                .await
+            })
             .await?;
-        // `_cleanup_expired`.
+        // `_cleanup_expired` commits separately from the insert.
         let now = SystemTime::now();
-        client
-            .execute("DELETE FROM auth_sessions WHERE expires_at < $1", &[&now])
+        self.pool
+            .transaction(None, async |txn| {
+                txn.execute("DELETE FROM auth_sessions WHERE expires_at < $1", &[&now])
+                    .await
+            })
             .await?;
         Ok(NewSession { token, expires_at })
     }
@@ -117,7 +122,14 @@ impl AuthSessions {
             return Ok(false);
         };
         if SystemTime::now() > expires_at {
-            self.delete(token).await?;
+            if let Err(error) = self.delete(token).await
+                && !matches!(
+                    error.downcast_ref::<TransactionError>(),
+                    Some(TransactionError::Stale(_))
+                )
+            {
+                return Err(error);
+            }
             return Ok(false);
         }
         Ok(true)
@@ -163,12 +175,13 @@ impl AuthSessions {
     ///
     /// A statement that fails.
     pub async fn delete(&self, token: &str) -> anyhow::Result<bool> {
-        let client = self.pool.get().await?;
-        let removed = client
-            .execute(
-                "DELETE FROM auth_sessions WHERE token_hash = $1",
-                &[&token_hash(token)],
-            )
+        let hash = token_hash(token);
+        let removed = self
+            .pool
+            .transaction(None, async |txn| {
+                txn.execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash])
+                    .await
+            })
             .await?;
         Ok(removed > 0)
     }

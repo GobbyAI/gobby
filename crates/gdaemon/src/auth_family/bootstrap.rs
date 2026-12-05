@@ -30,7 +30,7 @@ use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use gobby_core::admission::py_strip;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use tokio::sync::Semaphore;
 
 use super::body::{BootstrapKeyRequest, PyStr, read_request_body};
@@ -191,9 +191,8 @@ where
             .pool
             .as_deref()
             .context("no hub database is configured")?;
-        let mut client = pool.get().await?;
         let claimed = upsert_seen(
-            &mut client,
+            pool,
             &machine_id,
             user_id,
             request.hostname.as_ref(),
@@ -203,7 +202,7 @@ where
         if !claimed {
             return Ok(Bound::NotOwned);
         }
-        let issued = mint_key(&client, user_id, &machine_id, &request.label).await?;
+        let issued = mint_key(pool, user_id, &machine_id, &request.label).await?;
         Ok(Bound::Issued(issued))
     }
 }
@@ -218,7 +217,7 @@ where
 /// encode as a parameter of the first statement, a statement that fails, or a machine the upsert
 /// neither claimed nor finds (Python's `RuntimeError`, `:186-188`).
 async fn upsert_seen(
-    client: &mut deadpool_postgres::Client,
+    pool: &Pool,
     machine_id: &str,
     owner_user_id: &str,
     hostname: Option<&PyStr>,
@@ -230,23 +229,26 @@ async fn upsert_seen(
     let hostname = hostname.map(PyStr::encode).transpose()?;
     let os = os.map(PyStr::encode).transpose()?;
     let no_text: Option<&str> = None;
-    let row = client
-        .query_opt(
-            UPSERT_SEEN,
-            &[
-                &machine,
-                &clean_optional_text(hostname),
-                &clean_optional_text(os),
-                &no_text,
-                &no_text,
-                &owner,
-                &now,
-            ],
-        )
+    let row = pool
+        .transaction(None, async |txn| {
+            txn.query_opt(
+                UPSERT_SEEN,
+                &[
+                    &machine,
+                    &clean_optional_text(hostname),
+                    &clean_optional_text(os),
+                    &no_text,
+                    &no_text,
+                    &owner,
+                    &now,
+                ],
+            )
+            .await
+        })
         .await?;
     let claimed = match row {
         Some(row) if row.try_get::<_, Option<i32>>(0)?.is_none() => {
-            allocate_node_ref(client, &machine, &owner).await?
+            allocate_node_ref(pool, &machine, &owner).await?
         }
         Some(_) => true,
         None => false,
@@ -255,7 +257,9 @@ async fn upsert_seen(
         return Ok(true);
     }
     // `LocalMachineManager.get` (`src/gobby/storage/machines.py:255-262`).
-    let existing = client
+    let existing = pool
+        .get()
+        .await?
         .query_opt(
             "SELECT owner_user_id::text FROM machines WHERE id = $1::text::uuid",
             &[&machine],
@@ -272,31 +276,20 @@ async fn upsert_seen(
 /// the machine row still exists. A failed statement rolls the transaction back before the
 /// error returns, so no lock outlives it.
 async fn allocate_node_ref(
-    client: &mut deadpool_postgres::Client,
+    pool: &Pool,
     machine: &str,
     owner: &str,
-) -> anyhow::Result<bool> {
-    let transaction = client.transaction().await?;
-    match allocate_in(&transaction, machine, owner).await {
-        Ok(found) => {
-            transaction.commit().await?;
-            Ok(found)
-        }
-        Err(error) => {
-            if let Err(rollback) = transaction.rollback().await {
-                tracing::warn!(error = %rollback, "node ref allocation rollback failed");
-            }
-            Err(error)
-        }
-    }
+) -> Result<bool, TransactionError> {
+    pool.transaction(None, async |txn| allocate_in(txn, machine, owner).await)
+        .await
 }
 
 /// The statements of `_allocate_node_ref`, in Python's order.
 async fn allocate_in(
-    transaction: &deadpool_postgres::Transaction<'_>,
+    transaction: &Transaction<'_>,
     machine: &str,
     owner: &str,
-) -> anyhow::Result<bool> {
+) -> Result<bool, TransactionError> {
     transaction
         .execute(
             "SELECT id FROM users WHERE id = $1::text::uuid FOR UPDATE",

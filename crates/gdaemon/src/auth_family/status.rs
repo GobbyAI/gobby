@@ -21,7 +21,7 @@ use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use deadpool_postgres::tokio_postgres;
-use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use time::OffsetDateTime;
 
 use super::keys::no_database;
@@ -233,7 +233,14 @@ pub(super) fn log_uncaught(method: &str, path: &str, error: &anyhow::Error) -> b
 /// Python's `PoolTimeout` too. Its `PoolClosed` is not.
 pub(crate) fn pool_unavailable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        if let Some(pool) = cause.downcast_ref::<PoolError>() {
+        // The transparent transaction wrapper skips the pool error in its source chain.
+        let pool = cause.downcast_ref::<PoolError>().or_else(|| {
+            match cause.downcast_ref::<TransactionError>() {
+                Some(TransactionError::Pool(pool)) => Some(pool),
+                _ => None,
+            }
+        });
+        if let Some(pool) = pool {
             return matches!(
                 pool,
                 PoolError::Unavailable { .. }

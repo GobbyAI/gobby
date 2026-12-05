@@ -305,7 +305,8 @@ async fn mint_owned(pool: &Pool, principal: &Principal, label: &str) -> anyhow::
     if machine_owner(&client, &machine).await?.as_ref() != Some(&principal.user_id) {
         return Ok(Minted::NotOwned);
     }
-    mint_key(&client, &principal.user_id, &machine, label)
+    drop(client);
+    mint_key(pool, &principal.user_id, &machine, label)
         .await
         .map(Minted::Issued)
 }
@@ -334,14 +335,14 @@ pub(super) async fn machine_owner(
     .transpose()
 }
 
-/// `ApiKeyManager.mint` (`src/gobby/storage/api_keys.py:71-91`) as one autocommit statement:
-/// a new key for `user_id` on `machine_id`, storing the key's hash and hint, never the key.
+/// `ApiKeyManager.mint` (`src/gobby/storage/api_keys.py:71-91`) as one statement in its own
+/// transaction. It stores the new key's hash and hint for `user_id` on `machine_id`.
 ///
 /// # Errors
 ///
 /// An id that is not a UUID, or a statement that fails.
 pub(super) async fn mint_key(
-    client: &deadpool_postgres::Client,
+    pool: &Pool,
     user_id: &str,
     machine_id: &str,
     label: &str,
@@ -350,20 +351,23 @@ pub(super) async fn mint_key(
     let id = Uuid::new_v4().to_string();
     let user = canonical_uuid(user_id)?;
     let machine = canonical_uuid(machine_id)?;
-    let row = client
-        .query_one(
-            "INSERT INTO api_keys (id, user_id, machine_id, key_hash, key_hint, label) \
-             VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, $5, $6) \
-             RETURNING id::text, key_hint, user_id::text, machine_id::text",
-            &[
-                &id,
-                &user,
-                &machine,
-                &api_key_format::hash(&plaintext),
-                &api_key_format::hint(&plaintext),
-                &label,
-            ],
-        )
+    let row = pool
+        .transaction(None, async |txn| {
+            txn.query_one(
+                "INSERT INTO api_keys (id, user_id, machine_id, key_hash, key_hint, label) \
+                 VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, $5, $6) \
+                 RETURNING id::text, key_hint, user_id::text, machine_id::text",
+                &[
+                    &id,
+                    &user,
+                    &machine,
+                    &api_key_format::hash(&plaintext),
+                    &api_key_format::hint(&plaintext),
+                    &label,
+                ],
+            )
+            .await
+        })
         .await?;
     Ok(Issued {
         key: plaintext,
@@ -392,13 +396,15 @@ pub(super) fn issued_response(issued: &Issued) -> anyhow::Result<Response<Body>>
 /// whether a key of `user_id` was found. A revoked key keeps its first revocation time.
 async fn revoke_owned(pool: &Pool, key_id: &str, user_id: &str) -> anyhow::Result<bool> {
     let user = canonical_uuid(user_id)?;
-    let client = pool.get().await?;
-    let row = client
-        .query_opt(
-            "UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) \
-             WHERE id = $1::text::uuid AND user_id = $2::text::uuid RETURNING id",
-            &[&key_id, &user],
-        )
+    let row = pool
+        .transaction(None, async |txn| {
+            txn.query_opt(
+                "UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) \
+                 WHERE id = $1::text::uuid AND user_id = $2::text::uuid RETURNING id",
+                &[&key_id, &user],
+            )
+            .await
+        })
         .await?;
     Ok(row.is_some())
 }
