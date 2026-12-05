@@ -489,3 +489,35 @@ pub async fn retire_legacy_clear_handoff(
     .await
     .map_err(DomainError::internal)
 }
+
+/// Retire all handoff state at a definitive fresh-session boundary.
+pub(crate) async fn retire_session_handoff(
+    pool: &Pool,
+    session_id: Uuid,
+) -> Result<(), DomainError> {
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        lock_session(tx, session_id).await?;
+        let Some(mut variables) = lock_variables(tx, session_id).await? else {
+            return Ok(());
+        };
+        if let Some(pending) = variables.get(PENDING).filter(|marker| marker.is_object()) {
+            let failed = failed_marker(pending, variables.get(FOUND_WORK));
+            variables.insert(FAILED.to_owned(), failed);
+        }
+        for key in [
+            PENDING,
+            GATE,
+            PULL,
+            TURN_END,
+            CLEAR_ATTEMPT,
+            "handoff_source",
+            "compact_notification_started_at",
+            CONTINUE,
+        ] {
+            variables.remove(key);
+        }
+        store_variables(tx, session_id, variables).await
+    })
+    .await
+    .map_err(DomainError::internal)
+}

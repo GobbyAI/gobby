@@ -426,6 +426,13 @@ async fn session_task(pool: &Pool, target: Uuid, reference: &str) -> Option<Stri
 }
 
 /// Python's `repr` of a decoded JSON value.
+pub(crate) fn python_str(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        other => python_repr(other),
+    }
+}
+
 fn python_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_owned(),

@@ -18,6 +18,7 @@ pub struct StatusTransition {
 pub struct StatusEffects {
     pub session_id: Uuid,
     pub project_id: Uuid,
+    /// Empty for a transition without a second session event.
     pub event: &'static str,
     pub transition: Option<StatusTransition>,
 }
