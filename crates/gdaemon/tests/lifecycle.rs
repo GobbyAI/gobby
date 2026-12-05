@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use futures_util::FutureExt;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_daemon::lifecycle::shutdown_intent::{ExitReadHold, Intent, IntentMarker};
 use gobby_daemon::{
     lease::{ActiveDaemonLease, LeaseMode, NamedLock},
@@ -12,6 +12,7 @@ use gobby_daemon::{
             crash_delay,
         },
         pid_file::{Role, claim_pid_file},
+        worker_handshake::RunnerMode,
     },
 };
 use gobby_terminals::write_api::WriteRefused;
@@ -33,6 +34,7 @@ use uuid::Uuid;
 
 use super::common::fixture_isolation::{BACKEND_COMMAND, isolated_command};
 use super::lease::{LIFETIME_OPEN, hub_lock};
+use super::native_ws_transport::OpenSocket;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
@@ -40,11 +42,13 @@ use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
 use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
 use gobby_core::family::{ConfigEpoch, Extensions, FramePublisher, PublishRefused};
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::write_fence::StaleAuthority;
 use gobby_daemon::family_start::{ConfigEpochSource, PrepareInputs, prepare};
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::routes::terminal_route_latch;
 use gobby_daemon::lease::LeaseState;
 use gobby_daemon::state::RuntimeState;
+use gobby_daemon::websocket::transport::NativeWs;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tokio::sync::Notify;
@@ -101,16 +105,19 @@ struct TestDb {
 }
 
 impl TestDb {
-    fn lease(&self, machine: &str) -> Result<ActiveDaemonLease> {
-        let pool = Pool::build(
+    fn pool(&self) -> Result<Arc<Pool>> {
+        Ok(Arc::new(Pool::build(
             &self.url,
             PoolSettings {
                 max_size: 2,
                 application_name: "gobby-gdaemon-lifecycle-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
-        )?;
-        ActiveDaemonLease::new(Arc::new(pool), machine, "lifecycle-test", LeaseMode::Hub)
+        )?))
+    }
+
+    fn lease(&self, machine: &str) -> Result<ActiveDaemonLease> {
+        ActiveDaemonLease::new(self.pool()?, machine, "lifecycle-test", LeaseMode::Hub)
     }
 
     async fn supervisor(&self, home: &Path, script: &str) -> Result<BackendSupervisor> {
@@ -733,6 +740,62 @@ async fn lease_loss_drains_the_backend_before_releasing_pid() -> Result<()> {
         let mut standby = db.lease("after-loss")?;
         assert!(standby.try_acquire().await?);
         assert!(claim_pid_file(&home.path().join("gobby.pid"), Role::Maintenance)?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+/// A Rust-mode worker that never answers its handshake and exits at SIGTERM. A lease loss during
+/// the handshake drains it with the Rust-mode drain, which ends at the worker's exit; Python's
+/// drain would sleep its whole 17 s `drain_timeout` first.
+#[tokio::test]
+async fn lease_loss_drain_uses_the_rust_mode_drain() -> Result<()> {
+    const SILENT_TERM_EXITS: &str =
+        r#"trap 'exit 0' TERM; echo $$ > "$GOBBY_HOME/ready"; while :; do sleep 0.05; done"#;
+    database_case(async |db| {
+        let home = TempDir::new()?;
+        let mut lease = db.lease("rust-loss-owner")?;
+        ensure!(lease.try_acquire().await?);
+        let application = lease.application_name().to_string();
+        let claim =
+            claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("claim")?;
+        let argv = serde_json::to_string(&["/bin/sh", "-c", SILENT_TERM_EXITS])?;
+        let mut config = BackendConfig::from_command_json(home.path(), Some(&argv))?;
+        config.heartbeat_interval = Duration::from_millis(100);
+        ensure!(config.drain_timeout == Duration::from_secs(17));
+        let mut supervisor = BackendSupervisor::with_runner(
+            Some(Arc::new(NamedLock::new(lease))),
+            claim,
+            config,
+            RunnerMode::Rust,
+        );
+        let (_tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { supervisor.run(rx).await });
+        let _abort = AbortOnDrop(task.abort_handle());
+        let pid: i32 = wait_for_file(&home.path().join("ready"))
+            .await?
+            .trim()
+            .parse()?;
+        let lost = Instant::now();
+        let rows = db
+            .admin
+            .query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",
+                &[&application],
+            )
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            timeout(Duration::from_secs(30), task).await???,
+            SupervisorExit::LeaseLost
+        );
+        let elapsed = lost.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the lease-loss drain took {elapsed:?}; the Rust-mode drain ends at the worker's exit"
+        );
+        // SAFETY: signal zero probes only the known isolated backend PID.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         Ok(())
     })
     .await
@@ -1595,6 +1658,33 @@ async fn start_runtime(
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
 ) -> Result<Runtime> {
+    start_runtime_serving(db, machine, script, (None, None), tune, family).await
+}
+
+fn hub_bootstrap() -> HubDatabaseBootstrap {
+    HubDatabaseBootstrap {
+        mode: RunMode::Hub,
+        hub_daemon_url: None,
+        hub_cert: None,
+        database_url: None,
+        api_key: None,
+        daemon_url: None,
+        bind_host: "127.0.0.1".into(),
+        daemon_port: 0,
+        websocket_port: 0,
+        front_door: Default::default(),
+    }
+}
+
+/// [`start_runtime`] with the families' serve pool and the public sockets.
+async fn start_runtime_serving(
+    db: &TestDb,
+    machine: &str,
+    script: &str,
+    (serve_pool, native_ws): (Option<Arc<Pool>>, Option<NativeWs>),
+    tune: impl FnOnce(&mut BackendConfig),
+    family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
+) -> Result<Runtime> {
     let home = TempDir::new()?;
     let lease = db.lease(machine)?;
     let application = lease.application_name().to_owned();
@@ -1623,7 +1713,7 @@ async fn start_runtime(
     });
     let family = family(observer.clone());
     let families = prepare(PrepareInputs {
-        serve_pool: None,
+        serve_pool,
         home: home.path().to_owned(),
         routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
         publisher: Arc::new(NoFrames),
@@ -1637,18 +1727,7 @@ async fn start_runtime(
     })
     .await
     .map_err(|failure| anyhow::anyhow!("{}: {}", failure.family, failure.message))?;
-    let bootstrap = HubDatabaseBootstrap {
-        mode: RunMode::Hub,
-        hub_daemon_url: None,
-        hub_cert: None,
-        database_url: None,
-        api_key: None,
-        daemon_url: None,
-        bind_host: "127.0.0.1".into(),
-        daemon_port: 0,
-        websocket_port: 0,
-        front_door: Default::default(),
-    };
+    let bootstrap = hub_bootstrap();
     let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
     let owner_home = home.path().to_owned();
     let (stop, shutdown) = watch::channel(false);
@@ -1656,7 +1735,7 @@ async fn start_runtime(
     let task = tokio::spawn(async move {
         runner
             .run(
-                supervisor, shutdown, bootstrap, terminals, owner_home, families,
+                supervisor, shutdown, bootstrap, terminals, owner_home, families, native_ws,
             )
             .await
     });
@@ -1819,6 +1898,125 @@ async fn a_promote_after_the_lease_is_released_and_before_the_services_stop_is_r
     .await
 }
 
+/// Opens one guarded transaction; `Some` is the authority it was refused for.
+async fn refusal(pool: &Pool) -> Result<Option<StaleAuthority>> {
+    let outcome: Result<u64, TransactionError> = pool
+        .transaction(None, async |txn| txn.execute("SELECT 1", &[]).await)
+        .await;
+    match outcome {
+        Ok(_) => Ok(None),
+        Err(TransactionError::Stale(stale)) => Ok(Some(stale)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Waits until the pool refuses as revoked. The bound is a hang guard.
+async fn wait_until_revoked(pool: &Pool) -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        while refusal(pool).await? != Some(StaleAuthority::revoked()) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("the serve pool was not revoked after its services stopped")?
+}
+
+#[tokio::test]
+async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> {
+    database_case(async |db| {
+        db.admin
+            .batch_execute(&format!(
+                "GRANT USAGE ON SCHEMA {0} TO gobby_daemon_runtime; \
+                 GRANT SELECT ON {0}.deployment_runtime TO gobby_daemon_runtime",
+                db.schema
+            ))
+            .await?;
+        let pool = db.pool()?;
+        let prepared = TempDir::new()?;
+        fs::write(prepared.path().join("machine_id"), "serve-pool-owner")?;
+        RuntimeState::prepare(
+            &hub_bootstrap(),
+            prepared.path(),
+            "secret",
+            Some(Arc::clone(&pool)),
+        )?
+        .context("PID claim")?;
+        assert_eq!(
+            refusal(&pool).await?,
+            Some(StaleAuthority::revoked()),
+            "a prepared runtime's serve pool wrote before any lifetime"
+        );
+
+        let (activating, deactivating, resume) = (
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        let hooks = (
+            Arc::clone(&activating),
+            Arc::clone(&deactivating),
+            Arc::clone(&resume),
+        );
+        let runtime = start_runtime_serving(
+            db,
+            "serve-pool-owner",
+            READY_UNTIL_EOF,
+            (Some(Arc::clone(&pool)), None),
+            |_| {},
+            move |lease| {
+                Box::leak(Box::new(PausesHooks {
+                    activating: hooks.0,
+                    deactivating: hooks.1,
+                    resume: Some(hooks.2),
+                    ..PausesHooks::new(lease)
+                }))
+            },
+        )
+        .await?;
+        let _abort = AbortOnDrop(runtime.task.abort_handle());
+        timeout(Duration::from_secs(30), activating.notified())
+            .await
+            .context("the first lifetime was never admitted")?;
+        assert_eq!(refusal(&pool).await?, None, "the first lifetime's write");
+
+        // A peer holds the lease from here, so the runtime stays between lifetimes.
+        terminate_lease_session(db, &runtime.application).await?;
+        let mut peer = take_freed_lease(db, "serve-pool-peer").await?;
+        timeout(Duration::from_secs(30), deactivating.notified())
+            .await
+            .context("the lost lifetime's services were never stopped")?;
+        assert_eq!(
+            refusal(&pool).await?,
+            Some(StaleAuthority {
+                expected: Some(1),
+                found: Some(2)
+            }),
+            "a stopping service keeps the epoch it was admitted under"
+        );
+        resume.notify_one();
+        wait_until_revoked(&pool).await?;
+
+        peer.release().await?;
+        timeout(Duration::from_secs(30), activating.notified())
+            .await
+            .context("the second lifetime was never admitted")?;
+        assert_eq!(db.epoch().await?, 3);
+        assert_eq!(refusal(&pool).await?, None, "the second lifetime's write");
+
+        resume.notify_one();
+        runtime.stop.send(true)?;
+        timeout(Duration::from_secs(30), runtime.task).await???;
+        assert_eq!(
+            refusal(&pool).await?,
+            Some(StaleAuthority::revoked()),
+            "the serve pool wrote after the runtime stopped"
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_lease_lock_wait_that_ends_supervision_publishes_the_lease_as_lost() -> Result<()> {
     database_case(async |db| {
@@ -1951,6 +2149,31 @@ async fn a_restart_of_the_terminals_hands_the_lease_to_the_next_lifetime_at_the_
         assert_eq!(body["mode"], "active", "{body}");
         runtime.stop.send(true)?;
         timeout(Duration::from_secs(30), runtime.task).await???;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_restart_of_the_terminals_keeps_the_sockets_open_until_the_stop() -> Result<()> {
+    database_case(async |db| {
+        let mut socket = OpenSocket::start().await;
+        let runtime = start_runtime_serving(
+            db,
+            "restart-sockets-owner",
+            RESTARTS_TERMINALS_ONCE,
+            (None, Some(socket.native())),
+            |_| {},
+            |lease| Box::leak(Box::new(PausesHooks::new(lease))),
+        )
+        .await?;
+        let _abort = AbortOnDrop(runtime.task.abort_handle());
+        // Only the second start writes `ready`.
+        wait_for_file(&runtime.home.path().join("ready")).await?;
+        socket.relays().await;
+        runtime.stop.send(true)?;
+        timeout(Duration::from_secs(30), runtime.task).await???;
+        assert_eq!(socket.closed().await, (1001, "Server shutting down".into()));
         Ok(())
     })
     .await
@@ -2141,7 +2364,7 @@ async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_sess
 }
 
 #[tokio::test]
-async fn failed_periodic_admission_preserves_the_lease_and_spawns_no_worker() -> Result<()> {
+async fn failed_periodic_admission_releases_the_lease_and_spawns_no_worker() -> Result<()> {
     use gobby_core::{bootstrap::RunMode, family::FamilyContext, recovery_step::RecoveryProgress};
     use gobby_daemon::lifecycle::{recovery::driver::RecoveryDriver, worker_handshake::RunnerMode};
     use gobby_daemon::periodic::{AdmissionDeps, Cadence, GroupSpec, Registry};
@@ -2150,7 +2373,6 @@ async fn failed_periodic_admission_preserves_the_lease_and_spawns_no_worker() ->
         let home = TempDir::new()?;
         let mut lease = db.lease("periodic-admission-owner")?;
         ensure!(lease.try_acquire().await?, "fixture must hold the lease");
-        let fence = lease.fence().context("initial lease fence")?.epoch;
         let lease = Arc::new(NamedLock::new(lease));
         let claim =
             claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
@@ -2194,9 +2416,16 @@ async fn failed_periodic_admission_preserves_the_lease_and_spawns_no_worker() ->
 
         assert!(format!("{error:#}").contains("UnknownStep"), "{error:#}");
         assert!(!home.path().join("ready").exists());
-        let mut held = lease.lock_as("test").await;
-        assert_eq!(held.fence().map(|fence| fence.epoch), Some(fence));
-        held.release().await
+        assert!(
+            lease.lock_as("test").await.fence().is_none(),
+            "the failed lifetime kept its lease"
+        );
+        let mut after = db.lease("after-failed-admission")?;
+        assert!(
+            after.try_acquire().await?,
+            "the lease was released at the failure"
+        );
+        after.release().await
     })
     .await
 }

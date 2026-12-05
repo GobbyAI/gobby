@@ -1,6 +1,7 @@
-//! Enqueue-first transport.
+//! Live tool decisions and durable event delivery.
 //!
-//! Every invocation of `ghook --gobby-owned` writes an envelope to
+//! A live tool decision goes directly to the daemon and requires an evaluated
+//! response. Other managed events write an envelope to
 //! `~/.gobby/hooks/inbox/<p>-<ts13>-<uuid>.json` (atomic `tmp` → `fsync` →
 //! rename) *before* attempting the daemon POST. On 2xx we delete the
 //! inbox file; on any other outcome (timeout, connection refused, 5xx) we
@@ -231,6 +232,12 @@ pub fn enqueue_to(envelope: &Envelope, inbox: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn live_receipt_path(id: &str) -> Result<PathBuf> {
+    let inbox = inbox_dir()?;
+    ensure_owner_only_dir(&inbox)?;
+    Ok(inbox.join(format!("live-{id}.json")))
+}
+
 /// Protect hook payloads before writing beneath this directory.
 #[cfg(unix)]
 fn ensure_owner_only_dir(dir: &Path) -> Result<()> {
@@ -344,11 +351,41 @@ fn post_as(
     match req.send_string(body) {
         Ok(resp) if (200..300).contains(&resp.status()) => {
             let status_code = Some(resp.status());
+            let live = envelope
+                .headers
+                .contains_key(crate::decision::LIVE_ID_HEADER);
+            if live && resp.header(crate::decision::VERDICT_HEADER) != Some("evaluated") {
+                return DeliveryReport {
+                    outcome: DeliveryOutcome::Enqueued,
+                    failure_kind: Some(DeliveryFailureKind::Other),
+                    status_code,
+                    response_body: None,
+                    transport_error: Some("daemon returned no evaluated verdict".into()),
+                };
+            }
             // The session credential is recorded and removed from the body here, so
             // the report that reaches diagnostics and response mapping never holds it.
-            let response_body = resp.into_string().ok().map(|raw| {
-                session_binding::remember_response_credential(envelope, &raw).into_owned()
-            });
+            let response_body = match resp.into_string() {
+                Ok(raw) => {
+                    Some(session_binding::remember_response_credential(envelope, &raw).into_owned())
+                }
+                Err(err)
+                    if live
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                {
+                    return DeliveryReport {
+                        outcome: DeliveryOutcome::Enqueued,
+                        failure_kind: Some(DeliveryFailureKind::Timeout),
+                        status_code,
+                        response_body: None,
+                        transport_error: Some(err.to_string()),
+                    };
+                }
+                Err(_) => None,
+            };
             DeliveryReport {
                 outcome: DeliveryOutcome::Delivered,
                 failure_kind: None,

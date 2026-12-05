@@ -13,6 +13,8 @@
 //! recording (the full-daemon leg owns those observers, a found line).
 
 mod adapters;
+#[cfg(unix)]
+mod admin_lifecycle;
 mod b64_json;
 mod backend;
 pub(crate) mod body_placeholders;
@@ -45,6 +47,7 @@ mod large_body;
 pub(crate) mod mcp_session;
 #[cfg(test)]
 mod mcp_session_tests;
+mod mcp_stdio;
 #[cfg(test)]
 mod native_answer_tests;
 pub(crate) mod normalize;
@@ -80,13 +83,13 @@ use corpus::{
 };
 use db_delta::{DeltaError, Row, table_delta};
 use differential::{DifferentialError, Observation, Verdict, compare_legs};
-use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
 use normalize::{NormalizeError, PATTERN, PATTERN_TOKEN, Window, normalize_document};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::common::gw2_harness::GmcpStdio;
 use crate::common::{TIMEOUT, frame, read_exact_into, start_front_door, ws_backend, ws_client};
 
 /// A final, unmasked text frame: the frame header of one text payload.
@@ -184,6 +187,9 @@ pub struct Transports {
     pub ws_after_reply_delay: Duration,
     /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
     pub http_backend: Option<std::net::SocketAddr>,
+    /// Drive stdio MCP cases against the harness daemon. When unset, the standalone
+    /// gmcp driver handles the two recorded `gobby:list_tools` cases.
+    pub gmcp: Option<GmcpStdio>,
 }
 
 impl Transports {
@@ -198,6 +204,7 @@ impl Transports {
             ws_after_reply: Vec::new(),
             ws_after_reply_delay: Duration::ZERO,
             http_backend: None,
+            gmcp: None,
         }
     }
 }
@@ -236,7 +243,13 @@ pub async fn observe_on(
             Some("http") => {
                 mcp_session::mcp_session_observe(case, home, window, backend, door).await
             }
-            Some("stdio") => Err(DriverError::Differential(mcp_session::unsupported(case))),
+            Some("stdio") => {
+                if transports.gmcp.is_some() {
+                    observe_stdio(case, window, transports).await
+                } else {
+                    mcp_stdio::observe(case, window, backend).await
+                }
+            }
             _ => {
                 let request = mcp_request(case)?;
                 // The MCP recording is the JSON-RPC body alone, served with a 200 JSON answer.
@@ -253,6 +266,32 @@ pub async fn observe_on(
     }
 }
 
+/// Observe a stdio MCP case over the stdio transport: the workspace-built gmcp, driven by
+/// `transports.gmcp` against its harness daemon, answers the case's call, and that JSON-RPC
+/// reply is the observation. The caller selects the standalone stdio driver when this harness
+/// driver is absent.
+async fn observe_stdio(
+    case: &Case,
+    window: &Window,
+    transports: &Transports,
+) -> Result<Observation, DriverError> {
+    let Some(gmcp) = transports.gmcp.clone() else {
+        return Err(DriverError::Differential(mcp_session::unsupported(case)));
+    };
+    let path = v3_manifest().with_file_name(format!("{}.json", case.name));
+    let raw: Value = serde_json::from_slice(&std::fs::read(&path).map_err(DriverError::Io)?)
+        .map_err(|error| shape(format!("{}: {error}", path.display())))?;
+    let response = tokio::task::spawn_blocking(move || gmcp.replay(&raw))
+        .await
+        .map_err(|error| shape(format!("{}: the gmcp driver panicked: {error}", case.name)))?
+        .map_err(shape)?;
+    Ok(Observation {
+        response,
+        db_delta: self_db_delta(case, window)?,
+        side_effects: self_side_effects(case, window)?,
+    })
+}
+
 /// Classify one observation of `case` against the case's recording. The recorded
 /// side and the observed side both carry the case's masks, so a masked value is equal on both.
 pub fn classify(
@@ -263,7 +302,7 @@ pub fn classify(
 ) -> Result<Replay, DriverError> {
     let recorded_db = recorded_db_delta(case).map_err(DriverError::Corpus)?;
     let recorded_side = recorded_side_effects(case).map_err(DriverError::Corpus)?;
-    let (expected_response, waiver) = match case.waiver.as_deref() {
+    let (mut expected_response, waiver) = match case.waiver.as_deref() {
         None => (recorded_response(case)?, None),
         Some(id) => {
             waivers
@@ -278,6 +317,7 @@ pub fn classify(
             (native, Some(id))
         }
     };
+    mcp_stdio::comparison_recording(case, &mut expected_response);
     let expected = masked_recording(
         case,
         &decoded_frames(case, expected_response),
@@ -392,6 +432,11 @@ async fn observe_request(
         && let Some(bearer) = door.bearer()
     {
         request["headers"]["authorization"] = Value::String(bearer);
+        if let Presents::Agent(agent) = &door.presents {
+            for (name, value) in &agent.identity {
+                request["headers"][*name] = Value::String(value.clone());
+            }
+        }
     }
     let request = &request;
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
@@ -408,7 +453,7 @@ async fn observe_request(
     let addr = if case.target == "backend" {
         target
     } else {
-        let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
+        let backends = Backends::all_proxied(&case.family);
         let (addr, task) = start_door_task(door, &backends, target, home).await;
         leg.0.push(task);
         addr
@@ -806,6 +851,17 @@ pub(crate) fn no_waivers() -> WaiverManifest {
     WaiverManifest::embedded().expect("embedded waiver manifest")
 }
 
+/// A manifest's cases as a proxied leg replays them. A waiver covers only the native answer, so a
+/// proxied leg must still answer the Python recording of a waived case.
+fn proxied_cases(manifest: &Path) -> Vec<Case> {
+    let mut cases = corpus::load_manifest(manifest).expect("manifest");
+    for case in &mut cases {
+        case.waiver = None;
+        case.native_response = None;
+    }
+    cases
+}
+
 fn v3_case(file: &str) -> (Value, Case) {
     let value = read_value(&contracts_dir().join("v3").join(file));
     let case = parse_case(&value).expect("v3 case");
@@ -814,9 +870,9 @@ fn v3_case(file: &str) -> (Value, Case) {
 
 #[tokio::test]
 async fn v2_down_cases_in_process() {
-    let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
+    let cases = proxied_cases(&v2_manifest());
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
-    assert_eq!(down.len(), 4, "the v2 corpus has four backend-down cases");
+    assert_eq!(down.len(), 7, "the v2 corpus has seven backend-down cases");
     let home = tempfile::tempdir().expect("home");
     for case in down {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
@@ -829,9 +885,9 @@ async fn v2_down_cases_in_process() {
 
 #[tokio::test]
 async fn v2_proxy_driver_replay() {
-    let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
+    let cases = proxied_cases(&v2_manifest());
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 17, "the v2 corpus has seventeen cases");
+    assert_eq!(cases.len(), 20, "the v2 corpus has twenty cases");
     let home = tempfile::tempdir().expect("home");
     for case in &cases {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
@@ -869,14 +925,12 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
 
 #[tokio::test]
 async fn v3_cases_proxy_self_replay() {
-    let cases = corpus::load_manifest(&v3_manifest()).expect("v3 manifest");
+    let cases = proxied_cases(&v3_manifest());
     let listed = manifest_len(&v3_manifest());
-    // The stdio MCP cases are not replayed yet: the driver refuses them rather than replay them
-    // over another transport, whatever family recorded them, until it drives the stdio
-    // transport itself. Adding or removing one moves this list and its count, and the change
-    // that moves it names who replays the case it adds.
-    const STDIO_NOT_YET_REPLAYED: [&str; 10] = [
-        "mcp_stdio_gobby_list_tools",
+    // Other families' cases and unsupported platform bindings keep their pinned refusal.
+    const STDIO_NOT_YET_REPLAYED: &[&str] = &[
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        mcp_stdio::BOUND_CASE,
         "projects_stdio_init_project",
         "projects_stdio_init_project_named",
         "mux_stdio_list_mcp_servers",
@@ -892,7 +946,10 @@ async fn v3_cases_proxy_self_replay() {
     let mut stdio = Vec::new();
     for case in &cases {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded()).await;
-        if case.kind == Kind::Mcp && mcp_session::transport(case) == Some("stdio") {
+        if case.kind == Kind::Mcp
+            && mcp_session::transport(case) == Some("stdio")
+            && !mcp_stdio::admits(case)
+        {
             assert!(
                 matches!(
                     &observed,
@@ -912,10 +969,10 @@ async fn v3_cases_proxy_self_replay() {
         replayed += 1;
     }
     assert_eq!(
-        stdio, STDIO_NOT_YET_REPLAYED,
+        stdio.as_slice(),
+        STDIO_NOT_YET_REPLAYED,
         "the stdio cases not yet replayed are the pinned set"
     );
-    assert_eq!(stdio.len(), 10, "ten stdio cases are not yet replayed");
     assert_eq!(
         replayed + stdio.len(),
         listed,

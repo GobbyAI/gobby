@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.179"
+version = "0.4.181"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -23,12 +23,13 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["ws"] }
+form_urlencoded = "1"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["falkor", "postgres", "postgres-pool", "qdrant", "route-family"] }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["break-glass", "falkor", "postgres", "postgres-pool", "qdrant", "route-family", "search"] }
 deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 # The hub step's blocking client type, the one gobby-core's `connect_readwrite` returns.
 postgres = "0.19"

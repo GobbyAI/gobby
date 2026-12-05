@@ -375,14 +375,19 @@ async fn wire<T>(result: Result<T, Refusal>) -> Wire<T> {
     }
 }
 
+/// A row a lookup resolves: the object and its project, `None` for a global row.
+type Row = (&'static str, Option<String>);
+
 async fn get_answer(
     parts: &Parts,
     calls: &AtomicUsize,
     resolved: Result<Option<(&'static str, &'static str)>, &'static str>,
 ) -> Wire<&'static str> {
-    let lookup = || -> Ready<Result<Option<(&'static str, String)>, &'static str>> {
+    let lookup = || -> Ready<Result<Option<Row>, &'static str>> {
         calls.fetch_add(1, Ordering::SeqCst);
-        ready(resolved.map(|found| found.map(|(object, project)| (object, project.to_owned()))))
+        ready(
+            resolved.map(|found| found.map(|(object, project)| (object, Some(project.to_owned())))),
+        )
     };
     wire(scoped_get(parts, lookup).await.map(Scoped::into_inner)).await
 }
@@ -399,12 +404,12 @@ async fn list_answer(
     calls: &AtomicUsize,
     asked: &Mutex<Vec<ListScope>>,
 ) -> Wire<Vec<&'static str>> {
-    let lookup = |scope: ListScope| -> Ready<Result<Vec<(&'static str, String)>, &'static str>> {
+    let lookup = |scope: ListScope| -> Ready<Result<Vec<Row>, &'static str>> {
         calls.fetch_add(1, Ordering::SeqCst);
         asked.lock().expect("asked scopes").push(scope);
         ready(Ok(MIXED_ROWS
             .iter()
-            .map(|(object, project)| (*object, (*project).to_owned()))
+            .map(|(object, project)| (*object, Some((*project).to_owned())))
             .collect()))
     };
     let rows = scoped_list(parts, lookup).await;
@@ -529,4 +534,41 @@ async fn a_list_asks_for_the_confined_callers_project_and_drops_every_other_row(
         expected.push(row);
     }
     assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn a_confined_list_keeps_its_projects_and_global_rows() {
+    let parts = parts_with(Admission::Admitted(Caller::BrowserConfined(confinement())));
+    let rows: Vec<Row> = vec![
+        ("a-1", Some("project-a".to_owned())),
+        ("b-1", Some("project-b".to_owned())),
+        ("global", None),
+        ("a-2", Some("project-a".to_owned())),
+    ];
+    let rows = scoped_list(&parts, |scope| {
+        assert_eq!(scope, ListScope::Project("project-a".to_owned()));
+        ready(Ok::<_, &'static str>(rows))
+    })
+    .await
+    .expect("the list lookup succeeds");
+    let objects: Vec<_> = rows.into_iter().map(Scoped::into_inner).collect();
+    assert_eq!(objects, ["a-1", "global", "a-2"]);
+}
+
+#[tokio::test]
+async fn a_confined_get_serves_its_project_or_a_global_object() {
+    let parts = parts_with(Admission::Admitted(Caller::BrowserConfined(confinement())));
+    let lookup = |row: Row| async {
+        let result = scoped_get(&parts, || ready(Ok::<_, &'static str>(Some(row)))).await;
+        wire(result.map(Scoped::into_inner)).await
+    };
+    assert_eq!(
+        lookup(("own", Some("project-a".to_owned()))).await,
+        Ok("own")
+    );
+    assert_eq!(
+        lookup(("foreign", Some("project-b".to_owned()))).await,
+        not_found(),
+    );
+    assert_eq!(lookup(("global", None)).await, Ok("global"));
 }

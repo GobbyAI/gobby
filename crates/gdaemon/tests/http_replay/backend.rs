@@ -70,11 +70,21 @@ impl RouteFamily<FrontDoorState> for Probe {
 pub static PROBE: Probe = Probe;
 
 /// The `front_door.routes` map a listener reads: each named family's backend. A family the map
-/// does not name takes its `default_backend`, which is `Proxy`.
+/// does not name takes its `default_backend`, which is `Proxy` for every family but the two that
+/// [`Backends::all_proxied`] names.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Backends(BTreeMap<String, RouteBackend>);
 
 impl Backends {
+    /// Every family proxied, with `family` named. The admin lifecycle and startup progress rows
+    /// follow the compiled runner default, so they are native unless the map names them. A case
+    /// of another family may still request one of their paths.
+    pub fn all_proxied(family: &str) -> Self {
+        Self::new(
+            [family, "admin_lifecycle", "startup_progress"].map(|name| (name, RouteBackend::Proxy)),
+        )
+    }
+
     pub fn new<'a>(entries: impl IntoIterator<Item = (&'a str, RouteBackend)>) -> Self {
         Self(
             entries
@@ -149,6 +159,8 @@ pub struct AgentBearer {
     pub authority: Arc<dyn AgentAuthority>,
     /// The `authorization` header value.
     pub bearer: String,
+    /// The identity headers the recorder sent beside the bearer, naming its claims.
+    pub identity: Vec<(&'static str, String)>,
 }
 
 /// The bearer credential an HTTP case sent through a door carries. A door that proxies the

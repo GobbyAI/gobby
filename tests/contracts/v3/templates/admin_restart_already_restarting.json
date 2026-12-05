@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "admin_restart_already_restarting",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "prime_restart"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": [],
+  "waiver": "admin-lifecycle.restart.already-restarting",
+  "native_response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "shutdown_in_progress",
+      "error": "Daemon is shutting down"
+    }
+  }
+}

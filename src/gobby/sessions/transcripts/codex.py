@@ -389,6 +389,13 @@ class CodexTranscriptParser(BaseTranscriptParser):
             return None, [], []
         return self._parse_record_with_outcomes(data, index)
 
+    def parse_record(
+        self, data: dict[str, Any], index: int
+    ) -> ParsedMessage | ParsedToolEvent | None:
+        """Parse an already decoded record using the ordinary execution chain."""
+        record, _, _ = self._parse_record_with_outcomes(data, index)
+        return record
+
     def _parse_record_with_outcomes(
         self, data: dict[str, Any], index: int
     ) -> tuple[

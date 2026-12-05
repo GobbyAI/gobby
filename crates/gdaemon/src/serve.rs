@@ -43,11 +43,15 @@ use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
-use crate::lifecycle::backend::BackendConfig;
-#[cfg(unix)]
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
+use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
+#[cfg(unix)]
+use crate::mcp::{
+    self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
+    routing::BackendTable, surface::GatewayMount,
+};
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 #[cfg(unix)]
@@ -64,7 +68,11 @@ use gobby_runtime::secrets::SecretStore;
 
 pub use doors::serve_doors;
 #[cfg(unix)]
-use doors::shutdown_signal;
+use doors::{shutdown_signal, signal_stop};
+#[cfg(unix)]
+use owned::{Doors, Owner, serve_owned};
+#[cfg(unix)]
+use routed::{RoutedActivation, routed_backend_command};
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -112,9 +120,26 @@ pub struct PublicListener {
     pub ws_listener: bool,
 }
 
+/// What the process does once serve has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeExit {
+    Exit,
+    ReExec,
+}
+
+impl ServeExit {
+    /// The end `stop` asked for. A signal before the end, `signalled`, ends the process.
+    pub fn of(stop: Option<&StopControl>, signalled: bool) -> Self {
+        match stop {
+            Some(stop) if stop.reexec_requested() && !signalled => Self::ReExec,
+            _ => Self::Exit,
+        }
+    }
+}
+
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
 #[cfg(unix)]
-pub fn run() -> Result<()> {
+pub fn run() -> Result<ServeExit> {
     run_form(
         crate::startup::START_FORM,
         crate::startup::readiness::ProductionProbes::new,
@@ -123,7 +148,7 @@ pub fn run() -> Result<()> {
 
 /// `gdaemon serve` in `form`, with readiness probes that `probes` builds over the serve pool.
 #[cfg(unix)]
-pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<()>
+pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -133,7 +158,27 @@ where
 
 /// `gdaemon serve` in `form` with a backend supervisor that serves `runner`.
 #[cfg(unix)]
-pub fn run_form_with_runner<P, F>(form: StartForm, runner: RunnerMode, probes: F) -> Result<()>
+pub fn run_form_with_runner<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    probes: F,
+) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_form_with_runner_and_mount(form, runner, GatewayMount::default(), probes)
+}
+
+/// `gdaemon serve` as [`run_form_with_runner`], with the `/mcp` gateway under `mount`.
+/// Production passes the compiled default; isolated harnesses select the native mount.
+#[cfg(unix)]
+pub fn run_form_with_runner_and_mount<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    mount: GatewayMount,
+    probes: F,
+) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -142,6 +187,9 @@ where
     use rand::RngCore;
     crate::startup::progress::shared();
     let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
+    // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
+    // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
+    let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     match raise_nofile_limit(NOFILE_TARGET) {
         Ok((before, after)) => {
@@ -171,8 +219,11 @@ where
         let ports = backend_ports(bootstrap.daemon_port, bootstrap.websocket_port)?;
         let home = path.parent().context("bootstrap has no parent directory")?;
         // The one family list of the process: routes, activation and start all read it.
-        let families: &'static [&'static dyn RouteFamily<FrontDoorState>] =
-            Box::leak(selectable(pool.as_ref(), home).into_boxed_slice());
+        let families: &'static [&'static dyn RouteFamily<FrontDoorState>] = Box::leak(
+            mount
+                .families(&selectable(pool.as_ref(), home))
+                .into_boxed_slice(),
+        );
         for name in unimplemented_families(families, &bootstrap.front_door.routes) {
             tracing::warn!(
                 target: TARGET,
@@ -198,12 +249,13 @@ where
         .enable_all()
         .build()
         .context("failed to start the tokio runtime")?;
+    let mut stop_control = None;
     let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
             let Some((node, claim)) = crate::state::NodeServices::prepare(&bootstrap, &path, home)?
             else {
-                return Ok(());
+                return Ok(ServeExit::Exit);
             };
             // A node has no configuration epoch and no backend worker: compiled defaults,
             // and gdaemon rotates its own files.
@@ -259,7 +311,7 @@ where
                 doors,
                 tls.map(|loaded| loaded.config),
                 heartbeat,
-                shutdown_signal(),
+                shutdown_signal(RunnerMode::Python),
             )
             .await;
             channel.abort();
@@ -271,7 +323,7 @@ where
             // Stop supervision only; live terminal processes survive a daemon restart.
             drop(terminal_host);
             drop(claim);
-            return result;
+            return result.map(|()| ServeExit::Exit);
         };
         let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_with_runner(
             &bootstrap,
@@ -287,11 +339,13 @@ where
                  (another owner or live service reservation): {}",
                 home.join("gobby.pid").display()
             );
-            return Ok(());
+            return Ok(ServeExit::Exit);
         };
         // The recovery order runs only for a worker served by the Rust runner.
         let (writer, admission) = crate::state::worker_admission(form, runner).unzip();
-        let recovery = writer.as_ref().map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
+        let recovery = writer
+            .as_ref()
+            .map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
         let pool = pool.context("backend requires database_url")?;
         let database_url = bootstrap
             .database_url
@@ -312,9 +366,53 @@ where
             Arc::clone(&auth),
             form,
         );
+        let registry = mcp::registry_hook::production_registry(&mcp::registry_hook::ServeDeps {
+            pool: Arc::clone(&pool),
+        })?;
+        let compiled = BackendTable::compiled_default(&registry);
+        let table = BackendTable::new(
+            compiled.entries().map(|(key, backend)| (key.clone(), backend)),
+            mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch())),
+        )?;
+        let tools = NativeTools::new(
+            registry,
+            table,
+            Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
+        )
+        .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
+        .with_post_dispatch(mcp::serve_completion(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            Arc::clone(&pool),
+        ))
+        .with_proxy(mcp::serve_proxy(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            mcp::serve_compat_client(
+                SocketAddr::from(([127, 0, 0, 1], backend_http)),
+                Arc::clone(&auth),
+                form,
+            ),
+        ));
+        extensions.insert(tools);
+        extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
+        }
+        // The admin lifecycle claim is live only when the families see Rust mode here.
+        extensions.insert(runner);
+        let bin =
+            gobby_core::installed_set::native_bin_dir().unwrap_or_else(|| home.join("bin"));
+        let (wired, ports) = admin_ports::wire(
+            supervisor,
+            form,
+            runner,
+            SocketAddr::from(([127, 0, 0, 1], backend_http)),
+            admin_ports::Dirs { home, bin },
+            &pool,
+        );
+        supervisor = wired;
+        if let Some(ports) = ports {
+            extensions.insert(ports);
         }
         // The hub answers node admission for the Projects family, which reads the authority
         // when it starts and the hub's machine from the home. Without a readable hub machine id
@@ -327,7 +425,8 @@ where
         }
         // One value decides class B for the node admission authority and every listener's front
         // door, so the two cannot name different owners.
-        let browser_testing = crate::front_door::admission::browser::BrowserTesting::default();
+        let browser_testing =
+            browser_testing_for(form, Arc::new(HubAgentAuthority::new(Arc::clone(&pool))));
         crate::nodes::admission_api::install(
             &mut extensions,
             crate::nodes::admission_api::HubNodeAdmission::new(
@@ -445,7 +544,8 @@ where
             secret.clone(),
             (form == StartForm::Worker).then(|| state.write_token.clone()),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
-        ).with_admission(admission.clone());
+        )
+        .with_admission(admission.clone());
         let retire = tokio::spawn({
             let native_ws = native_ws.clone();
             let backend = state.backend.clone();
@@ -457,90 +557,103 @@ where
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
         {
-            supervisor = supervisor.with_recovery(Arc::new(RecoveryDriver::new(
-                RECOVERY_ORDER,
-                native,
-                started.activation.clone(),
-                started.ctx.clone(),
-                progress,
-                bootstrap.mode,
-                start_horizon_ms,
-            ).with_admission(writer)));
+            supervisor = supervisor.with_recovery(Arc::new(
+                RecoveryDriver::new(
+                    RECOVERY_ORDER,
+                    native,
+                    started.activation.clone(),
+                    started.ctx.clone(),
+                    progress,
+                    bootstrap.mode,
+                    start_horizon_ms,
+                )
+                .with_admission(writer),
+            ));
         }
-        let (stop, shutdown) = tokio::sync::watch::channel(false);
-        let (context, mut lifecycle) = match started {
-            Ok(started) => (
-                Some(Arc::new(started.ctx.clone())),
-                tokio::spawn(owner_run(
-                    state.clone(),
-                    match form {
-                        StartForm::Worker => supervisor,
-                        StartForm::NoWorker => supervisor.without_child(),
-                    },
-                    shutdown,
-                    bootstrap.clone(),
-                    terminals,
-                    home.to_owned(),
-                    started,
-                )),
-            ),
-            Err(_) => (
-                None,
-                tokio::spawn(crate::state::RuntimeState::hold_refused(supervisor, shutdown)),
-            ),
+        stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
+        let owner = Owner {
+            state,
+            supervisor: match form {
+                StartForm::Worker => supervisor,
+                StartForm::NoWorker => supervisor.without_child(),
+            },
+            bootstrap: bootstrap.clone(),
+            terminals,
+            home: home.to_owned(),
+            started,
         };
-        let mut owner_result = None;
-        let shutdown = shutdown_signal();
-        let result = serve_with_runtime(
+        let doors = Doors {
             listeners,
-            &bootstrap.front_door.routes,
-            tls.map(|loaded| loaded.config),
+            routes: &bootstrap.front_door.routes,
+            tls: tls.map(|loaded| loaded.config),
             auth,
-            ListenerShared {
+            shared: ListenerShared {
                 admission,
-                runtime: Some(state),
                 native: native_routes,
                 compare_log: Some(compare_log),
                 families,
                 native_ws: Some(native_ws),
-                context,
                 start_form: Some(form),
                 agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
                 session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
                 credential_home: Some(Arc::from(home)),
                 browser_testing,
+                ..ListenerShared::default()
             },
-            async {
-                tokio::select! {
-                    () = shutdown => {},
-                    finished = &mut lifecycle => { owner_result = Some(finished); },
-                }
-            },
-        )
-        .await;
-        retire.abort();
-        // The applier first: a gate still waiting must not see the poller's signal dropped.
-        for task in applier.iter().chain(&poller) {
-            task.abort();
-        }
-        stop.send_replace(true);
-        match owner_result {
-            Some(finished) => finished,
-            None => lifecycle.await,
-        }
-        .context("runtime owner task failed")??;
-        result
+        };
+        // The applier before the poller: a gate still waiting must not see the poller's signal
+        // dropped.
+        let tasks = [Some(retire), applier, poller];
+        let signal = signal_stop(shutdown_signal(runner), stop_control.clone());
+        let served = async {
+            let tasks = tasks.into_iter().flatten().collect();
+            let signalled = serve_owned(owner, doors, tasks, signal).await?;
+            Ok(ServeExit::of(stop_control.as_ref(), signalled))
+        };
+        ending::by_teardown(stop_control.as_ref(), served).await
     });
-    drop(runtime);
+    ending::end_runtime(runtime, stop_control.as_ref());
+    ending::log_end(&result, stop_control.as_ref());
     exit_on_readiness_failure(&result);
     result
+}
+
+#[cfg(unix)]
+struct McpBindHost(String, GatewayMount);
+
+#[cfg(unix)]
+pub(crate) async fn install_mcp_runtime(
+    mut parts: gobby_core::family::ContextParts,
+) -> gobby_core::family::ContextParts {
+    // Start with the prepared handles. The final context also owns the runtime itself.
+    let ctx = FamilyContext::new(gobby_core::family::ContextParts {
+        publisher: Arc::clone(&parts.publisher),
+        backend: parts.backend.clone(),
+        lease: parts.lease.clone(),
+        budget: parts.budget.clone(),
+        serve_pool: parts.serve_pool.clone(),
+        config: parts.config.clone(),
+        home: parts.home.clone(),
+        degraded: Default::default(),
+        config_publisher: Arc::clone(&parts.config_publisher),
+        startup: parts.startup.clone(),
+        extensions: parts.extensions.clone(),
+    });
+    if let Some(host) = ctx.extension::<McpBindHost>()
+        && host.1 == GatewayMount::Native
+    {
+        let runtime =
+            mcp::runtime::start(&ctx, &host.0, host.1, mcp::runtime::tailscale_node_name()).await;
+        parts.extensions.insert(runtime);
+    }
+    parts
 }
 
 /// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
 /// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
 /// returns to the caller.
 #[cfg(unix)]
-fn exit_on_readiness_failure(result: &Result<()>) {
+fn exit_on_readiness_failure(result: &Result<ServeExit>) {
     if let Err(error) = result
         && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
     {
@@ -550,7 +663,7 @@ fn exit_on_readiness_failure(result: &Result<()>) {
 }
 
 #[cfg(not(unix))]
-pub fn run() -> Result<()> {
+pub fn run() -> Result<ServeExit> {
     anyhow::bail!(
         "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
     )
@@ -572,97 +685,19 @@ pub fn publish_start_outcome(
     }
 }
 
-/// The backend command whose handler rotates the log files it shares with gdaemon, if any.
-#[cfg(unix)]
-fn routed_backend_command(form: StartForm, home: &Path) -> Result<Option<String>> {
-    if form == StartForm::NoWorker {
-        return Ok(None);
-    }
-    let command = BackendConfig::from_environment(home)?.command;
-    let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
-    Ok(Some(command.join(" ")))
-}
-
-#[cfg(unix)]
-async fn owner_run(
-    state: Arc<crate::state::RuntimeState>,
-    supervisor: crate::lifecycle::backend::BackendSupervisor,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    bootstrap: HubDatabaseBootstrap,
-    terminals: gobby_terminals::family::RouteLatch,
-    home: std::path::PathBuf,
-    families: crate::family_start::ProcessFamilies,
-) -> Result<()> {
-    state
-        .run(supervisor, shutdown, bootstrap, terminals, home, families)
-        .await
-}
-
-/// Routed logging for a hub or standalone start. It activates only after the first
-/// successful configuration read; until then the pre-configuration sink (stderr) stays.
-#[cfg(unix)]
-struct RoutedActivation {
-    settings: crate::logging::LogSettings,
-    backend_command: Option<String>,
-    start_warnings: Vec<String>,
-    config: tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
-}
-
-/// The epoch applier task, and the signal the poller fires on its first successful read
-/// when activation waits for it.
-#[cfg(unix)]
-type RoutedTasks = (
-    Option<tokio::task::JoinHandle<()>>,
-    Option<tokio::sync::oneshot::Sender<()>>,
-);
-
-#[cfg(unix)]
-impl RoutedActivation {
-    /// When the start's own read succeeded, activates now, so files that cannot be opened
-    /// fail the start. Otherwise a task waits for the poller's first successful read and
-    /// activates then; a failure there is reported on stderr and the pre-configuration
-    /// sink stays. Each path activates, applies the current epoch, replays the start's
-    /// warnings, then follows the epochs.
-    async fn start(self, config_read: bool) -> Result<RoutedTasks> {
-        let Self {
-            settings,
-            backend_command,
-            start_warnings,
-            mut config,
-        } = self;
-        // The files open under the epoch current at activation; the applier then applies
-        // that epoch from the same channel and reports its rejected settings.
-        let activate = move |current: gobby_core::family::ConfigEpoch| {
-            crate::logging::activate_at(
-                settings,
-                backend_command.as_deref(),
-                &current.active_values,
-            )
-        };
-        if config_read {
-            crate::family_start::activate_after_first_read(None, config.clone(), activate).await?;
-            let applier = crate::logging::epoch::spawn_applier(config);
-            crate::family_start::replay_start_warnings(&start_warnings);
-            return Ok((Some(applier), None));
-        }
-        let (signal, readable) = tokio::sync::oneshot::channel();
-        let applier = tokio::spawn(async move {
-            let gate = config.clone();
-            match crate::family_start::activate_after_first_read(Some(readable), gate, activate)
-                .await
-            {
-                Ok(()) => {
-                    crate::logging::epoch::apply_current(&mut config);
-                    crate::family_start::replay_start_warnings(&start_warnings);
-                    crate::logging::epoch::follow(config).await;
-                }
-                Err(error) => crate::logging::raw_stderr(&format!(
-                    "gdaemon serve: routed logging did not activate; records stay on stderr: \
-                     {error:#}"
-                )),
-            }
-        });
-        Ok((Some(applier), Some(signal)))
+/// Who decides class B cookies for `form`.
+pub fn browser_testing_for(
+    form: StartForm,
+    liveness: Arc<dyn crate::front_door::admission::browser::CapabilityLiveness>,
+) -> crate::front_door::admission::browser::BrowserTesting {
+    use crate::front_door::admission::browser::{BrowserTesting, BrowserTestingRegistry};
+    match form {
+        StartForm::Worker => BrowserTesting::default(),
+        // With no Python worker, nothing else can mint or verify class B cookies.
+        StartForm::NoWorker => BrowserTesting::Native {
+            registry: Arc::new(BrowserTestingRegistry::new()),
+            liveness,
+        },
     }
 }
 
@@ -784,13 +819,15 @@ pub async fn serve(
 /// What `run` adds to every listener's [`FrontDoorState`]; `serve` sets only `families`.
 #[derive(Default)]
 struct ListenerShared {
+    /// The worker's admission generation; `None` where no Rust-managed worker serves.
     admission: Option<crate::front_door::worker_admission::AdmissionHandle>,
     #[cfg(unix)]
     runtime: Option<Arc<crate::state::RuntimeState>>,
     native: NativeRoutes,
     compare_log: Option<Arc<CompareLog>>,
     families: &'static [&'static dyn RouteFamily<FrontDoorState>],
-    /// One transport shared by every listener; drained after the doors stop.
+    /// One transport shared by every listener. Its sockets outlive the doors: `serve_owned` ends
+    /// them.
     native_ws: Option<NativeWs>,
     /// The process's family context; without one each door keeps the unconfigured one.
     context: Option<Arc<FamilyContext>>,
@@ -852,14 +889,18 @@ async fn serve_with_runtime(
         let table = RouteTable::new(shared.families, routes, &state);
         doors.push((listener, FrontDoor::new(state, table)));
     }
-    let result = serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await;
-    if let Some(native_ws) = &shared.native_ws {
-        native_ws.shutdown().await;
-    }
-    result
+    serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await
 }
 
+#[cfg(unix)]
+mod admin_ports;
 mod doors;
+#[cfg(unix)]
+pub(crate) mod ending;
+#[cfg(unix)]
+mod owned;
+#[cfg(unix)]
+mod routed;
 
 #[cfg(test)]
 mod tests;
