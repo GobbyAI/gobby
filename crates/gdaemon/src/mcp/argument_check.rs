@@ -557,12 +557,14 @@ mod tests {
         assert_eq!(observed, wanted);
     }
 
-    /// Python skips the check for an empty input schema, and only for that.
     #[test]
-    fn only_a_schema_that_is_not_empty_is_checked() {
+    fn an_empty_schema_accepts_only_an_empty_argument_map() {
+        let schema = json!({});
+        let arguments = Map::from_iter([("x".to_owned(), json!(1))]);
         assert_eq!(
-            [json!({}), json!({"type": "object"})].map(|schema| applies(&schema)),
-            [false, true]
+            check(&arguments, &schema),
+            ["Unknown parameter 'x'. Valid parameters: []"]
         );
+        assert!(check(&Map::new(), &schema).is_empty());
     }
 }

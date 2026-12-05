@@ -251,6 +251,7 @@ fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
                 ("ranged", "Ranged. Detail.", None),
                 ("bounded", "Bounded. Detail.", None),
                 ("scoped", "Scoped. Detail.", None),
+                ("empty_schema", "Empty schema. Detail.", None),
             ],
         ),
         family(
@@ -1629,6 +1630,18 @@ async fn a_refusal_before_the_dispatch_runs_no_post_dispatch_hook() {
     assert_eq!(observed, wanted);
 }
 
+#[tokio::test]
+async fn a_tool_with_an_empty_schema_dispatches_once_without_arguments() {
+    let gateway = Discovery::new(Arc::new(RecordingStore::default())).await;
+    assert!(gateway.ensure_entry(api_key_owner("key-1")));
+    let door = gateway.door("key-1");
+    let call = native_call(2, TYPED, "empty_schema", json!({}));
+    let answer = send(&door, &call).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(served_result(&answer.body), (json!(false), json!({})));
+    assert_eq!(gateway.effects().dispatched, 1);
+}
+
 /// Python fills a required `session_id` or `project_id` the arguments lack with the caller's
 /// resolved session and project before its argument check (tool_execution.py:508-514,
 /// :143-164), so a Native tool whose input schema requires both, called without them,
@@ -1857,11 +1870,16 @@ const FLAGS_SCHEMA_TEXT: &str =
 
 /// The text Python's `/mcp` wrapper flattens its pre-validation refusal to
 /// (server.py:356-380): the error `Invalid arguments: <errors>`, with the errors as Python's
-/// list repr (schema_guidance.py:78-84), then the default hint and the input schema.
+/// list repr (schema_guidance.py:78-84), then the default hint and any nonempty input schema.
 fn prevalidation_text(errors: &str, schema: &str) -> String {
-    format!(
-        "Error: Invalid arguments: {errors}\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{schema}"
-    )
+    let guidance = format!(
+        "Error: Invalid arguments: {errors}\n\nReview the schema for the accepted arguments."
+    );
+    if schema == "{}" {
+        guidance
+    } else {
+        format!("{guidance}\n\nCorrect schema:\n{schema}")
+    }
 }
 
 /// A handler's own INVALID_ARGUMENTS is raised inside the dispatch, so Python's finally
@@ -1933,10 +1951,15 @@ fn a_call_pythons_argument_check_refuses_answers_pythons_guidance_and_dispatches
             })
     };
     assert_eq!(
-        (schema_text("ranged"), schema_text("native_only")),
+        (
+            schema_text("ranged"),
+            schema_text("native_only"),
+            schema_text("empty_schema"),
+        ),
         (
             Some(RANGED_SCHEMA_TEXT.to_owned()),
-            Some(FLAGS_SCHEMA_TEXT.to_owned())
+            Some(FLAGS_SCHEMA_TEXT.to_owned()),
+            Some("{}".to_owned()),
         ),
         "the fixture schemas are the ones Python was asked about"
     );
@@ -1980,6 +2003,14 @@ fn a_call_pythons_argument_check_refuses_answers_pythons_guidance_and_dispatches
             json!({"flag": true}),
             r#"["Unknown parameter 'flag'. Valid parameters: []"]"#,
             FLAGS_SCHEMA_TEXT,
+        ),
+        (
+            "a property against an empty schema",
+            TYPED,
+            "empty_schema",
+            json!({"x": 1}),
+            r#"["Unknown parameter 'x'. Valid parameters: []"]"#,
+            "{}",
         ),
     ];
     let run = lease_database();
