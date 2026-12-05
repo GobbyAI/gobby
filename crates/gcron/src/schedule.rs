@@ -48,7 +48,7 @@ pub fn compute_next_run(spec: &ScheduleSpec<'_>, now: DateTime<Utc>) -> Option<D
     }
 }
 
-pub(crate) fn valid_cron_expression(expression: &str) -> bool {
+pub fn valid_cron_expression(expression: &str) -> bool {
     cron_fields(expression).is_some()
 }
 

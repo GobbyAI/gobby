@@ -18,9 +18,16 @@ pub(super) fn lookup(name: &str) -> Option<Port> {
     }
 }
 
-/// `CodeIndexConfig.validate_nightly_repair_cron`: Python asks `croniter.is_valid`.
+/// `CodeIndexConfig.validate_nightly_repair_cron`: Python asks `croniter.is_valid`,
+/// and gcron's grammar answers for it.
 fn validate_nightly_repair_cron(value: &Json) -> Result<Json, String> {
-    map_text(value, |text| Ok(text.to_string()))
+    map_text(value, |text| {
+        if gobby_cron::schedule::valid_cron_expression(text) {
+            Ok(text.to_string())
+        } else {
+            error("nightly_repair_cron must be a valid cron expression")
+        }
+    })
 }
 
 /// `CodeIndexConfig.validate_nightly_repair_timezone`. Python loads the zone from the
