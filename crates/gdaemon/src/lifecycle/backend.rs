@@ -7,7 +7,7 @@ use super::{
         budget,
         control::{StopControl, StopRequests},
     },
-    worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
+    worker_handshake::{GenerationSource, RunnerMode},
 };
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
@@ -191,12 +191,14 @@ impl BackendSupervisor {
         Self::with_lease(Some(Arc::new(NamedLock::new(lease))), pid_claim, config)
     }
 
+    /// Builds a Python-mode supervisor, which runs no worker handshake. The daemon builds its own
+    /// through [`Self::with_runner`].
     pub fn with_lease(
         lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
         pid_claim: PidFileClaim,
         config: BackendConfig,
     ) -> Self {
-        Self::with_runner(lease, pid_claim, config, RUNNER_DEFAULT)
+        Self::with_runner(lease, pid_claim, config, RunnerMode::Python)
     }
 
     /// Builds a supervisor whose worker handshake runs for `mode`.
