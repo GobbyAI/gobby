@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,8 +29,18 @@ const MACHINE: &str = "26000000-0000-4000-8000-000000000002";
 const PROJECT: &str = "26000000-0000-4000-8000-000000000003";
 const CALLER: &str = "26000000-0000-4000-8000-000000000004";
 const TARGET: &str = "26000000-0000-4000-8000-000000000005";
+const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
+const OTHER_USER: &str = "26000000-0000-4000-8000-000000000007";
+const OTHER_MACHINE: &str = "26000000-0000-4000-8000-000000000008";
 
-fn database(key: &str) -> Result<Option<RunDatabase>> {
+enum State<'a> {
+    Sessions,
+    LiveTerminal,
+    ForeignTerminal,
+    Transcript(&'a Path),
+}
+
+fn database(key: &str, state: State<'_>) -> Result<Option<RunDatabase>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => return Ok(None),
@@ -72,7 +83,42 @@ fn database(key: &str) -> Result<Option<RunDatabase>> {
             &api_key_format::hint(key),
         ],
     )?;
+    match state {
+        State::Sessions => {}
+        State::LiveTerminal => insert_terminal(&mut client, MACHINE)?,
+        State::ForeignTerminal => {
+            client.batch_execute(&format!(
+                "INSERT INTO users (id, email, name, password_hash)
+                 VALUES ('{OTHER_USER}', 'terminal-other@example.test', 'Other', 'fixture');
+                 INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ('{OTHER_MACHINE}', 'terminal-other', '{OTHER_USER}');
+                 UPDATE sessions SET machine_id = '{OTHER_MACHINE}' WHERE id = '{TARGET}';"
+            ))?;
+            insert_terminal(&mut client, OTHER_MACHINE)?;
+        }
+        State::Transcript(path) => {
+            let path = path
+                .to_str()
+                .ok_or_else(|| anyhow!("non-UTF-8 transcript path"))?;
+            client.execute(
+                "UPDATE sessions SET transcript_path = $1 WHERE id = $2::text::uuid",
+                &[&path, &TARGET],
+            )?;
+        }
+    }
     Ok(Some(run))
+}
+
+fn insert_terminal(client: &mut postgres::Client, machine: &str) -> Result<()> {
+    client.execute(
+        "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+           locator, locator_key, host_epoch, rows, cols, project_id, session_id)
+         VALUES ($1::text::uuid, 'native', 'gobby', 'live', 'test-terminal', $2::text::uuid,
+           '{\"host_terminal_id\":\"fixture-host-terminal\"}', 'fixture-host-terminal',
+           'fixture-host-epoch', 24, 80, $3::text::uuid, $4::text::uuid)",
+        &[&TERMINAL, &machine, &PROJECT, &TARGET],
+    )?;
+    Ok(())
 }
 
 async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
@@ -115,14 +161,25 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
     })
 }
 
-struct WakeResult {
+struct ToolResult {
     response: Value,
-    ops: Vec<String>,
+    frames: Vec<(String, Value)>,
 }
 
-fn send_wake(answer: Answer) -> Result<Option<WakeResult>> {
+impl ToolResult {
+    fn ops(&self) -> Vec<&str> {
+        self.frames.iter().map(|(op, _)| op.as_str()).collect()
+    }
+}
+
+fn invoke(
+    tool: &str,
+    arguments: Value,
+    state: State<'_>,
+    answers: impl IntoIterator<Item = Answer>,
+) -> Result<Option<ToolResult>> {
     let key = api_key_format::generate();
-    let Some(run) = database(&key)? else {
+    let Some(run) = database(&key, state)? else {
         return Ok(None);
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -138,31 +195,32 @@ fn send_wake(answer: Answer) -> Result<Option<WakeResult>> {
             },
         )?);
         let context = verified_context(Arc::clone(&pool), &key).await?;
-        let script = rig([answer]);
+        let script = rig(answers);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
         let registry = ToolRegistry::new(vec![family(pool, ops)])?;
-        let result = registry
-            .call(
-                "gobby-sessions",
-                "send_wake",
-                context,
-                json!({"session_id": TARGET}),
-            )
+        let response = registry
+            .call("gobby-sessions", tool, context, arguments)
             .await?;
-        Ok(Some(WakeResult {
-            response: result,
-            ops: script.worker.ops(),
+        Ok(Some(ToolResult {
+            response,
+            frames: script.worker.frames(),
         }))
     })
 }
 
 #[test]
 fn send_wake_refuses_failed_recipient_policy_without_gate_or_write() -> Result<()> {
-    let Some(WakeResult { response, ops }) =
-        send_wake(Answer::Error("op_failed", "policy unavailable"))?
+    let Some(result) = invoke(
+        "send_wake",
+        json!({"session_id": TARGET}),
+        State::Sessions,
+        [Answer::Error("op_failed", "policy unavailable")],
+    )?
     else {
         return Ok(());
     };
+    let ops = result.ops();
+    let response = &result.response;
     assert_eq!(
         response["error_code"], "send_keys_target_unconfirmed",
         "{response}; worker ops: {ops:?}"
@@ -174,14 +232,248 @@ fn send_wake_refuses_failed_recipient_policy_without_gate_or_write() -> Result<(
 
 #[test]
 fn send_wake_refuses_lost_recipient_policy_reply_without_gate_or_write() -> Result<()> {
-    let Some(WakeResult { response, ops }) = send_wake(Answer::Wedged)? else {
+    let Some(result) = invoke(
+        "send_wake",
+        json!({"session_id": TARGET}),
+        State::Sessions,
+        [Answer::Wedged],
+    )?
+    else {
         return Ok(());
     };
+    let ops = result.ops();
+    let response = &result.response;
     assert_eq!(
         response["error_code"], "send_keys_target_unconfirmed",
         "{response}; worker ops: {ops:?}"
     );
     assert_eq!(response["success"], false);
     assert_eq!(ops, ["recipient_policy"]);
+    Ok(())
+}
+
+fn send_keys_arguments() -> Value {
+    json!({"session_id": TARGET, "keys": "example", "idempotency_key": "fixture-key"})
+}
+
+#[test]
+fn send_keys_only_writes_after_an_explicit_null_gate_result() -> Result<()> {
+    let Some(result) = invoke(
+        "send_keys",
+        send_keys_arguments(),
+        State::LiveTerminal,
+        [
+            Answer::Reply(Value::Null),
+            Answer::Reply(json!({"_type": "Delivered"})),
+        ],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": true, "idempotency_key": "fixture-key"})
+    );
+    assert_eq!(result.ops(), ["send_keys_target_refusal", "write_terminal"]);
+    assert_eq!(result.frames[0].1["composer_gate"], false);
+    Ok(())
+}
+
+#[test]
+fn send_keys_refuses_uncertain_gate_replies_without_a_write() -> Result<()> {
+    let mut outcomes = Vec::new();
+    for answer in [
+        Answer::Error("op_failed", "gate unavailable"),
+        Answer::Lost,
+        Answer::MissingResult,
+        Answer::Reply(json!({"_type": "UnrecognizedGateResult"})),
+    ] {
+        let Some(result) = invoke(
+            "send_keys",
+            send_keys_arguments(),
+            State::LiveTerminal,
+            [answer.clone()],
+        )?
+        else {
+            return Ok(());
+        };
+        outcomes.push((answer, result));
+    }
+    for (answer, result) in outcomes {
+        assert_eq!(
+            result.response["error_code"], "send_keys_target_unconfirmed",
+            "{answer:?}: {}",
+            result.response
+        );
+        assert_eq!(result.response["success"], false);
+        assert_eq!(result.ops(), ["send_keys_target_refusal"], "{answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn send_keys_composer_cleared_performs_no_additional_write() -> Result<()> {
+    let Some(result) = invoke(
+        "send_keys",
+        send_keys_arguments(),
+        State::LiveTerminal,
+        [Answer::Reply(json!({"_type": "ComposerCleared"}))],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": true, "cleared": true, "idempotency_key": "fixture-key"})
+    );
+    assert_eq!(result.ops(), ["send_keys_target_refusal"]);
+    Ok(())
+}
+
+#[test]
+fn send_wake_enables_the_composer_gate() -> Result<()> {
+    let Some(result) = invoke(
+        "send_wake",
+        json!({"session_id": TARGET}),
+        State::LiveTerminal,
+        [
+            Answer::Reply(json!({"_type": "RecipientPolicy", "withheld": []})),
+            Answer::Reply(Value::Null),
+            Answer::Reply(json!({"_type": "Delivered"})),
+        ],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.response["success"], true);
+    assert_eq!(
+        result.ops(),
+        [
+            "recipient_policy",
+            "send_keys_target_refusal",
+            "write_terminal"
+        ]
+    );
+    assert_eq!(result.frames[1].1["composer_gate"], true);
+    Ok(())
+}
+
+#[test]
+fn send_keys_reports_lost_write_as_indeterminate_without_retry() -> Result<()> {
+    let Some(result) = invoke(
+        "send_keys",
+        send_keys_arguments(),
+        State::LiveTerminal,
+        [Answer::Reply(Value::Null), Answer::Lost],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.response["success"], false);
+    assert_eq!(result.response["indeterminate"], true);
+    assert_eq!(result.response["idempotency_key"], "fixture-key");
+    assert_eq!(result.ops(), ["send_keys_target_refusal", "write_terminal"]);
+    Ok(())
+}
+
+#[test]
+fn send_keys_checks_machine_ownership_after_gate_and_before_write() -> Result<()> {
+    let Some(result) = invoke(
+        "send_keys",
+        send_keys_arguments(),
+        State::ForeignTerminal,
+        [Answer::Reply(Value::Null)],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.response["success"], false);
+    assert_eq!(result.response["error_code"], "terminal_write_failed");
+    assert_eq!(result.response["stage"], "none");
+    assert_eq!(result.ops(), ["send_keys_target_refusal"]);
+    Ok(())
+}
+
+#[test]
+fn capture_output_preserves_unknown_byte_counts_and_reports_backend() -> Result<()> {
+    let Some(result) = invoke(
+        "capture_output",
+        json!({"session_id": TARGET, "lines": 6}),
+        State::LiveTerminal,
+        [Answer::Reply(
+            json!({"_type": "SnapshotResult", "text": "captured", "truncated": false,
+            "dropped_bytes": null, "total_bytes": null}),
+        )],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": true, "output": "captured", "via": "native",
+        "truncated": false, "dropped_bytes": null, "total_bytes": null})
+    );
+    assert_eq!(result.ops(), ["capture_terminal"]);
+    Ok(())
+}
+
+#[test]
+fn capture_output_reads_the_transcript_tail_without_a_terminal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("transcript.jsonl");
+    std::fs::write(&path, "first\nsecond\nthird\n")?;
+    let Some(result) = invoke(
+        "capture_output",
+        json!({"session_id": TARGET, "lines": 2}),
+        State::Transcript(&path),
+        [],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": true, "output": "second\nthird", "via": "transcript",
+        "transcript_path": path, "note": "No live pane was capturable; returned transcript tail instead."})
+    );
+    assert!(result.frames.is_empty());
+    Ok(())
+}
+
+#[test]
+fn terminate_terminal_reports_worker_exit_refusal_and_failure() -> Result<()> {
+    let mut outcomes = Vec::new();
+    for (reply, expected) in [
+        (
+            json!({"killed": true, "error": null}),
+            json!({"terminal_id": TERMINAL, "state": "exited"}),
+        ),
+        (
+            json!({"killed": false, "error": null}),
+            json!({"success": false, "error_code": "not_live", "error": format!("Terminal {TERMINAL} is not live")}),
+        ),
+        (
+            json!({"killed": false, "error": "host unavailable"}),
+            json!({"success": false, "error_code": "terminal_failed", "error": format!("Failed to terminate terminal {TERMINAL}: host unavailable")}),
+        ),
+    ] {
+        let Some(result) = invoke(
+            "terminate_terminal",
+            json!({"reference": TERMINAL}),
+            State::LiveTerminal,
+            [Answer::Reply(reply)],
+        )?
+        else {
+            return Ok(());
+        };
+        outcomes.push((result, expected));
+    }
+    for (result, expected) in outcomes {
+        let fields = expected.as_object().expect("expected termination fields");
+        for (field, value) in fields {
+            assert_eq!(&result.response[field], value, "{}", result.response);
+        }
+        assert_eq!(result.ops(), ["terminate_terminal"]);
+    }
     Ok(())
 }

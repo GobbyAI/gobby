@@ -33,6 +33,10 @@ pub(crate) enum Answer {
     Reply(Value),
     /// An error envelope with this code and message.
     Error(&'static str, &'static str),
+    /// The frame is read, but the reply transport closes.
+    Lost,
+    /// The reply envelope exists, but contains neither a result nor an error.
+    MissingResult,
     /// A result envelope, once the gate gives a permit.
     Held(Value),
     /// The frame is read and never answered.
@@ -76,13 +80,15 @@ impl FakeWorker {
     }
 }
 
-fn envelope(generation: u64, operation_id: &str, key: &str, payload: Value) -> Vec<u8> {
+fn envelope(generation: u64, operation_id: &str, body: Option<(&str, Value)>) -> Vec<u8> {
     let mut reply = json!({
         "protocol_version": WORKER_PROTOCOL_VERSION,
         "generation": generation,
         "operation_id": operation_id,
     });
-    reply[key] = payload;
+    if let Some((key, payload)) = body {
+        reply[key] = payload;
+    }
     reply.to_string().into_bytes()
 }
 
@@ -113,16 +119,21 @@ impl WorkerChannel for FakeWorker {
                 payload
             }
             Answer::Wedged => return std::future::pending().await,
+            Answer::Lost => return Err(ChannelError),
+            Answer::MissingResult => return Ok(envelope(generation, &operation_id, None)),
             Answer::Error(code, message) => {
                 return Ok(envelope(
                     generation,
                     &operation_id,
-                    "error",
-                    json!({"code": code, "message": message}),
+                    Some(("error", json!({"code": code, "message": message}))),
                 ));
             }
         };
-        Ok(envelope(generation, &operation_id, "result", result))
+        Ok(envelope(
+            generation,
+            &operation_id,
+            Some(("result", result)),
+        ))
     }
 }
 

@@ -17,13 +17,19 @@ impl ToolFamily for TerminalTools {
         ToolServer::new(
             "gobby-sessions",
             "Session management tools",
-            vec![ToolDefinition::new(
+            [
+                "capture_output",
+                "send_keys",
                 "send_wake",
-                "Wake a session at its agent prompt",
-                |_, _: Value| async {
+                "terminate_terminal",
+            ]
+            .into_iter()
+            .map(|name| {
+                ToolDefinition::new(name, "Terminal tool", |_, _: Value| async {
                     Ok(json!({"success": false, "error_code": "unimplemented"}))
-                },
-            )],
+                })
+            })
+            .collect(),
         )
     }
 }
