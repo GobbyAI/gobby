@@ -20,7 +20,7 @@ mod seed;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -232,22 +232,20 @@ const fn grant_row(
     }
 }
 
-/// The test claimant binding [`GRANT_ROWS`]. No production family binds the runtime-grant class.
+/// A fresh test claimant binding [`GRANT_ROWS`], so its record holds one replay run's admissions
+/// only. No production family binds the runtime-grant class.
 fn grant_claimant() -> &'static GrantClaimant {
-    static CLAIMANT: OnceLock<&'static GrantClaimant> = OnceLock::new();
-    CLAIMANT.get_or_init(|| {
-        GrantClaimant::leak_with(
-            "grant_claimant",
-            &[
-                "/api/embeddings",
-                "/api/llm",
-                "/api/voice",
-                "/api/code-index",
-            ],
-            &GRANT_ROWS,
-            &[],
-        )
-    })
+    GrantClaimant::leak_with(
+        "grant_claimant",
+        &[
+            "/api/embeddings",
+            "/api/llm",
+            "/api/voice",
+            "/api/code-index",
+        ],
+        &GRANT_ROWS,
+        &[],
+    )
 }
 
 /// The admission a claimant-served success must show.
@@ -1237,6 +1235,8 @@ pub(super) struct RunContext<'a> {
     pub(super) run_url: &'a str,
     pub(super) operator: &'a str,
     break_glass: &'a str,
+    /// The run's own test claimant, when its door has one.
+    claimant: Option<&'static GrantClaimant>,
 }
 
 async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, String> {
@@ -1290,10 +1290,14 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
         Minted::Headers(headers) => headers,
         Minted::Proxied(reason) => return Ok(Outcome::NotNative(reason)),
     };
-    let claimant = grant_claimant();
-    claimant.take_served();
+    if let Some(claimant) = run.claimant {
+        claimant.take_served();
+    }
     let answer = exchange(run.door, &spec, &headers).await;
-    let served = claimant.take_served();
+    let served = run
+        .claimant
+        .map(GrantClaimant::take_served)
+        .unwrap_or_default();
     if answer.proxied() {
         return Ok(Outcome::NotNative(format!(
             "proxied: no native claim on {} {}",
@@ -1381,20 +1385,30 @@ pub(super) async fn tool_handshake(
 }
 
 /// [`hub_door`] with the runtime family routed Native and a dead backend.
-/// A door with test claimants (`extra`) also binds their grant rows and presents grants to the
-/// run's seeded deployment row signed with `grant_secret`; every other door is [`hub_door`]'s.
+/// A door with a test claimant also binds its grant rows and presents grants to the run's seeded
+/// deployment row signed with `grant_secret`; every other door is [`hub_door`]'s.
 fn native_door(
     pool: &Arc<Pool>,
     home: &Path,
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    claimant: Option<&'static GrantClaimant>,
     grant_secret: &str,
 ) -> FrontDoor {
     let backend = DEAD_BACKEND.parse().expect("the dead backend address");
-    let grants = (!extra.is_empty()).then(|| RunGrants {
+    let Some(claimant) = claimant else {
+        return door(pool, home, &[], backend, RouteBackend::Native, None);
+    };
+    let grants = RunGrants {
         deployment_token: gobby_core::grant::deployment_token(home),
         signing_secret: grant_secret.to_owned(),
-    });
-    door(pool, home, extra, backend, RouteBackend::Native, grants)
+    };
+    door(
+        pool,
+        home,
+        &[claimant],
+        backend,
+        RouteBackend::Native,
+        Some(grants),
+    )
 }
 
 /// The production front door over the run: every selectable family plus `extra`, the runtime
@@ -1515,7 +1529,7 @@ pub(super) fn run_pool(url: &str) -> Arc<Pool> {
 async fn in_run<T>(
     url: &str,
     home: &Path,
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    claimant: Option<&'static GrantClaimant>,
     body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
 ) -> (Result<T, String>, Vec<String>) {
     let (db, connection) = match tokio_postgres::connect(url, NoTls).await {
@@ -1537,7 +1551,7 @@ async fn in_run<T>(
         let grant_secret = random_text();
         seed::seed_run(&db, home, url, &operator, &grant_secret, &break_glass).await?;
         let pool = run_pool(url);
-        let door = native_door(&pool, home, extra, &grant_secret);
+        let door = native_door(&pool, home, claimant, &grant_secret);
         let run = RunContext {
             door: &door,
             db: &db,
@@ -1545,6 +1559,7 @@ async fn in_run<T>(
             run_url: url,
             operator: &operator,
             break_glass: &break_glass,
+            claimant,
         };
         body(&run).await
     }
@@ -1556,13 +1571,10 @@ async fn in_run<T>(
 }
 
 /// Replays `group` in a fresh migrated run database and tears it down, with the roles it created,
-/// before anything is asserted.
-fn replay_group(
-    group: Group,
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
-) -> Vec<(String, Outcome)> {
+/// before anything is asserted. A `claimant` belongs to this run alone.
+fn replay_group(group: Group, claimant: Option<&'static GrantClaimant>) -> Vec<(String, Outcome)> {
     let cases = group_cases(group);
-    let outcomes = in_fresh_run(extra, async |run| {
+    let outcomes = in_fresh_run(claimant, async |run| {
         let mut outcomes = Vec::new();
         for case in &cases {
             outcomes.push((case.name.clone(), replay_case(case, run).await));
@@ -1578,9 +1590,9 @@ fn replay_group(
 }
 
 /// Runs `body` in a fresh migrated run database and tears it down, with the roles it created,
-/// before anything is asserted.
+/// before anything is asserted. The door carries `claimant` when one is given.
 pub(super) fn in_fresh_run<T>(
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    claimant: Option<&'static GrantClaimant>,
     body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
 ) -> T {
     let hub = match database_url_for_tests() {
@@ -1598,7 +1610,7 @@ pub(super) fn in_fresh_run<T>(
         .enable_all()
         .build()
         .expect("a tokio runtime");
-    let (outcomes, roles) = runtime.block_on(in_run(&url, home.path(), extra, body));
+    let (outcomes, roles) = runtime.block_on(in_run(&url, home.path(), claimant, body));
     drop(runtime);
     run.teardown().expect("tear down the run database");
     let mut admin = connect_readwrite_without_grant(&hub).expect("connect the test hub");
@@ -1695,7 +1707,7 @@ fn case_map_places_every_case_once() {
 /// commit lands; until then the managed case reaches the down backend.
 #[test]
 fn native_leg_challenge() {
-    let outcomes = replay_group(Group::Challenge, &[]);
+    let outcomes = replay_group(Group::Challenge, None);
     assert_native(
         Group::Challenge,
         &outcomes,
@@ -1708,7 +1720,7 @@ fn native_leg_challenge() {
 /// issuance lands.
 #[test]
 fn native_leg_handshake_managed() {
-    let outcomes = replay_group(Group::HandshakeManaged, &[]);
+    let outcomes = replay_group(Group::HandshakeManaged, None);
     assert_native(
         Group::HandshakeManaged,
         &outcomes,
@@ -1722,7 +1734,7 @@ fn native_leg_handshake_managed() {
 /// 14-15).
 #[test]
 fn native_leg_renewal() {
-    let outcomes = replay_group(Group::Renewal, &[]);
+    let outcomes = replay_group(Group::Renewal, None);
     assert_native(
         Group::Renewal,
         &outcomes,
@@ -1737,7 +1749,7 @@ fn native_leg_renewal() {
 /// where O59's renewal is asserted: [`maintenance_renewal_follows_o59`] asserts the success.
 #[test]
 fn native_leg_maintenance() {
-    let outcomes = replay_group(Group::Maintenance, &[]);
+    let outcomes = replay_group(Group::Maintenance, None);
     assert_native(
         Group::Maintenance,
         &outcomes,
@@ -1752,7 +1764,7 @@ fn native_leg_maintenance() {
 /// the next generation, still a maintenance binding of the same project.
 #[test]
 fn maintenance_renewal_follows_o59() {
-    let (status, before, after) = in_fresh_run(&[], async |run| {
+    let (status, before, after) = in_fresh_run(None, async |run| {
         let name = "a1_native_replay_maintenance_o59";
         let steps = [
             json!({"project": {}}),
@@ -1832,7 +1844,7 @@ async fn maintenance_bindings(
 /// `GET /api/runtime/config` with every grant form and every caller class.
 #[test]
 fn native_leg_config() {
-    let outcomes = replay_group(Group::Config, &[]);
+    let outcomes = replay_group(Group::Config, None);
     assert_native(
         Group::Config,
         &outcomes,
@@ -1844,8 +1856,7 @@ fn native_leg_config() {
 /// listed successes compare without their bodies while the claimant serves them.
 #[test]
 fn native_leg_grant_routes() {
-    let claimant: &'static dyn RouteFamily<FrontDoorState> = grant_claimant();
-    let outcomes = replay_group(Group::GrantRoutes, &[claimant]);
+    let outcomes = replay_group(Group::GrantRoutes, Some(grant_claimant()));
     assert_native(
         Group::GrantRoutes,
         &outcomes,
@@ -1930,7 +1941,7 @@ fn served_once_refuses_every_wrong_admission_record() {
 /// native and equal its recording; any other difference fails the first assertion.
 #[test]
 fn native_leg_nonce() {
-    let outcomes = replay_group(Group::Nonce, &[]);
+    let outcomes = replay_group(Group::Nonce, None);
     assert_native(
         Group::Nonce,
         &outcomes,
