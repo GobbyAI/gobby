@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 
 use gobby_core::config::decode_dynamic_segment;
 use interpret::Refusal;
+pub(crate) use messages::value_repr;
 pub use schema::SchemaError;
 use schema::{Schema, items, member, text};
 
