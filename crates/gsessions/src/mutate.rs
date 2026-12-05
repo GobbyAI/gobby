@@ -124,7 +124,7 @@ pub(crate) fn status_transition(
 }
 
 /// Python's `validate_session_status_transition`. Its `ValueError` is an HTTP 500.
-fn validate_transition(current: Option<&str>, status: &str) -> Result<(), DomainError> {
+pub(crate) fn validate_transition(current: Option<&str>, status: &str) -> Result<(), DomainError> {
     let refuse = |message: String| Err(DomainError::new(DomainErrorClass::Internal, message));
     if !ALLOWED_STATUSES.contains(&status) {
         return refuse(format!(
@@ -207,6 +207,35 @@ pub async fn update_status_in(
         dispatch_after_commit(transaction, sink, effects);
     }
     Ok(updated)
+}
+
+pub(crate) struct StatusMutationError(pub(crate) DomainError);
+
+impl From<DomainError> for StatusMutationError {
+    fn from(error: DomainError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<TransactionError> for StatusMutationError {
+    fn from(error: TransactionError) -> Self {
+        Self(DomainError::internal(error))
+    }
+}
+
+pub(crate) async fn update_status(
+    pool: &gobby_core::postgres_pool::Pool,
+    session_id: Uuid,
+    status: &str,
+    sink: &StatusSink,
+) -> Result<Option<SessionRow>, DomainError> {
+    pool.transaction(None, async |tx| {
+        update_status_in(tx, session_id, status, None, sink.clone())
+            .await
+            .map_err(StatusMutationError)
+    })
+    .await
+    .map_err(|error| error.0)
 }
 
 /// The durable references that block a delete, as Python names them.

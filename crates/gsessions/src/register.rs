@@ -30,7 +30,7 @@ const MAX_PARENT_CHAIN_DEPTH: usize = 1000;
 const OPERATOR_CLAIM_HOLD: &str = "operator_claim_hold";
 
 /// Python's `LIVE_SESSION_STATUSES`.
-const LIVE_STATUSES: [&str; 8] = [
+pub(crate) const LIVE_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",
@@ -62,6 +62,15 @@ pub(crate) enum MissingTranscript {
     Clear,
     /// MCP and child registration have no such field, so the stored path stays.
     Keep,
+}
+
+#[derive(Default)]
+pub(crate) struct RegistrationDetails<'a> {
+    pub reuse_any_project: bool,
+    pub set_parent: bool,
+    pub terminal_context: Option<&'a Map<String, Value>>,
+    pub workflow_name: Option<&'a str>,
+    pub workspace_path: Option<&'a str>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -154,6 +163,21 @@ pub(crate) async fn register_in(
     registration: &Registration<'_>,
     missing_transcript: MissingTranscript,
 ) -> Result<Registered, RegisterError> {
+    register_with_details(
+        tx,
+        registration,
+        missing_transcript,
+        &RegistrationDetails::default(),
+    )
+    .await
+}
+
+pub(crate) async fn register_with_details(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    missing_transcript: MissingTranscript,
+    details: &RegistrationDetails<'_>,
+) -> Result<Registered, RegisterError> {
     let now = Utc::now();
     let known = tx
         .query_opt(
@@ -182,7 +206,15 @@ pub(crate) async fn register_in(
     refuse_foreign_owner(tx, registration).await?;
 
     let mut existing = find(tx, registration, Some(registration.project_id)).await?;
-    if existing.is_none() {
+    if existing.is_none() && details.reuse_any_project {
+        if let Some(elsewhere) = find(tx, registration, None).await? {
+            let statement = format!("{SELECT_SESSIONS} WHERE s.id = $1 FOR UPDATE OF s");
+            existing = tx.query_opt_as(&statement, &[&elsewhere.id]).await?;
+            if existing.is_none() {
+                return Err(RegisterError::Disappeared);
+            }
+        }
+    } else if existing.is_none() {
         tx.acquire_lock(&SessionLock::Recovery(registration.project_id))
             .await?;
         if let Some(elsewhere) = find(tx, registration, None).await? {
@@ -193,7 +225,7 @@ pub(crate) async fn register_in(
         }
     }
     if let Some(existing) = existing {
-        return reuse(tx, registration, existing, missing_transcript, now).await;
+        return reuse(tx, registration, existing, missing_transcript, details, now).await;
     }
 
     let id = Uuid::new_v4();
@@ -207,9 +239,10 @@ pub(crate) async fn register_in(
                  transcript_path, git_branch, parent_session_id, agent_run_id, agent_depth,
                  session_type, is_local, sandbox_enabled, sandbox_policy_hash,
                  workspace_generation, status, seq_num, had_edits, message_count, turn_count,
-                 tool_call_count)
+                 tool_call_count, terminal_context, workflow_name, workspace_path)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, $12, $13,
-                 0, 'active', $14, FALSE, 0, 0, 0)
+                 CASE WHEN $17::text <> '' THEN 1 ELSE 0 END, 'active', $14, FALSE, 0, 0, 0,
+                 $15, $16, $17)
              ON CONFLICT DO NOTHING",
             &[
                 &id,
@@ -226,6 +259,9 @@ pub(crate) async fn register_in(
                 &registration.sandbox_enabled,
                 &registration.sandbox_policy_hash,
                 &sequence,
+                &details.terminal_context.map(|context| json!(context)),
+                &details.workflow_name,
+                &details.workspace_path,
             ],
         )
         .await?;
@@ -233,7 +269,7 @@ pub(crate) async fn register_in(
         let winner = find(tx, registration, Some(registration.project_id))
             .await?
             .ok_or(RegisterError::Disappeared)?;
-        return reuse(tx, registration, winner, missing_transcript, now).await;
+        return reuse(tx, registration, winner, missing_transcript, details, now).await;
     }
     Ok(Registered {
         row: session_row(tx, id)
@@ -332,6 +368,7 @@ async fn reuse(
     registration: &Registration<'_>,
     existing: SessionRow,
     missing_transcript: MissingTranscript,
+    details: &RegistrationDetails<'_>,
     now: DateTime<Utc>,
 ) -> Result<Registered, RegisterError> {
     let event = "session_updated";
@@ -358,6 +395,16 @@ async fn reuse(
     }
     // A requested parent is written even when the guard turned it into none.
     let parent = sanitized_parent(tx, existing.id, registration.parent_session_id).await?;
+    let terminal_update = details.terminal_context.map(|context| {
+        Value::Object(
+            context
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    });
+    let workspace = details.workspace_path.filter(|path| !path.is_empty());
     tx.execute(
         "UPDATE sessions SET
              transcript_path = CASE WHEN $2 THEN transcript_path ELSE $3 END,
@@ -366,6 +413,23 @@ async fn reuse(
              agent_run_id = COALESCE($7, agent_run_id),
              sandbox_enabled = COALESCE($8, sandbox_enabled),
              sandbox_policy_hash = COALESCE($9, sandbox_policy_hash),
+             terminal_context = CASE
+                 WHEN $11::jsonb IS NULL THEN terminal_context
+                 WHEN $11 ->> 'gobby_codex_clear_origin' IS NOT NULL
+                      AND terminal_context ->> 'gobby_codex_clear_origin' IS NOT NULL
+                      AND NOT (
+                          terminal_context ->> 'gobby_codex_clear_origin' = 'pending'
+                          AND terminal_context ->> 'parent_pid' IS NULL
+                      ) THEN terminal_context
+                 ELSE COALESCE(terminal_context, '{}'::jsonb) || $11
+             END,
+             workflow_name = COALESCE($12, workflow_name),
+             workspace_generation = CASE
+                 WHEN $13::text IS NOT NULL AND workspace_path IS DISTINCT FROM $13
+                     THEN workspace_generation + 1
+                 ELSE workspace_generation
+             END,
+             workspace_path = COALESCE($13, workspace_path),
              status = CASE WHEN status = 'deleted' THEN status ELSE 'active' END,
              updated_at = $10,
              last_activity = $10
@@ -376,12 +440,15 @@ async fn reuse(
                 && missing_transcript == MissingTranscript::Keep),
             &registration.transcript_path,
             &registration.git_branch,
-            &registration.parent_session_id.is_some(),
+            &(details.set_parent || registration.parent_session_id.is_some()),
             &parent,
             &registration.agent_run_id,
             &registration.sandbox_enabled,
             &registration.sandbox_policy_hash,
             &now,
+            &terminal_update,
+            &details.workflow_name,
+            &workspace,
         ],
     )
     .await?;
@@ -440,6 +507,25 @@ pub(crate) async fn revive_registered(
     {
         return Ok(session);
     }
+    revive_terminal(pool, session, false, Some(terminals), &sink).await
+}
+
+pub(crate) fn past_revival_horizon(session: &SessionRow, now: DateTime<Utc>) -> bool {
+    session.session_type == TERMINAL
+        && session.status.as_deref() == Some("expired")
+        && session.updated_at < now - chrono::Duration::hours(24)
+}
+
+pub(crate) async fn revive_terminal(
+    pool: &Pool,
+    session: SessionRow,
+    from_activity: bool,
+    terminals: Option<&dyn TerminalBinding>,
+    sink: &StatusSink,
+) -> Result<SessionRow, TransactionError> {
+    if session.session_type != TERMINAL || session.status.as_deref() != Some("expired") {
+        return Ok(session);
+    }
     let now = Utc::now();
     let id = session.id;
     let lock = SessionVariableMutation { session_id: id };
@@ -450,7 +536,12 @@ pub(crate) async fn revive_registered(
             let Some(current) = session_row(tx, id).await? else {
                 return Ok(None);
             };
-            if current.status.as_deref() != Some("expired") || refuses_revival(tx, &current).await?
+            if current.session_type != TERMINAL
+                || current.status.as_deref() != Some("expired")
+                || refuses_revival(tx, &current).await?
+                || (from_activity
+                    && (past_revival_horizon(&current, now)
+                        || live_cli_holder(tx, &current).await?))
             {
                 return Ok(Some((current, false)));
             }
@@ -481,11 +572,12 @@ pub(crate) async fn revive_registered(
         // Expiry released the pane, and a surviving CLI sends no start event to bind it
         // again.
         let context = terminal_context(row.terminal_context.as_ref());
-        if let Some(terminal) = context
-            .as_ref()
-            .and_then(|context| context.get("gobby_terminal_id"))
-            .and_then(Value::as_str)
-            .filter(|terminal| !terminal.is_empty())
+        if let Some(terminals) = terminals
+            && let Some(terminal) = context
+                .as_ref()
+                .and_then(|context| context.get("gobby_terminal_id"))
+                .and_then(Value::as_str)
+                .filter(|terminal| !terminal.is_empty())
         {
             terminals.bind_session(terminal, id, row.project_id).await;
         }
@@ -497,6 +589,42 @@ pub(crate) async fn revive_registered(
         });
     }
     Ok(row)
+}
+
+async fn live_cli_holder(
+    tx: &Transaction<'_>,
+    session: &SessionRow,
+) -> Result<bool, TransactionError> {
+    let Some(Value::Object(context)) = terminal_context(session.terminal_context.as_ref()) else {
+        return Ok(false);
+    };
+    let pid = match context.get("parent_pid") {
+        Some(Value::Number(pid)) => pid.to_string(),
+        Some(Value::String(pid)) if !pid.is_empty() => pid.clone(),
+        _ => return Ok(false),
+    };
+    let rows = tx
+        .query(
+            "SELECT terminal_context FROM sessions WHERE machine_id = $1 AND id <> $2
+         AND session_type = 'terminal' AND status = ANY($3)
+         AND terminal_context ->> 'parent_pid' = $4",
+            &[
+                &session.machine_id,
+                &session.id,
+                &LIVE_STATUSES.as_slice(),
+                &pid,
+            ],
+        )
+        .await?;
+    for row in rows {
+        let stored: Option<Value> = row.try_get(0)?;
+        if let Some(Value::Object(stored)) = terminal_context(stored.as_ref())
+            && same_process(&context, &stored)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the row is finished: retired for a fresh session, succeeded through a clear, or
@@ -550,7 +678,7 @@ async fn refuses_revival(
 }
 
 /// Python's `terminal_process_contexts_match`.
-fn same_process(first: &Map<String, Value>, second: &Map<String, Value>) -> bool {
+pub(crate) fn same_process(first: &Map<String, Value>, second: &Map<String, Value>) -> bool {
     let same_terminal = ["gobby_terminal_id", "tty", "parent_pid"]
         .into_iter()
         .any(|field| truthy(first.get(field)) && first.get(field) == second.get(field));

@@ -68,6 +68,9 @@ impl SessionServices {
 /// Python's `session_event` broadcast. A subscriber missing it reloads the row, so a
 /// refused publish is not an error.
 fn publish_session_event(publisher: &dyn FramePublisher, effects: &StatusEffects) {
+    if effects.event.is_empty() {
+        return;
+    }
     let mut message = json!({
         "type": "session_event",
         "event": effects.event,
