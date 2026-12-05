@@ -97,15 +97,6 @@ async fn tree(
         let mut path: Vec<i32> = row.try_get(2)?;
         let level: i64 = row.try_get(3)?;
         let mut node = json!({"id": if path.is_empty() { task_id } else { &id }});
-        if let Some(title) = row.try_get::<_, Option<String>>(5)? {
-            let reference = row
-                .try_get::<_, Option<i32>>(4)?
-                .filter(|sequence| *sequence != 0)
-                .map_or_else(|| id[..8].to_owned(), |sequence| format!("#{sequence}"));
-            node["ref"] = json!(reference);
-            node["title"] = json!(title);
-            node["task_type"] = json!(row.try_get::<_, Option<String>>(6)?);
-        }
         if level == max_depth {
             node["_truncated"] = json!(true);
         }
@@ -117,6 +108,17 @@ async fn tree(
         }
         if !blocking.is_empty() {
             node["blocking"] = Value::Array(blocking);
+        }
+        // Python names each node once the tree is built (`tasks_dependency_routes.py:60-84`),
+        // so its identity follows the tree keys.
+        if let Some(title) = row.try_get::<_, Option<String>>(5)? {
+            let reference = row
+                .try_get::<_, Option<i32>>(4)?
+                .filter(|sequence| *sequence != 0)
+                .map_or_else(|| id[..8].to_owned(), |sequence| format!("#{sequence}"));
+            node["ref"] = json!(reference);
+            node["title"] = json!(title);
+            node["task_type"] = json!(row.try_get::<_, Option<String>>(6)?);
         }
         if path.pop().is_none() {
             root = node;
