@@ -16,6 +16,10 @@ pub struct TestDb {
 }
 
 impl TestDb {
+    #[allow(
+        clippy::print_stderr,
+        reason = "isolated database tests report when DATABASE_URL is unset"
+    )]
     pub async fn open() -> Result<Option<Self>> {
         let url = match database_url_for_tests() {
             Ok(url) => url,
