@@ -270,6 +270,10 @@ impl<'a> HookRows<'a> {
         &self,
         query: HookExternalSession<'_>,
     ) -> Result<Option<Uuid>, DomainError> {
+        let query = HookExternalSession {
+            session_type: Some(query.session_type.unwrap_or("terminal")),
+            ..query
+        };
         let result = async {
             if let Some(id) = self.get_session_id(query).await? {
                 return Ok(Some(id));

@@ -209,7 +209,6 @@ pub async fn update_status_in(
     Ok(updated)
 }
 
-/// The durable references that block a delete, as Python names them.
 pub(crate) struct StatusMutationError(pub(crate) DomainError);
 
 impl From<DomainError> for StatusMutationError {
@@ -239,6 +238,7 @@ pub(crate) async fn update_status(
     .map_err(|error| error.0)
 }
 
+/// The durable references that block a delete, as Python names them.
 async fn blocking_references(
     transaction: &Transaction<'_>,
     session_id: Uuid,

@@ -62,6 +62,7 @@ fn live_hook_lookup_matches_python() -> Result<()> {
     with_session("awaiting_handoff", async |pool| {
         let foreign_project = Uuid::new_v4();
         let foreign_session = Uuid::new_v4();
+        let web_chat = Uuid::new_v4();
         pool.transaction(None, async |tx| -> Result<_, TransactionError> {
             tx.execute(
                 "INSERT INTO projects (id, name) VALUES ($1, 'other-project')",
@@ -74,6 +75,13 @@ fn live_hook_lookup_matches_python() -> Result<()> {
                  VALUES ($1, 'fixture-session', $2, 'codex', $3, 9, 'active',
                          now() + interval '1 second')",
                 &[&foreign_session, &MACHINE, &foreign_project],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                       status, session_type)
+                 VALUES ($1, 'fixture-session', $2, 'codex', $3, 10, 'active', 'web_chat')",
+                &[&web_chat, &MACHINE, &PROJECT],
             )
             .await?;
             Ok(())
@@ -119,6 +127,14 @@ fn live_hook_lookup_matches_python() -> Result<()> {
             foreign_session
         );
         assert_eq!(rows.get_session_id(matched).await?, None);
+        assert_eq!(
+            rows.lookup_session_id(HookExternalSession {
+                session_type: None,
+                ..matched
+            })
+            .await?,
+            Some(SESSION)
+        );
         assert_eq!(rows.lookup_session_id(matched).await?, Some(SESSION));
         assert_eq!(rows.get_session_id(matched).await?, Some(SESSION));
         assert_eq!(
