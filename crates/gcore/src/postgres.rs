@@ -763,6 +763,21 @@ mod tests {
     }
 
     #[test]
+    fn sslmode_debug_redacts_mis_split_userinfo() {
+        let (_, records) = crate::test_log::capture(|| {
+            requested_ssl_mode("postgresql://user:?sslmode=fixture-password@localhost/db")
+        });
+
+        assert_eq!(
+            records
+                .iter()
+                .map(crate::test_log::Captured::line)
+                .collect::<Vec<_>>(),
+            ["DEBUG: unrecognized PostgreSQL sslmode value `<redacted>`; using parser default"]
+        );
+    }
+
+    #[test]
     fn quoted_verify_sslmodes_normalize_for_postgres_parser() {
         assert_eq!(
             requested_ssl_mode("postgresql://localhost/db?sslmode='verify-full'"),

@@ -15,6 +15,10 @@ use crate::startup::readiness::{
 const FIXTURE_SECRET: &str = "fixture-password-do-not-log";
 
 fn events(diagnostics: &StartupDiagnostics) -> anyhow::Result<Vec<Value>> {
+    events_in(diagnostics, "daemon.log")
+}
+
+fn events_in(diagnostics: &StartupDiagnostics, file_name: &str) -> anyhow::Result<Vec<Value>> {
     let directory = tempfile::tempdir()?;
     let settings = LogSettings {
         level: Level::Debug,
@@ -26,7 +30,7 @@ fn events(diagnostics: &StartupDiagnostics) -> anyhow::Result<Vec<Value>> {
         diagnostics.emit();
         diagnostics.emit();
     });
-    let path = directory.path().join("daemon.log");
+    let path = directory.path().join(file_name);
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -159,6 +163,65 @@ async fn startup_diagnostic_schema_connection_logs_tls_fallback() -> anyhow::Res
         &events(&diagnostics.await?)?,
         "DEBUG",
         "PostgreSQL sslmode=prefer TLS attempt failed; retrying without TLS: failed to connect to the Gobby PostgreSQL hub",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_diagnostic_tailscale_name_failure_warns_in_mcp_log() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use gobby_core::family::{
+        ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
+    };
+    use gobby_core::tailscale;
+
+    use crate::mcp::{runtime, surface::GatewayMount};
+
+    let diagnostics = StartupDiagnostics::default();
+    let dir = tempfile::tempdir()?;
+    let (config_publisher, config) = config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "mcp_exposure.mode".to_owned(),
+            Value::from("tailnet"),
+        )])),
+    });
+    let mut extensions = Extensions::new();
+    extensions.insert(diagnostics.clone());
+    let ctx = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: dir.path().to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    let missing = dir.path().join("tailscale");
+    let _runtime = runtime::start(
+        &ctx,
+        "127.0.0.1",
+        GatewayMount::Native,
+        Arc::new(move || tailscale::node_name(&missing, tailscale::READ_TIMEOUT)),
+    )
+    .await;
+
+    let events = events_in(&diagnostics, "mcp.log")?;
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one Tailscale warning: {events:?}"
+    );
+    assert_eq!(events[0]["name"], "gobby.mcp");
+    assert_eq!(events[0]["level"], "WARN");
+    assert_eq!(
+        events[0]["message"],
+        "/mcp exposure host not admitted; Tailscale node name unavailable"
     );
     Ok(())
 }
