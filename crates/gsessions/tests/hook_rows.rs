@@ -1,0 +1,908 @@
+#[path = "support/handoff_python.rs"]
+mod handoff_python;
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use chrono::DateTime;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::route_family::BoxFut;
+use gobby_core::session_lineage::current_run_session_id;
+use gobby_sessions::clear_lineage::{ClearSuccessorClaims, bind_native_clear_successor};
+use gobby_sessions::events::StatusEffects;
+use gobby_sessions::hook_rows::{
+    ContestedExpiryCause, HookContextUsage, HookExternalSession, HookList, HookRegistration,
+    HookRows, HookSessionPatch, HookUsage, RegistrationParent,
+};
+use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::ports::TerminalBinding;
+use serde_json::{Value, json};
+use support::{MACHINE, MARKER, PROJECT, SESSION, with_fixture, with_session};
+use tokio_postgres::error::SqlState;
+use uuid::Uuid;
+
+fn collect_effects() -> (StatusSink, Arc<Mutex<Vec<StatusEffects>>>) {
+    let effects = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let effects = effects.clone();
+        Arc::new(move |effect| effects.lock().expect("hook effects").push(effect))
+    };
+    (sink, effects)
+}
+
+async fn variables(pool: &Pool, id: Uuid) -> Result<Value> {
+    Ok(pool
+        .transaction(None, async |tx| -> Result<_, TransactionError> {
+            let row = tx
+                .query_one(
+                    "SELECT variables FROM session_variables WHERE session_id = $1",
+                    &[&id],
+                )
+                .await?;
+            Ok(row.try_get(0)?)
+        })
+        .await?)
+}
+
+#[test]
+fn live_hook_lookup_matches_python() -> Result<()> {
+    with_session("awaiting_handoff", async |pool| {
+        let foreign_project = Uuid::new_v4();
+        let foreign_session = Uuid::new_v4();
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'other-project')",
+                &[&foreign_project],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                       status, updated_at)
+                 VALUES ($1, 'fixture-session', $2, 'codex', $3, 9, 'active',
+                         now() + interval '1 second')",
+                &[&foreign_session, &MACHINE, &foreign_project],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None);
+        let matched = HookExternalSession {
+            external_id: "fixture-session",
+            source: "codex",
+            project_id: Some(PROJECT),
+            session_type: Some("terminal"),
+        };
+        assert_eq!(rows.get(SESSION).await?.expect("hook row").id, SESSION);
+        assert!(rows.get(Uuid::new_v4()).await?.is_none());
+        assert_eq!(
+            rows.list(HookList {
+                project_id: Some(PROJECT),
+                source: Some("codex"),
+                statuses: Some(&["idle", "awaiting_handoff"]),
+                machine_id: Some(MACHINE),
+                exclude_subagents: true,
+                ..HookList::default()
+            })
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+            [SESSION]
+        );
+        assert_eq!(
+            rows.find_by_external_id(matched)
+                .await?
+                .expect("scoped identity")
+                .id,
+            SESSION
+        );
+        assert_eq!(
+            rows.find_by_external_id_any_project("fixture-session", "codex", Some("terminal"))
+                .await?
+                .expect("newest unscoped session")
+                .id,
+            foreign_session
+        );
+        assert_eq!(rows.get_session_id(matched).await?, None);
+        assert_eq!(rows.lookup_session_id(matched).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(matched).await?, Some(SESSION));
+        assert_eq!(
+            rows.find_parent(MACHINE, PROJECT, Some("codex"), "awaiting_handoff", 10)
+                .await?
+                .expect("same-project handoff parent")
+                .id,
+            SESSION
+        );
+        assert_eq!(
+            rows.resolve_session_reference("#9", Some(PROJECT)).await?,
+            SESSION
+        );
+        assert_eq!(
+            rows.resolve_session_reference("other-project#9", Some(PROJECT))
+                .await?,
+            foreign_session
+        );
+        assert_eq!(
+            rows.resolve_session_reference("unrecorded-ref", Some(PROJECT))
+                .await
+                .expect_err("unknown hook reference")
+                .message(),
+            "Session 'unrecorded-ref' not found"
+        );
+        let ambiguous = rows
+            .resolve_session_reference("fixture-session", None)
+            .await
+            .expect_err("ambiguous hook reference");
+        assert!(
+            ambiguous
+                .message()
+                .starts_with("Ambiguous session prefix 'fixture-session'")
+        );
+        assert!(ambiguous.message().contains(&SESSION.to_string()));
+        assert!(ambiguous.message().contains(&foreign_session.to_string()));
+        let cross_source = HookExternalSession {
+            source: "grok",
+            ..matched
+        };
+        assert_eq!(
+            rows.recover_session(cross_source)
+                .await?
+                .expect("cross-source recovery")
+                .id,
+            SESSION
+        );
+        assert_eq!(rows.get_session_id(cross_source).await?, None);
+        assert!(
+            rows.recover_session(HookExternalSession {
+                project_id: None,
+                ..cross_source
+            })
+            .await?
+            .is_none()
+        );
+
+        let registration = HookRegistration {
+            external_id: "hook-start-id",
+            source: "codex",
+            project_id: Some(PROJECT),
+            machine_id: Some(MACHINE),
+            parent: RegistrationParent::Explicit(Some(SESSION)),
+            transcript_path: Some("/isolated/hook-start.jsonl"),
+            git_branch: Some("fixture-branch"),
+            project_path: None,
+            terminal_context: None,
+            workflow_name: Some("fixture-flow"),
+            agent_depth: 1,
+            sandbox_enabled: Some(false),
+        };
+        let id = rows
+            .register_session(registration)
+            .await?
+            .expect("durable hook identity");
+        let registered = rows.get(id).await?.expect("registered hook row");
+        assert_eq!(
+            rows.get_session_id(HookExternalSession {
+                external_id: "hook-start-id",
+                ..matched
+            })
+            .await?,
+            Some(id)
+        );
+        assert_eq!(registered.parent_session_id, Some(SESSION));
+        assert_eq!(registered.project_id, PROJECT);
+        assert_eq!(registered.agent_depth, Some(1));
+        assert_eq!(registered.git_branch.as_deref(), Some("fixture-branch"));
+        assert_eq!(registered.workflow_name.as_deref(), Some("fixture-flow"));
+        assert_eq!(
+            registered.transcript_path.as_deref(),
+            Some("/isolated/hook-start.jsonl")
+        );
+
+        let unscoped = HookExternalSession {
+            project_id: None,
+            ..matched
+        };
+        assert_eq!(rows.lookup_session_id(matched).await?, Some(SESSION));
+        assert_eq!(rows.get_session_id(unscoped).await?, Some(SESSION));
+        let foreign = HookExternalSession {
+            project_id: Some(foreign_project),
+            ..matched
+        };
+        assert_eq!(
+            rows.lookup_session_id(foreign).await?,
+            Some(foreign_session)
+        );
+        assert_eq!(rows.get_session_id(unscoped).await?, None);
+
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET status = 'expired' WHERE id = $1",
+                &[&foreign_session],
+            )
+            .await?;
+        assert_eq!(rows.get_session_id(foreign).await?, None);
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET status = 'active' WHERE id = $1",
+                &[&foreign_session],
+            )
+            .await?;
+        assert_eq!(rows.get_session_id(foreign).await?, None);
+        assert_eq!(
+            rows.recover_session(foreign)
+                .await?
+                .expect("same-source recovery")
+                .id,
+            foreign_session
+        );
+        assert_eq!(rows.get_session_id(foreign).await?, Some(foreign_session));
+        Ok(())
+    })
+}
+
+#[test]
+fn hook_mutation_counters_match_storage() -> Result<()> {
+    with_fixture("active", async |pool, database_url| {
+        let seeded = handoff_python::run(database_url, PYTHON_SEED_USAGE, &Value::Null)?;
+        assert_eq!(seeded, json!(true), "Python storage accepted the seed");
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "UPDATE sessions SET transcript_processed = true, transcript_processing_failure_count = 2,
+                   transcript_processing_last_error_code = 'provider_error'
+                 WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None);
+        let (patched, summarized) = tokio::try_join!(
+            rows.update(
+                SESSION,
+                HookSessionPatch {
+                    transcript_path: Some(Some("/isolated/rollout.jsonl")),
+                    reasoning_effort: Some(Some("medium")),
+                    ..HookSessionPatch::default()
+                }
+            ),
+            rows.update_summary(
+                SESSION,
+                Some("/isolated/summary.md"),
+                Some("Recorded summary")
+            ),
+        )?;
+        assert!(patched.is_some());
+        assert!(summarized.is_some());
+        assert!(rows.reset_transcript_processed(SESSION).await?.is_some());
+        assert!(rows.mark_had_edits(SESSION).await?.is_some());
+        assert!(
+            rows.update_usage(
+                SESSION,
+                HookUsage {
+                    input_tokens: 120,
+                    output_tokens: 24,
+                    cache_creation_tokens: 18,
+                    cache_read_tokens: 6,
+                    ..HookUsage::default()
+                }
+            )
+            .await?
+        );
+        assert!(
+            !rows
+                .update_usage(
+                    SESSION,
+                    HookUsage {
+                        input_tokens: -1,
+                        ..HookUsage::default()
+                    }
+                )
+                .await?
+        );
+        let timestamp = DateTime::parse_from_rfc3339("2026-11-03T14:05:06Z")?.to_utc();
+        assert!(
+            rows.update_context_usage(
+                SESSION,
+                HookContextUsage {
+                    source: "codex",
+                    confidence: "reported",
+                    timestamp,
+                    model: None,
+                    context_window: None,
+                    context_used_tokens: Some(250),
+                    context_usage_ratio: Some(0.25),
+                    raw_prompt_footprint: Some(250),
+                    uncached_prompt_tokens: Some(200),
+                    cache_read_tokens: Some(40),
+                    cache_creation_tokens: Some(10),
+                    output_tokens: Some(24),
+                }
+            )
+            .await?
+        );
+        let row = rows.get(SESSION).await?.expect("persisted counter row");
+        assert_eq!(
+            row.transcript_path.as_deref(),
+            Some("/isolated/rollout.jsonl")
+        );
+        assert_eq!(row.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(row.summary_path.as_deref(), Some("/isolated/summary.md"));
+        assert_eq!(row.summary_markdown.as_deref(), Some("Recorded summary"));
+        assert_eq!(row.transcript_processed, Some(false));
+        assert_eq!(row.transcript_processing_failure_count, 0);
+        assert!(row.transcript_processing_last_error_code.is_none());
+        assert_eq!(row.had_edits, Some(true));
+        assert_eq!(row.usage_input_tokens, Some(120));
+        assert_eq!(row.usage_output_tokens, Some(24));
+        assert_eq!(row.usage_cache_creation_tokens, Some(18));
+        assert_eq!(row.usage_cache_read_tokens, Some(6));
+        assert_eq!(row.model.as_deref(), Some("initial-model"));
+        assert_eq!(row.context_window, Some(1000));
+        assert_eq!(row.context_used_tokens, Some(250));
+        assert_eq!(row.context_usage_ratio, Some(0.25));
+        assert_eq!(row.context_usage_source.as_deref(), Some("codex"));
+        assert_eq!(row.context_usage_confidence.as_deref(), Some("reported"));
+        assert_eq!(row.context_usage_updated_at, Some(timestamp));
+        assert_eq!(row.last_prompt_input_tokens, Some(250));
+        assert_eq!(row.last_prompt_uncached_input_tokens, Some(200));
+        assert_eq!(row.last_prompt_cache_read_tokens, Some(40));
+        assert_eq!(row.last_prompt_cache_creation_tokens, Some(10));
+        assert_eq!(row.last_completion_output_tokens, Some(24));
+        Ok(())
+    })
+}
+
+const PYTHON_SEED_USAGE: &str = r#"
+import json
+import os
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.sessions import SessionManager
+
+db = PostgresHubDatabase(os.environ["DATABASE_URL"])
+try:
+    db.open()
+    manager = SessionManager(db)
+    result = manager.update_usage(
+        os.environ["SES2_FIXTURE_SESSION"], 90, 20, 2, 1,
+        context_window=1000, model="initial-model",
+    )
+    print(json.dumps(result))
+finally:
+    db.close()
+"#;
+
+#[test]
+fn contested_expiry_and_revival_match_storage() -> Result<()> {
+    with_session("active", async |pool| {
+        let terminal = Uuid::new_v4();
+        let stale = Uuid::new_v4();
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+                &[&SESSION, &json!({"gobby_terminal_id": terminal})],
+            ).await?;
+            tx.execute(
+                "INSERT INTO sessions
+                    (id, external_id, machine_id, source, project_id, seq_num, status, updated_at, last_activity)
+                 VALUES ($1, 'stale-rollout', $2, 'codex', $3, 10, 'expired',
+                         now() - interval '2 days', now() - interval '2 days')",
+                &[&stale, &MACHINE, &PROJECT],
+            ).await?;
+            Ok(())
+        }).await?;
+        let (sink, effects) = collect_effects();
+        let binding = FixtureTerminal::default();
+        let rows = HookRows::new(&pool, &sink, Some(&binding));
+        let paused = rows
+            .update_status(SESSION, "paused")
+            .await?
+            .expect("paused row");
+        assert_eq!(paused.status.as_deref(), Some("paused"));
+        assert!(
+            rows.mark_session_expired(SESSION, ContestedExpiryCause::ContextReuse)
+                .await?
+        );
+        let expired = rows.get(SESSION).await?.expect("contested row");
+        assert_eq!(expired.status.as_deref(), Some("expired"));
+        let contested = variables(&pool, SESSION).await?;
+        assert_eq!(contested[MARKER]["cause"], "context_reuse");
+        assert_eq!(contested["keep"], true);
+        assert!(
+            rows.update_status_if_non_terminal(SESSION, "active")
+                .await?
+                .is_none()
+        );
+        assert_eq!(variables(&pool, SESSION).await?, contested);
+
+        let revived = rows
+            .revive_expired_terminal_session(SESSION, Some(&expired))
+            .await?
+            .expect("revival row");
+        assert_eq!(revived.status.as_deref(), Some("active"));
+        assert_eq!(revived.id, SESSION);
+        assert_eq!(revived.created_at, expired.created_at);
+        assert_eq!(revived.transcript_processed, Some(false));
+        assert_eq!(variables(&pool, SESSION).await?, json!({"keep": true}));
+        let stale = rows
+            .revive_expired_terminal_session(stale, None)
+            .await?
+            .expect("stale row");
+        assert_eq!(stale.status.as_deref(), Some("expired"));
+        assert_eq!(
+            *binding.0.lock().expect("terminal calls"),
+            [(terminal.to_string(), SESSION, PROJECT)]
+        );
+        assert!(rows.update_session_status(SESSION, "idle", true).await?);
+        let transitions = effects
+            .lock()
+            .expect("hook effects")
+            .iter()
+            .filter_map(|effect| effect.transition.as_ref().map(|item| item.status.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(transitions, ["paused", "expired", "active", "idle"]);
+        Ok(())
+    })
+}
+
+#[derive(Default)]
+struct FixtureTerminal(Mutex<Vec<(String, Uuid, Uuid)>>);
+
+impl TerminalBinding for FixtureTerminal {
+    fn bind_session<'a>(
+        &'a self,
+        terminal_id: &'a str,
+        session_id: Uuid,
+        project_id: Uuid,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.0.lock().expect("terminal calls").push((
+                terminal_id.to_owned(),
+                session_id,
+                project_id,
+            ));
+        })
+    }
+}
+
+struct ClearFixture {
+    successor: Uuid,
+    other_process: Uuid,
+    released: Uuid,
+    retained: Uuid,
+    attempt: Uuid,
+}
+
+async fn seed_clear_successor(pool: &Pool) -> Result<ClearFixture> {
+    let fixture = ClearFixture {
+        successor: Uuid::new_v4(),
+        other_process: Uuid::new_v4(),
+        released: Uuid::new_v4(),
+        retained: Uuid::new_v4(),
+        attempt: Uuid::new_v4(),
+    };
+    let process =
+        json!({"tty": "/dev/isolated-tty", "parent_pid": 410, "parent_create_time": 120.5});
+    let other = json!({"tty": "/dev/isolated-tty", "parent_pid": 410, "parent_create_time": 140.5});
+    let variables = json!({
+        "set_handoff_pending": {"attempt_id": fixture.attempt, "clear_session": false},
+        "handoff_pull_pending": true,
+        "_handoff_turn_end_pending": true,
+        "task_claimed": true,
+        "active_task_id": fixture.released,
+        "claimed_tasks": {
+            (fixture.released.to_string()): {"claim_mode": "exclusive"},
+            (fixture.retained.to_string()): {"claim_mode": "exclusive"}
+        },
+        "keep": true
+    });
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "UPDATE sessions SET terminal_context = $2, last_activity = now() - interval '1 minute'
+             WHERE id = $1",
+            &[&SESSION, &process],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, terminal_context)
+             VALUES ($1, 'newer-other-process', $3, 'codex', $4, 10, 'idle', $5),
+                    ($2, 'fresh-successor', $3, 'codex', $4, 11, 'active', $6)",
+            &[
+                &fixture.other_process, &fixture.successor, &MACHINE, &PROJECT, &other,
+                &json!({"tty": "/dev/isolated-tty", "attach_state": "pending", "keep": 7}),
+            ],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE session_variables SET variables = $2 WHERE session_id = $1",
+            &[&SESSION, &variables],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+             VALUES ($1, $3, 'released expected owner', 180, $4),
+                    ($2, $3, 'retained by task owner', 181, $4)",
+            &[&fixture.released, &fixture.retained, &PROJECT, &SESSION],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(fixture)
+}
+
+struct ClaimOwner<'a> {
+    pool: &'a Pool,
+    released: Uuid,
+    fail: bool,
+    calls: Mutex<Vec<(Uuid, Uuid, Value)>>,
+}
+
+async fn match_successor_process(pool: &Pool, successor_id: Uuid) -> Result<()> {
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "UPDATE sessions AS successor SET terminal_context = predecessor.terminal_context
+             FROM sessions AS predecessor WHERE successor.id = $1 AND predecessor.id = $2",
+            &[&successor_id, &SESSION],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+impl ClearSuccessorClaims for ClaimOwner<'_> {
+    fn release_if_owned(
+        &self,
+        task_id: Uuid,
+        predecessor_id: Uuid,
+    ) -> BoxFut<'_, Result<bool, DomainError>> {
+        Box::pin(async move {
+            let observed = self.pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+                let row = tx.query_one(
+                    "SELECT s.status, v.variables FROM sessions s JOIN session_variables v
+                     ON v.session_id = s.id WHERE s.id = $1",
+                    &[&predecessor_id],
+                ).await?;
+                Ok(json!({"status": row.try_get::<_, String>(0)?, "variables": row.try_get::<_, Value>(1)?}))
+            }).await.map_err(DomainError::internal)?;
+            self.calls
+                .lock()
+                .expect("claim owner calls")
+                .push((task_id, predecessor_id, observed));
+            if self.fail {
+                return Err(DomainError::new(
+                    DomainErrorClass::Internal,
+                    "claim owner failure",
+                ));
+            }
+            if task_id != self.released {
+                return Ok(false);
+            }
+            self.pool
+                .transaction(None, async |tx| -> Result<_, TransactionError> {
+                    let updated = tx
+                        .execute(
+                            "UPDATE tasks SET claimed_by_session_id = NULL
+                     WHERE id = $1 AND claimed_by_session_id = $2 AND closed_at IS NULL",
+                            &[&task_id, &predecessor_id],
+                        )
+                        .await?;
+                    Ok(updated == 1)
+                })
+                .await
+                .map_err(DomainError::internal)
+        })
+    }
+}
+
+#[test]
+fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
+    with_session("active", async |pool| {
+        let fixture = seed_clear_successor(&pool).await?;
+        let (sink, effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None);
+        let current = rows.get(fixture.successor).await?.expect("fresh row");
+        let backfill = json!({"term_program": "fixture-terminal", "keep": null});
+        let backfilled = rows
+            .backfill_terminal_context(fixture.successor, backfill.as_object(), Some(&current))
+            .await?
+            .expect("backfilled row");
+        let terminal = Uuid::new_v4();
+        assert_eq!(
+            backfilled.terminal_context.as_ref().expect("context")["keep"],
+            7
+        );
+        let settled = json!({
+            "parent_pid": 410, "parent_create_time": 120.5, "gobby_terminal_id": terminal,
+            "attach_state": "settled"
+        });
+        let settled = settled.as_object().expect("context object");
+        let won = rows
+            .settle_terminal_context(fixture.successor, settled, "attach_state", "pending")
+            .await?
+            .expect("pending settlement");
+        assert_eq!(
+            won.terminal_context.expect("settled context")["gobby_terminal_id"],
+            terminal.to_string()
+        );
+        assert!(
+            rows.settle_terminal_context(fixture.successor, settled, "attach_state", "pending")
+                .await?
+                .is_none()
+        );
+        let cleared = rows
+            .clear_gobby_terminal_id(fixture.successor)
+            .await?
+            .expect("cleared row");
+        let context = cleared.terminal_context.expect("preserved process");
+        assert!(context.get("gobby_terminal_id").is_none());
+        assert_eq!(context["parent_pid"], 410);
+        assert_eq!(context["term_program"], "fixture-terminal");
+
+        let owner = ClaimOwner {
+            pool: &pool,
+            released: fixture.released,
+            fail: false,
+            calls: Mutex::default(),
+        };
+        let ended = bind_native_clear_successor(&pool, fixture.successor, &owner, &sink)
+            .await?
+            .expect("matching predecessor");
+        assert_eq!(ended.id, SESSION);
+        assert_eq!(ended.status.as_deref(), Some("expired"));
+        let newer = rows.get(fixture.other_process).await?.expect("other CLI");
+        assert_eq!(newer.status.as_deref(), Some("idle"));
+        assert_eq!(
+            rows.get(fixture.successor)
+                .await?
+                .expect("successor")
+                .parent_session_id,
+            None
+        );
+        let after = variables(&pool, SESSION).await?;
+        assert_eq!(after["fresh_session_retired"], true);
+        assert_eq!(
+            after["failed_handoff_attempt"]["attempt_id"],
+            fixture.attempt.to_string()
+        );
+        assert!(after.get("handoff_pull_pending").is_none());
+        assert!(after.get("_handoff_turn_end_pending").is_none());
+        assert!(
+            after["claimed_tasks"]
+                .get(fixture.released.to_string())
+                .is_none()
+        );
+        assert!(
+            after["claimed_tasks"]
+                .get(fixture.retained.to_string())
+                .is_some()
+        );
+        assert_eq!(after["active_task_id"], Value::Null);
+        {
+            let calls = owner.calls.lock().expect("claim owner calls");
+            assert_eq!(calls.len(), 2);
+            for (_, owner_id, seen) in calls.iter() {
+                assert_eq!(*owner_id, SESSION);
+                assert_eq!(seen["status"], "expired");
+                assert_eq!(seen["variables"]["fresh_session_retired"], true);
+                assert!(seen["variables"].get("set_handoff_pending").is_none());
+            }
+        }
+        assert!(
+            bind_native_clear_successor(&pool, fixture.successor, &owner, &sink)
+                .await?
+                .is_some()
+        );
+        let transitions = effects
+            .lock()
+            .expect("hook effects")
+            .iter()
+            .filter_map(|effect| effect.transition.as_ref())
+            .filter(|effect| effect.session_id == SESSION && effect.status == "expired")
+            .count();
+        assert_eq!(transitions, 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn failed_clear_successor_claim_release_preserves_prior_commits_and_claim_variables() -> Result<()>
+{
+    with_session("awaiting_handoff", async |pool| {
+        let fixture = seed_clear_successor(&pool).await?;
+        let (sink, _) = collect_effects();
+        match_successor_process(&pool, fixture.successor).await?;
+        let owner = ClaimOwner {
+            pool: &pool,
+            released: fixture.released,
+            fail: true,
+            calls: Mutex::default(),
+        };
+        let error = bind_native_clear_successor(&pool, fixture.successor, &owner, &sink)
+            .await
+            .expect_err("upstream claim release failed");
+        assert_eq!(error.message(), "claim owner failure");
+        let rows = HookRows::new(&pool, &sink, None);
+        let predecessor = rows.get(SESSION).await?.expect("predecessor");
+        assert_eq!(predecessor.status.as_deref(), Some("expired"));
+        let after = variables(&pool, SESSION).await?;
+        assert_eq!(after["fresh_session_retired"], true);
+        assert!(after.get("set_handoff_pending").is_none());
+        assert!(
+            after["claimed_tasks"]
+                .get(fixture.released.to_string())
+                .is_some()
+        );
+        assert!(
+            after["claimed_tasks"]
+                .get(fixture.retained.to_string())
+                .is_some()
+        );
+        assert_eq!(after["active_task_id"], fixture.released.to_string());
+        assert_eq!(owner.calls.lock().expect("claim owner calls").len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn clear_successor_respects_the_storage_candidate_bound() -> Result<()> {
+    with_session("active", async |pool| {
+        let fixture = seed_clear_successor(&pool).await?;
+        match_successor_process(&pool, fixture.successor).await?;
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                       status, terminal_context, created_at, last_activity)
+                 SELECT gen_random_uuid(), 'other-cli-' || n, successor.machine_id, successor.source,
+                        successor.project_id, n + 20, 'idle', other.terminal_context,
+                        successor.created_at, successor.last_activity
+                 FROM sessions AS successor, sessions AS other, generate_series(1, 249) AS n
+                 WHERE successor.id = $1 AND other.id = $2",
+                &[&fixture.successor, &fixture.other_process],
+            ).await?;
+            Ok(())
+        }).await?;
+        let (sink, effects) = collect_effects();
+        let owner = ClaimOwner {
+            pool: &pool,
+            released: fixture.released,
+            fail: false,
+            calls: Mutex::default(),
+        };
+        assert!(
+            bind_native_clear_successor(&pool, fixture.successor, &owner, &sink)
+                .await?
+                .is_none()
+        );
+        assert!(owner.calls.lock().expect("claim owner calls").is_empty());
+        assert!(effects.lock().expect("hook effects").is_empty());
+        let pending = variables(&pool, SESSION).await?;
+        assert!(pending.get("fresh_session_retired").is_none());
+        assert_eq!(
+            pending["set_handoff_pending"]["attempt_id"],
+            fixture.attempt.to_string()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn current_run_lineage_reflects_owner_row() -> Result<()> {
+    with_session("active", async |pool| {
+        let run = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let successor = Uuid::new_v4();
+        let other_project = Uuid::new_v4();
+        let client = pool.get().await?;
+        client.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, parent_session_id)
+             VALUES ($1, 'run-child', $3, 'codex', $4, 10, 'active', $5),
+                    ($2, 'run-successor', $3, 'codex', $4, 11, 'active', $5)",
+            &[&child, &successor, &MACHINE, &PROJECT, &SESSION],
+        ).await?;
+        client.execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, prompt)
+             VALUES ($1, $2, $3, $4, 'codex', 'Fixture run')",
+            &[&run, &MACHINE, &SESSION, &child],
+        ).await?;
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                &[&run, &child],
+            )
+            .await?;
+
+        assert_eq!(
+            current_run_session_id(&pool, None, SESSION, PROJECT).await?,
+            SESSION
+        );
+        assert_eq!(
+            current_run_session_id(&pool, Some(Uuid::new_v4()), SESSION, PROJECT).await?,
+            SESSION
+        );
+        assert_eq!(
+            current_run_session_id(&pool, Some(run), SESSION, other_project).await?,
+            SESSION
+        );
+        assert_eq!(
+            current_run_session_id(&pool, Some(run), SESSION, PROJECT).await?,
+            child
+        );
+
+        client
+            .execute(
+                "UPDATE agent_runs SET child_session_id = $2, status = 'running' WHERE id = $1",
+                &[&run, &successor],
+            )
+            .await?;
+        assert_eq!(
+            current_run_session_id(&pool, Some(run), SESSION, PROJECT).await?,
+            SESSION
+        );
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = NULL WHERE id = $1",
+                &[&child],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                &[&run, &successor],
+            )
+            .await?;
+        assert_eq!(
+            current_run_session_id(&pool, Some(run), SESSION, PROJECT).await?,
+            successor
+        );
+
+        client
+            .execute(
+                "UPDATE agent_runs SET status = 'success' WHERE id = $1",
+                &[&run],
+            )
+            .await?;
+        assert_eq!(
+            current_run_session_id(&pool, Some(run), SESSION, PROJECT).await?,
+            SESSION
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn current_run_lineage_propagates_database_failure() -> Result<()> {
+    with_fixture("active", async |pool, database_url| {
+        let database_url = database_url.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            connect_readwrite_without_grant(&database_url)?
+                .batch_execute("ALTER TABLE agent_runs RENAME TO fixture_missing_agent_runs")?;
+            Ok(())
+        })
+        .await??;
+
+        assert_eq!(
+            current_run_session_id(&pool, None, SESSION, PROJECT).await?,
+            SESSION
+        );
+        let error = current_run_session_id(&pool, Some(Uuid::new_v4()), SESSION, PROJECT)
+            .await
+            .expect_err("a failed lookup must propagate an error");
+        assert!(
+            matches!(&error, TransactionError::Server(source) if source.code() == Some(&SqlState::UNDEFINED_TABLE)),
+            "expected the database's undefined-table error, got {error:?}"
+        );
+        Ok(())
+    })
+}
