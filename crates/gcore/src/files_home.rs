@@ -278,6 +278,8 @@ macro_rules! pause {
 }
 
 #[cfg(unix)]
+pub(crate) mod export_unix;
+#[cfg(unix)]
 pub(crate) mod sys;
 #[cfg(unix)]
 mod unix;
@@ -524,6 +526,10 @@ pub mod hook {
         DirectorySync,
         /// `ensure_dir`, after a component's open found no entry and before its `mkdirat`.
         BeforeCreate,
+        /// The export walk has fstat'd its anchor (the checkout or the Gobby home).
+        ExportAnchor,
+        /// The export walk has fstat'd a suffix component below its anchor; once per component.
+        ExportComponent,
     }
 
     /// What the operation does at a point.
@@ -535,7 +541,8 @@ pub mod hook {
         Fail(std::io::Error),
         /// At `HoldRoot`: read the root's owner as a uid other than the effective uid. At
         /// `HoldAncestor`: read that ancestor's owner as a uid that is neither 0 nor the
-        /// effective uid.
+        /// effective uid. At `ExportAnchor` and `ExportComponent`: read that directory's owner
+        /// as a uid other than the effective uid.
         ForeignOwner,
         /// At `HoldAncestor`: read that ancestor as owned by a non-zero effective uid. The real
         /// effective uid is used unless it is 0; then a stand-in non-zero uid is both the owner
