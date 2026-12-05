@@ -200,6 +200,7 @@ where
             "gdaemon serve: warning: could not raise the fd soft limit: {error}"
         ),
     }
+    let diagnostics = crate::startup::diagnostics::StartupDiagnostics::default();
     let native = if bootstrap.mode == RunMode::Node {
         None
     } else {
@@ -210,7 +211,7 @@ where
         let pool = bootstrap
             .database_url
             .as_deref()
-            .map(|url| crate::native_pools::build_serve(url).map(Arc::new))
+            .map(|url| diagnostics.build_serve_pool(url).map(Arc::new))
             .transpose()?;
         let resolver = pool
             .clone()
@@ -353,13 +354,16 @@ where
             .context("backend requires database_url")?;
         let broker = crate::websocket::broker::BroadcastBroker::default();
         let hub = PgHubStep {
-            connector: Arc::new(PgHubConnector::new(database_url)),
+            connector: Arc::new(
+                PgHubConnector::new(database_url).with_startup_diagnostics(diagnostics.clone()),
+            ),
             home: home.to_owned(),
             bootstrap_path: path.clone(),
             runtime_role: PgHubStep::RUNTIME_ROLE,
         };
         let secrets = SecretStore::new(Arc::clone(&pool), home.to_owned());
-        let reader = StoredConfigReader::new(Arc::clone(&pool), secrets);
+        let reader = StoredConfigReader::new(Arc::clone(&pool), secrets)
+            .with_startup_diagnostics(diagnostics.clone());
         let probes = probes(Arc::clone(&pool));
         let mut extensions = InternalCaller::extensions(
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
@@ -394,6 +398,7 @@ where
         ));
         extensions.insert(tools);
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
+        extensions.insert(diagnostics.clone());
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
@@ -478,6 +483,7 @@ where
                     settings: crate::logging::LogSettings::for_home(home),
                     backend_command: routed_backend_command(form, home)?,
                     start_warnings: started.start_warnings.clone(),
+                    diagnostics,
                     config: started.ctx.subscribe_config(),
                 };
                 routed.start(started.config_read).await?
