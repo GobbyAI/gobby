@@ -264,6 +264,9 @@ mod startup_readiness_config;
 #[cfg(unix)]
 mod startup_sequence;
 
+#[path = "ui_dispatch.rs"]
+mod ui_dispatch;
+
 #[path = "ui_lifecycle.rs"]
 #[cfg(unix)]
 mod ui_lifecycle;

@@ -176,6 +176,11 @@ pub trait RouteFamily<S>: Send + Sync {
     fn claim_enabled(&self, _state: &S) -> bool {
         true
     }
+    /// Whether a matching claim owns the preflight for this request path and method.
+    /// The requested method may be absent if its header did not parse.
+    fn claim_preflight(&self, _state: &S, _method: Option<&Method>, _path: &str) -> bool {
+        true
+    }
     /// Answers a request that one of the family's rows claimed. `Ok(request)` continues
     /// to the next phase; `Err(response)` answers the request.
     fn serve_claim<'a>(
