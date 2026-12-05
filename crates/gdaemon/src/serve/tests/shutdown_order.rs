@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::*;
 use crate::front_door::auth::{KeyIdentity, ResolveFuture};
-use crate::lifecycle::backend::{BackendStatus, BackendSupervisor};
+use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::stop::control::{StopIntent, StopRequest};
 use crate::state::RuntimeState;
