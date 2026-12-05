@@ -1,0 +1,8 @@
+{
+  "op": "cron.pipeline_failure",
+  "params": {
+    "project_id": "00000000-0000-0000-0000-000000000000",
+    "execution_id": "00000000-0000-4000-8000-000000000001",
+    "error": "Pipeline execution timed out"
+  }
+}

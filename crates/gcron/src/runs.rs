@@ -1,0 +1,149 @@
+use gobby_core::domain_error::DomainError;
+use tokio_postgres::{Client, GenericClient, Row};
+use uuid::Uuid;
+
+use crate::jobs::{Page, PageRequest, storage_error};
+use crate::model::{ChildType, CronRun, CronRunChild};
+
+const SCOPED_HISTORY: &str = "SELECT r.*, p.status AS pipeline_status, a.status AS agent_status
+    FROM cron_runs AS r JOIN cron_jobs AS j ON j.id = r.cron_job_id
+    LEFT JOIN pipeline_executions AS p ON p.id = r.pipeline_execution_id AND p.project_id = j.project_id
+    LEFT JOIN agent_runs AS a ON a.id = r.agent_run_id AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id = a.parent_session_id AND s.project_id = j.project_id
+    )
+    WHERE ($1::uuid IS NULL OR j.project_id = $1)";
+
+pub struct Runs;
+
+impl Runs {
+    pub async fn fail_dispatched_pipeline(
+        db: &Client,
+        project_id: Uuid,
+        run_id: Uuid,
+        claim: &CronRun,
+        execution_id: Uuid,
+        error: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, DomainError> {
+        let machine_id = Uuid::parse_str(&claim.machine_id).map_err(DomainError::internal)?;
+        let changed = db
+            .execute(
+                "UPDATE cron_runs r SET status = 'failed', completed_at = $6, error = $5
+               FROM cron_jobs j, pipeline_executions p
+              WHERE r.id = $1 AND r.scheduler_owner = $2 AND r.pipeline_execution_id = $3
+                AND r.status = 'dispatched' AND j.id = r.cron_job_id AND j.project_id = $4
+                AND j.action_type = 'pipeline' AND r.agent_run_id IS NULL
+                AND p.id = $3 AND p.project_id = j.project_id AND r.machine_id = $7",
+                &[
+                    &run_id,
+                    &claim.scheduler_owner,
+                    &execution_id,
+                    &project_id,
+                    &error,
+                    &now,
+                    &machine_id,
+                ],
+            )
+            .await
+            .map_err(storage_error)?;
+        Ok(changed != 0)
+    }
+
+    pub async fn count_running(
+        db: &impl GenericClient,
+        machine_id: Uuid,
+    ) -> Result<i64, DomainError> {
+        let row = db
+            .query_one(
+                "SELECT COUNT(*) FROM cron_runs
+                 WHERE machine_id = $1 AND status IN ('pending', 'running')",
+                &[&machine_id],
+            )
+            .await
+            .map_err(storage_error)?;
+        row.try_get(0).map_err(storage_error)
+    }
+
+    pub async fn get(
+        db: &Client,
+        project_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<Option<CronRun>, DomainError> {
+        Self::get_scoped(db, Some(project_id), run_id).await
+    }
+
+    pub(crate) async fn get_scoped(
+        db: &Client,
+        project_id: Option<Uuid>,
+        run_id: Uuid,
+    ) -> Result<Option<CronRun>, DomainError> {
+        let query = format!("{SCOPED_HISTORY} AND r.id = $2");
+        db.query_opt(&query, &[&project_id, &run_id])
+            .await
+            .map_err(storage_error)?
+            .as_ref()
+            .map(read_history_row)
+            .transpose()
+    }
+
+    pub async fn list(
+        db: &Client,
+        project_id: Uuid,
+        job_id: Uuid,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<Page<CronRun>, DomainError> {
+        let page = PageRequest::new(limit, cursor)?;
+        let query = format!(
+            "{SCOPED_HISTORY} AND r.cron_job_id = $2
+            AND ($3::timestamptz IS NULL OR (r.created_at, r.id) < ($3, $4::uuid))
+            ORDER BY r.created_at DESC, r.id DESC LIMIT $5"
+        );
+        let rows = db
+            .query(
+                &query,
+                &[
+                    &project_id,
+                    &job_id,
+                    &page.created_at,
+                    &page.id,
+                    &page.fetch_count(),
+                ],
+            )
+            .await
+            .map_err(storage_error)?;
+        page.finish(rows, read_history_row)
+    }
+}
+
+fn read_history_row(row: &Row) -> Result<CronRun, DomainError> {
+    let mut run = CronRun::from_row(row)?;
+    let child = if let Some(id) = &run.pipeline_execution_id {
+        Some((ChildType::PipelineExecution, id, "pipeline_status"))
+    } else {
+        run.agent_run_id
+            .as_ref()
+            .map(|id| (ChildType::AgentRun, id, "agent_status"))
+    };
+    if let Some((kind, id, source)) = child {
+        let status: Option<String> = row.try_get(source).map_err(storage_error)?;
+        let terminal = matches!(
+            (kind, status.as_deref()),
+            (
+                ChildType::PipelineExecution,
+                Some("completed" | "failed" | "cancelled")
+            ) | (
+                ChildType::AgentRun,
+                Some("success" | "error" | "timeout" | "cancelled")
+            )
+        );
+        run.child = Some(CronRunChild {
+            kind,
+            id: id.clone(),
+            missing: status.is_none(),
+            status,
+            terminal,
+        });
+    }
+    Ok(run)
+}
