@@ -102,6 +102,12 @@ def _isolated_observations(
         assert baseline.response == case["response"], case["name"]
         assert not baseline.db_delta, case["name"]
         assert not baseline.side_effects, case["name"]
+        launch = daemon.daemon.launch
+        assert launch is not None, "the recorder has a supervised daemon"
+        instance, _ = launch
+        # The Python runner renews its embedding lease in this database while alive.
+        daemon.stop_daemon()
+        assert not instance.is_alive(), "stop the recorder before the Rust database census"
         run = subprocess.run(
             [str(suite), "--ignored", "--exact", "--nocapture", OBSERVATION_TEST],
             cwd=pilot_family.REPO_ROOT,
