@@ -110,11 +110,12 @@ impl Entry {
     }
 }
 
-/// Exact rows beat segment rows, which beat raw prefixes, which beat rows that match
-/// every path.
+/// Exact rows beat template rows, which beat segment rows, which beat raw prefixes, which
+/// beat rows that match every path.
 fn specificity(path: PathMatch) -> u8 {
     match path {
-        PathMatch::Exact(_) => 3,
+        PathMatch::Exact(_) => 4,
+        PathMatch::Template(_) => 3,
         PathMatch::Segment(_) => 2,
         PathMatch::RawPrefix(_) => 1,
         PathMatch::Any => 0,
