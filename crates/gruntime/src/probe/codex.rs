@@ -15,7 +15,7 @@ use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 use super::{Cleanup, Failure, Host, ProbeEndpoint, TEXT_PROMPT, TEXT_TOKEN, string};
 use crate::classifier::shlex;
@@ -351,28 +351,43 @@ impl OwnedChild {
             .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
     }
 
+    /// Ends the child and waits for that. A deadline that drops this wait leaves the ending
+    /// registered, so probe() still waits for it.
     pub(super) async fn stop(&mut self) {
-        if let Some(ending) = self.end() {
-            // The task only fails with the runtime, which then kills the child.
+        let (ended, ending) = oneshot::channel();
+        if self.end(Some(ended)) {
+            // The sender only drops unsent with the runtime, which then kills the child.
             let _ = ending.await;
         }
     }
 
-    fn end(&mut self) -> Option<JoinHandle<()>> {
-        let child = self.child.take()?;
-        child.id()?;
+    /// Starts ending the child on a task that probe() awaits when its deadline drops the
+    /// chain, and says whether it started. `ended` hears when the child has ended.
+    fn end(&mut self, ended: Option<oneshot::Sender<()>>) -> bool {
+        let Some(child) = self.child.take() else {
+            return false;
+        };
+        if child.id().is_none() {
+            return false;
+        }
         // Without a runtime, dropping the child kills it.
-        let runtime = Handle::try_current().ok()?;
-        Some(runtime.spawn(end(child, self.group, self.grace)))
+        let Ok(runtime) = Handle::try_current() else {
+            return false;
+        };
+        let (group, grace) = (self.group, self.grace);
+        self.cleanup.register(runtime.spawn(async move {
+            end(child, group, grace).await;
+            if let Some(ended) = ended {
+                let _ = ended.send(());
+            }
+        }));
+        true
     }
 }
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        // probe() awaits the ending when its deadline drops the chain.
-        if let Some(ending) = self.end() {
-            self.cleanup.register(ending);
-        }
+        self.end(None);
     }
 }
 

@@ -130,7 +130,8 @@ pub async fn probe(
     // The expired chain is dropped here, which starts ending its processes.
     let result = tokio::time::timeout(limit, chain).await;
     let Ok(result) = result else {
-        // Python's chain stops its processes before its timeout reaches the caller.
+        // Every process the chain started has ended before the timeout reaches the caller,
+        // also when the deadline came during a stop (Python leaves that one running).
         cleanup.finish().await;
         return Err(ProbeError(format!(
             "{transport} endpoint activation timed out after {} seconds",
@@ -140,8 +141,7 @@ pub async fn probe(
     result
 }
 
-/// The endings of the Codex processes that a dropped probe left, which a chain's deadline
-/// waits for.
+/// The endings of the chain's Codex processes, which a chain's deadline waits for.
 #[derive(Clone, Default)]
 struct Cleanup(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
@@ -397,6 +397,32 @@ fn shown(value: &Json) -> String {
     match value {
         Json::Str(text) => text.clone(),
         other => value_repr(other),
+    }
+}
+
+/// `value` with `key` hidden in every string and member name. A repr escapes the quotes and
+/// backslashes in a key, so a rendered value hides it only when this runs first (Python
+/// renders first).
+fn redacted(value: &Json, key: &str) -> Json {
+    match value {
+        Json::Str(text) => Json::Str(redact(text, key)),
+        Json::Array(items) => Json::Array(items.iter().map(|item| redacted(item, key)).collect()),
+        Json::Object(members) => Json::Object(
+            members
+                .iter()
+                .map(|(name, member)| (redact(name, key), redacted(member, key)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// [`shown`] of a value from the endpoint, which can echo `key`. A string is shown as it is,
+/// for the key's literal redaction later; anything else is hidden before its repr.
+fn shown_hiding(value: &Json, key: &str) -> String {
+    match value {
+        Json::Str(text) => text.clone(),
+        other => value_repr(&redacted(other, key)),
     }
 }
 

@@ -1,21 +1,22 @@
 //! The chat-completions probes: a port of `gobby.llm.local_provider_adapters` and of the
 //! vLLM catalog lookup in `gobby.agents.local_model`.
 
+use std::collections::BTreeSet;
 use std::error::Error;
-use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use openssl::x509::X509;
 use reqwest::header::{AUTHORIZATION, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Certificate, ClientBuilder, RequestBuilder, StatusCode, Url};
 use serde_json::{Value, json};
 
 use super::{
-    Failure, ProbeEndpoint, ProbeImage, TEXT_PROMPT, TEXT_TOKEN, VISION_PROMPT, member, shown,
-    text_member, truthy,
+    Failure, ProbeEndpoint, ProbeImage, TEXT_PROMPT, TEXT_TOKEN, VISION_PROMPT, member,
+    shown_hiding, text_member, truthy,
 };
 use crate::json::{self, Json};
 use crate::pystr;
@@ -197,7 +198,11 @@ impl<'a> Adapter<'a> {
                     "max_output_tokens": MAX_TOKENS,
                 });
                 let request = authorized(self.client.post(url), self.endpoint)?.json(&body);
-                Ok(lmstudio_text(&native_answer(request, "LM Studio").await?))
+                let key = self.endpoint.api_key.as_deref().unwrap_or_default();
+                Ok(lmstudio_text(
+                    &native_answer(request, "LM Studio").await?,
+                    key,
+                ))
             }
             Provider::Ollama(url) => {
                 let body = self.ollama_chat(prompt, system, encoded);
@@ -221,7 +226,8 @@ impl<'a> Adapter<'a> {
         let request = authorized(self.client.post(url), self.endpoint)?.json(body);
         let answer = exchange(request).await.map_err(transport_text)?;
         if !answer.status.is_success() {
-            return Err(sdk_status_text(answer.status, &answer.body));
+            let key = self.endpoint.api_key.as_deref().unwrap_or_default();
+            return Err(sdk_status_text(answer.status, &answer.body, key));
         }
         json::parse(&answer.body).map_err(|error| error.to_string())
     }
@@ -260,56 +266,83 @@ fn client(
 }
 
 /// Trusts what Python's HTTP library trusts: the certificates in `SSL_CERT_FILE` when it is
-/// set, else those in `SSL_CERT_DIR`, else the bundled roots. Both are read from this
-/// process's environment, as the proxy is. OpenSSL finds a directory's certificates by their
-/// subject hash, so only files named like one (`1a2b3c4d.0`) are read there.
+/// set, else the ones OpenSSL's lookup can find in the `SSL_CERT_DIR` directories, else the
+/// bundled roots. Both are read from this process's environment, as the proxy is.
 fn trusted(builder: ClientBuilder) -> Result<ClientBuilder, Failure> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let pems: Vec<(PathBuf, Vec<u8>)> = if let Some(file) = set("SSL_CERT_FILE") {
+    let certificates = if let Some(file) = set("SSL_CERT_FILE") {
         let file = PathBuf::from(file);
         let pem = std::fs::read(&file)
             .map_err(|error| format!("Cannot read SSL_CERT_FILE {}: {error}", file.display()))?;
-        vec![(file, pem)]
-    } else if let Some(directory) = set("SSL_CERT_DIR") {
-        // A directory that cannot be listed holds no certificate for OpenSSL either.
-        std::fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(hash_named)
-            })
-            .filter_map(|path| std::fs::read(&path).ok().map(|pem| (path, pem)))
+        Certificate::from_pem_bundle(&pem)
+            .map_err(|error| format!("Cannot load certificates from {}: {error}", file.display()))?
+    } else if let Some(directories) = set("SSL_CERT_DIR") {
+        std::env::split_paths(&directories)
+            .flat_map(|directory| hashed(&directory))
             .collect()
     } else {
         return Ok(builder);
     };
     let mut builder = builder.tls_built_in_root_certs(false);
-    for (path, pem) in pems {
-        let certificates = Certificate::from_pem_bundle(&pem).map_err(|error| {
-            format!("Cannot load certificates from {}: {error}", path.display())
-        })?;
-        for certificate in certificates {
-            builder = builder.add_root_certificate(certificate);
-        }
+    for certificate in certificates {
+        builder = builder.add_root_certificate(certificate);
     }
     Ok(builder)
 }
 
-/// Whether `name` is a subject hash with a sequence number, as `c_rehash` names files.
-fn hash_named(name: &str) -> bool {
-    let Some((hash, number)) = name.split_once('.') else {
-        return false;
-    };
-    hash.len() == 8
+/// The certificates that OpenSSL's directory lookup (`crypto/x509/by_dir.c`) can find in
+/// `directory`. For each subject hash that names a file there, it reads `<hash>.0`,
+/// `<hash>.1`, ... up to the first file that is missing or holds no certificate, and finds
+/// only the certificates whose subject has that hash. A directory that cannot be listed
+/// holds none.
+fn hashed(directory: &Path) -> Vec<Certificate> {
+    let hashes: BTreeSet<String> = std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(subject_hash)
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut certificates = Vec::new();
+    for hash in hashes {
+        for index in 0_u32.. {
+            let Some(found) = std::fs::read(directory.join(format!("{hash}.{index}")))
+                .ok()
+                .and_then(|pem| X509::stack_from_pem(&pem).ok())
+                .filter(|found| !found.is_empty())
+            else {
+                break;
+            };
+            certificates.extend(
+                found
+                    .iter()
+                    .filter(|certificate| {
+                        format!("{:08x}", certificate.subject_name_hash()) == hash
+                    })
+                    .filter_map(|certificate| certificate.to_der().ok())
+                    .filter_map(|der| Certificate::from_der(&der).ok()),
+            );
+        }
+    }
+    certificates
+}
+
+/// The subject hash in `name`, when it is one with a sequence number, as `c_rehash` names
+/// files.
+fn subject_hash(name: &str) -> Option<&str> {
+    let (hash, number) = name.split_once('.')?;
+    let named = hash.len() == 8
         && hash
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         && !number.is_empty()
-        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.bytes().all(|byte| byte.is_ascii_digit());
+    named.then_some(hash)
 }
 
 /// Adds the endpoint's key, and no header for a keyless endpoint.
@@ -361,8 +394,8 @@ fn transport_text(error: reqwest::Error) -> Failure {
 }
 
 /// The text of the SDK's `APIStatusError`, which names the status only when the body is
-/// JSON or empty.
-fn sdk_status_text(status: StatusCode, body: &[u8]) -> Failure {
+/// JSON or empty. A JSON body that echoes `key` hides it before its repr.
+fn sdk_status_text(status: StatusCode, body: &[u8], key: &str) -> Failure {
     let code = status.as_u16();
     let body = String::from_utf8_lossy(body);
     let body = pystr::strip(&body);
@@ -370,7 +403,7 @@ fn sdk_status_text(status: StatusCode, body: &[u8]) -> Failure {
         return format!("Error code: {code}");
     }
     match json::parse(body.as_bytes()) {
-        Ok(body) => format!("Error code: {code} - {}", shown(&body)),
+        Ok(body) => format!("Error code: {code} - {}", shown_hiding(&body, key)),
         Err(_) => body.to_owned(),
     }
 }
@@ -428,13 +461,14 @@ fn completion_text(answer: &Json) -> Result<String, Failure> {
     }
 }
 
-fn lmstudio_text(answer: &Json) -> String {
+/// LM Studio's reply text. A content that is no string hides `key` before its repr.
+fn lmstudio_text(answer: &Json, key: &str) -> String {
     if let Some(Json::Array(output)) = member(answer, "output") {
         return output
             .iter()
             .filter(|item| text_member(item, "type") == Some("message"))
             .filter_map(|item| member(item, "content").filter(|content| truthy(content)))
-            .map(shown)
+            .map(|content| shown_hiding(content, key))
             .collect();
     }
     ["content", "text", "response"]

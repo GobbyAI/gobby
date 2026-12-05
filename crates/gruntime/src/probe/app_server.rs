@@ -14,7 +14,8 @@ use tokio::task::JoinHandle;
 
 use super::codex::{Codex, OwnedChild, io_text, provider_id};
 use super::{
-    Failure, ProbeImage, VISION_PROMPT, member, object, redact, shown, string, text_member, truthy,
+    Failure, ProbeImage, VISION_PROMPT, member, object, redact, redacted, shown, shown_hiding,
+    string, text_member, truthy,
 };
 use crate::json::{self, Json, py_eq};
 use crate::pystr;
@@ -134,7 +135,7 @@ fn check_provider(thread: &Json, codex: &Codex<'_>, phase: &str) -> Result<(), F
     if !py_eq(actual, &expected) {
         return Err(format!(
             "Responses {phase} returned modelProvider={}; expected {}",
-            value_repr(actual),
+            value_repr(&redacted(actual, codex.key())),
             value_repr(&expected)
         ));
     }
@@ -158,8 +159,15 @@ impl Turn {
         }
     }
 
-    /// Adds one event, and fails when it says that the turn failed.
-    fn observe(&mut self, method: &str, params: &Json, thread: &Json) -> Result<(), Failure> {
+    /// Adds one event, and fails when it says that the turn failed. What the failure quotes
+    /// hides `key`.
+    fn observe(
+        &mut self,
+        method: &str,
+        params: &Json,
+        thread: &Json,
+        key: &str,
+    ) -> Result<(), Failure> {
         // Python spreads the parameters over the event's type.
         let kind = match member(params, "type") {
             Some(Json::Str(kind)) => kind,
@@ -180,7 +188,7 @@ impl Turn {
             "thread/closed" if closes(params, thread) => {
                 return Err(format!(
                     "Codex thread {} closed before turn completed",
-                    shown(thread)
+                    shown_hiding(thread, key)
                 ));
             }
             "turn/completed" | "turn/failed" => {
@@ -191,7 +199,7 @@ impl Turn {
                     .filter_map(|source| member(source, "error"))
                     .find(|error| truthy(error));
                 if let Some(error) = error {
-                    return Err(format!("Codex turn failed: {}", shown(error)));
+                    return Err(format!("Codex turn failed: {}", shown_hiding(error, key)));
                 }
                 if let Some(status) = text_member(payload, "status")
                     && ["error", "failed"].contains(&pystr::lower(status).as_str())
@@ -301,6 +309,7 @@ impl AppServer {
         let mut server = Self {
             connection: Connection::new(
                 OwnedChild::single(child, STOP_GRACE, codex.cleanup().clone()),
+                codex.key(),
                 stdin,
                 stdout,
                 stderr,
@@ -308,7 +317,7 @@ impl AppServer {
             running: None,
         };
         if let Err(failure) = server.initialize().await {
-            let detail = match server.connection.stderr_text(codex.key()).await {
+            let detail = match server.connection.stderr_text().await {
                 Some(stderr) => format!("{failure}; stderr: {stderr}"),
                 None => failure,
             };
@@ -388,7 +397,7 @@ impl AppServer {
         let id = member(started, "id").filter(|id| truthy(id)).cloned();
 
         self.running = id.clone().map(|id| (thread.clone(), id));
-        let result = collect(&mut answer, thread, id.as_ref()).await;
+        let result = collect(&mut answer, thread, id.as_ref(), &self.connection.key).await;
         self.running = None;
         result
     }
@@ -427,7 +436,12 @@ impl Drop for AppServer {
 }
 
 /// Reads a turn's events until one ends it, then the ones that already arrived.
-async fn collect(answer: &mut Answer, thread: &Json, id: Option<&Json>) -> Result<Turn, Failure> {
+async fn collect(
+    answer: &mut Answer,
+    thread: &Json,
+    id: Option<&Json>,
+    key: &str,
+) -> Result<Turn, Failure> {
     let mut turn = Turn::default();
     let mut ended = false;
     let mut take = |message: &Json, id: Option<&Json>| {
@@ -439,7 +453,7 @@ async fn collect(answer: &mut Answer, thread: &Json, id: Option<&Json>) -> Resul
         let Some(ends) = accepted(method, params, thread, id) else {
             return Ok(false);
         };
-        turn.observe(method, params, thread)?;
+        turn.observe(method, params, thread, key)?;
         Ok::<_, Failure>(ends)
     };
     for message in &answer.earlier {
@@ -496,6 +510,8 @@ impl Drop for Readers {
 
 struct Connection {
     child: OwnedChild,
+    /// The endpoint's key, which the process's errors may echo.
+    key: String,
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     inbox: Arc<Mutex<Inbox>>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -504,7 +520,13 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(child: OwnedChild, stdin: ChildStdin, stdout: ChildStdout, stderr: ChildStderr) -> Self {
+    fn new(
+        child: OwnedChild,
+        key: &str,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+    ) -> Self {
         let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let tail = Arc::new(Mutex::new(Vec::new()));
@@ -518,6 +540,7 @@ impl Connection {
         };
         Self {
             child,
+            key: key.to_owned(),
             stdin,
             inbox,
             stderr: tail,
@@ -530,6 +553,7 @@ impl Connection {
     fn hand_over(&mut self) -> Self {
         Self {
             child: self.child.hand_over(),
+            key: self.key.clone(),
             stdin: Arc::clone(&self.stdin),
             inbox: Arc::clone(&self.inbox),
             stderr: Arc::clone(&self.stderr),
@@ -576,7 +600,7 @@ impl Connection {
                 if member(&message, "method").is_some() {
                     earlier.push(message);
                 } else if member(&message, "id").is_some_and(|found| py_eq(found, &id))
-                    && let Some(result) = response(&message)
+                    && let Some(result) = response(&message, &self.key)
                 {
                     return result.map(|result| (result, earlier));
                 }
@@ -592,12 +616,12 @@ impl Connection {
         })
     }
 
-    /// The end of what the process wrote to stderr, with `key` masked before the cut so
+    /// The end of what the process wrote to stderr, with the key masked before the cut so
     /// no part of it survives.
-    async fn stderr_text(&self, key: &str) -> Option<String> {
+    async fn stderr_text(&self) -> Option<String> {
         let mut reader = self.readers.stderr.lock().await;
         let _ = tokio::time::timeout(STDERR_GRACE, &mut *reader).await;
-        let text = redact(&String::from_utf8_lossy(&locked(&self.stderr)), key);
+        let text = redact(&String::from_utf8_lossy(&locked(&self.stderr)), &self.key);
         let text = pystr::strip(&text);
         let extra = text.chars().count().saturating_sub(STDERR_CHARACTERS);
         match extra {
@@ -615,8 +639,8 @@ impl Connection {
 }
 
 /// The result or error that a response carries. One whose error is no object answers
-/// nothing, as in Python.
-fn response(message: &Json) -> Option<Result<Json, Failure>> {
+/// nothing, as in Python. The error hides `key`.
+fn response(message: &Json, key: &str) -> Option<Result<Json, Failure>> {
     let Some(error) = member(message, "error") else {
         let result = member(message, "result").cloned();
         return Some(Ok(result.unwrap_or_else(|| object([]))));
@@ -624,7 +648,9 @@ fn response(message: &Json) -> Option<Result<Json, Failure>> {
     let Json::Object(_) = error else {
         return None;
     };
-    let said = |name: &str| member(error, name).map_or_else(|| "None".to_owned(), shown);
+    let said = |name: &str| {
+        member(error, name).map_or_else(|| "None".to_owned(), |said| shown_hiding(said, key))
+    };
     Some(Err(format!(
         "RPC error {}: {}",
         said("code"),
