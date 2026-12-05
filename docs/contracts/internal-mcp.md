@@ -75,21 +75,73 @@ one after-policy pass. Missing required agent caller context fails closed. The
 registry itself neither authenticates callers nor grants authority. Gateway
 adapters translate these typed errors into the existing public MCP error shape.
 
-## Per-server backend states
+## Per-tool backend states
 
-Backend selection belongs to the gateway under each public server name in
-bootstrap `front_door.routes`; absent entries default to `proxy`.
+Each registered `server:tool` has its own backend in the gateway's compiled table
+(`crates/gdaemon/src/mcp/routing.rs`). A tool with no entry is Proxy. A server can
+therefore mix backends, and its native entries never prove that Python serves no
+other tool of that server. The table takes no Native entry without a bound policy
+pass. Bootstrap `front_door.routes` selects route families, not tools.
+
+This model applies on the gateway's native mount. On the Proxy mount, the compiled
+default, no gateway row is registered and Python's own `/mcp` and REST routes answer.
 
 | State | Dispatch and comparison |
 | --- | --- |
-| `proxy` | Invoke Python's loopback compatibility endpoint directly against its internal registry. |
-| `compare` | Return Python's result. Compare native discovery/schema and read-only calls; mutations execute only in Python. Prove mutation parity in isolated tests. |
+| `proxy` | Call Python's loopback compatibility endpoint. |
+| `compare` | Return Python's result, taken from the same endpoint for calls. Compare native discovery, schema and read-only calls off the reply path; mutations execute only in Python. Prove mutation parity in isolated tests. |
 | `native` | Dispatch only to the Rust family handler. |
 
-Move one server at a time, preserving its public name and making rollback
-independent of other servers. The gateway owns the single policy pass across all
-states; the Python compatibility endpoint must not add another pass. Remove
-Python registration only after native activation smoke passes.
+The compatibility endpoint reaches the internal registries, external servers through
+`MCPClientManager`, and tools named through the `gobby` proxy namespace. It runs no rule
+pass. Discovery of a Proxy tool does not call it: on REST and on `/mcp`, listing a server and
+reading a schema still go to Python's own routes. Discovery of a Compare tool depends on the
+surface. On REST it goes to Python's own routes. On `/mcp` the gateway calls the endpoint's
+`tools/list` and `tools/schema`, and falls back to Python's `/mcp` when that fails. Native
+entries are laid over Python's list, and a Native schema is answered from the registry.
+
+Move tools in steps that preserve the public server name. A move that goes wrong is
+fixed forward. Remove Python registration only after native activation smoke passes.
+
+### One call
+
+1. The caller context is derived once: by the endpoint's `tools/context` on REST, and by
+   the gateway's caller resolution on `/mcp`. The endpoint derives it again from the same
+   forwarded credential and refuses a call whose context changed.
+2. When the surface enforces policy for the caller, the gateway runs the pass once, before
+   dispatch and on every backend, through the worker op `mcp_tool_policy`. `/mcp` calls always
+   run it. A REST call runs it when the request carries the MCP wrapper marker or an agent's
+   credential.
+3. Before every effect the gateway checks that the worker generation that decided the call
+   is still published and its exchange is open. A stale decision authorizes no dispatch and
+   no schema-lease write.
+4. The call is dispatched once.
+5. Completion follows in a fixed order: output repair (in the endpoint, for a Python tool),
+   the after phase with the outcome tracker, and then offload of a large result. A failed
+   result is never offloaded.
+
+A decided Proxy call is a prepared call. The op issues a single-use policy ticket, held in
+the deciding worker process, that binds the decided names, arguments, scope and concrete
+target. The endpoint redeems the ticket, runs no pre-pass step again, and refuses a target
+that was removed or replaced since the decision.
+
+The reply to a decided call must name the decided server and tool and carry every decided
+argument unchanged. It may add `session_id` and `project_id`. On `gobby-agents:spawn_agent`
+and `gobby-agents:evaluate_spawn` it may also fill an absent or falsy `parent_session_id` with
+the effective session. Any other difference answers `DISPATCH_IDENTITY_MISMATCH`. A REST call
+that no policy pass decided has no decided target: Python resolves its server, tool and
+arguments, and the gateway completes the call the reply names.
+
+### Trust model of the compatibility endpoint
+
+- The front door answers `/api/internal/mcp-compat` and every path under it with an empty
+  404, on both doors. Only gdaemon's own client reaches the endpoint.
+- In Python, `CompatGate` requires a loopback peer and the per-boot secret before any cookie,
+  credential or body is read, and answers an empty 404 otherwise.
+- It then bounds the request body at 16 MiB, before parsing, and answers 413 above it.
+- AuthMiddleware's ordinary checks follow, on the caller's own forwarded credential.
+- The daemon-owned execution fields are accepted only on a daemon-owned call, which gdaemon
+  sends with no caller credential through a forward whose destination is fixed.
 
 ## Hub-only placement
 
