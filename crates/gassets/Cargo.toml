@@ -1,0 +1,18 @@
+[package]
+name = "gobby-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private bundled content for the Gobby daemon"
+
+[package.metadata.gobby]
+embedded = ["src/gobby/install/shared"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
