@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, ensure};
 use axum::http::Request;
 use gobby_core::api_key_format;
-use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
+use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -199,6 +199,18 @@ fn invoke(
     state: State<'_>,
     answers: impl IntoIterator<Item = Answer>,
 ) -> Result<Option<ToolResult>> {
+    invoke_with(tool, arguments, state, answers, "", |_| {})
+}
+
+/// `invoke` with SQL run after the caller authenticates and a change to the verified context.
+fn invoke_with(
+    tool: &str,
+    arguments: Value,
+    state: State<'_>,
+    answers: impl IntoIterator<Item = Answer>,
+    after_auth: &str,
+    adjust: impl FnOnce(&mut ToolContext),
+) -> Result<Option<ToolResult>> {
     let key = api_key_format::generate();
     let Some(run) = database(&key, state)? else {
         return Ok(None);
@@ -208,7 +220,17 @@ fn invoke(
         .build()?;
     runtime.block_on(async {
         let pool = pool_for(&run)?;
-        let context = verified_context(Arc::clone(&pool), &key).await?;
+        let mut context = verified_context(Arc::clone(&pool), &key).await?;
+        if !after_auth.is_empty() {
+            // The pool runs as the runtime role; schema changes need the owning login role.
+            pool.get()
+                .await?
+                .batch_execute(&format!(
+                    "RESET ROLE; {after_auth}; SET ROLE gobby_daemon_runtime"
+                ))
+                .await?;
+        }
+        adjust(&mut context);
         let script = rig(answers);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
         let registry = ToolRegistry::new(vec![family(pool, ops)])?;
@@ -412,10 +434,269 @@ fn send_keys_checks_machine_ownership_after_gate_and_before_write() -> Result<()
     else {
         return Ok(());
     };
-    assert_eq!(result.response["success"], false);
-    assert_eq!(result.response["error_code"], "terminal_write_failed");
-    assert_eq!(result.response["stage"], "none");
+    assert_eq!(result.response, ownership_refusal());
     assert_eq!(result.ops(), ["send_keys_target_refusal"]);
+    Ok(())
+}
+
+/// Python's answer to every ownership refusal: `NodeTerminalWriteError` is caught as the
+/// `TerminalWriteError` it subclasses, so its code never reaches the caller.
+fn ownership_refusal() -> Value {
+    json!({
+        "success": false, "error": "terminal write failed at stage none",
+        "error_code": "terminal_write_failed", "stage": "none", "indeterminate": false,
+        "idempotency_key": "fixture-key",
+    })
+}
+
+#[test]
+fn send_keys_refuses_when_the_machine_ownership_read_fails() -> Result<()> {
+    // write_coordinator.py:847-849: a psycopg.Error raises machine_ownership_unavailable.
+    let Some(result) = invoke_with(
+        "send_keys",
+        send_keys_arguments(),
+        State::LiveTerminal,
+        [Answer::Reply(Value::Null)],
+        "ALTER TABLE machines RENAME TO machines_unreadable",
+        |_| {},
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.response, ownership_refusal());
+    assert_eq!(result.ops(), ["send_keys_target_refusal"]);
+    Ok(())
+}
+
+#[test]
+fn send_keys_refuses_a_bound_caller_without_a_user_or_machine_row() -> Result<()> {
+    let without_user = invoke_with(
+        "send_keys",
+        send_keys_arguments(),
+        State::LiveTerminal,
+        [Answer::Reply(Value::Null)],
+        "",
+        |context| {
+            context.caller = Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Bound { user_id: None },
+            });
+        },
+    )?;
+    let without_machine = invoke_with(
+        "send_keys",
+        send_keys_arguments(),
+        State::LiveTerminal,
+        [Answer::Reply(Value::Null)],
+        &format!(
+            "ALTER TABLE terminals DROP CONSTRAINT IF EXISTS terminals_machine_id_fkey;
+             UPDATE terminals SET machine_id = '{OTHER_MACHINE}' WHERE id = '{TERMINAL}';"
+        ),
+        |_| {},
+    )?;
+    for result in [without_user, without_machine].into_iter().flatten() {
+        assert_eq!(result.response, ownership_refusal());
+        assert_eq!(result.ops(), ["send_keys_target_refusal"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn send_keys_skips_ownership_for_an_unbound_daemon_caller() -> Result<()> {
+    // compat.py:488: an unbound daemon-owned call reads no machines row.
+    let Some(result) = invoke_with(
+        "send_keys",
+        send_keys_arguments(),
+        State::ForeignTerminal,
+        [
+            Answer::Reply(Value::Null),
+            Answer::Reply(json!({"_type": "Delivered"})),
+        ],
+        "",
+        |context| {
+            context.caller = Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Unbound,
+            });
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": true, "idempotency_key": "fixture-key"})
+    );
+    assert_eq!(result.ops(), ["send_keys_target_refusal", "write_terminal"]);
+    Ok(())
+}
+
+#[test]
+fn send_keys_refuses_an_unsupported_named_key_before_ownership() -> Result<()> {
+    // _terminal_send_keys.py:199-207 answers before write_coordinator.write checks ownership.
+    let Some(result) = invoke(
+        "send_keys",
+        json!({"session_id": TARGET, "keys": "not_a_key", "literal": false,
+            "idempotency_key": "fixture-key"}),
+        State::ForeignTerminal,
+        [Answer::Reply(Value::Null)],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({
+            "success": false, "error_code": "send_keys_named_key_unsupported",
+            "error": "Unsupported named key for managed terminal: not_a_key",
+            "idempotency_key": "fixture-key",
+        })
+    );
+    assert_eq!(result.ops(), ["send_keys_target_refusal"]);
+    Ok(())
+}
+
+#[test]
+fn send_keys_maps_the_write_shim_refusals() -> Result<()> {
+    // worker/terminal_ops.py:107-117 answers these as data; _terminal_send_keys.py:223-238
+    // and :255-260 give the caller's answer.
+    for (reply, expected) in [
+        (
+            json!({"code": "terminal_write_failed", "error": "terminal write failed at stage partial", "stage": "partial"}),
+            json!({"success": false, "error": "terminal write failed at stage partial",
+                "error_code": "terminal_write_failed", "stage": "partial", "indeterminate": true,
+                "idempotency_key": "fixture-key"}),
+        ),
+        (
+            json!({"code": "idempotency_conflict", "error": "key reused"}),
+            json!({"success": false, "error": "key reused", "error_code": "idempotency_conflict",
+                "idempotency_key": "fixture-key"}),
+        ),
+        (
+            json!({"code": "terminal_target_unavailable", "error": "the terminal write coordinator is unavailable"}),
+            json!({"success": false, "error": format!("No live managed terminal for session {TARGET}"),
+                "error_code": "terminal_target_unavailable", "idempotency_key": "fixture-key"}),
+        ),
+    ] {
+        let Some(result) = invoke(
+            "send_keys",
+            send_keys_arguments(),
+            State::LiveTerminal,
+            [Answer::Reply(Value::Null), Answer::Reply(reply)],
+        )?
+        else {
+            return Ok(());
+        };
+        assert_eq!(result.response, expected);
+        assert_eq!(result.ops(), ["send_keys_target_refusal", "write_terminal"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn send_wake_refusal_carries_the_recipient_guidance() -> Result<()> {
+    // team_communications.py:19-23.
+    let Some(result) = invoke(
+        "send_wake",
+        json!({"session_id": TARGET}),
+        State::Sessions,
+        [Answer::Reply(
+            json!({"_type": "RecipientPolicy", "withheld": [TARGET]}),
+        )],
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.response["error_code"], "message_recipient_not_allowed");
+    assert_eq!(
+        result.response["error"],
+        "The recipient definition does not admit this sender's capabilities. \
+         Report to the report_to session named in your launch prompt, or through your report \
+         route. Use gobby-agents:send_message(target='session', target_id=<report route>)."
+    );
+    assert_eq!(result.ops(), ["recipient_policy"]);
+    Ok(())
+}
+
+const CHILD: &str = "26000000-0000-4000-8000-000000000009";
+const OTHER_PROJECT: &str = "26000000-0000-4000-8000-00000000000a";
+const RUN: &str = "26000000-0000-4000-8000-00000000000b";
+
+#[test]
+fn terminate_terminal_admits_the_callers_agent_tree_in_another_project() -> Result<()> {
+    // actor_scope.py:54-65: a terminal bound to a descendant session is in scope.
+    let Some(result) = invoke_with(
+        "terminate_terminal",
+        json!({"reference": TERMINAL}),
+        State::LiveTerminal,
+        [Answer::Reply(json!({"killed": true, "error": null}))],
+        &format!(
+            "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other fixture');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+               parent_session_id)
+             VALUES ('{CHILD}', 'terminal-child', '{MACHINE}', 'codex', '{OTHER_PROJECT}',
+               'active', '{CALLER}');
+             UPDATE terminals SET project_id = '{OTHER_PROJECT}', session_id = '{CHILD}'
+             WHERE id = '{TERMINAL}';"
+        ),
+        |_| {},
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.response["state"], "exited", "{}", result.response);
+    assert_eq!(result.ops(), ["terminate_terminal"]);
+    Ok(())
+}
+
+#[test]
+fn terminate_terminal_refuses_an_autonomous_caller_session() -> Result<()> {
+    // actor_scope.py:93-98.
+    let Some(result) = invoke_with(
+        "terminate_terminal",
+        json!({"reference": TERMINAL}),
+        State::LiveTerminal,
+        [],
+        &format!(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, status)
+             VALUES ('{RUN}', '{MACHINE}', '{TARGET}', 'claude', 'fixture', 'running');
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{CALLER}';"
+        ),
+        |_| {},
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": false, "error_code": "forbidden",
+            "error": "Autonomous agent sessions cannot act on terminals"})
+    );
+    assert!(result.ops().is_empty());
+    Ok(())
+}
+
+#[test]
+fn terminate_terminal_runs_a_sessionless_daemon_call_as_the_operator() -> Result<()> {
+    // _terminal_termination.py:48-64: a daemon-owned call has no principal, so no session
+    // context makes it the operator.
+    let Some(result) = invoke_with(
+        "terminate_terminal",
+        json!({"reference": TERMINAL}),
+        State::ForeignTerminal,
+        [Answer::Reply(json!({"killed": true, "error": null}))],
+        "",
+        |context| {
+            context.caller = Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Unbound,
+            });
+            context.session_id = None;
+            context.project_id = None;
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(result.response["state"], "exited", "{}", result.response);
+    assert_eq!(result.ops(), ["terminate_terminal"]);
     Ok(())
 }
 
