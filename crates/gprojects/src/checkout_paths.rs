@@ -12,7 +12,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
-use rustix::io::Errno;
+use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
 /// Why a path was not opened.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,9 +31,7 @@ pub(crate) enum PathError {
 #[derive(Debug)]
 pub(crate) struct Target {
     root: OwnedFd,
-    /// The checkout's root, resolved.
-    pub(crate) base: PathBuf,
-    /// The resolved path below `base`. It is empty for the root itself.
+    /// The resolved path below the root. It is empty for the root itself.
     pub(crate) relative: PathBuf,
 }
 
@@ -55,11 +53,12 @@ impl Target {
             Err(Errno::ACCESS) if relative.as_os_str().is_empty() => return Err(PathError::Denied),
             Err(error) => return Err(unreached(error)),
         };
-        Ok(Self {
-            root,
-            base,
-            relative,
-        })
+        Ok(Self { root, relative })
+    }
+
+    /// Another handle on the held root.
+    pub(crate) fn root(&self) -> Result<OwnedFd, PathError> {
+        fcntl_dupfd_cloexec(&self.root, 0).map_err(PathError::Unopened)
     }
 
     /// Opens the directory the path names.

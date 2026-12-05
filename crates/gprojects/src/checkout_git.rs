@@ -3,11 +3,13 @@
 use std::env;
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use futures_util::future::try_join;
+use gobby_core::held_directory;
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
@@ -17,13 +19,13 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// Where Git is looked for after the daemon's own `PATH`.
 const FALLBACK_PATHS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 
-/// Runs `git` with `args` in `root`. The error is [`io::ErrorKind::TimedOut`] when it does not end
-/// in time. Git and its children are killed then, and when the future is dropped.
-pub(crate) async fn run(root: &Path, args: &[&str]) -> io::Result<Output> {
-    let mut child = Command::new("git")
-        // Git changes directory itself, so the daemon need not fork.
-        .arg("-C")
-        .arg(root)
+/// Runs `git` with `args` in the held directory `root`, whatever its name leads to by then. The
+/// error is [`io::ErrorKind::TimedOut`] when it does not end in time. Git and its children are
+/// killed then, and when the future is dropped.
+pub(crate) async fn run(root: &OwnedFd, args: &[&str]) -> io::Result<Output> {
+    let mut command = Command::new("git");
+    held_directory::start_in(command.as_std_mut(), root.try_clone()?);
+    let mut child = command
         .args(args)
         .env("PATH", search_path())
         .stdin(Stdio::null())
@@ -86,7 +88,7 @@ fn search_path() -> OsString {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
 
     use rustix::process::{getpgid, test_kill_process_group};
     use tokio::time::{sleep, timeout};
@@ -114,8 +116,9 @@ mod tests {
                 sleep(POLL).await;
             }
         };
+        let held = File::open(root.path()).unwrap().into();
         let group = tokio::select! {
-            ended = run(root.path(), &args) => panic!("Git ended early: {ended:?}"),
+            ended = run(&held, &args) => panic!("Git ended early: {ended:?}"),
             group = group => group,
         };
         // `select!` dropped the command.
@@ -133,7 +136,8 @@ mod tests {
     async fn a_command_past_its_deadline_times_out() {
         let root = tempfile::tempdir().unwrap();
         let args = ["-c", "alias.hang=!sleep 600", "hang"];
-        let error = run(root.path(), &args).await.unwrap_err();
+        let held = File::open(root.path()).unwrap().into();
+        let error = run(&held, &args).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

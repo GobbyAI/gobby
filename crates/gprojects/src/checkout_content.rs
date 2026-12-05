@@ -63,12 +63,29 @@ fn denied() -> Refused {
 }
 
 async fn tree(root: PathBuf, path: String) -> Result<Value, Refused> {
-    let (directory, base, relative) = blocking(move || {
+    let listing = blocking(move || Listing::hold(&root, &path)).await?;
+    listing.read().await
+}
+
+/// A directory to list and the checkout's root, both held open, so Git reads the checkout that is
+/// listed.
+struct Listing {
+    root: OwnedFd,
+    directory: OwnedFd,
+    /// The directory's path below the root.
+    relative: PathBuf,
+}
+
+impl Listing {
+    fn hold(root: &Path, path: &str) -> Result<Self, Refused> {
         let open = |target: Target| {
-            let (base, relative) = (target.base.clone(), target.relative.clone());
-            Ok((target.directory()?, base, relative))
+            Ok(Self {
+                root: target.root()?,
+                relative: target.relative.clone(),
+                directory: target.directory()?,
+            })
         };
-        Target::resolve(&root, &path)
+        Target::resolve(root, path)
             .and_then(open)
             .map_err(|error| match error {
                 PathError::Outside => outside(),
@@ -78,14 +95,16 @@ async fn tree(root: PathBuf, path: String) -> Result<Value, Refused> {
                 }
                 PathError::Unopened(error) => Refused::Internal(error.to_string()),
             })
-    })
-    .await?;
-    let git = git_files(&base).await;
-    blocking(move || list(&directory, &relative, git.as_ref())).await
+    }
+
+    async fn read(self) -> Result<Value, Refused> {
+        let git = git_files(&self.root).await;
+        blocking(move || list(&self.directory, &self.relative, git.as_ref())).await
+    }
 }
 
 /// The files Git tracks or would track, as raw paths below `root`. `None` when Git cannot say.
-async fn git_files(root: &Path) -> Option<HashSet<Vec<u8>>> {
+async fn git_files(root: &OwnedFd) -> Option<HashSet<Vec<u8>>> {
     let (tracked, untracked) = join(
         checkout_git::run(root, &["ls-files", "-z"]),
         checkout_git::run(root, &["ls-files", "--others", "--exclude-standard", "-z"]),
@@ -313,6 +332,34 @@ mod tests {
         assert_eq!(listed, Ok(json!([link])));
         let refused = Refused::detail(StatusCode::FORBIDDEN, "Path traversal not allowed");
         assert_eq!(text(root.path(), "link.md", 10), Err(refused));
+    }
+
+    /// A repository at `root` that holds `a.md` and `b.md` and ignores `ignored`.
+    fn repository(root: &Path, ignored: &str) {
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for (name, content) in [(".gitignore", ignored), ("a.md", ""), ("b.md", "")] {
+            fs::write(root.join(name), content).unwrap();
+        }
+    }
+
+    /// Both checkouts hold the same names, so only Git's answer tells them apart.
+    #[tokio::test]
+    async fn git_reads_the_checkout_that_is_listed() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("checkout");
+        repository(&root, ".gitignore\nb.md\n");
+        let held = Listing::hold(&root, "").unwrap();
+        fs::rename(&root, parent.path().join("retired")).unwrap();
+        repository(&root, ".gitignore\na.md\n");
+        let listed = held.read().await;
+        let local =
+            json!({"name": "a.md", "path": "a.md", "is_dir": false, "size": 0, "extension": ".md"});
+        assert_eq!(listed, Ok(json!([local])));
     }
 
     /// Python raises on the missing target.
