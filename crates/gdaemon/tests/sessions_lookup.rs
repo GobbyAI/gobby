@@ -205,6 +205,16 @@ fn sessions_admission_matches_matrix() {
         let home = current(Some(PROJECT), "lookup-twin");
         let missing = post(&router, CURRENT, Admission::Unauthenticated, &home).await;
         let agent_refusal = post(&router, CURRENT, Admission::Admitted(agent()), &home).await;
+        let Caller::Agent(claims) = agent() else {
+            unreachable!("agent() builds an agent caller")
+        };
+        let renewal = post(
+            &router,
+            CURRENT,
+            Admission::Admitted(Caller::AgentRenewal(claims)),
+            &home,
+        )
+        .await;
         let foreign = post(
             &router,
             CURRENT,
@@ -225,6 +235,12 @@ fn sessions_admission_matches_matrix() {
         );
         assert_recorded_refusal(
             agent_refusal,
+            "sessions_http_admission_post_sessions_find_current_agent_token",
+        );
+        // A renewal bearer authenticates only the runtime handshake; Sessions refuses it as it
+        // refuses the agent token it renews.
+        assert_recorded_refusal(
+            renewal,
             "sessions_http_admission_post_sessions_find_current_agent_token",
         );
         assert_recorded_refusal(
