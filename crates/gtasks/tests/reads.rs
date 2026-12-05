@@ -203,6 +203,30 @@ fn dependency_graph_matches_python() -> Result<()> {
     })
 }
 
+/// Python adds ref, title and task_type to each node after building the tree
+/// (`tasks_dependency_routes.py:60-84`; recorded twin `tasks_http_dependencies_list_truncated`):
+/// an agent reads the answer as JSON text, so the key order is part of it.
+#[test]
+fn an_enriched_tree_keeps_pythons_key_order() -> Result<()> {
+    with_database(async |client| {
+        let direction = DependencyDirection::Blockers;
+        let tree = enriched_dependency_tree(&client, BLOCKED, direction, 1, None).await?;
+        let expected = json!({
+            "id": BLOCKED,
+            "blockers": [{
+                "id": BLOCKER, "_truncated": true, "ref": "#5",
+                "title": "waiting prerequisite", "task_type": "task"
+            }],
+            "ref": "#3",
+            "title": "blocked root",
+            "task_type": "task",
+        });
+        assert_eq!(tree, expected);
+        assert_eq!(tree.to_string(), expected.to_string());
+        Ok(())
+    })
+}
+
 #[test]
 fn a_project_tree_stops_at_another_projects_task() -> Result<()> {
     with_database(async |client| {
