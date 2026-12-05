@@ -29,10 +29,10 @@ use super::cookie::{bearer_token, latin1, py_strip};
 const MACHINE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The credential file's name in the Gobby home (`utils/break_glass.py`).
-const BREAK_GLASS_FILENAME: &str = "break_glass";
+pub(super) const BREAK_GLASS_FILENAME: &str = "break_glass";
 
 /// The header that presents the credential.
-const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
+pub(super) const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
 
 /// Python's code and message for a session selector beside an unbound credential.
 const SESSION_REQUIRES_BOUND_CREDENTIAL: &str = "session_requires_bound_credential";
