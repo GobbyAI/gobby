@@ -1276,6 +1276,7 @@ fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
 /// reply with no effective session, and any other server or tool answer the mismatch.
 #[test]
 fn only_pythons_parent_session_injection_is_accepted() {
+    type Tweak = fn(&mut Value);
     const AGENTS: &str = "gobby-agents";
     const SPAWN: &str = "spawn_agent";
     fn parent(reply: &mut Value) {
@@ -1294,7 +1295,7 @@ fn only_pythons_parent_session_injection_is_accepted() {
     }
     let absent = || json!({"q": 1});
     let given = |value: Value| json!({"q": 1, "parent_session_id": value});
-    let mut cases: Vec<(&str, &str, Value, fn(&mut Value), bool)> = vec![
+    let mut cases: Vec<(&str, &str, Value, Tweak, bool)> = vec![
         (AGENTS, SPAWN, absent(), parent, true),
         (AGENTS, "evaluate_spawn", absent(), parent, true),
     ];
@@ -1319,13 +1320,7 @@ fn only_pythons_parent_session_injection_is_accepted() {
         cases.push((AGENTS, SPAWN, given(truthy), parent, false));
     }
     cases.extend([
-        (
-            AGENTS,
-            SPAWN,
-            absent(),
-            other_parent as fn(&mut Value),
-            false,
-        ),
+        (AGENTS, SPAWN, absent(), other_parent as Tweak, false),
         (AGENTS, SPAWN, absent(), no_session, false),
         (AGENTS, SPAWN, absent(), empty_session, false),
         (AGENTS, "other_tool", absent(), parent, false),
