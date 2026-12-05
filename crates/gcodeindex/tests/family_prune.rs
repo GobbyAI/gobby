@@ -1,15 +1,21 @@
 #[path = "support/fixture.rs"]
 mod support;
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode, header};
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_runtime::active_credentials::ActiveCredentials;
+use gobby_runtime::secrets::SecretStore;
 use serde_json::{Value, json};
 use support::{
     FOREIGN_PROJECT, Fixture, HUB, PROJECT, admitted_get, answer_request, family, runtime,
@@ -19,6 +25,7 @@ const PATH: &str = "/api/code-index/prune";
 const OUTCOME: &str = include_str!("../../../tests/contracts/v3/code_index_prune_ok.json");
 const INVALID_RETENTION: &str =
     include_str!("../../../tests/contracts/v3/code_index_prune_invalid_retention.json");
+const QDRANT_KEY: &str = "databases.qdrant.api_key";
 
 async fn post(router: &mut Router, body: impl Into<Body>) -> (StatusCode, Value) {
     let mut request = admitted_get(PATH);
@@ -90,6 +97,11 @@ fn content_hashes(fixture: &Fixture, project: &str) -> Vec<String> {
 }
 
 fn publish_prune_config(fixture: &Fixture, key: &str, value: Value) {
+    publish_state(fixture, "active_values", key, value);
+}
+
+/// Sets `state[section][key]` in the fixture's published configuration row.
+fn publish_state(fixture: &Fixture, section: &str, key: &str, value: Value) {
     let mut client =
         connect_readwrite_without_grant(fixture.database().url()).expect("fixture database");
     let token = gobby_core::grant::deployment_token(fixture.home(true));
@@ -97,13 +109,81 @@ fn publish_prune_config(fixture: &Fixture, key: &str, value: Value) {
         client
             .execute(
                 "UPDATE config_active_state
-                 SET state = jsonb_set(state, ARRAY['active_values', $1], $2::text::jsonb)
-                 WHERE deployment_token = $3",
-                &[&key, &value.to_string(), &token],
+                 SET state = jsonb_set(state, ARRAY[$1::text, $2::text], $3::text::jsonb)
+                 WHERE deployment_token = $4",
+                &[&section, &key, &value.to_string(), &token],
             )
             .expect("publish a prune setting"),
         1,
     );
+}
+
+fn fixture_pool(fixture: &Fixture) -> Arc<Pool> {
+    fixture
+        .context(fixture.home(true), Extensions::new())
+        .serve_pool()
+        .expect("fixture pool")
+}
+
+/// The prune routes with the credential resolver the daemon puts in its context.
+fn router_with_credentials(fixture: &Fixture) -> Router {
+    let home = fixture.home(true);
+    let mut extensions = Extensions::new();
+    extensions.insert(ActiveCredentials::new(fixture_pool(fixture), home));
+    family()
+        .router()
+        .with_state(fixture.context(home, extensions))
+}
+
+/// Seals `value` as the daemon does when it publishes the binding of `key`.
+async fn sealed(fixture: &Fixture, key: &str, value: &str) -> Value {
+    let home = fixture.home(true);
+    let token = gobby_core::grant::deployment_token(home);
+    let sealed = SecretStore::new(fixture_pool(fixture), home.to_path_buf())
+        .seal(
+            value.as_bytes(),
+            format!("config-binding:{token}:{key}:fp-1").as_bytes(),
+        )
+        .await
+        .expect("seal a fixture credential");
+    json!({"reference": "$secret:fixture_key", "fingerprint": "fp-1", "sealed": sealed})
+}
+
+/// Answers one Qdrant count request with no points and sends back the `api-key` it carried.
+fn qdrant_key_observer() -> (String, mpsc::Receiver<Option<String>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("isolated Qdrant stub");
+    let url = format!("http://{}", listener.local_addr().expect("stub address"));
+    let (sender, observed) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("Qdrant request");
+        let mut reader = BufReader::new(stream.try_clone().expect("request reader"));
+        let (mut key, mut length) = (None, 0);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("request header");
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(": ") {
+                match name.to_ascii_lowercase().as_str() {
+                    "api-key" => key = Some(value.to_owned()),
+                    "content-length" => length = value.parse().expect("content length"),
+                    _ => {}
+                }
+            }
+        }
+        std::io::copy(&mut reader.take(length), &mut std::io::sink()).expect("request body");
+        let body = json!({"result": {"count": 0}}).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("answer the count request");
+        let _ = sender.send(key);
+    });
+    (url, observed)
 }
 
 #[test]
@@ -279,10 +359,34 @@ fn prune_route_preserves_validation_and_failure_bodies() {
 }
 
 #[test]
+fn prune_sends_the_stored_qdrant_key() {
+    let fixture = Fixture::new();
+    let runtime = runtime();
+    let (url, observed) = qdrant_key_observer();
+    publish_prune_config(&fixture, "databases.qdrant.url", json!(url));
+    publish_prune_config(&fixture, QDRANT_KEY, json!("$secret:fixture_key"));
+    let binding = runtime.block_on(sealed(&fixture, QDRANT_KEY, "stored-key"));
+    publish_state(&fixture, "active_bindings", QDRANT_KEY, binding);
+
+    let mut router = router_with_credentials(&fixture);
+    assert_eq!(
+        runtime.block_on(post(&mut router, "null")),
+        recorded_response(OUTCOME),
+    );
+    assert_eq!(
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("one Qdrant count request"),
+        Some("stored-key".to_owned()),
+    );
+}
+
+#[test]
 fn prune_refuses_unresolved_qdrant_key_before_connecting() {
     let fixture = Fixture::new();
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .expect("isolated Qdrant connection observer");
+    let runtime = runtime();
+    let listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("isolated Qdrant connection observer");
     listener
         .set_nonblocking(true)
         .expect("nonblocking observer");
@@ -294,22 +398,44 @@ fn prune_refuses_unresolved_qdrant_key_before_connecting() {
     );
     publish_prune_config(
         &fixture,
-        "databases.qdrant.api_key",
+        QDRANT_KEY,
         json!("$secret:unresolved_fixture_key"),
     );
+    let unavailable = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": "Code index pruner not available"}),
+    );
+    let assert_no_connection = |case: &str| {
+        let error = listener
+            .accept()
+            .expect_err("prune must not connect without its configured key");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{case}");
+    };
 
     let mut router = fixture.router(true);
-    assert_eq!(
-        runtime().block_on(post(&mut router, "null")),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"detail": "Code index pruner not available"}),
-        ),
-    );
-    let error = listener
-        .accept()
-        .expect_err("prune must not connect without its configured key");
-    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(runtime.block_on(post(&mut router, "null")), unavailable);
+    assert_no_connection("no credential resolver");
+
+    let unsealed = json!({
+        "reference": "$secret:unresolved_fixture_key", "fingerprint": "fp-1", "sealed": null,
+    });
+    let foreign = runtime.block_on(sealed(&fixture, "databases.falkordb.password", "other"));
+    for (case, binding) in [
+        ("no binding", None),
+        ("no sealed value", Some(unsealed)),
+        ("a value sealed for another key", Some(foreign)),
+    ] {
+        if let Some(binding) = binding {
+            publish_state(&fixture, "active_bindings", QDRANT_KEY, binding);
+        }
+        let mut router = router_with_credentials(&fixture);
+        assert_eq!(
+            runtime.block_on(post(&mut router, "null")),
+            unavailable,
+            "{case}"
+        );
+        assert_no_connection(case);
+    }
     let mut conn =
         connect_readwrite_without_grant(fixture.database().url()).expect("fixture database");
     assert!(conn.query_opt(
