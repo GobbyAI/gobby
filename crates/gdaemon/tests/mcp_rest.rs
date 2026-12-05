@@ -1231,13 +1231,14 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
             [Some(ToolCaller::Session {
                 session_id: AGENT_SESSION.into(),
                 user_id: None,
+                project_id: CALLER_PROJECT.into(),
             })],
         );
     });
 }
 
 #[test]
-fn a_rest_native_handler_sees_the_session_from_owned_agent_tokens() {
+fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
     const RUN: &str = "4b000000-0000-4000-8000-000000000001";
     const EXECUTION: &str = "4b000000-0000-4000-8000-000000000002";
     let hub = Hub::start();
@@ -1287,10 +1288,14 @@ fn a_rest_native_handler_sees_the_session_from_owned_agent_tokens() {
                 Some(ToolCaller::Agent {
                     session_id: AGENT_SESSION.into(),
                     user_id: None,
+                    agent_run_id: Some(RUN.into()),
+                    project_id: CALLER_PROJECT.into(),
                 }),
                 Some(ToolCaller::Agent {
                     session_id: AGENT_SESSION.into(),
                     user_id: None,
+                    agent_run_id: None,
+                    project_id: CALLER_PROJECT.into(),
                 }),
             ],
         );
