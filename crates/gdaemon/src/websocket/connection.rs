@@ -37,15 +37,27 @@ pub(super) struct ConnectionRuntime {
     stopping: tokio::sync::Mutex<()>,
 }
 
+/// One socket's place in the count [`ConnectionRuntime::shutdown`] waits on. It carries no
+/// caller and runs no hook.
+pub(super) struct Enrollment(Arc<ConnectionRuntime>);
+
+impl Drop for Enrollment {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|state| state.connections -= 1);
+    }
+}
+
 impl ConnectionRuntime {
-    fn enroll(&self) -> bool {
-        self.state.send_if_modified(|state| {
+    /// Counts a socket until the returned enrollment drops; None once shutdown has begun.
+    pub(super) fn enroll(self: &Arc<Self>) -> Option<Enrollment> {
+        let enrolled = self.state.send_if_modified(|state| {
             if state.phase != Phase::Running {
                 return false;
             }
             state.connections += 1;
             true
-        })
+        });
+        enrolled.then(|| Enrollment(Arc::clone(self)))
     }
 
     pub(super) fn scheduler(&self) -> Scheduler {
@@ -92,6 +104,8 @@ pub(super) struct Connection {
     registration: Registration,
     context: Arc<WsConnection>,
     lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
+    /// Dropped after [`Drop::drop`] has disconnected the registration.
+    _enrollment: Enrollment,
 }
 
 impl Connection {
@@ -102,10 +116,10 @@ impl Connection {
         caller: Caller,
         lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
     ) -> Option<Self> {
-        if !runtime.enroll() {
+        let Some(enrollment) = runtime.enroll() else {
             broker.disconnect(&registration);
             return None;
-        }
+        };
         let context = Arc::new(WsConnection {
             id: WsConnectionId::new(registration.id().get()),
             caller,
@@ -117,6 +131,7 @@ impl Connection {
             registration,
             context,
             lifecycle,
+            _enrollment: enrollment,
         })
     }
 
@@ -239,8 +254,5 @@ impl Welcome<'_> {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.broker.disconnect(&self.registration);
-        self.runtime
-            .state
-            .send_modify(|state| state.connections -= 1);
     }
 }

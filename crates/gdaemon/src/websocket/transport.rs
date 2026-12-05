@@ -18,7 +18,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::header::COOKIE;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
-use futures_util::future::Fuse;
+use futures_util::future::{Fuse, FusedFuture};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, StreamExt};
 use gobby_terminals::write_api::TokenSlot;
@@ -38,7 +38,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use gobby_core::admission::Caller;
 
 use super::broker::{Batch, BroadcastBroker, ConnectionId, MAX_QUEUED_BYTES, Registration};
-use super::connection::{Connection, ConnectionRuntime};
+use super::connection::{Connection, ConnectionRuntime, Enrollment};
 use super::dispatch;
 use super::registry::WsRegistry;
 use super::subscriptions::EntryMode;
@@ -219,6 +219,14 @@ struct Admitted {
 struct Native {
     registry: Option<Arc<WsRegistry>>,
     caller: Option<Caller>,
+}
+
+/// An admitted bridge, counted until shutdown may stop waiting for it.
+enum Socket {
+    /// An agreed caller with Native claims: its connection runs the lifecycle hooks.
+    Verified(Arc<WsRegistry>, Connection),
+    /// No agreed caller: counted for its closes alone, with no hook.
+    Raw(Enrollment),
 }
 
 /// One registered connection's two sides and the signals that end it.
@@ -470,9 +478,9 @@ impl NativeWs {
         self.inner.connections.begin_shutdown();
     }
 
-    /// Stops admission, closes every public connection with 1001, and waits for the disconnect
-    /// hooks and then the durable work. The next call finishes one that was cut, but a cut
-    /// during the durable drain aborts the work left.
+    /// Stops admission, closes every public connection with 1001, and waits for each socket's
+    /// closes and disconnect hooks and then the durable work. The next call finishes one that
+    /// was cut, but a cut during the durable drain aborts the work left.
     pub async fn shutdown(&self) {
         self.begin_shutdown();
         self.inner
@@ -787,7 +795,7 @@ impl NativeWs {
         let (done_tx, done) = oneshot::channel();
         let (stop_tx, stop) = oneshot::channel();
         let Native { registry, caller } = native;
-        let (registration, connection) = {
+        let (registration, socket) = {
             let mut state = self.lock_state();
             let closing = state.shutting_down;
             match state
@@ -812,17 +820,25 @@ impl NativeWs {
                             stop: stop_tx,
                         },
                     );
-                    let connection = match (&registry, caller) {
+                    let socket = match (&registry, caller) {
                         (Some(registry), Some(caller)) => Connection::new(
                             Arc::clone(&self.inner.connections),
                             self.inner.broker.clone(),
                             registration.clone(),
                             caller,
                             registry.lifecycle().to_vec(),
-                        ),
-                        _ => None,
+                        )
+                        .map(|connection| Socket::Verified(Arc::clone(registry), connection)),
+                        _ => self.inner.connections.enroll().map(Socket::Raw),
                     };
-                    (registration, connection)
+                    // Shutdown flips the runtime only after `shutting_down`, which this lock
+                    // has ruled out, so a refusal here is a broken invariant: fail closed.
+                    let Some(socket) = socket else {
+                        binding.legs.remove(&id);
+                        self.inner.broker.disconnect(&registration);
+                        return;
+                    };
+                    (registration, socket)
                 }
                 None => {
                     let frame = if closing {
@@ -845,14 +861,20 @@ impl NativeWs {
             stop,
             done: done.fuse(),
         };
-        match (registry, connection) {
-            (Some(registry), Some(connection)) => {
+        match socket {
+            Socket::Verified(registry, connection) => {
                 self.clone()
                     .serve_verified(relay, registry, connection)
                     .await;
             }
-            (registry, _) => {
+            Socket::Raw(enrollment) => {
                 self.serve_raw(&mut relay, registry).await;
+                // The private close went out in the relay; the public one settles here, and
+                // only then does shutdown stop waiting for this socket.
+                if !relay.done.is_terminated() {
+                    let _ = (&mut relay.done).await;
+                }
+                drop(enrollment);
             }
         }
         self.release(&captured.generation, id);

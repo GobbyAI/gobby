@@ -7,7 +7,7 @@ mod host_process_fixture;
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::BackendSupervisor;
-use crate::lifecycle::stop::budget::{T4_SERVICES, TEARDOWN_END, by_end};
+use crate::lifecycle::stop::budget::{T4_SERVICES, by_end};
 use crate::websocket::transport::NativeWs;
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::HubDatabaseBootstrap;
@@ -194,9 +194,7 @@ pub(crate) async fn end_services(
         let Some(native_ws) = native_ws else {
             return end;
         };
-        let cut = supervisor
-            .teardown_end(TEARDOWN_END)
-            .map(|end| end - T4_SERVICES);
+        let cut = supervisor.stop_control().socket_cut();
         if by_end(cut, native_ws.shutdown()).await.is_none() {
             tracing::warn!(
                 target: "gobby.daemon",

@@ -19,6 +19,7 @@ use super::{ListenerShared, PublicListener, serve_with_runtime};
 use crate::family_start::ProcessFamilies;
 use crate::front_door::auth::AuthState;
 use crate::lifecycle::backend::BackendSupervisor;
+use crate::lifecycle::stop::budget::by_end;
 use crate::state::RuntimeState;
 
 /// What the runtime owner task runs.
@@ -59,6 +60,7 @@ pub(super) async fn serve_owned(
         home,
         started,
     } = owner;
+    let stop_control = supervisor.stop_control();
     let (stop, shutdown) = watch::channel(false);
     let runtime = Some(Arc::clone(&state));
     let native_ws = doors.shared.native_ws.clone();
@@ -112,9 +114,18 @@ pub(super) async fn serve_owned(
         Some(finished) => finished,
         None => lifecycle.await,
     };
-    // An owner that held no services, failed or ran out of time leaves the sockets to this call.
-    if let Some(native_ws) = &native_ws {
-        native_ws.shutdown().await;
+    // An owner that held no services, failed or ran out of time leaves the sockets to this call,
+    // under the owner's own cut. Past it, its one poll retires what is left and waits on no
+    // hook or drain; the runtime's end takes what still runs.
+    if let Some(native_ws) = &native_ws
+        && by_end(stop_control.socket_cut(), native_ws.shutdown())
+            .await
+            .is_none()
+    {
+        tracing::warn!(
+            target: "gobby.daemon",
+            "the WebSocket shutdown exceeded its teardown allocation"
+        );
     }
     finished.context("runtime owner task failed")??;
     // A signal during the teardown counts too.

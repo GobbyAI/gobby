@@ -1425,10 +1425,13 @@ async fn shutdown_returns_after_a_raw_bridged_socket_closes_both_sides() {
     leg.welcome(&mut public).await;
 
     stop_tx.send(()).expect("the daemon waits for its stop");
-    within("the daemon ends", tokio::task::spawn_blocking(move || daemon.join()))
-        .await
-        .expect("join task")
-        .expect("the daemon thread ends cleanly");
+    within(
+        "the daemon ends",
+        tokio::task::spawn_blocking(move || daemon.join()),
+    )
+    .await
+    .expect("join task")
+    .expect("the daemon thread ends cleanly");
     assert_eq!(
         public.close("the public close").await,
         (1001, "Server shutting down".to_owned())
