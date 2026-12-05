@@ -2,13 +2,15 @@
 //! vLLM catalog lookup in `gobby.agents.local_model`.
 
 use std::error::Error;
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{AUTHORIZATION, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
-use reqwest::{RequestBuilder, StatusCode, Url};
+use reqwest::{Certificate, ClientBuilder, RequestBuilder, StatusCode, Url};
 use serde_json::{Value, json};
 
 use super::{
@@ -144,7 +146,7 @@ impl<'a> Adapter<'a> {
         let reply = self
             .generate(VISION_PROMPT, "You are a vision assistant.", Some(&image))
             .await?;
-        image.check_reply("Chat-completions", &reply)
+        image.check_reply("Chat-completions", &reply, self.endpoint.api_key.as_deref())
     }
 
     /// Returns the model's words. The SDK's format has no blank answer.
@@ -249,12 +251,65 @@ fn client(
     read: Duration,
     redirects: Policy,
 ) -> Result<reqwest::Client, Failure> {
-    reqwest::Client::builder()
+    trusted(reqwest::Client::builder())?
         .connect_timeout(connect)
         .read_timeout(read)
         .redirect(redirects)
         .build()
         .map_err(transport_text)
+}
+
+/// Trusts what Python's HTTP library trusts: the certificates in `SSL_CERT_FILE` when it is
+/// set, else those in `SSL_CERT_DIR`, else the bundled roots. Both are read from this
+/// process's environment, as the proxy is. OpenSSL finds a directory's certificates by their
+/// subject hash, so only files named like one (`1a2b3c4d.0`) are read there.
+fn trusted(builder: ClientBuilder) -> Result<ClientBuilder, Failure> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let pems: Vec<(PathBuf, Vec<u8>)> = if let Some(file) = set("SSL_CERT_FILE") {
+        let file = PathBuf::from(file);
+        let pem = std::fs::read(&file)
+            .map_err(|error| format!("Cannot read SSL_CERT_FILE {}: {error}", file.display()))?;
+        vec![(file, pem)]
+    } else if let Some(directory) = set("SSL_CERT_DIR") {
+        // A directory that cannot be listed holds no certificate for OpenSSL either.
+        std::fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(hash_named)
+            })
+            .filter_map(|path| std::fs::read(&path).ok().map(|pem| (path, pem)))
+            .collect()
+    } else {
+        return Ok(builder);
+    };
+    let mut builder = builder.tls_built_in_root_certs(false);
+    for (path, pem) in pems {
+        let certificates = Certificate::from_pem_bundle(&pem).map_err(|error| {
+            format!("Cannot load certificates from {}: {error}", path.display())
+        })?;
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    Ok(builder)
+}
+
+/// Whether `name` is a subject hash with a sequence number, as `c_rehash` names files.
+fn hash_named(name: &str) -> bool {
+    let Some((hash, number)) = name.split_once('.') else {
+        return false;
+    };
+    hash.len() == 8
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Adds the endpoint's key, and no header for a keyless endpoint.
@@ -482,7 +537,13 @@ async fn served_model(endpoint: &ProbeEndpoint) -> Result<String, Failure> {
         served.join(", ")
     };
     if requested == "auto" {
+        let key = endpoint.api_key.as_deref().filter(|key| !key.is_empty());
         return match served.as_slice() {
+            // It would be shown as the probed model, where no redaction reaches. Python
+            // activates it.
+            [only] if key.is_some_and(|key| only.contains(key)) => Err(
+                "model: auto found one served vLLM model, and its id holds the API key".to_owned(),
+            ),
             [only] => Ok(only.clone()),
             _ => Err(format!(
                 "model: auto requires exactly one served vLLM model; found {}: {listed}",

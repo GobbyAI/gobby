@@ -11,12 +11,13 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use regex::Regex;
+use tokio::task::JoinHandle;
 
 use crate::json::Json;
 use crate::pystr;
@@ -120,28 +121,65 @@ pub async fn probe(
     } else {
         "Chat-completions"
     };
-    let chain = chain(host, endpoint, transport);
+    let cleanup = Cleanup::default();
+    let chain = chain(host, endpoint, transport, &cleanup);
     // A limit that no `Duration` holds never expires in Python either.
     let Ok(limit) = Duration::try_from_secs_f64(timeout_seconds) else {
         return chain.await;
     };
-    tokio::time::timeout(limit, chain)
-        .await
-        .unwrap_or_else(|_| {
-            Err(ProbeError(format!(
-                "{transport} endpoint activation timed out after {} seconds",
-                pystr::format_g(timeout_seconds)
-            )))
-        })
+    // The expired chain is dropped here, which starts ending its processes.
+    let result = tokio::time::timeout(limit, chain).await;
+    let Ok(result) = result else {
+        // Python's chain stops its processes before its timeout reaches the caller.
+        cleanup.finish().await;
+        return Err(ProbeError(format!(
+            "{transport} endpoint activation timed out after {} seconds",
+            pystr::format_g(timeout_seconds)
+        )));
+    };
+    result
+}
+
+/// The endings of the Codex processes that a dropped probe left, which a chain's deadline
+/// waits for.
+#[derive(Clone, Default)]
+struct Cleanup(Arc<Mutex<Vec<JoinHandle<()>>>>);
+
+impl Cleanup {
+    fn register(&self, ending: JoinHandle<()>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ending);
+    }
+
+    /// Waits for every ending, including the ones that an ending registers.
+    async fn finish(&self) {
+        loop {
+            let endings =
+                std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+            if endings.is_empty() {
+                return;
+            }
+            for ending in endings {
+                // An ending only fails with the runtime, which then kills its process.
+                let _ = ending.await;
+            }
+        }
+    }
 }
 
 async fn chain(
     host: &Host,
     endpoint: &ProbeEndpoint,
     transport: &'static str,
+    cleanup: &Cleanup,
 ) -> Result<ProbeOutcome, ProbeError> {
-    let client = Client::open(host, endpoint).await.map_err(ProbeError)?;
     let key = endpoint.api_key.as_deref().unwrap_or_default();
+    // A vLLM catalog's ids reach these errors; Python shows them unredacted.
+    let client = Client::open(host, endpoint, cleanup)
+        .await
+        .map_err(|failure| ProbeError(redact(&failure, key)))?;
 
     retry(host, || client.text())
         .await
@@ -185,9 +223,13 @@ enum Client<'a> {
 }
 
 impl<'a> Client<'a> {
-    async fn open(host: &'a Host, endpoint: &'a ProbeEndpoint) -> Result<Self, Failure> {
+    async fn open(
+        host: &'a Host,
+        endpoint: &'a ProbeEndpoint,
+        cleanup: &Cleanup,
+    ) -> Result<Self, Failure> {
         Ok(if endpoint.wire_api == "responses" {
-            Self::Codex(codex::Codex::new(host, endpoint)?)
+            Self::Codex(codex::Codex::new(host, endpoint, cleanup.clone())?)
         } else {
             Self::Chat(chat::Adapter::open(endpoint).await?)
         })
@@ -292,9 +334,12 @@ impl ProbeImage {
         Ok(Self { color, png })
     }
 
-    /// Refuses a reply that does not name this image's color, and only that one.
-    fn check_reply(&self, transport: &str, reply: &str) -> Result<(), Failure> {
-        let quoted = pystr::strip(reply);
+    /// Refuses a reply that does not name this image's color, and only that one. The quote
+    /// hides `key` before it is cut, so no part of the key survives the cut (Python cuts
+    /// first).
+    fn check_reply(&self, transport: &str, reply: &str, key: Option<&str>) -> Result<(), Failure> {
+        let redacted = redact(reply, key.unwrap_or_default());
+        let quoted = pystr::strip(&redacted);
         if quoted.is_empty() {
             return Err(format!("{transport} vision probe returned no text"));
         }

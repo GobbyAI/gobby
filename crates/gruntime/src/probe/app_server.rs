@@ -104,7 +104,7 @@ pub(super) async fn probe_vision(codex: &Codex<'_>) -> Result<(), Failure> {
     }
     .await;
     server.stop().await;
-    image.check_reply("Responses", result?.text())
+    image.check_reply("Responses", result?.text(), Some(codex.key()))
 }
 
 /// The id of the thread in an answer. With `provider`, the thread's provider must be that
@@ -300,7 +300,7 @@ impl AppServer {
         };
         let mut server = Self {
             connection: Connection::new(
-                OwnedChild::single(child, STOP_GRACE),
+                OwnedChild::single(child, STOP_GRACE, codex.cleanup().clone()),
                 stdin,
                 stdout,
                 stderr,
@@ -308,7 +308,7 @@ impl AppServer {
             running: None,
         };
         if let Err(failure) = server.initialize().await {
-            let detail = match server.connection.stderr_text().await {
+            let detail = match server.connection.stderr_text(codex.key()).await {
                 Some(stderr) => format!("{failure}; stderr: {stderr}"),
                 None => failure,
             };
@@ -408,7 +408,8 @@ impl Drop for AppServer {
             return;
         };
         let mut connection = self.connection.hand_over();
-        runtime.spawn(async move {
+        let cleanup = connection.child.cleanup().clone();
+        cleanup.register(runtime.spawn(async move {
             let params = object([("threadId", thread), ("turnId", turn)]);
             let interrupt = connection.call("turn/interrupt", params);
             if !matches!(
@@ -421,7 +422,7 @@ impl Drop for AppServer {
                 );
             }
             connection.close().await;
-        });
+        }));
     }
 }
 
@@ -591,11 +592,12 @@ impl Connection {
         })
     }
 
-    /// The end of what the process wrote to stderr.
-    async fn stderr_text(&self) -> Option<String> {
+    /// The end of what the process wrote to stderr, with `key` masked before the cut so
+    /// no part of it survives.
+    async fn stderr_text(&self, key: &str) -> Option<String> {
         let mut reader = self.readers.stderr.lock().await;
         let _ = tokio::time::timeout(STDERR_GRACE, &mut *reader).await;
-        let text = String::from_utf8_lossy(&locked(&self.stderr)).into_owned();
+        let text = redact(&String::from_utf8_lossy(&locked(&self.stderr)), key);
         let text = pystr::strip(&text);
         let extra = text.chars().count().saturating_sub(STDERR_CHARACTERS);
         match extra {

@@ -17,7 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::{Failure, Host, ProbeEndpoint, TEXT_PROMPT, TEXT_TOKEN, string};
+use super::{Cleanup, Failure, Host, ProbeEndpoint, TEXT_PROMPT, TEXT_TOKEN, string};
 use crate::classifier::shlex;
 use crate::json::{self, Json};
 use crate::pystr;
@@ -73,15 +73,26 @@ pub(super) struct Codex<'a> {
     host: &'a Host,
     endpoint: &'a ProbeEndpoint,
     key: &'a str,
+    cleanup: Cleanup,
 }
 
 impl<'a> Codex<'a> {
-    pub(super) fn new(host: &'a Host, endpoint: &'a ProbeEndpoint) -> Result<Self, Failure> {
+    pub(super) fn new(
+        host: &'a Host,
+        endpoint: &'a ProbeEndpoint,
+        cleanup: Cleanup,
+    ) -> Result<Self, Failure> {
         Ok(Self {
             host,
             endpoint,
             key: api_key(endpoint)?,
+            cleanup,
         })
+    }
+
+    /// Where dropped Codex processes leave their endings for `probe()` to await.
+    pub(super) fn cleanup(&self) -> &Cleanup {
+        &self.cleanup
     }
 
     pub(super) fn endpoint(&self) -> &ProbeEndpoint {
@@ -237,7 +248,7 @@ impl<'a> Codex<'a> {
             .kill_on_drop(true)
             .spawn()
             .map_err(io_text)?;
-        let mut child = OwnedChild::group(child);
+        let mut child = OwnedChild::group(child, self.cleanup.clone());
         let Ok(status) = tokio::time::timeout(EXEC_TIMEOUT, child.wait()).await else {
             child.stop().await;
             let command = std::iter::once(program.to_string_lossy().into_owned()).chain(arguments);
@@ -289,24 +300,27 @@ pub(super) struct OwnedChild {
     child: Option<Child>,
     group: bool,
     grace: Duration,
+    cleanup: Cleanup,
 }
 
 impl OwnedChild {
     /// The leader of a process group, all of which is ended.
-    fn group(child: Child) -> Self {
+    fn group(child: Child, cleanup: Cleanup) -> Self {
         Self {
             child: Some(child),
             group: true,
             grace: EXEC_GRACE,
+            cleanup,
         }
     }
 
     /// A child that gets `grace` to exit after `SIGTERM`.
-    pub(super) fn single(child: Child, grace: Duration) -> Self {
+    pub(super) fn single(child: Child, grace: Duration, cleanup: Cleanup) -> Self {
         Self {
             child: Some(child),
             group: false,
             grace,
+            cleanup,
         }
     }
 
@@ -314,8 +328,14 @@ impl OwnedChild {
     pub(super) fn hand_over(&mut self) -> Self {
         Self {
             child: self.child.take(),
-            ..*self
+            group: self.group,
+            grace: self.grace,
+            cleanup: self.cleanup.clone(),
         }
+    }
+
+    pub(super) fn cleanup(&self) -> &Cleanup {
+        &self.cleanup
     }
 
     pub(super) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
@@ -349,7 +369,10 @@ impl OwnedChild {
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        self.end();
+        // probe() awaits the ending when its deadline drops the chain.
+        if let Some(ending) = self.end() {
+            self.cleanup.register(ending);
+        }
     }
 }
 
