@@ -32,7 +32,7 @@ struct TerminalService<C> {
     effects: TerminalToolEffects<C>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CaptureArgs {
     session_id: String,
@@ -44,7 +44,7 @@ fn capture_lines() -> i64 {
     50
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendKeysArgs {
     session_id: String,
@@ -59,16 +59,82 @@ fn literal_default() -> bool {
     true
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendWakeArgs {
     session_id: String,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TerminateArgs {
     reference: String,
+}
+
+// Preserve the schemas served by the Python tool registry. Serde checks unknown
+// fields when the call is dispatched, matching the Python argument validator.
+impl JsonSchema for CaptureArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "CaptureArgs".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "lines": {"type": "integer", "default": capture_lines()},
+            },
+            "required": ["session_id"],
+        })
+    }
+}
+
+impl JsonSchema for SendKeysArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SendKeysArgs".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "keys": {"type": "string"},
+                "literal": {"type": "boolean", "default": literal_default()},
+                "idempotency_key": {"type": "string"},
+            },
+            "required": ["session_id", "keys"],
+        })
+    }
+}
+
+impl JsonSchema for SendWakeArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SendWakeArgs".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"],
+        })
+    }
+}
+
+impl JsonSchema for TerminateArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "TerminateArgs".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {"reference": {"type": "string"}},
+            "required": ["reference"],
+        })
+    }
 }
 
 impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
@@ -83,7 +149,10 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
             vec![
                 ToolDefinition::new(
                     "capture_output",
-                    "Capture recent terminal output",
+                    "Take a one-shot diagnostic snapshot of the last N lines of a session's \
+                     terminal output. Useful for inspecting permission dialogs, trust prompts, \
+                     or other state not visible through hooks. For terminal-pattern waits, use \
+                     gobby-agents:wait_for_output instead of repeated capture_output calls.",
                     move |_, args| {
                         let service = Arc::clone(&capture);
                         async move { Ok(service.capture_output(args).await) }
@@ -92,7 +161,16 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                 .read_only(true),
                 ToolDefinition::new(
                     "send_keys",
-                    "Send keys to a session's terminal",
+                    "Send keystrokes to a session's terminal. This is for terminal control; use \
+                     `gobby-agents:send_message` for direct cross-session agent communication. \
+                     Autonomous agent-run sessions cannot use this tool. Targets must be the caller, \
+                     in the same project, or in the same agent tree. Use literal=true (default) to \
+                     paste text — one or more trailing \\n characters produce exactly one Enter after \
+                     the literal paste settles. Use literal=false for native key names \
+                     (for example ctrl_u); unsupported names \
+                     fail on managed panes instead of becoming text. An optional \
+                     idempotency_key is 1 to 128 characters from \
+                     [A-Za-z0-9._:-]; retries preserve indeterminate outcomes without redispatch.",
                     move |ctx, args| {
                         let service = Arc::clone(&keys);
                         async move { Ok(service.send_keys(&ctx, args, false).await) }
@@ -100,7 +178,12 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                 ),
                 ToolDefinition::new(
                     "send_wake",
-                    "Wake a session's idle composer",
+                    "Wake a session whose agent is stuck at its prompt by typing one fixed line into \
+                     its terminal: `continue: check your queued Gobby messages and proceed`, then Enter. \
+                     Takes only session_id; no text can be \
+                     supplied. The target must admit the caller under its message_sender_capabilities, \
+                     the same admission gobby-agents:send_message applies, and its terminal must show an \
+                     idle agent composer. Use gobby-agents:send_message for any other message.",
                     move |ctx, args: SendWakeArgs| {
                         let service = Arc::clone(&wake);
                         async move {
@@ -117,7 +200,9 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                 ),
                 ToolDefinition::new(
                     "terminate_terminal",
-                    "Terminate a managed terminal",
+                    "Explicitly terminate a daemon-tracked terminal by terminal id or root-session \
+                     reference. Closing a pane, tab, or workspace also kills its terminals, \
+                     including adopted terminals. Quitting gclient leaves terminals running.",
                     move |ctx, args| {
                         let service = Arc::clone(&terminate);
                         async move { Ok(service.terminate_terminal(&ctx, args).await) }

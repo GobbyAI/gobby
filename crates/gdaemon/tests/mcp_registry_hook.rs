@@ -71,6 +71,32 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
             .map(|tool| tool.name())
             .eq(terminal_tools)
     );
+
+    let recorded_schemas = [
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_capture_output.json"),
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_send_keys.json"),
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_send_wake.json"),
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_terminate_terminal.json"),
+    ];
+    for (name, recording) in terminal_tools.into_iter().zip(recorded_schemas) {
+        let recording: Value = serde_json::from_str(recording).expect("terminal schema recording");
+        let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+        let tool = registry
+            .tool("gobby-sessions", name)
+            .expect("terminal tool");
+        assert_eq!(Some(tool.name()), expected["name"].as_str(), "{name} name");
+        assert_eq!(
+            Some(tool.description()),
+            expected["description"].as_str(),
+            "{name} description"
+        );
+        assert_eq!(
+            tool.input_schema(),
+            &expected["inputSchema"],
+            "{name} schema"
+        );
+    }
+
     let table = BackendTable::compiled_default(&registry);
     for tool in terminal_tools {
         assert_eq!(
