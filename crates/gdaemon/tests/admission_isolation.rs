@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -119,6 +119,7 @@ fn stored_object(id: &str) -> Option<(String, Option<String>)> {
     match id {
         "obj-a" => Some(("obj-a".into(), Some(PROJECT.into()))),
         "obj-b" => Some(("obj-b".into(), Some("other-project".into()))),
+        "obj-global" => Some(("obj-global".into(), None)),
         _ => None,
     }
 }
@@ -130,6 +131,7 @@ struct Probe {
     runs: AtomicUsize,
     lookups: AtomicUsize,
     asked: Mutex<Vec<ListScope>>,
+    global_list_row: AtomicBool,
 }
 
 impl Probe {
@@ -179,9 +181,14 @@ impl Probe {
         let rows = scoped_list(&parts, |scope| async move {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             self.asked.lock().expect("asked scopes").push(scope);
+            let global = self
+                .global_list_row
+                .load(Ordering::SeqCst)
+                .then_some("obj-global");
             Ok::<_, Infallible>(
                 ["obj-a", "obj-b"]
                     .into_iter()
+                    .chain(global)
                     .filter_map(stored_object)
                     .collect::<Vec<_>>(),
             )
@@ -662,6 +669,10 @@ async fn an_object_route_serves_a_confined_caller_only_its_own_projects_object()
     // Every admitted caller's object was looked up exactly once.
     assert_eq!(families.scoped_table.probe.lookups(), 5);
     assert_eq!(backend_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        get_from(&native, "/api/scope-table/objects/obj-global", &confined).await,
+        served("obj-global"),
+    );
 }
 
 /// On an `Object` list route a confined caller's lookup is asked for its own project and
@@ -695,6 +706,15 @@ async fn an_object_list_serves_a_confined_caller_only_its_own_projects_rows() {
             ],
             vec![ListScope::Project(PROJECT.to_owned()), ListScope::All],
         )
+    );
+    families
+        .scoped_table
+        .probe
+        .global_list_row
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        get_from(&native, path, &[HOST, ("cookie", cookie.as_str())]).await,
+        served("obj-a,obj-global"),
     );
 }
 
