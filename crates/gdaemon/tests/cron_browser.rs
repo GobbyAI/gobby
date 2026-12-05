@@ -246,6 +246,21 @@ async fn browser_authority_is_route_and_class_bounded() -> Result<()> {
     let door = BrowserDoor::new(&db)?;
     let cookie = door.confined_cookie(db.project);
     let peer = PEER.parse()?;
+    let foreign_job = format!("{JOBS}/{FOREIGN_JOB}");
+    let foreign_runs = format!("{foreign_job}/runs");
+    let reply = door
+        .send(
+            request(Method::GET, &foreign_runs, &cookie).body(Body::empty())?,
+            peer,
+        )
+        .await?;
+    assert_eq!(
+        reply.status,
+        StatusCode::NOT_FOUND,
+        "GET {foreign_runs}: {:?}",
+        reply.bytes
+    );
+
     let reply = door
         .send(
             request(Method::GET, JOBS, &cookie).body(Body::empty())?,
@@ -264,7 +279,6 @@ async fn browser_authority_is_route_and_class_bounded() -> Result<()> {
     assert_eq!(jobs[0]["id"], JOB.to_string());
 
     let job = format!("{JOBS}/{JOB}");
-    let foreign_job = format!("{JOBS}/{FOREIGN_JOB}");
     let toggle = format!("{job}/toggle");
     let run = format!("{job}/run");
     let runs = format!("{job}/runs");
