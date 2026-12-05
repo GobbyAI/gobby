@@ -39,7 +39,7 @@ use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{
-    ChannelError, ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession,
+    ChannelError, ProtocolViolation, RunnerMode, WorkerCallError, WorkerChannel, WorkerSession,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
 use crate::startup::progress::UNNAMED_STEP;
@@ -421,6 +421,8 @@ impl Fixture {
             mode,
             BIND_MS,
         );
+        // These orders run with no periodic registry, which a Rust-mode readiness slot refuses.
+        driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
         Self {
             driver,
             progress,
@@ -2860,6 +2862,8 @@ impl Lifetimes {
             RunMode::Standalone,
             BIND_MS,
         );
+        // As in `Fixture::new`: no periodic registry here either.
+        driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
         Self {
             driver,
             progress,

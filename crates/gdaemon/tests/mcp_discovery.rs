@@ -1442,10 +1442,7 @@ impl gobby_daemon::mcp::intercept::CallerSessions for MetricsSessions {
                 "#8" => None,
                 _ => return None,
             };
-            Some(CallContext {
-                session_id: CALLER_SESSION.into(),
-                project_id,
-            })
+            Some(CallContext::new(CALLER_SESSION, project_id))
         })
     }
 }

@@ -243,6 +243,7 @@ def test_dataclass_string_target_resolves_lazily() -> None:
 def test_op_table_at_this_head() -> None:
     assert isinstance(ops.OPS, MappingProxyType)
     assert set(ops.OPS) == {
+        "mcp_tool_policy",
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
