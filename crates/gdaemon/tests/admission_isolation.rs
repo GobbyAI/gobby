@@ -786,9 +786,10 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
                 continue;
             }
             let paths = match claim.path {
-                PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => {
-                    vec![path]
-                }
+                PathMatch::Exact(path)
+                | PathMatch::Segment(path)
+                | PathMatch::RawPrefix(path)
+                | PathMatch::Template(path) => vec![path],
                 PathMatch::Any => ANY_PATH_PROBES.to_vec(),
             };
             for path in paths {

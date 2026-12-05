@@ -70,6 +70,7 @@ struct Pools {
 pub struct ProxyClient {
     pools: Arc<Pools>,
     form: StartForm,
+    connect: Option<Duration>,
 }
 
 impl ProxyClient {
@@ -77,6 +78,20 @@ impl ProxyClient {
     /// daemon started with a worker has one to dial.
     pub fn forwards(&self) -> bool {
         self.form == StartForm::Worker
+    }
+
+    /// The same client on fresh pools whose every connect is bounded by `timeout`. A
+    /// connect past it is a connect failure, so nothing was sent.
+    pub fn with_connect_timeout(self, timeout: Duration) -> Self {
+        let connect = Some(timeout);
+        ProxyClient {
+            pools: Arc::new(Pools {
+                ungated: pool(None, connect),
+                generation: Mutex::new(None),
+            }),
+            form: self.form,
+            connect,
+        }
     }
 
     /// The pool for a request admitted under `fence`, or `None` when a later generation's
@@ -98,20 +113,19 @@ impl ProxyClient {
             _ => {}
         }
         let generation = fence.generation();
-        let client = pool(Some(fence));
+        let client = pool(Some(fence), self.connect);
         *slot = Some((generation, client.clone()));
         Some(client)
     }
 }
 
-fn pool(fence: Option<LegFence>) -> FencedClient {
+fn pool(fence: Option<LegFence>, connect: Option<Duration>) -> FencedClient {
+    let mut http = HttpConnector::new();
+    http.set_connect_timeout(connect);
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .pool_timer(TokioTimer::new())
-        .build(FencedConnector {
-            http: HttpConnector::new(),
-            fence,
-        })
+        .build(FencedConnector { http, fence })
 }
 
 /// RFC 9110 section 7.6.1 connection-specific fields, removed in both directions.
@@ -137,10 +151,11 @@ pub fn client() -> ProxyClient {
 pub fn client_for(form: StartForm) -> ProxyClient {
     ProxyClient {
         pools: Arc::new(Pools {
-            ungated: pool(None),
+            ungated: pool(None, None),
             generation: Mutex::new(None),
         }),
         form,
+        connect: None,
     }
 }
 

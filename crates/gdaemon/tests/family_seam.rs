@@ -748,7 +748,10 @@ fn no_registered_family_owns_its_route_table_preflights() {
     let mut owning: Vec<(&str, String, &str)> = Vec::new();
     for family in FAMILIES.iter().copied().chain(surfaces()) {
         let claimed = family.route_claims().iter().map(|claim| match claim.path {
-            PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => path,
+            PathMatch::Exact(path)
+            | PathMatch::Segment(path)
+            | PathMatch::RawPrefix(path)
+            | PathMatch::Template(path) => path,
             PathMatch::Any => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {

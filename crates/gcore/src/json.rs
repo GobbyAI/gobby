@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+pub mod indent;
+
 /// A JSON value as Python's `json` module sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
