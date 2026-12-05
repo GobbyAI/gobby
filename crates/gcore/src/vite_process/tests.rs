@@ -1265,10 +1265,12 @@ fn job_kill_takes_tree() {
     let children = || table::children_recursive(pid).unwrap_or_default();
     assert!(wait_until(|| !children().is_empty()), "ping started");
     let tree = children();
+    assert!(!server.tree.is_gone(), "the job still has processes");
     server.tree.kill().expect("the job is killed");
 
     assert!(wait_until(|| {
         let mut pids = tree.iter().chain([&pid]);
         pids.all(|pid| !table::is_alive(*pid))
     }));
+    assert!(wait_until(|| server.tree.is_gone()), "the job is empty");
 }
