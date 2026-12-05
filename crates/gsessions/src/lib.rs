@@ -1,6 +1,7 @@
 //! Session records and the Sessions route family.
 
 mod claim_hold;
+pub mod clear_lineage;
 pub mod events;
 pub mod execution_chain;
 mod family;
@@ -10,6 +11,7 @@ mod handoff_reconcile;
 mod handoff_records;
 pub mod handoff_stage;
 pub mod handoff_state;
+pub mod hook_rows;
 pub mod http;
 pub mod lineage;
 pub mod lookup;

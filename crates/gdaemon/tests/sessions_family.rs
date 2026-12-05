@@ -529,6 +529,47 @@ fn terminal_binding_requires_local_break_glass_and_codex() -> anyhow::Result<()>
 }
 
 #[test]
+fn hook_rows_update_the_daemon_sessions_store() -> anyhow::Result<()> {
+    with_sessions_hub(async |_, pool, _, _| {
+        use gobby_sessions::events::StatusEffects;
+        use gobby_sessions::hook_rows::HookRows;
+        use gobby_sessions::mutate::StatusSink;
+
+        let id: uuid::Uuid = SESSION.parse()?;
+        let project_id: uuid::Uuid = PROJECT.parse()?;
+        let machine_id: uuid::Uuid = MACHINE.parse()?;
+        pool.get().await?.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ($1, 'hook-row-fixture', $2, 'codex', $3, 1, 'active')",
+            &[&id, &machine_id, &project_id],
+        ).await?;
+        let (dispatch, mut received) = mpsc::unbounded_channel::<StatusEffects>();
+        let sink: StatusSink = Arc::new(move |effect| {
+            let _ = dispatch.send(effect);
+        });
+        let rows = HookRows::new(pool, &sink, None);
+        let updated = rows.update_status(id, "idle").await?.expect("hook session");
+        let persisted = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT status, project_id FROM sessions WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        assert_eq!(persisted.try_get::<_, String>(0)?, "idle");
+        assert_eq!(persisted.try_get::<_, uuid::Uuid>(1)?, updated.project_id);
+        let effect = received.try_recv().expect("committed session event");
+        assert_eq!(effect.session_id, id);
+        assert_eq!(effect.project_id, updated.project_id);
+        assert_eq!(effect.event, "session_updated");
+        assert_eq!(effect.transition.expect("status transition").status, "idle");
+        assert!(received.try_recv().is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn registered_handoff_tools_default_to_proxy_before_their_cuts() -> anyhow::Result<()> {
     use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
     use gobby_daemon::mcp::routing::{Backend, BackendTable};
