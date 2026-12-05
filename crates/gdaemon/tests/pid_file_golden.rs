@@ -4,7 +4,7 @@ use gobby_daemon::lifecycle::pid_file::*;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
@@ -146,6 +146,154 @@ fn a_service_reservation_keeps_the_pid_file() -> anyhow::Result<()> {
     drop(daemon);
     assert_eq!(fs::read_to_string(&path)?, std::process::id().to_string());
     assert_eq!(cancel_service_reservation(&path)?, ProbeState::Absent);
+    Ok(())
+}
+
+/// A child held after its fork and before its exec, which therefore holds a copy of every
+/// descriptor this process has open. Writing to the returned pipe lets it exec `true`.
+struct MidSpawnChild {
+    go: std::io::PipeWriter,
+    spawner: std::thread::JoinHandle<std::io::Result<std::process::Child>>,
+}
+
+impl MidSpawnChild {
+    /// Returns once the child has forked: its pre_exec has written the ready byte.
+    fn start() -> anyhow::Result<Self> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let (mut ready_read, ready_write) = std::io::pipe()?;
+        let (go_read, go) = std::io::pipe()?;
+        let spawner = std::thread::spawn(move || {
+            let (ready, go_fd) = (ready_write.as_raw_fd(), go_read.as_raw_fd());
+            let mut command = Command::new("/usr/bin/true");
+            // SAFETY: the closure only calls write and read, both async-signal-safe, on
+            // descriptors this thread keeps open until spawn returns.
+            unsafe {
+                command.pre_exec(move || {
+                    let byte = [1_u8];
+                    libc::write(ready, byte.as_ptr().cast(), 1);
+                    let mut go = [0_u8];
+                    libc::read(go_fd, go.as_mut_ptr().cast(), 1);
+                    Ok(())
+                });
+            }
+            // A failed fork drops ready_write here, so the wait below sees EOF, never a hang.
+            command.spawn()
+        });
+        let mut byte = [0_u8];
+        anyhow::ensure!(ready_read.read(&mut byte)? == 1, "the child never forked");
+        Ok(Self { go, spawner })
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        use std::io::Write;
+        self.go.write_all(&[1])?;
+        let status = self.spawner.join().expect("spawner thread")?.wait()?;
+        anyhow::ensure!(status.success(), "child exited with {status}");
+        Ok(())
+    }
+}
+
+/// Dropping a claim frees the lock even while a child still holds a copy of its description,
+/// so a successor is never refused because this process was starting a child.
+#[test]
+fn dropping_a_claim_frees_the_lock_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let daemon = claim_pid_file(&path, Role::Daemon)?.expect("daemon claim");
+    let child = MidSpawnChild::start()?;
+    drop(daemon);
+    let probed = probe_daemon_lock(&path)?;
+    let successor = claim_pid_file(&path, Role::Maintenance)?;
+    child.finish()?;
+    assert_eq!(probed, ProbeState::Absent);
+    assert!(successor.is_some(), "a successor could not claim");
+    Ok(())
+}
+
+/// The same holds for an explicit release, the path a held claim takes into a service
+/// reservation.
+#[test]
+fn releasing_a_claim_frees_the_lock_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let mut maintenance = claim_pid_file(&path, Role::Maintenance)?.expect("maintenance claim");
+    let child = MidSpawnChild::start()?;
+    maintenance.release();
+    let probed = probe_daemon_lock(&path)?;
+    let successor = claim_pid_file(&path, Role::Daemon)?;
+    child.finish()?;
+    assert_eq!(probed, ProbeState::Absent);
+    assert!(successor.is_some(), "a successor could not claim");
+    Ok(())
+}
+
+/// The drop's ownership read never follows a symlink, even to a file naming this process.
+#[test]
+fn dropping_a_daemon_claim_keeps_a_symlinked_pid_file() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let target = dir.path().join("elsewhere.pid");
+    let daemon = claim_pid_file(&path, Role::Daemon)?.expect("daemon claim");
+    fs::write(&target, std::process::id().to_string())?;
+    fs::remove_file(&path)?;
+    std::os::unix::fs::symlink(&target, &path)?;
+    drop(daemon);
+    assert!(fs::symlink_metadata(&path)?.file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&target)?, std::process::id().to_string());
+    Ok(())
+}
+
+/// The drop never opens a FIFO at the PID path, so it cannot wait for a writer while the
+/// singleton flock is held. A nonblocking write open succeeds only while a reader has the FIFO
+/// open, so success proves the drop is blocked in its read; closing that end releases it.
+#[test]
+fn dropping_a_daemon_claim_never_waits_on_a_fifo_pid_file() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let daemon = claim_pid_file(&path, Role::Daemon)?.expect("daemon claim");
+    fs::remove_file(&path)?;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: c_path is a valid NUL-terminated path for the call's duration.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+    let dropper = std::thread::spawn(move || drop(daemon));
+    let mut reader_was_blocked = false;
+    while !dropper.is_finished() {
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path);
+        if writer.is_ok() {
+            reader_was_blocked = true;
+        }
+        drop(writer);
+        std::thread::yield_now();
+    }
+    dropper.join().expect("drop thread");
+    assert!(
+        !reader_was_blocked,
+        "the drop opened the FIFO and waited for a writer"
+    );
+    assert!(fs::symlink_metadata(&path)?.file_type().is_fifo());
+    Ok(())
+}
+
+/// A PID file larger than a PID record is not read through and is left in place, even when its
+/// text trims to this process's PID.
+#[test]
+fn dropping_a_daemon_claim_keeps_an_oversized_pid_file() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("gobby.pid");
+    let daemon = claim_pid_file(&path, Role::Daemon)?.expect("daemon claim");
+    let oversized = format!("{}{}", std::process::id(), "\n".repeat(1 << 20));
+    fs::write(&path, &oversized)?;
+    drop(daemon);
+    assert_eq!(fs::read_to_string(&path)?, oversized);
     Ok(())
 }
 

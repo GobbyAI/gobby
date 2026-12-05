@@ -6,6 +6,13 @@
 //! Python does, and never removes another owner's lock file. Dropping a held daemon
 //! claim also removes `gobby.pid` while the flock is still held, but only when it
 //! names this process, as Python's exit cleanup does.
+//!
+//! A spawned child holds a copy of every open description until it execs, so closing alone
+//! would leave the flock held by a child this process is still starting. Every lock description
+//! this process opens is therefore a [`LockFile`], which unlocks the description before it
+//! closes. An inherited or validation-only description is never wrapped in that unlocking owner.
+//! A producer handing its description to a child detaches by close alone. An adopted
+//! description becomes an owned claim only after acceptance.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -65,8 +72,33 @@ pub struct ServiceReservation {
     pub boot_id: String,
 }
 
+/// A lock description this process opened itself. Dropping it unlocks the description, then
+/// closes it, so the flock ends here even while a child still holds a copy.
+struct LockFile(File);
+
+impl std::ops::Deref for LockFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // SAFETY: the owned File keeps the descriptor valid for this syscall. Unlocking a
+        // description that holds no lock is a no-op; any error is ignored and the close follows.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 pub struct PidFileClaim {
-    file: Option<File>,
+    file: Option<LockFile>,
     pid_file: PathBuf,
     pub role: Role,
     pub generation: BigInt,
@@ -75,10 +107,10 @@ pub struct PidFileClaim {
 impl PidFileClaim {
     /// Exposed for diagnostics, never for inheritance or ownership transfer.
     pub fn fileno(&self) -> Option<RawFd> {
-        self.file.as_ref().map(AsRawFd::as_raw_fd)
+        self.file.as_ref().map(|file| file.as_raw_fd())
     }
 
-    /// Idempotent. Closing the sole owned descriptor releases the flock.
+    /// Idempotent. Dropping the owned [`LockFile`] unlocks and closes it.
     pub fn release(&mut self) {
         self.file.take();
     }
@@ -111,11 +143,33 @@ impl Drop for PidFileClaim {
     }
 }
 
+/// Longest `gobby.pid` text read as a PID record; anything longer is not this process's record.
+const PID_RECORD_MAX: u64 = 64;
+
+/// Bounded so it can never stall while the flock is held: the leaf must be a regular file before
+/// it is opened (a FIFO is never opened), the open neither follows a symlink nor waits, and at
+/// most one byte past a PID record is read.
 fn names_this_process(pid_file: &Path) -> bool {
-    fs::read_to_string(pid_file)
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-        == Some(std::process::id())
+    let regular = |metadata: fs::Metadata| metadata.is_file() && metadata.len() <= PID_RECORD_MAX;
+    if !fs::symlink_metadata(pid_file).is_ok_and(regular) {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(pid_file)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(regular) {
+        return false;
+    }
+    let mut text = String::new();
+    file.take(PID_RECORD_MAX + 1)
+        .read_to_string(&mut text)
+        .is_ok()
+        && text.len() as u64 <= PID_RECORD_MAX
+        && text.trim().parse::<u32>().ok() == Some(std::process::id())
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -197,7 +251,7 @@ fn boot_time_text(seconds: libc::time_t) -> String {
     String::from_utf8_lossy(&buffer[..count]).into_owned()
 }
 
-fn open_lock(pid_file: &Path) -> io::Result<File> {
+fn open_lock(pid_file: &Path) -> io::Result<LockFile> {
     // std sets CLOEXEC atomically on Unix, including descriptors opened by
     // concurrent threads while another thread launches a process.
     OpenOptions::new()
@@ -207,6 +261,7 @@ fn open_lock(pid_file: &Path) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .open(suffixed(pid_file, ".lock"))
+        .map(LockFile)
 }
 
 fn try_lock(file: &File) -> io::Result<bool> {
@@ -248,7 +303,7 @@ fn acquire_record<T>(
         Ok(value) => Ok(value),
         Err(error) => {
             // Match Python's best-effort truncate without masking the failure
-            // that caused acquisition to unwind. Dropping File releases flock.
+            // that caused acquisition to unwind. Dropping the LockFile releases the flock.
             let _ = file.set_len(0).and_then(|()| file.sync_all());
             Err(error)
         }
@@ -427,7 +482,7 @@ pub fn claim_pid_file(pid_file: &Path, role: Role) -> io::Result<Option<PidFileC
 /// Reads a held lock without requiring write permission on its inode.
 pub fn probe_daemon_lock(pid_file: &Path) -> io::Result<ProbeState> {
     let mut file = match File::open(suffixed(pid_file, ".lock")) {
-        Ok(file) => file,
+        Ok(file) => LockFile(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ProbeState::Absent),
         Err(error) => return Err(error),
     };
