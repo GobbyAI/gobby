@@ -1,10 +1,10 @@
 """Generate proof inputs by comparing live rule YAML with the frozen port audit."""
 
-import argparse
 import json
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 
 from tests.contracts import regex_audit_check as check
@@ -125,10 +125,13 @@ def comparison_rows(
     return patterns
 
 
-def proof_work() -> dict[str, list[dict[str, object]]]:
+def _frozen_rows() -> list[FrozenRegex]:
     fixture = json.loads(FIXTURE.read_text())
-    frozen = [FrozenRegex(**row) for row in fixture["rows"]]
-    return {"patterns": comparison_rows(_live_rows(), frozen, _recorded_inputs())}
+    return [FrozenRegex(**row) for row in fixture["rows"]]
+
+
+def proof_work() -> dict[str, list[dict[str, object]]]:
+    return {"patterns": comparison_rows(_live_rows(), _frozen_rows(), _recorded_inputs())}
 
 
 def _disposition(verdict: str, reason: str | None, pattern: str) -> str:
@@ -145,39 +148,57 @@ def _disposition(verdict: str, reason: str | None, pattern: str) -> str:
     raise ValueError(f"unresolved P0 regex disposition: {verdict!r}, {reason!r}")
 
 
-def freeze_originals(base: str) -> dict[str, object]:
-    report = json.loads((REPO / "docs/port/regex-audit.json").read_text())
-    rows = [
-        FrozenRegex(
-            row["source"],
-            row["location"],
-            row["pattern"],
-            row["consumer"],
-            _disposition(row["verdict"], row["reason"], row["pattern"]),
-        )
-        for row in report["rows"]
-        if row["source"].startswith(ROOT_PREFIXES)
+def frozen_inventory_issues() -> list[str]:
+    """Verify recorded P0 dispositions and match each occurrence to live YAML."""
+    from tests.contracts.regex_audit_record import live_domain
+
+    frozen = _frozen_rows()
+    live = _live_rows()
+    baseline_sites = [
+        tool.FoundRegex(row.source, row.location, row.pattern, row.consumer, "fixture")
+        for row in frozen
     ]
-    live_texts = [(_key(row), row.pattern) for row in _live_rows()]
-    if sorted((_key(row), row.pattern) for row in rows) != sorted(live_texts):
-        raise ValueError("refresh the P0 regex audit from the baseline checkout first")
-    audited = {(_key(row), row.pattern): row for row in rows}
-    return {
-        "base_sha": base,
-        "generated_by": (
-            "uv run --no-sync python -m tests.contracts.prepared_regex_work "
-            f"--freeze-base {base} > docs/port/regex-prepared-baseline.json"
-        ),
-        "lifetime": "Port scaffolding. Remove with the regex audit at the end of the port.",
-        "rows": [asdict(audited[key]) for key in live_texts],
-    }
+    domain = live_domain([*baseline_sites, *live])
+    originals: dict[tuple[str, str, str], list[FrozenRegex]] = defaultdict(list)
+    current: dict[tuple[str, str, str], list[tool.FoundRegex]] = defaultdict(list)
+    for row in frozen:
+        originals[_key(row)].append(row)
+    for item in live:
+        current[_key(item)].append(item)
+
+    issues: list[str] = []
+    for key in sorted(originals.keys() | current.keys()):
+        occurrences = zip_longest(originals.get(key, ()), current.get(key, ()))
+        for index, (original, item) in enumerate(occurrences, start=1):
+            source, location, consumer = key
+            site = f"{source}:{location} ({consumer}, occurrence {index})"
+            if original is None:
+                issues.append(f"{site}: missing frozen row for {item}")
+                continue
+            if item is None:
+                issues.append(f"{site}: extra frozen row for {original.pattern!r}")
+                continue
+
+            verdict = check.classify(original.pattern, consumer, domain)
+            try:
+                disposition = _disposition(verdict.kind, verdict.reason, original.pattern)
+            except ValueError as exc:
+                issues.append(f"{site}: {exc}")
+                continue
+            if disposition != original.disposition:
+                issues.append(f"{site}: expected {disposition!r}, found {original.disposition!r}")
+
+            if item.pattern == original.pattern:
+                continue
+            live_verdict = check.classify(item.pattern, consumer, domain)
+            if live_verdict.kind == "fail":
+                issues.append(f"{site}: live P0 classifier failed: {live_verdict.reason}")
+            elif live_verdict.kind == "reported" and live_verdict.reason in FALLBACK_REASONS:
+                issues.append(f"{site}: changed row, expected fallback with {item.pattern!r}")
+            elif disposition in KEEP_TEXT:
+                issues.append(f"{site}: changed row, expected frozen pattern {item.pattern!r}")
+    return issues
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--freeze-base", metavar="SHA", help="generate the original audit fixture")
-    args = parser.parse_args()
-    if args.freeze_base:
-        print(json.dumps(freeze_originals(args.freeze_base), indent=2))
-    else:
-        print(json.dumps(proof_work()))
+    print(json.dumps(proof_work()))

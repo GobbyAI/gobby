@@ -1,6 +1,8 @@
 {
   "base_sha": "c1e74efe1d42ec92717a1d93a08f1453e2a1e74f",
-  "generated_by": "uv run --no-sync python \"$RULE_1A_EVIDENCE/refresh-prepared-fallback.py\" 7c5d8b24d524721c5bd0ee5d3eeff786d95fb53f c1e74efe1d42ec92717a1d93a08f1453e2a1e74f > docs/port/regex-prepared-baseline.json",
+  "original_base_sha": "5f596d34881b9b1593f82bb543e9867ce97cbaa3",
+  "provenance": "The in-repository P0 classifier classified the landed rule YAML at the original base. The two updated fallback rows use their landed YAML at base_sha.",
+  "verified_by": "tests/contracts/test_prepared_regex.py",
   "lifetime": "Port scaffolding. Remove with the regex audit at the end of the port.",
   "rows": [
     {

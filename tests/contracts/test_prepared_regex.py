@@ -7,8 +7,18 @@ from gobby.workflows.assistant_response_matching import (
     ASSISTANT_RESPONSE_CONTRASTIVE_PATTERNS,
     first_response_match,
 )
-from tests.contracts.prepared_regex_work import FrozenRegex, comparison_rows
+from tests.contracts.prepared_regex_work import (
+    FrozenRegex,
+    comparison_rows,
+    frozen_inventory_issues,
+)
 from tests.contracts.regex_audit_tool import FoundRegex
+
+
+def test_frozen_inventory_matches_classifier() -> None:
+    issues = frozen_inventory_issues()
+
+    assert not issues, "\n".join(issues)
 
 
 def test_changed_allowlist_member_is_not_matched() -> None:
