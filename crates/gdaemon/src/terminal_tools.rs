@@ -233,17 +233,21 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         };
         client
             .query_opt(
-                "SELECT project_id, session_type, terminal_context, transcript_path
+                "SELECT project_id, session_type, terminal_context::text, transcript_path
                  FROM sessions WHERE id = $1::text::uuid",
                 &[&id],
             )
             .await?
             .map(|row| {
+                let terminal_context: Option<String> = row.try_get(2)?;
                 Ok(Session {
                     id,
                     project_id: row.try_get(0)?,
                     session_type: row.try_get(1)?,
-                    terminal_context: row.try_get(2)?,
+                    terminal_context: terminal_context
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?,
                     transcript_path: row.try_get(3)?,
                 })
             })
