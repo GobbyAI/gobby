@@ -329,6 +329,7 @@ impl CompareBackend {
             session_id: scope.session_id().map(str::to_owned),
             project_id: scope.dispatch_project_id().map(str::to_owned),
             principal: intercept::authority_principal(scope.authority()),
+            caller: Some(scope.authority().tool_caller()),
             intent: intent.map(str::to_owned),
             ..ToolContext::default()
         };

@@ -1,0 +1,107 @@
+//! The validated agent definition body shared by each publication and check path.
+//!
+//! Ports `AgentDefinitionBody` (`workflows/agent_models.py:149-503`) with its nested models.
+//! A valid body's `normalized()` value is Python's `model_dump(mode="json")`, and an invalid
+//! one returns pydantic's ordered `(location, message)` errors.
+
+mod engine;
+pub(crate) mod python;
+mod rules;
+mod schema;
+use crate::yaml;
+
+use std::path::Path;
+use std::{fmt, fs, io};
+
+use gobby_core::capabilities::holds_capability;
+use serde_json::Value;
+
+/// How a body treats fields no model declares.
+#[derive(Debug, Clone, Copy)]
+pub enum InputMode {
+    /// Stored bodies and files drop them (`extra="ignore"`).
+    IgnoreExtras,
+    /// Generic CRUD refuses them on every model (`workflows/definitions.py:882`).
+    RejectExtras,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub location: Vec<String>,
+    pub message: String,
+}
+
+pub struct AgentDefinitionBody {
+    normalized: Value,
+    capabilities: Vec<String>,
+}
+
+/// Names the definition only: the body can hold a plaintext `api_token`.
+impl fmt::Debug for AgentDefinitionBody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentDefinitionBody")
+            .field("name", &self.normalized["name"])
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentDefinitionBody {
+    pub fn validate(raw: Value, mode: InputMode) -> Result<Self, Vec<ValidationIssue>> {
+        let engine = engine::Engine {
+            forbid_extras: matches!(mode, InputMode::RejectExtras),
+        };
+        let mut issues = Vec::new();
+        match engine.model(&schema::AGENT_BODY, raw, &[], &mut issues) {
+            Some(normalized) if issues.is_empty() => {
+                let capabilities = normalized["capabilities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                Ok(Self {
+                    normalized,
+                    capabilities,
+                })
+            }
+            _ => Err(issues),
+        }
+    }
+
+    pub fn normalized(&self) -> &Value {
+        &self.normalized
+    }
+
+    /// Whether this definition passes a restriction check; the wildcard passes every one.
+    pub fn holds(&self, capability: &str) -> bool {
+        holds_capability(&self.capabilities, capability)
+    }
+
+    /// Whether this definition names a behavior switch; the wildcard never does.
+    pub fn declares(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|held| held == capability)
+    }
+}
+
+#[derive(Debug)]
+pub enum FileCheckError {
+    Read(io::Error),
+    Decode(String),
+    Invalid(Vec<ValidationIssue>),
+}
+
+/// Reads and validates one agent definition file as a stored body.
+pub fn check_file(path: &Path) -> Result<AgentDefinitionBody, FileCheckError> {
+    let bytes = fs::read(path).map_err(FileCheckError::Read)?;
+    let text =
+        String::from_utf8(bytes).map_err(|error| FileCheckError::Decode(error.to_string()))?;
+    check_yaml(&text)
+}
+
+/// Decodes and validates one agent definition document as a stored body.
+pub fn check_yaml(text: &str) -> Result<AgentDefinitionBody, FileCheckError> {
+    let raw = yaml::decode(text).map_err(FileCheckError::Decode)?;
+    AgentDefinitionBody::validate(raw, InputMode::IgnoreExtras).map_err(FileCheckError::Invalid)
+}

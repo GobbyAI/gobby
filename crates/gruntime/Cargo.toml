@@ -23,7 +23,6 @@ icu_casemap = "~2.1.1"
 icu_locale_core = "~2.1.1"
 icu_normalizer = { version = "~2.1.1", default-features = false, features = ["compiled_data"] }
 icu_properties = "~2.1.2"
-log = "0.4"
 num-bigint = "0.4"
 openssl = { version = "0.10", features = ["vendored"] }
 rand = "0.8"
@@ -31,6 +30,7 @@ regex = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
 tokio-postgres = "0.7.18"
+tracing = "0.1.44"
 axum = { version = "0.8", default-features = false }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres", "postgres-pool", "route-family"] }
 serde = { version = "1", features = ["derive"] }

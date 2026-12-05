@@ -9,7 +9,10 @@ use gobby_core::admission::{
     Admission, AgentClaims, Caller, Confinement, InternalCall, InternalCallError, OutboundRequest,
 };
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::mcp::{
+    ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+};
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
@@ -50,6 +53,7 @@ struct Effects {
     leases: Mutex<Vec<(String, String)>>,
     /// The principal each dispatch's handler was given.
     principals: Mutex<Vec<Option<String>>>,
+    callers: Mutex<Vec<Option<ToolCaller>>>,
 }
 
 struct Family(Arc<Effects>);
@@ -70,6 +74,11 @@ impl ToolFamily for Family {
                         .lock()
                         .expect("principals")
                         .push(context.principal);
+                    effects
+                        .callers
+                        .lock()
+                        .expect("callers")
+                        .push(context.caller);
                     async move { Ok(json!({"echo": arguments["input"]})) }
                 },
             )],
@@ -380,6 +389,10 @@ impl Fixture {
         std::mem::take(&mut *self.effects.principals.lock().expect("principals"))
     }
 
+    fn callers(&self) -> Vec<Option<ToolCaller>> {
+        std::mem::take(&mut *self.effects.callers.lock().expect("callers"))
+    }
+
     async fn rpc(&self, method: &str, params: Value) -> Value {
         self.rpc_as(method, params, |probe| probe).await
     }
@@ -597,6 +610,17 @@ fn a_native_handler_sees_the_operator_for_an_api_key_and_a_class_a_cookie() {
         assert_eq!(answer["isError"], false, "{answer}");
         by_cookie.assert_effects(1, 1, &[]);
         assert_eq!(by_cookie.principals(), vec![Some("operator".to_owned())]);
+        assert_eq!(
+            (by_key.callers(), by_cookie.callers()),
+            (
+                vec![Some(ToolCaller::ApiKey {
+                    user_id: "user-1".into(),
+                })],
+                vec![Some(ToolCaller::Browser {
+                    user_id: CLASS_A_USER.into(),
+                })],
+            ),
+        );
     });
 }
 
@@ -670,4 +694,71 @@ async fn every_other_authority_keeps_no_principal() {
     assert_eq!(by_confined.echo().await["isError"], true);
     by_confined.assert_effects(1, 0, &[]);
     assert_eq!(by_confined.principals(), Vec::<Option<String>>::new());
+}
+
+#[test]
+fn a_native_agent_handler_sees_the_verified_machines_owner() {
+    const OWNED: &str = "4d000000-0000-4000-8000-000000000001";
+    const MISSING: &str = "4d000000-0000-4000-8000-000000000003";
+
+    let run = class_a_database(&"agent-owner-fixture-".repeat(3));
+    connect_readwrite_without_grant(run.url())
+        .expect("connect the run database")
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES
+             ($1::text::uuid, 'owned-fixture', $2::text::uuid)",
+            &[&OWNED, &CLASS_A_USER],
+        )
+        .expect("seed the owned machine");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let mut callers = Vec::new();
+        for machine_id in [OWNED, MISSING, "not-a-uuid"] {
+            let caller = Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: CALLER_SESSION.into(),
+                project_id: CALLER_PROJECT.into(),
+                machine_id: machine_id.into(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                iat: 1_700_000_000,
+                exp: 1_700_003_600,
+            });
+            let fixture = Fixture::with(
+                GatewayMount::Native,
+                allow(),
+                Door {
+                    as_caller: Some(caller),
+                    database_url: run.url().to_owned(),
+                    ..Door::default()
+                },
+            )
+            .await;
+            let answer = fixture.echo().await;
+            assert_eq!(answer["isError"], false, "{answer}");
+            fixture.assert_effects(1, 1, &[]);
+            callers.extend(fixture.callers());
+        }
+        assert_eq!(
+            callers,
+            [
+                Some(ToolCaller::Session {
+                    session_id: CALLER_SESSION.into(),
+                    user_id: Some(CLASS_A_USER.into()),
+                }),
+                Some(ToolCaller::Session {
+                    session_id: CALLER_SESSION.into(),
+                    user_id: None,
+                }),
+                Some(ToolCaller::Session {
+                    session_id: CALLER_SESSION.into(),
+                    user_id: None,
+                }),
+            ],
+        );
+    });
 }
