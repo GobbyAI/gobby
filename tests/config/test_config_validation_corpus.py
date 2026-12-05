@@ -322,7 +322,10 @@ PORT_FUNCTIONS: dict[str, tuple[str, ...]] = {
     ),
     # V43, the context-limit floor, lands at pair 43-44; no case here goes below it.
     "hooks": ("gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits",),
-    "code_index": ("gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone",),
+    "code_index": (
+        "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_cron",
+        "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone",
+    ),
 }
 # Validators that never raise: their cases show the effect instead of a refusal.
 # validate_profile_defaults only sees items FeatureCandidateConfig already accepted.
@@ -1658,6 +1661,55 @@ def _code_index_cases() -> list[PortCase]:
         )
         for expect, names in rows
         for name in names
+    ] + _cron_cases()
+
+
+def _cron_cases() -> list[PortCase]:
+    """Expressions croniter 6.0.0 answers the same on every call and gcron answers alike.
+
+    croniter picks a random value for an out-of-field ``R(a-b)`` range on each call, so
+    no such row is here. The day-of-week mixtures where gcron and croniter differ
+    (``MON,MON#2`` and ``1-3#2``) belong to the cron chunk's own pair.
+    """
+    cron = "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_cron"
+    accepted = (
+        "0 2 * * *",
+        "*/15 * * * *",
+        "0 0 1 1 *",
+        "0 9-17 * * MON-FRI",
+        "0 0 1,15 * *",
+        "0 0 * JAN-MAR *",
+        "0 0 L * *",
+        "0 0 * * 5#3",
+        "30 2 * * * 15",
+        "@daily",
+    )
+    refused = (
+        "",
+        "* * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 32 * *",
+        "* * * 13 *",
+        "0 0 * * 1#6",
+        "not a cron",
+        "* * * * * * * *",
+    )
+    rows: tuple[tuple[Expectation, tuple[str, ...]], ...] = (
+        ("accept", accepted),
+        ("reject", refused),
+    )
+    return [
+        PortCase(
+            "code_index",
+            cron,
+            expect,
+            {"nightly_repair_cron": text},
+            CodeIndexConfig,
+            scope=("nightly_repair_cron",),
+        )
+        for expect, texts in rows
+        for text in texts
     ]
 
 

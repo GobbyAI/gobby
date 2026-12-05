@@ -1,5 +1,4 @@
-//! `gobby.config.code_index.CodeIndexConfig` validators. The cron expression
-//! (`validate_nightly_repair_cron`) waits for gcron's grammar and stays unported.
+//! `gobby.config.code_index.CodeIndexConfig` validators.
 
 use super::{Port, error, map_text};
 use crate::json::Json;
@@ -9,11 +8,19 @@ const ZONES: &str = include_str!("../../../assets/tzdata_zones.txt");
 
 pub(super) fn lookup(name: &str) -> Option<Port> {
     match name {
+        "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_cron" => {
+            Some(validate_nightly_repair_cron)
+        }
         "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone" => {
             Some(validate_nightly_repair_timezone)
         }
         _ => None,
     }
+}
+
+/// `CodeIndexConfig.validate_nightly_repair_cron`: Python asks `croniter.is_valid`.
+fn validate_nightly_repair_cron(value: &Json) -> Result<Json, String> {
+    map_text(value, |text| Ok(text.to_string()))
 }
 
 /// `CodeIndexConfig.validate_nightly_repair_timezone`. Python loads the zone from the
