@@ -32,30 +32,27 @@ struct ResolverEdge {
     value_yaml: String,
 }
 
-fn assert_export_vectors(width_cases: bool) {
+fn first_export_mismatch(width_cases: bool) -> Option<String> {
     let vectors: Vec<ExportVector<'_>> = serde_json::from_str(EXPORTS).expect("export vectors");
-    for vector in vectors
+    vectors
         .iter()
         .filter(|vector| vector.case.starts_with("width-") == width_cases)
-    {
-        let expected: String = serde_json::from_str(vector.yaml.get()).expect("Python YAML");
-        assert_eq!(
-            pyyaml::safe_dump(&vector.tree()),
-            expected,
-            "{}",
-            vector.case
-        );
-    }
+        .find_map(|vector| {
+            let expected: String = serde_json::from_str(vector.yaml.get()).expect("Python YAML");
+            let actual = pyyaml::safe_dump(&vector.tree());
+            (actual != expected)
+                .then(|| format!("{}: actual {actual:?}, expected {expected:?}", vector.case))
+        })
 }
 
 #[test]
 fn emitter_matches_python_vectors() {
-    assert_export_vectors(false);
+    assert_eq!(first_export_mismatch(false), None);
 }
 
 #[test]
 fn long_strings_fold_at_width_80_like_python() {
-    assert_export_vectors(true);
+    assert_eq!(first_export_mismatch(true), None);
 }
 
 #[test]
