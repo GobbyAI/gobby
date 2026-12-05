@@ -25,6 +25,7 @@ use crate::lifecycle::worker_ops::WorkerOps;
 mod admin_lifecycle;
 mod cut;
 mod exchange;
+mod exit_close;
 mod generation;
 mod marker;
 mod notices;
