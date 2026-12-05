@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 use super::*;
+use crate::periodic::registry::NativeIterationFuture;
 
 const GENERATION: u64 = 7;
 const MS: Duration = Duration::from_millis(1);
@@ -1338,6 +1339,103 @@ async fn command_loop_keeps_native_cadence_while_admission_waits() {
         worker.starts("alpha").is_empty(),
         "no op group starts while admission waits"
     );
+}
+
+struct VariableCadence(ProbeNative);
+
+impl NativeStep for VariableCadence {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        self.0.run(stop)
+    }
+
+    fn run_iteration(
+        &self,
+        stop: NativeStop,
+        _worker: Option<&dyn WorkerPort>,
+    ) -> NativeIterationFuture {
+        let delay = (self.0.run_count() == 0).then_some(3 * SECOND);
+        let run = self.run(stop);
+        Box::pin(async move { (run.await, delay) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_delay_from_one_iteration_expires_at_the_next_finish() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let ticker = ProbeNative::new("variable-step", SECOND);
+    let registry = Arc::new(Registry::new(vec![native_group(
+        "variable",
+        "variable-step",
+        10 * SECOND,
+    )]));
+    registry
+        .bind_native("variable-step", Arc::new(VariableCadence(ticker.clone())))
+        .expect("bind the native step");
+    let origin = Instant::now();
+    let handle = driver(&registry);
+    sleep(17 * SECOND).await;
+
+    let starts: Vec<_> = ticker.began().iter().map(|at| *at - origin).collect();
+    assert_eq!(starts, [Duration::ZERO, 4 * SECOND, 15 * SECOND]);
+    handle.drain().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_gates_both_native_groups_and_the_lease_retains_their_timers() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use gobby_core::recovery_step::RecoverySlot;
+
+    let tick = ProbeNative::new("gated-tick", Duration::ZERO);
+    let cleanup = ProbeNative::new("gated-cleanup", Duration::ZERO);
+    let mut groups = vec![
+        native_group("tick", "gated-tick", 10 * SECOND),
+        native_group("cleanup", "gated-cleanup", 10 * SECOND),
+    ];
+    for spec in &mut groups {
+        spec.slots = vec![RecoverySlot::CronScheduler];
+    }
+    let registry = Arc::new(Registry::new(groups));
+    registry
+        .bind_native("gated-tick", Arc::new(tick.clone()))
+        .expect("bind tick");
+    registry
+        .bind_native("gated-cleanup", Arc::new(cleanup.clone()))
+        .expect("bind cleanup");
+    let handle = driver(&registry);
+    let worker = FakeWorker::sealed();
+    attach(&handle, GENERATION, &worker);
+    sleep(SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (0, 0));
+
+    let attach_after_recovery = |generation, held| {
+        handle.attach(Attachment {
+            generation,
+            port: Arc::new(worker.clone()),
+            succeeded: BTreeSet::from([RecoverySlot::CronScheduler]),
+            held,
+        })
+    };
+    let held_run = "held cron run".to_owned();
+    attach_after_recovery(
+        GENERATION + 1,
+        BTreeMap::from([(RecoverySlot::CronScheduler, vec![held_run.clone()])]),
+    );
+    sleep(SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (1, 1));
+
+    handle.detach(GENERATION + 1);
+    attach_after_recovery(GENERATION + 2, BTreeMap::new());
+    sleep(SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (1, 1));
+    let statuses = registry.statuses();
+    for group in ["tick", "cleanup"] {
+        let status = statuses.group(group).expect("native group status");
+        assert!(status.enabled);
+        assert_eq!(status.held, [held_run.as_str()]);
+    }
+    sleep(9 * SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (2, 2));
+    handle.drain().await;
 }
 
 #[tokio::test(start_paused = true)]
