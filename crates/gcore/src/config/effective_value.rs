@@ -6,7 +6,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::resolve::contains_secret_marker;
-use super::runtime_contract::{ValuePolicy, declared_default, value_policy};
+use super::runtime_contract::{ValuePolicy, exact_key_default, value_policy};
 
 /// One `config_store` row. It has no `Debug`, so a secret-marked value cannot be logged.
 #[derive(Clone)]
@@ -83,7 +83,7 @@ pub fn classify_effective_values(
         .map(|key| {
             let value = match captured.rows.iter().find(|row| row.key == *key) {
                 Some(row) => stored_value(row)?,
-                None => declared_default(key)
+                None => exact_key_default(key)
                     .cloned()
                     .map_or(EffectiveValue::Unavailable, EffectiveValue::Default),
             };
