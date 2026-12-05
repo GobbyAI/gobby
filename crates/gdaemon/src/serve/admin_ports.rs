@@ -15,6 +15,7 @@ use crate::admin_lifecycle::handlers::RestartGate;
 use crate::admin_lifecycle::handoff_guard::PgHandoffGuard;
 use crate::admin_lifecycle::ports::{AdminLifecyclePorts, StartProofPort};
 use crate::front_door::admission::cookie::SessionCookieVerifier;
+use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::start_proof::RustStartProof;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -26,6 +27,33 @@ pub(super) struct Dirs<'a> {
     pub home: &'a Path,
     /// The installed native binaries.
     pub bin: PathBuf,
+}
+
+/// Builds the ports over `supervisor`'s stop control and worker ops and, when there are ports,
+/// binds the supervisor's no-worker HOLD to their notices, so a restart with no worker sends
+/// HOLD through the same binding the claim reads.
+pub(super) fn wire(
+    supervisor: BackendSupervisor,
+    form: StartForm,
+    mode: RunnerMode,
+    worker: SocketAddr,
+    dirs: Dirs<'_>,
+    pool: &Arc<Pool>,
+) -> (BackendSupervisor, Option<AdminLifecyclePorts>) {
+    let ports = build(
+        form,
+        mode,
+        supervisor.stop_control(),
+        supervisor.worker_ops(),
+        worker,
+        dirs,
+        pool,
+    );
+    let supervisor = match &ports {
+        Some(ports) => supervisor.with_notices(Arc::clone(&ports.notices)),
+        None => supervisor,
+    };
+    (supervisor, ports)
 }
 
 /// The ports of a Rust-mode daemon, over the loopback `worker`. Python mode has none, because
@@ -81,6 +109,8 @@ mod tests {
 
     use super::*;
     use crate::admin_lifecycle::ports::PortUnavailable;
+    use crate::lifecycle::backend::BackendConfig;
+    use crate::lifecycle::pid_file::{Role, claim_pid_file};
 
     const MACHINE: &str = "41000000-0000-4000-8000-00000000000a";
 
@@ -88,7 +118,7 @@ mod tests {
         built_as(StartForm::Worker, mode, home)
     }
 
-    fn built_as(form: StartForm, mode: RunnerMode, home: &Path) -> Option<AdminLifecyclePorts> {
+    fn lazy_pool() -> Arc<Pool> {
         let pool = Pool::build(
             "postgresql://test@127.0.0.1:1/test",
             PoolSettings {
@@ -98,6 +128,10 @@ mod tests {
             },
         )
         .expect("lazy pool");
+        Arc::new(pool)
+    }
+
+    fn built_as(form: StartForm, mode: RunnerMode, home: &Path) -> Option<AdminLifecyclePorts> {
         build(
             form,
             mode,
@@ -108,8 +142,49 @@ mod tests {
                 home,
                 bin: home.join("bin"),
             },
-            &Arc::new(pool),
+            &lazy_pool(),
         )
+    }
+
+    /// Serve's wiring of a `mode` supervisor in a home with a machine id.
+    fn wired(mode: RunnerMode, home: &Path) -> (BackendSupervisor, Option<AdminLifecyclePorts>) {
+        std::fs::write(home.join("machine_id"), MACHINE).expect("write the machine id");
+        let claim = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+            .expect("the pid file is writable")
+            .expect("a fresh pid file is claimable");
+        let config = BackendConfig::from_command_json(home, None).expect("the default config");
+        let supervisor = BackendSupervisor::with_runner(None, claim, config, mode);
+        wire(
+            supervisor,
+            StartForm::Worker,
+            mode,
+            ([127, 0, 0, 1], 1).into(),
+            Dirs {
+                home,
+                bin: home.join("bin"),
+            },
+            &lazy_pool(),
+        )
+    }
+
+    /// The served supervisor's restart with no worker sends HOLD through the very notices the
+    /// claim reads; a daemon without ports leaves the supervisor without notices.
+    #[tokio::test]
+    async fn wire_binds_the_supervisors_hold_to_the_ports_notices() {
+        let home = tempfile::tempdir().expect("a home");
+        let (supervisor, ports) = wired(RunnerMode::Rust, home.path());
+        let ports = ports.expect("a Rust-mode daemon with a machine id has admin ports");
+        assert!(
+            supervisor
+                .notices()
+                .is_some_and(|notices| Arc::ptr_eq(notices, &ports.notices)),
+            "the supervisor's HOLD goes through the ports' own notices"
+        );
+
+        let home = tempfile::tempdir().expect("a home");
+        let (supervisor, ports) = wired(RunnerMode::Python, home.path());
+        assert!(ports.is_none(), "Python mode has no admin ports");
+        assert!(supervisor.notices().is_none(), "and so no notices to bind");
     }
 
     #[tokio::test]

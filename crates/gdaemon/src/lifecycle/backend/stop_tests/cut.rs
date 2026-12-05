@@ -414,6 +414,17 @@ async fn restart_detaches_only_the_generation_and_the_handle_serves_the_respawn(
     );
 }
 
+/// A drain that drops the step inline blocks the case's thread with it, so only another
+/// thread can open the gate, well past `ceiling`; the case then fails, not hangs.
+fn open_late(probe: &Arc<Probe>, ceiling: Instant) {
+    let watchdog = Arc::clone(probe);
+    let wake = std_at(ceiling) + Duration::from_secs(10);
+    std::thread::spawn(move || {
+        std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()));
+        watchdog.gate.open();
+    });
+}
+
 /// J9/J10 hold on the worker-less path too: a Stop committed in the crash backoff fences and
 /// cuts the lease's periodic work at W0, and T1 goes on without a native whose drop blocks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -437,14 +448,7 @@ async fn stop_in_the_crash_backoff_cuts_and_detaches_a_held_native() {
             let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
             let t0 = commit(&control, http_stop()).t0;
             let ceiling = cut_at(t0) + MARGIN + Duration::from_secs(5);
-            // An unbounded join on the blocked drop holds the lifetime, so only another thread
-            // can open the gate; the test then fails, not hangs.
-            let watchdog = Arc::clone(&probe);
-            let wake = std_at(ceiling) + Duration::from_secs(10);
-            std::thread::spawn(move || {
-                std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()));
-                watchdog.gate.open();
-            });
+            open_late(&probe, ceiling);
             let ended = wait_until(ceiling - Instant::now(), || life.exited()).await;
             let ended_at = std::time::Instant::now();
             probe.gate.open();
@@ -531,6 +535,8 @@ mod detach {
         ended: bool,
         ended_at: std::time::Instant,
         runs: usize,
+        /// The T1 join end the stop's cut chose.
+        join_end: Option<Instant>,
     }
 
     /// How a held case reaches its stop.
@@ -623,26 +629,35 @@ mod detach {
                     );
                     let t0 = commit(&control, setup.request).t0;
                     let ceiling = cut_at(t0) + MARGIN + setup.allowance;
-                    // A drain that drops the step inline blocks this task's thread with it, so
-                    // only another thread can open the gate; the case then fails, not hangs.
-                    let watchdog = Arc::clone(&probe);
-                    let wake = std_at(ceiling) + Duration::from_secs(10);
-                    std::thread::spawn(move || {
-                        std::thread::sleep(
-                            wake.saturating_duration_since(std::time::Instant::now()),
-                        );
-                        watchdog.gate.open();
-                    });
-                    let mut released = false;
-                    while !released && Instant::now() < ceiling {
-                        released = standby.try_acquire().await.unwrap_or(false);
-                        if !released {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                    }
-                    let released_while_held = released && !probe.gate.is_open();
+                    open_late(&probe, ceiling);
+                    // A lease attempt connects afresh, and one poll of that connect holds its
+                    // thread for tens of milliseconds. One blocked worker can keep a runtime's
+                    // timers from firing however many workers it has, so the attempts run on a
+                    // thread and a runtime of their own, where they cannot delay the supervisor's
+                    // T1 timer.
+                    let held = Arc::clone(&probe);
+                    let observer = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("the observer's runtime");
+                    let released_while_held = tokio::task::spawn_blocking(move || {
+                        observer.block_on(async {
+                            let mut released = false;
+                            while !released && Instant::now() < ceiling {
+                                released = standby.try_acquire().await.unwrap_or(false);
+                                if !released {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            }
+                            released && !held.gate.is_open()
+                        })
+                    })
+                    .await
+                    .expect("the standby lease observer runs to its end");
                     let ended = wait_until(Duration::from_secs(5), || life.exited()).await;
-                    let ended_at = std::time::Instant::now();
+                    // The lifetime's own end, so the observer's last lease attempt, which
+                    // connects afresh, does not move it.
+                    let ended_at = life.exited_at().unwrap_or_else(std::time::Instant::now);
                     let runs = probe.runs();
                     // Only now does the held step go on.
                     probe.gate.open();
@@ -657,6 +672,7 @@ mod detach {
                 ended,
                 ended_at,
                 runs,
+                join_end: supervisor.cut_join_end(),
             };
             check(&lines, &probe, &seen);
             Ok(())
@@ -700,18 +716,21 @@ mod detach {
         assert!(seen.ended, "the lifetime ended: {:?}", seen.exit);
         assert!(
             seen.ended_at <= cut + MARGIN + TOLERANCE,
-            "the lifetime ended by the cut's T1 bound"
+            "the lifetime ended by the cut's T1 bound: took {:?} past the cut",
+            seen.ended_at.saturating_duration_since(cut)
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_blocked_inside_its_poll_is_detached_after_deadline_plus_250ms()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- detach_case runs assert_detached on the cut, the release and the exit
         detach_case(Hold::BlockPoll).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_whose_cancellation_cleanup_blocks_is_detached() -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- detach_case runs assert_detached on the cut, the release and the exit
         detach_case(Hold::BlockDrop).await
     }
 
@@ -739,15 +758,24 @@ mod detach {
         }
     }
 
-    /// The cut starts when the pending marker decides the exit, so T1's bound is the later of
-    /// that decision and the budget's cut + 250 ms.
+    /// The cut starts when the pending marker decides the exit, so T1's bound is 250 ms past the
+    /// later of the cut call and the budget's cut, capped for T2 to T4. The bound asserted is
+    /// the join end the cut recorded, checked against that rule.
     fn assert_stalled_restart_detached(lines: &Lines, probe: &Probe, seen: &Detached) {
         let pending: Vec<_> = PENDING_LINES
             .iter()
             .flat_map(|line| warned_at(lines, line))
             .collect();
         assert_eq!(pending.len(), 1, "one pending-marker line: {pending:?}");
-        let bound = pending[0].max(std_at(cut_at(seen.t0)) + MARGIN);
+        let join_end = seen.join_end.expect("the stop cut the periodic work");
+        let floor = pending[0].max(std_at(cut_at(seen.t0)));
+        assert!(
+            std_at(join_end) >= floor + MARGIN,
+            "the cut's T1 join ends 250 ms past the later of the decision and the cut: {:?} \
+             against that",
+            std_at(join_end).saturating_duration_since(floor)
+        );
+        let bound = std_at(join_end);
         assert!(probe.gate.entered(), "the step's drop blocked on its gate");
         let t1 = warned_at(lines, T1_LINE);
         assert!(
@@ -778,6 +806,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_stopped_by_a_stalled_marker_at_w5_cuts_and_detaches_a_held_native()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_stalled_restart_detached
         held_case(
             Hold::BlockDrop,
             stalled_restart(false),
@@ -789,6 +818,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_in_the_backoff_stopped_by_a_stalled_marker_cuts_and_detaches_a_held_native()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_stalled_restart_detached
         held_case(
             Hold::BlockDrop,
             stalled_restart(true),
@@ -816,6 +846,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_stopped_by_a_stalled_marker_at_w5_joins_a_healthy_native_inside_t1()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_late_cut_joined
         held_case(
             Hold::Linger(Duration::ZERO),
             stalled_restart(false),
@@ -829,6 +860,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_in_a_childless_lifetime_cuts_and_detaches_a_held_native() -> anyhow::Result<()>
     {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_detached
         let setup = Setup {
             script: free_script(),
             request: http_restart(false),
@@ -839,6 +871,108 @@ mod detach {
             sigterm_errno: None,
         };
         held_case(Hold::BlockDrop, setup, assert_detached).await
+    }
+
+    /// The settle line T1 logs when a heartbeat is still in flight at its end.
+    const SETTLE_LINE: &str = "the heartbeat settle exceeded its teardown allocation";
+
+    /// J18: a cut late enough to be capped ends T1 at the teardown less T2 to T4, and the
+    /// heartbeat settle shares that one deadline. A stop committed 29.1 s back is cut at once
+    /// under the cap; a native whose abort blocks holds the join to it, and a heartbeat queued on
+    /// a held lease lock is still in flight there, so the settle is cut at the same end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_heartbeat_settles_by_the_capped_late_cuts_t1_end() -> anyhow::Result<()> {
+        hub_case(async move |hub| {
+            let lines = logs();
+            let mut lease = hub.lease()?;
+            anyhow::ensure!(lease.try_acquire().await?, "the case acquires the lease");
+            let lease = Arc::new(NamedLock::new(lease));
+            let tempdir = tempfile::tempdir()?;
+            let probe = Probe::new(Hold::BlockDrop);
+            let _release = OpenOnDrop(Arc::clone(&probe));
+            let mut supervisor = cut_supervisor(
+                tempdir.path(),
+                &probe,
+                Some(Arc::clone(&lease)),
+                &free_script(),
+            )
+            .without_child();
+            supervisor.config.heartbeat_interval = Duration::from_millis(100);
+            // A heartbeat that waits one interval on the held lock publishes the wait.
+            supervisor.config.report_interval = supervisor.config.heartbeat_interval;
+            let mut waits = supervisor.subscribe_wait();
+            let control = supervisor.stop_control();
+            let life = Lifetime::new();
+            let (exit, t0) = life
+                .run(&mut supervisor, async {
+                    assert!(
+                        wait_until(ADMIT_WAIT, || probe.runs() == 1).await,
+                        "the native step runs at the lease's start"
+                    );
+                    let hold = lease.lock_as("an admin request").await;
+                    let queued = waits.wait_for(|wait| {
+                        wait.as_deref()
+                            .is_some_and(|line| line.ends_with("held by an admin request"))
+                    });
+                    assert!(
+                        matches!(tokio::time::timeout(ADMIT_WAIT, queued).await, Ok(Ok(_))),
+                        "a heartbeat queues on the held lock"
+                    );
+                    let t0 = Instant::now()
+                        .checked_sub(Duration::from_millis(29_100))
+                        .expect("the clock reaches 29.1 s back");
+                    let reservation = control.begin(t0).expect("the idle control reserves");
+                    assert!(reservation.hand_off(signal_request()).is_ok());
+                    let budget = budget::StopBudget::starting(t0);
+                    open_late(&probe, budget.teardown);
+                    assert!(
+                        wait_until(SPAWN_WAIT, || life.exited()).await,
+                        "the lifetime ended"
+                    );
+                    probe.gate.open();
+                    drop(hold);
+                    t0
+                })
+                .await;
+            assert_eq!(
+                exit.as_ref().ok(),
+                Some(&SupervisorExit::Stopped),
+                "{exit:?}"
+            );
+            let capped = t0 + budget::TEARDOWN_END
+                - (budget::T2_LEASE + budget::T3_GUARD + budget::T4_SERVICES);
+            assert_eq!(
+                supervisor.cut_join_end(),
+                Some(capped),
+                "the late cut's T1 ends at the teardown less T2 to T4"
+            );
+            let t1 = warned_at(&lines, T1_LINE);
+            assert_eq!(
+                t1.len(),
+                1,
+                "the held native's join ran to T1's end: {t1:?}"
+            );
+            let settled = warned_at(&lines, SETTLE_LINE);
+            assert_eq!(
+                settled.len(),
+                1,
+                "the held heartbeat was cut at T1's end: {settled:?}"
+            );
+            // Both ends land at the cut's T1 end, within the scheduling slack of a wake at a
+            // deadline. A settle given its own T1_JOBS from the join's end lands a whole T1_JOBS
+            // later, past that slack.
+            let end = std_at(capped);
+            for (what, at) in [("join", t1[0]), ("settle", settled[0])] {
+                let past = at.saturating_duration_since(end);
+                assert!(
+                    at >= end && past < HANDLER_SLACK,
+                    "the {what} ends at the cut's T1 end, so T2 to T4 keep their time: it ended \
+                     {past:?} past it"
+                );
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The failed SIGTERM stays the lifetime's error through the cut.
@@ -858,6 +992,7 @@ mod detach {
     /// periodic work is cut under the stop's budget, and T2 releases the lease.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_whose_sigterm_fails_cuts_and_detaches_a_held_native() -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_sigterm_error_detached
         let setup = Setup {
             script: free_script(),
             request: http_restart(false),
@@ -1045,6 +1180,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signal_without_a_committed_stop_detaches_a_held_native_past_the_drain_bound()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- uncut_case runs assert_uncut_detached
         uncut_case(Uncut::Signal).await
     }
 
@@ -1052,6 +1188,7 @@ mod detach {
     /// native whose abort blocks is detached 250 ms past it, and the successor keeps its lease.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lease_taken_over_detaches_a_held_native_past_the_loss_bound() -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- uncut_case runs assert_uncut_detached
         uncut_case(Uncut::TakeOver).await
     }
 }

@@ -7,15 +7,16 @@ use super::{
         budget,
         control::{StopControl, StopRequests},
     },
-    worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
+    worker_handshake::{GenerationSource, RunnerMode},
 };
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
-use crate::startup::gate::{GateError, StartGate};
+use crate::startup::gate::StartGate;
 use crate::startup::progress::shared;
 use anyhow::{Context, Result, ensure};
+use gobby_core::write_fence::WriteFence;
 use gobby_terminals::write_api::TokenSlot;
 use std::{
     collections::BTreeMap,
@@ -36,6 +37,7 @@ mod child;
 mod group_exit;
 #[cfg(unix)]
 mod handshake;
+mod lifetime;
 mod monitor;
 mod periodic;
 mod spawn;
@@ -134,7 +136,9 @@ pub struct BackendSupervisor {
     lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
     /// Publishes the lease as lost without its lock; taken at each lifetime's standby check.
     loss: Option<LeaseLoss>,
-    pid_claim: Option<PidFileClaim>,
+    /// The machine claim. Each admitted marker writer holds a clone until it returns, so the
+    /// flock outlives a cut owner while that writer can still rename.
+    pid_claim: Option<Arc<PidFileClaim>>,
     config: BackendConfig,
     state: watch::Sender<BackendStatus>,
     /// The reason the supervisor is waiting now (a lease-lock holder or the backend's exit),
@@ -150,6 +154,8 @@ pub struct BackendSupervisor {
     spawns: bool,
     /// The startup predecessor gate, run on the held lease before anything is admitted.
     gate: Option<Arc<dyn StartGate>>,
+    /// The write fence of the lifetime admitted last; its epoch rides each worker spawn.
+    fence: Option<WriteFence>,
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
@@ -164,6 +170,8 @@ pub struct BackendSupervisor {
     stop_requests: tokio::sync::Mutex<StopRequests>,
     /// How W1 writes each HTTP stop's marker.
     marker_publish: Arc<dyn MarkerPublish>,
+    /// The admin ports' notices, through which a restart with no worker sends HOLD.
+    notices: Option<Arc<dyn crate::admin_lifecycle::ports::NoticePort>>,
     /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
     #[cfg(test)]
     sigterm_error: Option<i32>,
@@ -183,12 +191,14 @@ impl BackendSupervisor {
         Self::with_lease(Some(Arc::new(NamedLock::new(lease))), pid_claim, config)
     }
 
+    /// Builds a Python-mode supervisor, which runs no worker handshake. The daemon builds its own
+    /// through [`Self::with_runner`].
     pub fn with_lease(
         lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
         pid_claim: PidFileClaim,
         config: BackendConfig,
     ) -> Self {
-        Self::with_runner(lease, pid_claim, config, RUNNER_DEFAULT)
+        Self::with_runner(lease, pid_claim, config, RunnerMode::Python)
     }
 
     /// Builds a supervisor whose worker handshake runs for `mode`.
@@ -204,7 +214,7 @@ impl BackendSupervisor {
         Self {
             lease,
             loss: None,
-            pid_claim: Some(pid_claim),
+            pid_claim: Some(Arc::new(pid_claim)),
             config,
             state,
             wait,
@@ -213,12 +223,14 @@ impl BackendSupervisor {
             exit_read_hold: None,
             spawns: true,
             gate: None,
+            fence: None,
             recovery: None,
             services: SERVICE_START_ORDER,
             lease_work: periodic::LeaseWork::new(),
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
             marker_publish: Arc::new(stop::FsMarkerPublish),
+            notices: None,
             #[cfg(test)]
             sigterm_error: None,
             #[cfg(test)]
@@ -284,6 +296,18 @@ impl BackendSupervisor {
             RunnerMode::Python => None,
             RunnerMode::Rust => Some(&self.generations),
         }
+    }
+
+    /// The fencing epoch a spawned worker launches at: the admitted lifetime's. A hub or
+    /// standalone runtime always holds a lease, so only a test supervisor has none; its
+    /// worker, which refuses to start without an epoch, launches at a fixture epoch.
+    fn spawn_epoch(&self) -> Option<i64> {
+        let epoch = self.fence.as_ref().map(WriteFence::epoch);
+        #[cfg(test)]
+        if self.lease.is_none() {
+            return epoch.or(Some(1));
+        }
+        epoch
     }
 
     /// Drains a child outside a stop: at a shutdown, a lease loss or a lingering announced exit.
@@ -352,156 +376,6 @@ impl BackendSupervisor {
             self.wait.send_replace(None);
         }
         outcome
-    }
-
-    /// Run one ownership lifetime. Refused instances never acquire or spawn again.
-    /// Dropping/cancelling this future kills its child and closes the liveness writer.
-    ///
-    /// With a startup gate and a held lease, the gate runs after the entry heartbeat, on the
-    /// lease's own session, then a second heartbeat runs before the lease's work starts. A
-    /// lease lost in either is standby; a gate failure starts nothing and is the lifetime's
-    /// error; a stop during the gate is a stop.
-    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
-        if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
-            return Ok(SupervisorExit::Refused);
-        }
-        if self.pid_claim.is_none() {
-            return Ok(SupervisorExit::Stopped);
-        }
-        // A lifetime the gate ended before any lease work started: its exit, which skips the
-        // supervision and the lease work's end and goes straight to the release below.
-        let mut gated: Option<Result<SupervisorExit>> = None;
-        let mut gate_stop = None;
-        if let Some(lease) = &self.lease {
-            let mut guard = self.lock_lease(lease, self.config.lease_lock_limit).await?;
-            if let Err(error) = guard.heartbeat().await {
-                tracing::warn!(
-                    target: "gobby.lifecycle",
-                    "backend lease not held at lifetime start: {error:#}"
-                );
-                let standby = Ok(SupervisorExit::Standby);
-                if let Some(driver) = self.recovery_driver() {
-                    driver.after_lifetime(&standby, &**shared());
-                }
-                return standby;
-            }
-            let loss = guard.loss();
-            if let Some(gate) = self.gate.clone() {
-                let mut requests = self
-                    .stop_requests
-                    .try_lock()
-                    .context("another supervise loop holds the stop requests")?;
-                // A stop drops the gate, which ends its transaction and the lease session together.
-                let ran = tokio::select! { biased;
-                    Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
-                        gate_stop = Some(stop);
-                        None
-                    }
-                    _ = shutdown_signal(&mut shutdown) => {
-                        if self.mode == RunnerMode::Rust {
-                            gate_stop = Some(self.signal_stop(&mut requests).await);
-                        }
-                        None
-                    }
-                    ran = gate.run(&mut guard) => Some(ran),
-                };
-                match ran {
-                    None => gated = Some(Ok(SupervisorExit::Stopped)),
-                    Some(Err(GateError::LeaseLost(reason))) => {
-                        tracing::warn!(
-                            target: "gobby.lifecycle",
-                            "backend lease lost during the startup gate: {reason}"
-                        );
-                        return Ok(SupervisorExit::Standby);
-                    }
-                    Some(Err(GateError::Failed(reason))) => {
-                        gated = Some(Err(anyhow::Error::msg(reason)));
-                    }
-                    Some(Ok(())) => {
-                        // The lease must still be held after the gate commits, before admission.
-                        if let Err(error) = guard.heartbeat().await {
-                            tracing::warn!(
-                                target: "gobby.lifecycle",
-                                "backend lease lost after the startup gate: {error:#}"
-                            );
-                            return Ok(SupervisorExit::Standby);
-                        }
-                    }
-                }
-            }
-            if gated.is_none() {
-                self.start_lease_work()?;
-            }
-            drop(guard);
-            self.loss = Some(loss);
-        } else {
-            self.start_lease_work()?;
-        }
-        let result = if let Some(result) = gated {
-            if let Some(stop) = gate_stop {
-                let mut pulse = Pulse::new(self);
-                let exit = self.end_without_worker(stop, &mut pulse).await;
-                self.settle_pulse(&mut pulse).await;
-                Ok(exit)
-            } else {
-                result
-            }
-        } else {
-            let mut pulse = Pulse::new(self);
-            let result = self.supervise(&mut shutdown, &mut pulse).await;
-            let exit = result.as_ref().ok().copied();
-            // A committed stop that did not respawn cuts the periodic work under its budget,
-            // before any teardown is awaited.
-            self.cut_on_exit(exit);
-            // Clear the worker's readiness before draining the lease's periodic and exchange work.
-            if let Some(driver) = self.recovery_driver() {
-                driver.note_child_exited(&**shared());
-            }
-            // The lease keeps its heartbeat through the end, so a loss during the end is published.
-            pulse.through(exit, self.end_lease_work(exit)).await;
-            // No heartbeat is left in flight past this point, on any exit.
-            self.settle_pulse(&mut pulse).await;
-            result
-        };
-        if let Some(driver) = self.recovery_driver() {
-            driver.after_lifetime(&result, &**shared());
-        }
-        // Nothing verifies the lease from here to its release, so the watch must not read Active
-        // through the release's lock wait. A terminal restart keeps the lease, and its watch.
-        if !matches!(result, Ok(SupervisorExit::RestartTerminals))
-            && let Some(loss) = &self.loss
-        {
-            loss.publish();
-        }
-        // release takes the dedicated connection before awaiting, so failures and
-        // cancellation cannot retain the advisory lock. Keep the machine claim
-        // through lease loss and sticky refusal; release it on stop or error.
-        if !matches!(
-            result,
-            Ok(SupervisorExit::Refused
-                | SupervisorExit::LeaseLost
-                | SupervisorExit::RestartTerminals)
-        ) {
-            self.pid_claim.take();
-            self.state.send_replace(BackendStatus::Stopped);
-        }
-        let release = match result {
-            Ok(SupervisorExit::RestartTerminals) => Ok(()),
-            _ => self.release_lease().await,
-        };
-        self.release_parked_handoff_guard().await;
-        match result {
-            Err(error) => {
-                if let Err(release_error) = release {
-                    tracing::warn!(target: "gobby.lifecycle", "lease release: {release_error:#}");
-                }
-                Err(error)
-            }
-            Ok(outcome) => {
-                release?;
-                Ok(outcome)
-            }
-        }
     }
 
     async fn supervise(
@@ -591,7 +465,12 @@ impl BackendSupervisor {
                 }
                 BetweenWorkers::Exit(exit) => return Ok(exit),
             }
-            let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
+            let mut backend = BackendChild::spawn_fenced(
+                &self.config,
+                self.spawn_generations(),
+                self.spawn_epoch(),
+            )
+            .await?;
             #[cfg(test)]
             if let Some(ExitReadHold { mut held, parked }) = self.spawn_hold.clone() {
                 parked.notify_one();

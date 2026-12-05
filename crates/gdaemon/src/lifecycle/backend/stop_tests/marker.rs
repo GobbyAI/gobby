@@ -218,13 +218,14 @@ async fn driver_writes_the_marker_once_and_never_unlinks() {
     );
     assert!(run.respawned, "the committed restart respawned the worker");
     assert_eq!(publish.calls(), 1, "W1 wrote the marker exactly once");
+    // W5 keeps both files; generation 2's bind then removes only the active one.
     assert_eq!(
         run.after
             .iter()
             .map(|file| json_of(file.as_ref())["source"].clone())
             .collect::<Vec<_>>(),
-        [json!("http_restart"), json!("http_restart")],
-        "both restart marker files are still on disk after W5"
+        [Value::Null, json!("http_restart")],
+        "after generation 2 is admitted, only the source record of the restart is on disk"
     );
 }
 
@@ -761,4 +762,152 @@ async fn w5_takes_the_committed_intent() {
         !booted_after(stop_home.path(), 1),
         "the committed stop spawned nothing after generation 1"
     );
+}
+
+/// Whether a replacement on the same home takes the machine claim now: the service launch's
+/// conversion, which checks the flock but not the owner's pid.
+fn replacement_claims(home: &Path) -> bool {
+    crate::lifecycle::pid_file::convert_or_acquire_service_claim(&home.join("gobby.pid"), None)
+        .is_ok()
+}
+
+/// After a stalled writer ends the lifetime, a replacement process on the same home cannot take
+/// the machine claim while that writer is inside its renames. Its claim frees once the writer
+/// finishes, so the claim is not leaked.
+async fn stalled_writer_keeps_the_claim(childless: bool) {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path().to_path_buf();
+    let publish = TestPublish::new(Write::HoldLock);
+    let before = marker_files(&home);
+    let mut supervisor = stop_supervisor(&home, &free_script())
+        .with_marker_publish(publish.clone())
+        .with_worker_wait(Duration::from_secs(2));
+    if childless {
+        supervisor = supervisor.without_child();
+    }
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let mut status = supervisor.subscribe();
+    let life = Lifetime::new();
+    let (exit, ()) = life
+        .run(&mut supervisor, async {
+            if childless {
+                let held = status.wait_for(|status| matches!(status, BackendStatus::Stopped));
+                let held = tokio::time::timeout(ADMIT_WAIT, held).await;
+                assert!(held.is_ok_and(|seen| seen.is_ok()), "the lifetime holds");
+            } else {
+                assert!(attached(&ops, &home).await, "generation 1 attached");
+            }
+            commit(&control, http_restart(false));
+            life.wait(DRAIN_BOUND, || life.exited()).await;
+        })
+        .await;
+    let still_blocked = publish.entered() && publish.outcomes().is_empty();
+    let refused = !replacement_claims(&home);
+    let unchanged = marker_files(&home) == before;
+    publish.release();
+    let freed = wait_until(ADMIT_WAIT, || replacement_claims(&home)).await;
+    assert_eq!(
+        exit.as_ref().ok(),
+        Some(&SupervisorExit::Stopped),
+        "childless {childless}: a pending marker stops: {exit:?}"
+    );
+    assert!(still_blocked, "childless {childless}: the writer was held");
+    assert!(
+        refused,
+        "childless {childless}: a replacement took the machine claim while the old writer was \
+         inside its renames"
+    );
+    assert!(
+        unchanged,
+        "childless {childless}: both marker paths are unchanged"
+    );
+    assert!(
+        freed,
+        "childless {childless}: the claim frees once the writer finishes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_cannot_claim_while_a_stalled_writer_publishes() {
+    stalled_writer_keeps_the_claim(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn childless_replacement_cannot_claim_while_a_stalled_writer_publishes() {
+    stalled_writer_keeps_the_claim(true).await;
+}
+
+/// The async owner is cut while its writer is admitted: the lifetime future and the supervisor
+/// drop, as the teardown cap and runtime shutdown drop them, before any epilogue runs. `write`
+/// parks the writer inside its renames (`HoldLock`) or before it stages (`GateFirst`, which then
+/// publishes, since no close ran). A replacement on the same home still cannot take the machine
+/// claim until the writer leaves, and the claim frees once it does.
+async fn cut_owner_keeps_the_claim(childless: bool, write: Write) {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path().to_path_buf();
+    let publish = TestPublish::new(write);
+    let mut supervisor = stop_supervisor(&home, &free_script())
+        .with_marker_publish(publish.clone())
+        .with_worker_wait(Duration::from_secs(2));
+    if childless {
+        supervisor = supervisor.without_child();
+    }
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let mut status = supervisor.subscribe();
+    let shutdown = watch::channel(false);
+    let entered = {
+        let lifetime = supervisor.run(shutdown.1);
+        let observe = async {
+            if childless {
+                let held = status.wait_for(|status| matches!(status, BackendStatus::Stopped));
+                let held = tokio::time::timeout(ADMIT_WAIT, held).await;
+                assert!(held.is_ok_and(|seen| seen.is_ok()), "the lifetime holds");
+            } else {
+                assert!(attached(&ops, &home).await, "generation 1 attached");
+            }
+            commit(&control, http_restart(false));
+            wait_until(ADMIT_WAIT, || publish.entered()).await
+        };
+        tokio::select! { biased;
+            entered = observe => entered,
+            exit = lifetime => panic!("childless {childless}: the lifetime ended first: {exit:?}"),
+        }
+        // The lifetime future drops here, cut at its await.
+    };
+    drop(supervisor);
+    let refused = !replacement_claims(&home);
+    publish.release();
+    let freed = wait_until(ADMIT_WAIT, || replacement_claims(&home)).await;
+    assert!(entered, "childless {childless}: the writer was admitted");
+    assert!(
+        refused,
+        "childless {childless}: a replacement took the machine claim after the owner was cut \
+         while the old writer was admitted"
+    );
+    assert!(
+        freed,
+        "childless {childless}: the claim frees once the writer finishes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_cannot_claim_after_the_owner_is_cut_mid_publication() {
+    cut_owner_keeps_the_claim(false, Write::HoldLock).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn childless_replacement_cannot_claim_after_the_owner_is_cut_mid_publication() {
+    cut_owner_keeps_the_claim(true, Write::HoldLock).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_cannot_claim_after_the_owner_is_cut_before_publication() {
+    cut_owner_keeps_the_claim(false, Write::GateFirst).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn childless_replacement_cannot_claim_after_the_owner_is_cut_before_publication() {
+    cut_owner_keeps_the_claim(true, Write::GateFirst).await;
 }

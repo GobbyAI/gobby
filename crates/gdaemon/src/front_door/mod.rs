@@ -183,7 +183,7 @@ impl FrontDoorState {
 }
 
 impl FrontDoorState {
-    pub(super) fn backend_unavailable(&self) -> Response<Body> {
+    pub(crate) fn backend_unavailable(&self) -> Response<Body> {
         health::unavailable_with_admission(
             self.target,
             self.backend_state,
@@ -240,6 +240,11 @@ impl FrontDoor {
         https: bool,
     ) -> Response<Body> {
         observe_peer(request.headers_mut(), peer, https);
+        // The loopback compat endpoint is reachable only from gdaemon's own client, never
+        // through either door, so it answers before claims, relays or the backend see it.
+        if is_internal_compat_path(request.uri().path()) {
+            return empty_not_found();
+        }
         let (backend_state, table) = match &self.door {
             Door::Backend { state, table } => (&**state, table),
             #[cfg(unix)]
@@ -321,7 +326,13 @@ impl FrontDoor {
         } else if preflight && !upgrade {
             claims::forward_preflight(backend_state, request).await
         } else {
-            serve_backend(backend_state, table, peer, request).await
+            // The request keeps the serve pool's write fence as it stands now, so a lease
+            // reacquired while it runs never lends it the new epoch.
+            let served = serve_backend(backend_state, table, peer, request);
+            match backend_state.context.serve_pool() {
+                Some(pool) => pool.capture_fence().scope(served).await,
+                None => served.await,
+            }
         };
         // CORS skips WebSocket upgrades, as Starlette's does.
         if !upgrade && response.extensions().get::<proxy::FromBackend>().is_none() {
@@ -366,6 +377,63 @@ async fn serve_backend(
     } else {
         table.dispatch(&state, request).await
     }
+}
+
+/// The Python backend's loopback-only compat endpoint prefix.
+const INTERNAL_COMPAT_PREFIX: &str = "/api/internal/mcp-compat";
+
+/// True for the compat prefix or any path under it, judged on the percent-decoded,
+/// dot-segment-normalized path, so an encoded or `..` spelling cannot reach the backend.
+fn is_internal_compat_path(path: &str) -> bool {
+    let path = normalized_path(path);
+    path.strip_prefix(INTERNAL_COMPAT_PREFIX.as_bytes())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+}
+
+/// `path` with every `%XX` octet decoded once, empty segments dropped and `.` and `..`
+/// segments removed (RFC 3986 section 5.2.4). Used only to classify a path.
+fn normalized_path(path: &str) -> Vec<u8> {
+    let raw = path.as_bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut index = 0;
+    while index < raw.len() {
+        let hex = |offset: usize| {
+            raw.get(index + offset)
+                .and_then(|byte| char::from(*byte).to_digit(16))
+        };
+        match (raw[index], hex(1), hex(2)) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                index += 3;
+            }
+            (byte, _, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    let mut segments: Vec<&[u8]> = Vec::new();
+    for segment in decoded.split(|byte| *byte == b'/') {
+        match segment {
+            b"" | b"." => {}
+            b".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let mut normalized = Vec::with_capacity(decoded.len());
+    for segment in segments {
+        normalized.push(b'/');
+        normalized.extend_from_slice(segment);
+    }
+    normalized
+}
+
+fn empty_not_found() -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response
 }
 
 /// Browser WebSocket entry: `/ws` and anything under `/ws/`.
@@ -421,6 +489,7 @@ fn observe_peer(headers: &mut HeaderMap, peer: SocketAddr, https: bool) {
                 && !FORWARDING_HEADERS
                     .into_iter()
                     .chain(auth::authenticated_headers())
+                    .chain(auth::INBOUND_STRIPPED_ONLY)
                     .any(|n| token.eq_ignore_ascii_case(n))
         })
         .map(str::to_owned)

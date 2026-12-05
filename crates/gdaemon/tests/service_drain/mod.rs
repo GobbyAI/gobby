@@ -2,11 +2,11 @@
 //! and during a start op, and a shutdown marker written after the stop's SIGTERM.
 //!
 //! The Rust leg serves `examples/rust_runner_serve_fixture` (Rust mode) with the real Python
-//! worker; the Python leg is the real gdaemon at its default. Both run the recovery park
-//! bootstrap, whose `drain` directive records the worker's signal, shutdown entry, clean exit and
-//! channel frames, and parks one drain point. Rows are seeded and read back through
-//! `tests/e2e/recovery_seed.py`. Tests print the skip line and return when `DATABASE_URL` is
-//! unset.
+//! worker; the Python leg serves `examples/python_runner_serve_fixture` (Python mode). Both run
+//! the recovery park bootstrap, whose `drain` directive records the worker's signal, shutdown
+//! entry, clean exit and channel frames, and parks one drain point. Rows are seeded and read back
+//! through `tests/e2e/recovery_seed.py`. Tests print the skip line and return when `DATABASE_URL`
+//! is unset.
 
 mod before_ready;
 mod late_marker;
@@ -24,11 +24,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, pid_alive, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, test_hub_url_or_skip,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
+use super::common::{python_serve, rust_serve};
 use super::full_daemon::python_seed;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
@@ -75,19 +76,6 @@ impl Leg {
 
 fn test_hub() -> Option<String> {
     test_hub_url_or_skip(&|name| std::env::var(name).ok())
-}
-
-fn rust_serve() -> PathBuf {
-    let example = Path::new(GDAEMON)
-        .parent()
-        .expect("the target directory")
-        .join("examples/rust_runner_serve_fixture");
-    assert!(
-        example.is_file(),
-        "build the examples first: {} is missing",
-        example.display()
-    );
-    example
 }
 
 /// One drain case: a name, the seeded sessions, the snapshot tables and the drain directive.
@@ -253,9 +241,14 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
     let written = case.clone();
     let bin = NativeBin::create()?;
     let gdaemon = bin.gdaemon();
-    let mut builder = FullDaemon::builder(&gdaemon, Path::new(REPO_ROOT))
+    let serve = match leg {
+        Leg::Python => python_serve(),
+        Leg::Rust => rust_serve(),
+    };
+    let daemon = FullDaemon::builder(&gdaemon, Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
+        .serve_binary(&serve)
         .seed(move |context: &SeedContext<'_>| {
             let key = python_seed(context)?;
             std::fs::write(context.home.join(CASE_FILE), written.to_string())
@@ -267,11 +260,7 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
             seeded.external_ids = output["external_ids"].clone();
             seeded.machine_id = output["machine_id"].clone();
             Ok(key)
-        });
-    if leg == Leg::Rust {
-        builder = builder.serve_binary(&rust_serve());
-    }
-    let daemon = builder
+        })
         .start()
         .map_err(|error| format!("the daemon starts: {error}"))?;
     let home = daemon.home().join("home");
@@ -582,8 +571,14 @@ impl Drain {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut samples = Vec::new();
         loop {
-            // Liveness is read before the state, so a dead sample's state was read after the reap.
-            let worker_alive = pid_alive(worker);
+            // The worker counts as gone once it is reaped: signal 0 still reaches an exited,
+            // unreaped process. Liveness is read before the state, so a gone worker's state was
+            // read after the reap.
+            let worker_alive = i32::try_from(worker).is_ok_and(|pid| {
+                // SAFETY: signal 0 only probes whether the pid names a process.
+                let probed = unsafe { libc::kill(pid, 0) };
+                probed == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            });
             if let Some(health) = self.health() {
                 samples.push(Sample {
                     state: health["gdaemon"]["admission"]["state"]

@@ -18,7 +18,7 @@ from contextlib import (
     nullcontext,
 )
 from datetime import date, datetime
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 import psycopg
 from psycopg import sql as psycopg_sql
@@ -74,6 +74,7 @@ from gobby.storage.hub.protocol import (
 )
 from gobby.storage.hub.read_scope import record_closed_writes, written_tables
 from gobby.storage.hub.transaction_deadline import TransactionDeadline, lone_read_timeouts
+from gobby.storage.hub.write_fence import StaleDeploymentAuthority, WriteFence, check
 from gobby.telemetry.instruments import observe_histogram
 from gobby.telemetry.query_timing import record_pool_acquire, record_query
 from gobby.utils.datetime import to_aware_utc, to_json_safe
@@ -89,6 +90,8 @@ _TUPLE_STATUSES = frozenset(
     {ExecStatus.TUPLES_OK, ExecStatus.SINGLE_TUPLE, ExecStatus.TUPLES_CHUNK}
 )
 _PLAIN_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+
+READ_ONLY_SNAPSHOT_SQL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
 
 _SQL_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -123,6 +126,9 @@ def is_pool_unavailable(exc: BaseException) -> bool:
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        if isinstance(current, StaleDeploymentAuthority):
+            # Lost authority is final, whatever outage preceded it.
+            return False
         if isinstance(current, PoolTimeout):
             return True
         if isinstance(current, psycopg.OperationalError):
@@ -140,15 +146,6 @@ def is_pool_unavailable(exc: BaseException) -> bool:
                     return True
         current = current.__cause__ or current.__context__
     return False
-
-
-class _TransactionContext(Protocol):
-    def __call__(
-        self,
-        *,
-        is_immediate: bool,
-        initial_lock: LockTarget | None = None,
-    ) -> AbstractContextManager[Transaction]: ...
 
 
 @contextmanager
@@ -292,26 +289,24 @@ def open_advisory_lock_connection(
 
 
 @contextmanager
-def native_transaction(
-    transaction_context: _TransactionContext,
-    *,
-    immediate: bool,
-    lock: LockTarget | None,
-) -> Iterator[Transaction]:
-    """Open one native PostgreSQL transaction."""
-    with transaction_context(is_immediate=immediate, initial_lock=lock) as txn:
-        yield txn
-
-
-@contextmanager
 def transaction_context(
     open_pool: Callable[[], None],
     connection: Callable[[], AbstractContextManager[psycopg.Connection[Any]]],
     *,
     is_immediate: bool,
     initial_lock: LockTarget | None = None,
+    fence: WriteFence | None = None,
+    read_only_snapshot: bool = False,
+    bounds: tuple[int, int] | None = None,
 ) -> Iterator[Transaction]:
-    """Own a pooled connection and run callbacks after its transaction commits."""
+    """Own a pooled connection and run callbacks after its transaction commits.
+
+    The transaction's characteristics come first: a ``read_only_snapshot`` sets
+    REPEATABLE READ READ ONLY, then any ``bounds`` set its statement and lock
+    timeouts. An armed ``fence`` then runs its prelude ahead of every other
+    command, the initial lock included. A read-only snapshot skips the prelude:
+    PostgreSQL refuses its writes, and its snapshot would predate the lock wait.
+    """
     open_pool()
     with connection() as conn:
         txn = _PostgresTransaction(
@@ -322,9 +317,16 @@ def transaction_context(
         commit_submitted = False
         try:
             with conn.transaction():
-                if initial_lock is not None:
-                    txn._acquire_lock_target(initial_lock)
-                yield txn
+                if read_only_snapshot:
+                    conn.execute(READ_ONLY_SNAPSHOT_SQL)
+                with nullcontext() if bounds is None else txn._deadline.bounds(*bounds):
+                    if fence is not None and not read_only_snapshot:
+                        if bounds is None:
+                            txn._deadline.prepare()
+                        check(conn, fence)
+                    if initial_lock is not None:
+                        txn._acquire_lock_target(initial_lock)
+                    yield txn
                 # PostgreSQL answers COMMIT of an aborted transaction with
                 # ROLLBACK and psycopg reports success, so a swallowed statement
                 # error would silently discard every write and still run the

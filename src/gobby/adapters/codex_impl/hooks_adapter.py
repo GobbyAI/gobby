@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
+import os
 import re
 import shlex
 import time
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from threading import Lock
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 
 from gobby.adapters.base import (
     BaseAdapter,
@@ -30,6 +35,7 @@ from gobby.adapters.codex_impl.execution_chain import (
 from gobby.adapters.codex_impl.lifecycle_events import annotate_codex_hook_event
 from gobby.adapters.codex_impl.literal_shell_calls import literal_exec_calls, literal_shell_calls
 from gobby.adapters.codex_impl.native_exec_failures import is_simple_native_exec_cell
+from gobby.adapters.codex_impl.rollout_prefix import TRANSCRIPT_READ_CHUNK_BYTES, RolloutPrefix
 from gobby.adapters.codex_impl.shared import (
     TOOL_MAP as SHARED_TOOL_MAP,
 )
@@ -45,6 +51,7 @@ from gobby.hooks.checkout_reads import node_origin
 from gobby.hooks.events import HookEvent, HookEventType, HookResponse, SessionSource
 from gobby.hooks.shell_execution import literal_shell_workdir
 from gobby.sessions.reasoning_effort import observed_reasoning_effort
+from gobby.sessions.transcript_index_sidecar import INDEX_CACHE_MAX_ENTRIES
 from gobby.sessions.transcripts.base import ParsedMessage
 from gobby.sessions.transcripts.codex import CodexTranscriptParser
 from gobby.sessions.transcripts.codex_items import normalize_command_execution
@@ -53,8 +60,6 @@ if TYPE_CHECKING:
     from gobby.hooks.hook_manager import HookManager
 
 logger = logging.getLogger(__name__)
-
-_TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024
 
 
 def _node_shell_workdir(input_data: dict[str, Any]) -> str | None:
@@ -100,48 +105,99 @@ def _held_cell_refusal(chain: dict[str, Any]) -> str | None:
     )
 
 
+@dataclass
+class _ShellProofPrefix(RolloutPrefix):
+    parser: CodexTranscriptParser = field(default_factory=CodexTranscriptParser)
+    calls: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    lines: int = 0
+
+
+@dataclass
+class _ShellProofReader:
+    lock: Lock = field(default_factory=Lock)
+    prefix: _ShellProofPrefix | None = None
+
+
+@lru_cache(maxsize=INDEX_CACHE_MAX_ENTRIES)
+def _shell_proof_reader(transcript_path: str) -> _ShellProofReader:
+    return _ShellProofReader()
+
+
+def _read_shell_proof(
+    reader: _ShellProofReader, transcript: BinaryIO, transcript_path: str, command: str
+) -> _PendingLookup:
+    before = os.fstat(transcript.fileno())
+    prefix = reader.prefix or _ShellProofPrefix()
+    # Publish only after the whole read succeeds, including if the parser raises.
+    reader.prefix = None
+    digest = prefix.verified_hash(transcript)
+    if digest is None:
+        prefix = _ShellProofPrefix()
+        digest = hashlib.sha256()
+
+    incomplete = False
+    remaining = before.st_size - prefix.size
+    while remaining > 0:
+        line = transcript.readline(remaining)
+        if not line.endswith(b"\n"):
+            incomplete = True
+            break
+        remaining -= len(line)
+        record = json.loads(line.decode("utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError(f"non-object provider record at line {prefix.lines}")
+        parsed = prefix.parser.parse_record(record, prefix.lines)
+        if (
+            isinstance(parsed, ParsedMessage)
+            and parsed.content_type == "tool_use"
+            and parsed.tool_use_id
+            and parsed.tool_name
+            and (parsed.tool_name in FUNCTIONS_EXEC_NAMES or parsed.tool_name in DIRECT_EXEC_NAMES)
+        ):
+            prefix.calls[parsed.tool_use_id] = (parsed.tool_name, parsed.tool_input or {})
+        digest.update(line)
+        prefix.size += len(line)
+        prefix.lines += 1
+    prefix.digest = digest.digest()
+    chain = prefix.parser.snapshot_state()["execution_chain"]
+    open_calls = {
+        entry["outer_call_id"]
+        for kind in ("calls", "cells", "sessions")
+        for entry in chain[kind].values()
+    }
+    prefix.calls = {key: value for key, value in prefix.calls.items() if key in open_calls}
+    # Never lend an earlier call's cwd if the file was replaced or edited during the read.
+    after = os.stat(transcript_path)
+    if not os.path.samestat(before, after) or (before.st_size, before.st_ctime_ns) != (
+        after.st_size,
+        after.st_ctime_ns,
+    ):
+        if os.path.samestat(before, after) and after.st_size > before.st_size:
+            # A retry verifies these exact bytes before reusing the parser state.
+            reader.prefix = prefix
+        return _PendingLookup(None, "rollout changed during lookup", retryable=True)
+    reader.prefix = prefix
+    if incomplete:
+        return _PendingLookup(
+            None, f"incomplete provider record at line {prefix.lines}", retryable=True
+        )
+    return _match_pending_shell(chain, prefix.calls, command)
+
+
 def _pending_shell_lookup(transcript_path: str, command: str) -> _PendingLookup:
-    """Read the rollout once and prove the pending call that launched ``command``."""
-    parser = CodexTranscriptParser()
-    validated: dict[str, str | None] = {}
-    batches: dict[str, list[dict[str, Any]]] = {}
-    simple_cells: set[str] = set()
-    try:
-        with Path(transcript_path).open(encoding="utf-8") as transcript:
-            for index, line in enumerate(transcript):
-                if not line.endswith("\n"):
-                    # An incomplete provider record cannot prove the active call.
-                    return _PendingLookup(
-                        None, f"incomplete provider record at line {index}", retryable=True
-                    )
-                json.loads(line)  # A malformed record could hide a competing pending call.
-                parsed = parser.parse_line(line, index)
-                if isinstance(parsed, ParsedMessage) and parsed.content_type == "tool_use":
-                    arguments = parsed.tool_input or {}
-                    if parsed.tool_use_id and parsed.tool_name in FUNCTIONS_EXEC_NAMES:
-                        if is_simple_native_exec_cell(arguments.get("raw")):
-                            simple_cells.add(parsed.tool_use_id)
-                        calls = literal_exec_calls(arguments.get("raw"))
-                        if calls is not None and len(calls) > 1:
-                            # Attribution reads every member; only absolute workdirs prove cwd.
-                            batches[parsed.tool_use_id] = calls
-                            if literal_shell_calls(arguments.get("raw")) is not None:
-                                cwd = arguments.get("cwd")
-                                validated[parsed.tool_use_id] = (
-                                    cwd if isinstance(cwd, str) else None
-                                )
-                    if parsed.tool_use_id and (
-                        parsed.tool_name in DIRECT_EXEC_NAMES
-                        or (
-                            parsed.tool_name in FUNCTIONS_EXEC_NAMES
-                            and functions_exec_shell_input(arguments.get("raw")) is not None
-                        )
-                    ):
-                        cwd = arguments.get("cwd")
-                        validated[parsed.tool_use_id] = cwd if isinstance(cwd, str) else None
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        return _PendingLookup(None, f"rollout unreadable or malformed: {exc}")
-    chain = parser.snapshot_state()["execution_chain"]
+    """Verify the parsed prefix and read appended records from the same descriptor."""
+    reader = _shell_proof_reader(transcript_path)
+    with reader.lock:
+        try:
+            with Path(transcript_path).open("rb") as transcript:
+                return _read_shell_proof(reader, transcript, transcript_path, command)
+        except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+            return _PendingLookup(None, f"rollout unreadable or malformed: {exc}")
+
+
+def _match_pending_shell(
+    chain: dict[str, Any], calls: dict[str, tuple[str, dict[str, Any]]], command: str
+) -> _PendingLookup:
     # Process IDs describe commands that already started. Losing old process
     # receipts must not poison a new command's cwd proof; unresolved calls, yielded
     # cells, and unattributed sessions that can still be typed into stay fail closed
@@ -165,6 +221,24 @@ def _pending_shell_lookup(transcript_path: str, command: str) -> _PendingLookup:
         for entry in chain["sessions"].values()
         if entry["literal_command"] is None
     )
+    validated: dict[str, str | None] = {}
+    batches: dict[str, list[dict[str, Any]]] = {}
+    simple_cells: set[str] = set()
+    for outer in pending.keys() & calls.keys():
+        name, arguments = calls[outer]
+        raw = arguments.get("raw")
+        if name in FUNCTIONS_EXEC_NAMES:
+            if is_simple_native_exec_cell(raw):
+                simple_cells.add(outer)
+            batch = literal_exec_calls(raw)
+            if batch is not None and len(batch) > 1:
+                batches[outer] = batch
+                if literal_shell_calls(raw) is None:
+                    continue
+            elif functions_exec_shell_input(raw) is None:
+                continue
+        cwd = arguments.get("cwd")
+        validated[outer] = cwd if isinstance(cwd, str) else None
     invocations = [
         {**entry, "literal_command": call["cmd"], "workdir": call.get("workdir")}
         for entry in pending.values()
@@ -270,7 +344,7 @@ def _command_execution_result(input_data: dict[str, Any]) -> dict[str, Any] | No
             position = transcript.tell()
             pending = b""
             while position > 0:
-                read_size = min(_TRANSCRIPT_READ_CHUNK_BYTES, position)
+                read_size = min(TRANSCRIPT_READ_CHUNK_BYTES, position)
                 position -= read_size
                 transcript.seek(position)
                 records = (transcript.read(read_size) + pending).split(b"\n")

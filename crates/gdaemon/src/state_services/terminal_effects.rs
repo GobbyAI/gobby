@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::{ATTACH_HISTORY_LINES, TerminalWsEffects};
+use super::terminal_ws::{ATTACH_HISTORY_LINES, TerminalWsEffects};
 use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};

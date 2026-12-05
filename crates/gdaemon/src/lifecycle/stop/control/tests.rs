@@ -382,3 +382,171 @@ fn hand_off_and_finish_generation_serialize() {
         );
     }
 }
+
+/// Review finding 3, round 2: the generation an admitted claim entered under is replaced
+/// between its reservation and its commit. The commit is refused, and the replacement's flag
+/// is never set, not even while the doomed reservation is held.
+#[test]
+fn admitted_commit_refused_once_its_generation_is_replaced_before_publication() {
+    let (control, mut requests) = StopControl::new();
+    let first = StopFlag::new();
+    control.attach(first.clone());
+    let admitted = control.admitted_under();
+    let reservation = control
+        .begin_admitted(Instant::now(), admitted)
+        .expect("a current admission reserves the stop");
+    assert!(
+        first.is_set(),
+        "the reservation fences the admitted generation"
+    );
+
+    let replacement = StopFlag::new();
+    control.attach(replacement.clone());
+    assert!(
+        !replacement.is_set(),
+        "a reservation the attach superseded fenced the replacement generation"
+    );
+    let Err((error, returned)) = reservation.hand_off(restart()) else {
+        panic!("a reservation whose generation was replaced committed its stop");
+    };
+    assert_eq!(error, BeginError::Superseded);
+    drop(returned);
+    assert!(requests.try_recv().is_none(), "nothing was queued");
+    assert!(control.exit_intent().borrow().is_none());
+    assert!(!control.in_progress());
+    assert!(!replacement.is_set(), "the replacement stays unfenced");
+
+    // A claim under the replacement still commits, and fences it.
+    let admitted = control.admitted_under();
+    let reservation = control
+        .begin_admitted(Instant::now(), admitted)
+        .expect("the replacement's admission reserves the stop");
+    assert!(reservation.hand_off(restart()).is_ok());
+    assert!(replacement.is_set());
+    assert!(requests.try_recv().is_some());
+}
+
+/// Review finding 3, round 2: an admission retired between an admitted reservation and its
+/// commit (a generation taken for a stop, a lifetime's end) refuses the commit.
+#[test]
+fn admitted_commit_refused_once_its_admission_is_retired_before_publication() {
+    let (control, mut requests) = StopControl::new();
+    let flag = StopFlag::new();
+    control.attach(flag.clone());
+    let admitted = control.admitted_under();
+    let reservation = control
+        .begin_admitted(Instant::now(), admitted)
+        .expect("a current admission reserves the stop");
+    control.retire_admission();
+    let Err((error, returned)) = reservation.hand_off(restart()) else {
+        panic!("a reservation whose admission was retired committed its stop");
+    };
+    assert_eq!(error, BeginError::Superseded);
+    drop(returned);
+    assert!(requests.try_recv().is_none());
+    assert!(!control.in_progress());
+    assert!(
+        !flag.is_set(),
+        "the released reservation lifts its own fence"
+    );
+}
+
+fn commit_admitted(control: &StopControl) {
+    let reservation = control
+        .begin_admitted(Instant::now(), control.admitted_under())
+        .expect("a current admission reserves the stop");
+    assert!(reservation.hand_off(restart()).is_ok());
+}
+
+fn assert_settled(control: &StopControl, requests: &mut StopRequests, why: &str) {
+    assert!(
+        requests.try_recv().is_none(),
+        "{why}: the stale stop was dispatched"
+    );
+    assert!(
+        !control.in_progress(),
+        "{why}: the reservation was not settled"
+    );
+    assert!(
+        control.exit_intent().borrow().is_none(),
+        "{why}: exit_intent still reads a budget"
+    );
+}
+
+/// Review finding 3, round 2: an admitted commit after its lifetime's lease is published lost
+/// is refused, and a stop committed before the loss is not dispatched after it.
+#[test]
+fn a_lost_lease_refuses_the_commit_and_drops_the_queued_stop() {
+    let (lease, watch) = watch::channel(LeaseState::Active);
+    let (control, mut requests) = StopControl::new();
+    control.bind_lease(watch);
+    let admitted = control.admitted_under();
+    lease.send_replace(LeaseState::Lost);
+    assert!(matches!(
+        control.begin_admitted(Instant::now(), admitted),
+        Err(BeginError::Superseded)
+    ));
+
+    let (lease, watch) = watch::channel(LeaseState::Active);
+    control.bind_lease(watch);
+    commit_admitted(&control);
+    lease.send_replace(LeaseState::Lost);
+    assert_settled(&control, &mut requests, "lost lease");
+}
+
+/// A reacquired lease republishes Active; a stop committed under the earlier authority is
+/// still not dispatched.
+#[test]
+fn a_reacquired_lease_does_not_revive_a_stop_of_the_earlier_authority() {
+    let (lease, watch) = watch::channel(LeaseState::Active);
+    let (control, mut requests) = StopControl::new();
+    control.bind_lease(watch);
+    commit_admitted(&control);
+    lease.send_replace(LeaseState::Lost);
+    lease.send_replace(LeaseState::Active);
+    assert_settled(&control, &mut requests, "reacquired lease");
+}
+
+/// The lifetime's end drops an admitted stop it left queued and settles its reservation, so
+/// the next lifetime's first attach is not fenced. A queued signal stop survives the end.
+#[test]
+fn lifetime_end_settles_a_queued_admitted_stop_and_keeps_a_signal_stop() {
+    let (_lease, watch) = watch::channel(LeaseState::Active);
+    let (control, mut requests) = StopControl::new();
+    control.bind_lease(watch);
+    commit_admitted(&control);
+    requests.end_lifetime();
+    let next = StopFlag::new();
+    control.attach(next.clone());
+    assert!(!next.is_set(), "the next lifetime's generation was fenced");
+    assert_settled(&control, &mut requests, "lifetime end");
+
+    control.commit_signal(Instant::now());
+    requests.end_lifetime();
+    let signal = requests
+        .try_recv()
+        .expect("the signal stop outlives the lifetime");
+    assert_eq!(signal.request.source, "signal");
+    assert!(control.in_progress());
+}
+
+/// The intended boundary inside one lifetime: an admitted stop committed while no worker is
+/// attached (a crash backoff) is still dispatched after the next generation attaches, and that
+/// attach fences the generation before its first frame. Only a lifetime's end drops it.
+#[test]
+fn a_childless_admitted_stop_reaches_the_next_generation_fenced() {
+    let (_lease, watch) = watch::channel(LeaseState::Active);
+    let (control, mut requests) = StopControl::new();
+    control.bind_lease(watch);
+    commit_admitted(&control);
+    let next = StopFlag::new();
+    control.attach(next.clone());
+    assert!(
+        next.is_set(),
+        "the generation attached after the commit is fenced"
+    );
+    assert!(
+        requests.try_recv().is_some(),
+        "a stop committed in the same lifetime is dispatched"
+    );
+}

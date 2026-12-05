@@ -26,7 +26,7 @@ pub(super) const BROWSER_REFUSED: &str =
     r#"{"type": "error", "code": "ERROR", "message": "Browser message refused"}"#;
 
 /// Python's envelope for a handler that failed, carrying no detail of the failure.
-const INTERNAL_ERROR: &str =
+pub(super) const INTERNAL_ERROR: &str =
     r#"{"type": "error", "code": "ERROR", "message": "Internal server error"}"#;
 
 /// The message types a confined browser may send: Python's `BROWSER_WS_MESSAGES`
@@ -168,7 +168,7 @@ impl Claims<'_> {
 
 /// Python's browser gate (`src/gobby/servers/websocket/server.py:500-509`): a confined
 /// caller may send only allow-listed types whose selectors at every depth match its claim.
-fn permitted(caller: &Caller, kind: &str, frame: &Value) -> bool {
+pub(super) fn permitted(caller: &Caller, kind: &str, frame: &Value) -> bool {
     match caller {
         Caller::BrowserConfined(confinement) => {
             BROWSER_WS_MESSAGES.contains(&kind)

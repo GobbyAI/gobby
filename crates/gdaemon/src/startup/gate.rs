@@ -3,10 +3,17 @@
 //! The gate runs once per Rust-mode start, inside the supervised lifetime, after the entry
 //! heartbeat verified the lease and before any service is admitted or any worker spawned. Every
 //! attempt is one transaction on the lease's own session ([`ActiveDaemonLease::run_fenced`]): it
-//! takes the terminal fence's transaction advisory lock, then terminates every backend named
-//! under this deployment's hub prefix until none is left. The session that holds the lease runs
-//! every statement, so a lost lease session ends the gate's statements with it, and a contender
-//! can take the lease only once the old gate can no longer terminate anything.
+//! terminates the backends it sees named under this deployment's hub prefix, takes the terminal
+//! fence's transaction advisory lock exclusively, then terminates every such backend until none
+//! is left. The session that holds the lease runs every statement, so a lost lease session ends
+//! the gate's statements with it, and a contender can take the lease only once the old gate can
+//! no longer terminate anything.
+//!
+//! Every predecessor write runs in a guarded transaction that holds the fence shared to its end
+//! ([`gobby_core::write_fence`]). The termination before the exclusive wait ends the hub-named
+//! holders the attempt can see, so they cannot hold the wait to its lock timeout. A holder that
+//! arrives after that scan, or one outside the prefix (a native daemon's pool), holds the
+//! exclusive wait until it ends: past the gate's budget the gate fails and admits nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,15 +114,43 @@ pub async fn sever_predecessors(
     sever_with(lease, request, None).await
 }
 
-/// A test's pause in the gate: after the fence is held and the predecessors are listed, before
-/// the first termination.
+/// Where a test's pause holds the gate's first attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PausePoint {
+    /// At the attempt's start, before anything is terminated.
+    Start,
+    /// Right before the attempt's exclusive wait for the fence.
+    BeforeLock,
+    /// Once the fence is held, before the termination loop.
+    #[default]
+    Severing,
+}
+
+/// A test's pause in the gate, at its [`PausePoint`].
 #[derive(Default)]
 pub struct GatePause {
     reached: Notify,
     resume: Notify,
+    at: PausePoint,
 }
 
 impl GatePause {
+    /// A pause at `point`.
+    pub fn at(point: PausePoint) -> Self {
+        Self {
+            at: point,
+            ..Self::default()
+        }
+    }
+
+    /// Holds the gate here once, if this is the pause's point.
+    async fn hold(pause: &mut Option<Arc<Self>>, point: PausePoint) {
+        if let Some(held) = pause.take_if(|pause| pause.at == point) {
+            held.reached.notify_one();
+            held.resume.notified().await;
+        }
+    }
+
     /// Returns once the gate has reached the pause.
     pub async fn reached(&self) {
         self.reached.notified().await;
@@ -223,6 +258,11 @@ impl Scope {
         deadline: Instant,
         mut pause: Option<Arc<GatePause>>,
     ) -> Result<(), AttemptError> {
+        GatePause::hold(&mut pause, PausePoint::Start).await;
+        // A hub-named predecessor holding the fence shared would hold the exclusive wait below
+        // to its lock timeout; the ones this scan sees end first.
+        self.terminate_visible(transaction).await?;
+        GatePause::hold(&mut pause, PausePoint::BeforeLock).await;
         if let Err(error) = transaction
             .query_one("SELECT pg_advisory_xact_lock($1)", &[&self.key])
             .await
@@ -233,6 +273,7 @@ impl Scope {
                 error.into()
             });
         }
+        GatePause::hold(&mut pause, PausePoint::Severing).await;
         loop {
             // pg_stat_activity is a per-transaction snapshot; it must be cleared to observe a
             // terminated backend's exit (runner_gate.py:87-91).
@@ -248,20 +289,31 @@ impl Scope {
                     "Predecessor backends remained alive after termination: {pids:?}"
                 )));
             }
-            if let Some(pause) = pause.take() {
-                pause.reached.notify_one();
-                pause.resume.notified().await;
-            }
-            for pid in pids {
-                transaction
-                    .query_one(
-                        "SELECT pg_terminate_backend($1, $2)",
-                        &[&pid, &TERMINATE_TIMEOUT_MS],
-                    )
-                    .await?;
-            }
+            Self::terminate(transaction, &pids).await?;
             sleep(SEVER_POLL).await;
         }
+    }
+
+    /// One pass over the predecessors visible now, before the exclusive wait.
+    async fn terminate_visible(&self, transaction: &Transaction<'_>) -> Result<(), AttemptError> {
+        transaction
+            .execute("SELECT pg_stat_clear_snapshot()", &[])
+            .await?;
+        let pids = self.predecessors(transaction).await?;
+        Self::terminate(transaction, &pids).await
+    }
+
+    /// Terminates each of `pids`, waiting up to [`TERMINATE_TIMEOUT_MS`] for each to exit.
+    async fn terminate(transaction: &Transaction<'_>, pids: &[i32]) -> Result<(), AttemptError> {
+        for pid in pids {
+            transaction
+                .query_one(
+                    "SELECT pg_terminate_backend($1, $2)",
+                    &[pid, &TERMINATE_TIMEOUT_MS],
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Every other backend of this database named under the hub prefix and outside the excluded
@@ -370,3 +422,7 @@ impl StartGate for PgStartGate {
 #[cfg(test)]
 #[path = "gate/tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "gate/fence_tests.rs"]
+mod fence_tests;

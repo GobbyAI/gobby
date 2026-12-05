@@ -173,10 +173,13 @@ async def _serve_in_process(
         return create
 
     monkeypatch.setattr("gobby.worker.facade.runner_create_factory", factory)
+    # Closing the channel past READY runs the worker's stop. In process, the shutdown sequence
+    # would reap pytest's own children, so it is a no-op here; child tests run the real one.
+    monkeypatch.setattr("gobby.worker.stop._shutdown_runner", AsyncMock(name="shutdown_runner"))
     parent, child = socket.socketpair()
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(
-        serve_worker(WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL))
+        serve_worker(WorkerBoot(channel_fd=child.detach(), fencing_epoch=1, credential=CREDENTIAL))
     )
     return serve, reader, writer
 
@@ -563,7 +566,10 @@ def test_sigterm_after_http_serve_passes_the_stored_server_and_run_daemon_callba
 
     child.sigterm()
 
-    assert child.wait() == 0, f"the worker did not exit 0: {child.stderr()}"
+    code = child.wait()
+    records = child.records()
+    last = records[-1]["event"] if records else None
+    assert code == 0, f"the worker did not exit 0 (last phase {last}): {child.stderr()}"
     entered = child.records("shutdown_entered")
     assert len(entered) == 1, f"shutdown_daemon_services ran {len(entered)} times"
     call = entered[0]
@@ -607,8 +613,10 @@ def test_sigterm_after_the_real_http_serve_runs_python_sequence_in_the_marked_wo
 
     child.sigterm()
 
-    assert child.wait() == 0, f"the worker did not exit 0: {child.stderr()}"
+    code = child.wait()
     records = child.records()
+    last = records[-1]["event"] if records else None
+    assert code == 0, f"the worker did not exit 0 (last phase {last}): {child.stderr()}"
     entered = child.records("shutdown_entered")
     assert len(entered) == 1, f"shutdown_daemon_services ran {len(entered)} times"
     call = entered[0]

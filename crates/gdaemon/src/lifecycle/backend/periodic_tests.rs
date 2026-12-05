@@ -1532,6 +1532,8 @@ async fn clean_order(mode: RunMode) -> (Vec<RecoverySlot>, Vec<RecoverySlot>, bo
         mode,
         BIND_MS,
     );
+    // This order runs with no periodic registry, which a Rust-mode readiness slot refuses.
+    driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
     let mut channel = clean_order_channel(GENERATION, mode);
     let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
     let round = Round {
@@ -1900,7 +1902,7 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home, &BTreeSet::new());
+    let (registry, deps) = super::daemon_lease(home, &BTreeSet::new(), None);
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -2007,7 +2009,10 @@ impl gobby_core::route_family::RouteFamily<()> for NamedFamily {
 static GATED_FAMILY: NamedFamily = NamedFamily("probe-gated-family");
 const UNGATED_STEP: &str = "probe-ungated-step";
 
-fn probe_native(_database_url: &str) -> std::io::Result<Arc<dyn NativeStep>> {
+fn probe_native(
+    _database_url: &str,
+    _fence: Option<&gobby_core::write_fence::WriteFence>,
+) -> std::io::Result<Arc<dyn NativeStep>> {
     Ok(Arc::new(ProbeNative {
         runs: Arc::default(),
         stubborn: false,
@@ -2050,7 +2055,14 @@ fn a_family_gated_native_binds_when_its_family_runs_native() {
         family: &GATED_FAMILY,
         backend: gobby_core::bootstrap::RouteBackend::Native,
     }]);
-    super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
+    super::bind_natives(
+        &registry,
+        &entries,
+        "postgresql://unused",
+        None,
+        &families,
+        true,
+    );
     assert_eq!(
         registry.bound_natives(),
         [NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]
@@ -2069,7 +2081,14 @@ fn a_hub_only_native_binds_on_a_hub_and_stays_with_the_worker_on_a_node() {
             family: &GATED_FAMILY,
             backend: gobby_core::bootstrap::RouteBackend::Native,
         }]);
-        super::bind_natives(&registry, &entries, "postgresql://unused", &families, hub);
+        super::bind_natives(
+            &registry,
+            &entries,
+            "postgresql://unused",
+            None,
+            &families,
+            hub,
+        );
         assert_eq!(registry.bound_natives(), bound, "hub {hub}");
     }
 }
@@ -2085,7 +2104,14 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
             family: &GATED_FAMILY,
             backend,
         }]);
-        super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
+        super::bind_natives(
+            &registry,
+            &entries,
+            "postgresql://unused",
+            None,
+            &families,
+            true,
+        );
         // Admission schedules only bound natives, so the worker keeps the gated step.
         assert_eq!(
             registry.bound_natives(),

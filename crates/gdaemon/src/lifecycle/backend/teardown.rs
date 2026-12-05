@@ -21,9 +21,14 @@ impl BackendSupervisor {
     }
 
     /// T1: settles the heartbeat in flight. Cut at its end, it leaves the heartbeat to the
-    /// pulse's drop and to the loss that is published before the release.
-    pub(super) async fn settle_pulse(&self, pulse: &mut Pulse<'_>) {
-        let end = self.teardown_end(T1_JOBS);
+    /// pulse's drop and to the loss that is published before the release. After a stop's
+    /// periodic cut, `cut_end` is that cut's T1 end and the settle ends by it too, so one T1
+    /// deadline covers the join and the settle and a late cut leaves T2 to T4 their time (J18).
+    pub(super) async fn settle_pulse(&self, pulse: &mut Pulse<'_>, cut_end: Option<Instant>) {
+        let end = match (self.teardown_end(T1_JOBS), cut_end) {
+            (Some(end), Some(cut_end)) => Some(end.min(cut_end)),
+            (end, cut_end) => end.or(cut_end),
+        };
         report_settle(by_end(end, pulse.settle()).await);
         self.teardown_phase("jobs_ended");
     }

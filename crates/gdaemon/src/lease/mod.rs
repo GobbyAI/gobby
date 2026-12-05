@@ -73,6 +73,11 @@ impl LeaseLoss {
             held
         });
     }
+
+    /// A receiver of the lease watch with its current value marked seen.
+    pub fn watch(&self) -> watch::Receiver<LeaseState> {
+        self.0.subscribe()
+    }
 }
 
 /// One lifetime of the services that run under this lease. While it is open, nothing else
@@ -182,6 +187,16 @@ impl ActiveDaemonLease {
             .filter(|owner| !owner.client.is_closed())
             .filter(|_| *self.state.borrow() == LeaseState::Active)
             .map(|owner| &owner.fence)
+    }
+
+    /// The write fence a lifetime admitted on this lease binds its guarded transactions to:
+    /// the deployment's token and the epoch its installed authority holds. None only without an
+    /// authority. A loss published since the last heartbeat leaves it: the epoch is the one the
+    /// heartbeat verified, and a successor's rotation refuses every write bound to it.
+    pub fn write_fence(&self) -> Option<gobby_core::write_fence::WriteFence> {
+        self.authority.as_ref().map(|owner| {
+            gobby_core::write_fence::WriteFence::new(&self.deployment_token, owner.fence.epoch)
+        })
     }
 
     /// Uses gcore's bounded connection/TLS contract, then detaches the session.

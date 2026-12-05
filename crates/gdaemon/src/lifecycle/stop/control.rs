@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use super::budget::{self, StopBudget};
 use crate::admin_lifecycle::handlers::RestartTicket;
 use crate::admin_lifecycle::ports::HandoffGuard;
+use crate::lease::LeaseState;
 use crate::lifecycle::shutdown_intent::{MarkerIntent, MarkerSlot};
 use crate::lifecycle::worker_ops::StopFlag;
 
@@ -54,6 +55,25 @@ pub struct CommittedStop {
     pub stop_id: u64,
     pub(crate) ticket: Option<RestartTicket>,
     pub(crate) handoff_guard: Option<HandoffGuard>,
+    /// An admitted claim's lease lifetime; None for a signal's stop, which outlives it.
+    binding: Option<Binding>,
+}
+
+/// The lease lifetime an admitted stop was committed in. Its dispatch is refused once that
+/// lifetime has ended or its lease has been published lost.
+#[derive(Debug)]
+struct Binding {
+    lifetime: u64,
+    lease: Option<watch::Receiver<LeaseState>>,
+}
+
+/// Whether a bound lease still holds the authority it held when bound: no lease (no lease
+/// lifetime runs), or a watch that has not changed since and reads Active. A reacquisition
+/// republishes Active, so it changes the watch and ends the old authority.
+fn lease_live(lease: Option<&watch::Receiver<LeaseState>>) -> bool {
+    lease.is_none_or(|lease| {
+        !lease.has_changed().unwrap_or(true) && *lease.borrow() == LeaseState::Active
+    })
 }
 
 /// Why no reservation was taken or committed.
@@ -63,13 +83,47 @@ pub enum BeginError {
     StopBusy,
     /// The supervisor that would run the stop is gone.
     StopUnavailable,
+    /// The admission the claim entered under ended before its commit: its generation was
+    /// replaced or ended, or its lease lifetime ended.
+    Superseded,
 }
+
+/// The admission a lifecycle claim entered under: the attached generation and the lease
+/// lifetime current at its entry. A commit is refused once either has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmittedUnder(u64);
 
 /// The reservation's state and the attached generation's flag, behind one lock.
 #[derive(Default)]
 struct Reserved {
     started: bool,
     flag: Option<StopFlag>,
+    /// Advances each time a generation is attached or ended and at each lease lifetime's start
+    /// and end, so an identity taken before any of them no longer matches.
+    admission: u64,
+    /// Advances at each lease lifetime's end; a queued admitted stop of an earlier one is
+    /// dropped and its reservation settled.
+    lifetime: u64,
+    /// The current lifetime's lease watch, marked seen when bound.
+    lease: Option<watch::Receiver<LeaseState>>,
+    /// An admitted reservation is held and not yet committed. An attach supersedes it, so the
+    /// attached generation is not fenced for it.
+    bound: bool,
+}
+
+impl Reserved {
+    /// Whether a claim admitted under `admitted` may still reserve or commit.
+    fn admits(&self, AdmittedUnder(admission): AdmittedUnder) -> bool {
+        admission == self.admission && lease_live(self.lease.as_ref())
+    }
+
+    /// Whether a queued stop may still be dispatched: a signal's always, an admitted claim's
+    /// only in the lease lifetime it was committed in, while that lease holds.
+    fn dispatches(&self, stop: &CommittedStop) -> bool {
+        stop.binding.as_ref().is_none_or(|binding| {
+            binding.lifetime == self.lifetime && lease_live(binding.lease.as_ref())
+        })
+    }
 }
 
 struct Inner {
@@ -105,6 +159,10 @@ pub struct StopReservation {
     committed: bool,
     ticket: Option<RestartTicket>,
     handoff_guard: Option<HandoffGuard>,
+    /// The admission an admitted claim reserved under, rechecked at its commit.
+    admitted: Option<AdmittedUnder>,
+    /// The flag this reservation set, which a release lifts.
+    fenced: Option<StopFlag>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -150,23 +208,68 @@ impl StopControl {
 
     /// Registers the attached generation's flag, replacing the last one. A stop already in
     /// progress sets it at once, so a generation that turns ready after `begin` writes no frame.
+    /// An uncommitted admitted reservation is the exception: this attach ends its admission,
+    /// so it can no longer commit and the new generation stays unfenced.
     pub fn attach(&self, flag: StopFlag) {
         let mut reserved = lock(&self.0.reserved);
-        if reserved.started {
+        if reserved.started && !reserved.bound {
             flag.set();
         }
         reserved.flag = Some(flag);
+        reserved.admission += 1;
+    }
+
+    /// The admission a lifecycle claim enters under, taken before its readiness check.
+    pub fn admitted_under(&self) -> AdmittedUnder {
+        AdmittedUnder(lock(&self.0.reserved).admission)
+    }
+
+    /// Ends the current admission: a generation ended, or a lease lifetime began or ended. A
+    /// claim that entered before this call can no longer commit.
+    pub fn retire_admission(&self) {
+        lock(&self.0.reserved).admission += 1;
+    }
+
+    /// Binds the current lease lifetime's watch, taken while the lease reads Active. An
+    /// admitted commit is refused, and a queued admitted stop dropped, once it changes.
+    pub(crate) fn bind_lease(&self, lease: watch::Receiver<LeaseState>) {
+        lock(&self.0.reserved).lease = Some(lease);
     }
 
     /// Reserves the stop at `t0` and sets the attached generation's flag. The loser gets
     /// `StopBusy` and changes nothing. Publishes nothing on `exit_intent`.
     pub fn begin(&self, t0: Instant) -> Result<StopReservation, BeginError> {
+        self.reserve(t0, None)
+    }
+
+    /// [`Self::begin`] for a claim that entered under `admitted`. Once that admission has
+    /// ended, or the lifetime's lease is lost, it answers `Superseded` and changes nothing.
+    /// The comparison and the reservation share one critical section, and `hand_off` repeats
+    /// it in the commit's.
+    pub fn begin_admitted(
+        &self,
+        t0: Instant,
+        admitted: AdmittedUnder,
+    ) -> Result<StopReservation, BeginError> {
+        self.reserve(t0, Some(admitted))
+    }
+
+    fn reserve(
+        &self,
+        t0: Instant,
+        admitted: Option<AdmittedUnder>,
+    ) -> Result<StopReservation, BeginError> {
         let mut reserved = lock(&self.0.reserved);
         if reserved.started {
             return Err(BeginError::StopBusy);
         }
+        if admitted.is_some_and(|admitted| !reserved.admits(admitted)) {
+            return Err(BeginError::Superseded);
+        }
         reserved.started = true;
-        if let Some(flag) = &reserved.flag {
+        reserved.bound = admitted.is_some();
+        let fenced = reserved.flag.clone();
+        if let Some(flag) = &fenced {
             flag.set();
         }
         self.0.started.send_replace(true);
@@ -179,6 +282,8 @@ impl StopControl {
             committed: false,
             ticket: None,
             handoff_guard: None,
+            admitted,
+            fenced,
         })
     }
 
@@ -199,6 +304,15 @@ impl StopControl {
     /// Some(budget) from a committed stop until its generation finishes.
     pub fn exit_intent(&self) -> watch::Receiver<Option<StopBudget>> {
         self.0.exit_intent.subscribe()
+    }
+
+    /// When a committed stop's WebSocket shutdown is cut: [`budget::T4_SERVICES`] before its
+    /// teardown end, so the services after it keep their whole allocation. None without one.
+    pub(crate) fn socket_cut(&self) -> Option<Instant> {
+        self.0
+            .exit_intent
+            .borrow()
+            .map(|budget| budget.teardown - budget::T4_SERVICES)
     }
 
     /// Logs one teardown phase at its end. Without a committed stop it logs nothing.
@@ -249,11 +363,24 @@ impl StopReservation {
 
     /// Commits the stop: one synchronous send to the supervisor, then `exit_intent` reads
     /// `Some(budget)`. No file I/O. A supervisor that is gone hands the reservation back with
-    /// `StopUnavailable`; dropping it releases the stop.
-    pub fn hand_off(mut self, request: StopRequest) -> Result<(), (BeginError, StopReservation)> {
-        let inner = &self.control.0;
-        // Under the reservation lock, so a finish_generation never interleaves a commit.
-        let reserved = lock(&inner.reserved);
+    /// `StopUnavailable`; an admitted claim whose admission ended or whose lease was lost
+    /// since its reservation gets `Superseded`. Dropping the returned reservation releases it.
+    pub fn hand_off(
+        mut self,
+        request: StopRequest,
+    ) -> Result<(), (BeginError, Box<StopReservation>)> {
+        let control = self.control.clone();
+        let inner = &control.0;
+        // Under the reservation lock, so neither a finish_generation nor an attach, a retired
+        // admission or a lifetime's end interleaves the check and the commit.
+        let mut reserved = lock(&inner.reserved);
+        if self
+            .admitted
+            .is_some_and(|admitted| !reserved.admits(admitted))
+        {
+            drop(reserved);
+            return Err((BeginError::Superseded, Box::new(self)));
+        }
         let stop_id = inner.stop_ids.fetch_add(1, Ordering::Relaxed) + 1;
         let committed = CommittedStop {
             request,
@@ -261,12 +388,20 @@ impl StopReservation {
             stop_id,
             ticket: self.ticket.take(),
             handoff_guard: self.handoff_guard.take(),
+            binding: self.admitted.map(|_| Binding {
+                lifetime: reserved.lifetime,
+                lease: reserved.lease.clone(),
+            }),
         };
-        if inner.requests.try_send(committed).is_err() {
+        if let Err(error) = inner.requests.try_send(committed) {
+            let committed = error.into_inner();
+            self.ticket = committed.ticket;
+            self.handoff_guard = committed.handoff_guard;
             drop(reserved);
-            return Err((BeginError::StopUnavailable, self));
+            return Err((BeginError::StopUnavailable, Box::new(self)));
         }
         inner.exit_intent.send_replace(Some(self.budget));
+        reserved.bound = false;
         drop(reserved);
         self.committed = true;
         Ok(())
@@ -274,7 +409,8 @@ impl StopReservation {
 }
 
 impl Drop for StopReservation {
-    /// An unhanded reservation releases the stop and lifts the attached generation's fence.
+    /// An unhanded reservation releases the stop and lifts its fence: an admitted claim's on
+    /// the generation it fenced, a signal's on the attached generation.
     fn drop(&mut self) {
         if self.committed {
             return;
@@ -282,22 +418,83 @@ impl Drop for StopReservation {
         let inner = &self.control.0;
         let mut reserved = lock(&inner.reserved);
         reserved.started = false;
-        if let Some(flag) = &reserved.flag {
+        reserved.bound = false;
+        let fenced = if self.admitted.is_some() {
+            self.fenced.as_ref()
+        } else {
+            reserved.flag.as_ref()
+        };
+        if let Some(flag) = fenced {
             flag.clear();
         }
         inner.started.send_replace(false);
     }
 }
 
+/// Releases the reservation a dropped stale stop held. Its fenced generation stays fenced,
+/// and its ticket and guard are dropped by the caller after the lock.
+fn settle_stale(inner: &Inner, reserved: &mut Reserved) {
+    reserved.started = false;
+    inner.exit_intent.send_replace(None);
+    inner.started.send_replace(false);
+}
+
 impl StopRequests {
-    /// The next committed stop; None once every control is gone.
+    /// The next committed stop; None once every control is gone. A stale admitted stop is
+    /// dropped and its reservation settled.
     pub async fn recv(&mut self) -> Option<CommittedStop> {
-        self.rx.recv().await
+        loop {
+            let stop = self.rx.recv().await?;
+            if let Some(stop) = self.dispatch(stop) {
+                return Some(stop);
+            }
+        }
     }
 
-    /// A committed stop already waiting, if any.
+    /// A committed stop already waiting, if any, under the same check as `recv`.
     pub fn try_recv(&mut self) -> Option<CommittedStop> {
-        self.rx.try_recv().ok()
+        loop {
+            let stop = self.rx.try_recv().ok()?;
+            if let Some(stop) = self.dispatch(stop) {
+                return Some(stop);
+            }
+        }
+    }
+
+    fn dispatch(&self, stop: CommittedStop) -> Option<CommittedStop> {
+        let inner = &self.control.0;
+        let mut reserved = lock(&inner.reserved);
+        if reserved.dispatches(&stop) {
+            return Some(stop);
+        }
+        settle_stale(inner, &mut reserved);
+        drop(reserved);
+        tracing::warn!(target: "gobby.lifecycle", source = stop.request.source, "dropped a stop committed under an ended lease lifetime");
+        None
+    }
+
+    /// Ends a lease lifetime: no claim admitted under it commits from here on, and an admitted
+    /// stop it left queued is dropped and its reservation settled, in one critical section. A
+    /// queued signal stop stays.
+    pub fn end_lifetime(&mut self) {
+        let inner = &self.control.0;
+        let mut reserved = lock(&inner.reserved);
+        reserved.admission += 1;
+        reserved.lifetime += 1;
+        reserved.lease = None;
+        let Ok(stop) = self.rx.try_recv() else {
+            return;
+        };
+        if stop.binding.is_none() {
+            // The slot this receive freed takes it back; no commit can interleave the lock.
+            if inner.requests.try_send(stop).is_err() {
+                tracing::warn!(target: "gobby.lifecycle", "a queued signal stop could not be requeued");
+            }
+            return;
+        }
+        settle_stale(inner, &mut reserved);
+        drop(reserved);
+        tracing::warn!(target: "gobby.lifecycle", source = stop.request.source, "dropped a stop its lease lifetime left queued");
     }
 
     /// Ends a restarted generation's stop: `exit_intent` reads None, the reservation is

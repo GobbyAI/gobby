@@ -25,28 +25,35 @@ This contract is private to the daemon and its worker. It is not a public API.
   is no listener, socket path or port, so the connection is bound to that one child and is private
   to this machine. The supervisor that spawns workers is built for Unix only, and a marked start
   refuses on Windows.
-- Three variables mark a start that serves the channel. Only gdaemon sets them, and only in Rust
+- Four variables mark a start that serves the channel. Only gdaemon sets them, and only in Rust
   mode, in the same step that creates the descriptors, so a child never sees the marker without
   them:
   - `GOBBY_WORKER_MARKER` is `1`.
   - `GOBBY_WORKER_CHANNEL_FD` names the child end of the connection.
   - `GOBBY_WORKER_CREDENTIAL_FD` names the read end of the credential pipe.
+  - `GOBBY_WORKER_FENCING_EPOCH` is the fencing epoch of the lease gdaemon held at the spawn,
+    as 1 to 19 ASCII decimal digits in PostgreSQL BIGINT range.
   The Python default spawn sets none of them. Its argv, environment and inherited descriptors are
   unchanged.
 - The credential is drawn per spawn: 32 random bytes, encoded as URL-safe base64 without padding
   (43 characters). gdaemon writes it into a pipe and closes the write end before the spawn. The
   read end is inherited and named by `GOBBY_WORKER_CREDENTIAL_FD`. The credential is never in argv
   or in any environment value.
-- Python's `take_worker_boot` consumes all three variables before the inherited descriptors are
-  sealed:
+- Python's `take_worker_boot` consumes all four variables before the inherited descriptors are
+  sealed. It then checks them in this order:
   - With no marker, the start is an ordinary start and takes no boot.
   - A marker other than `1` refuses the start. So does a marker on Windows.
   - A channel or credential variable that is missing, is not an integer, or does not name an
     inherited descriptor above stderr refuses the start, and the message names the variable.
+  - The credential is read to end of stream and its descriptor is closed. A descriptor that cannot
+    be read, or a payload that is not UTF-8, refuses the start, and the message names the
+    credential variable.
   - A channel descriptor that is closed, or is open but is not a socket, refuses the start before
     the channel is used, and the message names the channel variable.
-  - Otherwise the credential is read to end of stream and its descriptor is closed. The channel
-    descriptor stays open for the worker.
+  - An epoch that is missing, is not 1 to 19 ASCII decimal digits or is over 2^63 - 1 refuses the
+    start, and the message names the epoch variable. Such a worker could not fence its own writes.
+    The epoch is bound once and is never read from the database instead.
+  - Otherwise the start takes the boot, and the channel descriptor stays open for the worker.
   A refusal exits with status 78, and the supervisor treats that exit as sticky.
 - A marked start serves the worker facade over the channel and does not construct the full runner.
   The worker-only boot registers no lifecycle phase and no domain op.
@@ -297,7 +304,8 @@ and it fails only the call that hit it.
   `periodic.start` and `periodic.poll` of `gobby.worker.periodic`. R5 registers the service ops
   of `gobby.worker.services`, the `services.start.*` ops and the two `services.communications_*`
   ops (see Start ops below). R6 registers the lifecycle ops of `gobby.worker.lifecycle_ops` (see
-  Lifecycle ops below).
+  Lifecycle ops below). GW-2 registers `mcp_tool_policy` (`gobby.worker.mcp_policy`), the MCP
+  gateway's before and after phases, with one JSON object parameter, `request`.
 - Resolution is lazy: the `"module:qualname"` path is resolved on first invoke, so importing
   `ops.py` loads no module an op names.
 - Each parameter has a decoder: `Str`, `Int`, `Bool`, `Optional`, `IsoDatetime`,
@@ -323,8 +331,8 @@ slashes on POSIX; a set or
   non-str keys, a dataclass field or dict key named `_type`) is `op_failed`. So is a value
   whose canonical text cannot be written as UTF-8 (a lone surrogate) or that nests past the
   recursion limit. The facade probes the canonical writer before it answers.
-- A worker op binds no caller and no daemon-owned execution. The caller-ownership facts
-  below apply to every op.
+- The facade binds no caller and no daemon-owned execution for a worker op. The
+  caller-ownership facts below apply to every op; `mcp_tool_policy` is the exception they name.
 - Op signatures. The convention is that an op's parameters are keyword-only and named exactly
   as its registration's `params` keys, and an op with no params takes none. The facade calls
   `function(**decoded)`. The signature checker in `src/gobby/worker/ops.py` enforces less than
@@ -1125,7 +1133,9 @@ and no stop phase line is logged.
 ## Caller-ownership facts
 
 - `require_machine_owned` returns at once for a worker op, because no caller scope is bound
-  (`src/gobby/hub/caller_scope.py`).
+  (`src/gobby/hub/caller_scope.py`). `mcp_tool_policy` is the exception: for each phase it binds
+  the scope user that its request's typed `authority` carries, so machine ownership is checked
+  under that user.
 - `is_daemon_execution()` reads `False` for a worker op, because no daemon-execution scope is
   set (`src/gobby/utils/session_context.py`).
 - A native route that exposes a worker op must check machine ownership itself before it

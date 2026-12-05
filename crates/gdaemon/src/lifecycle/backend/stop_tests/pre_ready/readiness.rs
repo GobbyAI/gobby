@@ -70,7 +70,7 @@ async fn start_ends(
             assert_eq!(outcome.in_flight, FlightDisposition::Moved);
             if ignores_sigterm {
                 assert_eq!(outcome.status.signal(), Some(libc::SIGKILL));
-                assert_worker_deadline(&lines, signal_ms);
+                assert_worker_deadline(&lines, trigger_ms, signal_ms);
             } else {
                 assert!(outcome.status.success(), "the worker exited on SIGTERM");
             }
@@ -184,7 +184,12 @@ async fn releasing_a_reservation_after_recovery_ready_marks_the_row_pending() ->
     let mut markers = IntentMarker::new(home.path());
     driver.begin_round(&**shared());
     driver.run_pre_spawn().await.expect("the pre-spawn order");
-    let mut child = BackendChild::spawn(&supervisor.config, supervisor.spawn_generations()).await?;
+    let mut child = BackendChild::spawn_fenced(
+        &supervisor.config,
+        supervisor.spawn_generations(),
+        supervisor.spawn_epoch(),
+    )
+    .await?;
     driver.note_spawned();
     let attachment = child.worker.take().expect("the Rust worker link");
 

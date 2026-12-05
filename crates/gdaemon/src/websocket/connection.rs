@@ -19,15 +19,7 @@ enum Phase {
     #[default]
     Running,
     Deactivating,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reached once NativeWs shutdown runs it")
-    )]
     Closing,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reached once NativeWs shutdown runs it")
-    )]
     Finished,
 }
 
@@ -41,42 +33,64 @@ struct State {
 pub(super) struct ConnectionRuntime {
     state: watch::Sender<State>,
     durable: Arc<DurableWork>,
+    /// Held by the one [`Self::shutdown`] call that advances the phases.
+    stopping: tokio::sync::Mutex<()>,
+}
+
+/// One socket's place in the count [`ConnectionRuntime::shutdown`] waits on. It carries no
+/// caller and runs no hook.
+pub(super) struct Enrollment(Arc<ConnectionRuntime>);
+
+impl Drop for Enrollment {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|state| state.connections -= 1);
+    }
 }
 
 impl ConnectionRuntime {
-    fn enroll(&self) -> bool {
-        self.state.send_if_modified(|state| {
+    /// Counts a socket until the returned enrollment drops; None once shutdown has begun.
+    pub(super) fn enroll(self: &Arc<Self>) -> Option<Enrollment> {
+        let enrolled = self.state.send_if_modified(|state| {
             if state.phase != Phase::Running {
                 return false;
             }
             state.connections += 1;
             true
-        })
+        });
+        enrolled.then(|| Enrollment(Arc::clone(self)))
     }
 
     pub(super) fn scheduler(&self) -> Scheduler {
         Scheduler::new(self.durable.clone())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "NativeWs shutdown is not wired yet")
-    )]
-    pub(super) async fn shutdown(&self, deactivate: impl Future<Output = ()>) {
-        let mut state = self.state.subscribe();
-        let started = self.state.send_if_modified(|state| {
-            if state.phase != Phase::Running {
-                return false;
+    /// Refuses new connections. One that ends from here on runs its disconnect hooks only once
+    /// [`Self::shutdown`] has deactivated, with the shutdown reason.
+    pub(super) fn begin_shutdown(&self) {
+        self.state.send_if_modified(|state| {
+            let running = state.phase == Phase::Running;
+            if running {
+                state.phase = Phase::Deactivating;
             }
-            state.phase = Phase::Deactivating;
-            true
+            running
         });
-        if !started {
-            let _ = state.wait_for(|state| state.phase == Phase::Finished).await;
+    }
+
+    /// Runs `deactivate`, ends every connection and drains the durable work. A call dropped
+    /// part way leaves the phase it reached, and the next call goes on from there. Dropping it
+    /// during the drain aborts the work left, as the drain's own bound does.
+    pub(super) async fn shutdown(&self, deactivate: impl Future<Output = ()>) {
+        self.begin_shutdown();
+        let _turn = self.stopping.lock().await;
+        let mut state = self.state.subscribe();
+        let phase = state.borrow().phase;
+        if phase == Phase::Finished {
             return;
         }
-        deactivate.await;
-        self.state.send_modify(|state| state.phase = Phase::Closing);
+        if phase == Phase::Deactivating {
+            deactivate.await;
+            self.state.send_modify(|state| state.phase = Phase::Closing);
+        }
         let _ = state.wait_for(|state| state.connections == 0).await;
         self.durable.drain().await;
         self.state
@@ -90,6 +104,8 @@ pub(super) struct Connection {
     registration: Registration,
     context: Arc<WsConnection>,
     lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
+    /// Dropped after [`Drop::drop`] has disconnected the registration.
+    _enrollment: Enrollment,
 }
 
 impl Connection {
@@ -100,10 +116,10 @@ impl Connection {
         caller: Caller,
         lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
     ) -> Option<Self> {
-        if !runtime.enroll() {
+        let Some(enrollment) = runtime.enroll() else {
             broker.disconnect(&registration);
             return None;
-        }
+        };
         let context = Arc::new(WsConnection {
             id: WsConnectionId::new(registration.id().get()),
             caller,
@@ -115,6 +131,7 @@ impl Connection {
             registration,
             context,
             lifecycle,
+            _enrollment: enrollment,
         })
     }
 
@@ -122,38 +139,38 @@ impl Connection {
         &self.context
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the bridged transport reads its welcome in run_with"
-        )
-    )]
     pub(super) async fn run(
         self,
         welcome: WsFrame,
         writer_done: impl Future,
         drive: impl for<'a> FnOnce(&'a mut Scheduler) -> BoxFut<'a, ()>,
     ) {
-        self.run_with(writer_done, move |scheduler, greeting| {
-            // The drive's future is polled only once the welcome was written.
-            let drive = drive(scheduler);
-            Box::pin(async move {
-                if greeting.send(welcome).await {
-                    drive.await;
-                }
-            })
-        })
+        self.run_with(
+            &mut (),
+            writer_done,
+            move |(), scheduler, greeting| {
+                // The drive is polled only once the welcome was written.
+                let drive = drive(scheduler);
+                Box::pin(async move {
+                    if greeting.send(welcome).await {
+                        drive.await;
+                    }
+                })
+            },
+            |()| Box::pin(std::future::ready(())),
+        )
         .await;
     }
 
     /// Runs an enrolled connection whose drive obtains the welcome itself. The connect
     /// hooks run only once [`Welcome::send`] reaches the socket; a drive that returns
     /// without sending it ends the connection with its disconnect hooks alone.
-    pub(super) async fn run_with(
+    pub(super) async fn run_with<T>(
         mut self,
+        io: &mut T,
         writer_done: impl Future,
-        drive: impl for<'a> FnOnce(&'a mut Scheduler, Welcome<'a>) -> BoxFut<'a, ()>,
+        drive: impl for<'a> FnOnce(&'a mut T, &'a mut Scheduler, Welcome<'a>) -> BoxFut<'a, ()>,
+        shutdown_io: impl for<'a> FnOnce(&'a mut T) -> BoxFut<'a, ()>,
     ) {
         let mut state = self.runtime.state.subscribe();
         let mut scheduler = self.runtime.scheduler();
@@ -161,12 +178,12 @@ impl Connection {
             biased;
             _ = state.wait_for(|state| matches!(state.phase, Phase::Closing | Phase::Finished)) => true,
             _ = writer_done => false,
-            _ = drive(&mut scheduler, Welcome { connection: &self }) => false,
+            _ = drive(io, &mut scheduler, Welcome { connection: &self }) => false,
         };
         if shutdown_close {
             let close = self.context.sender.close(1001, SHUTDOWN.into());
             scheduler.cancel().await;
-            let _ = close.await;
+            let _ = tokio::join!(close, shutdown_io(io));
         } else {
             self.broker.disconnect(&self.registration);
             scheduler.cancel().await;
@@ -220,7 +237,13 @@ impl Welcome<'_> {
     /// Writes the welcome through the connection's acknowledged sender, then runs the
     /// connect hooks. Returns false, with no hook run, when the write failed.
     pub(super) async fn send(self, frame: WsFrame) -> bool {
-        if self.connection.context.sender.send(frame).await.is_err() {
+        if self
+            .connection
+            .broker
+            .greet(&self.connection.registration, frame)
+            .await
+            .is_err()
+        {
             return false;
         }
         self.connection.connected().await;
@@ -231,8 +254,5 @@ impl Welcome<'_> {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.broker.disconnect(&self.registration);
-        self.runtime
-            .state
-            .send_modify(|state| state.connections -= 1);
     }
 }

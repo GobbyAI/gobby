@@ -9,8 +9,8 @@
 //! never delays another. Retirement happens once and runs the caller's
 //! cleanup once; nothing is replayed to a later connection.
 
-use std::collections::VecDeque;
 use std::collections::hash_map::{self, HashMap};
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSe
 use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -28,7 +29,33 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use super::dispatch::BROWSER_REFUSED;
-use super::subscriptions::{EntryMode, Inbound, SubscriptionState, parse_control};
+use super::subscriptions::{
+    EntryMode, Inbound, SubscriptionState, is_subscription_control, parse_control,
+};
+
+/// Whether a confined caller's frame meets Python's uniform refusal. Python answers invalid
+/// JSON and a non-object first, then holds the caller to its allow-list, which names no
+/// control and no frame without a string type.
+fn confined_refusal(text: &str) -> bool {
+    match parse_control(text) {
+        Ok(control) => control.is_some(),
+        // The same object read as `parse_control`, so an escaped key is still an object.
+        Err(_) => serde_json::from_str::<BTreeMap<String, &RawValue>>(text).is_ok(),
+    }
+}
+
+pub(super) enum BridgeInput<'a> {
+    Text(&'a str),
+    Binary(Option<&'a str>),
+}
+
+fn subscription_reply(state: &mut SubscriptionState, text: &str) -> Option<Utf8Bytes> {
+    match state.apply_subscription_request(text) {
+        Inbound::Application(_) => None,
+        Inbound::Ack(ack) => Some(Utf8Bytes::from(ack)),
+        Inbound::Rejected(error) => Some(Utf8Bytes::from_static(error)),
+    }
+}
 
 /// Pending batches one connection may hold behind its in-flight batch.
 pub const MAX_QUEUED_BATCHES: usize = 16;
@@ -177,12 +204,19 @@ enum Retirement {
     Closed(CloseFrame),
 }
 
+fn overflow_frame() -> CloseFrame {
+    CloseFrame {
+        code: CloseCode::Error,
+        reason: Utf8Bytes::from_static("Broadcast queue overflow"),
+    }
+}
+
 impl Retirement {
     /// Close frame for a peer that may still read it; a disconnected peer
     /// gets none.
     fn close_frame(&self) -> Option<CloseFrame> {
         let (code, reason) = match self {
-            Self::Overflow => (CloseCode::Error, "Broadcast queue overflow"),
+            Self::Overflow => return Some(overflow_frame()),
             Self::SendTimeout => (CloseCode::Error, "Broadcast send timed out"),
             Self::Disconnected => return None,
             Self::Closed(frame) => return Some(frame.clone()),
@@ -268,6 +302,7 @@ impl Link {
 
 struct Entry {
     confined: bool,
+    broadcast_ready: bool,
     state: SubscriptionState,
     link: Arc<Link>,
 }
@@ -295,10 +330,15 @@ fn deliver(
     registration: &Registration,
     batch: Batch,
     completion: Option<Completion>,
+    greeting: bool,
 ) {
-    if owned(entries, registration).is_some_and(|entry| entry.link.push(batch, completion).is_err())
-    {
+    let Some(entry) = owned(entries, registration) else {
+        return;
+    };
+    if entry.link.push(batch, completion).is_err() {
         retire(entries, registration.id, Retirement::Overflow);
+    } else if greeting {
+        entry.broadcast_ready = true;
     }
 }
 
@@ -335,6 +375,43 @@ impl BroadcastBroker {
     where
         S: Sink<Message> + Send + 'static,
     {
+        self.register_entry(id, entry, confined, sink, cleanup, true)
+    }
+
+    /// Browser fanout starts only after the welcome is in the writer queue.
+    pub(super) fn register_greeting<S>(
+        &self,
+        id: ConnectionId,
+        entry: EntryMode,
+        confined: bool,
+        sink: S,
+        cleanup: impl FnOnce() + Send + 'static,
+    ) -> Result<Registration, AlreadyRegistered>
+    where
+        S: Sink<Message> + Send + 'static,
+    {
+        self.register_entry(
+            id,
+            entry,
+            confined,
+            sink,
+            cleanup,
+            entry != EntryMode::Browser,
+        )
+    }
+
+    fn register_entry<S>(
+        &self,
+        id: ConnectionId,
+        entry: EntryMode,
+        confined: bool,
+        sink: S,
+        cleanup: impl FnOnce() + Send + 'static,
+        broadcast_ready: bool,
+    ) -> Result<Registration, AlreadyRegistered>
+    where
+        S: Sink<Message> + Send + 'static,
+    {
         let registration = Registration {
             id,
             link: Arc::new(Link::default()),
@@ -344,6 +421,7 @@ impl BroadcastBroker {
             hash_map::Entry::Vacant(vacant) => {
                 vacant.insert(Entry {
                     confined,
+                    broadcast_ready,
                     state: SubscriptionState::new(entry),
                     link: Arc::clone(&registration.link),
                 });
@@ -358,20 +436,61 @@ impl BroadcastBroker {
     /// change, and `None` is returned; an application frame is returned
     /// unchanged. A retired connection's frames are dropped.
     pub fn receive<'a>(&self, registration: &Registration, text: &'a str) -> Option<&'a str> {
+        self.receive_with(registration, |entry| {
+            if entry.confined && confined_refusal(text) {
+                Some(Utf8Bytes::from_static(BROWSER_REFUSED))
+            } else {
+                subscription_reply(&mut entry.state, text)
+            }
+        })
+        .then_some(text)
+    }
+
+    /// Apply broker controls and return whether the bridge may dispatch the frame.
+    pub(super) fn receive_bridge(
+        &self,
+        registration: &Registration,
+        input: BridgeInput<'_>,
+    ) -> bool {
+        self.receive_with(registration, |entry| {
+            if entry.confined {
+                let text = match input {
+                    BridgeInput::Text(text) => Some(text),
+                    BridgeInput::Binary(text) => text,
+                };
+                let allowed = text.is_some_and(|text| matches!(parse_control(text), Ok(None)));
+                return (!allowed).then(|| Utf8Bytes::from_static(BROWSER_REFUSED));
+            }
+            match input {
+                BridgeInput::Text(text) => subscription_reply(&mut entry.state, text),
+                BridgeInput::Binary(Some(text)) if is_subscription_control(text) => {
+                    subscription_reply(&mut entry.state, text)
+                }
+                BridgeInput::Binary(_) => None,
+            }
+        })
+    }
+
+    fn receive_with(
+        &self,
+        registration: &Registration,
+        reply: impl FnOnce(&mut Entry) -> Option<Utf8Bytes>,
+    ) -> bool {
         let mut entries = self.entries();
-        let entry = owned(&mut entries, registration)?;
-        if entry.confined && matches!(parse_control(text), Ok(Some(_))) {
-            let refusal = Utf8Bytes::from_static(BROWSER_REFUSED);
-            deliver(&mut entries, registration, Batch::single(refusal), None);
-            return None;
-        }
-        let reply = match entry.state.apply_subscription_request(text) {
-            Inbound::Application(frame) => return Some(frame),
-            Inbound::Ack(ack) => Utf8Bytes::from(ack),
-            Inbound::Rejected(error) => Utf8Bytes::from_static(error),
+        let Some(entry) = owned(&mut entries, registration) else {
+            return false;
         };
-        deliver(&mut entries, registration, Batch::single(reply), None);
-        None
+        let Some(reply) = reply(entry) else {
+            return true;
+        };
+        deliver(
+            &mut entries,
+            registration,
+            Batch::single(reply),
+            None,
+            false,
+        );
+        false
     }
 
     /// Queues `batch` for every connection whose subscriptions select
@@ -382,6 +501,9 @@ impl BroadcastBroker {
         let overflowed: Vec<ConnectionId> = entries
             .iter()
             .filter(|(_, entry)| {
+                if !entry.broadcast_ready {
+                    return false;
+                }
                 let selected = if entry.confined {
                     entry.state.matches_confined(filter)
                 } else {
@@ -399,7 +521,39 @@ impl BroadcastBroker {
     /// Queues a direct reply on the connection's writer, bypassing the
     /// subscription filter.
     pub fn reply(&self, registration: &Registration, batch: Batch) {
-        deliver(&mut self.entries(), registration, batch, None);
+        deliver(&mut self.entries(), registration, batch, None, false);
+    }
+
+    pub(super) fn greet(
+        &self,
+        registration: &Registration,
+        frame: WsFrame,
+    ) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        self.send_frame(registration, frame, true)
+    }
+
+    fn send_frame(
+        &self,
+        registration: &Registration,
+        frame: WsFrame,
+        greeting: bool,
+    ) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let batch = match frame {
+            WsFrame::Text(text) => Batch::text(text.into()),
+            WsFrame::Binary(bytes) => Batch::binary(bytes.into()),
+        };
+        let Ok(batch) = batch else {
+            return Box::pin(async { Err(WsSendRefused) });
+        };
+        let (completion, receipt) = oneshot::channel();
+        deliver(
+            &mut self.entries(),
+            registration,
+            batch,
+            Some(completion),
+            greeting,
+        );
+        Box::pin(async move { receipt.await.map_err(|_| WsSendRefused) })
     }
 
     /// Queues one fixed text reply on the connection's writer.
@@ -413,6 +567,12 @@ impl BroadcastBroker {
         let _ = self.subscribe(id, events);
     }
 
+    pub(super) fn add_bound_subscriptions(&self, registration: &Registration, events: Vec<String>) {
+        if let Some(entry) = owned(&mut self.entries(), registration) {
+            entry.state.add_server_subscriptions(events);
+        }
+    }
+
     fn subscribe(&self, id: ConnectionId, events: Vec<String>) -> Result<(), PublishRefused> {
         let mut entries = self.entries();
         let entry = entries.get_mut(&id).ok_or(PublishRefused)?;
@@ -422,7 +582,19 @@ impl BroadcastBroker {
 
     /// Queues a keepalive ping behind the connection's pending frames.
     pub fn ping(&self, registration: &Registration) {
-        deliver(&mut self.entries(), registration, Batch::ping(), None);
+        deliver(
+            &mut self.entries(),
+            registration,
+            Batch::ping(),
+            None,
+            false,
+        );
+    }
+
+    /// Retires the public socket and returns the same overflow close for its private leg.
+    pub(super) fn retire_overflow(&self, registration: &Registration) -> CloseFrame {
+        self.retire_registration(registration, Retirement::Overflow);
+        overflow_frame()
     }
 
     /// Retires `registration` now, with a close frame that skips the queue.
@@ -499,21 +671,7 @@ struct RegisteredSender {
 
 impl WsSender for RegisteredSender {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        let batch = match frame {
-            WsFrame::Text(text) => Batch::text(text.into()),
-            WsFrame::Binary(bytes) => Batch::binary(bytes.into()),
-        };
-        let Ok(batch) = batch else {
-            return Box::pin(async { Err(WsSendRefused) });
-        };
-        let (completion, receipt) = oneshot::channel();
-        deliver(
-            &mut self.broker.entries(),
-            &self.registration,
-            batch,
-            Some(completion),
-        );
-        Box::pin(async move { receipt.await.map_err(|_| WsSendRefused) })
+        self.broker.send_frame(&self.registration, frame, false)
     }
 
     fn close(&self, code: u16, reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

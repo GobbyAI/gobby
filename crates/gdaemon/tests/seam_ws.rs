@@ -823,6 +823,30 @@ async fn confined_controls_and_claims_emit_identical_python_frame() {
 }
 
 #[tokio::test]
+async fn confined_bridge_refuses_unclassifiable_frames() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let cookie = fixture.cookie.clone();
+    for private_confined in [true, false] {
+        let (mut public, mut leg) = fixture.open(&[("cookie", &cookie)], private_confined).await;
+        for frame in [
+            Message::binary(b"fixture".as_slice()),
+            Message::binary([0xff].as_slice()),
+            Message::text("fixture"),
+        ] {
+            public.send(frame).await;
+            let reply = tokio::select! {
+                reply = public.text("unclassifiable frame refusal") => reply,
+                _ = leg.next("unexpected relay") => panic!("unclassifiable frame reached the private connection"),
+            };
+            assert_eq!(reply, confined_refusal_frame());
+        }
+        let marker = Message::text(r#"{"type":"heartbeat","tag":"after refusal"}"#);
+        public.send(marker.clone()).await;
+        assert_eq!(leg.next("allowed frame after refusal").await, marker);
+    }
+}
+
+#[tokio::test]
 async fn off_loop_refusal_waits_behind_its_key() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
     let (mut public, mut leg) = fixture.confined().await;
@@ -869,10 +893,68 @@ async fn bridged_binary_claim_and_unclaimed_opcode() {
         event,
         Some(BridgeEvent::Handled(fixture_caller(), MESSAGE_TYPE, frame))
     );
-    let unknown = Message::binary(br#"{ "type": "unclaimed_fixture" }"#.as_slice());
+    let encode = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let frame = json!({"type":MESSAGE_TYPE,"tag":"wide binary"});
+    public
+        .send(Message::binary(encode(&frame.to_string())))
+        .await;
+    let event = tokio::select! {
+        event = within("UTF-16 JSON reaches the native claim", fixture.events.recv()) => event,
+        _ = leg.next("unexpected UTF-16 claim relay") => panic!("UTF-16 claim reached the Python leg"),
+    };
+    assert_eq!(
+        event,
+        Some(BridgeEvent::Handled(fixture_caller(), MESSAGE_TYPE, frame))
+    );
+    let unknown = Message::binary(encode(r#"{ "type": "unclaimed_fixture" }"#));
     public.send(unknown.clone()).await;
     assert_eq!(leg.next("unclaimed binary relay").await, unknown);
     assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_binary_subscription_controls_get_broker_replies() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut public, mut leg) = fixture.keyed(false).await;
+    let cases = [
+        ("subscribe", "subscribe_success", json!(["fixture_event"])),
+        ("unsubscribe", "unsubscribe_success", json!([])),
+    ];
+    for (kind, reply_type, reply_events) in cases {
+        let request = json!({"type": kind, "events": ["fixture_event"]});
+        public
+            .send(Message::binary(request.to_string().into_bytes()))
+            .await;
+        let reply = tokio::select! {
+            reply = public.text("binary subscription reply") => reply,
+            _ = leg.next("unexpected subscription relay") => panic!("subscription control reached the private connection"),
+        };
+        let reply: Value = serde_json::from_str(&reply).expect("subscription reply JSON");
+        assert_eq!(reply, json!({"type": reply_type, "events": reply_events}));
+    }
+}
+
+#[tokio::test]
+async fn bridged_broadcast_starts_after_welcome() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    let early = json!({"type": "fixture_event", "event": "before welcome"});
+    fixture.bridge.publish(&early).await;
+    leg.send(Message::text(BRIDGED_WELCOME)).await;
+    assert_eq!(
+        public.text("first application frame").await,
+        BRIDGED_WELCOME
+    );
+
+    let later = json!({"type": "fixture_event", "event": "after welcome"});
+    fixture.bridge.publish(&later).await;
+    let observed: Value =
+        serde_json::from_str(&public.text("eligible broadcast").await).expect("event JSON");
+    assert_eq!(observed, later);
 }
 
 #[tokio::test]
@@ -906,6 +988,53 @@ async fn bridged_registered_claim_fails_closed_on_contradictory_scope() {
     );
 }
 
+/// The broker holds a socket confined when either the front door or Python confines its
+/// caller, so a principal disagreement never widens subscription authority. Every Cookie
+/// header reaches Python as one, so both read the same last `gobby_session`.
+#[tokio::test]
+async fn bridged_subscription_authority_never_exceeds_either_principal() {
+    let subscribe = Message::text(json!({"type": "subscribe", "events": ["*"]}).to_string());
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+
+    let (mut public, _leg) = fixture.keyed(false).await;
+    public.send(subscribe.clone()).await;
+    let ack: Value = serde_json::from_str(&public.text("agreed unconfined subscribe").await)
+        .expect("subscribe reply is JSON");
+    assert_eq!(ack["type"], "subscribe_success", "{ack}");
+
+    let (mut public, _leg) = fixture.confined().await;
+    public.send(subscribe.clone()).await;
+    assert_eq!(
+        public.text("agreed confined subscribe").await,
+        confined_refusal_frame()
+    );
+
+    let (mut public, _leg) = fixture.keyed(true).await;
+    public.send(subscribe.clone()).await;
+    assert_eq!(
+        public.text("Python-only confined subscribe").await,
+        confined_refusal_frame()
+    );
+
+    // The front door reads the last `gobby_session`, the class B cookie.
+    let cookie = fixture.cookie.clone();
+    let (mut public, leg) = fixture
+        .open(
+            &[("cookie", "gobby_session=stale"), ("cookie", &cookie)],
+            false,
+        )
+        .await;
+    public.send(subscribe).await;
+    assert_eq!(
+        public.text("front-door-only confined subscribe").await,
+        confined_refusal_frame()
+    );
+    assert_eq!(
+        leg.single("cookie"),
+        format!("gobby_session=stale; {cookie}")
+    );
+}
+
 #[tokio::test]
 async fn bridged_registered_claim_fails_closed_without_typed_identity() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
@@ -914,6 +1043,81 @@ async fn bridged_registered_claim_fails_closed_without_typed_identity() {
         assert_untrusted_bridge_blocks_claim(&mut fixture.events, public, leg).await,
         confined_refusal_frame()
     );
+}
+
+#[tokio::test]
+async fn bridged_public_close_after_early_frame_closes_silent_leg() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    public
+        .send(Message::text(r#"{"type":"fixture_early"}"#))
+        .await;
+    public.send(Message::Close(None)).await;
+    assert!(
+        leg.next("private leg closes before welcome")
+            .await
+            .is_close()
+    );
+    assert_eq!(
+        within("one public-close callback", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_public_eof_after_early_frame_closes_silent_leg() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    public.send(Message::binary(b"fixture".as_slice())).await;
+    drop(public);
+    assert!(leg.next("private leg closes on EOF").await.is_close());
+    assert_eq!(
+        within("one public-EOF callback", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_early_frames_relay_in_order_after_welcome() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    let early = [
+        Message::text(r#"{ "type": "fixture_early" }"#),
+        Message::binary(b"fixture".as_slice()),
+    ];
+    for frame in &early {
+        public.send(frame.clone()).await;
+    }
+    leg.send(Message::text(BRIDGED_WELCOME)).await;
+    assert_eq!(public.text("welcome before connect").await, BRIDGED_WELCOME);
+    assert_eq!(public.text("connect reply").await, CONNECTED_REPLY);
+    for frame in early {
+        assert_eq!(leg.next("ordered early frame").await, frame);
+    }
+}
+
+#[tokio::test]
+async fn bridged_greeting_backlog_uses_existing_queue_limit() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    for _ in 0..=MAX_QUEUED_BATCHES {
+        public.send(Message::binary(b"fixture".as_slice())).await;
+    }
+    let overflow = Message::Close(Some(CloseFrame {
+        code: CloseCode::Error,
+        reason: "Broadcast queue overflow".into(),
+    }));
+    assert_eq!(public.next("public queue overflow").await, overflow);
+    assert_eq!(leg.next("private queue overflow").await, overflow);
+    assert_eq!(
+        within("one overflow callback", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -956,3 +1160,48 @@ async fn bridged_failed_public_welcome_write_closes_leg_and_disconnects() {
     );
     assert!(fixture.events.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn bridged_shutdown_closes_both_sides_before_and_after_welcome() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut connected_public, mut connected_leg) = fixture.keyed(false).await;
+    assert_eq!(
+        connected_public.text("connect callback reply").await,
+        CONNECTED_REPLY
+    );
+    assert_eq!(
+        fixture.events.try_recv(),
+        Ok(BridgeEvent::Connected(fixture_caller()))
+    );
+    let (mut pending_public, mut pending_leg) = fixture.keyed_before_welcome().await;
+
+    fixture.bridge.shutdown(2).await;
+    let expected = Message::Close(Some(CloseFrame {
+        code: CloseCode::Away,
+        reason: "Server shutting down".into(),
+    }));
+    assert_eq!(
+        connected_public.next("connected public shutdown").await,
+        expected
+    );
+    assert_eq!(connected_leg.next("connected leg shutdown").await, expected);
+    assert_eq!(
+        pending_public.next("pre-welcome public shutdown").await,
+        expected
+    );
+    assert_eq!(pending_leg.next("pre-welcome leg shutdown").await, expected);
+    for _ in 0..2 {
+        assert_eq!(
+            fixture.events.try_recv(),
+            Ok(BridgeEvent::Disconnected(
+                WsDisconnectReason::DaemonShutdown
+            ))
+        );
+    }
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[path = "seam_ws/public_entry.rs"]
+mod public_entry;

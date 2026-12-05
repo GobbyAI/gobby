@@ -5,14 +5,14 @@ use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{StartEntry, run_start_list};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::{
-    WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
+    WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_FENCING_EPOCH_ENV, WORKER_MARKER_ENV,
 };
 use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_handshake::{
     ErrorBody, INIT_PHASES, ProtocolViolation, UnknownOutcome, WorkerCallError, WorkerHandshake,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError, public_refusal_reason};
-use gobby_core::family::lifecycle::StartFailure;
+use gobby_core::family::lifecycle::{PublicRefusal, StartFailure};
 use gobby_core::schema::SchemaIdentityContract;
 use serde_json::json;
 use std::{
@@ -442,6 +442,7 @@ async fn assert_admission_resets_on_exit(
     let mut supervisor = BackendSupervisor::with_runner(lease, claim, config, RunnerMode::Rust)
         .with_recovery(Arc::new(driver));
     let mut states = supervisor.subscribe();
+    let control = supervisor.stop.clone();
     let (stop, shutdown) = watch::channel(false);
     let interrupt = async {
         states
@@ -454,18 +455,60 @@ async fn assert_admission_resets_on_exit(
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
         assert_eq!(admission.snapshot().state, AdmissionState::Open);
         assert!(admission.snapshot().opened_worker_live);
+        // A lifecycle claim entering now, while admission reads Open.
+        let admitted = control.admitted_under();
+        let mut late_commit = None;
         if let Some(loss) = loss {
             loss.publish();
+            // Review finding 3, round 2: a claim admitted under the lifetime commits after its
+            // loss is published, before the supervisor sees the loss or takes the generation.
+            let reservation = control.begin_admitted(Instant::now(), admitted);
+            late_commit = Some(reservation.is_ok_and(|reservation| {
+                reservation
+                    .hand_off(crate::lifecycle::stop::control::StopRequest {
+                        intent: crate::lifecycle::stop::control::StopIntent::Restart,
+                        drain_terminals: false,
+                        source: "http_restart",
+                        marker: None,
+                    })
+                    .is_ok()
+            }));
         } else {
             stop.send_replace(true);
         }
-        Ok::<_, anyhow::Error>(generation)
+        Ok::<_, anyhow::Error>((generation, admitted, late_commit))
     };
-    let (exit, generation) = timeout(Duration::from_secs(30), async {
+    let (exit, entered) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), interrupt)
     })
     .await?;
+    let (generation, admitted, late_commit) = entered?;
+    assert_ne!(
+        late_commit,
+        Some(true),
+        "a claim committed its stop after its lease lifetime's loss was published"
+    );
     assert_eq!(exit?, expected_exit);
+    if expected_exit == SupervisorExit::LeaseLost {
+        let mut requests = supervisor
+            .stop_requests
+            .try_lock()
+            .expect("the lifetime released the stop requests");
+        assert!(
+            requests.try_recv().is_none(),
+            "a stop of the lost lifetime is still queued for the next one"
+        );
+        // Review finding 3: a preflight delayed across the lease loss commits nothing.
+        assert!(
+            matches!(
+                control.begin_admitted(Instant::now(), admitted),
+                Err(crate::lifecycle::stop::control::BeginError::Superseded)
+            ),
+            "a claim admitted under the lost lease lifetime reserved the stop"
+        );
+        assert!(!control.in_progress());
+    }
+    let generation = Ok::<_, anyhow::Error>(generation);
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation?);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
@@ -482,17 +525,18 @@ async fn admission_resets_when_the_backend_drains() -> Result<()> {
     Ok(())
 }
 
-/// What one observed stop drain showed: whether the worker was still alive when admission
-/// closed, and how long after the stop admission stayed Open.
+/// What one observed stop drain showed: whether the worker had been reaped, and whether it had
+/// exited, when admission closed, and how long after the stop admission stayed Open.
 struct ObservedDrain {
     /// The worker's pid, from its `Starting` status.
     pid: u32,
-    alive_at_close: bool,
+    unreaped_at_close: bool,
+    exited_at_close: bool,
     open_after_stop: Duration,
 }
 
 /// A stop drain leaves the generation Open through the worker's grace window, so the Stop hooks
-/// sent then are forwarded, and closes admission only once the worker has been reaped.
+/// sent then are forwarded. A worker that the drain has to kill is reaped before admission closes.
 #[tokio::test]
 async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> Result<()> {
     // The worker ignores SIGTERM, so it lives through the whole grace and is reaped only after
@@ -505,8 +549,8 @@ async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> 
     )
     .await?;
     assert!(
-        !observed.alive_at_close,
-        "admission closed while the draining worker was still alive"
+        !observed.unreaped_at_close,
+        "admission closed before the killed worker was reaped"
     );
     Ok(())
 }
@@ -517,7 +561,10 @@ async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> 
     // sleep ends at once on the drain's SIGTERM; the grace is far longer than the test's bound.
     let grace = Duration::from_secs(20);
     let observed = observe_stop_drain(r#"["/bin/sleep","60"]"#, grace).await?;
-    assert!(!observed.alive_at_close);
+    assert!(
+        observed.exited_at_close,
+        "admission closed while the worker still ran"
+    );
     assert!(
         observed.open_after_stop < Duration::from_secs(5),
         "admission stayed Open {:?} after the worker exited, inside a {grace:?} grace",
@@ -855,23 +902,27 @@ async fn observe_armed_stop_drain(
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let open_after_stop = stopped_at.elapsed();
-        // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
-        let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
-        Ok::<_, anyhow::Error>((pid, generation, alive, open_after_stop))
+        let leader = i32::try_from(pid)?;
+        // kill(pid, 0) also succeeds for an exited worker that is not reaped yet, so it cannot
+        // tell whether the worker still ran.
+        let unreaped = super::group_exit::leader_unreaped(leader)?;
+        let exited = !unreaped || super::child::leader_has_exited(leader);
+        Ok::<_, anyhow::Error>((pid, generation, unreaped, exited, open_after_stop))
     };
     let (exit, observed) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), observe)
     })
     .await?;
     assert_eq!(exit?, SupervisorExit::Stopped);
-    let (pid, generation, alive_at_close, open_after_stop) = observed?;
+    let (pid, generation, unreaped_at_close, exited_at_close, open_after_stop) = observed?;
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
     assert!(!snapshot.opened_worker_live);
     Ok(ObservedDrain {
         pid,
-        alive_at_close,
+        unreaped_at_close,
+        exited_at_close,
         open_after_stop,
     })
 }
@@ -1265,8 +1316,31 @@ fn recovery_fatal(relaunch_could_clear: bool) -> WorkerStartError {
             family: "probe_family",
             message: "probe".to_owned(),
             relaunch_could_clear,
+            public_reason: None,
         }),
     }
+}
+
+/// A recovery failure with a public reason refuses with that text alone.
+#[test]
+fn a_refused_recovery_step_shows_its_public_reason() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&WorkerStartError::Recovery {
+        step: "worktree_delete_recovery",
+        cause: RecoveryFailure::Fatal(StartFailure {
+            family: "probe_family",
+            message: "the private cause".to_owned(),
+            relaunch_could_clear: false,
+            public_reason: Some(PublicRefusal("the public reason".to_owned())),
+        }),
+    });
+    assert_eq!(exit, Some(SupervisorExit::Refused));
+    assert_eq!(
+        refused_reason(&supervisor).as_deref(),
+        Some("the public reason"),
+    );
+    Ok(())
 }
 
 /// A recovery call's error of any class, an incomplete barrier and a fatal failure a relaunch
@@ -1409,7 +1483,7 @@ fn a_fatal_recovery_failure_a_relaunch_cannot_clear_is_a_sticky_refusal() -> any
     Ok(())
 }
 
-/// The Python default draws no generation and its child has no worker attachment, so no
+/// Python mode draws no generation and its child has no worker attachment, so no
 /// handshake and no phase runs.
 #[tokio::test]
 async fn python_mode_runs_no_phase() -> anyhow::Result<()> {
@@ -1519,7 +1593,7 @@ async fn run_probe(
     config: &BackendConfig,
     source: Option<&GenerationSource>,
 ) -> anyhow::Result<(BackendChild, String)> {
-    let mut child = BackendChild::spawn(config, source).await?;
+    let mut child = BackendChild::spawn_fenced(config, source, Some(PROBE_EPOCH)).await?;
     let status = timeout(Duration::from_secs(10), child.child.wait()).await??;
     child.finish_stderr().await;
     assert!(
@@ -1530,6 +1604,9 @@ async fn run_probe(
     let recorded = std::fs::read_to_string(config.home.join("probe.txt"))?;
     Ok((child, recorded))
 }
+
+/// The lease epoch a probe's lifetime is spawned under.
+const PROBE_EPOCH: i64 = 7;
 
 /// The value a probe recorded for an environment variable, when the variable was set.
 fn recorded_env<'a>(recorded: &'a str, name: &str) -> Option<&'a str> {
@@ -1653,6 +1730,16 @@ async fn rust_mode_spawn_sets_the_marker_and_python_default_does_not() -> anyhow
         recorded_env(&python_recorded, WORKER_MARKER_ENV),
         None,
         "a Python-default start is not marked"
+    );
+    assert_eq!(
+        recorded_env(&rust_recorded, WORKER_FENCING_EPOCH_ENV),
+        Some(PROBE_EPOCH.to_string().as_str()),
+        "a Rust-mode worker is named the lease epoch its lifetime holds"
+    );
+    assert_eq!(
+        recorded_env(&python_recorded, WORKER_FENCING_EPOCH_ENV),
+        None,
+        "a Python-default start is named no epoch"
     );
     Ok(())
 }
@@ -1920,7 +2007,10 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         "HANDSHAKE_TEST_IMPORTED_PATH".into(),
         imported.clone().into_os_string(),
     );
-    let mut child = BackendChild::spawn(&config, Some(&GenerationSource::default())).await?;
+    // The worker launches at the epoch the lease holds, as an admitted lifetime's spawn does.
+    let epoch = lease.write_fence().map(|fence| fence.epoch());
+    let mut child =
+        BackendChild::spawn_fenced(&config, Some(&GenerationSource::default()), epoch).await?;
     assert!(
         child.worker.is_some(),
         "a Rust-mode spawn attaches the worker channel"
@@ -1986,11 +2076,12 @@ mod gate {
     use crate::lease::{LeaseMode, LeaseState};
     use crate::startup::gate::tests::hub::{Hub, Session, hub_case};
     use crate::startup::gate::{
-        GATE_DEADLINE, GateError, GatePause, GateRequest, StartGate, sever_with,
+        GATE_DEADLINE, GateError, GatePause, GateRequest, PausePoint, StartGate, sever_with,
     };
     use futures_util::future::BoxFuture;
     use gobby_core::deployment::terminal_fence_key;
     use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_core::write_fence::WriteFence;
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
@@ -2555,6 +2646,138 @@ mod gate {
         .await
     }
 
+    /// Runs `supervisor`'s lifetime with an admission that records `services` and keeps the
+    /// write fence it was handed.
+    async fn run_logging_admission(
+        supervisor: &mut BackendSupervisor,
+        stop: watch::Receiver<bool>,
+        log: &Log,
+    ) -> (Result<SupervisorExit>, Option<Option<WriteFence>>) {
+        let mut admitted = None;
+        let exit = timeout(
+            Duration::from_secs(60),
+            supervisor.run_admitting(stop, async |fence| {
+                log.push("services");
+                admitted = Some(fence);
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the lifetime did not end within 60 s")));
+        (exit, admitted)
+    }
+
+    /// The lease's services start only once the gate has committed and the lease is rechecked,
+    /// bound to the epoch the lease holds.
+    #[tokio::test]
+    async fn services_start_after_the_gate_under_the_lease_fence() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let epoch = lease
+                .lock_as("test")
+                .await
+                .fence()
+                .map(|fence| fence.epoch)
+                .context("a held lease has a fence")?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::Pass);
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let (exit, admitted) = run_logging_admission(&mut supervisor, stopped, &log).await;
+
+            assert_eq!(
+                log.entries(),
+                entries(&["gate", "services", "admit"]),
+                "no service starts before the gate returns"
+            );
+            assert_eq!(
+                admitted,
+                Some(Some(WriteFence::new(&hub.token, epoch))),
+                "the services are bound to the held lease's epoch"
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    /// A failed gate activates nothing, and the lease is released.
+    #[tokio::test]
+    async fn gate_failure_activates_no_service() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let reason = "Predecessor fence deadline expired (fixture)";
+            let gate = ScriptedGate::new(&log, Script::Fail(GateError::Failed(reason.to_owned())));
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let (exit, admitted) = run_logging_admission(&mut supervisor, stopped, &log).await;
+
+            assert_eq!(describe(&exit), format!("Err({reason})"));
+            assert_eq!(log.entries(), entries(&["gate"]), "nothing is activated");
+            assert_eq!(admitted, None, "the admission never ran");
+            assert!(
+                lease.lock_as("test").await.fence().is_none(),
+                "the lease was released"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// An admission that fails ends the lifetime with its error, starts no lease work, and
+    /// releases the lease.
+    #[tokio::test]
+    async fn failed_admission_releases_the_lease() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::Pass);
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = timeout(
+                Duration::from_secs(60),
+                supervisor.run_admitting(stopped, async |_| {
+                    log.push("services");
+                    anyhow::bail!("family fixture failed to activate")
+                }),
+            )
+            .await?;
+
+            assert_eq!(describe(&exit), "Err(family fixture failed to activate)");
+            assert_eq!(log.entries(), entries(&["gate", "services"]));
+            assert!(
+                lease.lock_as("test").await.fence().is_none(),
+                "the lease was released"
+            );
+            Ok(())
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn granted_pid_claim_with_denied_hub_lease_leaves_predecessor_connected()
     -> anyhow::Result<()> {
@@ -2652,7 +2875,7 @@ mod gate {
         hub_case(async |hub| {
             let predecessor = hub.predecessor("predecessor").await?;
             let (lease, lease_name) = held_lease(hub).await?;
-            let pause = Arc::new(GatePause::default());
+            let pause = Arc::new(GatePause::at(PausePoint::Start));
             let answered = Arc::new(StdMutex::new(None));
             let log = Log::default();
             let gate = ScriptedGate::new(
@@ -2749,7 +2972,7 @@ mod gate {
             let predecessor = hub.predecessor("predecessor").await?;
             let (lease, _) = held_lease(hub).await?;
             let states = lease.lock_as("test").await.subscribe();
-            let pause = Arc::new(GatePause::default());
+            let pause = Arc::new(GatePause::at(PausePoint::Start));
             let log = Log::default();
             let gate = ScriptedGate::new(
                 &log,
