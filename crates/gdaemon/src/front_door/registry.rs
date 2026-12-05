@@ -25,6 +25,7 @@ use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
+use crate::ui_serving::UI;
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
@@ -35,6 +36,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &PROJECTS,
     &StartupProgressFamily,
     &TerminalFamily,
+    &UI,
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table

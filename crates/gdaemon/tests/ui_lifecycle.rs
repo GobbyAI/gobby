@@ -919,6 +919,10 @@ async fn cutoff_keeps_pid_record_and_reports_deadline() {
     assert_eq!(kept.as_ref(), Some(&record), "after the group was gone");
 
     daemon.activate().await;
+    reached("the next lease moves past the retained PID", || {
+        fixture.recorded_pid() != Some(first)
+    })
+    .await;
     let second = fixture.started().await;
     assert_ne!(second, first);
     daemon.deactivate().await;
@@ -1084,10 +1088,11 @@ struct Previous(Child);
 
 impl Previous {
     /// Start it in `folder` and name it in `ui.pid`.
-    fn start(fixture: &Fixture, folder: &str) -> Self {
+    async fn start(fixture: &Fixture, folder: &str) -> Self {
+        let cwd = fixture.path(folder).canonicalize().expect("fixture folder");
         let process = Command::new("sh")
             .args(["-c", "read -r _; exit 0", "vite"])
-            .current_dir(fixture.path(folder))
+            .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1095,7 +1100,16 @@ impl Previous {
             .expect("sh starts");
         let pid = process.id();
         let previous = Self(process);
-        let record = json!({"pid": pid, "started_at": table::start_time(pid)});
+        reached("the previous Vite identity is visible", || {
+            let observed_cwd = table::cwd(pid).and_then(|path| path.canonicalize().ok());
+            table::is_alive(pid)
+                && table::start_time(pid).is_some()
+                && table::cmdline(pid).is_some_and(|args| args.iter().any(|arg| arg == "vite"))
+                && observed_cwd.as_ref() == Some(&cwd)
+        })
+        .await;
+        let started_at = table::start_time(pid).expect("the prior fixture still has a start time");
+        let record = json!({"pid": pid, "started_at": started_at});
         std::fs::write(fixture.pid_file(), record.to_string()).expect("write ui.pid");
         previous
     }
@@ -1120,7 +1134,7 @@ async fn previous_server_is_looked_for_without_the_configured_folder() {
     let mut seen = Vec::new();
     for folder in ["checkout/web", "elsewhere"] {
         let fixture = Fixture::new();
-        let mut previous = Previous::start(&fixture, folder);
+        let mut previous = Previous::start(&fixture, folder).await;
         let values = json!({"ui.enabled": true, "ui.mode": "dev", "ui.web_dir": "~/elsewhere"});
         let daemon = fixture.daemon(values).await;
         daemon.activate().await;

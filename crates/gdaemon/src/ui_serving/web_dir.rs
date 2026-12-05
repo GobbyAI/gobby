@@ -24,6 +24,39 @@ pub struct WebDirSearch<'a> {
 impl WebDirSearch<'_> {
     /// The first of the configured folder, the checkout's and the installed one that counts.
     pub fn find(&self) -> Option<PathBuf> {
-        None
+        self.configured
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| {
+                let env = |key: &str| super::string_env(self.environment, key);
+                let path = crate::logging::settings::expand_user(&env, Path::new(dir));
+                match self.cwd {
+                    Some(cwd) => cwd.join(path),
+                    None => path,
+                }
+            })
+            .filter(|path| self.qualifies(path))
+            .or_else(|| {
+                self.cwd
+                    .filter(|cwd| cwd.ancestors().any(is_gobby_project))
+                    .map(|cwd| cwd.join("web"))
+                    .filter(|path| self.qualifies(path))
+            })
+            .or_else(|| {
+                self.package
+                    .filter(|path| self.qualifies(path))
+                    .map(Path::to_owned)
+            })
     }
+
+    fn qualifies(&self, path: &Path) -> bool {
+        path.join("package.json").exists()
+            || (!self.source_required && path.join("dist/index.html").exists())
+    }
+}
+
+fn is_gobby_project(path: &Path) -> bool {
+    path.join("src/gobby/install/shared").is_dir()
+        && std::fs::read_to_string(path.join("pyproject.toml")).is_ok_and(|contents| {
+            contents.contains("name = \"gobby\"") || contents.contains("name = 'gobby'")
+        })
 }

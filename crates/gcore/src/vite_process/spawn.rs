@@ -45,15 +45,31 @@ pub struct SpawnRequest<'a> {
 
 /// Lets the owner of a start end it.
 pub trait StartGate: Send + Sync {
+    /// Choose how to open Vite's log. An owner that reserves the open separately can
+    /// track preparation that is still in flight at shutdown.
+    fn prepare_vite(&self) -> ViteLogOpen {
+        ViteLogOpen::DuringAdmit
+    }
+
     /// Run `step` and return true, or return false without running it once the start is
     /// to end.
     ///
-    /// There are up to three steps: start the install, open the log and start Vite, and
+    /// There are up to three steps: start the install, start Vite, and
     /// write `ui.pid`. An owner that runs steps under the lock it sets its stop flag under
     /// knows every child. A step that starts a child returns its tree, which the owner may
     /// kill until the next such step or the end of the start. When `ui.pid` is refused, the
     /// start ends and reaps Vite itself.
     fn admit(&self, step: &mut dyn FnMut() -> Option<ProcessTree>) -> bool;
+}
+
+/// The gate's decision about opening Vite's log.
+pub enum ViteLogOpen {
+    /// Open the log only if the gate admits the Vite spawn.
+    DuringAdmit,
+    /// Open the log on the blocking pool before asking the gate to admit the spawn.
+    Reserved,
+    /// End startup without opening the log.
+    Stopped,
 }
 
 /// A start that nothing ends.
@@ -232,9 +248,26 @@ async fn start_vite(
     gate: &dyn StartGate,
     processes: &dyn Processes,
 ) -> Option<UiServer> {
+    let prepared_log = match gate.prepare_vite() {
+        ViteLogOpen::DuringAdmit => None,
+        ViteLogOpen::Reserved => {
+            let log_file = request.log_file.to_owned();
+            match blocking(move || ui_log::open(&log_file)).await? {
+                Ok(log) => Some(log),
+                Err(error) => {
+                    log::error!("Failed to spawn UI server: {error}");
+                    return None;
+                }
+            }
+        }
+        ViteLogOpen::Stopped => return None,
+    };
     let port = request.port.to_string();
-    let command = || {
-        let log = ui_log::open(request.log_file)?;
+    let command = move || {
+        let log = match &prepared_log {
+            Some(log) => log.try_clone()?,
+            None => ui_log::open(request.log_file)?,
+        };
         let mut command = npm(request)?;
         command
             .args(["run", "dev", "--", "--host", request.host, "--port", &port])
