@@ -41,7 +41,7 @@ use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_h
 use gobby_daemon::front_door::admission::grant_route::match_grant_route;
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::registry::{selectable, surfaces};
+use gobby_daemon::front_door::registry::{activation_plan, selectable, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_test_support::credentials::{
@@ -1189,6 +1189,7 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
 
     let mut claimed = Vec::new();
     let mut verified = Vec::new();
+    let mut proxied = Vec::new();
     for (method, route) in signed_routes() {
         let method = Method::from_bytes(method.as_bytes()).expect("a signed method");
         let route = route.as_str();
@@ -1229,7 +1230,14 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
             claimed.drain(start..).partition(|(name, _, _)| {
                 NATIVELY_VERIFIED_SIGNED_ROUTES.contains(&(*name, method.as_str(), route))
             });
+        let (held, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(name, _, _)| {
+            PROXY_SERVED_SIGNED_ROUTES.contains(&(*name, method.as_str(), route))
+        });
         claimed.extend(rest);
+        proxied.extend(
+            held.into_iter()
+                .map(|(name, route, how)| (name, method.to_string(), route.to_owned(), how)),
+        );
         verified.extend(
             excepted
                 .into_iter()
@@ -1248,15 +1256,46 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
             "claim row"
         )]
     );
+    // Each held route must still be claimed, and its family must still be served by the proxy
+    // under the production backend selection, so the flip to Native fails here until the route
+    // moves to the verified list.
+    assert_eq!(
+        proxied,
+        [(
+            "cron",
+            "GET".to_owned(),
+            "/api/admin/cron/protected-runs".to_owned(),
+            "prefix"
+        )]
+    );
+    let plan = activation_plan(&families, &BTreeMap::new());
+    for (name, method, route) in PROXY_SERVED_SIGNED_ROUTES {
+        let entry = plan
+            .iter()
+            .find(|entry| entry.family.name() == name)
+            .expect("a held route's family is selected");
+        assert_eq!(
+            entry.backend,
+            RouteBackend::Proxy,
+            "{name} claims signed {method} {route} without verifying it natively"
+        );
+    }
 }
 
 /// The signed routes a native family may claim, because its admission hands the signature (MAC,
 /// nonce freshness and replay) to a verifier and refuses before any handler runs. Every entry
 /// needs a ruling: the R6 admin lifecycle family sends a signed restart through its
-/// managed-activation port, and GET `/api/admin/cron/protected-runs`, which no family verifies,
-/// stays unclaimed.
+/// managed-activation port. GET `/api/admin/cron/protected-runs`, which no family verifies yet,
+/// is held in [`PROXY_SERVED_SIGNED_ROUTES`].
 const NATIVELY_VERIFIED_SIGNED_ROUTES: [(&str, &str, &str); 1] =
     [("admin_lifecycle", "POST", "/api/admin/restart")];
+
+/// The signed routes a family claims while its production backend is still the proxy, so the
+/// proxy forwards each signed request to Python, which verifies it. The Cron family claims
+/// GET `/api/admin/cron/protected-runs` for its native handler; when its native signed arm lands,
+/// the entry moves to [`NATIVELY_VERIFIED_SIGNED_ROUTES`] with the backend flip.
+const PROXY_SERVED_SIGNED_ROUTES: [(&str, &str, &str); 1] =
+    [("cron", "GET", "/api/admin/cron/protected-runs")];
 
 #[test]
 fn recorded_callers_cases_replay_through_the_native_front_door() {
