@@ -273,7 +273,7 @@ const CLAIMANT_SUCCESSES: [(&str, Admits); 4] = [
     ),
     (
         "callers_browser_embeddings_status",
-        Admits::Class(CallerClass::Browser),
+        Admits::Class(CallerClass::BrowserConfined),
     ),
 ];
 
