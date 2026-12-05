@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,7 @@ import psutil
 import pytest
 
 from gobby.cli.utils import kill_all_gobby_daemons
+from gobby.config.bootstrap import BootstrapConfig, BootstrapConfigError
 
 HTTP_PORT = 60887
 WS_PORT = 60888
@@ -48,25 +50,37 @@ def _runner(
     return proc
 
 
-def _stop(home: Path, procs: list[MagicMock], bind_host: str = "127.0.0.1") -> int:
-    count, _ = _stop_with_output(home, procs, bind_host)
+def _stop(
+    home: Path,
+    procs: list[MagicMock],
+    bind_host: str = "127.0.0.1",
+    bootstrap: BootstrapConfig | Exception | None = None,
+) -> int:
+    count, _ = _stop_with_output(home, procs, bind_host, bootstrap)
     return count
 
 
 def _stop_with_output(
-    home: Path, procs: list[MagicMock], bind_host: str = "127.0.0.1"
+    home: Path,
+    procs: list[MagicMock],
+    bind_host: str = "127.0.0.1",
+    bootstrap: BootstrapConfig | Exception | None = None,
 ) -> tuple[int, list[str]]:
-    config = MagicMock()
-    config.daemon_port = HTTP_PORT
-    config.websocket_port = WS_PORT
-    config.bind_host = bind_host
+    if bootstrap is None:
+        bootstrap = BootstrapConfig(
+            daemon_port=HTTP_PORT, websocket_port=WS_PORT, bind_host=bind_host
+        )
+    if isinstance(bootstrap, Exception):
+        loader = patch("gobby.cli.utils_process.load_bootstrap", side_effect=bootstrap)
+    else:
+        loader = patch("gobby.cli.utils_process.load_bootstrap", return_value=bootstrap)
     parent = MagicMock()
     parent.parent.return_value = None
     parent.pid = 1
     echo = MagicMock()
     with (
         patch.dict(os.environ, {"GOBBY_TEST_PROTECT": ""}),
-        patch("gobby.cli.utils_process.load_bootstrap", return_value=config),
+        loader,
         patch("gobby.cli.utils.get_gobby_home", return_value=home),
         patch("gobby.cli.utils.os.getpid", return_value=10000),
         patch("gobby.cli.utils.os.getppid", return_value=10001),
@@ -201,3 +215,113 @@ def test_a_localhost_bind_host_owns_the_loopback_listener(tmp_path: Path) -> Non
 
     assert _stop(tmp_path / "home", [listener], bind_host="localhost") == 1
     listener.send_signal.assert_called_once_with(signal.SIGTERM)
+
+
+def _hidden_listener(pid: int, ip: str, port: int = HTTP_PORT) -> MagicMock:
+    return _runner(pid, psutil.AccessDenied(pid), port=port, ip=ip)
+
+
+@pytest.mark.parametrize(
+    ("listener_ip", "stopped"),
+    [("0:0:0:0:0:0:0:1", 1), ("::2", 0), ("127.0.0.1", 0)],
+    ids=["same-address-other-spelling", "other-ipv6-address", "ipv4-listener"],
+)
+def test_an_ipv6_bind_host_owns_only_its_own_address(
+    tmp_path: Path, listener_ip: str, stopped: int
+) -> None:
+    listener = _hidden_listener(20017, listener_ip)
+
+    assert _stop(tmp_path / "home", [listener], bind_host="::1") == stopped
+
+
+def test_a_dns_bind_host_owns_the_first_address_of_its_family(tmp_path: Path) -> None:
+    # The daemon binds the first IPv4 address a non-IPv6 host resolves to (serve.rs bind_addr).
+    resolved = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00::5", 0, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.9.9.9", 0)),
+    ]
+    first = _hidden_listener(20018, "10.1.2.3")
+    second = _hidden_listener(20019, "10.9.9.9")
+    ipv6 = _hidden_listener(20020, "fd00::5")
+
+    with patch("gobby.cli.utils_process.socket.getaddrinfo", return_value=resolved):
+        assert _stop(tmp_path / "home", [first, second, ipv6], bind_host="gobby.test") == 1
+
+    first.send_signal.assert_called_once_with(signal.SIGTERM)
+    second.send_signal.assert_not_called()
+    ipv6.send_signal.assert_not_called()
+
+
+def test_a_bind_host_that_does_not_resolve_proves_no_listener(tmp_path: Path) -> None:
+    listener = _hidden_listener(20021, "10.1.2.3")
+
+    with patch(
+        "gobby.cli.utils_process.socket.getaddrinfo", side_effect=socket.gaierror("no name")
+    ):
+        assert _stop(tmp_path / "home", [listener], bind_host="gobby.test") == 0
+    listener.send_signal.assert_not_called()
+
+
+def test_a_listener_on_another_port_is_not_ownership(tmp_path: Path) -> None:
+    listener = _hidden_listener(20022, "127.0.0.1", port=60999)
+
+    assert _stop(tmp_path / "home", [listener]) == 0
+    listener.send_signal.assert_not_called()
+
+
+def test_a_failed_bootstrap_read_proves_no_listener(tmp_path: Path) -> None:
+    other = tmp_path / "seat-test-home"
+    foreign = _runner(20023, {"GOBBY_HOME": str(other)}, port=HTTP_PORT)
+
+    assert _stop(tmp_path / "home", [foreign], bootstrap=BootstrapConfigError("bad")) == 0
+    foreign.send_signal.assert_not_called()
+
+
+def test_a_failed_bootstrap_read_still_stops_a_proven_home(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ours = _runner(20024, {"GOBBY_HOME": str(home)})
+
+    assert _stop(home, [ours], bootstrap=BootstrapConfigError("bad")) == 1
+    ours.send_signal.assert_called_once_with(signal.SIGTERM)
+
+
+def test_the_default_config_owns_the_default_listener(tmp_path: Path) -> None:
+    # A missing bootstrap.yaml gives the loader's default config.
+    listener = _hidden_listener(20025, "127.0.0.1")
+
+    assert _stop(tmp_path / "home", [listener], bootstrap=BootstrapConfig()) == 1
+    listener.send_signal.assert_called_once_with(signal.SIGTERM)
+
+
+def test_a_tilde_gobby_home_with_an_empty_home_is_not_stopped(tmp_path: Path) -> None:
+    proc = _runner(20026, {"GOBBY_HOME": "~/home", "HOME": ""})
+
+    count, output = _stop_with_output(tmp_path / "home", [proc])
+
+    assert count == 0
+    assert output == ["Not stopping gobby process 20026: its home cannot be read"]
+
+
+def test_a_blank_gobby_home_falls_back_to_home(tmp_path: Path) -> None:
+    user_home = tmp_path / "user"
+    ours = _runner(20027, {"GOBBY_HOME": "", "HOME": str(user_home)})
+
+    assert _stop(user_home / ".gobby", [ours]) == 1
+    ours.send_signal.assert_called_once_with(signal.SIGTERM)
+
+
+@pytest.mark.parametrize("blank", ["", "  "], ids=["empty", "whitespace"])
+def test_a_present_blank_home_is_unproven_even_under_a_proven_parent(
+    tmp_path: Path, blank: str
+) -> None:
+    home = tmp_path / "home"
+    worker = _runner(20028, {"GOBBY_HOME": str(home)})
+    child = _runner(20029, {"HOME": blank})
+    child.parent.return_value = worker
+
+    count, output = _stop_with_output(home, [child])
+
+    assert count == 0
+    child.send_signal.assert_not_called()
+    assert output == ["Not stopping gobby process 20029: its home cannot be read"]

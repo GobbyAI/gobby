@@ -2,25 +2,20 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import signal
 import socket
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import click
 import psutil
 
 from gobby.cli.utils_runtime import facade
-from gobby.config.bootstrap import (
-    DEFAULT_DAEMON_BIND_HOST,
-    DEFAULT_DAEMON_PORT,
-    DEFAULT_WEBSOCKET_PORT,
-    BootstrapConfigError,
-    load_bootstrap,
-)
+from gobby.config.bootstrap import BootstrapConfigError, load_bootstrap
 from gobby.utils.env import is_test_protect_enabled
 from gobby.utils.logging import silence_http_client_loggers
 
@@ -142,8 +137,9 @@ def _process_home(proc: psutil.Process) -> Path | None:
     """The Gobby home a process runs under, or ``None`` when it cannot be proven.
 
     Only the ``GOBBY_HOME`` and ``HOME`` values are read, raw, as the process reads them. A
-    value that depends on the process's working directory proves nothing. A process with
-    neither, such as a worker's node child, takes its nearest ancestor's home.
+    value that depends on the process's working directory, including a present but empty
+    ``HOME``, proves nothing. A process with neither, such as a worker's node child, takes its
+    nearest ancestor's home.
     """
     current: psutil.Process | None = proc
     for _ in range(_HOME_ANCESTOR_LIMIT):
@@ -154,14 +150,14 @@ def _process_home(proc: psutil.Process) -> Path | None:
         except (psutil.Error, OSError):
             return None
         gobby_home = environ.get("GOBBY_HOME", "")
-        user_home = environ.get("HOME", "")
+        user_home = environ.get("HOME")
         if gobby_home.strip():
             if gobby_home == "~" or gobby_home.startswith("~/"):
-                if _absolute(user_home) is None:
+                if user_home is None or _absolute(user_home) is None:
                     return None
                 gobby_home = user_home + gobby_home[1:]
             return _absolute(gobby_home)
-        if user_home.strip():
+        if user_home is not None:
             home = _absolute(user_home)
             return None if home is None else home / ".gobby"
         try:
@@ -171,11 +167,46 @@ def _process_home(proc: psutil.Process) -> Path | None:
     return None
 
 
+def _ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+class _ListenEndpoint(NamedTuple):
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address
+    ports: tuple[int, int]
+
+
+def _listen_endpoint() -> _ListenEndpoint | None:
+    """This home's daemon listen address and ports, or ``None`` when they cannot be proven.
+
+    A bootstrap that fails to read proves nothing. The bind host resolves as the daemon binds
+    it (``crates/gdaemon/src/serve.rs`` ``bind_addr``): a host containing ``:`` takes its first
+    IPv6 address, any other host its first IPv4 address.
+    """
+    try:
+        config = load_bootstrap(resolve_database_url=False)
+        ports = (int(config.daemon_port), int(config.websocket_port))
+        host = config.bind_host
+        resolved = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (BootstrapConfigError, AttributeError, OSError, TypeError, UnicodeError, ValueError):
+        return None
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    for addr_family, _, _, _, sockaddr in resolved:
+        if addr_family == family:
+            ip = _ip(str(sockaddr[0]))
+            return None if ip is None else _ListenEndpoint(ip, ports)
+    return None
+
+
 def kill_all_gobby_daemons() -> int:
     """Find and kill the daemon processes of the Gobby home being stopped.
 
-    A matched process is stopped when it holds this home's daemon port or runs under this
-    home. A process whose home cannot be read is left running and named by PID.
+    A matched process is stopped when it listens on this home's daemon endpoint or runs under
+    this home. Any other matched process whose home cannot be proven is left running and named
+    by PID.
     """
     deps = facade()
 
@@ -183,16 +214,7 @@ def kill_all_gobby_daemons() -> int:
         deps.logger.warning("kill_all_gobby_daemons called during test - skipping")
         return 0
 
-    try:
-        config = load_bootstrap(resolve_database_url=False)
-        http_port = int(config.daemon_port)
-        ws_port = int(config.websocket_port)
-        bind_host = config.bind_host
-    except (BootstrapConfigError, AttributeError, OSError, TypeError, ValueError):
-        http_port = DEFAULT_DAEMON_PORT
-        ws_port = DEFAULT_WEBSOCKET_PORT
-        bind_host = DEFAULT_DAEMON_BIND_HOST
-    listen_ip = "127.0.0.1" if bind_host == "localhost" else bind_host
+    endpoint = _listen_endpoint()
 
     killed_count = 0
     current_pid = os.getpid()
@@ -227,23 +249,22 @@ def kill_all_gobby_daemons() -> int:
                 or "gobby_client.runner" in cmdline_str
                 or ("gobby" in process_name and "daemon" in cmdline_lower)
             )
-            # Only a listener on this home's bind address and port proves ownership.
+            # Only a listener on this home's proven endpoint proves ownership.
             owns_daemon_port = False
             try:
-                for conn in process_connections(proc, kind="tcp"):
-                    laddr = getattr(conn, "laddr", None)
-                    if (
-                        conn.status == psutil.CONN_LISTEN
-                        and laddr
-                        and laddr.port in (http_port, ws_port)
-                        and laddr.ip == listen_ip
-                    ):
-                        owns_daemon_port = True
-                        break
+                connections = process_connections(proc, kind="tcp")
             except (psutil.AccessDenied, psutil.NoSuchProcess):
-                pass
+                connections = []
             except ProcessConnectionsUnavailable:
                 continue
+            if endpoint is not None:
+                owns_daemon_port = any(
+                    conn.status == psutil.CONN_LISTEN
+                    and getattr(conn, "laddr", None)
+                    and conn.laddr.port in endpoint.ports
+                    and _ip(str(conn.laddr.ip)) == endpoint.ip
+                    for conn in connections
+                )
 
             has_pid_file_identity = pid_file_pid == proc.pid and owns_daemon_port
 
