@@ -1937,7 +1937,7 @@ fn served_once_refuses_every_wrong_admission_record() {
 /// every case is proxied and none answers natively, differs or fails to replay. The native
 /// expectation for a set owner is plan commit 28's red.
 #[test]
-fn nonce_leg_proxied_while_no_native_owner() {
+fn native_leg_nonce() {
     let outcomes = replay_group(Group::Nonce, None);
     for (name, outcome) in &outcomes {
         eprintln!("Nonce {name}: {outcome:?}");
