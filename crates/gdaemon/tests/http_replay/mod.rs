@@ -187,8 +187,8 @@ pub struct Transports {
     pub ws_after_reply_delay: Duration,
     /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
     pub http_backend: Option<std::net::SocketAddr>,
-    /// The gmcp driver a stdio MCP case replays through, against its harness daemon. With none,
-    /// a stdio case cannot be observed.
+    /// Drive stdio MCP cases against the harness daemon. When unset, the standalone
+    /// gmcp driver handles the two recorded `gobby:list_tools` cases.
     pub gmcp: Option<GmcpStdio>,
 }
 
@@ -268,8 +268,8 @@ pub async fn observe_on(
 
 /// Observe a stdio MCP case over the stdio transport: the workspace-built gmcp, driven by
 /// `transports.gmcp` against its harness daemon, answers the case's call, and that JSON-RPC
-/// reply is the observation. With no gmcp driver the case is refused, so it is never replayed
-/// over another transport.
+/// reply is the observation. The caller selects the standalone stdio driver when this harness
+/// driver is absent.
 async fn observe_stdio(
     case: &Case,
     window: &Window,

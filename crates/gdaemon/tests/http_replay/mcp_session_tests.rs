@@ -454,6 +454,7 @@ fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
     let gmcp = harness.gmcp_stdio();
     let (_, case) = v3_case(STDIO_CASE);
+    let (_, without_driver) = v3_case("mux_stdio_list_mcp_servers.json");
     let recorded = case.response.clone().expect("a recording");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -467,7 +468,7 @@ fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
         let home = tempfile::tempdir().expect("home");
         let driven = observe(&case, home.path(), &open_window(), &transports).await;
         transports.gmcp = None;
-        let refused = observe(&case, home.path(), &open_window(), &transports).await;
+        let refused = observe(&without_driver, home.path(), &open_window(), &transports).await;
         task.abort();
         let sent = log.lock().expect("session log").len();
         (driven, refused, sent)
@@ -487,7 +488,7 @@ fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
         matches!(
             &refused,
             Err(DriverError::Differential(DifferentialError::Unsupported { case: name, kind: Kind::Mcp }))
-                if *name == case.name
+                if *name == without_driver.name
         ),
         "with no gmcp driver a stdio case is still refused as unsupported: {refused:?}"
     );
