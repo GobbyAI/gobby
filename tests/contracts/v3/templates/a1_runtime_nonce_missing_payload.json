@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_nonce_missing_payload",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/runtime/signed-request/nonce",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/signed-request/nonce",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

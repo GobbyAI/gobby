@@ -142,7 +142,11 @@ fn credential(caller: &Caller) -> Option<VerifiedCredential> {
                 bound,
             })
         }
-        Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
+        Caller::BreakGlass
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. }
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_) => None,
     }
 }
 

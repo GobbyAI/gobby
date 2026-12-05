@@ -201,7 +201,10 @@ pub(crate) fn decoded_path(parts: &Parts) -> Cow<'_, str> {
 
 fn caller_scope(caller: &Caller, write: bool) -> Result<Option<Uuid>, Refusal> {
     match caller {
-        Caller::BrowserConfined(_) => Err(Refusal::not_found()),
+        Caller::BrowserConfined(_) if write => Err(Refusal::new(Status::FORBIDDEN, None)),
+        Caller::BrowserConfined(confinement) => Uuid::parse_str(&confinement.project_id)
+            .map(Some)
+            .map_err(|_| Refusal::not_found()),
         Caller::Agent(claims) if !write => Uuid::parse_str(&claims.project_id)
             .map(Some)
             .map_err(|_| Refusal::not_found()),
@@ -291,6 +294,13 @@ async fn dispatch(
                             .await
                             .map_err(domain)?
                             .items
+                    }
+                    None if matches!(
+                        admission::of(parts),
+                        Admission::Admitted(Caller::BrowserConfined(_))
+                    ) =>
+                    {
+                        return Err(not_found("job", selector));
                     }
                     None => Vec::new(),
                 },
