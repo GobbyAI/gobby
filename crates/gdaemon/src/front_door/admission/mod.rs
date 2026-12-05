@@ -279,8 +279,9 @@ fn grant_refusal(legacy: Option<Admission>) -> Refusal {
 
 /// Whether the request is break-glass: the credential home is set, and the decision
 /// reads the socket peer the front door observed, never a forwarding header. Only a request
-/// that presents the header reads the credential file, and that read runs on the blocking
-/// pool, so a slow file never holds an async worker.
+/// that presents the header from a loopback peer, outside a WebSocket upgrade, reads the
+/// credential file, and that read runs on the blocking pool, so a slow file never holds an
+/// async worker, and an ineligible request is refused without waiting on that pool.
 async fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> bool {
     let Some(home) = state.credential_home.clone() else {
         return false;
@@ -293,6 +294,9 @@ async fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest
         .get::<ObservedPeer>()
         .map(|ObservedPeer(peer)| peer.ip());
     let websocket = ws::is_upgrade(request.headers);
+    if !local::break_glass_eligible(peer, websocket) {
+        return false;
+    }
     let headers = request.headers.clone();
     tokio::task::spawn_blocking(move || {
         break_glass_admits(
@@ -372,5 +376,6 @@ fn unix_now() -> i64 {
     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
 }
 
-#[cfg(test)]
+// The fixtures write an owner-only credential file, which needs unix mode bits.
+#[cfg(all(test, unix))]
 mod tests;
