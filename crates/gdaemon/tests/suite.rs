@@ -58,6 +58,9 @@ mod cron_fixture;
 #[path = "cron_front_door.rs"]
 mod cron_front_door;
 
+#[path = "cron_protection.rs"]
+mod cron_protection;
+
 #[path = "cron_runtime.rs"]
 mod cron_runtime;
 

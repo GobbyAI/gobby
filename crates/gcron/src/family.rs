@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::admission::ManualAdmission;
 use crate::http::{self, Route};
 use crate::output_files::OutputFiles;
+use crate::protection::ProtectedService;
 
 pub use crate::http::ProjectContext;
 
@@ -49,6 +50,11 @@ impl CronFamily {
 
     pub fn with_manual(mut self, manual: Arc<ManualRunner>) -> Self {
         self.manual = Some(manual);
+        self
+    }
+
+    #[must_use]
+    pub fn with_protected(self, _protected: ProtectedService) -> Self {
         self
     }
 

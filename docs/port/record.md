@@ -3326,6 +3326,7 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:CRON -->
+- Python’s run-now route returns HTTP 429 with `detail.code = cron_job_retired` because only `cron_job_already_running` receives HTTP 409 (`src/gobby/servers/routes/cron.py:313–318`, excerpt `17dfbdcc5b12580cc1403adb4773c952b1927a9d557bbecb8f987a294d94e176`). The V3 fixture pins HTTP 429 and the retired code (`tests/contracts/v3/catalog_cron_http_run_retired_job.json:27–35`, excerpt `2c7c0dfc2c8a6ef3970c39ba917e64f183ccd1ba01248985b7753137b8f10fab`). Native run-now deliberately returns the same HTTP 429 and code when admission reports `Retired` (`crates/gcron/src/http_writes.rs:331–335`, excerpt `6355d128407d0f837d7214d8e14e12d6d657a90376447388b856fd8f92cd468c`) to preserve the existing wire response.
 <!-- gport:end debt:CRON -->
 
 ### AI-1A: AI-1A: AI family shells, configuration, capability reads and embedding generation

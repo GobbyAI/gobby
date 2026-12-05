@@ -12,6 +12,7 @@ pub mod model;
 pub mod output_files;
 #[cfg(any(unix, test))]
 mod output_json;
+pub mod protection;
 pub mod runs;
 pub mod schedule;
 pub mod scheduler;

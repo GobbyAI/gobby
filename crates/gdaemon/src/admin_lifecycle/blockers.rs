@@ -16,6 +16,10 @@ const AGENT_RUNS: &str = "SELECT count(*)::bigint FROM agent_runs \
 const CRON_RUNS: &str = "SELECT count(*)::bigint FROM cron_runs \
     WHERE status IN ('pending','running') AND machine_id = $1";
 
+pub type CronCount = dyn for<'a> Fn(&'a tokio_postgres::Client, Uuid) -> BoxFuture<'a, Result<i64, PortUnavailable>>
+    + Send
+    + Sync;
+
 pub struct PgBlockerCounts {
     pool: Arc<Pool>,
 }
@@ -23,6 +27,11 @@ pub struct PgBlockerCounts {
 impl PgBlockerCounts {
     pub fn new(pool: Arc<Pool>) -> Self {
         Self { pool }
+    }
+
+    #[must_use]
+    pub fn with_cron_count(self, _count: Arc<CronCount>) -> Self {
+        self
     }
 
     async fn count(&self, sql: &str, machine: Uuid) -> anyhow::Result<i64> {
