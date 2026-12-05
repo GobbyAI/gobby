@@ -1,4 +1,4 @@
-version: "1.1.0"
+version: "1.2.0"
 tags: [worker-safety, enforcement, default, gobby]
 
 rules:
@@ -11,7 +11,14 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?rm\\s+(-\\w*r|--recursive)"
+        command_pattern: >-
+          (?x)(^|(?<=[;&|(\x60\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*
+          (?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?rm[ \t]+
+          (?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*
+          (?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)(?=\s|$)
+        # This exception checks command text. A symlinked ancestor can redirect rm,
+        # and GNU chmod follows a symlink operand. Check the path and confirm the
+        # worktree is gone before using this exception to remove a leftover cache.
         when: &block_unless_exact_cargo_cache_command >-
           not (
             not event.metadata.get('approval_method')
@@ -85,7 +92,11 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(chmod|chown)\\s+.*-R\\b"
+        command_pattern: >-
+          (?x)(^|(?<=[;&|(\x60\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*
+          (?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?(?:chmod|chown)[ \t]+
+          (?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*
+          (?:-[A-Za-z]*R[A-Za-z]*|--recursive)(?=\s|$)
         when: *block_unless_exact_cargo_cache_command
         reason: "Recursive permission changes are not allowed. Ask the user for permission to disable this rule if you need to proceed."
 

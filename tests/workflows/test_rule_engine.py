@@ -711,13 +711,20 @@ not (
 @pytest.fixture
 def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
     command_prefix = (
-        r"(^|(?<=[;&|(`\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+        r"(?x)(^|(?<=[;&|(\x60\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
         r"(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?"
     )
-    for name, pattern in (
-        ("synthetic-cache-delete", r"rm\s+(-\w*r|--recursive)"),
-        ("synthetic-cache-permissions", r"(chmod|chown)\s+.*-R\b"),
+    command_arguments = (
+        r"""(?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*"""
+    )
+    for name, command, recursive_flag in (
+        ("synthetic-cache-delete", "rm", "[rR]"),
+        ("synthetic-cache-permissions", "(?:chmod|chown)", "R"),
     ):
+        pattern = (
+            rf"{command_prefix}{command}[ \t]+{command_arguments}"
+            rf"(?:-[A-Za-z]*{recursive_flag}[A-Za-z]*|--recursive)(?=\s|$)"
+        )
         _insert_rule(
             manager,
             name,
@@ -727,7 +734,7 @@ def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
                     RuleEffect(
                         type="block",
                         tools=["Bash"],
-                        command_pattern=command_prefix + pattern,
+                        command_pattern=pattern,
                         when=_BLOCK_UNLESS_EXACT_CACHE_COMMAND,
                         reason="Recursive command rejected",
                     )
