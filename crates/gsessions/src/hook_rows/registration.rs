@@ -1,5 +1,3 @@
-use gobby_core::machine::read_local_machine_id;
-
 use crate::register::{
     LIVE_STATUSES, MissingTranscript, RegisterError, Registration, RegistrationDetails,
     register_with_details,
@@ -11,16 +9,23 @@ use super::{
 };
 
 impl HookRows<'_> {
-    /// The hook owner supplies the resolved machine ID when it already knows it.
+    /// Register a hook session on this machine. A hook's `machine_id` is only a claim: one
+    /// naming another machine is refused before anything is written, as Python's
+    /// `require_local_machine_id` refuses it.
     pub async fn register_session(
         &self,
         hook: HookRegistration<'_>,
     ) -> Result<Option<Uuid>, DomainError> {
-        let machine_id = match hook.machine_id {
-            Some(machine_id) => machine_id,
-            None => Uuid::parse_str(&read_local_machine_id().map_err(DomainError::internal)?)
-                .map_err(DomainError::internal)?,
-        };
+        let machine_id = self.local_machine;
+        if let Some(claimed) = hook.machine_id.filter(|claimed| *claimed != machine_id) {
+            return Err(DomainError::new(
+                DomainErrorClass::Conflict,
+                format!(
+                    "Session {} belongs to machine {claimed}, not current machine {machine_id}",
+                    hook.external_id
+                ),
+            ));
+        }
         let project_id = match hook.project_id {
             Some(project_id) => project_id,
             None => Uuid::parse_str(PERSONAL_PROJECT_ID).map_err(DomainError::internal)?,
@@ -80,6 +85,8 @@ impl HookRows<'_> {
                     session_type: Some("terminal"),
                 };
                 match self.recover_registration(query).await {
+                    // Python's recovery skips the owner check its `register` makes; the
+                    // native path keeps it (accepted difference, found:SES-2 in record.md).
                     Ok(Some(row)) if row.machine_id != machine_id => {
                         return Err(RegisterError::MachineOwnership {
                             session_id: row.id,

@@ -88,7 +88,7 @@ fn live_hook_lookup_matches_python() -> Result<()> {
         })
         .await?;
         let (sink, _) = collect_effects();
-        let rows = HookRows::new(&pool, &sink, None);
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
         let matched = HookExternalSession {
             external_id: "fixture-session",
             source: "codex",
@@ -291,8 +291,8 @@ fn hook_mutation_counters_match_storage() -> Result<()> {
         .await?;
         let (sink, effects) = collect_effects();
         let (summary_sink, summary_effects) = collect_effects();
-        let rows = HookRows::new(&pool, &sink, None);
-        let summaries = HookRows::new(&pool, &summary_sink, None);
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let summaries = HookRows::new(&pool, &summary_sink, None, MACHINE);
         let (patched, summarized) = tokio::try_join!(
             rows.update(
                 SESSION,
@@ -433,7 +433,7 @@ fn contested_expiry_and_revival_match_storage() -> Result<()> {
         }).await?;
         let (sink, effects) = collect_effects();
         let binding = FixtureTerminal::default();
-        let rows = HookRows::new(&pool, &sink, Some(&binding));
+        let rows = HookRows::new(&pool, &sink, Some(&binding), MACHINE);
         let paused = rows
             .update_status(SESSION, "paused")
             .await?
@@ -517,7 +517,7 @@ fn hook_revival_refuses_other_owners_and_revives_before_handoff() -> Result<()> 
 
         let (sink, effects) = collect_effects();
         let binding = FixtureTerminal::default();
-        let rows = HookRows::new(&pool, &sink, Some(&binding));
+        let rows = HookRows::new(&pool, &sink, Some(&binding), MACHINE);
         let refused = rows
             .revive_expired_terminal_session(SESSION, None)
             .await?
@@ -740,7 +740,7 @@ fn terminal_context_and_clear_successor_match_storage() -> Result<()> {
     with_session("active", async |pool| {
         let fixture = seed_clear_successor(&pool).await?;
         let (sink, effects) = collect_effects();
-        let rows = HookRows::new(&pool, &sink, None);
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
         let current = rows.get(fixture.successor).await?.expect("fresh row");
         let backfill = json!({"term_program": "fixture-terminal", "keep": null});
         let backfilled = rows
@@ -866,7 +866,7 @@ fn failed_clear_successor_claim_release_preserves_prior_commits_and_claim_variab
             .await
             .expect_err("upstream claim release failed");
         assert_eq!(error.message(), "claim owner failure");
-        let rows = HookRows::new(&pool, &sink, None);
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
         let predecessor = rows.get(SESSION).await?.expect("predecessor");
         assert_eq!(predecessor.status.as_deref(), Some("expired"));
         let after = variables(&pool, SESSION).await?;
@@ -1036,6 +1036,119 @@ fn current_run_lineage_propagates_database_failure() -> Result<()> {
             matches!(&error, TransactionError::Server(source) if source.code() == Some(&SqlState::UNDEFINED_TABLE)),
             "expected the database's undefined-table error, got {error:?}"
         );
+        Ok(())
+    })
+}
+
+/// Python's `register_session` passes an explicit machine through `require_local_machine_id`
+/// before it writes anything (src/gobby/storage/sessions/_manager.py, workspace_machine_scope.py).
+#[test]
+fn hook_registration_refuses_a_foreign_machine() -> Result<()> {
+    with_session("active", async |pool| {
+        let (sink, effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let registration = |external_id, machine_id| HookRegistration {
+            external_id,
+            source: "codex",
+            project_id: Some(PROJECT),
+            machine_id,
+            parent: RegistrationParent::Infer,
+            transcript_path: None,
+            git_branch: None,
+            project_path: None,
+            terminal_context: None,
+            workflow_name: None,
+            agent_depth: 0,
+            sandbox_enabled: None,
+        };
+        let lookup = |external_id| HookExternalSession {
+            external_id,
+            source: "codex",
+            project_id: Some(PROJECT),
+            session_type: Some("terminal"),
+        };
+
+        let foreign = Uuid::new_v4();
+        let error = rows
+            .register_session(registration("foreign-hook", Some(foreign)))
+            .await
+            .expect_err("a claim to another machine is refused");
+        assert_eq!(error.class(), DomainErrorClass::Conflict);
+        assert_eq!(
+            error.message(),
+            format!(
+                "Session foreign-hook belongs to machine {foreign}, not current machine {MACHINE}"
+            )
+        );
+        let written: i64 = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT count(*) FROM sessions WHERE external_id = 'foreign-hook'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        assert_eq!(written, 0);
+        assert!(effects.lock().expect("hook effects").is_empty());
+        assert_eq!(rows.get_session_id(lookup("foreign-hook")).await?, None);
+
+        for (external_id, machine_id) in [("local-hook", Some(MACHINE)), ("implicit-hook", None)] {
+            let id = rows
+                .register_session(registration(external_id, machine_id))
+                .await?
+                .expect("a local registration");
+            assert_eq!(rows.get(id).await?.expect("hook row").machine_id, MACHINE);
+            assert_eq!(rows.get_session_id(lookup(external_id)).await?, Some(id));
+        }
+        Ok(())
+    })
+}
+
+/// Python's recovery after a failed registration returns any same-identity row
+/// (src/gobby/storage/sessions/_manager.py:145-199), while its `register` refuses one another
+/// machine owns (_crud.py:120-136). Native recovery applies the owner rule too, an accepted
+/// difference.
+#[test]
+fn hook_registration_recovery_refuses_a_row_another_machine_owns() -> Result<()> {
+    with_session("active", async |pool| {
+        let (sink, effects) = collect_effects();
+        // An unregistered local machine makes registration fail before its owner check, so
+        // the call reaches recovery, which finds the fixture row owned by `MACHINE`.
+        let local = Uuid::new_v4();
+        let rows = HookRows::new(&pool, &sink, None, local);
+        let error = rows
+            .register_session(HookRegistration {
+                external_id: "fixture-session",
+                source: "codex",
+                project_id: Some(PROJECT),
+                machine_id: None,
+                parent: RegistrationParent::Infer,
+                transcript_path: None,
+                git_branch: None,
+                project_path: None,
+                terminal_context: None,
+                workflow_name: None,
+                agent_depth: 0,
+                sandbox_enabled: None,
+            })
+            .await
+            .expect_err("a recovered row owned by another machine is refused");
+        assert_eq!(error.class(), DomainErrorClass::Conflict);
+        assert_eq!(
+            error.message(),
+            format!("Session {SESSION} belongs to machine {MACHINE}, not current machine {local}")
+        );
+        let lookup = HookExternalSession {
+            external_id: "fixture-session",
+            source: "codex",
+            project_id: Some(PROJECT),
+            session_type: Some("terminal"),
+        };
+        assert_eq!(rows.get_session_id(lookup).await?, None);
+        assert!(effects.lock().expect("hook effects").is_empty());
+        let owner = rows.get(SESSION).await?.expect("fixture row");
+        assert_eq!(owner.machine_id, MACHINE);
         Ok(())
     })
 }

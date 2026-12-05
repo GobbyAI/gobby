@@ -547,7 +547,7 @@ fn hook_rows_update_the_daemon_sessions_store() -> anyhow::Result<()> {
         let sink: StatusSink = Arc::new(move |effect| {
             let _ = dispatch.send(effect);
         });
-        let rows = HookRows::new(pool, &sink, None);
+        let rows = HookRows::new(pool, &sink, None, machine_id);
         let updated = rows.update_status(id, "idle").await?.expect("hook session");
         let persisted = pool
             .get()

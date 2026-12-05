@@ -134,6 +134,7 @@ pub struct HookRows<'a> {
     pool: &'a Pool,
     status: &'a StatusSink,
     terminal: Option<&'a dyn TerminalBinding>,
+    local_machine: Uuid,
     mappings: Mutex<HashMap<MappingKey, (Uuid, Instant)>>,
 }
 
@@ -146,15 +147,18 @@ enum RowEffect {
 }
 
 impl<'a> HookRows<'a> {
+    /// `local_machine` is this daemon's own machine; every registration is held to it.
     pub fn new(
         pool: &'a Pool,
         status: &'a StatusSink,
         terminal: Option<&'a dyn TerminalBinding>,
+        local_machine: Uuid,
     ) -> Self {
         Self {
             pool,
             status,
             terminal,
+            local_machine,
             mappings: Mutex::default(),
         }
     }
