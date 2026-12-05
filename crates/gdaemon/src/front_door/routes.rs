@@ -6,7 +6,7 @@
 //! bootstrap `front_door.routes` map picks a [`RouteBackend`] per family, read once at
 //! start, and a family absent from it takes its `default_backend`. Paths no family
 //! claims, requests a family's `claims` declines, and every upgrade stay on the hyper
-//! proxy.
+//! proxy in the worker form; the no-worker form answers them Python's 404.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,11 +107,12 @@ impl Entry {
     }
 }
 
-/// Exact rows beat segment rows, which beat raw prefixes, which beat rows that match
-/// every path.
+/// Exact rows beat template rows, which beat segment rows, which beat raw prefixes, which
+/// beat rows that match every path.
 fn specificity(path: PathMatch) -> u8 {
     match path {
-        PathMatch::Exact(_) => 3,
+        PathMatch::Exact(_) => 4,
+        PathMatch::Template(_) => 3,
         PathMatch::Segment(_) => 2,
         PathMatch::RawPrefix(_) => 1,
         PathMatch::Any => 0,
@@ -161,12 +162,15 @@ impl RouteTable {
         // Under the Python owner the step declines every candidate, which is forwarded.
         let request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
-            Step::Decline(request) => return proxy::forward(state, request).await,
+            Step::Decline(request) => return unclaimed(state, request).await,
             Step::Answer(response) => return response,
         };
-        let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
-            return proxy::forward(state, request).await;
+        let Some(entry) = entry else {
+            return unclaimed(state, request).await;
         };
+        if entry.backend == RouteBackend::Proxy {
+            return proxy::forward(state, request).await;
+        }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
         // unchanged, since the proxy forwards no extension. The family and its router see
@@ -190,7 +194,7 @@ impl RouteTable {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
             (RouteBackend::Native, true, None) => call(&entry.router, request).await,
             (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
-            _ => proxy::forward(state, request).await,
+            _ => unclaimed(state, request).await,
         }
     }
 
@@ -344,7 +348,20 @@ fn claims(prefix: &str, path: &str) -> bool {
 }
 
 async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
-    proxy::forward(&state, request).await
+    unclaimed(&state, request).await
+}
+
+/// A request no route claims: the worker form proxies it, and the no-worker form, which has
+/// no backend to dial, answers Python's 404, after refusing a credential the request
+/// presents that admission refuses, as Python's middleware refuses it before routing.
+async fn unclaimed(state: &FrontDoorState, mut request: Request) -> Response<Body> {
+    if state.client.forwards() {
+        proxy::forward(state, request).await
+    } else if let Some(refusal) = admission::presented_refusal(state, &mut request).await {
+        refusal.into_response()
+    } else {
+        super::health::not_found(&request)
+    }
 }
 
 async fn call(router: &Router, request: Request) -> Response<Body> {
@@ -901,14 +918,14 @@ mod tests {
         assert_eq!(body_text(proxied).await, PYTHON_HEALTH);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Every shipped family stays proxied until bootstrap opts it in.
+        // The two rows that follow the Rust runner default are native. Every other shipped
+        // family stays proxied until bootstrap opts it in.
         for family in FAMILIES {
-            assert_eq!(
-                family.default_backend(),
-                RouteBackend::Proxy,
-                "{}",
-                family.name()
-            );
+            let expected = match family.name() {
+                "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                _ => RouteBackend::Proxy,
+            };
+            assert_eq!(family.default_backend(), expected, "{}", family.name());
         }
     }
 }

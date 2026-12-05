@@ -20,9 +20,9 @@ use bytes::Bytes;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{
-    Activation, ActivationEntry, HookError, OrdinaryFailure, SpawnKind, StartFailure, StartReport,
-    StopFailure, StopMode, activate_families, deactivate_families, run_after_healthy,
-    run_before_spawn, run_recovery_complete, start_families,
+    Activation, ActivationEntry, HookError, OrdinaryFailure, PublicRefusal, SpawnKind,
+    StartFailure, StartReport, StopFailure, StopMode, activate_families, deactivate_families,
+    run_after_healthy, run_before_spawn, run_recovery_complete, start_families,
 };
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -48,6 +48,8 @@ enum Step {
     Pass,
     Ordinary(&'static str),
     Fatal(&'static str, bool),
+    /// Refuses with a private message and a public reason.
+    Refused(&'static str, &'static str),
     Hang,
     /// Succeeds after the duration.
     PassAfter(Duration),
@@ -127,6 +129,10 @@ async fn perform(step: Step) -> Result<(), HookError> {
             message: message.into(),
             relaunch_could_clear,
         }),
+        Step::Refused(message, public) => Err(HookError::Refused {
+            message: message.into(),
+            public_reason: PublicRefusal(public.into()),
+        }),
         Step::Hang => std::future::pending().await,
         Step::PassAfter(delay) => {
             tokio::time::sleep(delay).await;
@@ -183,10 +189,12 @@ impl RouteFamily<FrontDoorState> for Hooked {
         Box::pin(async move {
             match step {
                 Step::Pass => Ok(()),
-                Step::Ordinary(message) | Step::Fatal(message, _) => Err(StopFailure {
-                    family,
-                    message: message.into(),
-                }),
+                Step::Ordinary(message) | Step::Fatal(message, _) | Step::Refused(message, _) => {
+                    Err(StopFailure {
+                        family,
+                        message: message.into(),
+                    })
+                }
                 Step::Hang => std::future::pending().await,
                 Step::PassAfter(delay) => {
                     tokio::time::sleep(delay).await;
@@ -390,11 +398,52 @@ async fn fatal_start_error_stops_later_hooks_and_returns_the_form() {
             family: "b",
             message: "boom".into(),
             relaunch_could_clear: true,
+            public_reason: None,
         })
     );
     assert_eq!(
         events(&log),
         vec!["start:a", "start:b", "deactivate:b", "deactivate:a"]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_hook_unwinds_and_keeps_its_public_reason() {
+    let refused = Step::Refused("the private cause", "the public reason");
+    let failure = StartFailure {
+        family: "b",
+        message: "the private cause".into(),
+        relaunch_could_clear: false,
+        public_reason: Some(PublicRefusal("the public reason".into())),
+    };
+    let ctx = FamilyContext::unconfigured();
+
+    let log = new_log();
+    let a = Hooked::leak("a", RouteBackend::Native, &log);
+    let b = Hooked::leak("b", RouteBackend::Native, &log);
+    b.set_start(refused);
+    let c = Hooked::leak("c", RouteBackend::Native, &log);
+    assert_eq!(
+        start_families(&[entry(a), entry(b), entry(c)], &ctx, UNWIND_BUDGET).await,
+        Err(failure.clone())
+    );
+    assert_eq!(
+        events(&log),
+        vec!["start:a", "start:b", "deactivate:b", "deactivate:a"]
+    );
+
+    let log = new_log();
+    let a = Hooked::leak("a", RouteBackend::Native, &log);
+    let b = Hooked::leak("b", RouteBackend::Native, &log);
+    b.set_activate(refused);
+    let c = Hooked::leak("c", RouteBackend::Native, &log);
+    assert_eq!(
+        activate_families(&[entry(a), entry(b), entry(c)], &ctx, UNWIND_BUDGET).await,
+        Err(failure)
+    );
+    assert_eq!(
+        events(&log),
+        vec!["activate:a", "activate:b", "deactivate:b", "deactivate:a"]
     );
 }
 
@@ -420,6 +469,7 @@ async fn fatal_start_unwind_shares_one_deadline() {
             family: "c",
             message: "refused".into(),
             relaunch_could_clear: false,
+            public_reason: None,
         })
     );
     assert_eq!(
@@ -473,6 +523,7 @@ async fn fatal_relaunch_flag_round_trips_for_start_and_activate() {
                 family: "starts",
                 message: "start refused".into(),
                 relaunch_could_clear,
+                public_reason: None,
             })
         );
 
@@ -484,6 +535,7 @@ async fn fatal_relaunch_flag_round_trips_for_start_and_activate() {
                 family: "activates",
                 message: "lease refused".into(),
                 relaunch_could_clear,
+                public_reason: None,
             })
         );
     }
@@ -660,6 +712,7 @@ async fn fatal_activation_unwind_shares_one_deadline() {
             family: "c",
             message: "lease refused".into(),
             relaunch_could_clear: false,
+            public_reason: None,
         })
     );
     assert_eq!(
@@ -826,6 +879,7 @@ async fn fatal_start_unwinds_the_failing_family_first_and_retries_cleanly() {
             family: "b",
             message: "start refused".into(),
             relaunch_could_clear: true,
+            public_reason: None,
         })
     );
     assert!(
@@ -864,6 +918,7 @@ async fn fatal_activation_unwinds_the_failing_family_first_and_retries_cleanly()
             family: "b",
             message: "lease refused".into(),
             relaunch_could_clear: true,
+            public_reason: None,
         })
     );
     assert!(

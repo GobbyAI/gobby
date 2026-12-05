@@ -5,8 +5,9 @@
 //! `initialize`, `notifications/initialized` and `tools/call`, every one accepting JSON and event
 //! streams, and the later two carrying the session id the backend issued and the protocol version
 //! its InitializeResult negotiated. The observation is the JSON-RPC message whose id is the call's,
-//! read from a JSON body or from the `data:` lines of an event stream. A `stdio` case is refused as
-//! unsupported, and `run_leg` and `run_differential` take only the `http` transport of an MCP case.
+//! read from a JSON body or from the `data:` lines of an event stream. A `stdio` case is observed
+//! through the gmcp driver over stdio, and refused as unsupported with no gmcp driver; `run_leg`
+//! and `run_differential` take only the `http` transport of an MCP case.
 //!
 //! The session backend here keeps every request it read, so each test asserts a value only the
 //! session transport produces: the three paths and bodies, the session headers, and the call
@@ -46,6 +47,8 @@ use super::{
     DriverError, Replay, Transports, classify, expanded, mcp_session, no_waivers, observe,
     open_window, v3_case,
 };
+use crate::common::gw2_harness::{GatewayHarness, HarnessOptions};
+use crate::mcp_gw2_stdio::unbound_answer;
 
 /// The session id the backend issues in its `initialize` answer.
 const SESSION_ID: &str = "session-under-test";
@@ -444,6 +447,54 @@ async fn an_unbound_stdio_mcp_case_replays_without_daemon_discovery() {
             },
         );
     }
+}
+
+#[test]
+fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
+    let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
+    let gmcp = harness.gmcp_stdio();
+    let (_, case) = v3_case(STDIO_CASE);
+    let recorded = case.response.clone().expect("a recording");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime");
+    let (driven, refused, sent) = runtime.block_on(async {
+        let (backend, log, task) = session_backend(session_reply(), Framing::Json).await;
+        let mut transports = Transports::recorded();
+        transports.http_backend = Some(backend);
+        transports.gmcp = Some(gmcp.clone());
+        let home = tempfile::tempdir().expect("home");
+        let driven = observe(&case, home.path(), &open_window(), &transports).await;
+        transports.gmcp = None;
+        let refused = observe(&case, home.path(), &open_window(), &transports).await;
+        task.abort();
+        let sent = log.lock().expect("session log").len();
+        (driven, refused, sent)
+    });
+    drop(gmcp);
+    Arc::try_unwrap(harness)
+        .ok()
+        .expect("one harness owner")
+        .teardown();
+    let driven = driven.expect("a stdio case is observed through gmcp");
+    assert_eq!(
+        driven.response,
+        unbound_answer(&case.name, &recorded),
+        "the observation is gmcp's whole stdio answer to the case's call"
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(DriverError::Differential(DifferentialError::Unsupported { case: name, kind: Kind::Mcp }))
+                if *name == case.name
+        ),
+        "with no gmcp driver a stdio case is still refused as unsupported: {refused:?}"
+    );
+    assert_eq!(
+        sent, 0,
+        "a stdio case sends nothing over the HTTP session transport"
+    );
 }
 
 #[tokio::test]

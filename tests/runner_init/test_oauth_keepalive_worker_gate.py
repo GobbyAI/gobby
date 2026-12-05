@@ -34,6 +34,8 @@ from gobby.mcp_proxy.oauth_keepalive import cancel_oauth_keepalive
 from gobby.runner import GobbyRunner
 from gobby.runner_init import services
 from gobby.runner_init.config_subscribers import ServiceSubscriber
+from gobby.shutdown_intent import ShutdownIntent
+from gobby.storage.hub.write_fence import EPOCH_ENV
 from gobby.worker import gate
 from gobby.worker.channel import (
     WORKER_CHANNEL_FD_ENV,
@@ -118,6 +120,10 @@ def _patch_create_seams(monkeypatch: pytest.MonkeyPatch, seams: _Seams) -> None:
         runner.config_runtime = _Runtime(seams)
         runner.mcp_db_manager = None
         runner.metrics_manager = None
+        # The stop state open_storage_and_config sets, which the worker's stop reads.
+        runner._shutdown_requested = False
+        runner._shutdown_intent = ShutdownIntent.STOP
+        runner._drain_terminals_on_shutdown = False
 
     async def runtime_services(runner: Any) -> None:
         await services._register_stateful_services(runner)
@@ -187,6 +193,10 @@ class _Peer:
         return reply
 
 
+async def _no_shutdown(_runner: object) -> None:
+    return None
+
+
 @contextlib.asynccontextmanager
 async def _marked_worker(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Peer]:
     """A marked start serving its channel, handshaken and initialized through every phase."""
@@ -196,8 +206,12 @@ async def _marked_worker(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Peer
     monkeypatch.setenv(WORKER_MARKER_ENV, "1")
     monkeypatch.setenv(WORKER_CHANNEL_FD_ENV, str(channel_fd))
     monkeypatch.setenv(WORKER_CREDENTIAL_FD_ENV, str(credential_fd))
+    monkeypatch.setenv(EPOCH_ENV, "1")
     boot = take_worker_boot()
     assert boot is not None
+    # Closing the channel past READY runs the worker's stop. In process, the shutdown sequence
+    # would reap pytest's own children, so it records nothing and returns.
+    monkeypatch.setattr("gobby.worker.stop._shutdown_runner", _no_shutdown)
     serving = asyncio.create_task(serve_worker(boot))
     reader, writer = await asyncio.open_connection(sock=peer_socket)
     try:
