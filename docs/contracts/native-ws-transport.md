@@ -269,8 +269,9 @@ leg wait at most 2 s (`PRIVATE_SEND_TIMEOUT`).
   terminal host and retention keep their allocation. A cut during the durable drain
   aborts the work left, as the drain's own 2 s bound does. `serve_owned`
   (`crates/gdaemon/src/serve/owned.rs`) calls `NativeWs::shutdown` again after the owner
-  ends. That call finishes a step cut before the drain, and it is the only one when the
-  owner never started a lifetime.
+  ends, using the same cut. Once the cut has passed, the fallback can still retire
+  sockets and returns without waiting for unfinished hooks or starting another drain.
+  It is the only shutdown call when the owner never started a lifetime.
 - A publish whose generation is no longer current is refused with 409, and nothing
   in it applies.
 
