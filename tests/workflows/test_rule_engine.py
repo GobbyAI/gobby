@@ -679,6 +679,35 @@ _CACHE_PROJECT = f"{_CACHE_ROOT}/12345678-abcd-1234-5678-abcdef012345"
 _CACHE_ENTRY = f"{_CACHE_PROJECT}/checkout.01_test-A"
 
 
+_BLOCK_UNLESS_EXACT_CACHE_COMMAND = """\
+not (
+  not event.metadata.get('approval_method')
+  and not event.data.get('tool_input_truncated')
+  and any(
+    command == raw.get('command', raw.get('cmd', raw.get('CommandLine')))
+    and invocation[0] in ('rm -rf', 'chmod -R u+w')
+    and len(path) == 7
+    and path[0] in ('Users', 'home')
+    and path[2] == '.gobby' and path[3] == 'cache' and path[4] == 'cargo-target-v2'
+    and all(
+      name and name[0] != '-' and name != '.' and '..' not in name
+      and all(
+        char in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-'
+        for char in name
+      )
+      for name in (path[1], path[6])
+    )
+    and [len(group) for group in path[5].split('-')] == [8, 4, 4, 4, 12]
+    and all(char in '0123456789abcdefABCDEF-' for char in path[5])
+    for command in [tool_input.get('command')] if isinstance(command, str)
+    for raw in [event.data.get('_raw_tool_input', tool_input)] if isinstance(raw, dict)
+    for invocation in [command.partition(' /')]
+    for path in [invocation[2].split('/')]
+  )
+)
+"""
+
+
 @pytest.fixture
 def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
     command_prefix = (
@@ -699,6 +728,7 @@ def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
                         type="block",
                         tools=["Bash"],
                         command_pattern=command_prefix + pattern,
+                        when=_BLOCK_UNLESS_EXACT_CACHE_COMMAND,
                         reason="Recursive command rejected",
                     )
                 ],
