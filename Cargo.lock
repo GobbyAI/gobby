@@ -2622,6 +2622,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-postgres",
  "ureq",
@@ -2734,6 +2735,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-ingress"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "unicase",
+]
+
+[[package]]
 name = "gobby-mcp"
 version = "0.1.56"
 dependencies = [
@@ -2795,11 +2806,13 @@ dependencies = [
  "icu_locale_core",
  "icu_normalizer",
  "icu_properties",
+ "log",
  "num-bigint",
  "openssl",
  "postgres",
  "rand 0.8.6",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

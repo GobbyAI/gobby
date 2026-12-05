@@ -1,0 +1,61 @@
+{
+  "cases": [
+    {
+      "body": "{\"reason\":\"caf\u00e9\"}",
+      "mac": "ec7b8092802c84fdf43d2bef98e957184031a0957825649a9b61abb73efeee21",
+      "method": "POST",
+      "name": "restart_with_body",
+      "operation": "restart",
+      "path": "/api/admin/restart",
+      "query": ""
+    },
+    {
+      "body": "",
+      "mac": "b206c6776a7dde0b808f719c3f62da32fb68829c1fb67273852ba970aac06966",
+      "method": "GET",
+      "name": "protected_runs",
+      "operation": "protected-runs",
+      "path": "/api/admin/cron/protected-runs",
+      "query": ""
+    },
+    {
+      "body": "",
+      "mac": "488ccf610dfe64b7422c0d69937ec860dd70729b1f3ac9f9aea5107e846c529c",
+      "method": "GET",
+      "name": "repeated_and_unsorted_query",
+      "operation": "protected-runs",
+      "path": "/api/admin/cron/protected-runs",
+      "query": "b=2&a=2&a=1"
+    },
+    {
+      "body": "",
+      "mac": "6db99c186defcc6164d4601fa602c668ffdc62812c31e17cc88b362468229b1b",
+      "method": "GET",
+      "name": "decoded_query",
+      "operation": "protected-runs",
+      "path": "/api/admin/cron/protected-runs",
+      "query": "name=a+b%20%C3%A9%F0%9F%99%82&del=%7F"
+    },
+    {
+      "body": "",
+      "mac": "07669158e0cc8d4a71381ae8e937e38bbf52f1f3a993d0f1a7578e82ffe5e6d4",
+      "method": "GET",
+      "name": "blank_and_bare_query",
+      "operation": "protected-runs",
+      "path": "/api/admin/cron/protected-runs",
+      "query": "blank=&&bare&=unnamed"
+    },
+    {
+      "body": "",
+      "mac": "297d62628a8849fa31a7044ad8f1077183f6608ec1214e879ad8e0051c8a3d47",
+      "method": "GET",
+      "name": "invalid_utf8_query",
+      "operation": "protected-runs",
+      "path": "/api/admin/cron/protected-runs",
+      "query": "bad=%FF%C3"
+    }
+  ],
+  "encoded_payload": "eyJzeW50aGV0aWMiOiJwYXlsb2FkIn0",
+  "nonce": "synthetic-nonce",
+  "signing_key_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+}
