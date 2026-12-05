@@ -19,7 +19,7 @@ const CRATES: [&str; 5] = ["gdaemon", "gruntime", "gterminals", "gprojects", "gc
 const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
 
 /// Schema functions that write, so a `SELECT` of one is DML.
-const WRITING_FUNCTIONS: [&str; 11] = [
+const WRITING_FUNCTIONS: [&str; 12] = [
     "issue_principal",
     "issue_tool_principal",
     "issue_maintenance_principal",
@@ -31,6 +31,7 @@ const WRITING_FUNCTIONS: [&str; 11] = [
     "heartbeat_daemon",
     "rotate_principal_if_generation",
     "cancel_principal_rotation",
+    "drain_rotation_predecessors",
 ];
 
 /// Raw checkouts that write by design, each with why the fence does not apply.

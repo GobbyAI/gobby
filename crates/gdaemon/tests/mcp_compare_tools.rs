@@ -18,7 +18,9 @@ use axum::{Router, extract::State, response::Response, routing::post};
 use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest, py_strip};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::mcp::{
+    ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::auth::AuthState;
@@ -84,18 +86,25 @@ struct Input {
 }
 
 /// The fixture tools, with [`PRINCIPAL`] among them when the flag is set.
-struct Family(Arc<Trace>, bool);
+struct Family {
+    trace: Arc<Trace>,
+    principal_tool: bool,
+    callers: Arc<Mutex<Vec<Option<ToolCaller>>>>,
+}
 
 impl Family {
     /// The read-only tool that answers with the principal its handler is given.
     fn principal(&self) -> ToolDefinition {
-        let trace = Arc::clone(&self.0);
+        let trace = Arc::clone(&self.trace);
+        let callers = Arc::clone(&self.callers);
         ToolDefinition::new(
             PRINCIPAL,
             "Native description.",
             move |context: ToolContext, _input: Input| {
                 let trace = Arc::clone(&trace);
+                let callers = Arc::clone(&callers);
                 async move {
+                    callers.lock().unwrap().push(context.caller);
                     trace.push("native", json!({"principal": context.principal}));
                     Ok(json!({"principal": context.principal}))
                 }
@@ -108,7 +117,7 @@ impl Family {
 impl ToolFamily for Family {
     fn server(&self) -> ToolServer {
         let tool = |name| {
-            let trace = Arc::clone(&self.0);
+            let trace = Arc::clone(&self.trace);
             ToolDefinition::new(
                 name,
                 "Native description.",
@@ -134,7 +143,7 @@ impl ToolFamily for Family {
                 tool(PROXIED).read_only(true),
             ]
             .into_iter()
-            .chain(self.1.then(|| self.principal()))
+            .chain(self.principal_tool.then(|| self.principal()))
             .collect(),
         )
     }
@@ -367,6 +376,7 @@ struct Fixture {
     door: FrontDoor,
     home: tempfile::TempDir,
     trace: Arc<Trace>,
+    callers: Arc<Mutex<Vec<Option<ToolCaller>>>>,
     /// Inside the endpoint's call, before it runs.
     endpoint: Arc<Park>,
     /// Every schema request the stand-in served, Python's route and the endpoint's, in order.
@@ -403,8 +413,13 @@ impl Fixture {
 
     async fn built(hangs: bool, principal: bool, tool_result: Option<Value>) -> Self {
         let trace = Arc::new(Trace(Mutex::default(), hangs));
-        let registry =
-            ToolRegistry::new(vec![Box::new(Family(Arc::clone(&trace), principal))]).unwrap();
+        let callers = Arc::new(Mutex::new(Vec::new()));
+        let registry = ToolRegistry::new(vec![Box::new(Family {
+            trace: Arc::clone(&trace),
+            principal_tool: principal,
+            callers: Arc::clone(&callers),
+        })])
+        .unwrap();
         let read_schema = registry.tool(SERVER, READ).unwrap().input_schema().clone();
         let schemas = Arc::new(Trace(Mutex::default(), false));
         let (python_schemas, endpoint_schemas) = (Arc::clone(&schemas), Arc::clone(&schemas));
@@ -560,6 +575,7 @@ impl Fixture {
             door: FrontDoor::new(state.clone(), routes),
             home,
             trace,
+            callers,
             endpoint: endpoint_park,
             schemas,
             leases,
@@ -1406,5 +1422,20 @@ async fn the_compare_shadow_carries_the_callers_principal() {
         principals,
         [json!("operator"), json!("operator"), Value::Null],
         "an agent bearer's native leg has no principal"
+    );
+    assert_eq!(
+        *fixture.callers.lock().unwrap(),
+        [
+            Some(ToolCaller::ApiKey {
+                user_id: "user-1".into(),
+            }),
+            Some(ToolCaller::ApiKey {
+                user_id: "user-1".into(),
+            }),
+            Some(ToolCaller::Session {
+                session_id: AGENT_SESSION.into(),
+                user_id: None,
+            }),
+        ],
     );
 }
