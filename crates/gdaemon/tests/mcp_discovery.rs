@@ -49,6 +49,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::common::fixture_args::fixture_args;
 use crate::mcp_intercept::{
     Answer, CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, FixtureSessions, Gap, Probe,
     Relayed, SESSION, Shared, api_key_owner, auth, json_response, native_headers, send,
@@ -142,34 +143,27 @@ impl ToolFamily for Family {
                         },
                     );
                 }
-                let definition = ToolDefinition::new(
-                    name,
-                    description,
-                    move |_ctx: ToolContext, arguments: Value| {
-                        *dispatched.lock().expect("dispatches") += 1;
-                        async move {
-                            if arguments["invalid"] == true {
-                                return Err(gobby_core::mcp::ToolError::InvalidArguments(
-                                    "invalid fixture arguments".into(),
-                                ));
-                            }
-                            // The handler's own refusal, with the text the call sends.
-                            if let Some(message) = arguments["refuse"].as_str() {
-                                return Err(gobby_core::mcp::ToolError::InvalidArguments(
-                                    message.to_owned(),
-                                ));
-                            }
-                            // Raises with the text the call sends.
-                            if let Some(message) = arguments["raise"].as_str() {
-                                panic!("{message}");
-                            }
-                            if arguments["returned_failure"] == true {
-                                return Ok(json!({"success": false, "error": "fixture result"}));
-                            }
-                            Ok(json!({"success": true}))
-                        }
-                    },
-                );
+                let definition = if *name == "first_tool" {
+                    // Declares the keys its handler reads, which the gateway's argument
+                    // check otherwise refuses.
+                    ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, FirstToolArgs(arguments)| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { fixture_answer(&arguments) }
+                        },
+                    )
+                } else {
+                    ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, arguments: Value| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { fixture_answer(&arguments) }
+                        },
+                    )
+                };
                 let definition = if *name == "second_tool" {
                     definition.output_schema::<bool>()
                 } else {
@@ -183,6 +177,31 @@ impl ToolFamily for Family {
             .collect();
         ToolServer::new(self.server, self.description, tools)
     }
+}
+
+fixture_args!(FirstToolArgs { "invalid", "refuse", "raise", "returned_failure" });
+
+/// A default fixture tool's answer to `arguments`.
+fn fixture_answer(arguments: &Value) -> Result<Value, gobby_core::mcp::ToolError> {
+    if arguments["invalid"] == true {
+        return Err(gobby_core::mcp::ToolError::InvalidArguments(
+            "invalid fixture arguments".into(),
+        ));
+    }
+    // The handler's own refusal, with the text the call sends.
+    if let Some(message) = arguments["refuse"].as_str() {
+        return Err(gobby_core::mcp::ToolError::InvalidArguments(
+            message.to_owned(),
+        ));
+    }
+    // Raises with the text the call sends.
+    if let Some(message) = arguments["raise"].as_str() {
+        panic!("{message}");
+    }
+    if arguments["returned_failure"] == true {
+        return Ok(json!({"success": false, "error": "fixture result"}));
+    }
+    Ok(json!({"success": true}))
 }
 
 /// The input of a fixture tool whose schema requires a session and a project argument.
@@ -742,7 +761,7 @@ const NATIVE_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{
 const MERGED_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"python_only\",\n      \"brief\": \"Python only.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"proxy_tool\",\n      \"brief\": \"Python proxy.\"\n    },\n    {\n      \"name\": \"compare_tool\",\n      \"brief\": \"Python compare.\"\n    },\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 6\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"python_only","brief":"Python only."},{"name":"native_early","brief":"Native early."},{"name":"proxy_tool","brief":"Python proxy."},{"name":"compare_tool","brief":"Python compare."},{"name":"native_late","brief":"Native late."},{"name":"native_only","brief":"Native only."}],"tool_count":6}}}"#;
 const NATIVE_ONLY_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 3\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"native_late","brief":"Native late."},{"name":"native_early","brief":"Native early."},{"name":"native_only","brief":"Native only."}],"tool_count":3}}}"#;
 const PARTIAL_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"python_served\",\n      \"brief\": \"Python served.\"\n    },\n    {\n      \"name\": \"partial_native\",\n      \"brief\": \"Partial native.\"\n    }\n  ],\n  \"tool_count\": 2\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"python_served","brief":"Python served."},{"name":"partial_native","brief":"Partial native."}],"tool_count":2}}}"#;
-const FIRST_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"first_tool\",\n    \"description\": \"First café. More.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"first_tool","description":"First café. More.","inputSchema":{}}}}}"#;
+const FIRST_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"first_tool\",\n    \"description\": \"First café. More.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"invalid\": {},\n        \"refuse\": {},\n        \"raise\": {},\n        \"returned_failure\": {}\n      }\n    }\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"first_tool","description":"First café. More.","inputSchema":{"type":"object","properties":{"invalid":{},"refuse":{},"raise":{},"returned_failure":{}}}}}}}"#;
 const SECOND_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"second_tool\",\n    \"description\": \"Second. More text.\",\n    \"inputSchema\": {},\n    \"outputSchema\": {\n      \"type\": \"boolean\"\n    }\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"second_tool","description":"Second. More text.","inputSchema":{},"outputSchema":{"type":"boolean"}}}}}"#;
 const EARLY_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"native_early\",\n    \"description\": \"Native early. Detail.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"native_early","description":"Native early. Detail.","inputSchema":{}}}}}"#;
 
