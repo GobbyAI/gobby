@@ -14,13 +14,18 @@ from typing import Any, Literal
 
 import pytest
 
-from gobby.hub import remote_terminal
+from gobby.hub import remote_runtime, remote_terminal
 from gobby.storage.terminals import Terminal
 from gobby.terminals import termination, web_spawn
 from gobby.terminals.composer_ledger import LedgerRead
 from gobby.terminals.host_client import HostCommandError
 from gobby.terminals.leases import TerminalLeaseRegistry
-from gobby.terminals.runtime import Delivered, SnapshotMode, SnapshotResult, TerminalWriteError
+from gobby.terminals.runtime import (
+    IndeterminateWrite,
+    SnapshotMode,
+    SnapshotResult,
+    TerminalWriteError,
+)
 from gobby.terminals.web_spawn import WebSpawnResult
 from gobby.terminals.write_coordinator import WriteCoordinator
 from gobby.worker.decode import DecodeError
@@ -224,7 +229,7 @@ def _owner(*, row: object = None, runtime: object = None) -> SimpleNamespace:
         return runtime
 
     return SimpleNamespace(
-        terminal_manager=SimpleNamespace(get=lambda _terminal_id: row),
+        terminal_manager=SimpleNamespace(get=lambda _terminal_id: row, db=None),
         terminal_runtime_registry=SimpleNamespace(resolve=resolve_backend),
     )
 
@@ -264,6 +269,48 @@ def test_capture_terminal_preserves_snapshot_and_nullable_byte_counts() -> None:
 
     assert captures == [(terminal.id, 2, "text")]
     assert encode_value(result) == encode_value(snapshot)
+
+
+def test_capture_terminal_answers_none_for_a_missing_row() -> None:
+    assert _call(_owner(), "capture_terminal", {"terminal_id": "gone", "lines": 2}) is None
+
+
+def test_capture_terminal_reads_a_node_terminal_through_the_hub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = make_memory_terminal(machine_id="55555555-5555-4555-8555-555555555555")
+    snapshot = SnapshotResult("node output", False, 0, 11)
+
+    async def node_snapshot(_self: object, row: Terminal, lines: int) -> SnapshotResult:
+        assert (row.id, lines) == (terminal.id, 3)
+        return snapshot
+
+    monkeypatch.setattr(remote_runtime.RemoteTerminalRuntime, "snapshot", node_snapshot)
+
+    # The owner has no local runtime, so a local lookup would raise.
+    result = _call(
+        _owner(row=terminal), "capture_terminal", {"terminal_id": terminal.id, "lines": 3}
+    )
+
+    assert result == snapshot
+
+
+def test_worker_tool_write_without_a_coordinator_is_a_definite_refusal() -> None:
+    result = _call(
+        SimpleNamespace(write_coordinator=None),
+        "write_terminal",
+        {
+            "request": {
+                "terminal_id": "terminal",
+                "action_key": "mcp-send-keys:fixture:no-coordinator",
+                "origin": "daemon",
+                "kind": "text",
+                "payload": "test input",
+            }
+        },
+    )
+
+    assert result["code"] == "terminal_target_unavailable"
 
 
 def test_send_keys_worker_gate_refuses_when_no_terminal_can_be_inspected() -> None:
@@ -310,8 +357,10 @@ def test_worker_recipient_policy_withholds_recipient_of_an_unknown_sender() -> N
 
 
 def test_worker_tool_write_preserves_coordinator_idempotency() -> None:
+    # The coordinator latches a keyed write only while its outcome is unknown; a delivered
+    # write clears its key (write_coordinator.py, ``_write_locked``).
     terminal = make_memory_terminal()
-    runtime = FakeRuntime()
+    runtime = FakeRuntime(outcome=IndeterminateWrite(detail="the reply was lost"))
     coordinator = WriteCoordinator(
         MemoryTerminalStore(terminal),
         runtime_registry(runtime),
@@ -332,7 +381,11 @@ def test_worker_tool_write_preserves_coordinator_idempotency() -> None:
     replay = _call(owner, "write_terminal", {"request": request})
     conflict = _call(owner, "write_terminal", {"request": {**request, "payload": "changed text"}})
 
-    assert first == replay == Delivered()
+    # IndeterminateWrite is an exception, so it compares by identity.
+    assert isinstance(first, IndeterminateWrite)
+    assert first.detail == "the reply was lost"
+    assert isinstance(replay, IndeterminateWrite)
+    assert replay.detail == "send_keys write outcome remains indeterminate"
     assert conflict["code"] == "idempotency_conflict"
     assert conflict["error"]
     assert runtime.write_log == [("text", "test input\n")]

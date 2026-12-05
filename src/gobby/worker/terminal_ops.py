@@ -12,8 +12,14 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from gobby.agents.team_communications import RecipientPolicy
+    from gobby.mcp_proxy.tools.sessions._terminal_send_keys_gate import (
+        ComposerCleared,
+        SendKeysRefusal,
+    )
     from gobby.storage.terminals import Terminal
-    from gobby.terminals.write_coordinator import WriteCoordinator
+    from gobby.terminals.runtime import SnapshotResult, WriteOutcome
+    from gobby.terminals.write_coordinator import WriteCoordinator, WriteRequest
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +48,73 @@ def _runner() -> Any:
     from gobby.worker.gate import current_owner
 
     return current_owner()
+
+
+async def send_keys_target_refusal(
+    session_id: str,
+    terminal_context: dict[str, object] | None,
+    clear_held: bool,
+    composer_gate: bool,
+) -> SendKeysRefusal | ComposerCleared | None:
+    """Say why a session's terminal cannot take keys. Only ``None`` admits the write."""
+    from gobby.mcp_proxy.tools.sessions import _terminal_send_keys_gate as gate
+
+    runner = _runner()
+    return await gate.send_keys_target_refusal(
+        session_id,
+        runner.terminal_manager,
+        runner.terminal_runtime_registry,
+        terminal_context=terminal_context,
+        clear_held=clear_held,
+        composer_gate=composer_gate,
+    )
+
+
+async def recipient_policy(sender_id: str, recipient_ids: tuple[str, ...]) -> RecipientPolicy:
+    """Name the recipients whose definitions do not admit the sender."""
+    from gobby.agents import team_communications
+
+    return await asyncio.to_thread(
+        team_communications.recipient_policy,
+        _runner().session_manager.db,
+        sender_id,
+        recipient_ids,
+    )
+
+
+async def capture_terminal(terminal_id: str, lines: int) -> SnapshotResult | None:
+    """Capture a terminal's last lines, or ``None`` when its row is gone."""
+    from gobby.hub.remote_runtime import resolve_terminal_runtime
+
+    runner = _runner()
+    manager = runner.terminal_manager
+    row = await asyncio.to_thread(manager.get, terminal_id)
+    if row is None:
+        return None
+    runtime = resolve_terminal_runtime(runner.terminal_runtime_registry, row, manager.db)
+    return await runtime.snapshot(row, lines)
+
+
+async def write_terminal(request: WriteRequest) -> WriteOutcome | dict[str, str]:
+    """Write through the coordinator.
+
+    A raised error reaches Rust as text alone, so the typed refusals are answered as data.
+    """
+    from gobby.terminals.runtime import TerminalWriteError
+    from gobby.terminals.write_coordinator import IdempotencyConflictError
+
+    coordinator: WriteCoordinator | None = _runner().write_coordinator
+    if coordinator is None:
+        return {
+            "code": "terminal_target_unavailable",
+            "error": "the terminal write coordinator is unavailable",
+        }
+    try:
+        return await coordinator.write(request)
+    except TerminalWriteError as exc:
+        return {"code": "terminal_write_failed", "error": str(exc), "stage": exc.stage}
+    except IdempotencyConflictError as exc:
+        return {"code": exc.code, "error": str(exc)}
 
 
 async def terminal_operator_write(

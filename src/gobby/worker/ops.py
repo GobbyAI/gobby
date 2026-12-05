@@ -336,6 +336,31 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
             "cols": Int(),
         },
     ),
+    DomainOp(
+        name="send_keys_target_refusal",
+        func="gobby.worker.terminal_ops:send_keys_target_refusal",
+        params={
+            "session_id": Str(),
+            "terminal_context": Optional(JsonObject()),
+            "clear_held": Bool(),
+            "composer_gate": Bool(),
+        },
+    ),
+    DomainOp(
+        name="recipient_policy",
+        func="gobby.worker.terminal_ops:recipient_policy",
+        params={"sender_id": Str(), "recipient_ids": StrArray()},
+    ),
+    DomainOp(
+        name="capture_terminal",
+        func="gobby.worker.terminal_ops:capture_terminal",
+        params={"terminal_id": Str(), "lines": Int()},
+    ),
+    DomainOp(
+        name="write_terminal",
+        func="gobby.worker.terminal_ops:write_terminal",
+        params={"request": DataclassFields("gobby.terminals.write_coordinator:WriteRequest")},
+    ),
 )
 
 OPS: Mapping[str, DomainOp] = _build(_REGISTRATIONS)
