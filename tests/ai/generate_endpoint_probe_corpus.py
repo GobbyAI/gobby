@@ -22,7 +22,7 @@ The environment of a chat case names the fake endpoint as its HTTP proxy and exe
 127.0.0.1. The ``environment_proxy`` cases have a base that only the proxy can answer; in
 every other case a proxied request would show in the log. A ``tls`` case's endpoint serves
 HTTPS with a CA made at its start, and its ``trust`` names that CA in ``SSL_CERT_FILE`` or
-``SSL_CERT_DIR``, as a path relative to the case directory.
+``SSL_CERT_DIR``, as paths relative to the case directory, colon-separated.
 
 A chain that ran into its deadline must have ended every ``codex`` process it started when
 it answers.
@@ -1038,6 +1038,24 @@ def _tls_cases() -> Iterator[Case]:
                 **refused,
                 **options,
             )
+            # OpenSSL's directory lookup (crypto/x509/by_dir.c): each directory of the
+            # colon-separated list in turn, files named by the subject hash only, and for each
+            # directory the indexes .0, .1, ... up to the first missing or unloadable file.
+            directories: tuple[tuple[str, str, bool], ...] = (
+                ("tls_ca_in_ssl_cert_dir_under_wrong_hash", "misnamed", False),
+                ("tls_ca_in_second_ssl_cert_dir", "empty:certs", True),
+                ("tls_ca_beside_malformed_hash_file", "mixed", True),
+                ("tls_ca_at_second_index_only", "second_index", False),
+                ("tls_ca_after_malformed_first_index", "bad_first", False),
+            )
+            for name, directory, trusted in directories:
+                yield _chat(
+                    protocol,
+                    name,
+                    trust={"SSL_CERT_DIR": directory},
+                    **({} if trusted else refused),
+                    **options,
+                )
 
 
 CASES: tuple[Case, ...] = (
@@ -1082,7 +1100,10 @@ def _environment(case: Case, case_dir: Path) -> dict[str, str]:
     if case.codex_installed:
         _write_shim(case_dir / "bin", case_dir)
     return {
-        **{name: str(case_dir / path) for name, path in case.trust.items()},
+        **{
+            name: os.pathsep.join(str(case_dir / part) for part in paths.split(os.pathsep))
+            for name, paths in case.trust.items()
+        },
         **BASE_ENV,
         "PATH": f"{case_dir / 'decoy'}{os.pathsep}{case_dir / 'bin'}",
         "HOME": str(case_dir / "user"),

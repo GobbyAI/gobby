@@ -12,7 +12,9 @@
 //!
 //! No outcome may show eight characters of the API key in a row. Where Python shows part of
 //! a key, the port differs on purpose, so those cases are this suite's own
-//! ([`no_outcome_shows_part_of_the_key`]) and not the corpus's.
+//! ([`no_outcome_shows_part_of_the_key`]) and not the corpus's. So are the cases whose
+//! deadline expires while the chain stops a `codex` process, which Python leaves running
+//! ([`no_codex_outlives_a_deadline_during_stop`]).
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -38,6 +40,7 @@ const PROCESS_START: Duration = Duration::from_secs(30);
 const CHILD_CASE: &str = "GOBBY_PROBE_CHILD_CASE";
 const CORPUS_TEST: &str = "endpoint_probe::corpus_wire_logs_equal_python";
 const KEY_TEST: &str = "endpoint_probe::no_outcome_shows_part_of_the_key";
+const STOP_TEST: &str = "endpoint_probe::no_codex_outlives_a_deadline_during_stop";
 const PROCESS_EXIT: Duration = Duration::from_secs(10);
 /// How much of a differing log value a failure shows.
 const SHOWN_CHARACTERS: usize = 160;
@@ -316,8 +319,8 @@ async fn serve(python: &str, directory: &Path) -> Result<(tokio::process::Child,
 
 /// Starts the child process that probes the call in `directory`, as the test `test`. Its
 /// environment is new: `PATH` and both homes are an empty directory, the proxy is the fake
-/// endpoint, and each `trust` variable names its path in `directory`. The child ends when
-/// its stdin closes, so what a chain leaves behind can finish first.
+/// endpoint, and each `trust` variable names its colon-separated paths in `directory`. The
+/// child ends when its stdin closes, so what a chain leaves behind can finish first.
 fn spawn_child(
     directory: &Path,
     port: Option<&str>,
@@ -346,8 +349,9 @@ fn spawn_child(
     if let Some(port) = port {
         command.env("HTTP_PROXY", format!("http://127.0.0.1:{port}"));
     }
-    for (name, path) in trust {
-        command.env(name, directory.join(path));
+    for (name, paths) in trust {
+        let paths = std::env::join_paths(paths.split(':').map(|path| directory.join(path)))?;
+        command.env(name, paths);
     }
     Ok(command.spawn()?)
 }
@@ -792,12 +796,79 @@ async fn corpus_wire_logs_equal_python() -> Result<()> {
     Ok(())
 }
 
-/// How a case of [`no_outcome_shows_part_of_the_key`] ends.
+/// How a native-only case ends.
 #[derive(Debug, PartialEq)]
 enum Ending {
     /// Activated, with a diagnostic from the vision probe alone.
     VisionDegraded,
     Failed,
+    /// Failed at the chain's deadline.
+    TimedOut,
+}
+
+/// The key of [`KEY`] with a backslash, a single quote and a double quote inside, which
+/// Python's repr escapes. Runs of more than [`KEY_WINDOW`] characters of it stay plain.
+fn escaped_key() -> String {
+    format!(
+        "{}\\{}'{}\"{}",
+        &KEY[..11],
+        &KEY[11..13],
+        &KEY[13..15],
+        &KEY[15..]
+    )
+}
+
+/// A Responses endpoint whose `codex` processes run `codex`: the text and JSON probes, then
+/// the app-server of the vision probe.
+fn responses_case(name: &str, key: &str, timeout_seconds: f64, vision: Value) -> Result<Inputs> {
+    let exec = |reply: &str| serde_json::json!({"mode": "exec", "last_message": reply});
+    Ok(serde_json::from_value(serde_json::json!({
+        "name": name,
+        "endpoint": {
+            "name": "k3_test-2x",
+            "protocol": "openai-compatible",
+            "wire_api": "responses",
+            "api_base": "https://endpoint.invalid/v1",
+            "model": "synthetic/k3",
+            "api_key": key,
+            "tool_chat": false,
+        },
+        "timeout_seconds": timeout_seconds,
+        "codex_installed": true,
+        "scenario": {
+            "codex": [exec("GOBBY_K3_TEXT_OK\n"), exec(" {\"ok\": true}\n"), vision],
+            "http": [],
+        },
+    }))?)
+}
+
+/// A vision app-server whose one turn ends with `completed`, the `turn/completed`
+/// notification's turn, after `delay` seconds.
+fn vision_app_server(delay: f64, completed: Value) -> Value {
+    let notification = |method: &str, params: Value| serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params});
+    let reply = notification(
+        "item/completed",
+        serde_json::json!({
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+            "item": {"type": "agentMessage", "content": "{color}."},
+        }),
+    );
+    let done = notification(
+        "turn/completed",
+        serde_json::json!({"threadId": "thread-1", "turn": completed}),
+    );
+    serde_json::json!({"mode": "app-server", "steps": [
+        {"method": "initialize", "result": {"userAgent": "fake-codex"}},
+        {"method": "initialized"},
+        {"method": "thread/start", "result": {"thread": {"id": "thread-1"}}},
+        {
+            "method": "turn/start",
+            "delay": delay,
+            "result": {"turn": {"id": "turn-1", "status": "inProgress"}},
+            "after": [reply, done],
+        },
+    ]})
 }
 
 /// A chat-completions reply that says `content`.
@@ -850,31 +921,18 @@ fn key_cases() -> Result<Vec<(Inputs, Ending)>> {
         "p".repeat(20),
         "z".repeat(300 - tail.len())
     );
-    let exec = |reply: &str| serde_json::json!({"mode": "exec", "last_message": reply});
     let app_server = serde_json::json!({"mode": "app-server", "steps": [{
         "method": "initialize",
         "delay": 0.3,
         "error": {"code": -32000, "message": "refused"},
         "stderr": stderr,
     }]});
-    let responses: Inputs = serde_json::from_value(serde_json::json!({
-        "name": "app_server_stderr_cut_inside_the_key",
-        "endpoint": {
-            "name": "k3_test-2x",
-            "protocol": "openai-compatible",
-            "wire_api": "responses",
-            "api_base": "https://endpoint.invalid/v1",
-            "model": "synthetic/k3",
-            "api_key": KEY,
-            "tool_chat": false,
-        },
-        "timeout_seconds": 60.0,
-        "codex_installed": true,
-        "scenario": {
-            "codex": [exec("GOBBY_K3_TEXT_OK\n"), exec(" {\"ok\": true}\n"), app_server],
-            "http": [],
-        },
-    }))?;
+    let responses = responses_case(
+        "app_server_stderr_cut_inside_the_key",
+        KEY,
+        60.0,
+        app_server,
+    )?;
     let text = completion("GOBBY_K3_TEXT_OK.");
     let json = completion("{\"ok\": true}");
     // The reply is quoted to its first 80 characters, which hold the key's first 10.
@@ -904,29 +962,63 @@ fn key_cases() -> Result<Vec<(Inputs, Ending)>> {
         "wanted",
         vec![catalog(&[served("x-")])],
     )?;
+    // Structured errors that echo a key which repr escapes: Python renders them first, so
+    // its literal replacement no longer finds the key. The echo names no authentication
+    // word, which would replace the whole message.
+    let escaped = escaped_key();
+    let echo = format!("unknown credential {escaped}");
+    let mut error_body = chat_case(
+        "error_body_echoes_an_escaped_key",
+        "openai-compatible",
+        "synthetic-chat",
+        vec![serde_json::json!({"status": 400, "json": {"error": {"message": echo}}})],
+    )?;
+    error_body.endpoint.api_key = Some(escaped.clone());
+    let turn_error = responses_case(
+        "turn_error_echoes_an_escaped_key",
+        &escaped,
+        60.0,
+        vision_app_server(
+            0.0,
+            serde_json::json!({"id": "turn-1", "status": "failed", "error": {"message": echo}}),
+        ),
+    )?;
     Ok(vec![
         (responses, Ending::VisionDegraded),
         (vision_reply, Ending::VisionDegraded),
         (auto_two, Ending::Failed),
         (auto_one, Ending::Failed),
         (not_served, Ending::Failed),
+        (error_body, Ending::Failed),
+        (turn_error, Ending::VisionDegraded),
     ])
 }
 
-/// Where Python cuts a text before it hides the key, or never hides it (a vLLM catalog's
-/// error and served model), the port hides the key first and refuses a served model that
-/// holds it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn no_outcome_shows_part_of_the_key() -> Result<()> {
-    if let Some(directory) = std::env::var_os(CHILD_CASE) {
-        return answer_call(Path::new(&directory)).await;
-    }
+/// The cases whose deadline expires while the chain stops a `codex` process that takes
+/// `term_delay` to exit after `SIGTERM`. Python leaves that process running.
+fn stop_cases() -> Result<Vec<(Inputs, Ending)>> {
+    // The vision turn completes after about a second. The app-server exits four seconds
+    // after its SIGTERM, inside the stop's five-second grace and after the three-second
+    // deadline.
+    let mut vision = vision_app_server(
+        1.0,
+        serde_json::json!({"id": "turn-1", "status": "completed"}),
+    );
+    vision["term_delay"] = serde_json::json!(4.0);
+    Ok(vec![(
+        responses_case("deadline_during_app_server_stop", KEY, 3.0, vision)?,
+        Ending::TimedOut,
+    )])
+}
+
+/// Runs native-only `cases` with their probes in child processes running as `test`, and
+/// checks how each ends.
+async fn native_cases(cases: &[(Inputs, Ending)], test: &str) -> Result<()> {
     let base_env = &corpus()?.base_env;
     let python = &python()?;
-    let cases = key_cases()?;
-    let failures: Vec<String> = futures_util::stream::iter(&cases)
+    let failures: Vec<String> = futures_util::stream::iter(cases)
         .map(|(case, ending)| async move {
-            let differences = match run_case(base_env, case, python, KEY_TEST).await {
+            let differences = match run_case(base_env, case, python, test).await {
                 Ok(run) => {
                     let mut differences = run_differences(case, &run);
                     let found = match &run.result {
@@ -938,11 +1030,22 @@ async fn no_outcome_shows_part_of_the_key() -> Result<()> {
                                 .collect();
                             (probes == ["vision"]).then_some(Ending::VisionDegraded)
                         }
+                        Some(Err(ProbeError(text))) if text.contains("timed out after") => {
+                            Some(Ending::TimedOut)
+                        }
                         Some(Err(_)) => Some(Ending::Failed),
                         None => None,
                     };
                     if found.as_ref() != Some(ending) {
                         differences.push(format!("ended as {:?}, not {ending:?}", run.result));
+                    }
+                    // A fake that met a message it was not scripted for ran another path.
+                    if let Some(entry) = run
+                        .log
+                        .iter()
+                        .find(|entry| entry.get("unscripted").is_some())
+                    {
+                        differences.push(format!("a fake was not scripted for {entry}"));
                     }
                     differences
                 }
@@ -963,6 +1066,27 @@ async fn no_outcome_shows_part_of_the_key() -> Result<()> {
         failures.join("\n")
     );
     Ok(())
+}
+
+/// Where Python cuts a text before it hides the key, renders a structured error before it
+/// hides the key, or never hides it (a vLLM catalog's error and served model), the port
+/// hides the key first and refuses a served model that holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_outcome_shows_part_of_the_key() -> Result<()> {
+    if let Some(directory) = std::env::var_os(CHILD_CASE) {
+        return answer_call(Path::new(&directory)).await;
+    }
+    native_cases(&key_cases()?, KEY_TEST).await
+}
+
+/// A deadline that expires while the chain stops a `codex` process returns after that
+/// process has exited, as it does when the deadline drops a running probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_codex_outlives_a_deadline_during_stop() -> Result<()> {
+    if let Some(directory) = std::env::var_os(CHILD_CASE) {
+        return answer_call(Path::new(&directory)).await;
+    }
+    native_cases(&stop_cases()?, STOP_TEST).await
 }
 
 #[test]

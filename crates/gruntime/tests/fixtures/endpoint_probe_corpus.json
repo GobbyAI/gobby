@@ -14815,6 +14815,289 @@
     "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_ca_in_ssl_cert_dir_under_wrong_hash",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "misnamed"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     19,
+     20,
+     22
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "openai-compatible_tls_ca_in_second_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "empty:certs"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     19,
+     20,
+     22
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "openai-compatible_tls_ca_beside_malformed_hash_file",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "GOBBY_K3_TEXT_OK.",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{\"ok\": true}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     },
+     {
+      "json": {
+       "choices": [
+        {
+         "finish_reason": "stop",
+         "index": 0,
+         "message": {
+          "content": "{color}",
+          "role": "assistant"
+         }
+        }
+       ],
+       "created": 0,
+       "id": "completion-1",
+       "model": "synthetic-chat",
+       "object": "chat.completion"
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "mixed"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_ca_at_second_index_only",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "second_index"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_ca_after_malformed_first_index",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "bad_first"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
     "protocol": "vllm",
     "tool_chat": false,
     "wire_api": "chat-completions"
@@ -15255,6 +15538,235 @@
    "timeout_seconds": 60.0,
    "trust": {
     "SSL_CERT_DIR": "unhashed"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_ca_in_ssl_cert_dir_under_wrong_hash",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "misnamed"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     43,
+     44,
+     45
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "ollama_tls_ca_in_second_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "GOBBY_K3_TEXT_OK.",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{\"ok\": true}",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{color}",
+        "role": "assistant"
+       }
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "empty:certs"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [
+     43,
+     44,
+     45
+    ],
+    "outcome": {
+     "diagnostics": [],
+     "input_modalities": [
+      "text",
+      "image"
+     ],
+     "probed_json": true,
+     "probed_model": "synthetic-chat",
+     "probed_tools": null
+    }
+   },
+   "name": "ollama_tls_ca_beside_malformed_hash_file",
+   "scenario": {
+    "codex": [],
+    "http": [
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "GOBBY_K3_TEXT_OK.",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{\"ok\": true}",
+        "role": "assistant"
+       }
+      }
+     },
+     {
+      "json": {
+       "done": true,
+       "message": {
+        "content": "{color}",
+        "role": "assistant"
+       }
+      }
+     }
+    ],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "mixed"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_ca_at_second_index_only",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "second_index"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_ca_after_malformed_first_index",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "bad_first"
    }
   }
  ],

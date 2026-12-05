@@ -12,8 +12,17 @@ client starts is this one and ``PATH`` can be reduced to the shim's directory.
 ``<case dir>/port``. With ``"tls": true`` in the scenario it serves HTTPS with a certificate
 for 127.0.0.1 that a CA made at its start signs. The CA is ``<case dir>/ca.pem``, again
 ``<case dir>/certs/<subject hash>.0``, where OpenSSL's directory lookup finds it, and
-``<case dir>/unhashed/ca.pem``, under a name that lookup skips. They are written before the
-port.
+``<case dir>/unhashed/ca.pem``, under a name that lookup skips. More directories test that
+lookup, with OTHER the subject hash with every bit flipped and BAD a PEM block that holds no
+certificate:
+
+- ``empty/``, with no file;
+- ``misnamed/<OTHER>.0``, the CA under another hash;
+- ``mixed/<subject hash>.0``, the CA, beside ``mixed/<OTHER>.0``, BAD;
+- ``second_index/<subject hash>.1``, the CA with no ``.0`` before it;
+- ``bad_first/<subject hash>.0``, BAD, before ``bad_first/<subject hash>.1``, the CA.
+
+They are written before the port.
 
 ``<case dir>/scenario.json`` scripts both. The n-th ``codex`` process takes entry n of
 ``codex`` and the n-th HTTP request takes entry n of ``http``. A ``codex`` entry with
@@ -79,6 +88,8 @@ _EC_KEY = (
     "ec_param_enc:named_curve",
     "-nodes",
 )
+# A PEM block whose content is no certificate ("not a certificate" in base64).
+_BAD_PEM = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n"
 
 
 def _append(path: Path, line: str) -> None:
@@ -393,9 +404,24 @@ def _tls_context(case: Path) -> ssl.SSLContext:
     signing = ("-CA", ca, "-CAkey", ca_key, "-set_serial", "2", "-days", "1", "-sha256")
     _openssl("x509", "-req", "-in", request, *signing, "-extfile", extensions, "-out", leaf)
     subject_hash = _openssl("x509", "-hash", "-noout", "-in", ca).strip()
-    for directory, name in (("certs", f"{subject_hash}.0"), ("unhashed", "ca.pem")):
-        (case / directory).mkdir()
-        shutil.copyfile(ca, case / directory / name)
+    other = f"{int(subject_hash, 16) ^ 0xFFFFFFFF:08x}"
+    placed = (
+        ("certs", f"{subject_hash}.0", ca),
+        ("unhashed", "ca.pem", ca),
+        ("misnamed", f"{other}.0", ca),
+        ("mixed", f"{subject_hash}.0", ca),
+        ("mixed", f"{other}.0", None),
+        ("second_index", f"{subject_hash}.1", ca),
+        ("bad_first", f"{subject_hash}.0", None),
+        ("bad_first", f"{subject_hash}.1", ca),
+    )
+    (case / "empty").mkdir()
+    for directory, name, source in placed:
+        (case / directory).mkdir(exist_ok=True)
+        if source is None:
+            (case / directory / name).write_text(_BAD_PEM, encoding="ascii")
+        else:
+            shutil.copyfile(source, case / directory / name)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(leaf, leaf_key)
     return context
