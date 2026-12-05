@@ -199,20 +199,26 @@ impl EffectAuthority {
             },
             Kind::Agent {
                 session_id,
+                project_id,
                 scope_user_id,
                 session_token: true,
                 ..
             } => ToolCaller::Session {
                 session_id: session_id.clone(),
                 user_id: scope_user_id.clone(),
+                project_id: project_id.clone(),
             },
             Kind::Agent {
                 session_id,
+                agent_run_id,
+                project_id,
                 scope_user_id,
                 ..
             } => ToolCaller::Agent {
                 session_id: session_id.clone(),
                 user_id: scope_user_id.clone(),
+                project_id: project_id.clone(),
+                agent_run_id: agent_run_id.clone(),
             },
             Kind::DaemonOwned(authority) => ToolCaller::DaemonOwned {
                 launcher: authority.launcher.clone(),
