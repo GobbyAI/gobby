@@ -185,7 +185,7 @@ pub fn post_code_index_prune(
     retention_days: u32,
 ) -> Result<GlobalPruneOutcome, CliError> {
     let url = join_daemon_url("/api/code-index/prune")?;
-    let request = apply_bearer_header(ureq::post(&url).timeout(PRUNE_TIMEOUT));
+    let request = apply_bearer_header(daemon_agent().post(&url).timeout(PRUNE_TIMEOUT));
     let response = request
         .send_json(json!({
             "force": force,
@@ -197,11 +197,17 @@ pub fn post_code_index_prune(
 
 fn fetch_projects() -> Result<Vec<ProjectListing>, CliError> {
     let url = join_daemon_url("/api/projects")?;
-    let request = apply_bearer_header(ureq::get(&url).timeout(REQUEST_TIMEOUT));
+    let request = apply_bearer_header(daemon_agent().get(&url).timeout(REQUEST_TIMEOUT));
     let response = request
         .call()
         .map_err(|error| classify_transport(error, DaemonRequestKind::Projects))?;
     read_json(response, DaemonRequestKind::Projects)
+}
+
+/// A client of the daemon follows no redirect: ureq keeps custom headers on one.
+/// A 3xx then reaches `read_json`'s status error.
+fn daemon_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).build()
 }
 
 fn join_daemon_url(path: &str) -> Result<String, CliError> {
