@@ -743,9 +743,15 @@ def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
     [
         ("Bash", f"rm -rf {_CACHE_ENTRY}"),
         ("exec_command", f"chmod -R u+w {_CACHE_ENTRY.replace('/home/', '/Users/')}"),
+        ("Bash", "rm -f /tmp/example"),
+        ("Bash", "rm -- -r"),
+        ("Bash", "echo rm -rf /tmp/example"),
+        ("Bash", "chmod u+w /tmp/example"),
+        ("Bash", "chmod -w /tmp/example"),
+        ("Bash", "chmod u+w -- -R"),
     ],
 )
-async def test_exact_cache_maintenance_command(
+async def test_cache_maintenance_allows_exact_and_nonrecursive_commands(
     db: HubDatabase, tool_name: str, command: str
 ) -> None:
     event = _make_event(
@@ -803,7 +809,40 @@ async def test_cache_maintenance_rejects_other_commands(
 
 @pytest.mark.usefixtures("cache_maintenance_rules")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invocation", ["rm -rf --no-preserve-root", "chmod -R 777"])
+@pytest.mark.parametrize(
+    "invocation",
+    [
+        "rm -rf --no-preserve-root",
+        "chmod -R 777",
+        "rm -Rf",
+        "rm -frf",
+        "rm -f -r",
+        "rm -r -f",
+        "rm --recursive",
+        "rm -f --recursive",
+        r"\rm -rf",
+        "'rm' -rf",
+        '"rm" -rf',
+        "env rm -rf",
+        "command rm -rf",
+        "sudo rm -rf",
+        "xargs rm -rf",
+        "chmod --recursive u+w",
+        "chmod -f --recursive u+w",
+        "chmod -fR u+w",
+        "chmod -Rf u+w",
+        "chmod -f -R u+w",
+        "chmod -R -f u+w",
+        r"\chmod -R u+w",
+        "'chmod' -R u+w",
+        "env chmod -R u+w",
+        "command chmod -R u+w",
+        "sudo chmod -R u+w",
+        "xargs chmod -R u+w",
+        "chown --recursive owner",
+        "xargs chown -R owner",
+    ],
+)
 async def test_cache_maintenance_rejects_other_flags(db: HubDatabase, invocation: str) -> None:
     event = _make_event(
         HookEventType.BEFORE_TOOL,
