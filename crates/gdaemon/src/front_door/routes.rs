@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -30,6 +31,8 @@ use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower_service::Service;
+
+use crate::websocket::registry::WsRegistry;
 
 use super::FrontDoorState;
 use super::browser_testing::{self, Step};
@@ -122,9 +125,15 @@ fn specificity(path: PathMatch) -> u8 {
 /// The routing table for one listener.
 pub struct RouteTable {
     entries: Vec<Entry>,
+    websocket: Arc<WsRegistry>,
 }
 
 impl RouteTable {
+    /// WebSocket ports for the selected family entries.
+    pub fn websocket(&self) -> &Arc<WsRegistry> {
+        &self.websocket
+    }
+
     pub fn new(
         families: &[&'static dyn RouteFamily<FrontDoorState>],
         routes: &BTreeMap<String, RouteBackend>,
@@ -141,9 +150,14 @@ impl RouteTable {
         let native_surfaces = surfaces()
             .into_iter()
             .map(|family| Entry::new(family, RouteBackend::Native, state));
-        Self {
-            entries: selected.chain(native_surfaces).collect(),
-        }
+        let entries: Vec<_> = selected.chain(native_surfaces).collect();
+        let websocket = Arc::new(WsRegistry::new(
+            entries
+                .iter()
+                .filter(|entry| entry.backend == RouteBackend::Native)
+                .map(|entry| (entry.family.name(), entry.family.websocket(state))),
+        ));
+        Self { entries, websocket }
     }
 
     /// Serve one non-upgrade request.

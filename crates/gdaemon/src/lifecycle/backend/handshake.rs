@@ -16,7 +16,7 @@ use crate::family_start::{Disposition, disposition};
 use crate::lifecycle::{
     recovery::driver::OrderReport,
     services::{LIFESPAN_START_ORDER, run_worker_start},
-    shutdown_intent::IntentMarker,
+    shutdown_intent::{IntentMarker, SpawnMarker},
     stop::budget::NOTICE,
     stop::control::{CommittedStop, StopRequests},
     worker_channel::{FencedChannel, WorkerAttachment},
@@ -52,6 +52,14 @@ enum HandshakeStep<'a> {
     },
 }
 
+/// What one spawn's start runs with: the child's attachment, its stop flag, and the marker
+/// snapshot taken before the spawn.
+struct SpawnStart {
+    attachment: WorkerAttachment,
+    flag: StopFlag,
+    at_spawn: SpawnMarker,
+}
+
 enum StartInterrupt {
     Stop(Box<CommittedStop>),
     Signal,
@@ -85,13 +93,17 @@ impl BackendSupervisor {
     /// process starts its phases afresh.
     async fn await_handshake<'a>(
         &'a self,
-        mut attachment: WorkerAttachment,
-        flag: StopFlag,
+        spawn: SpawnStart,
         shutdown: &mut watch::Receiver<bool>,
         pulse: &mut Pulse<'_>,
         requests: &mut StopRequests,
         deadline: Instant,
     ) -> HandshakeStep<'a> {
+        let SpawnStart {
+            mut attachment,
+            flag,
+            at_spawn,
+        } = spawn;
         #[cfg(test)]
         let test_deadline = self
             .test_readiness_deadline
@@ -117,7 +129,7 @@ impl BackendSupervisor {
         let startup_interrupted = interrupted.clone();
         let mut start = Box::pin(async move {
             let outcome = self
-                .start_attachment(&mut attachment, flag, startup_interrupted)
+                .start_attachment(&mut attachment, flag, startup_interrupted, &at_spawn)
                 .await;
             (attachment, outcome)
         });
@@ -162,6 +174,7 @@ impl BackendSupervisor {
         attachment: &mut WorkerAttachment,
         flag: StopFlag,
         interrupted: StopFlag,
+        at_spawn: &SpawnMarker,
     ) -> Result<Option<OrderReport>, WorkerStartError> {
         let progress = shared();
         progress.begin_spawn();
@@ -186,6 +199,8 @@ impl BackendSupervisor {
                 LIFESPAN_START_ORDER,
                 self.recovery_driver(),
                 &**progress,
+                // The marker found before this spawn is cleared once its listener is bound.
+                &|| at_spawn.clear_at_bind(),
             )
             .await?
             .order
@@ -210,10 +225,14 @@ impl BackendSupervisor {
         let flag = StopFlag::new();
         self.stop.attach(flag.clone());
         let deadline = backend.spawned_at + READINESS_DEADLINE;
+        let at_spawn = markers.at_spawn(self.stop.marker_slot().clone());
         let step = self
             .await_handshake(
-                attachment,
-                flag.clone(),
+                SpawnStart {
+                    attachment,
+                    flag: flag.clone(),
+                    at_spawn,
+                },
                 shutdown,
                 pulse,
                 requests,
