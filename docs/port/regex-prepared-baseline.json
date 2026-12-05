@@ -1,6 +1,6 @@
 {
-  "base_sha": "5f596d34881b9b1593f82bb543e9867ce97cbaa3",
-  "generated_by": "uv run --no-sync python -m tests.contracts.prepared_regex_work --freeze-base 5f596d34881b9b1593f82bb543e9867ce97cbaa3 > docs/port/regex-prepared-baseline.json",
+  "base_sha": "c1e74efe1d42ec92717a1d93a08f1453e2a1e74f",
+  "generated_by": "uv run --no-sync python \"$RULE_1A_EVIDENCE/refresh-prepared-fallback.py\" 7c5d8b24d524721c5bd0ee5d3eeff786d95fb53f c1e74efe1d42ec92717a1d93a08f1453e2a1e74f > docs/port/regex-prepared-baseline.json",
   "lifetime": "Port scaffolding. Remove with the regex audit at the end of the port.",
   "rows": [
     {
@@ -377,9 +377,9 @@
     {
       "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
       "location": "rules.no-recursive-rm-interactive.effects[0].command_pattern",
-      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?rm\\s+(-\\w*r|--recursive)",
+      "pattern": "(^|(?<=[;&|(\\x60\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?rm[ \\t]+(?:(?!--[ \\t]|'--'[ \\t]|\"--\"[ \\t])(?:[^\\s;&|()'\"\\\\]|'[^']*'|\"[^\"]*\")+[ \\t]+)*(?:-[A-Za-z]*[rR][A-Za-z]*|--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive))(?=\\s|$)",
       "consumer": "BOOL",
-      "disposition": "rewrite-unicode"
+      "disposition": "fallback"
     },
     {
       "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
@@ -405,9 +405,9 @@
     {
       "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
       "location": "rules.no-recursive-permissions-interactive.effects[0].command_pattern",
-      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(chmod|chown)\\s+.*-R\\b",
+      "pattern": "(^|(?<=[;&|(\\x60\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:chmod|chown)[ \\t]+(?:(?!--[ \\t]|'--'[ \\t]|\"--\"[ \\t])(?:[^\\s;&|()'\"\\\\]|'[^']*'|\"[^\"]*\")+[ \\t]+)*(?:-[A-Za-z]*R[A-Za-z]*|--(?:rec|recu|recur|recurs|recursi|recursiv|recursive))(?=\\s|$)",
       "consumer": "BOOL",
-      "disposition": "rewrite-unicode"
+      "disposition": "fallback"
     },
     {
       "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
