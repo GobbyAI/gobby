@@ -2625,6 +2625,7 @@ dependencies = [
  "unicode_names2",
  "ureq",
  "url",
+ "uuid",
 ]
 
 [[package]]
