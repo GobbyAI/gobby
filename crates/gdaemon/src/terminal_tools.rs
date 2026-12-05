@@ -1,38 +1,598 @@
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolDefinition, ToolFamily, ToolServer};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::Pool;
+use gobby_terminals::repository::{self, Backend, State, Terminal};
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use crate::lifecycle::worker_ops::WorkerOps;
+use crate::front_door::admission::session_ref;
+use crate::lifecycle::worker_handshake::WorkerChannel;
+use crate::lifecycle::worker_ops::{OpError, WorkerOps};
+use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
 
-pub(crate) fn family<C>(_pool: Arc<Pool>, _ops: WorkerOps<C>) -> Box<dyn ToolFamily> {
-    Box::new(TerminalTools)
+mod transcript;
+
+pub(crate) fn family<C: WorkerChannel + Send + 'static>(
+    pool: Arc<Pool>,
+    ops: WorkerOps<C>,
+) -> Box<dyn ToolFamily> {
+    Box::new(TerminalTools(Arc::new(TerminalService {
+        pool,
+        effects: TerminalToolEffects(ops),
+    })))
 }
 
-struct TerminalTools;
+struct TerminalTools<C>(Arc<TerminalService<C>>);
 
-impl ToolFamily for TerminalTools {
+struct TerminalService<C> {
+    pool: Arc<Pool>,
+    effects: TerminalToolEffects<C>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CaptureArgs {
+    session_id: String,
+    #[serde(default = "capture_lines")]
+    lines: i64,
+}
+
+fn capture_lines() -> i64 {
+    50
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendKeysArgs {
+    session_id: String,
+    keys: String,
+    #[serde(default = "literal_default")]
+    literal: bool,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+fn literal_default() -> bool {
+    true
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendWakeArgs {
+    session_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TerminateArgs {
+    reference: String,
+}
+
+impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
     fn server(&self) -> ToolServer {
+        let capture = Arc::clone(&self.0);
+        let keys = Arc::clone(&self.0);
+        let wake = Arc::clone(&self.0);
+        let terminate = Arc::clone(&self.0);
         ToolServer::new(
             "gobby-sessions",
             "Session management tools",
-            [
-                "capture_output",
-                "send_keys",
-                "send_wake",
-                "terminate_terminal",
-            ]
-            .into_iter()
-            .map(|name| {
-                ToolDefinition::new(name, "Terminal tool", |_, _: Value| async {
-                    Ok(json!({"success": false, "error_code": "unimplemented"}))
-                })
-            })
-            .collect(),
+            vec![
+                ToolDefinition::new(
+                    "capture_output",
+                    "Capture recent terminal output",
+                    move |_, args| {
+                        let service = Arc::clone(&capture);
+                        async move { Ok(service.capture_output(args).await) }
+                    },
+                )
+                .read_only(true),
+                ToolDefinition::new(
+                    "send_keys",
+                    "Send keys to a session's terminal",
+                    move |ctx, args| {
+                        let service = Arc::clone(&keys);
+                        async move { Ok(service.send_keys(&ctx, args, false).await) }
+                    },
+                ),
+                ToolDefinition::new(
+                    "send_wake",
+                    "Wake a session's idle composer",
+                    move |ctx, args: SendWakeArgs| {
+                        let service = Arc::clone(&wake);
+                        async move {
+                            let request = SendKeysArgs {
+                                session_id: args.session_id,
+                                keys: "continue: check your queued Gobby messages and proceed\n"
+                                    .into(),
+                                literal: true,
+                                idempotency_key: None,
+                            };
+                            Ok(service.send_keys(&ctx, request, true).await)
+                        }
+                    },
+                ),
+                ToolDefinition::new(
+                    "terminate_terminal",
+                    "Terminate a managed terminal",
+                    move |ctx, args| {
+                        let service = Arc::clone(&terminate);
+                        async move { Ok(service.terminate_terminal(&ctx, args).await) }
+                    },
+                ),
+            ],
         )
     }
 }
 
+struct Session {
+    id: String,
+    project_id: Option<Uuid>,
+    session_type: String,
+    terminal_context: Option<Value>,
+    transcript_path: Option<String>,
+}
+
+impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
+    async fn session(
+        &self,
+        reference: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<Option<Session>> {
+        let client = self.pool.get().await?;
+        let Some(id) = session_ref::resolve(&client, reference, project).await? else {
+            return Ok(None);
+        };
+        client
+            .query_opt(
+                "SELECT project_id, session_type, terminal_context, transcript_path
+                 FROM sessions WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .await?
+            .map(|row| {
+                Ok(Session {
+                    id,
+                    project_id: row.try_get(0)?,
+                    session_type: row.try_get(1)?,
+                    terminal_context: row.try_get(2)?,
+                    transcript_path: row.try_get(3)?,
+                })
+            })
+            .transpose()
+    }
+
+    async fn terminal_for_session(
+        &self,
+        session: &Session,
+        use_context: bool,
+    ) -> anyhow::Result<Option<Terminal>> {
+        self.pool
+            .transaction(None, async |tx| {
+                let bound = tx
+                    .query_opt(
+                        "SELECT id FROM terminals WHERE session_id = $1::text::uuid
+                     AND state IN ('live', 'pending') ORDER BY updated_at DESC LIMIT 1",
+                        &[&session.id],
+                    )
+                    .await?;
+                if let Some(row) = bound {
+                    return Ok(repository::get(tx, row.try_get(0)?).await?);
+                }
+                if !use_context || session.session_type != "terminal" {
+                    return Ok(None);
+                }
+                let Some(id) = session
+                    .terminal_context
+                    .as_ref()
+                    .and_then(|context| context.get("gobby_terminal_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                else {
+                    return Ok(None);
+                };
+                let session_id = Uuid::parse_str(&session.id)?;
+                Ok(repository::get(tx, id).await?.filter(|terminal| {
+                    matches!(terminal.state, State::Live | State::Pending)
+                        && Some(terminal.project_id) == session.project_id
+                        && terminal.agent_run_id.is_none()
+                        && terminal.session_id.is_none_or(|bound| bound == session_id)
+                }))
+            })
+            .await
+    }
+
+    async fn capture_output(&self, args: CaptureArgs) -> Value {
+        let session = match Uuid::parse_str(&args.session_id) {
+            Ok(id) => {
+                let canonical = id.to_string();
+                self.session(&canonical, None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|session| session.id == canonical)
+            }
+            Err(_) => None,
+        };
+        if let Some(session) = &session
+            && let Ok(Some(terminal)) = self.terminal_for_session(session, true).await
+            && let Ok(Some(snapshot)) = self.effects.capture_terminal(terminal.id, args.lines).await
+        {
+            let via = match terminal.backend {
+                Backend::Native => "native",
+            };
+            return json!({
+                "success": true, "output": snapshot.text, "via": via,
+                "truncated": snapshot.truncated, "dropped_bytes": snapshot.dropped_bytes,
+                "total_bytes": snapshot.total_bytes,
+            });
+        }
+        let transcript_error = match transcript::capture(
+            session.as_ref().map(|row| row.transcript_path.as_deref()),
+            args.lines,
+        )
+        .await
+        {
+            Ok(capture) => return capture,
+            Err(error) => error,
+        };
+        // Refusal stub. The lead fills in the capture refusal handling.
+        json!({
+            "success": false, "error_code": "no_live_pane_or_transcript",
+            "error": format!("No live managed terminal for session {}", args.session_id),
+            "transcript_error": transcript_error,
+        })
+    }
+
+    async fn send_keys(&self, ctx: &ToolContext, mut args: SendKeysArgs, wake: bool) -> Value {
+        // Refusal stubs. Keep the effect behind each prerequisite.
+        if args
+            .idempotency_key
+            .as_ref()
+            .is_some_and(|key| !valid_idempotency_key(key))
+        {
+            return refused(
+                "invalid_idempotency_key",
+                "idempotency_key must be 1 to 128 characters from [A-Za-z0-9._:-]",
+            );
+        }
+        let key = args
+            .idempotency_key
+            .take()
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let mut answer = self.deliver(ctx, &args, wake, &key).await;
+        answer["idempotency_key"] = json!(key);
+        answer
+    }
+
+    async fn deliver(
+        &self,
+        ctx: &ToolContext,
+        args: &SendKeysArgs,
+        wake: bool,
+        key: &str,
+    ) -> Value {
+        let reference = &args.session_id;
+        let keys = args.keys.as_str();
+        // Refusal stubs. Only a verified caller with a dispatch session reaches the worker.
+        let (Some(caller), Some(sender)) = (&ctx.caller, ctx.session_id.as_deref()) else {
+            return refused(
+                "send_keys_caller_required",
+                "send_keys requires current MCP SessionContext",
+            );
+        };
+        let target = match self.session(reference, ctx.project_id.as_deref()).await {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                return refused(
+                    "send_keys_target_not_found",
+                    format!("Session '{reference}' not found"),
+                );
+            }
+            Err(_) => return unconfirmed(),
+        };
+        if !wake && speed_command(keys) {
+            return refused(
+                "send_keys_speed_command_forbidden",
+                "send_keys cannot toggle provider speed mode; ask the user to run it",
+            );
+        }
+        if wake {
+            match self.effects.recipient_policy(sender, &target.id).await {
+                Ok(RecipientPolicy::RecipientPolicy { withheld }) if withheld.is_empty() => {}
+                Ok(_) => {
+                    return refused(
+                        "message_recipient_not_allowed",
+                        "The recipient definition does not admit this sender's capabilities.",
+                    );
+                }
+                Err(_) => return unconfirmed(),
+            }
+        }
+
+        let named = (!args.literal).then(|| crate::casefold::casefold(keys));
+        let clear_held = named
+            .as_deref()
+            .is_some_and(|key| matches!(key, "ctrl_u" | "ctrl_k" | "backspace" | "delete"));
+        let context = target
+            .terminal_context
+            .as_ref()
+            .filter(|context| context.is_object());
+        match self
+            .effects
+            .send_keys_target_refusal(&target.id, context, clear_held, wake)
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(TargetGate::ComposerCleared)) => {
+                return json!({"success": true, "cleared": true});
+            }
+            Ok(Some(TargetGate::SendKeysRefusal {
+                code,
+                message,
+                recovery,
+            })) => {
+                // Refusal stub. Report the gate's typed refusal without attempting a write.
+                return json!({"success": false, "error_code": code, "error": message, "recovery": recovery});
+            }
+            Err(_) => return unconfirmed(),
+        }
+        let Ok(Some(terminal)) = self.terminal_for_session(&target, true).await else {
+            return refused(
+                "terminal_target_unavailable",
+                format!("No live managed terminal for session {}", target.id),
+            );
+        };
+        if let Err(refusal) = self.check_write_owner(caller, &terminal).await {
+            return refusal;
+        }
+
+        let (kind, payload, submit) = match named.as_deref() {
+            Some(key) if named_key(key) => ("key", key, false),
+            Some(_) => {
+                return refused(
+                    "send_keys_named_key_unsupported",
+                    format!("Unsupported named key for managed terminal: {keys}"),
+                );
+            }
+            None => ("text", keys.trim_end_matches('\n'), keys.ends_with('\n')),
+        };
+        let request = json!({
+            "terminal_id": terminal.id,
+            "action_key": format!("mcp-send-keys:{}:{key}", target.id),
+            "origin": "daemon", "kind": kind, "payload": payload,
+            "submit": submit, "idempotency_key": key,
+        });
+        write_result(self.effects.write_terminal(request).await)
+    }
+
+    async fn check_write_owner(
+        &self,
+        caller: &ToolCaller,
+        terminal: &Terminal,
+    ) -> Result<(), Value> {
+        let user = match caller {
+            ToolCaller::ApiKey { user_id } | ToolCaller::Browser { user_id } => {
+                Some(user_id.as_str())
+            }
+            ToolCaller::Session { user_id, .. } | ToolCaller::Agent { user_id, .. } => {
+                user_id.as_deref()
+            }
+            ToolCaller::DaemonOwned { .. } => None,
+        };
+        let owner = self
+            .pool
+            .transaction(None, async |tx| {
+                let row = tx
+                    .query_opt(
+                        "SELECT owner_user_id::text FROM machines WHERE id = $1",
+                        &[&terminal.machine_id],
+                    )
+                    .await?;
+                anyhow::Ok(
+                    row.map(|row| row.try_get::<_, Option<String>>(0))
+                        .transpose()?
+                        .flatten(),
+                )
+            })
+            .await;
+        // Refusal stub. The lead will complete the ownership refusal mapping.
+        match owner {
+            Ok(owner) if user.is_some() && user == owner.as_deref() => Ok(()),
+            Ok(_) => Err(
+                json!({"success": false, "error_code": "terminal_write_failed", "error": "The terminal belongs to another machine owner", "stage": "none", "indeterminate": false}),
+            ),
+            Err(_) => Err(
+                json!({"success": false, "error_code": "machine_ownership_unavailable", "stage": "none"}),
+            ),
+        }
+    }
+
+    async fn terminate_terminal(&self, ctx: &ToolContext, args: TerminateArgs) -> Value {
+        // Refusal stubs. Only operator or project-scoped calls reach the worker.
+        let Some(caller) = &ctx.caller else {
+            return refused(
+                "forbidden",
+                "Terminal termination requires authenticated request context",
+            );
+        };
+        let operator = ctx.session_id.is_none()
+            && matches!(
+                caller,
+                ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }
+            );
+        if !operator && ctx.session_id.is_none() {
+            return refused(
+                "forbidden",
+                "Terminal termination requires an agent credential's session",
+            );
+        }
+        let terminal = self
+            .resolve_terminal(&args.reference, ctx.project_id.as_deref())
+            .await;
+        let Ok(Some(terminal)) = terminal else {
+            return refused(
+                "not_found",
+                format!("Terminal or session '{}' not found", args.reference),
+            );
+        };
+        let id = terminal.id;
+        if !operator && ctx.project_id.as_deref() != Some(terminal.project_id.to_string().as_str())
+        {
+            return refused(
+                "forbidden",
+                format!("Terminal {id} is outside the actor's project and agent tree"),
+            );
+        }
+        if !matches!(terminal.state, State::Live | State::Orphaned) {
+            return refused("not_live", format!("Terminal {id} is not live"));
+        }
+        match self.effects.terminate_terminal(id).await {
+            Ok(answer) if answer.error.is_none() && answer.killed => {
+                json!({"success": true, "terminal_id": id, "state": "exited"})
+            }
+            Ok(answer) if answer.error.is_none() => {
+                refused("not_live", format!("Terminal {id} is not live"))
+            }
+            Ok(answer) => refused(
+                "terminal_failed",
+                format!(
+                    "Failed to terminate terminal {id}: {}",
+                    answer.error.unwrap_or_default()
+                ),
+            ),
+            Err(error) => refused(
+                "terminal_failed",
+                format!("Failed to terminate terminal {id}: {}", worker_error(error)),
+            ),
+        }
+    }
+
+    async fn resolve_terminal(
+        &self,
+        reference: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<Option<Terminal>> {
+        if let Ok(id) = Uuid::parse_str(reference) {
+            let row = self
+                .pool
+                .transaction(None, async |tx| anyhow::Ok(repository::get(tx, id).await?))
+                .await?;
+            if row.is_some() {
+                return Ok(row);
+            }
+        }
+        let Some(session) = self.session(reference, project).await? else {
+            return Ok(None);
+        };
+        self.terminal_for_session(&session, false).await
+    }
+}
+
+fn valid_idempotency_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+fn speed_command(keys: &str) -> bool {
+    keys.split_whitespace()
+        .next()
+        .is_some_and(|word| crate::casefold::casefold(word) == "/fast")
+}
+
+fn named_key(key: &str) -> bool {
+    matches!(
+        key,
+        "enter"
+            | "escape"
+            | "tab"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "ctrl_c"
+            | "ctrl_k"
+            | "ctrl_l"
+            | "ctrl_u"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "kp0"
+            | "kp1"
+            | "kp2"
+            | "kp3"
+            | "kp4"
+            | "kp5"
+            | "kp6"
+            | "kp7"
+            | "kp8"
+            | "kp9"
+            | "kpdecimal"
+            | "kpplus"
+            | "kpminus"
+            | "kpmul"
+            | "kpdiv"
+            | "kpenter"
+    )
+}
+
+fn refused(code: &'static str, error: impl Into<String>) -> Value {
+    json!({"success": false, "error_code": code, "error": error.into()})
+}
+
+fn unconfirmed() -> Value {
+    refused(
+        "send_keys_target_unconfirmed",
+        "The target's terminal could not be confirmed",
+    )
+}
+
+fn worker_error(error: OpError) -> String {
+    match error {
+        OpError::OpFailed(message) => message,
+        OpError::Deadline => "the worker did not answer in time".into(),
+        _ => "the worker is unavailable".into(),
+    }
+}
+
+fn write_result(answer: Result<Value, OpError>) -> Value {
+    match answer {
+        Ok(value) => match value.get("_type").and_then(Value::as_str) {
+            Some("Delivered") => json!({"success": true}),
+            Some("IndeterminateWrite") => {
+                indeterminate(value.get("detail").and_then(Value::as_str))
+            }
+            Some("Suppressed" | "AutomaticWriteQuarantined") => {
+                json!({"success": false, "error": "send_keys failed"})
+            }
+            _ => {
+                // Refusal stub. Preserve the coordinator's explicit error data.
+                if let (Some(code), Some(error)) = (value.get("code"), value.get("error")) {
+                    let mut failure = json!({"success": false, "error_code": code, "error": error});
+                    if let Some(stage) = value.get("stage") {
+                        failure["stage"] = stage.clone();
+                        failure["indeterminate"] = json!(stage == "partial");
+                    }
+                    return failure;
+                }
+                indeterminate(None)
+            }
+        },
+        Err(OpError::Channel | OpError::Deadline) => indeterminate(None),
+        Err(error) => refused("terminal_write_failed", worker_error(error)),
+    }
+}
+
+fn indeterminate(detail: Option<&str>) -> Value {
+    json!({"success": false, "indeterminate": true,
+        "error": detail.filter(|detail| !detail.is_empty()).unwrap_or("send_keys write was indeterminate")})
+}
+
+#[cfg(test)]
 #[path = "terminal_tools/tests.rs"]
 mod tests;

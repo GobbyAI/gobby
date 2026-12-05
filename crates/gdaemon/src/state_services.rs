@@ -3,7 +3,7 @@
 #[cfg(test)]
 #[path = "../tests/fixtures/host_process.rs"]
 mod host_process_fixture;
-mod terminal_effects;
+pub(crate) mod terminal_effects;
 mod terminal_ws;
 
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};

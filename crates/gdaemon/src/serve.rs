@@ -368,6 +368,7 @@ where
         );
         let registry = mcp::registry_hook::production_registry(&mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
+            worker_ops: supervisor.worker_ops(),
         })?;
         let compiled = BackendTable::compiled_default(&registry);
         let table = BackendTable::new(

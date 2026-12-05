@@ -48,22 +48,36 @@ impl ToolFamily for Family {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn the_production_hook_contributes_nothing_yet_and_compiles_the_current_table() {
-    let deps = ServeDeps { pool: lazy_pool() };
-    assert!(production_families(&deps).is_empty());
+fn the_production_hook_registers_terminal_tools_without_activating_them() {
+    let deps = ServeDeps {
+        pool: lazy_pool(),
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    };
+    assert_eq!(production_families(&deps).len(), 1);
     let registry = production_registry(&deps).expect("registry");
-    assert_eq!(registry.servers().count(), 0);
-    let empty = ToolRegistry::new(Vec::new()).expect("empty registry");
-    let hooked: Vec<_> = BackendTable::compiled_default(&registry)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
-        .collect();
-    let current: Vec<_> = BackendTable::compiled_default(&empty)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
-        .collect();
-    assert_eq!(hooked, current);
+    let terminal_tools = [
+        "capture_output",
+        "send_keys",
+        "send_wake",
+        "terminate_terminal",
+    ];
+    assert!(
+        registry
+            .tools("gobby-sessions")
+            .map(|tool| tool.name())
+            .eq(terminal_tools)
+    );
+    let table = BackendTable::compiled_default(&registry);
+    for tool in terminal_tools {
+        assert_eq!(
+            table.backend("gobby-sessions", tool),
+            gobby_daemon::mcp::routing::Backend::Proxy,
+        );
+    }
 }
 
 #[test]

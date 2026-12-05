@@ -21,6 +21,6 @@ pub mod startup;
 pub mod state;
 #[cfg(unix)]
 mod state_services;
-#[cfg(test)]
+#[cfg(unix)]
 mod terminal_tools;
 pub mod websocket;

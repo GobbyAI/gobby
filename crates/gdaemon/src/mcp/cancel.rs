@@ -688,7 +688,14 @@ impl CallEntry {
                     cli_internal,
                     intent: intent.map(str::to_owned),
                 };
-                RestAnswer::plain(self.native(context, leg, running).await)
+                let mut result = self.native(context, leg, running).await;
+                if served == Served::RestPerTool
+                    && let Some(object) = result.as_object_mut()
+                    && object.get("success") == Some(&Value::Bool(true))
+                {
+                    object.remove("success");
+                }
+                RestAnswer::plain(result)
             }
         }
     }

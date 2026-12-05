@@ -20,6 +20,113 @@ use crate::node_commands::{
 };
 use crate::nodes::{HubNodes, internal_api};
 
+pub(crate) struct TerminalToolEffects<C>(pub WorkerOps<C>);
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Capture {
+    pub text: String,
+    pub truncated: bool,
+    pub dropped_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "_type")]
+pub(crate) enum TargetGate {
+    ComposerCleared,
+    SendKeysRefusal {
+        code: String,
+        message: String,
+        recovery: Option<String>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "_type")]
+pub(crate) enum RecipientPolicy {
+    RecipientPolicy { withheld: Vec<String> },
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Termination {
+    pub killed: bool,
+    pub error: Option<String>,
+}
+
+impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
+    async fn invoke(&self, op: &str, params: Value) -> Result<Value, OpError> {
+        self.0
+            .invoke(op, params, Instant::now() + INVOKE_DEADLINE)
+            .await
+    }
+
+    async fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        op: &str,
+        params: Value,
+    ) -> Result<T, OpError> {
+        serde_json::from_value(self.invoke(op, params).await?)
+            .map_err(|_| OpError::OpFailed("the worker's answer is unreadable".to_owned()))
+    }
+
+    pub(crate) async fn capture_terminal(
+        &self,
+        terminal_id: Uuid,
+        lines: i64,
+    ) -> Result<Option<Capture>, OpError> {
+        self.decode(
+            "capture_terminal",
+            json!({"terminal_id": terminal_id, "lines": lines}),
+        )
+        .await
+    }
+
+    pub(crate) async fn send_keys_target_refusal(
+        &self,
+        session_id: &str,
+        terminal_context: Option<&Value>,
+        clear_held: bool,
+        composer_gate: bool,
+    ) -> Result<Option<TargetGate>, OpError> {
+        self.decode(
+            "send_keys_target_refusal",
+            json!({
+                "session_id": session_id,
+                "terminal_context": terminal_context,
+                "clear_held": clear_held,
+                "composer_gate": composer_gate,
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn recipient_policy(
+        &self,
+        sender_id: &str,
+        recipient_id: &str,
+    ) -> Result<RecipientPolicy, OpError> {
+        self.decode(
+            "recipient_policy",
+            json!({"sender_id": sender_id, "recipient_ids": [recipient_id]}),
+        )
+        .await
+    }
+
+    pub(crate) async fn write_terminal(&self, request: Value) -> Result<Value, OpError> {
+        // A transport failure can follow a completed write. Invoke exactly once.
+        self.invoke("write_terminal", json!({"request": request}))
+            .await
+    }
+
+    pub(crate) async fn terminate_terminal(
+        &self,
+        terminal_id: Uuid,
+    ) -> Result<Termination, OpError> {
+        self.decode("terminate_terminal", json!({"terminal_id": terminal_id}))
+            .await
+    }
+}
+
 impl TerminalWsEffects {
     /// `terminals.attach_history_lines`, read for each attach because it can change.
     pub(super) async fn history_lines(&self) -> anyhow::Result<usize> {

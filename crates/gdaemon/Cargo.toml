@@ -44,6 +44,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", 
 # ring only, matching the workspace's rustls; aws-lc-rs stays out of the build.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 serde = { version = "1", features = ["derive"] }
+schemars = "1.2"
 fancy-regex = "0.11"
 toml = "1"
 toml_edit = "0.25"
@@ -70,7 +71,6 @@ dirs = "6"
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
-schemars = "1.2"
 time = { version = "0.3", features = ["parsing"] }
 assert_cmd = "2"
 tempfile = "3"
