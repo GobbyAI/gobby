@@ -2411,6 +2411,7 @@ dependencies = [
  "bytes",
  "gobby-core",
  "gobby-runtime",
+ "gobby-test-support",
  "serde_json",
  "tokio",
 ]
