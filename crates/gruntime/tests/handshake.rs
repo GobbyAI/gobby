@@ -263,10 +263,15 @@ async fn handshake_rejections_match_python_codes() -> Result<()> {
         assert_eq!(rejection, json!({"detail": "handshake service unavailable"}));
         db.publish(&token, &vector_case("loopback_direct")?["values"]).await?;
 
+        // No signing context: Python's factory raises before any caller branch
+        // (servers.py:690-695), so the interactive caller gets the app's catch-all 500 (R47.1).
         db.unseed_deployment(&token).await?;
         let (status, rejection) = rejected(call(&family, claim_for(machine, project)).await).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(rejection, json!({"detail": "grant service unavailable"}));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            rejection,
+            json!({"status": "error", "message": "Internal server error", "error_logged": true})
+        );
         db.seed_deployment(&token).await?;
 
         db.drop_credential_writer().await?;
@@ -458,4 +463,39 @@ fn flip_last_byte(sealed: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("empty sealed token"))?;
     *last ^= 1;
     Ok(STANDARD.encode(raw))
+}
+
+/// A hub URL the interactive DSN cannot render (a keyword-form string with a keyword missing
+/// its `=`, which libpq's `conninfo_parse` refuses) refuses the handshake before any principal
+/// is issued: no binding and no role is left behind for a grant that was never returned.
+#[tokio::test]
+async fn unrenderable_hub_url_refuses_before_issuing_a_principal() -> Result<()> {
+    database_case(async |db| {
+        let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let home = daemon_home(
+            machine,
+            "host=127.0.0.1 port=60892 dbname gobby_test user=gobby_test",
+        )?;
+        let token = deployment_token(home.path());
+        db.seed_machine(machine).await?;
+        db.seed_project(project).await?;
+        db.seed_deployment(&token).await?;
+        db.publish(&token, &vector_case("loopback_direct")?["values"])
+            .await?;
+        let family = family(&db.url, home.path())?;
+
+        let response = call(
+            &family,
+            handshake_request(&machine.to_string(), &body(machine, project, None)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            db.binding_count().await?,
+            0,
+            "a refused handshake issued a principal"
+        );
+        Ok(())
+    })
+    .await
 }

@@ -1499,3 +1499,255 @@ async fn assert_unprepared_cancel(fixture: &CommandsFixture) -> Result<()> {
     assert!(fixture.launch.host.requests().is_empty());
     Ok(())
 }
+
+// #26170: a remote attention answer carries the prompt identity it answers. The node checks
+// the live pane against it under the run's write turn and types nothing on a changed prompt.
+// Digests come from Python's recorded `_pane_fingerprint` vectors
+// (`src/gobby/agents/prompt_detector.py:332-336`,
+// `tests/contracts/turn_attention/cases/fingerprint.json`).
+
+const ATTENTION_ID: &str = "synthetic-attention";
+/// Python's digest for the pane `synthetic line` (case `pane_fingerprint_line_window`).
+const PROMPT_PANE: &str = "synthetic line";
+const PROMPT_DIGEST: &str = "bc2fa8420cc08c582696451cf8937a11e5f1b1cdcb943b1d4482f145c8408cf6";
+/// A later pane whose digest differs (the same case's `twelve_lines` step).
+const MOVED_PANE: &str = "line 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13";
+
+fn answer(request: &str, terminal: &str, data: &str, fingerprint: &str) -> Value {
+    command(
+        request,
+        "terminal.write",
+        json!({"terminal_id":terminal,"kind":"text","data":data,"submit":true,
+            "attention_id":ATTENTION_ID,"fingerprint":fingerprint}),
+    )
+}
+
+fn count(host: &fake_gterm::FakeGterm, method: &str) -> usize {
+    host.requests()
+        .iter()
+        .filter(|request| request["method"] == method)
+        .count()
+}
+
+#[tokio::test]
+async fn remote_attention_answer_refuses_a_changed_prompt_without_writing() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    fixture.known("attention-run", "terminal").await?;
+    let host = &fixture.launch.host;
+    host.set_pane(MOVED_PANE);
+    error(
+        &fixture
+            .call(answer("moved", "terminal", "1", PROMPT_DIGEST))
+            .await,
+        "moved",
+        "prompt_changed",
+        "none",
+    );
+    assert_eq!(count(host, "snapshot"), 1, "the live pane is captured once");
+    assert_eq!(
+        count(host, "write"),
+        0,
+        "a changed prompt receives zero bytes"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_attention_answer_writes_once_when_the_prompt_is_unchanged() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    fixture.known("attention-run", "terminal").await?;
+    let host = &fixture.launch.host;
+    host.set_pane(PROMPT_PANE);
+    ok(
+        &fixture
+            .call(answer("current", "terminal", "1", PROMPT_DIGEST))
+            .await,
+        "current",
+        json!({}),
+    );
+    let requests = host.requests();
+    let methods: Vec<_> = requests
+        .iter()
+        .filter_map(|request| request["method"].as_str())
+        .filter(|method| matches!(*method, "snapshot" | "write"))
+        .collect();
+    assert_eq!(
+        methods,
+        ["snapshot", "write"],
+        "capture precedes the one write"
+    );
+    let sent = requests
+        .iter()
+        .find(|request| request["method"] == "write")
+        .context("host write")?;
+    assert_eq!(sent["host_terminal_id"], "host-terminal");
+    assert_eq!(written_text(sent), "1");
+    assert_eq!(sent["submit"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unguarded_writes_never_capture_the_pane() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    fixture.known("plain-run", "terminal").await?;
+    let host = &fixture.launch.host;
+    host.set_pane(MOVED_PANE);
+    ok(
+        &fixture.call(write("plain", "terminal", "hello")).await,
+        "plain",
+        json!({}),
+    );
+    assert_eq!(count(host, "snapshot"), 0);
+    assert_eq!(count(host, "write"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_partial_or_malformed_prompt_identity_is_refused_before_any_host_call() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    fixture.known("attention-run", "terminal").await?;
+    let host = &fixture.launch.host;
+    host.set_pane(PROMPT_PANE);
+    let base = json!({"terminal_id":"terminal","kind":"text","data":"1","submit":true});
+    let identities = [
+        json!({"attention_id": ATTENTION_ID}),
+        json!({"fingerprint": PROMPT_DIGEST}),
+        json!({"attention_id": ATTENTION_ID, "fingerprint": PROMPT_DIGEST.to_uppercase()}),
+        json!({"attention_id": ATTENTION_ID, "fingerprint": &PROMPT_DIGEST[1..]}),
+        json!({"attention_id": "", "fingerprint": PROMPT_DIGEST}),
+        json!({"attention_id": ATTENTION_ID, "fingerprint": null}),
+    ];
+    for (index, identity) in identities.into_iter().enumerate() {
+        let mut payload = base.clone();
+        for (key, value) in identity.as_object().context("identity object")? {
+            payload[key] = value.clone();
+        }
+        let request = format!("malformed-{index}");
+        error(
+            &fixture
+                .call(command(&request, "terminal.write", payload))
+                .await,
+            &request,
+            "invalid_payload",
+            "none",
+        );
+    }
+    assert!(host.requests().is_empty(), "no capture and no write");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_pane_capture_refuses_the_answer_without_writing() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    fixture.known("attention-run", "terminal").await?;
+    let host = &fixture.launch.host;
+    host.set_pane(PROMPT_PANE);
+    host.refuse_snapshots();
+    error(
+        &fixture
+            .call(answer("blind", "terminal", "1", PROMPT_DIGEST))
+            .await,
+        "blind",
+        "command_failed",
+        "none",
+    );
+    assert_eq!(
+        count(host, "write"),
+        0,
+        "an unverified prompt receives zero bytes"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_and_write_hold_one_turn_so_a_second_answer_sees_the_moved_prompt() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    fixture.known("attention-run", "terminal").await?;
+    let host = &fixture.launch.host;
+    host.set_pane(PROMPT_PANE);
+    host.pause_next_snapshot_reply();
+    host.pause_next_write();
+    let first = tokio::spawn(dispatch(
+        fixture.launch.agents.clone(),
+        Arc::new(fixture.launch.context.clone()),
+        answer("first", "terminal", "1", PROMPT_DIGEST),
+    ));
+    tokio::time::timeout(WAIT, host.wait_for_requests("snapshot", 1)).await?;
+    // Both answers name the prompt on screen when they arrive.
+    let second = tokio::spawn(dispatch(
+        fixture.launch.agents.clone(),
+        Arc::new(fixture.launch.context.clone()),
+        answer("second", "terminal", "2", PROMPT_DIGEST),
+    ));
+    host.release_snapshot_reply();
+    tokio::time::timeout(WAIT, host.wait_for_write()).await?;
+    // The first answer reached the pane, and the agent moved on to its next prompt.
+    host.set_pane(MOVED_PANE);
+    host.release_write();
+    ok(
+        &tokio::time::timeout(WAIT, first).await??,
+        "first",
+        json!({}),
+    );
+    error(
+        &tokio::time::timeout(WAIT, second).await??,
+        "second",
+        "prompt_changed",
+        "none",
+    );
+    let methods: Vec<_> = host
+        .requests()
+        .iter()
+        .filter_map(|request| request["method"].as_str().map(str::to_owned))
+        .filter(|method| matches!(method.as_str(), "snapshot" | "write"))
+        .collect();
+    assert_eq!(
+        methods,
+        ["snapshot", "write", "snapshot"],
+        "the second capture waits for the first answer's write"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_node_accepts_every_recorded_python_pane_fingerprint() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../tests/contracts/turn_attention/cases/fingerprint.json"
+    ))?;
+    let fixture = CommandsFixture::new(false).await?;
+    fixture.known("attention-run", "terminal").await?;
+    let host = &fixture.launch.host;
+    let mut replayed = 0;
+    for case in corpus["cases"].as_array().context("fingerprint cases")? {
+        let steps = case["steps"].as_array().context("case steps")?;
+        let recorded = case["expect"]["steps"]
+            .as_array()
+            .context("recorded steps")?;
+        assert_eq!(steps.len(), recorded.len(), "{}", case["id"]);
+        for (step, expect) in steps.iter().zip(recorded) {
+            assert_eq!(step["op"], "pane_fingerprint");
+            let text = step["text"].as_str().context("pane text")?;
+            let digest = expect["result"].as_str().context("recorded digest")?;
+            host.set_pane(text);
+            let request = format!(
+                "{}-{}",
+                case["id"].as_str().context("case id")?,
+                step["label"].as_str().context("step label")?
+            );
+            ok(
+                &fixture
+                    .call(answer(&request, "terminal", "y", digest))
+                    .await,
+                &request,
+                json!({}),
+            );
+            replayed += 1;
+        }
+    }
+    assert!(
+        replayed >= 13,
+        "every recorded step replays, got {replayed}"
+    );
+    assert_eq!(count(host, "write"), replayed);
+    Ok(())
+}

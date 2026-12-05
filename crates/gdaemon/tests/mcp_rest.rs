@@ -1675,7 +1675,9 @@ fn a_native_schema_answers_natively_and_leases_only_under_enforcement() {
         let schema = ok(json!({
             "success": true,
             "name": "native_tool",
-            "inputSchema": {},
+            "inputSchema": {"type": "object", "properties": {
+                "a": {}, "class": {}, "machine_id": {}, "user_id": {},
+            }},
             "server": NATIVE,
             "description": "A REST fixture tool",
         }));

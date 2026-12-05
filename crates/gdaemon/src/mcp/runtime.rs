@@ -33,6 +33,8 @@ use tokio::task::JoinHandle;
 #[cfg(unix)]
 use uuid::Uuid;
 
+use crate::startup::diagnostics::StartupDiagnostics;
+
 use super::cancel::Registry;
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::intercept::NativeTools;
@@ -170,7 +172,8 @@ async fn start_with_epoch(
         };
     }
     let epoch = read_epoch();
-    let name = read_node_name(&epoch.active_values, node_name).await;
+    let diagnostics = ctx.extension::<StartupDiagnostics>();
+    let name = read_node_name(&epoch.active_values, node_name, diagnostics.as_deref()).await;
     let host_policy = listener_hosts(mount, &epoch.active_values, &mut || name.clone())
         .and_then(|admitted| HostPolicy::for_bind(bind_host, &admitted));
     let sessions = ctx.subscribe_backend().and_then(|backend| {
@@ -199,12 +202,23 @@ async fn start_with_epoch(
 
 /// Reads the node name once on a blocking thread while `values` expose `/mcp`, and never
 /// otherwise. A read that cannot finish admits no name, as a failed read does.
-async fn read_node_name(values: &Map<String, Value>, node_name: NodeNameRead) -> Option<String> {
+async fn read_node_name(
+    values: &Map<String, Value>,
+    node_name: NodeNameRead,
+    diagnostics: Option<&StartupDiagnostics>,
+) -> Option<String> {
     if Exposure::from_values(values).mode == ExposureMode::Off {
         return None;
     }
     match tokio::task::spawn_blocking(move || node_name()).await {
-        Ok(name) => name,
+        Ok(name) => {
+            if name.is_none()
+                && let Some(diagnostics) = diagnostics
+            {
+                diagnostics.tailscale_node_name_unavailable();
+            }
+            name
+        }
         Err(error) => {
             tracing::warn!(
                 "/mcp exposure host not admitted; Tailscale node name read failed: {error}"

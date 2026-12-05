@@ -57,6 +57,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use crate::common::fixture_args::fixture_args;
 use crate::fixture_database::migrated_database;
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION, FixedKey, auth};
 use crate::mcp_mount::CLASS_A_USER;
@@ -417,6 +418,8 @@ struct Family(Arc<Log>, bool);
 /// The synthetic configuration write a configuring fixture adds to the Native server.
 pub(crate) const CONFIG_WRITE: &str = "config_write";
 
+fixture_args!(FixtureArgs { "a", "class", "machine_id", "user_id" });
+
 impl Family {
     fn tool(
         log: &Arc<Log>,
@@ -427,7 +430,7 @@ impl Family {
         ToolDefinition::new(
             name,
             "A REST fixture tool",
-            move |context: ToolContext, arguments: Value| {
+            move |context: ToolContext, FixtureArgs(arguments)| {
                 log.note(format!("native {name}"));
                 log.handed.lock().expect("the handed log").push((
                     context.session_id.clone(),

@@ -31,6 +31,7 @@ mod generation;
 mod marker;
 mod notices;
 mod phase_order;
+mod pid_exit;
 mod pre_ready;
 mod retire;
 mod serve_end;

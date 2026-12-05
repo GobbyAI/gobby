@@ -75,6 +75,7 @@ A node produces these.
 | `not_found` | `"none"` |
 | `cancelled` | `"none"` |
 | `command_failed` | `"none"` or `"partial"` |
+| `prompt_changed` | `"none"` |
 | `no_project_root` | `"none"` |
 | `outside` | `"none"` |
 
@@ -222,8 +223,20 @@ Result: `{"stopped":true}` or `{"stopped":false}`; `stopped` is a boolean.
 
 ### `terminal.write`
 
-Payload: `{terminal_id, kind, data, submit}`. `kind` is `"text"`, `"key"`,
-`"input"`, or `"paste"`. `data` is a string. `submit` is a boolean.
+Payload: `{terminal_id, kind, data, submit, attention_id?, fingerprint?}`.
+`kind` is `"text"`, `"key"`, `"input"`, or `"paste"`. `data` is a string.
+`submit` is a boolean.
+
+A remote attention answer adds `attention_id` and `fingerprint`, both or
+neither. `attention_id` is a nonempty string. `fingerprint` is the prompt's
+lowercase 64-hex pane fingerprint (`PromptDetector.pane_fingerprint`). Only one
+of the two, or a malformed value, is `invalid_payload` before any host call.
+With both, the node captures the pane's last 15 lines and fingerprints them
+inside the run's write turn. A different fingerprint answers `prompt_changed`
+with `stage` `"none"` and writes nothing. A failed capture answers
+`command_failed` with `stage` `"none"`. The fields are additive inside version
+5. A node that predates them refuses such a frame as `invalid_payload`
+(unknown fields), so a guarded answer never lands unchecked.
 
 Result: `{}`. A failure after the write may have reached the pane uses
 `command_failed` with `stage` `"partial"`.

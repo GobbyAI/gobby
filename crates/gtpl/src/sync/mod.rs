@@ -1,0 +1,18 @@
+//! Bundled definition publishers.
+
+pub mod agents;
+pub mod detection;
+mod detection_schema;
+mod detection_toml;
+mod pipeline_store;
+pub mod pipelines;
+pub mod prompts;
+pub(crate) mod python_value;
+pub(crate) mod revisions;
+mod rule_store;
+mod rule_sweep;
+pub mod rules;
+mod variable_store;
+pub mod variables;
+
+pub(crate) const BUNDLED_TAG: &str = "gobby";

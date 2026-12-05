@@ -40,7 +40,7 @@ const MANAGED_WAIT: Duration = Duration::from_secs(5);
 /// The op's own budget, inside [`MANAGED_WAIT`].
 const MANAGED_BUDGET_MS: u64 = 4500;
 /// The protected-runs read, its body included.
-const RUNS_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const RUNS_WAIT: Duration = Duration::from_secs(5);
 const RUNS_LIMIT: usize = 1024 * 1024;
 /// The Rust wait for the start proof's begin and for each poll, which both return at once.
 const PROOF_CALL: Duration = Duration::from_secs(1);

@@ -735,9 +735,7 @@ pub(super) async fn invoke(
     mut arguments: Value,
     metrics_pool: Option<&Pool>,
 ) -> Invoked {
-    if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments)
-        && argument_check::applies(registered.input_schema())
-    {
+    if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments) {
         let schema = registered.input_schema();
         argument_check::inject(
             map,

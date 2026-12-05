@@ -677,7 +677,10 @@ fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
             schema,
             (
                 gmcp_reply(&json!({"success": true, "tool": {
-                    "name": "native_tool", "description": NATIVE_BRIEF, "inputSchema": {},
+                    "name": "native_tool", "description": NATIVE_BRIEF,
+                    "inputSchema": {"type": "object", "properties": {
+                        "a": {}, "class": {}, "machine_id": {}, "user_id": {},
+                    }},
                 }})),
                 vec!["POST /api/mcp/tools/schema".to_owned()]
             )

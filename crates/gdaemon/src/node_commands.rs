@@ -375,6 +375,11 @@ pub struct WritePayload {
     pub kind: WriteKind,
     pub data: String,
     pub submit: bool,
+    /// The attention prompt a remote answer names; sent with `fingerprint` or not at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 use super::*;
+use crate::periodic::registry::NativeIterationFuture;
 
 const GENERATION: u64 = 7;
 const MS: Duration = Duration::from_millis(1);
@@ -952,6 +953,135 @@ async fn agent_monitor_reclassify_failure_still_runs_the_monitor_pass() {
     );
 }
 
+/// The agent monitor's own table, due at once and gated on no recovery slot.
+fn agent_monitor() -> GroupSpec {
+    let mut monitor = steps::groups()
+        .into_iter()
+        .find(|spec| spec.group == "agent-monitor")
+        .expect("the table has the agent-monitor group");
+    monitor.slots.clear();
+    monitor.cadence.first_run = Duration::ZERO;
+    monitor
+}
+
+/// The agent monitor's Python segments as they started: each one's number and skipped scopes.
+fn monitor_starts(worker: &FakeWorker) -> Vec<(Option<u32>, Vec<String>)> {
+    worker
+        .starts("agent-monitor")
+        .into_iter()
+        .map(|frame| (frame.segment, frame.skip_scopes))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn rotation_sweep_error_reports_ok_and_later_steps_run() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    // Python's callback logs a failed sweep and goes on (runner_lifecycle_reconcile.py:40-50).
+    const RECLASSIFY: &str = "reconciliation-pending-reclassify";
+    let home = tempfile::tempdir().expect("a temporary home");
+    // No machine id and nothing listening: the sweep cannot complete.
+    let rotation = runtime_rotation::step(&natives::NativeContext {
+        database_url: "postgresql://rotation-test@127.0.0.1:1/rotation_test",
+        home: home.path(),
+        fence: None,
+    })
+    .expect("the rotation step builds");
+    let reclassify = ProbeNative::new(RECLASSIFY, SECOND);
+    let registry = Arc::new(Registry::new(vec![agent_monitor()]));
+    assert_eq!(
+        registry.bind_native(runtime_rotation::ROTATION_STEP, rotation),
+        Ok(()),
+        "the table has a native rotation segment"
+    );
+    let _ = registry.bind_native(RECLASSIFY, Arc::new(reclassify.clone()));
+    let worker = FakeWorker::scheduling(&[(
+        "agent-monitor",
+        0,
+        &[
+            "native:credential-rotation",
+            "native:reconciliation-pending-reclassify",
+            "python",
+        ],
+    )]);
+    worker.script(
+        "agent-monitor",
+        2,
+        SegScript {
+            next_delay: 30 * SECOND,
+            ..SegScript::default()
+        },
+    );
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(20 * SECOND).await;
+
+    assert_eq!(reclassify.run_count(), 1, "the next native step ran");
+    assert_eq!(
+        monitor_starts(&worker),
+        [(Some(2), Vec::new())],
+        "the monitor pass starts and skips no scope"
+    );
+    assert_eq!(
+        last_result(&registry, "agent-monitor").map(|result| (result.ok, result.error)),
+        Some((true, None)),
+        "a failed sweep is not a failed iteration"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unbound_native_segment_runs_python_step() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    const RECLASSIFY: &str = "reconciliation-pending-reclassify";
+    let monitor = agent_monitor();
+    assert!(
+        monitor
+            .native_error_rule(runtime_rotation::ROTATION_STEP)
+            .is_some(),
+        "the table has a native rotation segment"
+    );
+    let reclassify = ProbeNative::new(RECLASSIFY, SECOND);
+    let registry = Arc::new(Registry::new(vec![monitor]));
+    let _ = registry.bind_native(RECLASSIFY, Arc::new(reclassify.clone()));
+    // The worker gives only bound natives their own segment (worker/periodic/schedule.py:77).
+    let worker = FakeWorker::scheduling(&[(
+        "agent-monitor",
+        0,
+        &[
+            "python",
+            "native:reconciliation-pending-reclassify",
+            "python",
+        ],
+    )]);
+    worker.script(
+        "agent-monitor",
+        2,
+        SegScript {
+            next_delay: 30 * SECOND,
+            ..SegScript::default()
+        },
+    );
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(20 * SECOND).await;
+
+    let told: BTreeSet<String> = worker
+        .frames()
+        .into_iter()
+        .flat_map(|frame| frame.bound_natives)
+        .collect();
+    assert_eq!(
+        told,
+        BTreeSet::from([RECLASSIFY.to_owned()]),
+        "the worker is not told of a native rotation, so it keeps the step"
+    );
+    assert_eq!(
+        monitor_starts(&worker),
+        [(Some(0), Vec::new()), (Some(2), Vec::new())],
+        "the rotation runs in the worker's first segment"
+    );
+    assert_eq!(reclassify.run_count(), 1, "the bound native still runs");
+}
+
 #[tokio::test(start_paused = true)]
 async fn iteration_timeout_spans_a_native_segment_and_skips_the_rest() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
@@ -1209,6 +1339,103 @@ async fn command_loop_keeps_native_cadence_while_admission_waits() {
         worker.starts("alpha").is_empty(),
         "no op group starts while admission waits"
     );
+}
+
+struct VariableCadence(ProbeNative);
+
+impl NativeStep for VariableCadence {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        self.0.run(stop)
+    }
+
+    fn run_iteration(
+        &self,
+        stop: NativeStop,
+        _worker: Option<&dyn WorkerPort>,
+    ) -> NativeIterationFuture {
+        let delay = (self.0.run_count() == 0).then_some(3 * SECOND);
+        let run = self.run(stop);
+        Box::pin(async move { (run.await, delay) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_delay_from_one_iteration_expires_at_the_next_finish() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let ticker = ProbeNative::new("variable-step", SECOND);
+    let registry = Arc::new(Registry::new(vec![native_group(
+        "variable",
+        "variable-step",
+        10 * SECOND,
+    )]));
+    registry
+        .bind_native("variable-step", Arc::new(VariableCadence(ticker.clone())))
+        .expect("bind the native step");
+    let origin = Instant::now();
+    let handle = driver(&registry);
+    sleep(17 * SECOND).await;
+
+    let starts: Vec<_> = ticker.began().iter().map(|at| *at - origin).collect();
+    assert_eq!(starts, [Duration::ZERO, 4 * SECOND, 15 * SECOND]);
+    handle.drain().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_gates_both_native_groups_and_the_lease_retains_their_timers() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    use gobby_core::recovery_step::RecoverySlot;
+
+    let tick = ProbeNative::new("gated-tick", Duration::ZERO);
+    let cleanup = ProbeNative::new("gated-cleanup", Duration::ZERO);
+    let mut groups = vec![
+        native_group("tick", "gated-tick", 10 * SECOND),
+        native_group("cleanup", "gated-cleanup", 10 * SECOND),
+    ];
+    for spec in &mut groups {
+        spec.slots = vec![RecoverySlot::CronScheduler];
+    }
+    let registry = Arc::new(Registry::new(groups));
+    registry
+        .bind_native("gated-tick", Arc::new(tick.clone()))
+        .expect("bind tick");
+    registry
+        .bind_native("gated-cleanup", Arc::new(cleanup.clone()))
+        .expect("bind cleanup");
+    let handle = driver(&registry);
+    let worker = FakeWorker::sealed();
+    attach(&handle, GENERATION, &worker);
+    sleep(SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (0, 0));
+
+    let attach_after_recovery = |generation, held| {
+        handle.attach(Attachment {
+            generation,
+            port: Arc::new(worker.clone()),
+            succeeded: BTreeSet::from([RecoverySlot::CronScheduler]),
+            held,
+        })
+    };
+    let held_run = "held cron run".to_owned();
+    attach_after_recovery(
+        GENERATION + 1,
+        BTreeMap::from([(RecoverySlot::CronScheduler, vec![held_run.clone()])]),
+    );
+    sleep(SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (1, 1));
+
+    handle.detach(GENERATION + 1);
+    attach_after_recovery(GENERATION + 2, BTreeMap::new());
+    sleep(SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (1, 1));
+    let statuses = registry.statuses();
+    for group in ["tick", "cleanup"] {
+        let status = statuses.group(group).expect("native group status");
+        assert!(status.enabled);
+        assert_eq!(status.held, [held_run.as_str()]);
+    }
+    sleep(9 * SECOND).await;
+    assert_eq!((tick.run_count(), cleanup.run_count()), (2, 2));
+    handle.drain().await;
 }
 
 #[tokio::test(start_paused = true)]
