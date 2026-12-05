@@ -11,7 +11,6 @@ use crate::family_start::{self, Disposition, PrepareInputs, ProcessFamilies, dis
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::StartForm;
 use anyhow::Context;
-use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::SchemaRunner;
 
 use crate::startup::hub::{
@@ -70,8 +69,8 @@ impl HubStep for PgHubStep {
     }
 
     async fn verify(&self) -> HubOutcome<(), HubRefusal> {
-        let url = self.connector.database_url().to_owned();
-        match tokio::task::spawn_blocking(move || verify_schema(&url)).await {
+        let connector = Arc::clone(&self.connector);
+        match tokio::task::spawn_blocking(move || verify_schema(&connector)).await {
             Ok(Ok(())) => HubOutcome::Ready(()),
             Ok(Err(error)) => match error.downcast::<VerifyRefusal>() {
                 Ok(refusal) => HubOutcome::Refused(HubRefusal::Verify(refusal)),
@@ -87,8 +86,8 @@ const VERIFY_APPLICATION: &str = "gobby-gdaemon-verify";
 
 /// Proves the hub's schema identity on one session of its own and changes nothing; an
 /// uninitialised hub is a refusal like any other mismatch.
-fn verify_schema(url: &str) -> anyhow::Result<()> {
-    let mut client = connect_readwrite_without_grant(url)?;
+fn verify_schema(connector: &PgHubConnector) -> anyhow::Result<()> {
+    let mut client = connector.connect()?;
     client.execute(
         "SELECT set_config('application_name', $1, false)",
         &[&VERIFY_APPLICATION],
