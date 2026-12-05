@@ -375,14 +375,19 @@ async fn wire<T>(result: Result<T, Refusal>) -> Wire<T> {
     }
 }
 
+/// A row a lookup resolves: the object and its project, `None` for a global row.
+type Row = (&'static str, Option<String>);
+
 async fn get_answer(
     parts: &Parts,
     calls: &AtomicUsize,
     resolved: Result<Option<(&'static str, &'static str)>, &'static str>,
 ) -> Wire<&'static str> {
-    let lookup = || -> Ready<Result<Option<(&'static str, String)>, &'static str>> {
+    let lookup = || -> Ready<Result<Option<Row>, &'static str>> {
         calls.fetch_add(1, Ordering::SeqCst);
-        ready(resolved.map(|found| found.map(|(object, project)| (object, project.to_owned()))))
+        ready(
+            resolved.map(|found| found.map(|(object, project)| (object, Some(project.to_owned())))),
+        )
     };
     wire(scoped_get(parts, lookup).await.map(Scoped::into_inner)).await
 }
@@ -399,12 +404,12 @@ async fn list_answer(
     calls: &AtomicUsize,
     asked: &Mutex<Vec<ListScope>>,
 ) -> Wire<Vec<&'static str>> {
-    let lookup = |scope: ListScope| -> Ready<Result<Vec<(&'static str, String)>, &'static str>> {
+    let lookup = |scope: ListScope| -> Ready<Result<Vec<Row>, &'static str>> {
         calls.fetch_add(1, Ordering::SeqCst);
         asked.lock().expect("asked scopes").push(scope);
         ready(Ok(MIXED_ROWS
             .iter()
-            .map(|(object, project)| (*object, (*project).to_owned()))
+            .map(|(object, project)| (*object, Some((*project).to_owned())))
             .collect()))
     };
     let rows = scoped_list(parts, lookup).await;

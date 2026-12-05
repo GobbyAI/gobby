@@ -264,7 +264,8 @@ pub enum ListScope {
     Project(String),
 }
 
-/// The object `lookup` resolves, with the project it belongs to, admitted for the caller
+/// The object `lookup` resolves, with the project it belongs to (`None` for a global
+/// object), admitted for the caller
 /// of `parts`. A caller that was not admitted is refused before `lookup` runs. A confined
 /// caller is served the object only when it belongs to the caller's project: an object of
 /// another project, an unresolved object and a failed lookup all read as missing, so the
@@ -273,33 +274,33 @@ pub enum ListScope {
 pub async fn scoped_get<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Scoped<T>, Refusal>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Option<(T, String)>, E>>,
+    Fut: Future<Output = Result<Option<(T, Option<String>)>, E>>,
 {
     let confined = guarded(parts)?;
     match (lookup().await, confined) {
-        (Ok(Some((object, project))), Some(claim)) if project == claim => Ok(Scoped(object)),
+        (Ok(Some((object, Some(project)))), Some(claim)) if project == claim => Ok(Scoped(object)),
         (Ok(Some((object, _))), None) => Ok(Scoped(object)),
         (Err(_), None) => Err(lookup_failed()),
         _ => Err(Refusal::not_found()),
     }
 }
 
-/// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to,
-/// filtered for the caller of `parts`. A caller that was not admitted is refused before
+/// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to
+/// (`None` for a global row), filtered for the caller of `parts`. A caller that was not admitted is refused before
 /// `lookup` runs. A confined caller's lookup is asked for the caller's project and every
 /// row of another project is dropped; every other caller's lookup is asked for every
 /// project and its rows are served as returned. A failed lookup reads as a 500.
 pub async fn scoped_list<T, F, Fut, E>(parts: &Parts, lookup: F) -> Result<Vec<Scoped<T>>, Refusal>
 where
     F: FnOnce(ListScope) -> Fut,
-    Fut: Future<Output = Result<Vec<(T, String)>, E>>,
+    Fut: Future<Output = Result<Vec<(T, Option<String>)>, E>>,
 {
     let confined = guarded(parts)?;
     let scope = confined.map_or(ListScope::All, |claim| ListScope::Project(claim.to_owned()));
     let rows = lookup(scope).await.map_err(|_| lookup_failed())?;
     Ok(rows
         .into_iter()
-        .filter(|(_, project)| confined.is_none_or(|claim| project == claim))
+        .filter(|(_, project)| confined.is_none_or(|claim| project.as_deref() == Some(claim)))
         .map(|(object, _)| Scoped(object))
         .collect())
 }

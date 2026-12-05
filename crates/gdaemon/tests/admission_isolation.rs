@@ -115,10 +115,10 @@ impl KeyResolver for AnyKey {
 }
 
 /// The objects the scoped routes address, each with the project it belongs to.
-fn stored_object(id: &str) -> Option<(String, String)> {
+fn stored_object(id: &str) -> Option<(String, Option<String>)> {
     match id {
-        "obj-a" => Some(("obj-a".into(), PROJECT.into())),
-        "obj-b" => Some(("obj-b".into(), "other-project".into())),
+        "obj-a" => Some(("obj-a".into(), Some(PROJECT.into()))),
+        "obj-b" => Some(("obj-b".into(), Some("other-project".into()))),
         _ => None,
     }
 }
