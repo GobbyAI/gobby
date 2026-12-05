@@ -163,17 +163,28 @@ impl Capability {
     }
 }
 
-/// Another session's identity headers, as a caller could send them.
+/// Another session's identity headers, as a caller could send them: every managed identity
+/// header, each conflicting with the capability's claims.
 fn foreign_identity() -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-gobby-caller-project-id",
-        HeaderValue::from_static("52800000-0000-4000-8000-0000000000fe"),
-    );
-    headers.insert(
-        "x-gobby-session-id",
-        HeaderValue::from_static(OTHER_SESSION),
-    );
+    for (name, value) in [
+        (
+            "x-gobby-caller-project-id",
+            "52800000-0000-4000-8000-0000000000fe",
+        ),
+        ("x-gobby-project-id", "52800000-0000-4000-8000-0000000000fd"),
+        ("x-gobby-session-id", OTHER_SESSION),
+        (
+            "x-gobby-agent-run-id",
+            "52800000-0000-4000-8000-0000000000fc",
+        ),
+        (
+            "x-gobby-managed-execution-id",
+            "52800000-0000-4000-8000-0000000000fb",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
     headers
 }
 
