@@ -1,6 +1,12 @@
 pub mod agy;
+mod claude;
+mod claude_records;
+mod codex;
+mod codex_file_changes;
 pub mod codex_items;
 pub mod droid;
+mod grok;
 pub mod parser;
 pub mod protocol;
+mod protocol_text;
 pub mod tool_activity;

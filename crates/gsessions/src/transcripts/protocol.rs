@@ -1,9 +1,9 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::execution_chain::chain::CodexNestedExecOutcome;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct TokenUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -11,7 +11,7 @@ pub struct TokenUsage {
     pub cache_read_tokens: i64,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct ParsedMessage {
     pub index: usize,
     pub role: String,
@@ -34,7 +34,7 @@ pub struct ParsedMessage {
     pub context_epoch_reset: bool,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct ParsedToolEvent {
     pub phase: String,
     pub call_id: Option<String>,
@@ -55,7 +55,7 @@ pub enum TranscriptRecord {
     ToolEvent(ParsedToolEvent),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct ParseEvent {
     pub byte_offset: Option<u64>,
     pub raw_line_no: usize,

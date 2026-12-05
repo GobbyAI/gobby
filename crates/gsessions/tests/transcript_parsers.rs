@@ -203,6 +203,12 @@ fn provider_usage() {
         ),
         (CliFormat::Claude, claude, (34, 2086, 3477, 336650), None),
     ] {
+        // Python's expanded parser attaches the same usage to both Claude blocks.
+        let expected_count = if matches!(format, CliFormat::Claude) {
+            2
+        } else {
+            1
+        };
         let records = parser(format, None).parse_lines(&json_lines(&[record]), 0);
         let usage: Vec<_> = records
             .iter()
@@ -213,21 +219,23 @@ fn provider_usage() {
                 message.usage.as_ref().map(|usage| (message, usage))
             })
             .collect();
-        assert_eq!(usage.len(), 1);
-        let (message, usage) = usage[0];
-        assert_eq!(
-            (
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_creation_tokens,
-                usage.cache_read_tokens
-            ),
-            (input, output, creation, read),
-        );
-        if let Some(content_type) = content_type {
-            assert_eq!(message.content_type, content_type);
-        } else {
-            assert_eq!(message.context_used_tokens, None);
+        assert_eq!(usage.len(), expected_count);
+        for (message, usage) in usage {
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_creation_tokens,
+                    usage.cache_read_tokens
+                ),
+                (input, output, creation, read),
+            );
+            if let Some(content_type) = content_type {
+                assert_eq!(message.content_type, content_type);
+            } else {
+                assert_eq!(message.message_id.as_deref(), Some("msg_011CfRn9"));
+                assert_eq!(message.context_used_tokens, None);
+            }
         }
     }
 }

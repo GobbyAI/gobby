@@ -2700,6 +2700,7 @@ dependencies = [
  "gobby-tasks",
  "gobby-test-support",
  "libc",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
