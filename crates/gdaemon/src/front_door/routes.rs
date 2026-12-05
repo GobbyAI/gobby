@@ -249,11 +249,11 @@ impl RouteTable {
                         && claim.matches(&Method::OPTIONS, path, upgrade)
                         && family.claim_enabled(state)
                 })
-                .is_some();
+                .is_some_and(|(family, _)| family.claim_preflight(state, None, path));
         };
         claims::PHASES.into_iter().any(|(gate, credential)| {
             self.claimant(state, method, path, upgrade, gate, credential)
-                .is_some()
+                .is_some_and(|(family, _)| family.claim_preflight(state, Some(method), path))
         }) || self.lookup(path).is_some_and(|entry| {
             entry.backend != RouteBackend::Proxy && entry.family.preflight_owned(method, path)
         })

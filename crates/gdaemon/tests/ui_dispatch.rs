@@ -27,11 +27,39 @@ mod preflight {
     const OWNED: &str = "/fixture-ui/owned";
     const UNPARSEABLE: &str = "GET POST";
 
-    struct CatchAll;
+    const CATCH_ALL_CLAIM: RouteClaim = RouteClaim {
+        method: None,
+        path: PathMatch::Any,
+        gate: Gate::BeforeRefusal,
+        credential: Credential::Unchecked,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    };
 
-    impl RouteFamily<FrontDoorState> for CatchAll {
+    static CATCH_ALL: Candidate = Candidate {
+        name: "preflight-fixture",
+        claims: &[CATCH_ALL_CLAIM],
+        owned: Some(OWNED),
+    };
+
+    static SPECIFIC: Candidate = Candidate {
+        name: "specific-preflight-fixture",
+        claims: &[RouteClaim {
+            path: PathMatch::Exact(OWNED),
+            ..CATCH_ALL_CLAIM
+        }],
+        owned: None,
+    };
+
+    struct Candidate {
+        name: &'static str,
+        claims: &'static [RouteClaim],
+        owned: Option<&'static str>,
+    }
+
+    impl RouteFamily<FrontDoorState> for Candidate {
         fn name(&self) -> &'static str {
-            "preflight-fixture"
+            self.name
         }
 
         fn prefixes(&self) -> &'static [&'static str] {
@@ -43,14 +71,7 @@ mod preflight {
         }
 
         fn route_claims(&self) -> &'static [RouteClaim] {
-            &[RouteClaim {
-                method: None,
-                path: PathMatch::Any,
-                gate: Gate::BeforeRefusal,
-                credential: Credential::Unchecked,
-                peer: PeerRule::Any,
-                kind: Kind::Any,
-            }]
+            self.claims
         }
 
         fn claim_preflight(
@@ -59,12 +80,12 @@ mod preflight {
             _method: Option<&Method>,
             path: &str,
         ) -> bool {
-            path == OWNED
+            self.owned == Some(path)
         }
     }
 
     async fn answer(
-        family: &'static dyn RouteFamily<FrontDoorState>,
+        families: &[&'static dyn RouteFamily<FrontDoorState>],
         form: StartForm,
         path: &str,
         requested_method: &str,
@@ -76,8 +97,11 @@ mod preflight {
         );
         let mut state = FrontDoorState::new(backend, BackendState::Down, auth);
         state.client = proxy::client_for(form);
-        let routes = BTreeMap::from([(family.name().into(), RouteBackend::Native)]);
-        let table = RouteTable::new(&[family], &routes, &state);
+        let routes: BTreeMap<_, _> = families
+            .iter()
+            .map(|family| (family.name().into(), RouteBackend::Native))
+            .collect();
+        let table = RouteTable::new(families, &routes, &state);
         let door = FrontDoor::new(state, table);
         let request = Request::builder()
             .method(Method::OPTIONS)
@@ -101,7 +125,7 @@ mod preflight {
     #[tokio::test]
     async fn declined_path_preflight_reaches_python() {
         assert_eq!(
-            answer(&CatchAll, StartForm::Worker, DECLINED, "GET").await,
+            answer(&[&CATCH_ALL], StartForm::Worker, DECLINED, "GET").await,
             (StatusCode::OK, "recorded".into(), 1),
         );
     }
@@ -109,19 +133,28 @@ mod preflight {
     #[tokio::test]
     async fn none_method_any_row_consults_family() {
         assert_eq!(
-            answer(&CatchAll, StartForm::Worker, DECLINED, UNPARSEABLE).await,
+            answer(&[&CATCH_ALL], StartForm::Worker, DECLINED, UNPARSEABLE).await,
             (StatusCode::OK, "recorded".into(), 1),
         );
         assert_eq!(
-            answer(&CatchAll, StartForm::Worker, OWNED, UNPARSEABLE).await,
+            answer(&[&CATCH_ALL], StartForm::Worker, OWNED, UNPARSEABLE).await,
             (StatusCode::BAD_REQUEST, "Disallowed CORS method".into(), 0),
         );
     }
 
     #[tokio::test]
+    async fn a_declining_winner_does_not_promote_a_less_specific_claim() {
+        let families: [&'static dyn RouteFamily<FrontDoorState>; 2] = [&CATCH_ALL, &SPECIFIC];
+        let parsed = answer(&families, StartForm::Worker, OWNED, "GET").await;
+        let unparseable = answer(&families, StartForm::Worker, OWNED, UNPARSEABLE).await;
+        let forwarded = (StatusCode::OK, "recorded".to_owned(), 1);
+        assert_eq!([parsed, unparseable], [forwarded.clone(), forwarded]);
+    }
+
+    #[tokio::test]
     async fn existing_family_preflight_unchanged() {
         assert_eq!(
-            answer(&AUTH, StartForm::Worker, "/api/auth/status", "GET").await,
+            answer(&[&AUTH], StartForm::Worker, "/api/auth/status", "GET").await,
             (StatusCode::OK, "OK".into(), 0),
         );
     }
@@ -129,11 +162,11 @@ mod preflight {
     #[tokio::test]
     async fn no_worker_answers_declined_plain_preflights() {
         assert_eq!(
-            answer(&CatchAll, StartForm::NoWorker, DECLINED, "GET").await,
+            answer(&[&CATCH_ALL], StartForm::NoWorker, DECLINED, "GET").await,
             (StatusCode::OK, "OK".into(), 0),
         );
         assert_eq!(
-            answer(&CatchAll, StartForm::NoWorker, DECLINED, UNPARSEABLE).await,
+            answer(&[&CATCH_ALL], StartForm::NoWorker, DECLINED, UNPARSEABLE).await,
             (StatusCode::BAD_REQUEST, "Disallowed CORS method".into(), 0),
         );
     }
