@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::database_concurrency::pool_budget::PoolBudget;
-use gobby_core::family::lifecycle::{ActivationEntry, StartFailure, start_families};
+use gobby_core::family::lifecycle::{ActivationEntry, PublicRefusal, StartFailure, start_families};
 use gobby_core::family::{
     BackendStatus, ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices, Extensions,
     FamilyContext, FramePublisher, LeaseState, StartupRecorder, config_channel,
@@ -74,6 +74,7 @@ pub fn fold_outcome(outcome: Option<PoolOutcome>) -> Result<PoolState, StartFail
             family: DATABASE_POOL,
             message,
             relaunch_could_clear: false,
+            public_reason: None,
         }),
     }
 }
@@ -302,16 +303,17 @@ pub enum Disposition {
     Exit,
 }
 
-/// The disposition of a start failure: one no relaunch clears refuses, with the failing
-/// family's name as the reason, and any other exits.
+/// The disposition of a start failure: one no relaunch clears refuses, with its public reason
+/// or else the failing family's name, and any other exits.
 pub fn disposition(failure: &StartFailure) -> Disposition {
     if failure.relaunch_could_clear {
-        Disposition::Exit
-    } else {
-        Disposition::Refuse {
-            reason: failure.family.to_owned(),
-        }
+        return Disposition::Exit;
     }
+    let reason = match &failure.public_reason {
+        Some(PublicRefusal(reason)) => reason.clone(),
+        None => failure.family.to_owned(),
+    };
+    Disposition::Refuse { reason }
 }
 
 #[cfg(test)]

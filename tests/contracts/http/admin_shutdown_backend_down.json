@@ -27,5 +27,16 @@
   },
   "mask": [
     "/response/body/backend/target"
-  ]
+  ],
+  "waiver": "admin-lifecycle.shutdown.worker-down-keyless",
+  "native_response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  }
 }

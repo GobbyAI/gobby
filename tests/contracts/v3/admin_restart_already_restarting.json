@@ -38,5 +38,16 @@
     }
   ],
   "normalizers": {},
-  "mask": []
+  "mask": [],
+  "waiver": "admin-lifecycle.restart.already-restarting",
+  "native_response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "shutdown_in_progress",
+      "error": "Daemon is shutting down"
+    }
+  }
 }
