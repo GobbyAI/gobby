@@ -151,7 +151,12 @@ impl EffectAuthority {
             Caller::BreakGlass | Caller::BrowserConfined(_) => {
                 return Err(AuthorityError::NoOutboundForm);
             }
-            Caller::Internal { .. } | Caller::DaemonOwned { .. } => {
+            // A renewal bearer and a runtime grant are admitted only on the runtime handshake
+            // and the grant routes, and carry no MCP authority.
+            Caller::Internal { .. }
+            | Caller::DaemonOwned { .. }
+            | Caller::AgentRenewal(_)
+            | Caller::RuntimeGrant(_) => {
                 return Err(AuthorityError::Missing);
             }
             _ if !verified => return Err(AuthorityError::Missing),
@@ -265,6 +270,8 @@ impl DaemonOwnedAuthority {
             | Caller::Browser { .. }
             | Caller::BrowserConfined(_)
             | Caller::Agent(_)
+            | Caller::AgentRenewal(_)
+            | Caller::RuntimeGrant(_)
             | Caller::Internal { .. } => None,
         }
     }
@@ -302,6 +309,8 @@ pub fn bound_session(caller: &Caller) -> Option<&str> {
     match caller {
         Caller::Agent(claims) => Some(claims.session_id.as_str()),
         Caller::ApiKey { .. }
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_)
         | Caller::BreakGlass
         | Caller::Browser { .. }
         | Caller::BrowserConfined(_)
@@ -318,6 +327,8 @@ pub fn verified_user_id(caller: &Caller) -> Option<&str> {
         Caller::BrowserConfined(confinement) => Some(confinement.user_id.as_str()),
         Caller::BreakGlass
         | Caller::Agent(_)
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_)
         | Caller::Internal { .. }
         | Caller::DaemonOwned { .. } => None,
     }
