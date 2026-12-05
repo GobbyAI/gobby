@@ -27,7 +27,7 @@ pub(super) enum Input {
 pub(super) async fn serve(context: &FamilyContext, query: Option<&str>, input: Input) -> Response {
     match read(context, query.unwrap_or_default(), input).await {
         Ok(body) => Json(body).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
@@ -35,7 +35,7 @@ async fn read(
     context: &FamilyContext,
     query: &str,
     input: Input,
-) -> Result<GraphPayload, Response> {
+) -> Result<GraphPayload, Box<Response>> {
     if matches!(&input, Input::Neighbors(id) if id.contains('/')) {
         return Err(detail(StatusCode::NOT_FOUND, "Not Found"));
     }
@@ -61,7 +61,7 @@ async fn read(
 pub(super) async fn graph_state(
     context: &FamilyContext,
     unavailable_message: &str,
-) -> Result<(Arc<Pool>, ActiveState), Response> {
+) -> Result<(Arc<Pool>, ActiveState), Box<Response>> {
     let unavailable = || detail(StatusCode::SERVICE_UNAVAILABLE, unavailable_message);
     let pool = context.serve_pool().ok_or_else(unavailable)?;
     let active = config::active_state(&pool, &deployment_token(context.home()))
@@ -79,7 +79,7 @@ pub(super) async fn graph_project(
     pool: &Pool,
     active: &ActiveState,
     project_id: Option<&str>,
-) -> Result<(HubScope, NodeScope), Response> {
+) -> Result<(HubScope, NodeScope), Box<Response>> {
     let project_id = project_id
         .filter(|id| !id.is_empty())
         .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "project_id is required"))?;
@@ -142,7 +142,7 @@ pub(super) async fn falkor_config(
     context: &FamilyContext,
     pool: Arc<Pool>,
     active: &ActiveState,
-) -> Result<Option<FalkorConfig>, Response> {
+) -> Result<Option<FalkorConfig>, Box<Response>> {
     const HOST: &str = "databases.falkordb.host";
     const PORT: &str = "databases.falkordb.port";
     const PASSWORD: &str = "databases.falkordb.password";
@@ -190,7 +190,7 @@ struct GraphArgs {
 }
 
 impl GraphArgs {
-    fn parse(query: &str, input: &Input) -> Result<Self, Response> {
+    fn parse(query: &str, input: &Input) -> Result<Self, Box<Response>> {
         let mut fields: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let mut errors = Vec::new();
         let depth = if matches!(input, Input::BlastRadius) {
@@ -219,7 +219,8 @@ impl GraphArgs {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"detail": errors})),
             )
-                .into_response());
+                .into_response()
+                .into());
         }
         let mut field = |key| {
             fields
@@ -236,7 +237,7 @@ impl GraphArgs {
         })
     }
 
-    fn validate(&self, input: &Input) -> Result<(), Response> {
+    fn validate(&self, input: &Input) -> Result<(), Box<Response>> {
         match input {
             Input::File(path) => validate_value("file_path", path),
             Input::Neighbors(id) => validate_value("symbol_id", id),
@@ -253,7 +254,7 @@ impl GraphArgs {
         }
     }
 
-    fn view<'a>(&'a self, input: &'a Input) -> Result<GraphView<'a>, Response> {
+    fn view<'a>(&'a self, input: &'a Input) -> Result<GraphView<'a>, Box<Response>> {
         let limit = || self.limit.ok_or_else(|| graph_failure("graph limit"));
         Ok(match input {
             Input::Overview => GraphView::Overview { limit: limit()? },
@@ -295,7 +296,7 @@ fn integer(
     }
 }
 
-pub(super) fn validate_value(name: &str, value: &str) -> Result<(), Response> {
+pub(super) fn validate_value(name: &str, value: &str) -> Result<(), Box<Response>> {
     let drive_root = matches!(value.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
     let unc_share = value.strip_prefix("\\\\").is_some_and(|rest| {
         let mut parts = rest.split(['/', '\\']);

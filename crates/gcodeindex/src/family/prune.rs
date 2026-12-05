@@ -25,11 +25,14 @@ const QDRANT_API_KEY: &str = "databases.qdrant.api_key";
 pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response {
     match run(context, request).await {
         Ok(outcome) => Json(outcome).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
-async fn run(context: &FamilyContext, request: Request) -> Result<GlobalPruneOutcome, Response> {
+async fn run(
+    context: &FamilyContext,
+    request: Request,
+) -> Result<GlobalPruneOutcome, Box<Response>> {
     let input = PruneRequest::parse(request_body(request).await?)?;
     let pool = context.serve_pool().ok_or_else(unavailable)?;
     let active = gobby_runtime::config::active_state(&pool, &deployment_token(context.home()))
@@ -138,7 +141,7 @@ async fn stored_qdrant_key(context: &FamilyContext, revision: i64) -> Option<Str
         .filter(|key| !key.is_empty())
 }
 
-fn configured_retention(values: &Map<String, Value>) -> Result<u32, Response> {
+fn configured_retention(values: &Map<String, Value>) -> Result<u32, Box<Response>> {
     match values.get(RETENTION_KEY) {
         None => Ok(DEFAULT_RETENTION_DAYS),
         Some(value) => value
@@ -157,7 +160,7 @@ struct PruneRequest {
 }
 
 impl PruneRequest {
-    fn parse(body: Value) -> Result<Self, Response> {
+    fn parse(body: Value) -> Result<Self, Box<Response>> {
         if body.is_null() {
             return Ok(Self::default());
         }
@@ -282,14 +285,14 @@ fn retention_error(kind: &str, message: &str, input: &Value) -> Value {
     json!({"type": kind, "loc": ["body", "retention_days"], "msg": message, "input": input})
 }
 
-fn unavailable() -> Response {
+fn unavailable() -> Box<Response> {
     detail(
         StatusCode::SERVICE_UNAVAILABLE,
         "Code index pruner not available",
     )
 }
 
-fn failed() -> Response {
+fn failed() -> Box<Response> {
     log::error!("code-index prune worker could not complete");
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Code index prune failed")
 }

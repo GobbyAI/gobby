@@ -17,11 +17,11 @@ use super::{detail, grant_project};
 pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response {
     match run(context, request).await {
         Ok(body) => Json(body).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
-async fn run(context: &FamilyContext, request: Request) -> Result<Value, Response> {
+async fn run(context: &FamilyContext, request: Request) -> Result<Value, Box<Response>> {
     let (parts, body) = request.into_parts();
     let request = Request::from_parts(parts.clone(), body);
     let named = invalidation_project(request_body(request).await?)?;
@@ -75,7 +75,7 @@ async fn run(context: &FamilyContext, request: Request) -> Result<Value, Respons
     }))
 }
 
-pub(super) async fn request_body(request: Request) -> Result<Value, Response> {
+pub(super) async fn request_body(request: Request) -> Result<Value, Box<Response>> {
     let body_is_json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -98,7 +98,7 @@ pub(super) async fn request_body(request: Request) -> Result<Value, Response> {
     }
 }
 
-fn invalidation_project(body: Value) -> Result<String, Response> {
+fn invalidation_project(body: Value) -> Result<String, Box<Response>> {
     let Some(fields) = body.as_object() else {
         let error = if body.is_null() {
             json!({"type": "missing", "loc": ["body"], "msg": "Field required", "input": null})
@@ -120,7 +120,7 @@ fn invalidation_project(body: Value) -> Result<String, Response> {
     Ok(project.to_owned())
 }
 
-fn invalid_json(bytes: &[u8], error: &serde_json::Error) -> Response {
+fn invalid_json(bytes: &[u8], error: &serde_json::Error) -> Box<Response> {
     let line_start = bytes
         .split_inclusive(|byte| *byte == b'\n')
         .take(error.line().saturating_sub(1))
@@ -163,34 +163,38 @@ fn invalid_json(bytes: &[u8], error: &serde_json::Error) -> Response {
                             "msg": "JSON decode error", "input": {}, "ctx": {"error": message}}))
 }
 
-fn validation_error(error: Value) -> Response {
+fn validation_error(error: Value) -> Box<Response> {
     validation_errors(vec![error])
 }
 
-pub(super) fn validation_errors(errors: Vec<Value>) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({"detail": errors})),
+pub(super) fn validation_errors(errors: Vec<Value>) -> Box<Response> {
+    Box::new(
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": errors})),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
-fn indexer_unavailable() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({"error": "Code indexer not available"})),
+fn indexer_unavailable() -> Box<Response> {
+    Box::new(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Code indexer not available"})),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
-fn hub_unavailable() -> Response {
+fn hub_unavailable() -> Box<Response> {
     let (status, body) = http::python::hub_unavailable();
-    (status, Json(body)).into_response()
+    Box::new((status, Json(body)).into_response())
 }
 
-fn internal(operation: &str) -> Response {
+fn internal(operation: &str) -> Box<Response> {
     log::error!("code_index: {operation} failed");
     let error = DomainError::new(DomainErrorClass::Internal, operation);
     let (status, body) = http::python::internal_500(&error);
-    (status, Json(body)).into_response()
+    Box::new((status, Json(body)).into_response())
 }

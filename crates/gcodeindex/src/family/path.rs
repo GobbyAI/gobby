@@ -14,11 +14,11 @@ use super::{detail, graph_failure};
 pub(super) async fn serve(context: &FamilyContext, query: Option<&str>) -> Response {
     match read(context, query.unwrap_or_default()).await {
         Ok(body) => Json(body).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
-async fn read(context: &FamilyContext, query: &str) -> Result<GraphPathResponse, Response> {
+async fn read(context: &FamilyContext, query: &str) -> Result<GraphPathResponse, Box<Response>> {
     let fields: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
     let mut errors = Vec::new();
     let symbol_a = required(
@@ -100,10 +100,12 @@ fn max_depth(raw: Option<&str>, errors: &mut Vec<Value>) -> Option<usize> {
     integer.parse().ok()
 }
 
-fn query_errors(errors: Vec<Value>) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({"detail": errors})),
+fn query_errors(errors: Vec<Value>) -> Box<Response> {
+    Box::new(
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": errors})),
+        )
+            .into_response(),
     )
-        .into_response()
 }

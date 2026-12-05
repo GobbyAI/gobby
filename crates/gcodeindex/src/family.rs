@@ -256,7 +256,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
 
 /// The project a grant route acts on, Python's `_scoped_project_id`: an agent bearer's own,
 /// refusing any other `named` one, and `named` for every other caller.
-fn grant_project(admission: &Admission, named: Option<String>) -> Result<Option<String>, Response> {
+fn grant_project(
+    admission: &Admission,
+    named: Option<String>,
+) -> Result<Option<String>, Box<Response>> {
     let Admission::Admitted(Caller::RuntimeGrant(caller)) = admission else {
         return Ok(named);
     };
@@ -272,11 +275,11 @@ fn grant_project(admission: &Admission, named: Option<String>) -> Result<Option<
     Ok(Some(bearer.to_owned()))
 }
 
-fn detail(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({"detail": message}))).into_response()
+fn detail(status: StatusCode, message: &str) -> Box<Response> {
+    Box::new((status, Json(json!({"detail": message}))).into_response())
 }
 
-fn graph_failure(operation: &str) -> Response {
+fn graph_failure(operation: &str) -> Box<Response> {
     log::error!("code_index: {operation} failed");
     detail(
         StatusCode::INTERNAL_SERVER_ERROR,

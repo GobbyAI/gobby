@@ -16,11 +16,11 @@ use super::{detail, graph_failure};
 pub(super) async fn serve(context: &FamilyContext, query: Option<&str>) -> Response {
     match search(context, query).await {
         Ok(body) => Json(body).into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
-async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, Response> {
+async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, Box<Response>> {
     let args = SearchArgs::parse(query.unwrap_or_default())?;
     let unavailable = || {
         detail(
@@ -114,7 +114,7 @@ struct SearchArgs {
 }
 
 impl SearchArgs {
-    fn parse(raw: &str) -> Result<Self, Response> {
+    fn parse(raw: &str) -> Result<Self, Box<Response>> {
         let (mut project_id, mut query, mut raw_limit) = (None, None, None);
         for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
             match key.as_ref() {
@@ -153,7 +153,8 @@ impl SearchArgs {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"detail": errors})),
             )
-                .into_response());
+                .into_response()
+                .into());
         }
         Ok(Self {
             project_id,

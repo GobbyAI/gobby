@@ -24,11 +24,15 @@ pub(super) async fn serve(context: &FamilyContext, parts: &Parts, action: Action
             Json(json!({"detail": body.get("error").cloned().unwrap_or_else(|| json!("Unknown error"))})),
         )
             .into_response(),
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
-async fn run(context: &FamilyContext, parts: &Parts, action: Action) -> Result<Value, Response> {
+async fn run(
+    context: &FamilyContext,
+    parts: &Parts,
+    action: Action,
+) -> Result<Value, Box<Response>> {
     let (pool, active) = graph_state(context, "Code indexer not available").await?;
     let named = url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
         .filter(|(key, _)| key == "project_id")
