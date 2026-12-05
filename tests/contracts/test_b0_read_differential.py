@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from shutil import copyfile
 from typing import Any, cast
 
-from tests.contracts import pilot_family
+import pytest
+
+from scripts.parity_waivers import cite_waiver, load_waivers
+from tests.contracts import pilot_family, pilot_replay, recorder_v3
 
 FIXTURES = Path(__file__).with_name("fixtures") / "b0_read"
 DETAIL_CASE = "tasks_http_get_uuid"
 RELAY_COUNTS = {"default": (1, 0), "proxy": (1, 0), "compare": (1, 1), "native": (0, 1)}
+OBSERVATION_TEST = "tasks_read::tasks_differential_observations"
+OBSERVATION_PREFIX = "B0-READ observations "
 
 
 @dataclass(frozen=True)
@@ -23,6 +32,8 @@ class Observation:
     relays: int
     native_reads: int
     compare_matched: bool
+    compare_native_status: int | None
+    compare_diff: bool
 
 
 def _owned_keys() -> set[str]:
@@ -45,9 +56,90 @@ def _case(name: str) -> dict[str, Any]:
     return cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
 
 
-def _isolated_observations(_case: Mapping[str, Any]) -> Mapping[str, Observation]:
-    """Return observations from independently configured doors on identical seeds."""
-    return {}
+@pytest.fixture(scope="session")
+def replay_suite() -> Path:
+    """Build the owning integration suite once, then invoke its adapter on each seed."""
+    listed = subprocess.run(
+        [
+            "cargo",
+            "nextest",
+            "list",
+            "--locked",
+            "-p",
+            "gobby-daemon",
+            "--test",
+            "suite",
+            "--list-type",
+            "binaries-only",
+            "--message-format",
+            "json",
+        ],
+        cwd=pilot_family.REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
+    binaries = json.loads(listed.stdout)["rust-binaries"]
+    paths = [
+        Path(entry["binary-path"]) for entry in binaries.values() if entry["binary-name"] == "suite"
+    ]
+    assert len(paths) == 1, "the daemon integration suite must have exactly one binary"
+    return paths[0]
+
+
+def _isolated_observations(
+    case: Mapping[str, Any], *, scratch: Path, suite: Path
+) -> Mapping[str, Observation]:
+    """Seed and replay Python, then send the same case through each Rust door."""
+    groups = pilot_replay.ReplayGroups((str(case["family"]),), scratch=scratch)
+    try:
+        daemon = groups.daemon_for(case)
+        assert isinstance(daemon, pilot_replay.GroupDaemon)
+        baseline = pilot_replay.collect_redact_normalize(
+            case, daemon=daemon, after_pass_observation=None, response_secret_fields=None
+        )
+        assert baseline.response == case["response"], case["name"]
+        assert not baseline.db_delta, case["name"]
+        assert not baseline.side_effects, case["name"]
+        run = subprocess.run(
+            [str(suite), "--ignored", "--exact", "--nocapture", OBSERVATION_TEST],
+            cwd=pilot_family.REPO_ROOT,
+            env={**os.environ, "GOBBY_HOME": str(daemon.daemon.home)},
+            input=json.dumps(
+                {
+                    "case": case["name"],
+                    "database_url": daemon.run.url,
+                    "http_case": case if case["kind"] == "http" else None,
+                    "response": baseline.response,
+                }
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, f"{case['name']}\n{run.stdout}\n{run.stderr}"
+        lines = [
+            line.removeprefix(OBSERVATION_PREFIX)
+            for line in run.stdout.splitlines()
+            if line.startswith(OBSERVATION_PREFIX)
+        ]
+        assert len(lines) == 1, "the replay suite must emit one observation document"
+        return {
+            mode: Observation(
+                response=observed["response"],
+                db_delta=tuple(observed["db_delta"]),
+                side_effects=tuple(observed["side_effects"]),
+                relays=observed["relays"],
+                native_reads=observed["native_reads"],
+                compare_matched=observed["compare_matched"],
+                compare_native_status=observed.get("compare_native_status"),
+                compare_diff=observed.get("compare_diff", False),
+            )
+            for mode, observed in json.loads(lines[0]).items()
+        }
+    finally:
+        groups.close()
 
 
 def test_each_b0_read_has_isolated_dual_replay() -> None:
@@ -61,16 +153,83 @@ def test_each_b0_read_has_isolated_dual_replay() -> None:
         assert pilot_family.succeeded(case), name
         assert not pilot_family.has_recorded_delta(case), name
 
+    waivers = load_waivers(FIXTURES / "parity-waivers.json", surfaces=expected)
+    assert set(waivers) == {
+        "tasks.http-detail.foreign-object",
+        "tasks.http-comments.foreign-object",
+        "tasks.http-dependencies.foreign-root",
+        "tasks.http-dependencies.foreign-branch",
+    }
 
-def test_b0_read_replay_preserves_database_and_proxy_authority() -> None:
-    for name in sorted({DETAIL_CASE, *_matrix().values()}):
-        case = _case(name)
-        observations = _isolated_observations(case)
-        assert observations.keys() == RELAY_COUNTS.keys(), f"missing backend replay for {name}"
-        for mode, observed in observations.items():
-            label = f"{name} ({mode})"
-            assert observed.response == case["response"], label
-            assert observed.db_delta == (), label
-            assert observed.side_effects == (), label
-            assert (observed.relays, observed.native_reads) == RELAY_COUNTS[mode], label
-            assert observed.compare_matched == (mode == "compare"), label
+
+@pytest.mark.parametrize("name", sorted({DETAIL_CASE, *_matrix().values()}))
+def test_b0_read_replay_preserves_database_and_proxy_authority(
+    name: str, tmp_path: Path, replay_suite: Path
+) -> None:
+    case = _case(name)
+    observations = _isolated_observations(case, scratch=tmp_path, suite=replay_suite)
+    assert observations.keys() == RELAY_COUNTS.keys(), f"missing backend replay for {name}"
+    for mode, observed in observations.items():
+        label = f"{name} ({mode})"
+        assert observed.response == case["response"], label
+        assert observed.db_delta == (), label
+        assert observed.side_effects == (), label
+        assert (observed.relays, observed.native_reads) == RELAY_COUNTS[mode], label
+        assert observed.compare_matched == (mode == "compare"), label
+
+
+def _confinement_variants() -> dict[str, dict[str, Any]]:
+    vectors = json.loads((FIXTURES / "confinement.json").read_text(encoding="utf-8"))
+    return {variant["waiver"]: variant for variant in vectors}
+
+
+@pytest.mark.parametrize("waiver_id", tuple(_confinement_variants()))
+def test_b0_read_replays_approved_confinement_difference(
+    waiver_id: str, tmp_path: Path, replay_suite: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    variant = _confinement_variants()[waiver_id]
+    case = _case(variant["source"])
+    request = case["request"]
+    request["path"] += variant.get("path_suffix", "")
+    case["waiver"] = waiver_id
+    waivers = load_waivers(FIXTURES / "parity-waivers.json", surfaces=_owned_keys())
+    waiver = cite_waiver(
+        waivers, waiver_id, kind="http", method=request["method"], path=request["path"]
+    )
+    case["ledger_key"] = waiver.surface
+    response = case["response"]
+    native = {**response, "status": 404, "body": {"detail": "Not Found"}}
+    if "python_blocker" in variant:
+        native = response.copy()
+        blockers = [*response["body"]["blockers"], variant["python_blocker"]]
+        response = {**response, "body": {**response["body"], "blockers": blockers}}
+        case["normalizers"] = {"/response/body/blockers": {"name": "unordered", "key": "title"}}
+        response["body"]["blockers"].sort(key=lambda blocker: blocker["title"])
+    elif "python_body" in variant:
+        response = {**response, "body": variant["python_body"]}
+    case["response"] = response
+    case["native_response"] = native
+
+    if "seed" in variant:
+        seed_dir = tmp_path / "seeds"
+        seed_dir.mkdir()
+        for step in case["seed"]:
+            if "sql" in step:
+                copyfile(recorder_v3.SEED_DIR / step["sql"], seed_dir / step["sql"])
+        copyfile(FIXTURES / variant["seed"], seed_dir / variant["seed"])
+        case["seed"].append({"sql": variant["seed"]})
+        monkeypatch.setattr(recorder_v3, "SEED_DIR", seed_dir)
+        monkeypatch.setattr(
+            recorder_v3, "apply_seed", partial(recorder_v3.apply_seed, seed_dir=seed_dir)
+        )
+
+    observations = _isolated_observations(case, scratch=tmp_path, suite=replay_suite)
+    assert observations.keys() == RELAY_COUNTS.keys()
+    for mode, observed in observations.items():
+        assert observed.response == (native if mode == "native" else response), mode
+        assert observed.compare_diff == (mode == "compare"), mode
+        assert not observed.compare_matched, mode
+        assert not observed.db_delta, mode
+        assert not observed.side_effects, mode
+        assert (observed.relays, observed.native_reads) == RELAY_COUNTS[mode], mode
+    assert observations["compare"].compare_native_status == native["status"]

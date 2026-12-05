@@ -3027,6 +3027,15 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:B0-READ -->
+
+- D84 and B0-READ H1 approve four confined HTTP differences. Native detail,
+  comments, and dependencies return the shared 404 for a foreign task. Native
+  dependencies rooted in the caller's project omit foreign branches. The
+  [isolated cases](../../tests/contracts/fixtures/b0_read/confinement.json) cite
+  the [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json).
+  The activation commit adds the live citations and entries when it flips the
+  corresponding routes.
+
 <!-- gport:end debt:B0-READ -->
 
 ### B0-WRITE: Tasks pilot 2: writes, claims, dependencies and lifecycle
