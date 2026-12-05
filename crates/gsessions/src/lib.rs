@@ -2,6 +2,7 @@
 
 mod claim_hold;
 pub mod events;
+pub mod execution_chain;
 mod family;
 mod feedback;
 pub mod handoff_read;
@@ -22,6 +23,7 @@ pub mod register;
 pub mod status_line;
 pub mod store;
 pub mod terminal_kill;
+pub mod transcripts;
 pub mod variables;
 
 pub use family::{SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker};
