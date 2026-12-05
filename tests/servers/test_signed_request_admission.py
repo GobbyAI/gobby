@@ -316,6 +316,23 @@ def test_a_bad_mac_never_reaches_the_liveness_check_nor_spends_the_nonce(
     stops.assert_called_once()
 
 
+def test_a_non_ascii_mac_is_refused_cleanly_before_the_liveness_check(
+    client: TestClient, stops: MagicMock, liveness_checks: list[str | None]
+) -> None:
+    nonce = _fresh_nonce()
+    malformed = {name.encode(): value.encode() for name, value in _signed_headers(nonce).items()}
+    malformed[SIGNED_MAC_HEADER.encode()] = b"\xe9" * 64
+
+    refused = client.post(RESTART, headers=malformed)
+
+    assert refused.status_code == 401
+    assert refused.json()["code"] == "signed_request_rejected"
+    assert liveness_checks == []
+    admitted = client.post(RESTART, headers=_signed_headers(nonce))
+    assert admitted.status_code == 200, "the malformed request left the nonce unspent"
+    stops.assert_called_once()
+
+
 def test_a_replayed_nonce_is_refused_before_the_liveness_check(
     client: TestClient, stops: MagicMock, liveness_checks: list[str | None]
 ) -> None:

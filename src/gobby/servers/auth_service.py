@@ -515,7 +515,8 @@ class AuthService:
         nonce = request.headers.get(SIGNED_NONCE_HEADER, "")
         mac = request.headers.get(SIGNED_MAC_HEADER, "")
         verified = verify_managed_payload(payload, self.managed_signing_key()) if payload else None
-        if not (nonce and mac and verified is not None):
+        # compare_digest refuses non-ASCII text by raising, so such a MAC is refused here.
+        if not (nonce and mac and mac.isascii() and verified is not None):
             return AuthDecision(allowed=False, code="signed_request_rejected", status_code=401)
         claims, signature = verified
         expected = signed_request_mac(
