@@ -340,6 +340,9 @@ fn fetch_daemon_peer(
 fn doctor_client() -> reqwest::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(2))
+        // reqwest keeps custom headers on a redirect, so following one could send
+        // the grant and identity headers to another origin.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
 }
 
