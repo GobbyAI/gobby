@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Awaitable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -10,15 +12,23 @@ from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
 import pytest
 
+from gobby.config.cron import CronConfig
 from gobby.scheduler.executor import CronExecutor
+from gobby.scheduler.scheduler import CronScheduler
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.cron import CronJobStorage
 from gobby.storage.cron_children import ChildActionType
 from gobby.storage.cron_models import CronJob, CronRun
 from gobby.storage.pipelines import LocalPipelineExecutionManager
-from gobby.storage.sessions import SessionManager, ensure_system_session, system_session_id
+from gobby.storage.projects import LocalProjectManager
+from gobby.storage.sessions import SessionManager, system_session_id
+from gobby.utils.session_context import is_daemon_execution
+from gobby.worker import cron_actions
+from gobby.worker.gate import owner_scope
+from gobby.worker.ops import OPS, resolve
 from gobby.workflows.agent_models import AgentDefinitionBody
-from gobby.workflows.pipeline_state import ExecutionStatus
+from gobby.workflows.pipeline_state import ExecutionStatus, StepStatus
+from tests.config_runtime_helpers import static_cron_capture
 
 if TYPE_CHECKING:
     from gobby.storage.hub.protocol import HubDatabase
@@ -435,19 +445,26 @@ async def test_execute_agent_spawn_with_mock_runner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True])
 async def test_execute_agent_spawn_default_overlap_skips_active_child(
     cron_storage: CronJobStorage,
     temp_db: HubDatabase,
+    held: bool,
 ) -> None:
     """agent_spawn skips before creating cron lineage when a child remains active."""
-    ensure_system_session(temp_db)
     job = _make_job(cron_storage, "agent_spawn", {"prompt": "say hello"})
     previous = _create_run(cron_storage, job)
     assert previous is not None
 
+    parent = SessionManager(temp_db).register(
+        external_id=f"cron-{job.id}-{previous.id}-agent-spawn",
+        machine_id=previous.machine_id,
+        source="cron",
+        project_id=job.project_id,
+    )
     agent_runs = LocalAgentRunManager(temp_db)
     active = agent_runs.create(
-        parent_session_id=system_session_id(),
+        parent_session_id=parent.id,
         provider="claude",
         prompt="still working",
         run_id="dddddddd-dddd-4ddd-8ddd-dddddddd0abd",
@@ -455,8 +472,9 @@ async def test_execute_agent_spawn_default_overlap_skips_active_child(
     assert agent_runs.start(active.id) is not None
     cron_storage.update_run(
         previous.id,
-        status="dispatched",
-        agent_run_id=active.id,
+        status="failed" if held else "dispatched",
+        agent_run_id=None if held else active.id,
+        error=f"cron_spawn_identity_held:no_terminal:{active.id}" if held else None,
         completed_at="2026-09-09T00:00:00+00:00",
     )
     run = _create_run(cron_storage, job)
@@ -936,6 +954,255 @@ async def test_execute_pipeline_background_timeout_closes_pipeline_child(
     )
     assert child is not None
     assert child.status == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_worker_pipeline_timeout_closes_the_execution_child(
+    cron_storage: CronJobStorage,
+    temp_db: HubDatabase,
+) -> None:
+    """The typed worker failure call uses the existing execution and session owner."""
+    fixture_path = Path(__file__).parents[1] / "fixtures" / "cron_pipeline_failure.json"
+    request = json.loads(fixture_path.read_text(encoding="utf-8"))
+    params = request["params"]
+    op = OPS.get(request["op"])
+    assert op is not None, "the daemon needs an explicit pipeline failure operation"
+    assert set(op.params) == set(params)
+    manager = LocalPipelineExecutionManager(temp_db, project_id=PROJECT_ID)
+    sessions = SessionManager(temp_db)
+    execution = manager.create_execution("synthetic-timeout")
+    manager.update_execution_status(execution.id, status=ExecutionStatus.RUNNING)
+    step = manager.create_step_execution(execution.id, "synthetic-step")
+    manager.update_step_execution(step.id, status=StepStatus.RUNNING)
+    child = sessions.register(
+        external_id=f"pipeline-{execution.id}",
+        machine_id=None,
+        source="pipeline",
+        project_id=PROJECT_ID,
+    )
+    pipeline_executor = MagicMock()
+    pipeline_executor.execution_manager = manager
+    executor = CronExecutor(storage=cron_storage, pipeline_executor=pipeline_executor)
+    owner = SimpleNamespace(cron_scheduler=SimpleNamespace(executor=executor))
+
+    params["execution_id"] = execution.id
+    with owner_scope(owner):
+        pending = resolve(op)(**{key: spec.decode(params[key]) for key, spec in op.params.items()})
+        assert isinstance(pending, Awaitable)
+        await pending
+
+    failed = manager.get_execution(execution.id)
+    assert failed is not None and failed.status == ExecutionStatus.FAILED
+    assert failed.outputs_json is not None
+    assert json.loads(failed.outputs_json)["error"] == params["error"]
+    steps = manager.get_steps_for_execution(execution.id)
+    assert len(steps) == 1 and steps[0].status == StepStatus.FAILED
+    closed = sessions.get(child.id)
+    assert closed is not None and closed.status == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_worker_actions_make_independent_progress_and_release_cancels_owned_work(
+    cron_storage: CronJobStorage,
+    executor: CronExecutor,
+) -> None:
+    scheduler = CronScheduler(cron_storage, executor, static_cron_capture(CronConfig()))
+    owner = SimpleNamespace(cron_scheduler=scheduler)
+    slow_entered = asyncio.Event()
+    slow_blocked = asyncio.Event()
+
+    async def slow_handler(job: CronJob) -> str:
+        assert is_daemon_execution()
+        slow_entered.set()
+        await slow_blocked.wait()
+        return job.name
+
+    async def fast_handler(job: CronJob) -> str:
+        assert is_daemon_execution()
+        return job.name
+
+    def claim(name: str, handler: str) -> cron_actions.NativeCronClaim:
+        job = cron_storage.create_job(
+            project_id=PROJECT_ID,
+            name=name,
+            schedule_type="cron",
+            action_type="handler",
+            action_config={"handler": handler},
+            cron_expr="0 * * * *",
+        )
+        run = cron_storage.create_run(job.id, scheduler_owner=scheduler._scheduler_owner)
+        assert run is not None
+        return cron_actions.NativeCronClaim(
+            run.id, job.project_id, run.machine_id, scheduler._scheduler_owner
+        )
+
+    executor.register_handler("code-index:nightly-repair", slow_handler)
+    executor.register_handler("code-index:prune", fast_handler)
+    slow = claim("Slow handler", "code-index:nightly-repair")
+    fast = claim("Fast handler", "code-index:prune")
+
+    with owner_scope(owner):
+        cron_actions.code_index_nightly_repair(claim=slow)
+        slow_task = cron_actions._work(executor, slow).task
+        assert slow_task is not None
+        ready = asyncio.create_task(slow_entered.wait())
+        try:
+            done, _ = await asyncio.wait((ready, slow_task), return_when=asyncio.FIRST_COMPLETED)
+            assert ready in done, cron_actions.action_poll(claim=slow)
+            cron_actions.code_index_prune(claim=fast)
+            try:
+                fast_task = cron_actions._work(executor, fast).task
+                assert fast_task is not None
+                await fast_task
+                assert cron_actions.action_poll(claim=fast)["output"] == "Fast handler"
+                assert cron_actions.action_poll(claim=slow)["status"] == "running"
+            finally:
+                cron_actions.action_release(claim=fast)
+        finally:
+            ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
+            cron_actions.action_release(claim=slow)
+        with pytest.raises(asyncio.CancelledError):
+            await slow_task
+
+
+@pytest.mark.asyncio
+async def test_worker_agent_spawn_persists_its_child_link(
+    cron_storage: CronJobStorage, temp_db: HubDatabase
+) -> None:
+    sessions = SessionManager(temp_db)
+    agents = LocalAgentRunManager(temp_db)
+    executor = CronExecutor(
+        storage=cron_storage,
+        agent_runner=MagicMock(),
+        services=_agent_spawn_services(session_manager=sessions),
+    )
+    scheduler = CronScheduler(cron_storage, executor, static_cron_capture(CronConfig()))
+    job = _make_job(cron_storage, "agent_spawn", {"prompt": "fixture"})
+    run = cron_storage.create_run(job.id, scheduler_owner=scheduler._scheduler_owner)
+    assert run is not None
+    claim = cron_actions.NativeCronClaim(
+        run.id, job.project_id, run.machine_id, scheduler._scheduler_owner
+    )
+
+    async def spawn_agent(*, parent_session_id: str, **_kwargs: object) -> dict[str, object]:
+        child = agents.create(
+            parent_session_id=parent_session_id, provider="claude", prompt="fixture"
+        )
+        return {"success": True, "run_id": child.id}
+
+    with (
+        owner_scope(SimpleNamespace(cron_scheduler=scheduler)),
+        patch(
+            "gobby.mcp_proxy.tools.spawn_agent._implementation.spawn_agent_impl",
+            new=spawn_agent,
+        ),
+    ):
+        cron_actions.agent_spawn(claim=claim)
+        work = cron_actions._work(executor, claim)
+        assert work.task is not None
+        try:
+            await work.task
+            result = cron_actions.action_poll(claim=claim)
+            persisted = cron_storage.get_run(run.id)
+            assert persisted is not None and persisted.agent_run_id is not None
+            assert result["status"] == "dispatched"
+            assert result["output"] == f"Agent dispatched: run_id={persisted.agent_run_id}"
+            assert persisted.output == result["output"]
+        finally:
+            cron_actions.action_release(claim=claim)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap_policy", ["skip_if_active", "allow"])
+async def test_worker_pipeline_links_its_execution_before_continuing(
+    cron_storage: CronJobStorage,
+    temp_db: HubDatabase,
+    overlap_policy: str,
+) -> None:
+    manager = LocalPipelineExecutionManager(temp_db, project_id=PROJECT_ID)
+    pipeline = MagicMock(name="pipeline")
+    pipeline.name = "synthetic-approval"
+    pipeline.model_dump_json.return_value = '{"name":"synthetic-approval"}'
+    pipeline_executor = MagicMock()
+    pipeline_executor.loader.load_pipeline = AsyncMock(return_value=pipeline)
+    pipeline_executor.session_manager = SessionManager(temp_db)
+    pipeline_executor.execution_manager = manager
+    pipeline_executor.execute = AsyncMock(return_value=None)
+    executor = CronExecutor(storage=cron_storage, pipeline_executor=pipeline_executor)
+    scheduler = CronScheduler(cron_storage, executor, static_cron_capture(CronConfig()))
+    owner = SimpleNamespace(cron_scheduler=scheduler)
+    job = _make_job(
+        cron_storage, "pipeline", {"pipeline_name": pipeline.name, "overlap_policy": overlap_policy}
+    )
+    previous = _create_run(cron_storage, job)
+    active = manager.create_execution(pipeline.name)
+    manager.update_execution_status(active.id, status=ExecutionStatus.RUNNING)
+    cron_storage.update_run(previous.id, status="dispatched", pipeline_execution_id=active.id)
+    run = cron_storage.create_run(job.id, scheduler_owner=scheduler._scheduler_owner)
+    assert run is not None
+    claim = cron_actions.NativeCronClaim(
+        run.id, job.project_id, run.machine_id, scheduler._scheduler_owner
+    )
+
+    with owner_scope(owner):
+        cron_actions.pipeline_dispatch(claim=claim)
+        work = cron_actions._work(executor, claim)
+        assert work.task is not None
+        await work.task
+        try:
+            result = cron_actions.action_poll(claim=claim)
+            persisted = cron_storage.get_run(run.id)
+            assert persisted is not None
+            pipeline_executor.execute.assert_not_awaited()
+            if overlap_policy == "skip_if_active":
+                assert result["status"] == "skipped"
+                assert (
+                    result["output"]
+                    == f"Skipped: active child pipeline_execution {active.id} is running"
+                )
+                assert persisted.pipeline_execution_id is None
+                return
+
+            assert result["status"] == "dispatched"
+            child_id = persisted.pipeline_execution_id
+            assert child_id is not None and child_id != active.id
+            assert result["pipeline_execution_id"] == child_id
+            assert result["output"] == f"Pipeline dispatched: execution_id={child_id}"
+            execution = manager.get_execution(child_id)
+            assert execution is not None and execution.status == ExecutionStatus.RUNNING
+            with pytest.raises(ValueError, match="dispatch did not commit"):
+                await cron_actions.pipeline_continue(claim=claim)
+            cron_storage.update_run(run.id, status="dispatched")
+            await cron_actions.pipeline_continue(claim=claim)
+            assert work.pipeline is not None
+            await work.pipeline
+            pipeline_executor.execute.assert_awaited_once()
+        finally:
+            cron_actions.action_release(claim=claim)
+
+
+def test_foreign_pipeline_child_does_not_hold_the_cron_job(
+    cron_storage: CronJobStorage,
+    temp_db: HubDatabase,
+) -> None:
+    foreign_project = LocalProjectManager(temp_db).create(name="foreign-pipeline-project")
+    manager = LocalPipelineExecutionManager(temp_db, project_id=foreign_project.id)
+    foreign = manager.create_execution("synthetic-pipeline")
+    manager.update_execution_status(foreign.id, status=ExecutionStatus.RUNNING)
+    job = _make_job(cron_storage, "pipeline", {"pipeline_name": "synthetic-pipeline"})
+    run = _create_run(cron_storage, job)
+    cron_storage.update_run(run.id, pipeline_execution_id=foreign.id)
+
+    summary = cron_storage.reconcile_interrupted_runs(run.machine_id)
+
+    assert summary["dispatched"] == 0
+    interrupted = cron_storage.get_run(run.id)
+    assert interrupted is not None and interrupted.status == "interrupted"
+    cron_storage.update_run(run.id, status="dispatched")
+    assert cron_storage.active_children_for_job(job.id, "pipeline") == []
+    untouched = manager.get_execution(foreign.id)
+    assert untouched is not None and untouched.status == ExecutionStatus.RUNNING
 
 
 @pytest.mark.asyncio

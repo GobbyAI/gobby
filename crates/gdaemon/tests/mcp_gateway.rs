@@ -58,6 +58,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use crate::common::fixture_args::fixture_args;
 use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use crate::http_replay::corpus::{Case, Kind, load_manifest};
 use crate::http_replay::mcp_session::{
@@ -98,6 +99,8 @@ struct FixtureFamily {
     dispatched: Shared<Vec<Value>>,
 }
 
+fixture_args!(FixtureArgs { "text" });
+
 impl ToolFamily for FixtureFamily {
     fn server(&self) -> ToolServer {
         let dispatched = Arc::clone(&self.dispatched);
@@ -107,7 +110,7 @@ impl ToolFamily for FixtureFamily {
             vec![ToolDefinition::new(
                 FIXTURE_TOOL,
                 "Fixture tool",
-                move |_ctx: ToolContext, arguments: Value| {
+                move |_ctx: ToolContext, FixtureArgs(arguments)| {
                     dispatched.lock().expect("dispatches").push(arguments);
                     async move { Ok(json!({"success": true, "echo": "fixture"})) }
                 },
