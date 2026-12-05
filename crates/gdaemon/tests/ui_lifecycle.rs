@@ -236,10 +236,15 @@ impl Fixture {
         let Value::Object(values) = values else {
             panic!("active values are an object");
         };
-        let (config_publisher, config) = config_channel(ConfigEpoch {
+        self.daemon_with_epoch(ConfigEpoch {
             revision: 1,
             active_values: Arc::new(values),
-        });
+        })
+        .await
+    }
+
+    async fn daemon_with_epoch(&self, epoch: ConfigEpoch) -> Daemon {
+        let (config_publisher, config) = config_channel(epoch);
         let ctx = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: None,
@@ -616,6 +621,41 @@ async fn starts_in_effective_dev_mode_only() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+#[tokio::test]
+async fn unpublished_epoch_skips_start_until_the_next_lease() {
+    let fixture = Fixture::new();
+    let daemon = fixture.daemon_with_epoch(ConfigEpoch::unpublished()).await;
+    daemon.activate().await;
+    let Value::Object(values) = json!({"ui.enabled": true, "ui.mode": "dev"}) else {
+        unreachable!("the test configuration is an object");
+    };
+    daemon
+        .ctx
+        .config_publisher()
+        .reload(|| async {
+            Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(values),
+            })
+        })
+        .await
+        .expect("publish the next configuration epoch");
+    start_is_over().await;
+    let first_lease = fixture.calls();
+    daemon.deactivate().await;
+
+    daemon.activate().await;
+    reached("the next lease calls npm or the start is over", || {
+        !fixture.calls().is_empty() || tasks_left() == 0
+    })
+    .await;
+    let next_lease = fixture.calls();
+    daemon.deactivate().await;
+
+    assert!(first_lease.is_empty(), "the first lease started Vite");
+    assert_eq!(next_lease, ["run"]);
+}
+
 /// The Python worker starts Vite while it serves the UI, which it does on a proxied route and
 /// beside a compared one. A second Vite would fight it for the port and for `ui.pid`.
 #[tokio::test]
@@ -808,6 +848,44 @@ async fn stop_in_spawn_registration_window_leaves_no_child() {
     assert_eq!((failures, left), (Vec::new(), Left::default()));
     assert!(closed, "a process of Vite's still has the log open");
     start_is_over().await;
+    assert_eq!(fixture.left(), Left::default());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutoff_while_opening_the_log_never_starts_vite() {
+    let fixture = Fixture::new();
+    let mut held = HeldAtLog::new(&fixture);
+    let daemon = Arc::new(
+        fixture
+            .daemon(json!({
+                "ui.enabled": true,
+                "ui.mode": "dev",
+                "logging.dir": held.logging_dir().to_str().expect("a UTF-8 path"),
+            }))
+            .await,
+    );
+    daemon.activate().await;
+    held.reached().await;
+    let stopping = Arc::clone(&daemon);
+    let mut stop = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        stopping.deactivate_by(StopMode::Stop, deadline).await
+    });
+    let before_release = tokio::time::timeout(Duration::from_secs(3), &mut stop).await;
+    let at_cutoff = fixture.left();
+    held.release();
+
+    let failures = match before_release {
+        Ok(result) => result.expect("the stop does not panic"),
+        Err(_) => {
+            stop.await.expect("the stop does not panic");
+            panic!("the stop deadline waited for the log to open");
+        }
+    };
+    start_is_over().await;
+    assert_eq!(failures, [CUT_OFF]);
+    assert_eq!(at_cutoff, Left::default());
+    assert!(fixture.calls().is_empty(), "late startup called npm");
     assert_eq!(fixture.left(), Left::default());
 }
 
