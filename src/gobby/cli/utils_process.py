@@ -249,15 +249,14 @@ def kill_all_gobby_daemons() -> int:
                 or "gobby_client.runner" in cmdline_str
                 or ("gobby" in process_name and "daemon" in cmdline_lower)
             )
-            # Only a listener on this home's proven endpoint proves ownership.
+            # Only a listener on this home's proven endpoint proves ownership. Sockets the OS
+            # will not list are no evidence either way, so the home proof decides.
             owns_daemon_port = False
-            try:
-                connections = process_connections(proc, kind="tcp")
-            except (psutil.AccessDenied, psutil.NoSuchProcess):
-                connections = []
-            except ProcessConnectionsUnavailable:
-                continue
             if endpoint is not None:
+                try:
+                    connections = process_connections(proc, kind="tcp")
+                except (psutil.AccessDenied, psutil.NoSuchProcess, ProcessConnectionsUnavailable):
+                    connections = []
                 owns_daemon_port = any(
                     conn.status == psutil.CONN_LISTEN
                     and getattr(conn, "laddr", None)

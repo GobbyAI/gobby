@@ -284,6 +284,35 @@ def test_a_failed_bootstrap_read_still_stops_a_proven_home(tmp_path: Path) -> No
 
     assert _stop(home, [ours], bootstrap=BootstrapConfigError("bad")) == 1
     ours.send_signal.assert_called_once_with(signal.SIGTERM)
+    # With no endpoint to prove, the scan does not list the process's sockets.
+    ours.net_connections.assert_not_called()
+
+
+def _refused(pid: int, environ: dict[str, str] | Exception) -> MagicMock:
+    proc = _runner(pid, environ)
+    # macOS proc_pidinfo refusal, which process_connections raises as unavailable.
+    proc.net_connections.side_effect = RuntimeError("proc_pidinfo syscall failed")
+    return proc
+
+
+def test_a_refused_socket_listing_falls_back_to_the_home_proof(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ours = _refused(20030, {"GOBBY_HOME": str(home)})
+    theirs = _refused(20031, {"GOBBY_HOME": str(tmp_path / "seat-test-home")})
+
+    assert _stop(home, [ours, theirs]) == 1
+    ours.send_signal.assert_called_once_with(signal.SIGTERM)
+    theirs.send_signal.assert_not_called()
+
+
+def test_a_refused_socket_listing_with_an_unreadable_home_is_named(tmp_path: Path) -> None:
+    hidden = _refused(20032, psutil.AccessDenied(20032))
+
+    count, output = _stop_with_output(tmp_path / "home", [hidden])
+
+    assert count == 0
+    hidden.send_signal.assert_not_called()
+    assert output == ["Not stopping gobby process 20032: its home cannot be read"]
 
 
 def test_the_default_config_owns_the_default_listener(tmp_path: Path) -> None:

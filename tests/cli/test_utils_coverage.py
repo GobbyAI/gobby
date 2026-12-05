@@ -1024,6 +1024,7 @@ def test_kill_all_gobby_daemons_kills_runner_process(tmp_path: Path) -> None:
     mock_config = MagicMock()
     mock_config.daemon_port = 60887
     mock_config.websocket_port = 60888
+    mock_config.bind_host = "127.0.0.1"
 
     # Create a fake process that matches gobby.runner
     fake_proc = MagicMock()
@@ -1104,6 +1105,7 @@ def test_kill_all_gobby_daemons_skips_unverified_port_match() -> None:
     mock_config = MagicMock()
     mock_config.daemon_port = 60887
     mock_config.websocket_port = 60888
+    mock_config.bind_host = "127.0.0.1"
 
     # A python process on the daemon port but not matching gobby.runner
     conn = MagicMock()
