@@ -53,8 +53,10 @@ const SQL_FROM_TEXT_FUNCTIONS: [&str; 18] = [
     "ts_stat",
 ];
 
-/// Catalogs and functions that expose password hashes or host files.
-const DENIED_CATALOG_NAMES: [&str; 5] = [
+/// Catalogs and functions that expose password hashes or host files, and `pg_notify`:
+/// READ ONLY admits a notification, which wakes listeners outside the query.
+const DENIED_CATALOG_NAMES: [&str; 6] = [
+    "pg_notify",
     "pg_authid",
     "pg_shadow",
     "pg_user_mapping",
@@ -62,9 +64,13 @@ const DENIED_CATALOG_NAMES: [&str; 5] = [
     "pg_stat_file",
 ];
 
-/// Functions that read files, signal backends, or execute SQL held in text.
-const DENIED_PREFIXES: [&str; 8] = [
+/// Functions that read files, signal backends, execute SQL held in text, or take advisory
+/// locks. READ ONLY admits every advisory-lock call, and one can hold the deployment write
+/// fence against its gate.
+const DENIED_PREFIXES: [&str; 10] = [
     "dblink",
+    "pg_advisory_",
+    "pg_try_advisory_",
     "lo_",
     "pg_ls_",
     "pg_read_",
@@ -208,7 +214,10 @@ pub(crate) fn name_refusal(statement: &str, params: &[Value], catalog: &Catalog)
                 || name.contains(DENIED_FRAGMENT)
         })
         .map(|name| {
-            format!("{name} reads files, signals backends, or runs SQL from text; it is refused.")
+            format!(
+                "{name} reads files, signals backends, runs SQL from text, or takes an advisory \
+                 lock; it is refused."
+            )
         })
 }
 
