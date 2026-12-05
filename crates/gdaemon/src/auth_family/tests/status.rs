@@ -11,13 +11,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use deadpool_postgres::HookError;
 use deadpool_postgres::tokio_postgres::config::SslMode;
 use deadpool_postgres::tokio_postgres::{Config, Error, NoTls};
-use gobby_core::postgres_pool::{Pool, PoolError, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolError, PoolSettings, TransactionError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
-use crate::auth_family::status::pool_unavailable;
+use crate::auth_family::status::{global_handler_answer, pool_unavailable};
 
 /// A message header of type `R` whose length, 1, is below the protocol's minimum of 4.
 const BAD_LENGTH: &[u8] = b"R\0\0\0\x01";
@@ -232,6 +233,21 @@ async fn pool_timeout_is_an_outage() {
             source: HookError::message("pooled session runs as another role"),
         }),
         "a connection without the runtime role"
+    );
+}
+
+#[tokio::test]
+async fn write_pool_outage_keeps_global_503() {
+    let error = TransactionError::Pool(PoolError::AcquireTimeout).into();
+    let reply = global_handler_answer("POST", "/api/auth/logout", &error);
+
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(reply.into_body(), 256)
+        .await
+        .expect("read the outage response");
+    assert_eq!(
+        body.as_ref(),
+        br#"{"status":"error","message":"Hub temporarily unavailable"}"#
     );
 }
 

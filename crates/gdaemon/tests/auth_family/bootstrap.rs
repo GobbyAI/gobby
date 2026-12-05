@@ -730,6 +730,29 @@ fn second_claimant_403() {
     assert_eq!(fx.machine(MACHINE).and_then(|row| row.node_ref), Some(0));
 }
 
+#[test]
+fn stale_authority_refuses_node_bootstrap() {
+    let Some(mut fx) = Fixture::open() else {
+        return;
+    };
+    let keys_before = fx.key_count();
+    fx.pool.revoke_fence();
+    let kdf = Arc::new(StandInKdf::default());
+    let limiter = new_limiter(&TestClock::new());
+    let bootstrap = fx.bootstrap(&kdf, &limiter);
+
+    let reply = fx.on(post(&bootstrap, PEER, &claim(EMAIL, PASSWORD, MACHINE)));
+
+    assert_eq!(
+        (reply.status, fx.machine(MACHINE).is_some(), fx.key_count()),
+        (500, false, keys_before)
+    );
+    assert_eq!(
+        reply.outcome(),
+        (500, Some("application/json"), INTERNAL_BODY)
+    );
+}
+
 /// The upsert, the node-ref allocation and the mint commit separately
 /// (`src/gobby/storage/hub/postgres.py:358-367`, `src/gobby/storage/machines.py:133-190`,
 /// `src/gobby/storage/api_keys.py:71-91`), and each failure answers the global handler's 500:

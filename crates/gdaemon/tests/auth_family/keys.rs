@@ -542,6 +542,30 @@ fn keys_pool_unavailable_503() {
     }
 }
 
+#[test]
+fn stale_authority_refuses_key_mint() {
+    let Some(mut fx) = Fixture::open() else {
+        return;
+    };
+    let keys_before = fx.key_count();
+    fx.pool.revoke_fence();
+
+    let reply = fx.mint(
+        &HeaderMap::new(),
+        Some(&stamp(USER, STAMP_MACHINE)),
+        r#"{"label":"stale authority"}"#,
+    );
+
+    assert_eq!((reply.status, fx.key_count()), (500, keys_before));
+    assert_eq!(
+        reply.outcome(),
+        json_answer(
+            500,
+            r#"{"status":"error","message":"Internal server error","error_logged":true}"#,
+        )
+    );
+}
+
 /// A stamped key is the principal before any header is read, so a garbage bearer and an
 /// unknown cookie beside it are ignored (`src/gobby/servers/routes/api_keys.py:68-70`). The
 /// stamp's own machine is the principal's machine, so a mint binds the key to it.

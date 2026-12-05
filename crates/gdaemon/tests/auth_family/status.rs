@@ -581,6 +581,22 @@ fn expired_cookie_deleted() {
     assert_eq!(fx.total_rows(), 1);
 }
 
+#[test]
+fn stale_authority_keeps_expired_cookie_unauthenticated() {
+    let Some(mut fx) = Fixture::open() else {
+        return;
+    };
+    fx.plant(EXPIRED_TOKEN, -60.0);
+    fx.pool.revoke_fence();
+
+    let reply = fx.status(&headers(&[("Cookie", &cookie(EXPIRED_TOKEN))]));
+
+    assert_eq!(
+        (reply.outcome(), fx.has_row(EXPIRED_TOKEN)),
+        (authenticated(false), true)
+    );
+}
+
 /// Break-glass alone is true: a loopback peer whose first `X-Gobby-Break-Glass` value matches
 /// the owner-only `break_glass` file (`src/gobby/servers/auth_service.py:591-600`). A wrong
 /// value, or the right value from a LAN peer, is no credential, so false.
