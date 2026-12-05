@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+import asyncio
+import contextvars
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
+from typing import Literal
 
 import pytest
 
@@ -16,6 +20,59 @@ from gobby.storage.config_mutations import (
     ConfigRevisionExhaustedError,
 )
 from gobby.storage.config_repository import MAX_CONFIG_REVISION
+from gobby.utils.local_token import AgentApiTokenClaims
+from gobby.utils.session_context import (
+    PrincipalResolver,
+    reset_request_principal,
+    set_request_principal,
+)
+from gobby.workflows.pipeline.handlers import _pipeline_principal
+
+_OPERATOR_REQUIRED = {
+    "error": {
+        "code": "forbidden",
+        "message": "Daemon configuration changes require operator authority",
+        "path": [],
+        "retryable": False,
+    }
+}
+_AGENT_REFUSED = {
+    "error": {
+        "code": "forbidden",
+        "message": "Agent API tokens cannot modify daemon configuration",
+        "path": [],
+        "retryable": False,
+    }
+}
+_PATCH_ARGS: dict[str, object] = {
+    "expected_revision": 4,
+    "values": {"websocket": {"ping_interval": 12.0}},
+}
+
+
+@contextmanager
+def _bound(resolver: PrincipalResolver) -> Iterator[None]:
+    token = set_request_principal(resolver)
+    try:
+        yield
+    finally:
+        reset_request_principal(token)
+
+
+@contextmanager
+def _principal(principal: AgentApiTokenClaims | None | Literal[False]) -> Iterator[None]:
+    async def resolve() -> AgentApiTokenClaims | None | Literal[False]:
+        return principal
+
+    with _bound(resolve):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _operator_principal() -> Iterator[None]:
+    """A request seeded by an accepted operator credential, as the HTTP mounts bind it."""
+    with _principal(None):
+        yield
 
 
 class _RecordingConfigService(ConfigValuesService):
@@ -343,3 +400,75 @@ async def test_mcp_revision_domain_and_exhaustion(revision: object) -> None:
             "retryable": False,
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_patch_operator_principal_writes() -> None:
+    service = _RecordingConfigService()
+    registry = create_config_registry(lambda: service)
+
+    with _principal(None):
+        result = await registry.call("patch_config_values", dict(_PATCH_ARGS))
+
+    assert result == {"committed": True, "revision": 5}
+    assert service.patch_calls == [(4, {"websocket": {"ping_interval": 12.0}}, ())]
+
+
+@pytest.mark.asyncio
+async def test_patch_pipeline_principal_writes() -> None:
+    service = _RecordingConfigService()
+    registry = create_config_registry(lambda: service)
+
+    with _bound(_pipeline_principal):
+        result = await registry.call("patch_config_values", dict(_PATCH_ARGS))
+
+    assert result == {"committed": True, "revision": 5}
+    assert len(service.patch_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_patch_agent_token_refused_without_write() -> None:
+    service = _RecordingConfigService()
+    registry = create_config_registry(lambda: service)
+    claims = AgentApiTokenClaims(
+        session_id="session-1",
+        project_id="project-1",
+        machine_id="machine-1",
+        iat=1,
+        exp=2,
+        agent_run_id="run-1",
+    )
+
+    with _principal(claims):
+        result = await registry.call("patch_config_values", dict(_PATCH_ARGS))
+
+    assert result == _AGENT_REFUSED
+    assert service.patch_calls == []
+
+
+@pytest.mark.asyncio
+async def test_patch_rejected_principal_refused_without_write() -> None:
+    service = _RecordingConfigService()
+    registry = create_config_registry(lambda: service)
+
+    with _principal(False):
+        result = await registry.call("patch_config_values", dict(_PATCH_ARGS))
+
+    assert result == _OPERATOR_REQUIRED
+    assert service.patch_calls == []
+
+
+@pytest.mark.asyncio
+async def test_patch_unseeded_principal_refused_without_write() -> None:
+    service = _RecordingConfigService()
+    registry = create_config_registry(lambda: service)
+
+    # A fresh context has no principal bound at all, as for a call no request seeded.
+    unseeded = asyncio.create_task(
+        registry.call("patch_config_values", dict(_PATCH_ARGS)),
+        context=contextvars.Context(),
+    )
+    result = await unseeded
+
+    assert result == _OPERATOR_REQUIRED
+    assert service.patch_calls == []

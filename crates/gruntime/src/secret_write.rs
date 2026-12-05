@@ -10,8 +10,8 @@ use regex::Regex;
 use crate::pystr::{lower, strip};
 use crate::secrets::{SecretError, SecretStore};
 
-/// Sorted, as the refusal lists them.
-const CATEGORIES: [&str; 5] = ["general", "integration", "llm", "mcp_server", "memory"];
+/// Sorted, as the refusal and the secret list give them.
+pub(crate) const CATEGORIES: [&str; 5] = ["general", "integration", "llm", "mcp_server", "memory"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum SecretWriteError {
@@ -111,14 +111,21 @@ pub async fn delete_global(tx: &Transaction<'_>, name: &str) -> Result<bool, Sec
     Ok(deleted > 0)
 }
 
+/// The normalized names `text` references.
+pub(crate) fn referenced_names(text: &str) -> impl Iterator<Item = String> {
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\$secret:([A-Za-z_][A-Za-z0-9_]*)").expect("a literal pattern")
+    });
+    REFERENCE
+        .captures_iter(text)
+        .map(|found| normalize_secret_name(&found[1]))
+}
+
 /// The normalized names every config row and every project's MCP servers reference.
 /// Config values are scanned as stored text, server documents in each string value.
 pub async fn find_persisted_secret_references(
     tx: &Transaction<'_>,
 ) -> Result<BTreeSet<String>, SecretWriteError> {
-    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\$secret:([A-Za-z_][A-Za-z0-9_]*)").expect("a literal pattern")
-    });
     let rows = tx
         .query(
             r#"SELECT value FROM config_store
@@ -134,11 +141,7 @@ pub async fn find_persisted_secret_references(
     let mut names = BTreeSet::new();
     for row in rows {
         let text: String = row.try_get(0).map_err(TransactionError::from)?;
-        names.extend(
-            REFERENCE
-                .captures_iter(&text)
-                .map(|found| normalize_secret_name(&found[1])),
-        );
+        names.extend(referenced_names(&text));
     }
     Ok(names)
 }

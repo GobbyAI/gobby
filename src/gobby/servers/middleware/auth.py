@@ -15,13 +15,14 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import Response
 
-from gobby.hub.caller_scope import bind_decision, reset_caller
+from gobby.hub.caller_scope import bind_caller, bind_decision, reset_caller
 from gobby.runtime_grants.signed_request import has_signed_headers, signed_route_operation
 from gobby.servers.auth_service import request_path
 from gobby.servers.browser_sessions import PREFIX as BROWSER_COOKIE_PREFIX
 from gobby.servers.browser_sessions import browser_selectors_match
 from gobby.servers.responses import JSONResponse
 from gobby.servers.routes._database import require_hub_database
+from gobby.servers.routes.mcp.endpoints.compat import COMPAT_DAEMON_OWNED_SCOPE_KEY
 from gobby.utils.project_context import reset_project_context, set_project_context
 
 if TYPE_CHECKING:
@@ -102,6 +103,19 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     "code": "shutdown_in_progress",
                 },
             )
+
+        if request.scope.get(COMPAT_DAEMON_OWNED_SCOPE_KEY) is True:
+            # CompatGate admitted a credential-free daemon-owned call. It runs bound without
+            # a user until the endpoint binds the launcher's scope from the call's authority.
+            try:
+                database = require_hub_database(getattr(services, "database", None))
+            except HTTPException as exc:
+                return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
+            daemon_token = bind_caller(None, database)
+            try:
+                return await call_next(request)
+            finally:
+                reset_caller(daemon_token)
 
         auth_service = self.server.auth_service
         if (

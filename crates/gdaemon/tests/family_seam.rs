@@ -672,9 +672,12 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "health",
             "projects",
+            "providers",
             "startup_progress",
             "terminal_ws"
         ]
@@ -727,7 +730,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 5, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 8, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -747,7 +750,10 @@ fn no_registered_family_owns_its_route_table_preflights() {
     let mut owning: Vec<(&str, String, &str)> = Vec::new();
     for family in FAMILIES.iter().copied().chain(surfaces()) {
         let claimed = family.route_claims().iter().map(|claim| match claim.path {
-            PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => path,
+            PathMatch::Exact(path)
+            | PathMatch::Segment(path)
+            | PathMatch::RawPrefix(path)
+            | PathMatch::Template(path) => path,
             PathMatch::Any => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {
@@ -783,9 +789,12 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "health",
             "projects",
+            "providers",
             "startup_progress",
             "terminal_ws"
         ]
@@ -1275,9 +1284,12 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "health",
             "projects",
+            "providers",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1315,9 +1327,12 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "health",
             "projects",
+            "providers",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1340,9 +1355,12 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "ai",
+                "ai-embedding-switch",
                 "admin_lifecycle",
                 "health",
                 "projects",
+                "providers",
                 "startup_progress",
                 "terminal_ws",
                 "runtime"

@@ -700,7 +700,9 @@ fn escape_at(path: &str, index: usize, upper: bool) -> String {
 /// A plain path a claim row matches.
 fn plain_path(claim: &RouteClaim) -> Option<String> {
     match claim.path {
-        PathMatch::Exact(path) | PathMatch::Segment(path) => Some(path.to_owned()),
+        PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::Template(path) => {
+            Some(path.to_owned())
+        }
         PathMatch::RawPrefix(prefix) => Some(format!("{prefix}decoded")),
         PathMatch::Any => None,
     }

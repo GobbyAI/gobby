@@ -70,6 +70,18 @@
     "projects": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "ai": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "ai-embedding-switch": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "providers": {
+      "parity": "proxy",
+      "origin": "python"
     }
   }
 }

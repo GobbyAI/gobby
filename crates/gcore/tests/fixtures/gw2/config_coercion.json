@@ -1,0 +1,796 @@
+{
+  "generator": "tests/contracts/gw2/test_gw2_vectors.py",
+  "cases": [
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\" 1000 \"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u00a01000\\u3000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\t1000\\n\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u000b1000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u00851000\\u2028\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000.0\\t\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u001c1000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u001c1000.0\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000.0\\u001c\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u200b1000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u180e1000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\ufeff1000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1_000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1_0_0_0\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"01_000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"0_1000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"_1000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000_\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1__000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"-_1\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"+_1\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1_000.0\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000.\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1_000.\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000.00\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000.0_0\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1._0\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000.0.0\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000 .0\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1000.5\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\".0\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"0.0\"",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"00.00\"",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"-0\"",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"-0.0\"",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"+0\"",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"+1000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"-1\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"+-1\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"--1\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"+ 1\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"- 1\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"0001000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1e3\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"0x10\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"1 000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\" \"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u0661\\u0660\\u0660\\u0660\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\uff11\\uff10\\uff10\\uff10\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u0661_\\u0660\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"\\u00b2\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000\"",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"9223372036854775807\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"-9223372036854775808\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "\"99999999999999999999999\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "1000",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "1000.0",
+      "accepted": true,
+      "value": 1000
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "1000.5",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "-0.0",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "true",
+      "accepted": true,
+      "value": 1
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "false",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "null",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "[]",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "{}",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.preview_chars",
+      "stored": "1e+20",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.threshold_chars",
+      "stored": "\"20_000\"",
+      "accepted": true,
+      "value": 20000
+    },
+    {
+      "key": "tool_result_offload.threshold_chars",
+      "stored": "20000.0",
+      "accepted": true,
+      "value": 20000
+    },
+    {
+      "key": "tool_result_offload.threshold_chars",
+      "stored": "true",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.max_envelope_chars",
+      "stored": "\"8000.000\"",
+      "accepted": true,
+      "value": 8000
+    },
+    {
+      "key": "tool_result_offload.chunk_chars",
+      "stored": "\"200\"",
+      "accepted": true,
+      "value": 200
+    },
+    {
+      "key": "tool_result_offload.chunk_chars",
+      "stored": "199.0",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.max_stored_chars",
+      "stored": "\"2e6\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.max_stored_chars",
+      "stored": "2000000.0",
+      "accepted": true,
+      "value": 2000000
+    },
+    {
+      "key": "tool_result_offload.intent_match_limit",
+      "stored": "false",
+      "accepted": true,
+      "value": 0
+    },
+    {
+      "key": "tool_result_offload.intent_match_limit",
+      "stored": "\"50\"",
+      "accepted": true,
+      "value": 50
+    },
+    {
+      "key": "tool_result_offload.intent_match_limit",
+      "stored": "\"51\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.retention_days",
+      "stored": "true",
+      "accepted": true,
+      "value": 1
+    },
+    {
+      "key": "tool_result_offload.retention_days",
+      "stored": "false",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.retention_days",
+      "stored": "\"7\"",
+      "accepted": true,
+      "value": 7
+    },
+    {
+      "key": "tool_result_offload.retention_days",
+      "stored": "7.0",
+      "accepted": true,
+      "value": 7
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"true\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"TRUE\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"True\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"tRuE\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"on\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"On\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"OFF\"",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"yes\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"YES\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"no\"",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"y\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"Y\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"n\"",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"t\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"f\"",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"F\"",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"1\"",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"0\"",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"2\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"1.0\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\" true\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"true \"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"\\uff54rue\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "\"enabled\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "true",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "false",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "1",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "0",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "2",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "-1",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "1.0",
+      "accepted": true,
+      "value": true
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "0.0",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "-0.0",
+      "accepted": true,
+      "value": false
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "1.5",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "null",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "[]",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.enabled",
+      "stored": "{}",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "[\"synthetic-server/*\"]",
+      "accepted": true,
+      "value": [
+        "synthetic-server/*"
+      ]
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "[]",
+      "accepted": true,
+      "value": []
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "[\"a\", \"b\"]",
+      "accepted": true,
+      "value": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "[1]",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "[true]",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "[null]",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "[[\"a\"]]",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "\"a\"",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "null",
+      "accepted": false,
+      "value": null
+    },
+    {
+      "key": "tool_result_offload.exempt_tools",
+      "stored": "{\"a\": 1}",
+      "accepted": false,
+      "value": null
+    }
+  ]
+}

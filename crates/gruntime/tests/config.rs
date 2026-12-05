@@ -404,10 +404,11 @@ async fn claims_follow_the_route_table() -> Result<()> {
             !claims(&family, &parts(method.clone(), &path, None)),
             "{method} {path} without a caller"
         );
-        let gated = row.gate.is_some();
+        // The other gate reads the path, which `concrete` satisfies.
+        let needs_grant = row.path == "/api/runtime/config";
         for caller in admitted_callers() {
             let class = caller.class();
-            let presented = if gated {
+            let presented = if needs_grant {
                 granted_parts(method.clone(), &path, caller.clone())
             } else {
                 parts(method.clone(), &path, Some(caller.clone()))
@@ -417,7 +418,7 @@ async fn claims_follow_the_route_table() -> Result<()> {
                 row.callers.contains(&class),
                 "{method} {path} for {class:?}"
             );
-            if gated {
+            if needs_grant {
                 // Without a grant the same request is forwarded to Python.
                 assert!(
                     !claims(&family, &parts(method.clone(), &path, Some(caller))),
@@ -550,7 +551,20 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
             let class = caller.class();
             let presented = admitted_parts(row, false, Some(Admission::Admitted(caller)));
             actual.push((format!("{route} {class:?}"), claims(&family, &presented)));
-            expected.push((format!("{route} {class:?}"), class == CallerClass::ApiKey));
+            // Every row serves API keys; the prompt, secret and preview rows also serve
+            // unconfined browsers.
+            // Every other class, confined browsers and agents included, is refused on
+            // every row, whatever key header is presented.
+            let served = class == CallerClass::ApiKey
+                || (class == CallerClass::Browser
+                    && [
+                        "/api/config/prompts",
+                        "/api/config/secrets",
+                        "/api/config/validation-detection/preview",
+                    ]
+                    .iter()
+                    .any(|prefix| row.path.starts_with(prefix)));
+            expected.push((format!("{route} {class:?}"), served));
         }
         let unadmitted = [
             ("unauthenticated", false, Some(Admission::Unauthenticated)),

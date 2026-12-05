@@ -1,0 +1,313 @@
+//! The completion pipeline: what a dispatched call's result goes through before the
+//! gateway shapes it for the client, in D99's order.
+//!
+//! 1. The dispatched pair is checked against the call's authorized scope; a dispatch that
+//!    ran with another session or project answers `DISPATCH_SCOPE_MISMATCH` and nothing
+//!    below runs.
+//! 2. When the call took the policy pass, the worker op's after phase runs with the scope's
+//!    pair and authority. Its failure keeps the result.
+//! 3. The result is classified; a failed result is never offloaded.
+//! 4. When the served kind offloads, a large result is stored in the dispatch project and
+//!    replaced by its retrieval envelope.
+//!
+//! The schema-lease latch runs after this, at the call entry, on what completion answered.
+
+use std::sync::Arc;
+
+use gobby_core::json::{COMPACT, Json, dumps};
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::route_family::BoxFut;
+use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
+use gobby_core::tool_results::config::resolve;
+use gobby_core::tool_results::envelope::{
+    IntentMatch, OffloadDecision, ResultForm, build_envelope, decide, too_large_envelope,
+};
+use gobby_core::tool_results::store::{
+    SaveRequest, StoreError, bounded_intent, intent_matches, read_config, save,
+};
+use serde_json::{Value, json};
+
+use super::authority::{AuthorizedScope, DispatchedPair};
+use super::dispatch::{CallContext, CanonicalCall, PostDispatch};
+use super::preflight::{self, AfterRequest, Served, WorkerHandle};
+use crate::lifecycle::worker_channel::WorkerLink;
+use crate::lifecycle::worker_handshake::WorkerChannel;
+
+/// The error code of a dispatch that ran with a pair other than the authorized one.
+pub const DISPATCH_SCOPE_MISMATCH: &str = "DISPATCH_SCOPE_MISMATCH";
+
+/// One dispatched call as completion sees it.
+pub struct CompletionInput<'a> {
+    /// How the call reached the gateway.
+    pub served: Served,
+    /// The call's context.
+    pub context: &'a CallContext,
+    /// The call as the caller made it.
+    pub caller: &'a CanonicalCall,
+    /// The call as it was dispatched.
+    pub fin: &'a CanonicalCall,
+    /// The call's one authority and authorized pair.
+    pub scope: &'a AuthorizedScope,
+    /// The session and project the dispatch actually ran with.
+    pub dispatched_pair: DispatchedPair<'a>,
+    /// Whether the call reached its handler.
+    pub dispatched: bool,
+    /// Whether the call took the policy pass, so its after phase runs.
+    pub enforce: bool,
+    /// Whether a large result is offloaded.
+    pub offload: bool,
+    /// Whether the call carries the CLI-internal marker.
+    pub cli_internal: bool,
+    /// The caller's stated intent, which selects the envelope's matches.
+    pub intent: Option<&'a str>,
+    /// The dispatched result.
+    pub result: Value,
+    /// Which kind of value the result is, as the dispatch that produced it says.
+    pub form: ResultForm,
+}
+
+/// The completion pipeline as the gateway's post-dispatch hook: the after phase over the
+/// worker exchange, and the offload store over the hub pool.
+pub struct Completion<C = WorkerLink> {
+    worker: WorkerHandle<C>,
+    pool: Arc<Pool>,
+}
+
+impl<C> Completion<C> {
+    /// Completion sending after phases on the exchange `worker` publishes and storing
+    /// offloaded results through `pool`.
+    pub fn new(worker: WorkerHandle<C>, pool: Arc<Pool>) -> Self {
+        Self { worker, pool }
+    }
+}
+
+impl<C: WorkerChannel + Send + 'static> Completion<C> {
+    /// Runs the op's after phase for `input` with its scope's pair and authority. Whatever
+    /// it answers, the result stands; a failure is logged.
+    async fn after_phase(&self, input: &CompletionInput<'_>) {
+        let request = AfterRequest {
+            caller: input.caller.clone(),
+            dispatched: input.fin.clone(),
+            scope: input.scope.clone(),
+            cli_internal: input.cli_internal,
+            result_type: match input.form {
+                ResultForm::CallToolResult => "call_tool_result",
+                ResultForm::Plain if input.result.is_object() => "dict",
+                ResultForm::Plain => "other",
+            }
+            .to_owned(),
+            result: input.result.clone(),
+        };
+        let failure = match preflight::after(&self.worker, &request).await {
+            Ok(reply) => reply.refused.or(reply.after_error),
+            Err(error) => Some(format!("{error:?}")),
+        };
+        if let Some(failure) = failure {
+            tracing::warn!(
+                server = %input.fin.server,
+                tool = %input.fin.tool,
+                failure = %failure,
+                "the after phase did not complete; the result stands"
+            );
+        }
+    }
+
+    /// The chunks of the stored result that match `intent`, best first.
+    async fn matches(
+        &self,
+        result_id: &str,
+        intent: &str,
+        limit: usize,
+    ) -> Result<Vec<IntentMatch>, StoreError> {
+        let client = self.pool.get().await.map_err(TransactionError::from)?;
+        intent_matches(&**client, result_id, intent, limit).await
+    }
+
+    /// The envelope that replaces `input`'s successful result, or `None` when it stays
+    /// inline: `_maybe_offload_sync` after its classification, storing in the scope's
+    /// dispatch project and session.
+    async fn offload(&self, input: &CompletionInput<'_>) -> Option<Value> {
+        let (server, tool) = (input.fin.server.as_str(), input.fin.tool.as_str());
+        let client = match self.pool.get().await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(%server, %tool, %error, "offload store unreachable; result inline");
+                return None;
+            }
+        };
+        let cfg = match read_config(&**client).await {
+            Ok(mut source) => resolve(&mut source).ok()?,
+            Err(error) => {
+                tracing::warn!(%server, %tool, %error, "offload config unreadable; result inline");
+                return None;
+            }
+        };
+        // The save checks out its own connection, so this one goes back first.
+        drop(client);
+        let result = Json::from(&input.result);
+        let envelope = match decide(&cfg, server, tool, &result, input.form, false) {
+            OffloadDecision::Inline => return None,
+            OffloadDecision::TooLarge(serialized) => {
+                let total = serialized.text.chars().count();
+                too_large_envelope(&cfg, server, tool, &serialized, total)
+            }
+            OffloadDecision::Store(serialized) => {
+                let total = serialized.text.chars().count();
+                let saved = match input.scope.dispatch_project_id() {
+                    Some(project_id) => {
+                        let request = SaveRequest {
+                            project_id,
+                            session_id: input.scope.session_id(),
+                            server_name: server,
+                            tool_name: tool,
+                            content: &serialized.text,
+                            content_kind: serialized.content_kind,
+                            total_chars: total,
+                            chunk_chars: cfg.chunk_chars,
+                        };
+                        save(&self.pool, &request).await
+                    }
+                    None => Err(StoreError::EmptyProject),
+                };
+                match saved {
+                    Ok(stored) => {
+                        let matches = match bounded_intent(input.intent) {
+                            Some(intent) => self
+                                .matches(&stored.result_id, &intent, cfg.intent_match_limit)
+                                .await
+                                .inspect_err(|error| {
+                                    tracing::warn!(%server, %tool, %error, "intent search failed");
+                                })
+                                .ok(),
+                            None => None,
+                        };
+                        build_envelope(
+                            &cfg,
+                            server,
+                            tool,
+                            &serialized,
+                            total,
+                            total,
+                            Some(&stored.result_id),
+                            matches.as_deref(),
+                        )
+                    }
+                    Err(error) => {
+                        tracing::warn!(%server, %tool, %error, "result store failed");
+                        build_envelope(&cfg, server, tool, &serialized, total, 0, None, None)
+                    }
+                }
+            }
+        };
+        let decoded: Result<Value, String> = dumps(&envelope, COMPACT)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()));
+        decoded
+            .inspect_err(|error| {
+                tracing::warn!(%server, %tool, %error, "offload envelope not encodable; result inline");
+            })
+            .ok()
+    }
+}
+
+/// The failure a call answers when its dispatch ran with a pair other than the authorized
+/// one. It is not an argument refusal, so it latches no schema lease.
+fn scope_mismatch(call: &CanonicalCall) -> Value {
+    json!({
+        "success": false,
+        "error": "the call ran; dispatch scope mismatch",
+        "error_code": DISPATCH_SCOPE_MISMATCH,
+        "server_name": call.server,
+        "tool_name": call.tool,
+    })
+}
+
+impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
+    /// Completion observes nothing outside [`PostDispatch::complete`].
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+        _result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            if !input.dispatched {
+                return input.result;
+            }
+            // Nothing below reads the dispatched pair; every later step reads the scope.
+            if input
+                .scope
+                .check_dispatched(&input.dispatched_pair)
+                .is_err()
+            {
+                tracing::warn!(
+                    server = %input.fin.server,
+                    tool = %input.fin.tool,
+                    authorized_session = ?input.scope.session_id(),
+                    authorized_project = ?input.scope.dispatch_project_id(),
+                    dispatched_session = ?input.dispatched_pair.session_id,
+                    dispatched_project = ?input.dispatched_pair.project_id,
+                    "dispatch scope mismatch"
+                );
+                return scope_mismatch(input.fin);
+            }
+            if input.enforce {
+                self.after_phase(&input).await;
+            }
+            let failed =
+                classify_raw_tool_result(&input.result).status == ToolOutcomeStatus::Failed;
+            if input.offload
+                && !failed
+                && let Some(envelope) = self.offload(&input).await
+            {
+                return envelope;
+            }
+            input.result
+        })
+    }
+}
+
+/// How a call entry completes one dispatched Native call.
+pub struct Finish<'a> {
+    pub served: Served,
+    pub context: &'a CallContext,
+    pub caller: &'a CanonicalCall,
+    pub fin: &'a CanonicalCall,
+    /// The session and project the handler was given.
+    pub dispatched_pair: DispatchedPair<'a>,
+    pub enforce: bool,
+    pub offload: bool,
+    pub cli_internal: bool,
+    pub intent: Option<&'a str>,
+    /// Which kind of value the dispatched result is.
+    pub form: ResultForm,
+}
+
+/// What `hook` makes of `result`: the full completion when the call carries an authorized
+/// scope, else the hook's observation of the unchanged result.
+pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) -> Value {
+    let Some(scope) = finish.context.authorized_scope.get() else {
+        hook.after(finish.context, finish.fin, &result).await;
+        return result;
+    };
+    hook.complete(CompletionInput {
+        served: finish.served,
+        context: finish.context,
+        caller: finish.caller,
+        fin: finish.fin,
+        scope,
+        dispatched_pair: finish.dispatched_pair,
+        dispatched: true,
+        enforce: finish.enforce,
+        offload: finish.offload,
+        cli_internal: finish.cli_internal,
+        intent: finish.intent,
+        result,
+        form: finish.form,
+    })
+    .await
+}

@@ -14,6 +14,9 @@ mod candidate;
 #[path = "capabilities.rs"]
 mod capabilities;
 
+#[path = "classifier.rs"]
+mod classifier;
+
 #[path = "config.rs"]
 mod config;
 
@@ -23,17 +26,32 @@ mod config_write;
 #[path = "embedding_switch_journal.rs"]
 mod embedding_switch_journal;
 
+#[path = "endpoint_probe.rs"]
+mod endpoint_probe;
+
 #[path = "grant.rs"]
 mod grant;
 
 #[path = "handshake.rs"]
 mod handshake;
 
+#[path = "preview.rs"]
+mod preview;
+
+#[path = "prompts.rs"]
+mod prompts;
+
+#[path = "secret_routes.rs"]
+mod secret_routes;
+
 #[path = "secret_write.rs"]
 mod secret_write;
 
 #[path = "secrets.rs"]
 mod secrets;
+
+#[path = "shlex.rs"]
+mod shlex;
 
 #[path = "validation.rs"]
 mod validation;

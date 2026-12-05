@@ -18,6 +18,10 @@ mod host_process_fixture;
 #[path = "node_support/mod.rs"]
 mod node_support;
 
+#[path = "a1_native_replay.rs"]
+#[cfg(unix)]
+mod a1_native_replay;
+
 #[path = "admission_agent.rs"]
 #[cfg(unix)]
 mod admission_agent;
@@ -40,6 +44,9 @@ mod admission_local;
 
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
+
+#[path = "ai_family_shells.rs"]
+mod ai_family_shells;
 
 #[path = "callers_replay.rs"]
 mod callers_replay;
@@ -92,11 +99,24 @@ mod logging;
 #[path = "loopback_network.rs"]
 mod loopback_network;
 
+#[path = "mcp_caller_equivalence.rs"]
+mod mcp_caller_equivalence;
+
 #[path = "mcp_caller_sessions.rs"]
 mod mcp_caller_sessions;
 
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
+
+#[path = "mcp_compat_client.rs"]
+mod mcp_compat_client;
+
+#[cfg(unix)]
+#[path = "mcp_compare_tools.rs"]
+mod mcp_compare_tools;
+
+#[path = "mcp_completion.rs"]
+mod mcp_completion;
 
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
@@ -108,6 +128,18 @@ mod mcp_gateway;
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
+#[path = "mcp_gw2_agent.rs"]
+mod mcp_gw2_agent;
+
+#[path = "mcp_gw2_harness.rs"]
+mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_replay.rs"]
+mod mcp_gw2_replay;
+
+#[path = "mcp_gw2_stdio.rs"]
+mod mcp_gw2_stdio;
+
 #[path = "mcp_hosts.rs"]
 mod mcp_hosts;
 
@@ -118,6 +150,28 @@ mod mcp_intercept;
 #[path = "mcp_mount.rs"]
 #[cfg(unix)]
 mod mcp_mount;
+
+#[cfg(unix)]
+#[path = "mcp_policy_bind.rs"]
+mod mcp_policy_bind;
+
+#[path = "mcp_preflight.rs"]
+mod mcp_preflight;
+
+#[cfg(unix)]
+#[path = "mcp_proxy_compat.rs"]
+mod mcp_proxy_compat;
+
+#[path = "mcp_registry_hook.rs"]
+mod mcp_registry_hook;
+
+#[cfg(unix)]
+#[path = "mcp_rest.rs"]
+mod mcp_rest;
+
+#[cfg(unix)]
+#[path = "mcp_rest_cancel.rs"]
+mod mcp_rest_cancel;
 
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
