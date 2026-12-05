@@ -7238,6 +7238,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### AG-3
 
 <!-- gport:kept found:AG-3 -->
+- Remote attention respond (#26170, ruled by #23088 from AG-3's last plan review; Python flaw, ruling 32, D84). A local respond captures the pane, fingerprints it and refuses 409 `prompt_changed` with nothing written (src/gobby/servers/routes/attention.py:456-485). The remote branch returns before any capture (attention.py:454-455). `answer_remote` (attention.py:278-303) checks only the stored identity (:292-295) and injects, and the hub's write carries no prompt identity (attention.py:258-266; src/gobby/hub/remote_terminal.py:25-32; src/gobby/hub/node_commands.py:148-152). So an answer to a prompt on another machine is typed even after that prompt changed. The Rust node fixes it: `terminal.write` gains optional `attention_id` and `fingerprint`, and the node captures 15 lines, fingerprints them with the port of `_pane_fingerprint` (src/gobby/agents/prompt_detector.py:332-336) and refuses `prompt_changed` with zero bytes inside the run's write turn. The fields ride contract v5, and Python's hub sender is left as it is.
 <!-- gport:end found:AG-3 -->
 
 ### ACP-CLIENTS
