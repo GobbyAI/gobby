@@ -12,19 +12,23 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+#[path = "call_tool/cancellation.rs"]
+mod cancellation;
+
 /// Backstop only: each wait returns as soon as its message or request arrives.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Client {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     messages: mpsc::Receiver<Value>,
 }
 
 impl Client {
     fn start(url: &str, home: &std::path::Path) -> Result<Self> {
         std::fs::write(home.join("bootstrap.yaml"), "api_key: test\n")?;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gmcp"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gmcp"));
+        command
             .current_dir(home)
             .env("GOBBY_HOME", home)
             .env("GOBBY_DAEMON_URL", url)
@@ -34,7 +38,12 @@ impl Client {
             // A managed run: these tests cover the machine-key wire contract.
             .env("GOBBY_AGENT_RUN_ID", "run")
             .env_remove("GOBBY_SESSION_ID")
-            .env_remove("GOBBY_PROJECT_ID")
+            .env_remove("GOBBY_PROJECT_ID");
+        Self::spawn(&mut command)
+    }
+
+    fn spawn(command: &mut Command) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -53,14 +62,15 @@ impl Client {
         let stdin = child.stdin.take().context("stdin")?;
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             messages,
         })
     }
 
     fn send(&mut self, value: Value) -> Result<()> {
-        writeln!(self.stdin, "{value}")?;
-        self.stdin.flush()?;
+        let stdin = self.stdin.as_mut().context("stdin closed")?;
+        writeln!(stdin, "{value}")?;
+        stdin.flush()?;
         Ok(())
     }
 
