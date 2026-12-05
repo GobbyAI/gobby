@@ -1,6 +1,6 @@
 """Exporter for the rule-pass corpus.
 
-Each case runs ``RuleEngine.evaluate`` on an isolated test-hub schema, with its synthetic
+Each case runs ``RuleEngine.evaluate`` on an isolated test-hub database, with its synthetic
 rules seeded through ``RuleDefinitionManager``. While the engine runs, each seam method
 and the rule-evaluation audit call are wrapped with ``unittest.mock.patch.object`` and
 the effect dispatcher is wrapped too, so the ordered effect log is observed rather than
@@ -59,7 +59,7 @@ from tests.contracts import (
     rules_seed,
 )
 from tests.fixtures.hub_guard import hub_database_url
-from tests.fixtures.postgres import isolated_test_schema
+from tests.fixtures.postgres import isolated_migrated_database
 
 RECORD_ENV = "GOBBY_CORPUS_RECORD"
 SESSION_ID = rules_seed.SESSION_ID
@@ -270,13 +270,9 @@ def _event_from(
 
 @contextlib.contextmanager
 def _hub_database() -> Iterator[PostgresHubDatabase]:
-    """Create a migrated, empty schema on the isolated test hub and drop it on exit."""
-    from gobby.storage.schema_contract import apply_schema
-
-    base = hub_database_url()
-    with isolated_test_schema(base, "rules") as schema:
-        apply_schema(base, schema=schema)
-        db = PostgresHubDatabase(base + f"?options=-csearch_path%3D{schema}")
+    """Clone a migrated, empty database on the isolated test hub and drop it on exit."""
+    with isolated_migrated_database(hub_database_url()) as url:
+        db = PostgresHubDatabase(url)
         try:
             yield db
         finally:

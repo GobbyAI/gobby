@@ -13,19 +13,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use crate::fixture_database::{empty_database, ready_database};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::startup::readiness::{
     ProbeError, ProductionProbes, ReadinessConfig, ReadinessConfigReader, ReadinessProbes,
     RedactedSecret, StoredConfigReader, run_readiness, run_readiness_with_deadline,
 };
 use gobby_runtime::secrets::SecretStore;
-use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::database::RunDatabase;
 use serde_json::Value;
 use tempfile::TempDir;
 use tracing_subscriber::layer::SubscriberExt;
@@ -55,17 +54,7 @@ const GRAPH_MARKER_NAME: &str = "graph-marker-sentinel-4e7c";
 /// installed first, so every record a later read emits is captured.
 fn run_database() -> Option<RunDatabase> {
     let _ = logs();
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
-        .expect("DATABASE_URL names the isolated test hub");
-    Some(start_run_database(&guard).expect("start a run database"))
+    ready_database()
 }
 
 fn vector() -> Value {
@@ -83,7 +72,6 @@ fn text(vector: &Value, name: &str) -> String {
 /// `fixture` secret, and `config_store` rows for each `(key, raw JSON text)`.
 fn seeded(run: &RunDatabase, rows: &[(&str, &str)]) -> Result<postgres::Client> {
     let mut client = connect_readwrite_without_grant(run.url())?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
     let vector = vector();
     client.execute(
         "INSERT INTO secret_key_material (id, wrapped_dek, kek_posture) \
@@ -489,16 +477,16 @@ fn missing_config_state_row_is_an_error() -> Result<()> {
     Ok(())
 }
 
-/// The baseline's two idempotent role statements, under its advisory lock, and nothing else.
+/// The baseline's two idempotent role statements and nothing else, under the `pg_authid`
+/// lock the schema runner takes before the baseline. Roles are cluster-wide, so that lock
+/// keeps this setup and a concurrent baseline in turn.
 fn runtime_role_only(run: &RunDatabase) -> Result<()> {
     let baseline = gobby_core::schema::BASELINE_SQL;
     let roles = section(baseline, "DO $roles$", "$roles$;")?;
     let membership = section(baseline, "DO $runtime_membership$", "$runtime_membership$;")?;
     let mut client = connect_readwrite_without_grant(run.url())?;
     let mut transaction = client.transaction()?;
-    transaction.batch_execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0))",
-    )?;
+    transaction.batch_execute("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")?;
     transaction.batch_execute(roles)?;
     transaction.batch_execute(membership)?;
     transaction.commit()?;
@@ -519,7 +507,8 @@ fn section<'a>(sql: &'a str, start: &str, end: &str) -> Result<&'a str> {
 
 #[test]
 fn missing_config_tables_fail_readiness_with_the_fixed_text() -> Result<()> {
-    let Some(run) = run_database() else {
+    let _ = logs();
+    let Some(run) = empty_database() else {
         return Ok(());
     };
     let home = home(Kek::Vector);
@@ -1013,9 +1002,6 @@ fn production_probe_failures_carry_fixed_text() -> Result<()> {
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = connect_readwrite_without_grant(run.url())?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
-    drop(client);
     let qdrant_port = refused_port();
     let falkor_port = refused_port();
     let sentinel_qdrant =

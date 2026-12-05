@@ -8,6 +8,10 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod admin_lifecycle;
+mod fixture_database;
+
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
 
@@ -235,3 +239,6 @@ mod ws_envelope_golden;
 
 #[path = "ws_golden_proxy.rs"]
 mod ws_golden_proxy;
+
+#[path = "write_fence_scan.rs"]
+mod write_fence_scan;

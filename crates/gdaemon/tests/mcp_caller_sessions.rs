@@ -24,17 +24,17 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::fixture_database::migrated_database;
 use axum::http::Request;
 use axum::http::request::Parts;
 use gobby_core::mcp::ToolRegistry;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::mcp::caller_sessions::HubCallerSessions;
 use gobby_daemon::mcp::dispatch::CallContext;
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::routing::BackendTable;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
 /// The caller's own project.
@@ -84,12 +84,8 @@ fn caller_database() -> RunDatabase {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     let user = "4d000000-0000-4000-8000-000000000001";
     let machine = "4d000000-0000-4000-8000-000000000002";
     client

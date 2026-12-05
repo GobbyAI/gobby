@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "admin_shutdown_handoff_pending",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/shutdown",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/shutdown",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "handoff_pending"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

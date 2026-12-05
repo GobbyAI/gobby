@@ -38,14 +38,13 @@ from gobby.providers.capabilities.models import ProviderSnapshot
 from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
 from gobby.providers.capabilities.store import ProviderCapabilityStore
 from gobby.storage.hub.postgres import PostgresHubDatabase
-from gobby.storage.schema_contract import apply_schema
+from gobby.storage.hub.write_fence import RawRoute
 from gobby.worker.gate import owner_scope
 from gobby.worker.periodic import families, runtime, steps
 from tests.config_runtime_helpers import static_runtime_capture
 from tests.contracts import periodic_corpus
 from tests.contracts.periodic_corpus import IsShutdownRequested, LoopRun, Sleep
 from tests.contracts.recorder_v3 import RunDatabase
-from tests.fixtures.postgres import isolated_test_schema
 
 PERIODIC = Path(__file__).parent / "periodic"
 CASES: dict[str, Any] = json.loads((PERIODIC / "cases" / "families.json").read_text())
@@ -278,12 +277,12 @@ def fresh_hub(postgres_database_url: str) -> Iterator[Callable[[], Hub]]:
     with contextlib.ExitStack() as stack:
 
         def open_one() -> Hub:
-            schema = stack.enter_context(isolated_test_schema(postgres_database_url, "families"))
-            apply_schema(postgres_database_url, schema=schema)
-            url = postgres_database_url + f"?options=-csearch_path%3D{schema}"
-            db = PostgresHubDatabase(url)
+            run = stack.enter_context(
+                periodic_corpus.isolated_periodic_database(postgres_database_url)
+            )
+            db = PostgresHubDatabase(run.url)
             stack.callback(db.close)
-            return RunDatabase(name=schema, url=url, base_url=postgres_database_url), db
+            return run, db
 
         yield open_one
 
@@ -636,6 +635,9 @@ class IndexStorage:
     def list_orphaned_index_projects(self) -> list[str]:
         return []
 
+    def graph_listing_maintenance_targets(self, active_local_ids: list[str]) -> list[str]:
+        return []
+
 
 @dataclass
 class CodeIndexContext:
@@ -645,6 +647,7 @@ class CodeIndexContext:
     calls: list[str] = field(default_factory=list)
     gcode_gateway: object = None
     launch_factory: object = None
+    graph_namespace_lister: object = None
     daemon_config_breaker: object = None
     config: object = field(default_factory=lambda: DaemonConfig().code_index)
 
@@ -742,7 +745,9 @@ class Bm25Repair:
     healthy: bool
     checks: list[str] = field(default_factory=list)
 
-    def __call__(self, dsn: str, *, timeout_seconds: float) -> dict[str, Any]:
+    def __call__(
+        self, dsn: str, *, timeout_seconds: float, route: RawRoute | None = None
+    ) -> dict[str, Any]:
         self.checks.append(dsn)
         index = {
             "name": "synthetic_bm25_index",

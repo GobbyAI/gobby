@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::fixture_database::migrated_database;
 use axum::Router;
 use axum::body::Body;
 use axum::http::request::Parts;
@@ -32,7 +33,6 @@ use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -47,7 +47,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, mint_session_token, write_capability_signing_key,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -1086,12 +1086,8 @@ fn hub_run_database() -> (RunDatabase, postgres::Client) {
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     client
         .execute(
             "INSERT INTO users (id, email, name, password_hash) \
@@ -1192,9 +1188,11 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
     let surfaces = surfaces();
 
     let mut claimed = Vec::new();
+    let mut verified = Vec::new();
     for (method, route) in signed_routes() {
         let method = Method::from_bytes(method.as_bytes()).expect("a signed method");
         let route = route.as_str();
+        let start = claimed.len();
         for family in &families {
             for prefix in family.prefixes() {
                 if under_prefix(route, prefix) {
@@ -1227,10 +1225,38 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
                 }
             }
         }
+        let (excepted, rest): (Vec<_>, Vec<_>) =
+            claimed.drain(start..).partition(|(name, _, _)| {
+                NATIVELY_VERIFIED_SIGNED_ROUTES.contains(&(*name, method.as_str(), route))
+            });
+        claimed.extend(rest);
+        verified.extend(
+            excepted
+                .into_iter()
+                .map(|(name, route, how)| (name, method.to_string(), route.to_owned(), how)),
+        );
     }
 
     assert_eq!(claimed, Vec::new());
+    // Each exception must still be claimed, so a stale entry fails here too.
+    assert_eq!(
+        verified,
+        [(
+            "admin_lifecycle",
+            "POST".to_owned(),
+            "/api/admin/restart".to_owned(),
+            "claim row"
+        )]
+    );
 }
+
+/// The signed routes a native family may claim, because its admission hands the signature (MAC,
+/// nonce freshness and replay) to a verifier and refuses before any handler runs. Every entry
+/// needs a ruling: the R6 admin lifecycle family sends a signed restart through its
+/// managed-activation port, and GET `/api/admin/cron/protected-runs`, which no family verifies,
+/// stays unclaimed.
+const NATIVELY_VERIFIED_SIGNED_ROUTES: [(&str, &str, &str); 1] =
+    [("admin_lifecycle", "POST", "/api/admin/restart")];
 
 #[test]
 fn recorded_callers_cases_replay_through_the_native_front_door() {

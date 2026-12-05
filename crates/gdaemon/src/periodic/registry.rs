@@ -316,6 +316,12 @@ impl Registry {
         }
     }
 
+    /// The attached generation whose op-group results are recorded.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.state().generation
+    }
+
     /// Shows the runs each recovery slot held on every op group gated on that slot, until the
     /// generation changes.
     pub(crate) fn show_held(&self, held: &BTreeMap<RecoverySlot, Vec<String>>) {

@@ -3,14 +3,20 @@
 use super::{
     pid_file::PidFileClaim,
     shutdown_intent::{ExitReadHold, Intent, IntentMarker},
+    stop::{
+        budget,
+        control::{StopControl, StopRequests},
+    },
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
 };
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
+use crate::startup::gate::StartGate;
 use crate::startup::progress::shared;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use gobby_core::write_fence::WriteFence;
 use gobby_terminals::write_api::TokenSlot;
 use std::{
     collections::BTreeMap,
@@ -24,23 +30,32 @@ use std::{
 };
 use tokio::{
     sync::watch,
-    time::{Instant, interval_at, timeout},
+    time::{Instant, interval_at},
 };
 
 mod child;
 mod group_exit;
 #[cfg(unix)]
 mod handshake;
+mod lifetime;
 mod monitor;
 mod periodic;
 mod spawn;
+mod stop;
+mod teardown;
 
-use child::BackendChild;
-use handshake::HandshakeStep;
-use monitor::Pulse;
+pub(crate) use child::BackendChild;
+use child::lock_reporting;
+use handshake::StartNext;
+use monitor::{BetweenWorkers, Pulse};
+// The unit tests reach this through `use super::*`; the moved child code imports its own.
+#[cfg(test)]
+use std::io;
 
 pub use gobby_core::family::BackendStatus;
 pub use monitor::HEARTBEAT_LOCK_LIMIT;
+pub use stop::MarkerPublish;
+use stop::{RetireEnd, StopEnd};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupervisorExit {
@@ -121,7 +136,9 @@ pub struct BackendSupervisor {
     lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
     /// Publishes the lease as lost without its lock; taken at each lifetime's standby check.
     loss: Option<LeaseLoss>,
-    pid_claim: Option<PidFileClaim>,
+    /// The machine claim. Each admitted marker writer holds a clone until it returns, so the
+    /// flock outlives a cut owner while that writer can still rename.
+    pid_claim: Option<Arc<PidFileClaim>>,
     config: BackendConfig,
     state: watch::Sender<BackendStatus>,
     /// The reason the supervisor is waiting now (a lease-lock holder or the backend's exit),
@@ -135,6 +152,10 @@ pub struct BackendSupervisor {
     exit_read_hold: Option<ExitReadHold>,
     /// False when the lifetime holds the lease and runs its services with no backend child.
     spawns: bool,
+    /// The startup predecessor gate, run on the held lease before anything is admitted.
+    gate: Option<Arc<dyn StartGate>>,
+    /// The write fence of the lifetime admitted last; its epoch rides each worker spawn.
+    fence: Option<WriteFence>,
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
@@ -143,6 +164,26 @@ pub struct BackendSupervisor {
     services: &'static [StartEntry],
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
+    /// The one stop reservation the admin rows and the signals share.
+    stop: StopControl,
+    /// The committed stops, received by the supervise loop alone.
+    stop_requests: tokio::sync::Mutex<StopRequests>,
+    /// How W1 writes each HTTP stop's marker.
+    marker_publish: Arc<dyn MarkerPublish>,
+    /// The admin ports' notices, through which a restart with no worker sends HOLD.
+    notices: Option<Arc<dyn crate::admin_lifecycle::ports::NoticePort>>,
+    /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
+    #[cfg(test)]
+    sigterm_error: Option<i32>,
+    /// The result of W2 and W3 for process timing tests.
+    #[cfg(test)]
+    last_drain: watch::Sender<Option<stop::DrainOutcome>>,
+    /// Holds the spawn await at its return point so a request can arrive while it is pending.
+    #[cfg(test)]
+    spawn_hold: Option<ExitReadHold>,
+    /// The first handshake's injected deadline for deterministic boundary tests.
+    #[cfg(test)]
+    test_readiness_deadline: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Instant>>>,
 }
 
 impl BackendSupervisor {
@@ -167,10 +208,11 @@ impl BackendSupervisor {
     ) -> Self {
         let (state, _) = watch::channel(BackendStatus::Standby);
         let (wait, _) = watch::channel(None);
+        let (stop, stop_requests) = StopControl::new();
         Self {
             lease,
             loss: None,
-            pid_claim: Some(pid_claim),
+            pid_claim: Some(Arc::new(pid_claim)),
             config,
             state,
             wait,
@@ -178,10 +220,40 @@ impl BackendSupervisor {
             generations: GenerationSource::default(),
             exit_read_hold: None,
             spawns: true,
+            gate: None,
+            fence: None,
             recovery: None,
             services: SERVICE_START_ORDER,
             lease_work: periodic::LeaseWork::new(),
+            stop,
+            stop_requests: tokio::sync::Mutex::new(stop_requests),
+            marker_publish: Arc::new(stop::FsMarkerPublish),
+            notices: None,
+            #[cfg(test)]
+            sigterm_error: None,
+            #[cfg(test)]
+            last_drain: watch::channel(None).0,
+            #[cfg(test)]
+            spawn_hold: None,
+            #[cfg(test)]
+            test_readiness_deadline: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_readiness_deadline(
+        mut self,
+        deadline: tokio::sync::oneshot::Receiver<Instant>,
+    ) -> Self {
+        self.test_readiness_deadline = std::sync::Mutex::new(Some(deadline));
+        self
+    }
+
+    /// The supervisor whose lifetimes run `gate` on the held lease, after the entry heartbeat
+    /// and before anything is admitted. A lifetime with no lease runs no gate.
+    pub fn with_gate(mut self, gate: Arc<dyn StartGate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// Installs the recovery driver. A Python-mode supervisor never reaches it.
@@ -189,6 +261,11 @@ impl BackendSupervisor {
         driver.monitor_readiness.set_runner_mode(self.mode);
         self.recovery = Some(driver);
         self
+    }
+
+    /// The stop control the admin rows and the signal path reserve and commit stops through.
+    pub fn stop_control(&self) -> StopControl {
+        self.stop.clone()
     }
 
     /// Replaces the compiled worker start list with `list`. Production keeps the compiled order.
@@ -216,6 +293,34 @@ impl BackendSupervisor {
         match self.mode {
             RunnerMode::Python => None,
             RunnerMode::Rust => Some(&self.generations),
+        }
+    }
+
+    /// The fencing epoch a spawned worker launches at: the admitted lifetime's. A hub or
+    /// standalone runtime always holds a lease, so only a test supervisor has none; its
+    /// worker, which refuses to start without an epoch, launches at a fixture epoch.
+    fn spawn_epoch(&self) -> Option<i64> {
+        let epoch = self.fence.as_ref().map(WriteFence::epoch);
+        #[cfg(test)]
+        if self.lease.is_none() {
+            return epoch.or(Some(1));
+        }
+        epoch
+    }
+
+    /// Drains a child outside a stop: at a shutdown, a lease loss or a lingering announced exit.
+    /// Every such drain goes through here. Rust mode waits for the leader up to 28 s from SIGTERM
+    /// and always sweeps the group; Python mode keeps its whole `drain_timeout` sleep. `on_exit`
+    /// runs once: at the leader's observed exit inside the Rust-mode wait, otherwise once the
+    /// leader is reaped.
+    async fn drain_child(
+        &self,
+        backend: &mut BackendChild,
+        on_exit: impl FnOnce(),
+    ) -> Result<child::Drained> {
+        match self.mode {
+            RunnerMode::Rust => backend.drain_until(budget::from_sigterm, on_exit).await,
+            RunnerMode::Python => backend.drain(self.config.drain_timeout, on_exit).await,
         }
     }
 
@@ -271,95 +376,6 @@ impl BackendSupervisor {
         outcome
     }
 
-    /// Run one ownership lifetime. Refused instances never acquire or spawn again.
-    /// Dropping/cancelling this future kills its child and closes the liveness writer.
-    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
-        if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
-            return Ok(SupervisorExit::Refused);
-        }
-        if self.pid_claim.is_none() {
-            return Ok(SupervisorExit::Stopped);
-        }
-        if let Some(lease) = &self.lease {
-            let mut guard = self.lock_lease(lease, self.config.lease_lock_limit).await?;
-            if let Err(error) = guard.heartbeat().await {
-                tracing::warn!(
-                    target: "gobby.lifecycle",
-                    "backend lease not held at lifetime start: {error:#}"
-                );
-                let standby = Ok(SupervisorExit::Standby);
-                if let Some(driver) = self.recovery_driver() {
-                    driver.after_lifetime(&standby, &**shared());
-                }
-                return standby;
-            }
-            let loss = guard.loss();
-            self.start_active_lease_work()?;
-            drop(guard);
-            self.loss = Some(loss);
-        } else {
-            self.start_lease_work()?;
-        }
-        let result = {
-            let mut pulse = Pulse::new(self);
-            let result = self.supervise(&mut shutdown, &mut pulse).await;
-            // Clear the worker's readiness before draining the lease's periodic and exchange work.
-            if let Some(driver) = self.recovery_driver() {
-                driver.note_child_exited(&**shared());
-            }
-            // The lease keeps its heartbeat through the end, so a loss during the end is published.
-            let exit = result.as_ref().ok().copied();
-            pulse.through(exit, self.end_lease_work(exit)).await;
-            // No heartbeat is left in flight past this point, on any exit.
-            if let Err(error) = pulse.settle().await {
-                tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
-            }
-            result
-        };
-        if let Some(driver) = self.recovery_driver() {
-            driver.after_lifetime(&result, &**shared());
-        }
-        // Nothing verifies the lease from here to its release, so the watch must not read Active
-        // through the release's lock wait. A terminal restart keeps the lease, and its watch.
-        if !matches!(result, Ok(SupervisorExit::RestartTerminals))
-            && let Some(loss) = &self.loss
-        {
-            loss.publish();
-        }
-        // release takes the dedicated connection before awaiting, so failures and
-        // cancellation cannot retain the advisory lock. Keep the machine claim
-        // through lease loss and sticky refusal; release it on stop or error.
-        if !matches!(
-            result,
-            Ok(SupervisorExit::Refused
-                | SupervisorExit::LeaseLost
-                | SupervisorExit::RestartTerminals)
-        ) {
-            self.pid_claim.take();
-            self.state.send_replace(BackendStatus::Stopped);
-        }
-        let release = match &self.lease {
-            _ if matches!(result, Ok(SupervisorExit::RestartTerminals)) => Ok(()),
-            Some(lease) => match self.lock_lease(lease, self.config.lease_lock_limit).await {
-                Ok(mut guard) => guard.release().await,
-                Err(error) => Err(error),
-            },
-            None => Ok(()),
-        };
-        match result {
-            Err(error) => {
-                if let Err(release_error) = release {
-                    tracing::warn!(target: "gobby.lifecycle", "lease release: {release_error:#}");
-                }
-                Err(error)
-            }
-            Ok(outcome) => {
-                release?;
-                Ok(outcome)
-            }
-        }
-    }
-
     async fn supervise(
         &self,
         shutdown: &mut watch::Receiver<bool>,
@@ -380,32 +396,34 @@ impl BackendSupervisor {
             IntentMarker::new(&self.config.home).with_hold(self.exit_read_hold.clone());
         let mut retires = (self.lease_work.retires.try_lock())
             .context("another supervise loop holds the Retire channel")?;
+        let mut requests = (self.stop_requests.try_lock())
+            .context("another supervise loop holds the stop requests")?;
         let mut crashes = 0u32;
-        loop {
-            tokio::select! { biased;
-                _ = shutdown_signal(shutdown) => return Ok(SupervisorExit::Stopped),
-                beaten = pulse.now() => {
-                    if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                        return Ok(SupervisorExit::LeaseLost);
-                    }
+        'spawn: loop {
+            match pulse.prove_before_spawn(shutdown, &mut requests).await {
+                BetweenWorkers::Done(()) => {}
+                BetweenWorkers::Respawn => {
+                    crashes = 0;
+                    continue;
                 }
+                BetweenWorkers::Exit(exit) => return Ok(exit),
             }
             markers.before_spawn().await?;
-            if shutdown_requested(shutdown) {
-                return Ok(SupervisorExit::Stopped);
-            }
             // The round is captured before the spawn, and the row goes pending with it. The
             // pre-spawn steps and each family's `before_spawn` then run with no worker alive.
             if let Some(driver) = self.recovery_driver() {
                 driver.begin_round(&**shared());
-                let ran = pulse.through(None, driver.run_pre_spawn()).await;
-                // `through` can return with a heartbeat in flight or keep a heartbeat error to
-                // itself, so the lease is proven again before anything is spawned on it.
-                if let Err(error) = pulse.now().await {
-                    tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                    return Ok(SupervisorExit::LeaseLost);
-                }
+                let ran = match pulse
+                    .between_workers(shutdown, &mut requests, driver.run_pre_spawn())
+                    .await
+                {
+                    BetweenWorkers::Done(ran) => ran,
+                    BetweenWorkers::Respawn => {
+                        crashes = 0;
+                        continue;
+                    }
+                    BetweenWorkers::Exit(exit) => return Ok(exit),
+                };
                 if let Err(failure) = ran {
                     match disposition(&failure) {
                         Disposition::Exit => {
@@ -419,7 +437,8 @@ impl BackendSupervisor {
                             let delay = crash_delay(crashes);
                             crashes = crashes.saturating_add(1);
                             self.state.send_replace(BackendStatus::Backoff { delay });
-                            if let Some(exit) = pulse.back_off(delay, shutdown).await {
+                            if let Some(exit) = pulse.back_off(delay, shutdown, &mut requests).await
+                            {
                                 return Ok(exit);
                             }
                             continue;
@@ -434,11 +453,27 @@ impl BackendSupervisor {
                         }
                     }
                 }
-                if shutdown_requested(shutdown) {
-                    return Ok(SupervisorExit::Stopped);
-                }
             }
-            let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
+            // Settle any heartbeat still in flight and check for a queued stop before spawning.
+            match pulse.prove_before_spawn(shutdown, &mut requests).await {
+                BetweenWorkers::Done(()) => {}
+                BetweenWorkers::Respawn => {
+                    crashes = 0;
+                    continue;
+                }
+                BetweenWorkers::Exit(exit) => return Ok(exit),
+            }
+            let mut backend = BackendChild::spawn_fenced(
+                &self.config,
+                self.spawn_generations(),
+                self.spawn_epoch(),
+            )
+            .await?;
+            #[cfg(test)]
+            if let Some(ExitReadHold { mut held, parked }) = self.spawn_hold.clone() {
+                parked.notify_one();
+                let _ = held.wait_for(|held| !*held).await;
+            }
             if let Some(driver) = self.recovery_driver() {
                 driver.note_spawned();
             }
@@ -446,39 +481,30 @@ impl BackendSupervisor {
             let pid = backend.child.id().context("spawned backend has no PID")?;
             self.state.send_replace(BackendStatus::Starting { pid });
             // A Rust-mode child answers its handshake before the wait loop supervises it.
-            if let Some(attachment) = backend.worker.as_mut() {
-                match self.await_handshake(attachment, shutdown, pulse).await {
-                    HandshakeStep::Ready => self.attach_generation(backend.worker.take()),
-                    HandshakeStep::Shutdown => {
-                        return self
-                            .drain_for_shutdown(&mut backend, &mut markers, pulse)
-                            .await;
+            if let Some(attachment) = backend.worker.take() {
+                match self
+                    .supervise_handshake(
+                        &mut backend,
+                        attachment,
+                        shutdown,
+                        pulse,
+                        &mut requests,
+                        &mut markers,
+                    )
+                    .await?
+                {
+                    StartNext::Serving => {}
+                    StartNext::Exit(exit) => return Ok(exit),
+                    StartNext::Aborted => continue,
+                    StartNext::Respawn => {
+                        crashes = 0;
+                        continue;
                     }
-                    HandshakeStep::LeaseLost => {
-                        self.reset_admission();
-                        backend.drain(self.config.drain_timeout, || {}).await?;
-                        self.worker_reaped();
-                        self.state.send_replace(BackendStatus::Stopped);
-                        return Ok(SupervisorExit::LeaseLost);
-                    }
-                    HandshakeStep::Failed(error) => {
-                        // The child is ended and reaped here, so its status is known.
-                        backend.kill_group()?;
-                        let status = pulse.through(None, backend.child.wait()).await?;
-                        pulse.through(None, backend.finish_stderr()).await;
-                        if let Some(exit) = self.handle_handshake_failure(&error) {
-                            return Ok(exit);
-                        }
-                        if status.code() == Some(78) {
-                            return Ok(self.refuse_on_exit_78(&backend));
-                        }
-                        // Any other end is a lost reply: a crash. No intent is consulted before a
-                        // handshake, so the next spawn follows the crash backoff directly.
-                        self.state.send_replace(BackendStatus::Stopped);
+                    StartNext::Crash => {
                         let delay = crash_delay(crashes);
                         crashes = crashes.saturating_add(1);
                         self.state.send_replace(BackendStatus::Backoff { delay });
-                        if let Some(exit) = pulse.back_off(delay, shutdown).await {
+                        if let Some(exit) = pulse.back_off(delay, shutdown, &mut requests).await {
                             return Ok(exit);
                         }
                         continue;
@@ -493,28 +519,57 @@ impl BackendSupervisor {
             // The first intent this backend announced, and when the supervisor first saw it.
             let mut announced: Option<(Intent, Instant)> = None;
             // The leader's exit is observed without reaping it, so its group ID stays reserved
-            // while the rest of the group is ended.
+            // while the rest of the group is ended. One wait per spawn, polled across the loop.
             let mut leader_exit = std::pin::pin!(group_exit::leader_exit(i32::try_from(pid)?));
             // Whether the exited worker's admission and generation were already ended.
             let mut fenced = false;
-            let (status, reaped): (ExitStatus, bool) = loop {
+            // `retired_at` is the wall-clock second of a Retire's SIGTERM, when one ended it.
+            let (status, reaped, retired_at): (ExitStatus, bool, Option<f64>) = loop {
                 tokio::select! { biased;
+                    // A committed stop runs its driver to the end inside this arm (Rust mode).
+                    Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
+                        let ended = self
+                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse, None);
+                        match ended.await? {
+                            StopEnd::Exit(exit) => return Ok(exit),
+                            StopEnd::Respawn => {
+                                crashes = 0;
+                                continue 'spawn;
+                            }
+                        }
+                    }
                     _ = shutdown_signal(shutdown) => {
-                        return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
+                        if self.mode == RunnerMode::Python {
+                            return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
+                        }
+                        // A Rust-mode signal runs the same driver, as a stop with no marker.
+                        let stop = pulse.through(None, self.signal_stop(&mut requests)).await;
+                        let ended = self
+                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse, None);
+                        match ended.await? {
+                            StopEnd::Exit(exit) => return Ok(exit),
+                            StopEnd::Respawn => {
+                                crashes = 0;
+                                continue 'spawn;
+                            }
+                        }
                     }
                     exited = &mut leader_exit => {
                         exited?;
                         fenced = true;
                         let end = self.end_exited_worker(&mut backend);
-                        break (pulse.through(None, end).await?, false);
+                        break (pulse.through(None, end).await?, false, None);
                     }
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                            if self.mode == RunnerMode::Rust {
+                                return self.drain_after_lease_loss(&mut backend, None, pulse).await;
+                            }
                             self.reset_admission();
                             // The link is retired before the worker is drained.
                             self.end_generation();
-                            backend.drain(self.config.drain_timeout, || {}).await?;
+                            self.drain_child(&mut backend, || {}).await?;
                             self.worker_reaped();
                             self.state.send_replace(BackendStatus::Stopped);
                             return Ok(SupervisorExit::LeaseLost);
@@ -533,18 +588,30 @@ impl BackendSupervisor {
                             && seen.elapsed() >= self.config.exit_grace
                         {
                             fenced = true;
-                            let drain = backend
-                                .drain(self.config.drain_timeout, || self.fence_exited_worker());
-                            break (pulse.through(None, drain).await?.status, true);
+                            let drain =
+                                self.drain_child(&mut backend, || self.fence_exited_worker());
+                            break (pulse.through(None, drain).await?.status, true, None);
                         }
                     }
-                    // A Retire for the attached generation replaces its worker as a crash; a
-                    // stale one, naming a replaced generation, changes nothing.
+                    // A Retire for the attached generation drains its worker through the stop
+                    // reservation, then takes the exit path below: the marker and shutdown
+                    // mappings, or the crash backoff. A stale one, naming a replaced generation,
+                    // changes nothing.
                     Some(retire) = retires.recv() => {
                         if self.retire_is_current(retire) {
-                            self.end_generation();
-                            backend.kill_group()?;
-                            break (pulse.through(None, backend.child.wait()).await?, false);
+                            let retired = self
+                                .retire_worker(&mut requests, &mut backend, &mut markers, pulse);
+                            match retired.await? {
+                                RetireEnd::Reaped {
+                                    status,
+                                    sigterm_wall,
+                                } => break (status, true, Some(sigterm_wall)),
+                                RetireEnd::Stop(StopEnd::Exit(exit)) => return Ok(exit),
+                                RetireEnd::Stop(StopEnd::Respawn) => {
+                                    crashes = 0;
+                                    continue 'spawn;
+                                }
+                            }
                         }
                     }
                     _ = reports.tick() => {
@@ -562,6 +629,8 @@ impl BackendSupervisor {
                 self.fence_exited_worker();
             }
             if !reaped {
+                // The leader may exit while descendants retain sockets or stderr.
+                // `wait_and_sweep` ended its group before the reap, including exit 78.
                 pulse.through(None, backend.finish_stderr()).await;
             }
             // The leader is reaped and its group is killed: the worker it opened is gone.
@@ -576,7 +645,22 @@ impl BackendSupervisor {
             self.state.send_replace(BackendStatus::Stopped);
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
             // A heartbeat may be in flight here: the read runs beside it, never bare.
-            let intent = pulse.through(None, markers.after_exit(now)).await?;
+            let applied = pulse
+                .through(None, markers.after_exit_with_origin(now))
+                .await?;
+            // The exit path applies a marker however late it came (J8 option A); a Retire's
+            // worker could not have read one written after its SIGTERM.
+            if let (Some((_, source, written)), Some(sigterm_wall)) = (&applied, retired_at)
+                && *written > sigterm_wall
+            {
+                tracing::warn!(
+                    target: "gobby.daemon",
+                    "marker arrived after the retire's SIGTERM; the worker shut down without it: \
+                     source {source}, written {:.3} s after it",
+                    written - sigterm_wall
+                );
+            }
+            let intent = applied.map(|(intent, _, _)| intent);
             if shutdown_requested(shutdown) {
                 return Ok(
                     if matches!(
@@ -602,7 +686,7 @@ impl BackendSupervisor {
             let delay = crash_delay(crashes);
             crashes = crashes.saturating_add(1);
             self.state.send_replace(BackendStatus::Backoff { delay });
-            if let Some(exit) = pulse.back_off(delay, shutdown).await {
+            if let Some(exit) = pulse.back_off(delay, shutdown, &mut requests).await {
                 return Ok(exit);
             }
         }
@@ -624,17 +708,11 @@ impl BackendSupervisor {
     }
 
     /// Ends a worker whose leader exited on its own. Its admission and generation end at the
-    /// observed exit, before the group wait. The leader may leave descendants that retain sockets
-    /// or stderr, exit 78 included; members leaving on their own get a bounded wait before the
-    /// kill, and the leader is reaped last.
-    async fn end_exited_worker(&self, backend: &mut BackendChild) -> std::io::Result<ExitStatus> {
+    /// observed exit, before the group wait; `wait_and_sweep` gives members leaving on their own
+    /// the bounded wait before the kill and reaps the leader last, exit 78 included.
+    async fn end_exited_worker(&self, backend: &mut BackendChild) -> Result<ExitStatus> {
         self.fence_exited_worker();
-        group_exit::end_group_then_reap(
-            &mut backend.child,
-            &mut backend.group,
-            group_exit::GROUP_EXIT_WAIT,
-        )
-        .await
+        backend.wait_and_sweep().await
     }
 
     /// Call only after an exit status was read for the round's child.
@@ -659,12 +737,8 @@ impl BackendSupervisor {
         self.stop_generation_frames();
         let pid = backend.child.id();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
-        let drained = pulse
-            .through(
-                None,
-                backend.drain(self.config.drain_timeout, || self.reset_admission()),
-            )
-            .await?;
+        let drain = self.drain_child(backend, || self.reset_admission());
+        let drained = pulse.through(None, drain).await?;
         tracing::info!(
             target: "gobby.lifecycle",
             pid,
@@ -753,40 +827,13 @@ async fn shutdown_signal(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Takes `lock` for the supervisor. While another task holds it, reports through `reporter` at
-/// each `interval`, and gives up once `limit` has passed, naming the holder.
-async fn lock_reporting<'a, T>(
-    lock: &'a NamedLock<T>,
-    interval: Duration,
-    limit: Duration,
-    reporter: &(dyn Fn(&str) + Send + Sync),
-) -> Result<NamedGuard<'a, T>> {
-    let started = Instant::now();
-    loop {
-        let remaining = limit.saturating_sub(started.elapsed());
-        if let Ok(guard) =
-            timeout(interval.min(remaining), lock.lock_as("backend supervisor")).await
-        {
-            return Ok(guard);
-        }
-        // The attempt that ran out the remaining budget is the last one.
-        if remaining <= interval {
-            bail!(
-                "backend supervisor gave up after {limit:?} waiting on the lease lock, held by {}",
-                lock.holder()
-            );
-        }
-        reporter(&format!(
-            "backend supervisor waiting on the lease lock held by {}",
-            lock.holder()
-        ));
-    }
-}
-
 #[cfg(test)]
 #[path = "backend/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "backend/drain_tests.rs"]
+mod drain_tests;
 #[cfg(test)]
 #[path = "backend/group_exit_tests.rs"]
 mod group_exit_tests;

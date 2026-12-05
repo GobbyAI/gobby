@@ -29,17 +29,20 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::t1_join_end;
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::lifecycle::recovery::cron::CRON_RECONCILE_OP;
 use crate::lifecycle::recovery::driver::{HorizonRule, RecoveryDriver, RecoveryRow, Round};
+use crate::lifecycle::stop::budget::{StopBudget, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::{ExchangeError, LendFuture, Request, Retire, lend};
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, RunnerMode, WORKER_PROTOCOL_VERSION, WorkerCallError, WorkerSession,
 };
+use crate::lifecycle::worker_ops::OpError;
 use crate::periodic::{
     AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
     Registry, SegmentSpec, Statuses,
@@ -627,6 +630,40 @@ fn prerequisite_probes(failing: RecoverySlot) -> Vec<Registration> {
     registry.freeze()
 }
 
+// T1's join end (J18).
+
+#[test]
+fn t1_join_ends_250_ms_past_a_cut_deadline_still_ahead() {
+    let t0 = Instant::now();
+    let budget = StopBudget::starting(t0);
+    let deadline = t0 + Duration::from_millis(5250);
+    let end = t1_join_end(&budget, deadline, t0 + Duration::from_secs(1));
+    assert_eq!(end, t0 + Duration::from_millis(5500));
+}
+
+#[test]
+fn t1_join_of_a_late_cut_ends_250_ms_past_the_call() {
+    let t0 = Instant::now();
+    let budget = StopBudget::starting(t0);
+    let deadline = t0 + Duration::from_millis(5250);
+    let end = t1_join_end(&budget, deadline, t0 + Duration::from_secs(20));
+    assert_eq!(end, t0 + Duration::from_millis(20_250));
+}
+
+#[test]
+fn t1_join_of_a_cut_near_the_teardown_is_capped_so_t2_to_t4_keep_their_time() {
+    let t0 = Instant::now();
+    let budget = StopBudget::starting(t0);
+    let deadline = t0 + Duration::from_millis(5250);
+    let end = t1_join_end(&budget, deadline, t0 + Duration::from_millis(29_100));
+    assert_eq!(
+        end,
+        t0 + Duration::from_millis(29_250),
+        "the join ends by teardown less T2, T3 and T4: t0 + 29.25 s"
+    );
+    assert_eq!(end, budget.teardown - (T2_LEASE + T3_GUARD + T4_SERVICES));
+}
+
 // The lease work's own calls.
 
 #[tokio::test(start_paused = true)]
@@ -1055,10 +1092,12 @@ async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
         .filter(|group| !withheld_groups.contains(*group))
         .cloned()
         .collect();
-    let (ready, admitted) = supervise(&mut supervisor, async {
+    // The statuses are read while the generation is attached: the stop that ends the run
+    // detaches it, and a detached generation withholds nothing.
+    let (ready, admitted, statuses) = supervise(&mut supervisor, async {
         let ready = ready_ran(&home, 1).await;
         let admitted = wait_until(ADMIT_WAIT, || started_groups(&home, 1) == expected).await;
-        (ready, admitted)
+        (ready, admitted, probe.statuses())
     })
     .await;
     WithheldRun {
@@ -1067,7 +1106,7 @@ async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
         failed_steps: op_call(&home, 1, READY).map(|call| call["params"]["failed_steps"].clone()),
         all,
         withheld_groups,
-        statuses: probe.statuses(),
+        statuses,
         admitted,
         started: started_groups(&home, 1),
     }
@@ -1664,6 +1703,148 @@ async fn an_announced_stop_sends_the_worker_no_further_periodic_frame() {
     );
 }
 
+// The lifecycle op handle.
+
+/// A recovery op the fixture serves with no params; its default reply is 0.
+const SANDBOX: &str = "recovery.sandbox_reaping";
+/// How long one call through the op handle may take.
+const OP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How many times spawn `spawn` was called with `op`.
+fn op_calls(home: &Path, spawn: u64, op: &str) -> usize {
+    spawn_ops(home, spawn)
+        .iter()
+        .filter(|record| record["name"] == json!(op))
+        .count()
+}
+
+/// What the op handle answered across one supervised lifetime.
+struct OpsRun {
+    /// Whether generation 1 attached, and the handle's generation then.
+    attached: bool,
+    first_generation: Option<u64>,
+    /// The first call's answer, and whether it reached spawn 1.
+    first: Result<Value, OpError>,
+    first_reached: bool,
+    /// The answer once generation 1's stop flag was set, and whether a frame followed it.
+    stopped: Result<Value, OpError>,
+    stopped_wrote: bool,
+    /// Whether generation 2 replaced it on the handle, and the call that followed.
+    replaced: bool,
+    fresh: Result<Value, OpError>,
+    fresh_reached: bool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_ops_handle_follows_each_generation_with_a_fresh_stop_flag() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let ops = supervisor.worker_ops();
+    let unattached = ops
+        .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+        .await;
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let retire = supervisor.retire_sender();
+    let home = tempdir.path().to_path_buf();
+    let handle = ops.clone();
+    let run = supervise(&mut supervisor, async move {
+        let attached = ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || clients.published().contains(&1)).await;
+        let first_generation = handle.current().map(|client| client.generation());
+        let before = op_calls(&home, 1, SANDBOX);
+        let first = handle
+            .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+            .await;
+        let first_reached = op_calls(&home, 1, SANDBOX) == before + 1;
+        if let Some(client) = handle.current() {
+            client.stop_flag().set();
+        }
+        let stopped = handle
+            .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+            .await;
+        let stopped_wrote = op_calls(&home, 1, SANDBOX) > before + 1;
+        let _ = retire.send(Retire { generation: 1 });
+        let replaced = ready_ran(&home, 2).await
+            && wait_until(ADMIT_WAIT, || {
+                handle
+                    .current()
+                    .is_some_and(|client| client.generation() == 2)
+            })
+            .await;
+        let before = op_calls(&home, 2, SANDBOX);
+        let fresh = handle
+            .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+            .await;
+        let fresh_reached = op_calls(&home, 2, SANDBOX) == before + 1;
+        OpsRun {
+            attached,
+            first_generation,
+            first,
+            first_reached,
+            stopped,
+            stopped_wrote,
+            replaced,
+            fresh,
+            fresh_reached,
+        }
+    })
+    .await;
+    client_collector.abort();
+    let ended = ops
+        .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+        .await;
+    assert_eq!(
+        unattached,
+        Err(OpError::NotServing),
+        "before any Ready the handle serves nothing"
+    );
+    assert!(run.attached, "generation 1 attached");
+    assert_eq!(
+        run.first_generation,
+        Some(1),
+        "the Ready arm published generation 1's op client"
+    );
+    assert_eq!(
+        run.first,
+        Ok(json!(0)),
+        "the call returned the worker's reply"
+    );
+    assert!(run.first_reached, "the call reached generation 1's worker");
+    assert_eq!(
+        run.stopped,
+        Err(OpError::Channel),
+        "generation 1's stop flag refuses its calls"
+    );
+    assert!(!run.stopped_wrote, "no frame followed the stop");
+    assert!(
+        run.replaced,
+        "generation 2 replaced generation 1 on the handle"
+    );
+    assert_eq!(
+        run.fresh,
+        Ok(json!(0)),
+        "generation 2's own flag is unset after generation 1 stopped"
+    );
+    assert!(run.fresh_reached, "the call reached generation 2's worker");
+    assert_eq!(
+        ended,
+        Err(OpError::NotServing),
+        "after the lease work ends the handle serves nothing"
+    );
+}
+
+// The stop driver's tests run the same fixture worker with its SIGTERM handler added.
+#[path = "stop_tests/mod.rs"]
+mod stop_tests;
+
 // The daemon's own lease, read from the bootstrap file under its home.
 
 /// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
@@ -1719,7 +1900,7 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home, false);
+    let (registry, deps) = super::daemon_lease(home, &BTreeSet::new(), None, false);
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -1806,4 +1987,134 @@ async fn a_missing_bootstrap_is_a_hub_that_admits_the_hub_only_groups() {
         "every hub-only group is admitted: {:?}",
         lease.admitted
     );
+}
+
+/// A family that only names itself, for the activation entries the native-family set reads.
+struct NamedFamily(&'static str);
+
+impl gobby_core::route_family::RouteFamily<()> for NamedFamily {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn router(&self) -> axum::Router<()> {
+        axum::Router::new()
+    }
+}
+
+static GATED_FAMILY: NamedFamily = NamedFamily("probe-gated-family");
+const UNGATED_STEP: &str = "probe-ungated-step";
+
+fn probe_native(
+    _database_url: &str,
+    _fence: Option<&gobby_core::write_fence::WriteFence>,
+) -> std::io::Result<Arc<dyn NativeStep>> {
+    Ok(Arc::new(ProbeNative {
+        runs: Arc::default(),
+        stubborn: false,
+        ended: Arc::default(),
+    }))
+}
+
+/// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
+fn gated_lease() -> (Registry, [crate::periodic::natives::NativeEntry; 2]) {
+    let mut ungated = native_group();
+    ungated.group = "probe-ungated".to_owned();
+    ungated.segments = vec![SegmentSpec::Native {
+        step: UNGATED_STEP.to_owned(),
+        skip_rest_on_error: false,
+        error_scope: "pass".to_owned(),
+    }];
+    let entries = [
+        crate::periodic::natives::NativeEntry {
+            step: NATIVE_STEP,
+            group: NATIVE_GROUP,
+            family: Some(GATED_FAMILY.0),
+            hub_only: false,
+            construct: probe_native,
+        },
+        crate::periodic::natives::NativeEntry {
+            step: UNGATED_STEP,
+            group: "probe-ungated",
+            family: None,
+            hub_only: false,
+            construct: probe_native,
+        },
+    ];
+    (Registry::new(vec![native_group(), ungated]), entries)
+}
+
+#[test]
+fn a_family_gated_native_binds_when_its_family_runs_native() {
+    let (registry, entries) = gated_lease();
+    let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+        family: &GATED_FAMILY,
+        backend: gobby_core::bootstrap::RouteBackend::Native,
+    }]);
+    super::bind_natives(
+        &registry,
+        &entries,
+        "postgresql://unused",
+        None,
+        &families,
+        true,
+    );
+    assert_eq!(
+        registry.bound_natives(),
+        [NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]
+    );
+}
+
+#[test]
+fn a_hub_only_native_binds_on_a_hub_and_stays_with_the_worker_on_a_node() {
+    for (hub, bound) in [
+        (true, vec![NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]),
+        (false, vec![UNGATED_STEP.to_owned()]),
+    ] {
+        let (registry, mut entries) = gated_lease();
+        entries[0].hub_only = true;
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &GATED_FAMILY,
+            backend: gobby_core::bootstrap::RouteBackend::Native,
+        }]);
+        super::bind_natives(
+            &registry,
+            &entries,
+            "postgresql://unused",
+            None,
+            &families,
+            hub,
+        );
+        assert_eq!(registry.bound_natives(), bound, "hub {hub}");
+    }
+}
+
+#[test]
+fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
+    for backend in [
+        gobby_core::bootstrap::RouteBackend::Proxy,
+        gobby_core::bootstrap::RouteBackend::Compare,
+    ] {
+        let (registry, entries) = gated_lease();
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &GATED_FAMILY,
+            backend,
+        }]);
+        super::bind_natives(
+            &registry,
+            &entries,
+            "postgresql://unused",
+            None,
+            &families,
+            true,
+        );
+        // Admission schedules only bound natives, so the worker keeps the gated step.
+        assert_eq!(
+            registry.bound_natives(),
+            [UNGATED_STEP.to_owned()],
+            "{backend:?}"
+        );
+    }
 }

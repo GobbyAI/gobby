@@ -22,14 +22,12 @@ from gobby.workflows.task_claim_state import (
     assert_task_edit_paths_available,
     effective_tool_cwd,
     normalize_task_checkout_root,
-    sanctioned_worktree_root,
     task_edited_file_set_for_checkout,
 )
 from gobby.workflows.task_dirty_state import paths_committed_after_async
 from gobby.workflows.task_tool_bindings import TaskToolBindings
 from gobby.workflows.worktree_shell_attribution import (
     attribute_settled_call,
-    is_registered_worktree,
     mark_session_had_edits_if_claimed,
     overlapped_worktree_paths,
     release_structured_edit_calls,
@@ -156,23 +154,6 @@ class EditAttributionMixin(EventHandlersBase):
                     variables, task_id, [relative_path], os.fspath(root)
                 )
 
-    def _snapshot_shell_writes(self, event: HookEvent, session_id: str) -> None:
-        """Remember the claimed-task ledger paths this Bash call may rewrite, before it runs."""
-        db = getattr(self._session_manager, "db", None)
-        root = _call_worktree_root(event)
-        if db is None or root is None:
-            return
-        call_id = tool_execution_id(event)
-        if call_id is None:
-            self.logger.debug("Bash call has no tool-call id; claimed task edits not snapshotted")
-            return
-        try:
-            SessionVariableManager(db).snapshot_claimed_shell_edits(
-                session_id, os.fspath(root), call_id
-            )
-        except Exception:
-            self.logger.warning("Failed to snapshot claimed task edits", exc_info=True)
-
     def _adopt_shell_writes(
         self, event: HookEvent, session_id: str, *, job_tree: dict[str, Any] | None = None
     ) -> None:
@@ -214,30 +195,25 @@ class EditAttributionMixin(EventHandlersBase):
             return None
         return tree.record() if tree is not None else None
 
-    def _begin_worktree_shell_call(
-        self, event: HookEvent, session_id: str, project_id: str | None
-    ) -> None:
-        """Register a Bash call run in a linked worktree, so that overlapping calls see each other.
-
-        A failure registers nothing, so the changed paths stay foreign rather than block the call.
-        """
+    def _begin_shell_call(self, event: HookEvent, session_id: str) -> None:
+        """Track an isolated checkout's dirty paths, or previously proven edits elsewhere."""
         try:
             db = getattr(self._session_manager, "db", None)
             root = _call_worktree_root(event)
             call_id = tool_execution_id(event)
             if db is None or root is None or call_id is None:
                 return
-            if not is_registered_worktree(db, project_id, root):
+            manager = SessionVariableManager(db)
+            bound = TaskToolBindings(manager, session_id).isolated_shell_call(event, root)
+            if bound is None:
+                manager.snapshot_claimed_shell_edits(session_id, root, call_id)
                 return
+            started_at, attributable = bound
             before = run_coro_blocking(
                 worktree_digests(root), self._event_loop, self.logger, label="worktree_digests"
             )
             if before is None:
                 return
-            manager = SessionVariableManager(db)
-            attributable = project_id is not None and sanctioned_worktree_root(
-                db, manager.get_variables(session_id), root, project_id
-            )
             manager.begin_worktree_shell_call(
                 session_id,
                 root,
@@ -245,7 +221,7 @@ class EditAttributionMixin(EventHandlersBase):
                 before=before,
                 attributable=attributable,
                 now=time.time(),
-                task_started_at=TaskToolBindings(manager, session_id).started_at(event),
+                task_started_at=started_at,
                 read_only=event.data.get("canonical_read_only") is True,
             )
         except Exception:

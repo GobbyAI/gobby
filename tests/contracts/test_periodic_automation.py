@@ -33,7 +33,6 @@ from gobby.config.app import DaemonConfig
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.pipelines import LocalPipelineExecutionManager
-from gobby.storage.schema_contract import apply_schema
 from gobby.storage.sessions import SessionManager
 from gobby.storage.tasks import LocalTaskManager
 from gobby.system_automation import SystemAutomationLoop
@@ -44,7 +43,6 @@ from tests.config_runtime_helpers import static_runtime_capture
 from tests.contracts import periodic_corpus
 from tests.contracts.periodic_corpus import IsShutdownRequested, LoopRun, Sleep
 from tests.contracts.recorder_v3 import RunDatabase
-from tests.fixtures.postgres import isolated_test_schema
 
 PERIODIC = Path(__file__).parent / "periodic"
 CASES: dict[str, Any] = json.loads((PERIODIC / "cases" / "automation.json").read_text())
@@ -175,13 +173,13 @@ def fresh_hub(postgres_database_url: str) -> Iterator[Callable[[], Hub]]:
     with contextlib.ExitStack() as stack:
 
         def open_one() -> Hub:
-            schema = stack.enter_context(isolated_test_schema(postgres_database_url, "automation"))
-            apply_schema(postgres_database_url, schema=schema)
-            url = postgres_database_url + f"?options=-csearch_path%3D{schema}"
-            db = PostgresHubDatabase(url)
+            run = stack.enter_context(
+                periodic_corpus.isolated_periodic_database(postgres_database_url)
+            )
+            db = PostgresHubDatabase(run.url)
             stack.callback(db.close)
             seed(db)
-            return RunDatabase(name=schema, url=url, base_url=postgres_database_url), db
+            return run, db
 
         yield open_one
 

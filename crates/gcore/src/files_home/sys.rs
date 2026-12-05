@@ -175,6 +175,18 @@ pub(crate) fn rename_no_replace(
     Err(io::Error::from(ErrorKind::Unsupported))
 }
 
+/// `linkat(from_dir, from, to_dir, to)`, which refuses with `EEXIST` when `to` is taken and never
+/// follows a symlink. Its one caller is the capability signing key, which builds with
+/// `route-family`.
+#[cfg(feature = "route-family")]
+pub(crate) fn link_at(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
+    // SAFETY: both names are NUL-terminated and both descriptors are open directories.
+    match unsafe { libc::linkat(from_dir, from.as_ptr(), to_dir, to.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// `unlinkat(directory, name, flags)`.
 pub(crate) fn unlink_at(directory: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     // SAFETY: `name` is NUL-terminated and `directory` is an open directory descriptor.

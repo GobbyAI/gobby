@@ -16,20 +16,20 @@ use gobby_cron::family::CRON;
 use gobby_projects::PROJECTS;
 use gobby_runtime::RuntimeFamily;
 
-use super::FrontDoorState;
-use super::health::HealthFamily;
-use super::routes::TerminalFamily;
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
 use super::surfaces::{
     MachinesFamily, NodeChannelFamily, NodeInternalFamily, RuntimeChallengeFamily, WsBridgeFamily,
     WsNativeFamily,
 };
+use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
+use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::startup::family::StartupProgressFamily;
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
+    &AdminLifecycleFamily,
     &CRON,
     &HealthFamily,
     &PROJECTS,

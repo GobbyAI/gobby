@@ -1,5 +1,8 @@
 use postgres::Client;
 
+use crate::write_fence::WriteFence;
+use crate::write_fence::sync::{GuardedError, transaction};
+
 fn test_schema_created_epoch(schema_name: &str) -> Option<i64> {
     // A non-public hub owns `<schema>_agent_auth`; it ages with its hub.
     let hub_schema = schema_name
@@ -30,10 +33,13 @@ fn test_schema_is_sweep_eligible(schema_name: &str, cutoff_epoch: i64) -> bool {
     test_schema_created_epoch(schema_name).is_some_and(|epoch| epoch <= cutoff_epoch)
 }
 
+/// Drops the aged, unlocked test schemas. With `fence`, each DROP runs in a guarded
+/// transaction under it, so a sweep whose lease authority has passed drops nothing.
 pub fn sweep_test_schemas(
     client: &mut Client,
     cutoff_epoch: i64,
-) -> Result<usize, postgres::Error> {
+    fence: Option<&WriteFence>,
+) -> Result<usize, GuardedError> {
     let candidates = client.query(
         "SELECT schema_name FROM information_schema.schemata \
          WHERE schema_name LIKE 'gobby_test_%'",
@@ -56,7 +62,7 @@ pub fn sweep_test_schemas(
             continue;
         }
 
-        let sweep_result = sweep_candidate(client, &schema_name, cutoff_epoch);
+        let sweep_result = sweep_candidate(client, &schema_name, cutoff_epoch, fence);
         let unlock_result =
             client.query_one("SELECT pg_advisory_unlock(hashtext($1))", &[&lease_schema]);
         match sweep_result {
@@ -77,7 +83,8 @@ fn sweep_candidate(
     client: &mut Client,
     candidate_name: &str,
     cutoff_epoch: i64,
-) -> Result<bool, postgres::Error> {
+    fence: Option<&WriteFence>,
+) -> Result<bool, GuardedError> {
     let current = client.query_opt(
         "SELECT schema_name FROM information_schema.schemata WHERE schema_name = $1",
         &[&candidate_name],
@@ -90,13 +97,71 @@ fn sweep_candidate(
         return Ok(false);
     }
     let quoted_name = schema_name.replace('"', "\"\"");
-    client.batch_execute(&format!("DROP SCHEMA \"{quoted_name}\" CASCADE"))?;
+    let drop_schema = format!("DROP SCHEMA \"{quoted_name}\" CASCADE");
+    match fence {
+        Some(fence) => transaction(client, fence, |txn| txn.batch_execute(&drop_schema))?,
+        None => client.batch_execute(&drop_schema)?,
+    }
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_schema_is_sweep_eligible;
+    use super::{sweep_test_schemas, test_schema_is_sweep_eligible};
+    use crate::write_fence::WriteFence;
+    use crate::write_fence::sync::GuardedError;
+    use postgres::{Client, NoTls};
+
+    fn schema_exists(client: &mut Client, name: &str) -> bool {
+        client
+            .query_opt(
+                "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
+                &[&name],
+            )
+            .expect("the schema lookup runs")
+            .is_some()
+    }
+
+    /// A fenced sweep drops nothing once its epoch has rotated, and drops under the current one.
+    /// Only the case's own schema is old enough for its cutoff.
+    #[test]
+    fn fenced_sweep_drops_only_under_the_current_epoch() -> anyhow::Result<()> {
+        let url = match gobby_test_support::hub_guard::database_url_with_env(&|name| {
+            std::env::var(name).ok()
+        }) {
+            Ok(url) => url,
+            Err(gobby_test_support::hub_guard::DbUrlError::Unset) => return Ok(()),
+            Err(error) => panic!("{error}"),
+        };
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let token = &nonce[..16];
+        let runtime = format!("gobby_fence_sweep_{nonce}");
+        let candidate = format!("gobby_test_100_{}_fence_{nonce}", std::process::id());
+        let mut client = Client::connect(&url, NoTls)?;
+        client.batch_execute(&format!(
+            "CREATE SCHEMA {runtime}; CREATE SCHEMA {candidate}; SET search_path TO {runtime}; \
+             CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, \
+             fencing_epoch bigint NOT NULL); \
+             INSERT INTO deployment_runtime VALUES ('{token}', 2)"
+        ))?;
+
+        let stale = sweep_test_schemas(&mut client, 100, Some(&WriteFence::new(token, 1)));
+        let kept = schema_exists(&mut client, &candidate);
+        let current = sweep_test_schemas(&mut client, 100, Some(&WriteFence::new(token, 2)));
+        let dropped = !schema_exists(&mut client, &candidate);
+        client.batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {candidate} CASCADE; DROP SCHEMA {runtime} CASCADE"
+        ))?;
+
+        assert!(
+            matches!(stale, Err(GuardedError::Stale(_))),
+            "a rotated epoch refuses the drop: {stale:?}"
+        );
+        assert!(kept, "the refused sweep dropped nothing");
+        assert_eq!(current.ok(), Some(1), "the current epoch drops the schema");
+        assert!(dropped);
+        Ok(())
+    }
 
     #[test]
     fn sweep_eligibility_requires_an_aged_six_part_test_schema_name() {
