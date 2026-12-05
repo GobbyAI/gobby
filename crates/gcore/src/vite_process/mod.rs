@@ -27,7 +27,7 @@ mod windows;
 mod tests;
 
 pub use pid_file::remove as remove_pid_file;
-pub use processes::{Processes, SystemProcesses};
+pub use processes::{CleanupGate, Processes, SystemProcesses};
 pub use spawn::{SpawnRequest, StartGate, UiServer, ViteLogOpen, spawn, spawn_with};
 pub use stop::{StopRequest, stop, stop_with};
 pub use tree::ProcessTree;

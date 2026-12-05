@@ -2,9 +2,18 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::process_identity::table;
+
+use super::pid_file;
+
+/// Serialize one startup cleanup signal or PID-file removal with the owner's stop.
+pub trait CleanupGate: Send + Sync {
+    /// Run the action while cleanup is allowed, or return `Interrupted` without running it.
+    fn run(&self, action: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>;
+}
 
 /// Reads, signals and waits on other processes.
 ///
@@ -26,8 +35,59 @@ pub trait Processes: Send + Sync {
     fn terminate(&self, pid: u32) -> io::Result<()>;
     /// End `pid` at once. The error kind is `NotFound` when no such process exists.
     fn kill(&self, pid: u32) -> io::Result<()>;
+    /// Remove the UI PID record.
+    fn remove_pid_file(&self, home: &Path) -> io::Result<()> {
+        pid_file::remove(home)
+    }
     /// Block this thread for `duration`.
     fn sleep(&self, duration: Duration);
+}
+
+pub(super) struct GuardedProcesses {
+    pub(super) inner: Arc<dyn Processes>,
+    pub(super) gate: Arc<dyn CleanupGate>,
+}
+
+impl Processes for GuardedProcesses {
+    fn is_alive(&self, pid: u32) -> bool {
+        self.inner.is_alive(pid)
+    }
+
+    fn start_time(&self, pid: u32) -> Option<f64> {
+        self.inner.start_time(pid)
+    }
+
+    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        self.inner.cmdline(pid)
+    }
+
+    fn cwd(&self, pid: u32) -> Option<PathBuf> {
+        self.inner.cwd(pid)
+    }
+
+    fn children_recursive(&self, pid: u32) -> Option<Vec<u32>> {
+        self.inner.children_recursive(pid)
+    }
+
+    fn listening_on(&self, port: u16) -> Vec<u32> {
+        self.inner.listening_on(port)
+    }
+
+    fn terminate(&self, pid: u32) -> io::Result<()> {
+        self.gate.run(&mut || self.inner.terminate(pid))
+    }
+
+    fn kill(&self, pid: u32) -> io::Result<()> {
+        self.gate.run(&mut || self.inner.kill(pid))
+    }
+
+    fn remove_pid_file(&self, home: &Path) -> io::Result<()> {
+        self.gate.run(&mut || self.inner.remove_pid_file(home))
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.inner.sleep(duration);
+    }
 }
 
 /// The operating system's processes. A pid of 0 or 1 is never signalled.

@@ -75,7 +75,7 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
             if !quiet {
                 log::debug!("Error reading UI PID file: {reason}");
             }
-            return pid_file::remove(home).map(|()| true);
+            return processes.remove_pid_file(home).map(|()| true);
         }
     };
     let pid = record.pid;
@@ -86,7 +86,7 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
         if !quiet {
             log::debug!("UI server not running (stale PID file with PID {pid})");
         }
-        return pid_file::remove(home).map(|()| true);
+        return processes.remove_pid_file(home).map(|()| true);
     }
 
     // Python goes on without a start time when none was recorded either
@@ -109,16 +109,16 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
     match server.fate(processes) {
         Fate::Running => {}
         // The descendants may be those of the process that has its pid now.
-        Fate::Exited => return pid_file::remove(home).map(|()| true),
+        Fate::Exited => return processes.remove_pid_file(home).map(|()| true),
         Fate::Unknown => return Ok(false),
     }
     let Some(children) = children else {
-        return pid_file::remove(home).map(|()| true);
+        return processes.remove_pid_file(home).map(|()| true);
     };
 
     match processes.terminate(pid) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return pid_file::remove(home).map(|()| true);
+            return processes.remove_pid_file(home).map(|()| true);
         }
         result => result?,
     }
@@ -146,7 +146,7 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
         Fate::Exited => {}
         Fate::Unknown => return Ok(false),
     }
-    pid_file::remove(home).map(|()| true)
+    processes.remove_pid_file(home).map(|()| true)
 }
 
 /// `is_test_protect_enabled` (`src/gobby/utils/env.py:16-28`).

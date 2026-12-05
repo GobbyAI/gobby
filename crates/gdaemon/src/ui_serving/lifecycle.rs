@@ -1,5 +1,6 @@
 //! The native UI owns one Vite start per active lease.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use gobby_core::bootstrap::{
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{Activation, FamilyMode, HookError};
 use gobby_core::vite_process::{
-    ProcessTree, SpawnRequest, StartGate, ViteLogOpen, remove_pid_file, spawn,
+    CleanupGate, ProcessTree, SpawnRequest, StartGate, ViteLogOpen, remove_pid_file, spawn,
 };
 use tokio::sync::watch;
 
@@ -166,9 +167,31 @@ impl Attempt {
     }
 }
 
-impl StartGate for Attempt {
+impl CleanupGate for Attempt {
+    fn run(&self, action: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        let process = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if process.stopping {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        action()
+    }
+}
+
+struct StartupGate<'a> {
+    attempt: &'a Arc<Attempt>,
+}
+
+impl StartGate for StartupGate<'_> {
+    fn cleanup_gate(&self) -> Option<Arc<dyn CleanupGate>> {
+        Some(self.attempt.clone())
+    }
+
     fn prepare_vite(&self) -> ViteLogOpen {
-        let mut process = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut process = self
+            .attempt
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if process.stopping {
             return ViteLogOpen::Stopped;
         }
@@ -177,7 +200,11 @@ impl StartGate for Attempt {
     }
 
     fn admit(&self, step: &mut dyn FnMut() -> Option<ProcessTree>) -> bool {
-        let mut process = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut process = self
+            .attempt
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if process.stopping {
             return false;
         }
@@ -248,7 +275,7 @@ async fn run(
         ws_port: endpoint.ws_port,
         environment: &surroundings.environment,
     };
-    let mut server = spawn(request, &*attempt).await;
+    let mut server = spawn(request, &StartupGate { attempt: &attempt }).await;
     if let Some(server) = &mut server
         && let Err(error) = server.child.wait().await
     {

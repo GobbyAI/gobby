@@ -11,9 +11,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::{Child, ChildStderr, Command};
 
-use super::processes::Found;
+use super::processes::{Found, GuardedProcesses};
 use super::tree::{ProcessTree, end};
-use super::{Environment, Processes, StopRequest, SystemProcesses};
+use super::{CleanupGate, Environment, Processes, StopRequest, SystemProcesses};
 use super::{install, pid_file, port, stop_with, ui_log};
 
 /// `src/gobby/cli/utils_ui.py:292`.
@@ -45,6 +45,11 @@ pub struct SpawnRequest<'a> {
 
 /// Lets the owner of a start end it.
 pub trait StartGate: Send + Sync {
+    /// Share the owner's stop gate with blocking startup cleanup when needed.
+    fn cleanup_gate(&self) -> Option<Arc<dyn CleanupGate>> {
+        None
+    }
+
     /// Choose how to open Vite's log. An owner that reserves the open separately can
     /// track preparation that is still in flight at shutdown.
     fn prepare_vite(&self) -> ViteLogOpen {
@@ -55,8 +60,9 @@ pub trait StartGate: Send + Sync {
     /// to end.
     ///
     /// There are up to three steps: start the install, start Vite, and
-    /// write `ui.pid`. An owner that runs steps under the lock it sets its stop flag under
-    /// knows every child. A step that starts a child returns its tree, which the owner may
+    /// write `ui.pid`. Starting Vite also opens the log when using [`ViteLogOpen::DuringAdmit`].
+    /// An owner that runs steps under the lock it sets its stop flag under knows every
+    /// child. A step that starts a child returns its tree, which the owner may
     /// kill until the next such step or the end of the start. When `ui.pid` is refused, the
     /// start ends and reaps Vite itself.
     fn admit(&self, step: &mut dyn FnMut() -> Option<ProcessTree>) -> bool;
@@ -103,6 +109,13 @@ pub async fn spawn_with(
     gate: &dyn StartGate,
     processes: Arc<dyn Processes>,
 ) -> Option<UiServer> {
+    let processes: Arc<dyn Processes> = match gate.cleanup_gate() {
+        Some(gate) => Arc::new(GuardedProcesses {
+            inner: processes,
+            gate,
+        }),
+        None => processes,
+    };
     stop_previous(&request, &processes).await;
     if !free_port(&request, &processes).await {
         return None;
