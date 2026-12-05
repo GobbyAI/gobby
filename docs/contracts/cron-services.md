@@ -36,6 +36,15 @@ Agent credentials can create and edit admitted non-shell jobs. They cannot mutat
 shell job, convert jobs to shell, or manually run, toggle or delete jobs. Protected
 job policy applies inside the write transaction.
 
+A session cookie reaches every Cron HTTP route as its user. A browser-testing cookie,
+which confines its caller to one project, passes the shared front door's credential,
+liveness, loopback and selector checks and then reaches only the five reads: the job
+list, a job, a job's runs, a run and a run's output. Each read runs inside the
+confinement's project, so the list holds only that project's jobs. Another project's
+job, run history, run or output answers 404.
+The five writes and the protected-runs admin read answer 403. No Cron MCP tool serves
+a confined caller.
+
 An omitted patch field leaves the stored value intact. Explicit null clears eligible
 nullable fields. Schedule edits validate the merged row under lock, and toggle-on
 requires a valid future occurrence. HTTP maps these rules through the exact schedule,
