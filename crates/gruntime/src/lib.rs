@@ -8,6 +8,7 @@ mod grant;
 mod handshake;
 pub mod json;
 pub mod pystr;
+pub mod pyyaml;
 pub mod secret_write;
 pub mod secrets;
 pub mod validation;
