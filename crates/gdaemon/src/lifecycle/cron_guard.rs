@@ -14,6 +14,11 @@ impl ProtectedRunsPort for CronGuard {
         &self,
         _caller: &Caller,
     ) -> BoxFuture<'_, Result<Vec<Value>, PortUnavailable>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async {
+            let runs = self.0.list().await.map_err(|_| PortUnavailable)?;
+            runs.into_iter()
+                .map(|run| serde_json::to_value(run).map_err(|_| PortUnavailable))
+                .collect()
+        })
     }
 }

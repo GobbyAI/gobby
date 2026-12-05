@@ -7,7 +7,7 @@ use axum::extract::Request;
 use axum::http::header::{ALLOW, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Response, StatusCode as Status};
-use axum::routing::any;
+use axum::routing::{any, get};
 use chrono::Utc;
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class, http};
@@ -88,11 +88,19 @@ impl<'a> Route<'a> {
 }
 
 pub(crate) fn router<S: Clone + Send + Sync + 'static>(family: CronFamily) -> Router<S> {
+    let protected_family = family.clone();
     let handler = any(move |request: Request| {
         let family = family.clone();
         async move { serve(&family, request).await }
     });
     Router::new()
+        .route(
+            PROTECTED_RUNS,
+            get(move |request: Request| {
+                let family = protected_family.clone();
+                async move { protected_runs(&family, request).await }
+            }),
+        )
         .route("/api/cron/jobs", handler.clone())
         .route("/api/cron/jobs/{id}", handler.clone())
         .route("/api/cron/jobs/{id}/toggle", handler.clone())
@@ -100,6 +108,38 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(family: CronFamily) -> Ro
         .route("/api/cron/jobs/{id}/runs", handler.clone())
         .route("/api/cron/runs/{id}", handler.clone())
         .route("/api/cron/runs/{id}/output", handler)
+}
+
+pub(crate) const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
+
+async fn protected_runs(family: &CronFamily, request: Request) -> Response<Body> {
+    let (parts, _) = request.into_parts();
+    match admission::of(&parts) {
+        Admission::Rejected(refusal) => return refusal.clone().into_response(),
+        Admission::Unauthenticated => {
+            return Refusal::new(Status::UNAUTHORIZED, Some("missing_auth")).into_response();
+        }
+        Admission::Admitted(
+            Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. },
+        ) => {}
+        Admission::Admitted(_) => return Refusal::new(Status::FORBIDDEN, None).into_response(),
+    }
+    let Some(service) = family.protected() else {
+        return json_response(
+            Status::SERVICE_UNAVAILABLE,
+            json!({"detail": "runner unavailable"}),
+        );
+    };
+    match service.list().await {
+        Ok(runs) => json_response(Status::OK, json!({"runs": runs})),
+        Err(error) => {
+            tracing::warn!(%error, "protected Cron runs unavailable");
+            json_response(
+                Status::SERVICE_UNAVAILABLE,
+                json!({"detail": "runner unavailable"}),
+            )
+        }
+    }
 }
 
 pub(crate) type Rejection = (Status, Value);

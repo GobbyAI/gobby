@@ -234,7 +234,7 @@ fn default_timezone() -> String {
     "UTC".to_owned()
 }
 
-fn wire_time(time: &DateTime<Utc>) -> String {
+pub(crate) fn wire_time(time: &DateTime<Utc>) -> String {
     let precision = if time.nanosecond() == 0 {
         SecondsFormat::Secs
     } else {

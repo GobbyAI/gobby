@@ -11,6 +11,7 @@ use gobby_cron::admission::ManualAdmission;
 use gobby_cron::executor::{ActionResult, action_timeout};
 use gobby_cron::model::{ActionType, RunStatus};
 use gobby_cron::output_files::OutputFiles;
+use gobby_cron::protection::{self, ProtectedRun};
 use gobby_cron::runs::Runs;
 use gobby_cron::scheduler::{
     ClaimedRun, RECONCILIATION_PENDING, RecoveryReport, RunOutcome, SchedulerConfig, StopSignal,
@@ -32,6 +33,8 @@ mod tests;
 
 pub struct CronSettings {
     pub scheduler: SchedulerConfig,
+    /// The action deadline, before the stale-run reconciliation grace period.
+    pub running_timeout: Duration,
     pub check_interval_seconds: u64,
     pub cleanup_after_days: i64,
 }
@@ -141,6 +144,25 @@ impl CronLease {
             .context("acquire cron recovery connection")?;
         let mut runtime = self.runtime.lock().await;
         Ok(runtime.recover(&mut db, Utc::now()).await?)
+    }
+
+    pub(crate) async fn protected_runs(&self) -> Result<Vec<ProtectedRun>, DomainError> {
+        let timeout = (self.binding.capture)()
+            .map_err(|_| {
+                DomainError::new(
+                    Class::Unavailable,
+                    "Cron scheduler configuration is unavailable",
+                )
+            })?
+            .running_timeout;
+        let (machine, owner) = self.runtime.lock().await.scheduler.protection_owner()?;
+        let db = self.binding.pool.get().await.map_err(|_| {
+            DomainError::new(Class::Unavailable, "Cron scheduler storage is unavailable")
+        })?;
+        let runs = protection::list(&**db, machine, owner, Utc::now(), timeout).await?;
+        drop(db);
+        self.runtime.lock().await.scheduler.require_reconciled()?;
+        Ok(runs)
     }
 
     pub(crate) async fn stop(&self, bound: Duration) {
@@ -273,11 +295,12 @@ impl CronLease {
         settings: &CronSettings,
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
-        let timeout =
-            Duration::from_secs(u64::try_from(settings.scheduler.stale_run_timeout_seconds)?);
-        let prepared = action_timeout(claim.job.action_config.get("timeout_seconds"), timeout)
-            .map_err(|error| error.to_string())
-            .and_then(|budget| actions.claim(claim).map(|worker| (worker, budget)));
+        let prepared = action_timeout(
+            claim.job.action_config.get("timeout_seconds"),
+            settings.running_timeout,
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|budget| actions.claim(claim).map(|worker| (worker, budget)));
         let (worker, budget) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {

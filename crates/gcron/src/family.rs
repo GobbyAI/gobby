@@ -25,6 +25,7 @@ pub type ManualRunner =
 pub struct CronFamily {
     pool: Option<Arc<Pool>>,
     manual: Option<Arc<ManualRunner>>,
+    protected: Option<ProtectedService>,
     files: Option<OutputFiles>,
     context: Option<&'static OnceLock<CronFamily>>,
 }
@@ -33,6 +34,7 @@ static SERVICES: OnceLock<CronFamily> = OnceLock::new();
 pub static CRON: CronFamily = CronFamily {
     pool: None,
     manual: None,
+    protected: None,
     files: None,
     context: Some(&SERVICES),
 };
@@ -54,8 +56,13 @@ impl CronFamily {
     }
 
     #[must_use]
-    pub fn with_protected(self, _protected: ProtectedService) -> Self {
+    pub fn with_protected(mut self, protected: ProtectedService) -> Self {
+        self.protected = Some(protected);
         self
+    }
+
+    pub(crate) fn protected(&self) -> Option<&ProtectedService> {
+        self.current().protected.as_ref()
     }
 
     pub fn manual(&self) -> Option<&ManualRunner> {
@@ -89,7 +96,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CronFamily {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        Route::of(parts).is_some()
+        (parts.method == Method::GET
+            && parts.uri.path() == http::PROTECTED_RUNS
+            && self.protected().is_some())
+            || Route::of(parts).is_some()
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
@@ -104,6 +114,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CronFamily {
                     manual: ctx
                         .extension::<ManualService>()
                         .map(|service| Arc::clone(&service.0)),
+                    protected: ctx.extension::<ProtectedService>().as_deref().cloned(),
                     files: ctx.extension::<OutputFiles>().as_deref().cloned(),
                     context: None,
                 });

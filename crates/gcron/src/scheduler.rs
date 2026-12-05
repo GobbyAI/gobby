@@ -323,6 +323,12 @@ impl Scheduler {
         }
     }
 
+    /// The local identity may expose a restart lease only after recovery succeeds.
+    pub fn protection_owner(&self) -> Result<(Uuid, Uuid), DomainError> {
+        self.require_reconciled()?;
+        Ok((self.machine_id, self.owner_id))
+    }
+
     fn admission_owner(&self, config: &SchedulerConfig) -> AdmissionOwner {
         AdmissionOwner {
             machine_id: self.machine_id,

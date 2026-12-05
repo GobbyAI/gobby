@@ -1,6 +1,7 @@
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -43,6 +44,11 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
         Utc::now(),
     )
     .await?;
+    fixture.client.execute(
+        "UPDATE cron_jobs SET action_config = action_config || '{\"restart_protected\": true}'::jsonb
+          WHERE id = $1",
+        &[&job],
+    ).await?;
     let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
         fixture.url().parse()?,
         tokio_postgres::NoTls,
@@ -54,6 +60,7 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
         || {
             Ok(CronSettings {
                 scheduler: SchedulerConfig::default(),
+                running_timeout: Duration::from_secs(1_440),
                 check_interval_seconds: 60,
                 cleanup_after_days: 7,
             })
@@ -73,6 +80,7 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
         scheduler: Scheduler::new(machine, owner),
     };
     let lease = CronLease::new(Arc::new(binding), runtime);
+    assert!(lease.protected_runs().await.is_err());
     let error = lease
         .manual(project, job)
         .await
@@ -86,6 +94,10 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
         claim.run.scheduler_owner.as_deref(),
         Some(owner.to_string().as_str())
     );
+    let protected = lease.protected_runs().await?;
+    assert_eq!(protected.len(), 1);
+    assert_eq!(protected[0].run_id.to_string(), claim.run.id);
+    assert!(protected[0].remaining_seconds <= 1_440.0);
     assert_eq!(
         timeout(LEASE_LOSS_BOUND, dispatches.recv()).await?,
         Some((job.to_string(), claim.run.id))
@@ -95,6 +107,7 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
         ManualAdmission::Active
     ));
     lease.stop(LEASE_LOSS_BOUND).await;
+    assert!(lease.protected_runs().await.is_err());
     assert!(dispatches.try_recv().is_err());
     let count: i64 = fixture
         .client
@@ -154,6 +167,7 @@ async fn native_lease(
     .build()?;
     let settings = || CronSettings {
         scheduler: SchedulerConfig::default(),
+        running_timeout: Duration::from_secs(1_440),
         check_interval_seconds: 1,
         cleanup_after_days: 7,
     };
