@@ -20,6 +20,7 @@
 //! before any is printed, and failure messages print no bootstrap or grant bytes.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -504,28 +505,60 @@ fn role(execution: Uuid, generation: i32) -> String {
     format!("gobby_agent_{}_{generation}", execution.simple())
 }
 
-// Captured logs: the crate's own records, kept so tests can check them for credential material.
+// Captured logs: the crate's own events, kept so tests can check them for credential material.
+// They are what gdaemon's subscriber records, which takes `tracing` events under a `gobby`
+// target and nothing from the `log` macros.
 
 struct Capture;
 
 static CAPTURE: Capture = Capture;
-static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+static RECORDS: Mutex<Vec<(tracing::Level, String)>> = Mutex::new(Vec::new());
 /// What `tokio_postgres` sent, in order: each statement it prepared and each batch, which is how
 /// it opens and ends a transaction. Its records of executed statements hold parameters, such as
 /// a role's password, and are never kept.
 static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// An event's message and fields as one text.
+struct EventText(String);
+
+impl tracing::field::Visit for EventText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let _ = write!(self.0, "{field}={value:?} ");
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "gobby.runtime"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = EventText(String::new());
+        event.record(&mut text);
+        if let Ok(mut records) = RECORDS.lock() {
+            records.push((*event.metadata().level(), text.0));
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 impl log::Log for Capture {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("gobby_runtime")
+        metadata.target().starts_with("tokio_postgres")
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata())
-            && let Ok(mut records) = RECORDS.lock()
-        {
-            records.push((record.level(), format!("{}", record.args())));
-        }
         if record.target().starts_with("tokio_postgres") {
             let message = format!("{}", record.args());
             if ["preparing query ", "executing statement batch: "]
@@ -548,11 +581,13 @@ fn log_mark() -> usize {
         if log::set_logger(&CAPTURE).is_ok() {
             log::set_max_level(log::LevelFilter::Trace);
         }
+        tracing::subscriber::set_global_default(Capture)
+            .expect("no other subscriber in the test process");
     });
     RECORDS.lock().map_or(0, |records| records.len())
 }
 
-fn logs_since(mark: usize) -> Vec<(log::Level, String)> {
+fn logs_since(mark: usize) -> Vec<(tracing::Level, String)> {
     RECORDS
         .lock()
         .map(|records| records.get(mark..).unwrap_or_default().to_vec())
@@ -2093,7 +2128,7 @@ async fn rotation_restore_failure_still_revokes_successor() -> Result<()> {
         assert!(
             logs_since(mark)
                 .iter()
-                .any(|(level, _)| *level <= log::Level::Warn),
+                .any(|(level, _)| *level <= tracing::Level::WARN),
             "the restore failure is logged (managed_credentials.py:665-668)"
         );
         assert!(
@@ -2163,7 +2198,7 @@ async fn post_rename_dir_fsync_failure_counts_as_success() -> Result<()> {
         assert!(
             logs_since(mark)
                 .iter()
-                .any(|(level, _)| *level <= log::Level::Warn),
+                .any(|(level, _)| *level <= tracing::Level::WARN),
             "the directory sync failure is logged"
         );
         assert_eq!(
@@ -2479,7 +2514,7 @@ async fn sweep_skips_failed_candidates() -> Result<()> {
             assert_eq!(
                 logged
                     .iter()
-                    .filter(|(level, message)| *level == log::Level::Error
+                    .filter(|(level, message)| *level == tracing::Level::ERROR
                         && message.contains(&failed.run.to_string()))
                     .count(),
                 1,
@@ -2812,6 +2847,18 @@ async fn failed_signing_read_refuses_only_a_run_with_a_grant() -> Result<()> {
         let mark = log_mark();
         let result = rotate_due_on_hub(&db.url, fixture.work.path(), None).await;
         assert_logs_secret_free(mark, &[SECRET], "failed signing read");
+        let logged = logs_since(mark);
+        for named in ["no grant signing context", &granted.run.to_string()] {
+            assert_eq!(
+                logged
+                    .iter()
+                    .filter(|(level, message)| *level == tracing::Level::ERROR
+                        && message.contains(named))
+                    .count(),
+                1,
+                "one error names {named}"
+            );
+        }
         assert_ne!(
             heartbeat_row(db, fixture.machine).await?,
             heartbeat,

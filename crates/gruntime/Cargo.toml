@@ -31,6 +31,7 @@ regex = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
 tokio-postgres = "0.7.18"
+tracing = "0.1.44"
 axum = { version = "0.8", default-features = false }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres", "postgres-pool", "route-family"] }
 serde = { version = "1", features = ["derive"] }
