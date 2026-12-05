@@ -13,7 +13,6 @@
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -91,16 +90,22 @@ fn every_stubbed_tool_resolves_to_its_argv_capturing_stub_first_on_the_path() {
 #[test]
 fn a_hung_child_is_killed_at_its_case_timeout_and_reported_as_timed_out() {
     let dir = tempfile::tempdir().expect("probe dir");
-    // `sleep` runs as the probe's own child, so killing only the probe would leave it holding
-    // the output pipes for its full 30 seconds.
-    let hung = probe(dir.path(), "sleep 30\n");
+    // The probe's own child sleeps and then writes `ended`, holding the output pipes until it has.
+    // Killing only the probe would leave that child to write the file before the run returns.
+    let ended = dir.path().join("ended");
+    let hung = probe(
+        dir.path(),
+        &format!(
+            "(sleep 30; echo ended > '{}') &\nwait\n",
+            ended.to_string_lossy()
+        ),
+    );
     let case = case_with(json!({"argv": ["schema", "--help"], "timeout_s": 0.5}));
-    let started = Instant::now();
     let run = run_sealed_with_database(&case, &hung, TARGET_URL, Some(PROBE_RUN_DATABASE_URL))
         .expect("a timed-out run is a result");
 
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        !ended.exists(),
         "the hung child's process group was not killed at its timeout"
     );
     assert!(run.timed_out, "the expired timeout is not reported");
