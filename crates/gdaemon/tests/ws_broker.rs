@@ -182,9 +182,11 @@ async fn confined_broker_refuses_subscription_controls_without_state_change() {
         let frames = browser.drain().await;
         let replies = texts(&frames);
         assert_eq!(replies.len(), 1);
-        let response: Value = serde_json::from_str(replies[0]).unwrap();
-        assert_eq!(response["type"], "error", "{control}");
-        assert_eq!(response["message"], "Browser message refused");
+        assert_eq!(
+            replies[0],
+            super::seam_ws::confined_refusal_frame(),
+            "{control}"
+        );
         let selected = json!({"type": "workspace_event", "workspace_id": "X"});
         let foreign = json!({"type": "workspace_event", "workspace_id": "Y"});
         broker.publish(&foreign, &batch(&["foreign"]));
@@ -206,6 +208,70 @@ async fn confined_broker_refuses_subscription_controls_without_state_change() {
         broker.receive(&browser.registration, application),
         Some(application)
     );
+}
+
+/// Python's confinement check runs before dispatch, so a confined caller's frame without a
+/// string type meets the uniform refusal. An unconfined caller keeps the broker's error.
+#[tokio::test(start_paused = true)]
+async fn confined_broker_refuses_frames_without_a_string_type() {
+    let broker = BroadcastBroker::default();
+    let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    let mut operator = connect(&broker, 2, EntryMode::Browser, false);
+    for frame in [
+        r#"{"type":1}"#,
+        r#"{"type":null}"#,
+        r#"{"events":["*"]}"#,
+        "{\"\\u0074ype\":1}",
+    ] {
+        assert_eq!(
+            broker.receive(&browser.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&browser.drain().await),
+            vec![super::seam_ws::confined_refusal_frame()],
+            "{frame}: confined"
+        );
+        assert_eq!(
+            broker.receive(&operator.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&operator.drain().await),
+            vec![
+                r#"{"type": "error", "code": "ERROR", "message": "Message type must be a string"}"#
+            ],
+            "{frame}: unconfined"
+        );
+    }
+    // A control is never allow-listed, so a malformed one is refused too.
+    let malformed = r#"{"type":"subscribe","events":[1]}"#;
+    assert_eq!(broker.receive(&browser.registration, malformed), None);
+    assert_eq!(
+        texts(&browser.drain().await),
+        vec![super::seam_ws::confined_refusal_frame()],
+        "malformed control: confined"
+    );
+    // Python answers invalid JSON and a non-object before confinement.
+    for (frame, message) in [
+        ("{", "Invalid JSON format"),
+        ("[]", "Message must be a JSON object"),
+    ] {
+        assert_eq!(
+            broker.receive(&browser.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&browser.drain().await),
+            vec![format!(
+                r#"{{"type": "error", "code": "ERROR", "message": "{message}"}}"#
+            )],
+            "{frame}: confined"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -69,6 +69,8 @@
 
 use axum::http::request::Parts;
 use gobby_core::admission::{self, Admission, Caller, LauncherScope};
+use gobby_core::capability_token::SESSION_TOKEN_KIND;
+use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value as Json, json};
 use uuid::Uuid;
@@ -95,6 +97,9 @@ enum Kind {
         project_id: String,
         machine_id: String,
         scope_user_id: Option<String>,
+        /// Whether the claims' token kind is `session`. A managed token naming only its
+        /// execution is an agent token.
+        session_token: bool,
     },
     /// Execution the daemon owns.
     DaemonOwned(DaemonOwnedAuthority),
@@ -162,6 +167,7 @@ impl EffectAuthority {
                 project_id: claims.project_id.clone(),
                 machine_id: claims.machine_id.clone(),
                 scope_user_id: machine_owner(db, &claims.machine_id).await,
+                session_token: claims.kind == SESSION_TOKEN_KIND,
             },
         };
         Ok(EffectAuthority(kind))
@@ -182,6 +188,38 @@ impl EffectAuthority {
         }
     }
 
+    /// The verified caller a Native handler running under this authority is given.
+    pub fn tool_caller(&self) -> ToolCaller {
+        match &self.0 {
+            Kind::ApiKey { scope_user_id } => ToolCaller::ApiKey {
+                user_id: scope_user_id.clone(),
+            },
+            Kind::Browser { scope_user_id } => ToolCaller::Browser {
+                user_id: scope_user_id.clone(),
+            },
+            Kind::Agent {
+                session_id,
+                scope_user_id,
+                session_token: true,
+                ..
+            } => ToolCaller::Session {
+                session_id: session_id.clone(),
+                user_id: scope_user_id.clone(),
+            },
+            Kind::Agent {
+                session_id,
+                scope_user_id,
+                ..
+            } => ToolCaller::Agent {
+                session_id: session_id.clone(),
+                user_id: scope_user_id.clone(),
+            },
+            Kind::DaemonOwned(authority) => ToolCaller::DaemonOwned {
+                launcher: authority.launcher.clone(),
+            },
+        }
+    }
+
     /// The authority's wire object.
     pub fn to_wire(&self) -> Json {
         match &self.0 {
@@ -197,6 +235,7 @@ impl EffectAuthority {
                 project_id,
                 machine_id,
                 scope_user_id,
+                session_token: _,
             } => json!({
                 "class": "agent",
                 "session_id": session_id,

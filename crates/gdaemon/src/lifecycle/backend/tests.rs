@@ -525,17 +525,18 @@ async fn admission_resets_when_the_backend_drains() -> Result<()> {
     Ok(())
 }
 
-/// What one observed stop drain showed: whether the worker was still alive when admission
-/// closed, and how long after the stop admission stayed Open.
+/// What one observed stop drain showed: whether the worker had been reaped, and whether it had
+/// exited, when admission closed, and how long after the stop admission stayed Open.
 struct ObservedDrain {
     /// The worker's pid, from its `Starting` status.
     pid: u32,
-    alive_at_close: bool,
+    unreaped_at_close: bool,
+    exited_at_close: bool,
     open_after_stop: Duration,
 }
 
 /// A stop drain leaves the generation Open through the worker's grace window, so the Stop hooks
-/// sent then are forwarded, and closes admission only once the worker has been reaped.
+/// sent then are forwarded. A worker that the drain has to kill is reaped before admission closes.
 #[tokio::test]
 async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> Result<()> {
     // The worker ignores SIGTERM, so it lives through the whole grace and is reaped only after
@@ -548,8 +549,8 @@ async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> 
     )
     .await?;
     assert!(
-        !observed.alive_at_close,
-        "admission closed while the draining worker was still alive"
+        !observed.unreaped_at_close,
+        "admission closed before the killed worker was reaped"
     );
     Ok(())
 }
@@ -560,7 +561,10 @@ async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> 
     // sleep ends at once on the drain's SIGTERM; the grace is far longer than the test's bound.
     let grace = Duration::from_secs(20);
     let observed = observe_stop_drain(r#"["/bin/sleep","60"]"#, grace).await?;
-    assert!(!observed.alive_at_close);
+    assert!(
+        observed.exited_at_close,
+        "admission closed while the worker still ran"
+    );
     assert!(
         observed.open_after_stop < Duration::from_secs(5),
         "admission stayed Open {:?} after the worker exited, inside a {grace:?} grace",
@@ -898,23 +902,27 @@ async fn observe_armed_stop_drain(
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let open_after_stop = stopped_at.elapsed();
-        // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
-        let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
-        Ok::<_, anyhow::Error>((pid, generation, alive, open_after_stop))
+        let leader = i32::try_from(pid)?;
+        // kill(pid, 0) also succeeds for an exited worker that is not reaped yet, so it cannot
+        // tell whether the worker still ran.
+        let unreaped = super::group_exit::leader_unreaped(leader)?;
+        let exited = !unreaped || super::child::leader_has_exited(leader);
+        Ok::<_, anyhow::Error>((pid, generation, unreaped, exited, open_after_stop))
     };
     let (exit, observed) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), observe)
     })
     .await?;
     assert_eq!(exit?, SupervisorExit::Stopped);
-    let (pid, generation, alive_at_close, open_after_stop) = observed?;
+    let (pid, generation, unreaped_at_close, exited_at_close, open_after_stop) = observed?;
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
     assert!(!snapshot.opened_worker_live);
     Ok(ObservedDrain {
         pid,
-        alive_at_close,
+        unreaped_at_close,
+        exited_at_close,
         open_after_stop,
     })
 }
