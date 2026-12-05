@@ -2107,8 +2107,9 @@ fn an_unknown_parameter_named_with_an_unassigned_code_point_prints_escaped_as_py
 /// except path's schema guidance (tool_execution.py:743-783): the message as its error, the
 /// default hint, and the tool's input schema as get_tool_schema gives it
 /// (tool_discovery.py:154-159), which the wrapper prints only when it is not empty
-/// (server.py:371-375). The schema is an object even when empty, so call_tool's latch records
-/// the lease (tool_execution.py:222-234, schema_guidance.py:44-65).
+/// (server.py:371-375); each row's tool declares properties, so both print it. The schema is an
+/// object, so call_tool's latch records the lease (tool_execution.py:222-234,
+/// schema_guidance.py:44-65).
 #[tokio::test]
 async fn a_raised_argument_error_answers_pythons_guidance_and_latches_the_schema_lease() {
     let store = Arc::new(RecordingStore::default());
@@ -2119,7 +2120,7 @@ async fn a_raised_argument_error_answers_pythons_guidance_and_latches_the_schema
             NATIVE,
             "first_tool",
             json!({"raise": "fixture rejects the missing value"}),
-            "Error: fixture rejects the missing value\n\nReview the schema for the accepted arguments."
+            "Error: fixture rejects the missing value\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"invalid\": {},\n    \"refuse\": {},\n    \"raise\": {},\n    \"returned_failure\": {}\n  }\n}"
                 .to_owned(),
         ),
         (
