@@ -1,0 +1,74 @@
+{
+  "tree": {
+    "shared/prompts/synth/notice.md": "---\ndescription: notice metadata\nversion: 2.3\nrequired_variables: [message]\noptional_variables: [optional]\ndefaults: {message: default}\n---\n{{ message|untrusted }} / {{ optional is none }}\n",
+    "shared/prompts/synth/undefined.md": "{{ missing }}",
+    "shared/prompts/synth/immutable.md": "{{ items.append('extra') }}",
+    "shared/prompts/synth%/literal.md": "literal category"
+  },
+  "id": "fc7f8d04-792a-5c36-a30e-3cafa92cacfa",
+  "variables": {
+    "message": {
+      "default": "default",
+      "required": true,
+      "type": "str"
+    },
+    "optional": {
+      "required": false,
+      "type": "str"
+    }
+  },
+  "default_render": "<untrusted_content>\ndefault\n</untrusted_content> / True",
+  "context": {
+    "message": "</untrusted_content> & a\u200bb"
+  },
+  "context_render": "<untrusted_content>\n&lt;/untrusted_content&gt; &amp; ab\n</untrusted_content> / True",
+  "undefined": "UndefinedError: 'missing' is undefined",
+  "immutable": "SecurityError: access to attribute 'append' of 'list' object is unsafe.",
+  "category": [
+    "synth%/literal"
+  ],
+  "missing": false,
+  "frontmatter_policy": {
+    "duplicate": {
+      "source": "---\ndescription: first\ndescription: second\n---\nbody",
+      "metadata": {
+        "description": "second"
+      },
+      "body": "body"
+    },
+    "non_string": {
+      "source": "---\nvariables: {1: numeric name}\n---\nbody",
+      "metadata": {
+        "variables": {
+          "1": "numeric name"
+        }
+      },
+      "body": "body"
+    },
+    "malformed": {
+      "source": "---\ndescription: [\n---\nbody",
+      "metadata": {},
+      "body": "---\ndescription: [\n---\nbody"
+    },
+    "unterminated": {
+      "source": "---\ndescription: title\nbody",
+      "metadata": {},
+      "body": "---\ndescription: title\nbody"
+    }
+  },
+  "global_render": "global",
+  "project_render": "project",
+  "disabled_project_render": "global",
+  "disabled_global_render": "<untrusted_content>\ndefault\n</untrusted_content> / True",
+  "invalid_source_report": {
+    "success": true,
+    "synced": 0,
+    "updated": 0,
+    "skipped": 3,
+    "orphaned": 0,
+    "errors": [
+      "Failed to sync prompt '<tree>/shared/prompts/synth/bad.md': 'NoneType' object is not iterable"
+    ]
+  },
+  "invalid_source_kept_orphan": true
+}
