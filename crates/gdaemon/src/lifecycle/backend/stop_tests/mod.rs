@@ -23,8 +23,10 @@ use crate::lifecycle::stop::control::{MarkerSpec, StopControl, StopIntent, StopR
 use crate::lifecycle::worker_ops::WorkerOps;
 
 mod admin_lifecycle;
+mod bind_marker;
 mod cut;
 mod exchange;
+mod exit_close;
 mod generation;
 mod marker;
 mod notices;

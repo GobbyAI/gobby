@@ -139,6 +139,10 @@ pub trait RouteFamily<S>: Send + Sync {
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Proxy
     }
+    /// WebSocket ports installed when the effective family backend is Native.
+    fn websocket(&self, _state: &S) -> crate::family::websocket::WsFamilyPorts {
+        crate::family::websocket::WsFamilyPorts::default()
+    }
     /// False sends the request to the proxy unchanged, whatever the backend.
     fn claims(&self, _parts: &Parts) -> bool {
         true
