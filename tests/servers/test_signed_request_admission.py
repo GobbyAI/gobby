@@ -28,7 +28,11 @@ from gobby.servers.middleware.auth import AuthMiddleware
 from gobby.servers.routes.admin import _lifecycle as lifecycle_routes
 from gobby.servers.routes.signed_request import create_signed_request_router
 from gobby.utils import local_token
-from gobby.utils.local_token import derive_managed_signing_key, issue_agent_api_token
+from gobby.utils.local_token import (
+    AgentApiTokenClaims,
+    derive_managed_signing_key,
+    issue_agent_api_token,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -279,6 +283,51 @@ def test_a_bad_mac_does_not_consume_the_nonce(client: TestClient, stops: MagicMo
 
     assert refused.status_code == 401
     assert admitted.status_code == 200
+    stops.assert_called_once()
+
+
+@pytest.fixture
+def liveness_checks(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> list[str | None]:
+    """Every run the database-backed liveness check is asked about."""
+    checked: list[str | None] = []
+
+    def is_live(_self: AuthService, claims: AgentApiTokenClaims) -> bool:
+        checked.append(claims.agent_run_id)
+        return True
+
+    monkeypatch.setattr(AuthService, "_managed_capability_is_live", is_live)
+    return checked
+
+
+def test_a_bad_mac_never_reaches_the_liveness_check_nor_spends_the_nonce(
+    client: TestClient, stops: MagicMock, liveness_checks: list[str | None]
+) -> None:
+    nonce = _fresh_nonce()
+    forged = {**_signed_headers(nonce), SIGNED_MAC_HEADER: "0" * 64}
+
+    refused = client.post(RESTART, headers=forged)
+
+    assert refused.status_code == 401
+    assert refused.json()["code"] == "signed_request_rejected"
+    assert liveness_checks == [], "a request without a valid MAC must cost no database read"
+    admitted = client.post(RESTART, headers=_signed_headers(nonce))
+    assert admitted.status_code == 200, "the forged request left the nonce unspent"
+    assert liveness_checks == ["exec-1"]
+    stops.assert_called_once()
+
+
+def test_a_replayed_nonce_is_refused_before_the_liveness_check(
+    client: TestClient, stops: MagicMock, liveness_checks: list[str | None]
+) -> None:
+    headers = _signed_headers(_fresh_nonce())
+    assert client.post(RESTART, headers=headers).status_code == 200
+    assert liveness_checks == ["exec-1"]
+
+    replayed = client.post(RESTART, headers=headers)
+
+    assert replayed.status_code == 401
+    assert replayed.json()["code"] == "signed_request_rejected"
+    assert liveness_checks == ["exec-1"], "a spent nonce must cost no database read"
     stops.assert_called_once()
 
 

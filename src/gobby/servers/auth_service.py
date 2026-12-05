@@ -503,6 +503,8 @@ class AuthService:
 
         The route names the operation, so a MAC made for one operation never verifies on another.
         Verification runs before the nonce is spent, so a forged request cannot burn a seat's nonce.
+        The database is asked whether the run is live only after the MAC verifies and the nonce is
+        spent, so a forged or replayed request costs no database read.
         """
         method = str(request.scope.get("method", "GET"))
         path = request_path(request)
@@ -516,8 +518,6 @@ class AuthService:
         if not (nonce and mac and verified is not None):
             return AuthDecision(allowed=False, code="signed_request_rejected", status_code=401)
         claims, signature = verified
-        if not self._managed_capability_is_live(claims):
-            return AuthDecision(allowed=False, code="run_inactive", status_code=401)
         expected = signed_request_mac(
             derive_signed_request_key(signature),
             operation=operation,
@@ -532,6 +532,8 @@ class AuthService:
             nonce, payload
         ):
             return AuthDecision(allowed=False, code="signed_request_rejected", status_code=401)
+        if not self._managed_capability_is_live(claims):
+            return AuthDecision(allowed=False, code="run_inactive", status_code=401)
         request.state.managed_signed_claims = claims
         return AuthDecision(
             allowed=True,
