@@ -16,6 +16,7 @@ use sha2::Digest as _;
 use tokio_postgres::{Client, Error};
 
 use crate::git::{CheckoutScope, resolve_task_repo_path};
+pub(crate) use stream::python_repr;
 use stream::{Repo, ViewSelection, Window};
 use views::PageParts;
 

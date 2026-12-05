@@ -16,7 +16,7 @@ Seat status as of December 2, 2026 Central.
 
 | Item | Accountable chunk | Seat status | Cut deadline and basis |
 | --- | --- | --- | --- |
-| Confined MCP relay | GW-2 (#25964), verification by MCP-FLIP (#26041) | GW-2 in flight (gobby#22962), MCP-FLIP unseated | CP-WAVE5-CUT retires the D26 compatibility path. Preserve the admitted/refused matrix. Confined GET /mcp attach is pending with Josh. |
+| Confined MCP relay | GW-2 (#25964), verification by MCP-FLIP (#26041) | GW-2 in flight (gobby#22962), MCP-FLIP unseated | CP-WAVE5-CUT retires the D26 compatibility path. Preserve the admitted/refused matrix. Josh decided on 2026-12-04: a confined browser is served the two MCP tool lists, its own project's servers and the global ones (a GW-2 follow-up, with MUX-2 binding the external rows; CP-WAVE5-CUT requires both), and GET /mcp with another caller's session id keeps its 403. |
 | Confined HTTP after the B2 relay | A1-SECRETS (#25969) | In flight, gobby#23069 | Before the applicable B2 relay retires and by CP-PREDELETE-CUT. Use the existing SEAM-CALLERS caller type for the B2 rows. |
 | Startup identity and token scrub | R6 (#25955) | Written in 1c95f9fb34 (red d9c6350445) | Land before CP-RUNNER. Port runner.py:662–669 at startup before copying the environment or launching children. This follow-up pair starts after the R6 review request and is outside that review candidate. |
 | Capability signing-key creation | A1-RUNTIME (#25967), startup integration by R6 (#25955) | Creation landed with #25967. The startup call is written in 1c95f9fb34 (red d9c6350445) | Land both before CP-RUNNER. Preserve owner-only mode 0600 and no-overwrite creation from utils/capability_signing_key.py. SEAM-CALLERS already delivered the reader. |
@@ -3027,6 +3027,15 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:B0-READ -->
+
+- D84 and B0-READ H1 approve four confined HTTP differences. Native detail,
+  comments, and dependencies return the shared 404 for a foreign task. Native
+  dependencies rooted in the caller's project omit foreign branches. The
+  [isolated cases](../../tests/contracts/fixtures/b0_read/confinement.json) cite
+  the [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json).
+  The activation commit adds the live citations and entries when it flips the
+  corresponding routes.
+
 <!-- gport:end debt:B0-READ -->
 
 ### B0-WRITE: Tasks pilot 2: writes, claims, dependencies and lifecycle

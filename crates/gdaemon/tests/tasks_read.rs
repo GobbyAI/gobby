@@ -19,8 +19,9 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,14 +47,21 @@ use gobby_daemon::front_door::admission::browser::{
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::internal_call::InternalCaller;
 use gobby_daemon::front_door::registry::activation_plan;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::compare::CompareBackend;
+use gobby_daemon::mcp::compat_client::{
+    CALL_REPLY_MAX_BYTES, COMPAT_CALL_PATH, CompatClient, LARGE_REPLY_PERMITS,
+};
 use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
 };
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::proxy_backend::ProxyBackend;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_daemon::mcp::rest::CALL_PATH;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::OwnerKey;
@@ -72,6 +80,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::fixture_database::migrated_database;
+use crate::http_replay::normalize::{document_rules, sort_collections};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The `front_door.routes` key of the native Tasks family. Commit 6 registers a family of this
@@ -290,18 +299,30 @@ struct Exchange {
     status: u16,
     response_headers: Vec<(String, String)>,
     response_body: Value,
+    /// The collections the recording declares `unordered`, with the field each is sorted by.
+    unordered: Vec<(String, String)>,
 }
 
 impl Exchange {
     /// The recorded exchange of `case`.
     fn recorded(case: &str) -> Self {
         let recorded = recording(case);
+        Self::from_recording(case, &recorded)
+    }
+
+    fn from_recording(case: &str, recorded: &Value) -> Self {
         let request = &recorded["request"];
         let response = &recorded["response"];
         assert_eq!(
             recorded["mask"],
             json!([]),
             "{case} is compared whole, so it carries no mask"
+        );
+        let declared = recorded["normalizers"].as_object().into_iter().flatten();
+        let (unordered, fields) = document_rules(declared).expect("the recording's normalizers");
+        assert!(
+            fields.is_empty(),
+            "{case} is compared whole, so it normalizes no field"
         );
         let mut target = request["path"]
             .as_str()
@@ -332,6 +353,7 @@ impl Exchange {
                 .expect("a status code"),
             response_headers: pairs(&response["headers"]),
             response_body: response["body"].clone(),
+            unordered,
         }
     }
 
@@ -346,7 +368,17 @@ impl Exchange {
             status,
             response_headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             response_body: body,
+            unordered: Vec::new(),
         }
+    }
+
+    /// `body` with the collections the recording declares `unordered` sorted by their key, as the
+    /// recorder sorted them: Python reads them without an ORDER BY
+    /// (`storage/task_dependencies.py:107-121`).
+    fn normalized(&self, body: &Value) -> Result<Value, String> {
+        let mut document = json!({"response": {"body": body}});
+        sort_collections(&mut document, &self.unordered).map_err(|error| error.to_string())?;
+        Ok(document["response"]["body"].take())
     }
 
     /// The same exchange sent with `headers` in place of the recorded request headers.
@@ -429,6 +461,93 @@ fn seed_case(client: &mut postgres::Client, case: &str) {
                 .unwrap_or_else(|error| panic!("{case} seed {file} applies: {error}"));
         }
     }
+}
+
+/// Read the durable contents of each application table in one consistent snapshot.
+fn database_contents(url: &str) -> BTreeMap<String, Value> {
+    let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
+    let mut transaction = client
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .expect("begin a read-only census");
+    let tables = transaction
+        .query(
+            "SELECT tablename, quote_ident(tablename) FROM pg_tables WHERE schemaname = 'public'",
+            &[],
+        )
+        .expect("list application tables");
+    let contents = tables
+        .into_iter()
+        .map(|table| {
+            let name: String = table.get(0);
+            let quoted: String = table.get(1);
+            let statement = format!(
+                "SELECT coalesce(jsonb_agg(item ORDER BY item), '[]'::jsonb)::text \
+                 FROM (SELECT to_jsonb(entry) AS item FROM public.{quoted} AS entry) AS entries"
+            );
+            let rows: String = transaction
+                .query_one(&statement, &[])
+                .unwrap_or_else(|error| panic!("take a census of {name}: {error}"))
+                .get(0);
+            (
+                name,
+                serde_json::from_str(&rows).expect("PostgreSQL returned JSON"),
+            )
+        })
+        .collect();
+    transaction.commit().expect("finish the census");
+    contents
+}
+
+fn changed_entries<K: Ord + Clone, V: PartialEq>(
+    before: &BTreeMap<K, V>,
+    after: &BTreeMap<K, V>,
+) -> Vec<K> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+#[derive(PartialEq, Eq)]
+enum FileState {
+    Directory,
+    Link(PathBuf),
+    File(Vec<u8>),
+}
+
+fn file_contents(root: &Path) -> BTreeMap<PathBuf, FileState> {
+    fn collect(root: &Path, directory: &Path, state: &mut BTreeMap<PathBuf, FileState>) {
+        for entry in std::fs::read_dir(directory).expect("read isolated state directory") {
+            let entry = entry.expect("read isolated state entry");
+            let path = entry.path();
+            let kind = entry.file_type().expect("read isolated state entry type");
+            let contents = if kind.is_dir() {
+                collect(root, &path, state);
+                FileState::Directory
+            } else if kind.is_symlink() {
+                FileState::Link(std::fs::read_link(&path).expect("read isolated state symlink"))
+            } else {
+                FileState::File(std::fs::read(&path).expect("read isolated state file"))
+            };
+            state.insert(
+                path.strip_prefix(root)
+                    .expect("an owned relative path")
+                    .to_owned(),
+                contents,
+            );
+        }
+    }
+
+    let mut state = BTreeMap::new();
+    collect(root, root, &mut state);
+    state
 }
 
 fn insert_project(client: &mut postgres::Client, id: &str, name: &str) {
@@ -535,6 +654,15 @@ impl Python {
 
     fn count(&self) -> usize {
         self.relayed.lock().expect("relays").len()
+    }
+
+    fn calls_to(&self, target: &str) -> usize {
+        self.relayed
+            .lock()
+            .expect("the Python relay log")
+            .iter()
+            .filter(|(_, path, _)| path == target)
+            .count()
     }
 
     /// The body of the last request the fake Python received, if any.
@@ -817,6 +945,10 @@ impl Answer {
 
 impl Harness {
     async fn new(run: &RunDatabase) -> Self {
+        Self::with_database(run.url()).await
+    }
+
+    async fn with_database(url: &str) -> Self {
         let home = tempfile::tempdir().expect("a Gobby home");
         write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
         let clock_offset = Arc::new(AtomicI64::new(0));
@@ -829,7 +961,7 @@ impl Harness {
         })));
         Self {
             python: Python::start().await,
-            db_url: run.url().to_owned(),
+            db_url: url.to_owned(),
             home,
             registry,
             clock_offset,
@@ -879,17 +1011,21 @@ impl Harness {
 
     /// The headers of a valid session token bound to `project` and [`AGENT_SESSION`].
     fn agent(&self, project: &str) -> Vec<(String, String)> {
+        self.agent_for(AGENT_SESSION, project, MACHINE)
+    }
+
+    fn agent_for(&self, session: &str, project: &str, machine: &str) -> Vec<(String, String)> {
         let token = mint_session_token(
             &SIGNING_KEY,
-            AGENT_SESSION,
+            session,
             project,
-            MACHINE,
+            machine,
             now_seconds(),
             TOKEN_TTL,
         );
         vec![
             header("Authorization", &format!("Bearer {token}")),
-            header("X-Gobby-Session-Id", AGENT_SESSION),
+            header("X-Gobby-Session-Id", session),
             header("X-Gobby-Project-Id", project),
         ]
     }
@@ -901,7 +1037,7 @@ impl Harness {
     /// starts its families (`family_start.rs:168-169`). The native mount's runtime holds the
     /// production tool registry over the same pool, with every listed tool routed Native.
     async fn door(&self, tasks: Option<RouteBackend>, mount: GatewayMount) -> TaskDoor {
-        self.build(tasks, mount, None).await
+        self.build(tasks, mount, None, None).await
     }
 
     /// A native-mount door with native task routing whose gateway holds [`MCP_SESSION`] for
@@ -912,6 +1048,17 @@ impl Harness {
             Some(RouteBackend::Native),
             GatewayMount::Native,
             Some(project),
+            None,
+        )
+        .await
+    }
+
+    async fn mcp_door_for(&self, project: &'static str, tool: &str, backend: Backend) -> TaskDoor {
+        self.build(
+            Some(RouteBackend::Native),
+            GatewayMount::Native,
+            Some(project),
+            Some((ToolKey::new(TASK_SERVERS[0], tool), backend)),
         )
         .await
     }
@@ -921,19 +1068,42 @@ impl Harness {
         tasks: Option<RouteBackend>,
         mount: GatewayMount,
         mcp_project: Option<&'static str>,
+        selection: Option<(ToolKey, Backend)>,
     ) -> TaskDoor {
-        let pool = Arc::new(
-            Pool::build(
-                &self.db_url,
-                PoolSettings {
-                    max_size: 4,
-                    application_name: "gobby-gdaemon-tasks-read-test".into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
+        let new_pool = || {
+            Arc::new(
+                Pool::build(
+                    &self.db_url,
+                    PoolSettings {
+                        max_size: 4,
+                        application_name: "gobby-gdaemon-tasks-read-test".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )
+                .expect("a run database pool"),
             )
-            .expect("a run database pool"),
-        );
+        };
+        let pool = new_pool();
+        // Keep REST context, liveness and metrics queries out of the tool-read count.
+        let tool_pool = if selection.is_some() && mcp_project.is_none() {
+            new_pool()
+        } else {
+            Arc::clone(&pool)
+        };
         let passes: Arc<Mutex<usize>> = Arc::default();
+        let resolver: Arc<dyn KeyResolver> = Arc::new(OperatorKeys {
+            hash: api_key_format::hash(&operator_key()),
+        });
+        let auth = Arc::new(
+            AuthState::new(
+                "tasks-read-front-door".into(),
+                Some(resolver),
+                PathBuf::new(),
+            )
+            .expect("auth state"),
+        );
+        let log_home = tempfile::tempdir().expect("a compare log home");
+        let compare = Arc::new(CompareLog::open(log_home.path()).expect("the compare log"));
         // An MCP-session door's session table watches a running backend and probes it through
         // an internal caller that answers every ping.
         let (status, receiver) = match mcp_project {
@@ -949,28 +1119,45 @@ impl Harness {
             GatewayMount::Proxy => handles.context(ContextExtensions::new()),
             GatewayMount::Native => {
                 let registry = production_registry(&ServeDeps {
-                    pool: Arc::clone(&pool),
+                    pool: Arc::clone(&tool_pool),
                 })
                 .expect("the production registry composes");
-                let entries: Vec<(ToolKey, Backend)> = registry
-                    .servers()
-                    .flat_map(|(server, _)| {
-                        registry
-                            .tools(server)
-                            .map(move |tool| (ToolKey::new(server, tool.name()), Backend::Native))
-                    })
-                    .collect();
+                let per_tool = selection.is_some();
+                let entries = match selection {
+                    Some(entry) => vec![entry],
+                    None => registry
+                        .servers()
+                        .flat_map(|(server, _)| {
+                            registry.tools(server).map(move |tool| {
+                                (ToolKey::new(server, tool.name()), Backend::Native)
+                            })
+                        })
+                        .collect(),
+                };
                 let policy: Arc<dyn PreDispatch> = Arc::new(CountingPolicy {
                     passes: Arc::clone(&passes),
                 });
-                let table = BackendTable::new(entries, Some(policy))
+                let table = BackendTable::new(entries, Some(Arc::clone(&policy)))
                     .expect("Native entries with a bound policy build");
                 let sessions: Arc<dyn CallerSessions> = match mcp_project {
                     Some(project) => Arc::new(CaseSessions { project }),
                     None => Arc::new(NoSessions),
                 };
                 let mut extensions = ContextExtensions::new();
-                extensions.insert(NativeTools::new(registry, table, sessions));
+                let mut tools = NativeTools::new(registry, table, sessions);
+                if per_tool && mcp_project.is_none() {
+                    let internal = InternalCaller::new(FrontDoorState::new(
+                        self.python.addr,
+                        BackendState::Down,
+                        Arc::clone(&auth),
+                    ));
+                    let client =
+                        CompatClient::new(internal, CALL_REPLY_MAX_BYTES, LARGE_REPLY_PERMITS);
+                    tools = tools
+                        .with_proxy(Arc::new(ProxyBackend::new(policy, client)))
+                        .with_compare(CompareBackend::new(Arc::clone(&compare)));
+                }
+                extensions.insert(tools);
                 if mcp_project.is_some() {
                     extensions.insert(Arc::new(PingAnswered) as Arc<dyn InternalCall>);
                 }
@@ -991,19 +1178,7 @@ impl Harness {
             }
         };
         let context = Arc::new(context);
-        let resolver: Arc<dyn KeyResolver> = Arc::new(OperatorKeys {
-            hash: api_key_format::hash(&operator_key()),
-        });
-        let auth = Arc::new(
-            AuthState::new(
-                "tasks-read-front-door".into(),
-                Some(resolver),
-                PathBuf::new(),
-            )
-            .expect("auth state"),
-        );
         let hub = Arc::new(Hub);
-        let log_home = tempfile::tempdir().expect("a compare log home");
         let mut state = FrontDoorState {
             context: Arc::clone(&context),
             ..FrontDoorState::new(self.python.addr, BackendState::Down, auth)
@@ -1011,9 +1186,7 @@ impl Harness {
         .with_credential_home(self.home.path().to_owned())
         .with_agent_authority(hub.clone())
         .with_browser_testing(BrowserTestingOwner::Native, Arc::clone(&self.registry), hub);
-        state.compare_log = Some(Arc::new(
-            CompareLog::open(log_home.path()).expect("the compare log"),
-        ));
+        state.compare_log = Some(compare);
         let routes: BTreeMap<String, RouteBackend> = tasks
             .map(|backend| (TASKS.to_owned(), backend))
             .into_iter()
@@ -1033,7 +1206,7 @@ impl Harness {
         let table = RouteTable::new(&families, &routes, &state);
         TaskDoor {
             door: FrontDoor::new(state, table),
-            pool,
+            pool: tool_pool,
             passes,
             log_home,
             _status: status,
@@ -1113,8 +1286,8 @@ impl TaskDoor {
 }
 
 /// How `answer` differs from the exchange's Python answer: status, content type, the
-/// `access-control-` headers when the recording carries any, and the body (JSON-equal, or
-/// byte-equal text).
+/// `access-control-` headers when the recording carries any, and the body (JSON-equal under the
+/// normalizers the recording declares, or byte-equal text).
 fn answers_exchange(answer: &Answer, exchange: &Exchange) -> Result<(), String> {
     if answer.status != exchange.status {
         return Err(format!(
@@ -1167,7 +1340,10 @@ fn answers_exchange(answer: &Answer, exchange: &Exchange) -> Result<(), String> 
     }
     let same_body = match &exchange.response_body {
         Value::String(text) => answer.body == text.as_bytes(),
-        expected => answer.json().as_ref() == Some(expected),
+        expected => match answer.json() {
+            Some(body) => exchange.normalized(&body)? == exchange.normalized(expected)?,
+            None => false,
+        },
     };
     if !same_body {
         return Err(format!(
@@ -1321,6 +1497,10 @@ const COMPARED_GETS: &[&str] = &[
 
 /// Under Compare the caller receives Python's answer, Python is reached once, and the native
 /// read leg runs and matches it, as one compare record of the `tasks` family.
+///
+/// The compare log matches bodies in order, and Python has no order of its own for a collection
+/// the recording declares `unordered`. So the fake Python answers such a collection in the order
+/// the seeded database gives the native read, once that read matched the recording.
 #[test]
 fn tasks_compare_serves_proxy_and_runs_read_legs() {
     let mut failures = Vec::new();
@@ -1328,9 +1508,18 @@ fn tasks_compare_serves_proxy_and_runs_read_legs() {
         let run = seeded(&[case]);
         runtime().block_on(async {
             let harness = Harness::new(&run).await;
-            let exchange = Exchange::recorded(case);
-            harness.python.answer_exchange(&exchange);
+            let mut exchange = Exchange::recorded(case);
             let operator = harness.operator();
+            if !exchange.unordered.is_empty() {
+                let native = harness
+                    .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                    .await;
+                match native_leg(&harness, &native, &exchange, &operator).await {
+                    Ok(answer) => exchange.response_body = answer.json().expect("a JSON body"),
+                    Err(error) => failures.push(format!("{case}: the native order: {error}")),
+                }
+            }
+            harness.python.answer_exchange(&exchange);
 
             let compare = harness
                 .door(Some(RouteBackend::Compare), GatewayMount::Proxy)
@@ -1370,6 +1559,343 @@ fn tasks_compare_serves_proxy_and_runs_read_legs() {
         &failures,
         "Compare serves Python's answer and runs a matching native read leg",
     );
+}
+
+fn http_observations(
+    url: &str,
+    case: &str,
+    request_case: &Value,
+    python_response: &Value,
+) -> Value {
+    let confined = request_case["credential"].as_str() == Some("browser:caller");
+    let supplemental = request_case["waiver"].is_string();
+    let mut exchange = Exchange::from_recording(case, request_case);
+    exchange.status = python_response["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok())
+        .expect("Python returned an HTTP status");
+    exchange.response_headers = pairs(&python_response["headers"]);
+    exchange.response_body = python_response["body"].clone();
+    let mut observations = serde_json::Map::new();
+    for (mode, backend) in [
+        ("native", Some(RouteBackend::Native)),
+        ("default", None),
+        ("proxy", Some(RouteBackend::Proxy)),
+        ("compare", Some(RouteBackend::Compare)),
+    ] {
+        let before = database_contents(url);
+        let mut observation = runtime().block_on(async {
+            let harness = Harness::with_database(url).await;
+            let credential = if confined {
+                let project = request_case["request"]["headers"]["X-Gobby-Project-Id"]
+                    .as_str()
+                    .expect("the confined recording names its project");
+                harness.cookie(project)
+            } else {
+                harness.operator()
+            };
+            harness.python.answer_exchange(&exchange);
+            let door = harness.door(backend, GatewayMount::Proxy).await;
+            let home_before = file_contents(harness.home.path());
+            let answer = door.exchange(&exchange, &credential).await;
+            let raw_body = answer.json().expect("the task GET returned JSON");
+            if mode == "native" && !exchange.unordered.is_empty() && !supplemental {
+                // The Compare log compares wire order. These corpus collections explicitly
+                // leave order unspecified, so align only their order after verifying parity.
+                answers_exchange(&answer, &exchange).expect("the declared unordered body matches");
+                exchange.response_body = raw_body.clone();
+            }
+            let body = exchange
+                .normalized(&raw_body)
+                .expect("normalize the read body");
+            let headers: BTreeMap<_, _> = exchange
+                .response_headers
+                .iter()
+                .filter_map(|(name, _)| answer.header(name).map(|value| (name, value)))
+                .collect();
+            let records = door.records();
+            json!({
+                "response": {"status": answer.status, "headers": headers, "body": body},
+                "relays": harness.python.count(),
+                "native_reads": door.native_reads(),
+                "compare_matched": matches!(records.as_slice(), [record]
+                    if record.family == TASKS && record.outcome == Outcome::Match),
+                "compare_native_status": records.first().and_then(|record| record.native_status),
+                "compare_diff": matches!(records.as_slice(), [record]
+                    if record.family == TASKS && record.outcome == Outcome::Diff),
+                "side_effects": changed_entries(&home_before, &file_contents(harness.home.path())),
+            })
+        });
+        let changed = changed_entries(&before, &database_contents(url));
+        assert!(
+            changed.is_empty(),
+            "{case} {mode} changed tables: {changed:?}"
+        );
+        observation["db_delta"] = json!(changed);
+        observations.insert(mode.to_owned(), observation);
+    }
+    Value::Object(observations)
+}
+
+fn recorder_database(url: &str) -> &str {
+    let base_url = database_url_for_tests().expect("the isolated test hub URL");
+    check_test_hub(Some(&base_url), &|name| std::env::var(name).ok(), None)
+        .expect("the configured hub is isolated");
+    let base: postgres::Config = base_url.parse().expect("parse the isolated test hub URL");
+    let run: postgres::Config = url.parse().expect("parse the recorder run database URL");
+    assert_eq!(
+        base.get_hosts(),
+        run.get_hosts(),
+        "recorder stays on the test hub"
+    );
+    assert_eq!(
+        base.get_ports(),
+        run.get_ports(),
+        "recorder stays on the test hub"
+    );
+    assert_eq!(
+        base.get_user(),
+        run.get_user(),
+        "recorder uses the test hub role"
+    );
+    assert!(
+        run.get_dbname()
+            .is_some_and(|name| name.starts_with("gobby_harness_")),
+        "the replay requires a recorder-owned database",
+    );
+    url
+}
+
+fn replay_json(body: &Value) -> Canned {
+    Canned {
+        status: 200,
+        headers: vec![header("content-type", "application/json")],
+        body: Bytes::from(body.to_string()),
+    }
+}
+
+fn take_tool_aggregate(
+    database: &mut BTreeMap<String, Value>,
+    project: &str,
+    server: &str,
+    tool: &str,
+) -> Value {
+    let rows = database
+        .get_mut("tool_metrics")
+        .and_then(Value::as_array_mut)
+        .expect("census has tool metrics");
+    let index = rows
+        .iter()
+        .position(|row| {
+            row["project_id"] == project && row["server_name"] == server && row["tool_name"] == tool
+        })
+        .expect("the tool has a project metrics aggregate");
+    rows.remove(index)
+}
+
+fn assert_native_tool_metrics(
+    before: &mut BTreeMap<String, Value>,
+    after: &mut BTreeMap<String, Value>,
+    project: &str,
+    session: &str,
+    server: &str,
+    tool: &str,
+) {
+    // Python ran once on this seed before the Native request.
+    let old = take_tool_aggregate(before, project, server, tool);
+    let new = take_tool_aggregate(after, project, server, tool);
+    assert_eq!(old["id"], new["id"]);
+    assert_eq!(old["created_at"], new["created_at"]);
+    for (field, starting, ending) in [
+        ("call_count", 1, 2),
+        ("success_count", 1, 2),
+        ("failure_count", 0, 0),
+    ] {
+        assert_eq!(old[field], starting, "Python {server}:{tool} {field}");
+        assert_eq!(new[field], ending, "Native {server}:{tool} {field}");
+    }
+
+    let old_events = before["metrics_events"]
+        .as_array()
+        .expect("census has metrics events");
+    let new_events = after
+        .get_mut("metrics_events")
+        .and_then(Value::as_array_mut)
+        .expect("census has metrics events");
+    let same_call = |event: &Value| {
+        event["event_type"] == "tool_call"
+            && event["project_id"] == project
+            && event["session_id"] == session
+            && event["server_name"] == server
+            && event["name"] == tool
+            && event["success"] == true
+            && event["result"].is_null()
+            && event["metadata_json"].is_null()
+    };
+    assert_eq!(
+        old_events.iter().filter(|event| same_call(event)).count(),
+        1,
+        "Python {server}:{tool} event"
+    );
+    let index = new_events
+        .iter()
+        .position(|event| same_call(event) && !old_events.contains(event))
+        .expect("Native recorded another event for the same tool and session");
+    let event = new_events.remove(index);
+    // PostgreSQL emits the shortest JSON decimal for each stored real. Decode as
+    // real before comparing the independently rounded event and aggregates.
+    let real = |value: &Value| f64::from(value.as_f64().expect("stored latency") as f32);
+    let total = real(&old["total_latency_ms"]) + real(&event["latency_ms"]);
+    for (field, expected) in [("total_latency_ms", total), ("avg_latency_ms", total / 2.0)] {
+        let observed = real(&new[field]);
+        let roundoff = expected.abs() * f64::from(f32::EPSILON);
+        assert!(
+            (observed - expected).abs() <= roundoff,
+            "{server}:{tool} {field}: {observed} differs from {expected} beyond real precision"
+        );
+    }
+}
+
+fn mcp_observations(url: &str, case: &str, python_response: &Value) -> Value {
+    let record = recording(case);
+    let invocation = &record["invocation"];
+    let server = invocation["server"].as_str().expect("the recorded server");
+    let tool = invocation["tool"].as_str().expect("the recorded tool");
+    let arguments = &invocation["arguments"];
+    let role = record["credential"]
+        .as_str()
+        .and_then(|credential| credential.strip_prefix("session:"))
+        .expect("an isolated recorder session");
+    let row = connect_readwrite_without_grant(url)
+        .expect("connect the recorder run database")
+        .query_one(
+            "SELECT id::text, project_id::text FROM sessions WHERE external_id = $1",
+            &[&format!("{case}/{role}")],
+        )
+        .expect("the Python replay seeded the calling session");
+    let session: String = row.get(0);
+    let project: String = row.get(1);
+    let machine = gobby_core::machine::read_local_machine_id().expect("the recorder's machine ID");
+    let context = json!({
+        "compat": 1,
+        "session_id": session,
+        "project_id": project,
+        "dispatch_project_id": project,
+    });
+    let python_call = json!({
+        "compat": 1,
+        "dispatched": true,
+        "outcome_class": "executed",
+        "server_name": server,
+        "tool_name": tool,
+        "arguments": arguments,
+        "effective_session_id": session,
+        "project_id": project,
+        "result_type": "dict",
+        "result": python_response["result"],
+    });
+    let request = json!({"server_name": server, "tool_name": tool, "arguments": arguments});
+    let mut observations = serde_json::Map::new();
+    for (mode, backend) in [
+        ("default", None),
+        ("proxy", Some(Backend::Proxy)),
+        ("compare", Some(Backend::Compare)),
+        ("native", Some(Backend::Native)),
+    ] {
+        let mut before = database_contents(url);
+        let mut observation = runtime().block_on(async {
+            let harness = Harness::with_database(url).await;
+            let agent = harness.agent_for(&session, &project, &machine);
+            harness.python.answer(&Method::POST, CALL_PATH, replay_json(python_response));
+            harness.python.answer(&Method::POST, COMPAT_CALL_PATH, replay_json(&python_call));
+            harness.python.answer(
+                &Method::POST,
+                "/api/internal/mcp-compat/tools/context",
+                replay_json(&context),
+            );
+            let door = match backend {
+                Some(backend) => harness.build(
+                    None,
+                    GatewayMount::Native,
+                    None,
+                    Some((ToolKey::new(server, tool), backend)),
+                ).await,
+                None => harness.door(None, GatewayMount::Proxy).await,
+            };
+            let home_before = file_contents(harness.home.path());
+            let answer = door.send(&Method::POST, CALL_PATH, &agent, Some(&request)).await;
+            assert_eq!(answer.status, 200, "{case} {mode}: {}", answer.describe());
+            let compare_matched = if mode == "compare" {
+                let records = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut interval = tokio::time::interval(Duration::from_millis(10));
+                    loop {
+                        interval.tick().await;
+                        let records = door.records();
+                        if !records.is_empty() {
+                            break records;
+                        }
+                    }
+                }).await.expect("the MCP Compare shadow wrote a record");
+                assert_eq!(records.len(), 1, "one Compare record for {case}");
+                let observed = &records[0];
+                assert_eq!(observed.family, "mcp");
+                assert_eq!(observed.method, "POST");
+                assert_eq!(observed.path, CALL_PATH);
+                // Compare labels the REST transport. The single selected tool ties this
+                // request to the tool's corpus key.
+                assert_eq!(
+                    observed.ledger_key.as_deref(),
+                    Some("HTTP POST /api/mcp/tools/call")
+                );
+                assert_eq!(observed.outcome, Outcome::Match, "{case}: {observed:?}");
+                true
+            } else {
+                assert!(door.records().is_empty(), "only Compare writes a compare record");
+                false
+            };
+            json!({
+                "response": answer.json().expect("the REST tool call returned JSON"),
+                "relays": harness.python.calls_to(CALL_PATH) + harness.python.calls_to(COMPAT_CALL_PATH),
+                "native_reads": door.native_reads(),
+                "compare_matched": compare_matched,
+                "side_effects": changed_entries(&home_before, &file_contents(harness.home.path())),
+            })
+        });
+        let mut after = database_contents(url);
+        if mode == "native" {
+            assert_native_tool_metrics(&mut before, &mut after, &project, &session, server, tool);
+        }
+        let changed = changed_entries(&before, &after);
+        assert!(
+            changed.is_empty(),
+            "{case} {mode} changed tables: {changed:?}"
+        );
+        observation["db_delta"] = json!(changed);
+        observations.insert(mode.to_owned(), observation);
+    }
+    Value::Object(observations)
+}
+
+#[test]
+#[ignore = "invoked by the Python contract test with an isolated recorder run on stdin"]
+fn tasks_differential_observations() {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .expect("read recorder replay input");
+    let input: Value = serde_json::from_str(&input).expect("decode recorder replay input");
+    let case = input["case"].as_str().expect("the recorded case name");
+    let url = recorder_database(
+        input["database_url"]
+            .as_str()
+            .expect("the recorder database URL"),
+    );
+    let output = if case.starts_with("tasks_http_") {
+        http_observations(url, case, &input["http_case"], &input["response"])
+    } else {
+        mcp_observations(url, case, &input["response"])
+    };
+    println!("B0-READ observations {output}");
 }
 
 /// The synthetic peer project holding a foreign blocker of the local dependency root.
@@ -1678,9 +2204,12 @@ fn tasks_browser_uses_shared_admission() {
     run.teardown().expect("drop the run database");
 }
 
-/// A valid agent token keeps Python's unconfined reads: a task of another project by UUID and an
-/// explicit foreign project selector answer as Python recorded them, and Python's credential
-/// refusal still stops a bad bearer before any handler.
+/// Python refuses a valid agent token on `GET /api/tasks`: no row of its agent route table covers
+/// the path (`servers/auth_service.py:112-163`), so the answer is the 401 recorded in
+/// `gateway_mcp_agent_run_rejected`, and no native read runs. The operator's key, with which both
+/// cross-project reads were recorded, keeps them: a task of another project by UUID and an
+/// explicit foreign project selector. Python's credential refusal still stops a bad bearer before
+/// any handler.
 ///
 /// No all-project HTTP vector exists: Python's list resolves an omitted selector to one project,
 /// the request's project context or the daemon checkout's (tasks.py:127-132,
@@ -1696,26 +2225,46 @@ fn agent_token_cross_project_reads_match_python() {
         let harness = Harness::new(&run).await;
         let (agent_project, _) = case_projects("tasks_http_authority_foreign_project_get");
         let agent = harness.agent(agent_project);
+        let operator = harness.operator();
         let mut failures = Vec::new();
 
-        // A task of the peer project, addressed by UUID from the agent's project.
+        // The agent token on the list route, in its own project.
+        let refusal = recording("gateway_mcp_agent_run_rejected")["response"].clone();
+        let refused = Exchange::cited(
+            "agent_token_list_refused",
+            Method::GET,
+            TASKS_PREFIX,
+            u16::try_from(refusal["status"].as_u64().expect("a recorded status"))
+                .expect("a status code"),
+            refusal["body"].clone(),
+        );
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            &refused.case,
+            refused_leg(&harness, &native, &refused, &agent).await,
+        );
+
+        // A task of the peer project, addressed by UUID.
         let foreign_get =
             Exchange::recorded("tasks_http_authority_foreign_project_get").with_headers(Vec::new());
-        // Another project's list, selected explicitly by a caller bound to the agent's project.
+        // Another project's list, selected explicitly.
         let foreign_list = Exchange::recorded("tasks_http_list_default").with_headers(Vec::new());
         for exchange in [&foreign_get, &foreign_list] {
             harness.python.answer_exchange(exchange);
             let proxy = harness
                 .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
                 .await;
-            proxy_leg(&harness, &proxy, exchange, &agent).await;
+            proxy_leg(&harness, &proxy, exchange, &operator).await;
             let native = harness
                 .door(Some(RouteBackend::Native), GatewayMount::Proxy)
                 .await;
             check(
                 &mut failures,
                 &exchange.case,
-                native_leg(&harness, &native, exchange, &agent)
+                native_leg(&harness, &native, exchange, &operator)
                     .await
                     .map(drop),
             );
@@ -1740,7 +2289,7 @@ fn agent_token_cross_project_reads_match_python() {
 
         report(
             &failures,
-            "a valid agent token reads across projects as Python does",
+            "an agent token is refused and the operator reads across projects, as in Python",
         );
     });
     run.teardown().expect("drop the run database");
@@ -1757,6 +2306,73 @@ const ABSENT_TASK: &str = "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff23";
 /// adds no HEAD to it, so `Allow` is `GET`.
 fn method_not_allowed() -> Value {
     json!({"detail": "Method Not Allowed"})
+}
+
+/// Numbers in another script's digits name the task Python's `int()` reads them as. A digit
+/// `str.isdigit` takes and `int()` refuses answers `int()`'s own `ValueError` when bare
+/// (`routes/tasks.py:134-145`, `storage/tasks/_id.py:61-67`).
+#[test]
+fn tasks_http_unicode_digit_refs_match_python() {
+    let run = seeded(&["tasks_http_get_numeric"]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let operator = harness.operator();
+        let mut failures = Vec::new();
+
+        let numeric = Exchange::recorded("tasks_http_get_numeric");
+        let named = |case: &str, reference: &str| {
+            let mut exchange = numeric.clone();
+            exchange.case = case.to_owned();
+            exchange.target = format!("{TASKS_PREFIX}/{reference}");
+            exchange
+        };
+        let refused = |case: &str, reference: &str, status: u16, detail: &str| {
+            let target = format!("{TASKS_PREFIX}/{reference}");
+            Exchange::cited(
+                case,
+                Method::GET,
+                &target,
+                status,
+                json!({"detail": detail}),
+            )
+            .with_headers(numeric.headers.clone())
+        };
+        let literal = "invalid literal for int() with base 10: '\u{b2}'";
+        let references = [
+            named("bare_arabic_two", "%D9%A2"),
+            named("hash_arabic_two", "%23%D9%A2"),
+            refused("bare_superscript_two", "%C2%B2", 404, literal),
+            refused(
+                "hash_superscript_two",
+                "%23%C2%B2",
+                404,
+                "Invalid seq_num format: #\u{b2}",
+            ),
+            refused("comments_superscript_two", "%C2%B2/comments", 400, literal),
+        ];
+        for exchange in &references {
+            harness.python.answer_exchange(exchange);
+            let proxy = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
+            proxy_leg(&harness, &proxy, exchange, &operator).await;
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                &exchange.case,
+                native_leg(&harness, &native, exchange, &operator)
+                    .await
+                    .map(drop),
+            );
+        }
+        report(
+            &failures,
+            "task references in any script's digits answer as Python does",
+        );
+    });
+    run.teardown().expect("drop the run database");
 }
 
 /// Dotted and absent-UUID references answer each object path's Python error; HEAD and plain
@@ -2086,6 +2702,54 @@ async fn relays_whole(
             "{reads} native reads and {dispatches} native dispatches for a relayed call"
         )),
     }
+}
+
+#[test]
+fn tasks_owned_reads_have_backend_selection() {
+    let run = seeded(&[SUGGEST_CASE]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let (project, _) = case_projects(SUGGEST_CASE);
+        let operator = harness.operator();
+        harness
+            .python
+            .answer(&Method::POST, "/mcp", relayed_mcp_answer());
+        let selected = suggest_call(json!({}));
+        let mut neighbor = selected.clone();
+        neighbor["params"]["arguments"]["tool_name"] = json!("list_tasks");
+
+        let door = harness
+            .mcp_door_for(project, "suggest_next_task", Backend::Native)
+            .await;
+        let mut failures = Vec::new();
+        check(
+            &mut failures,
+            "unselected_list_tasks",
+            relays_whole(&harness, &door, &operator, &neighbor).await,
+        );
+
+        let relays_before = harness.python.count();
+        let dispatches_before = door.dispatches();
+        let answer = door
+            .send(
+                &Method::POST,
+                "/mcp",
+                &in_mcp_session(&operator),
+                Some(&selected),
+            )
+            .await;
+        assert_eq!(harness.python.count(), relays_before);
+        assert_eq!(door.dispatches(), dispatches_before + 1);
+        assert_eq!(
+            native_tool_result(&answer).expect("selected tool returns a native result"),
+            recording(SUGGEST_CASE)["response"]["result"],
+        );
+        report(
+            &failures,
+            "selecting one owned read leaves its neighbor on Proxy",
+        );
+    });
+    run.teardown().expect("drop the run database");
 }
 
 /// Admitted callers on `/mcp`, with native task routing selected on the native mount

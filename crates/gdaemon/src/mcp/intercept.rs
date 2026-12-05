@@ -16,6 +16,8 @@
 //! - the inner server:tool (for `list_tools`, the server) is compiled Native, or, for
 //!   `call_tool` with a Proxy backend bound, any other backend, and the caller session the
 //!   call names resolves;
+//! - a `call_tool` of a Native tool does not carry the argument its definition is marked to
+//!   relay with;
 //! - the liveness probe of the session passes.
 //!
 //! The checks up to the caller session are reads; the probe is the first upstream effect.
@@ -286,7 +288,15 @@ impl Call<'_> {
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
         let policy = match self.tools.table().dispatch(&read.server, &read.tool) {
-            Dispatch::Native(policy) => policy,
+            Dispatch::Native(policy) => {
+                let registered = self.tools.registry().tool(&read.server, &read.tool);
+                if let (Some(tool), Ok(arguments)) = (registered, &read.arguments)
+                    && tool.relays(arguments)
+                {
+                    return None;
+                }
+                policy
+            }
             Dispatch::Proxy => Arc::clone(self.tools.proxy()?.policy()),
         };
         let reference = read.session_id.as_deref()?;

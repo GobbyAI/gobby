@@ -175,6 +175,8 @@ impl ToolFamily for FixtureFamily {
             "Fixture gateway server",
             vec![
                 self.tool("native_echo", |_| Some(Ok(echo_result()))),
+                self.tool("marked_echo", |_| Some(Ok(echo_result())))
+                    .relay_with("marker"),
                 self.tool("native_refused", |_| {
                     Some(Ok(json!({
                         "success": false,
@@ -1332,6 +1334,46 @@ async fn the_policy_pass_runs_once_and_its_outcome_decides_the_dispatch() {
         observed.push((decide, serve(&gateway, &door, &probe).await));
         let hooked = dispatches.iter().map(|call| call.tool.clone()).collect();
         wanted.push((decide, (body, pass.clone(), dispatches, 0, hooked)));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A tool marked to relay with an argument is served natively without it. A call carrying
+/// it, null included and however the wrapper nests it, relays whole with no probe, policy
+/// pass or dispatch, and the argument means nothing to an unmarked tool.
+#[tokio::test]
+async fn a_call_carrying_the_argument_its_tool_relays_with_is_relayed_before_the_policy_pass() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let nested = |tool: &str, arguments: Value| {
+        json!({
+            "arguments": {"server_name": SERVER, "tool_name": tool, "arguments": arguments},
+            "session_id": CALLER_REF,
+        })
+    };
+    let rows = [
+        (wrapper("marked_echo", json!({})), false),
+        (wrapper("marked_echo", json!({"other": "x"})), false),
+        (wrapper("marked_echo", json!({"marker": "x"})), true),
+        (wrapper("marked_echo", json!({"marker": null})), true),
+        (nested("marked_echo", json!({"marker": "x"})), true),
+        (nested("marked_echo", json!({"other": "x"})), false),
+        (wrapper("native_echo", json!({"marker": "x"})), false),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (arguments, relay)) in (2..).zip(rows) {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let probe = Probe::post(&call_tool(id, arguments.clone()));
+        let answer = send(&door, &probe).await;
+        observed.push((arguments.clone(), answer.body, gateway.effects()));
+        let expect = if relay {
+            Expect::Relay
+        } else {
+            Expect::Native(ECHO_TEXT)
+        };
+        let (body, effects) = expected(&probe, id, expect);
+        wanted.push((arguments, body, effects));
     }
     assert_eq!(observed, wanted);
 }

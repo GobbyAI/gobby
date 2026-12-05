@@ -124,6 +124,48 @@ fn task_detail_matches_python() -> Result<()> {
                 "{reference}"
             );
         }
+        // `str.isdigit` and `int()` read every script's digits, and `int()` refuses a digit that
+        // is not decimal or a number past 4300 digits. The tool hands a bare number on as `#N`.
+        for reference in [
+            "#\u{663}",
+            "\u{663}",
+            "\u{660}\u{663}",
+            "# +\u{660}_\u{663} ",
+        ] {
+            assert_eq!(
+                get_task(&client, reference, PROJECT, true).await?["id"],
+                BLOCKED,
+                "{reference}"
+            );
+        }
+        let long = "1".repeat(4301);
+        for (reference, error) in [
+            (
+                "\u{664}\u{662}",
+                "Task #\u{664}\u{662} not found in project".to_owned(),
+            ),
+            (
+                "#\u{660}",
+                "Invalid seq_num: #\u{660} (must be positive)".to_owned(),
+            ),
+            (
+                "#-\u{663}",
+                "Invalid seq_num: #-\u{663} (must be positive)".to_owned(),
+            ),
+            ("\u{b2}", "Invalid seq_num format: #\u{b2}".to_owned()),
+            ("#3\u{b2}", "Invalid seq_num format: #3\u{b2}".to_owned()),
+            (long.as_str(), format!("Invalid seq_num format: #{long}")),
+            (
+                "\u{661}.\u{b2}",
+                "Task with path '\u{661}.\u{b2}' not found in project".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                get_task(&client, reference, PROJECT, true).await?,
+                json!({"error": error, "found": false}),
+                "{reference}"
+            );
+        }
         // A UUID resolves without project scope for callers outside confinement (H1).
         assert_eq!(
             get_task(&client, FOREIGN, PROJECT, true).await?["id"],
@@ -953,6 +995,106 @@ fn suggestion_matches_python() -> Result<()> {
             json!(["syn-a", "syn-b"]),
             "{best}"
         );
+        Ok(())
+    })
+}
+
+/// With no project, Python's suggestion reads ready and claimed work of every project and
+/// only the global skills (`task_readiness.py:205-328`, `storage/skills/_metadata.py:685`).
+#[test]
+fn suggestion_without_a_project_matches_python() -> Result<()> {
+    with_database(async |client| {
+        seed_machines(&client).await?;
+        for (name, project) in [("syn-global", None), ("syn-project", Some(PROJECT))] {
+            client
+                .execute(
+                    "INSERT INTO skills (id, name, description, content, metadata, source_type,
+                         enabled, always_apply, injection_format, project_id, source)
+                     VALUES (gen_random_uuid(), $1, 'Synthetic skill.', '# Synthetic',
+                         '{\"alwaysApply\": true}'::jsonb, 'local', true, false, 'summary',
+                         $2::text::uuid, 'installed')",
+                    &[&name, &project],
+                )
+                .await?;
+        }
+        let best = suggest_next_task(&client, None, &SuggestOptions::default()).await?;
+        assert_eq!(best["suggestion"]["id"], FOREIGN, "{best}");
+        assert_eq!(best["score"], 355);
+        assert_eq!(
+            best["alternatives"],
+            json!([
+                {"ref": "#2", "title": "child", "score": 355},
+                {"ref": "#1", "title": "fox trail", "score": 220},
+                {"ref": "#5", "title": "waiting prerequisite", "score": 135},
+            ]),
+        );
+        assert_eq!(best["recommended_skills"], json!(["syn-global"]), "{best}");
+
+        // A sequence number needs a project to be looked up in.
+        let numbered = SuggestOptions {
+            parent_task_id: Some("#1"),
+            ..SuggestOptions::default()
+        };
+        assert_eq!(
+            suggest_next_task(&client, None, &numbered).await?,
+            json!({
+                "error": "Invalid parent_task_id: Task #1 requires project_id for seq_num lookup",
+                "suggestion": null,
+            }),
+        );
+
+        // Claimed work of another project occupies its files.
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&FOREIGN, &SESSION],
+            )
+            .await?;
+        for task in [FOREIGN, CHILD] {
+            client
+                .execute(
+                    "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+                     VALUES ($1::text::uuid, 'src/shared.rs', 'manual')",
+                    &[&task],
+                )
+                .await?;
+        }
+        let batch = SuggestOptions {
+            count: 2,
+            ..SuggestOptions::default()
+        };
+        let mut result = suggest_next_task(&client, None, &batch).await?;
+        let refs: Vec<Value> = result["suggestions"]
+            .as_array()
+            .map(|rows| rows.iter().map(|row| row["ref"].clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(refs, [json!("#1"), json!("#5")], "{result}");
+        result.as_object_mut().map(|map| map.remove("suggestions"));
+        assert_eq!(
+            result,
+            json!({"total_ready": 3, "count": 2, "conflicts_avoided": 1, "skipped_refs": ["#2"]}),
+        );
+        Ok(())
+    })
+}
+
+/// An empty task type filters no listing, but it is no parent's type
+/// (`task_readiness.py:255-264`), so a parent with no ready descendant is not suggested.
+#[test]
+fn an_empty_type_never_suggests_the_parent_itself() -> Result<()> {
+    with_database(async |client| {
+        for (task_type, suggested) in [(None, json!(BLOCKER)), (Some(""), Value::Null)] {
+            let options = SuggestOptions {
+                task_type,
+                parent_task_id: Some(BLOCKER),
+                ..SuggestOptions::default()
+            };
+            let result = suggest_next_task(&client, PROJECT, &options).await?;
+            assert_eq!(
+                result["suggestion"]["id"], suggested,
+                "{task_type:?}: {result}"
+            );
+        }
         Ok(())
     })
 }

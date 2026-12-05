@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_tasks::mcp::{Fragment, Slot, compose, read_fragments};
 
 use crate::front_door::sessions;
 
@@ -21,10 +22,14 @@ pub struct ServeDeps {
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &ServeDeps) -> Vec<Box<dyn ToolFamily>> {
-    vec![
-        Box::new(sessions::tools(&deps.pool)),
-        Box::new(sessions::hub_tools(&deps.pool)),
-    ]
+    let mut fragments = read_fragments(Arc::clone(&deps.pool));
+    fragments.push(Fragment {
+        slot: Slot::HubCrossProjectSessions,
+        family: Box::new(sessions::hub_tools(&deps.pool)),
+    });
+    let mut families = compose(fragments);
+    families.push(Box::new(sessions::tools(&deps.pool)));
+    families
 }
 
 /// The production registry: `production_families` compiled by `ToolRegistry::new`.

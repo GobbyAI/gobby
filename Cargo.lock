@@ -2557,6 +2557,7 @@ dependencies = [
  "gobby-projects",
  "gobby-runtime",
  "gobby-sessions",
+ "gobby-tasks",
  "gobby-terminals",
  "gobby-test-support",
  "hmac 0.12.1",
@@ -2716,15 +2717,19 @@ name = "gobby-tasks"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "chrono",
+ "deadpool-postgres",
  "gobby-core",
  "gobby-test-support",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "uuid",
 ]
 

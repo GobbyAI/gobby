@@ -1,10 +1,11 @@
 use anyhow::Result;
-use gobby_tasks::query::{ListFilters, list_tasks_snapshot};
+use gobby_tasks::graph::enriched_dependency_tree;
+use gobby_tasks::query::{ListFilters, QueueFilters, TaskPage, list_tasks_snapshot, queue_page};
 use gobby_tasks::{
     DependencyDirection, TaskQueue, dependency_cycles, dependency_tree, list_cross_project_tasks,
     list_task_ids, queue_task_ids, search_tasks,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_postgres::Client;
 
 mod support;
@@ -74,6 +75,108 @@ fn readiness_matches_python() -> Result<()> {
     })
 }
 
+/// A listing case: its name, filters, limit and offset, then the page's ids and the total.
+type QueueCase<'a> = (&'a str, QueueFilters<'a>, i64, usize, &'a [&'a str], i64);
+
+/// The ids of a page, with each brief projection naming the same task.
+fn page_ids(page: &TaskPage) -> Vec<&str> {
+    page.rows
+        .iter()
+        .map(|(full, brief)| {
+            assert_eq!(full["id"], brief["id"]);
+            full["id"].as_str().expect("a task id")
+        })
+        .collect()
+}
+
+/// `list_ready_tasks` (`storage/tasks/_queries.py:429-485`): each filter narrows before the
+/// hierarchy is ordered, and the limit slices after it.
+#[test]
+fn ready_pages_match_python() -> Result<()> {
+    with_database(async |mut client| {
+        client
+            .execute(
+                "UPDATE tasks SET task_type = 'bug' WHERE id = $1::text::uuid",
+                &[&CHILD],
+            )
+            .await?;
+        let all = QueueFilters::default();
+        let project = QueueFilters {
+            project: Some(PROJECT),
+            ..all
+        };
+        let priority = QueueFilters {
+            priority: Some(1),
+            ..all
+        };
+        let parent = QueueFilters {
+            parent: Some(ROOT),
+            ..all
+        };
+        let bugs = QueueFilters {
+            task_type: Some("bug"),
+            ..project
+        };
+        let empty = QueueFilters {
+            project: Some(""),
+            parent: Some(""),
+            task_type: Some(""),
+            ..all
+        };
+        let every: &[&str] = &[FOREIGN, ROOT, CHILD, BLOCKER];
+        let cases: [QueueCase<'_>; 11] = [
+            ("project", project, 10, 0, &[ROOT, CHILD, BLOCKER], 3),
+            ("every project", all, 10, 0, every, 4),
+            ("empty texts", empty, 10, 0, every, 4),
+            ("priority", priority, 10, 0, &[FOREIGN, CHILD], 2),
+            ("parent", parent, 10, 0, &[CHILD], 1),
+            ("type", bugs, 10, 0, &[CHILD], 1),
+            ("limit and offset", all, 2, 1, &[ROOT, CHILD], 4),
+            ("past the end", all, 2, 9, &[], 4),
+            ("limit 0", all, 0, 0, every, 4),
+            ("limit -1", all, -1, 0, &[FOREIGN, ROOT, CHILD], 4),
+            ("limit -9", all, -9, 0, &[], 4),
+        ];
+        for (name, filters, limit, offset, ids, total) in cases {
+            let page = queue_page(&mut client, TaskQueue::Ready, &filters, limit, offset).await?;
+            assert_eq!(page_ids(&page), ids, "{name}");
+            assert_eq!(page.total, total, "{name}");
+        }
+        Ok(())
+    })
+}
+
+/// `list_blocked_tasks` (`storage/tasks/_queries.py:488-527`) and `count_blocked_tasks`
+/// (`storage/tasks/_aggregates.py:200-238`): the total counts every match, not the page.
+#[test]
+fn blocked_pages_match_python() -> Result<()> {
+    with_database(async |mut client| {
+        add_edge(&client, CHILD, BLOCKER).await?;
+        add_edge(&client, FOREIGN, BLOCKER).await?;
+        let all = QueueFilters::default();
+        let project = QueueFilters {
+            project: Some(PROJECT),
+            ..all
+        };
+        let parent = QueueFilters {
+            parent: Some(ROOT),
+            ..project
+        };
+        let cases: [QueueCase<'_>; 4] = [
+            ("project", project, 20, 0, &[CHILD, BLOCKED], 2),
+            ("every project", all, 20, 0, &[FOREIGN, CHILD, BLOCKED], 3),
+            ("second page", project, 1, 1, &[BLOCKED], 2),
+            ("parent", parent, 20, 0, &[CHILD], 1),
+        ];
+        for (name, filters, limit, offset, ids, total) in cases {
+            let page = queue_page(&mut client, TaskQueue::Blocked, &filters, limit, offset).await?;
+            assert_eq!(page_ids(&page), ids, "{name}");
+            assert_eq!(page.total, total, "{name}");
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn dependency_graph_matches_python() -> Result<()> {
     with_database(async |client| {
@@ -96,6 +199,37 @@ fn dependency_graph_matches_python() -> Result<()> {
                 && cycle.iter().any(|id| id == BLOCKER)
                 && cycle.iter().any(|id| id == BLOCKED)
         }));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_project_tree_stops_at_another_projects_task() -> Result<()> {
+    with_database(async |client| {
+        add_edge(&client, BLOCKED, FOREIGN).await?;
+        // A task of the project that only the foreign one leads to.
+        add_edge(&client, FOREIGN, CHILD).await?;
+        let blockers = async |project| {
+            let direction = DependencyDirection::Blockers;
+            let tree = enriched_dependency_tree(&client, BLOCKED, direction, 10, project).await?;
+            let ids = |node: &Value| -> Vec<String> {
+                let nodes = node["blockers"].as_array().into_iter().flatten();
+                nodes
+                    .map(|node| node["id"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            };
+            anyhow::Ok((ids(&tree), ids(&tree["blockers"][1])))
+        };
+        let [near, far, child] = [BLOCKER, FOREIGN, CHILD].map(str::to_owned);
+        assert_eq!(
+            blockers(None).await?,
+            (vec![near.clone(), far], vec![child])
+        );
+        assert_eq!(blockers(Some(PROJECT)).await?, (vec![near], vec![]));
+
+        let direction = DependencyDirection::Blocking;
+        let tree = enriched_dependency_tree(&client, CHILD, direction, 10, Some(PROJECT)).await?;
+        assert_eq!(tree.get("blocking"), None);
         Ok(())
     })
 }

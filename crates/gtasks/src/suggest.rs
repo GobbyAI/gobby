@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::detail::resolve_mcp_task_reference;
 use crate::model::task_projections;
 use crate::ordering::{Key, hierarchy};
-use crate::query::{TaskQueue, projected_state, queue_task_ids};
+use crate::query::{QueueFilters, TaskQueue, projected_state, queue_order};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SuggestOptions<'a> {
@@ -42,12 +42,14 @@ struct Candidate {
     brief: Value,
 }
 
-/// Return the single suggestion payload, or the batch payload when `count > 1`.
-pub async fn suggest_next_task(
+/// Return the single suggestion payload, or the batch payload when `count > 1`. No project
+/// is every project.
+pub async fn suggest_next_task<'a>(
     client: &Client,
-    project: &str,
+    project: impl Into<Option<&'a str>>,
     options: &SuggestOptions<'_>,
 ) -> Result<Value, Error> {
+    let project = project.into().filter(|project| !project.is_empty());
     let batch = options.count > 1;
     // A batch reports `suggestions: []` where a single call reports `suggestion: null`.
     let early = |mut payload: Value| {
@@ -59,7 +61,7 @@ pub async fn suggest_next_task(
     };
     let mut parent = None;
     if let Some(reference) = options.parent_task_id.filter(|text| !text.is_empty()) {
-        match resolve_mcp_task_reference(client, reference, Some(project)).await? {
+        match resolve_mcp_task_reference(client, reference, project).await? {
             Ok(id) => parent = Some(id),
             Err(message) => {
                 return Ok(early(json!({
@@ -71,7 +73,16 @@ pub async fn suggest_next_task(
     }
 
     // `_resolve_ready_tasks` (task_readiness.py:205-328).
-    let mut ready = ready_ids(client, project, options.task_type).await?;
+    let filters = QueueFilters {
+        project,
+        task_type: options.task_type,
+        ..QueueFilters::default()
+    };
+    let mut ready: Vec<String> = queue_order(client, TaskQueue::Ready, &filters)
+        .await?
+        .iter()
+        .map(Uuid::to_string)
+        .collect();
     if let Some(parent) = &parent {
         let descendants = descendant_ids(client, parent).await?;
         let scoped: Vec<String> = ready
@@ -79,8 +90,10 @@ pub async fn suggest_next_task(
             .filter(|id| descendants.contains(*id))
             .cloned()
             .collect();
-        // With no ready descendant, the parent itself when it is ready and of the type.
-        ready = if scoped.is_empty() && ready.contains(parent) {
+        // With no ready descendant, the parent itself when it is ready and of the type. An
+        // empty type filters nothing above, but Python compares it with the parent's here.
+        let typed = options.task_type != Some("");
+        ready = if scoped.is_empty() && typed && ready.contains(parent) {
             vec![parent.clone()]
         } else {
             scoped
@@ -161,30 +174,6 @@ pub async fn suggest_next_task(
     }))
 }
 
-/// `list_ready_tasks(project_id, task_type)` in hierarchy order. The type filter applies
-/// before ordering, as Python's query does.
-async fn ready_ids(
-    client: &Client,
-    project: &str,
-    task_type: Option<&str>,
-) -> Result<Vec<String>, Error> {
-    let ids = queue_task_ids(client, project, TaskQueue::Ready, usize::MAX, 0).await?;
-    let Some(task_type) = task_type.filter(|text| !text.is_empty()) else {
-        return Ok(ids);
-    };
-    let rows = client
-        .query(
-            "SELECT t.id, t.parent_task_id, t.priority, t.created_at,
-                    (SELECT array_agg(d.depends_on) FROM task_dependencies d
-                     WHERE d.task_id = t.id AND d.dep_type = 'blocks')
-             FROM tasks t WHERE t.id = ANY($1::text[]::uuid[]) AND t.task_type = $2
-             ORDER BY t.priority ASC, t.created_at ASC, t.id ASC",
-            &[&ids, &task_type],
-        )
-        .await?;
-    ordered(&rows)
-}
-
 /// Hierarchy order of `(id, parent, priority, created_at, blockers)` rows.
 fn ordered(rows: &[Row]) -> Result<Vec<String>, Error> {
     let keys = rows
@@ -220,7 +209,10 @@ async fn descendant_ids(client: &Client, parent: &str) -> Result<HashSet<String>
 
 /// `list_tasks(claimed=True, closed=False, project_id)` in hierarchy order, keeping the
 /// actionable (unclosed, unescalated) tasks.
-async fn claimed_actionable_ids(client: &Client, project: &str) -> Result<Vec<String>, Error> {
+async fn claimed_actionable_ids(
+    client: &Client,
+    project: Option<&str>,
+) -> Result<Vec<String>, Error> {
     let rows = client
         .query(
             "SELECT t.id, t.parent_task_id, t.priority, t.created_at,
@@ -228,8 +220,8 @@ async fn claimed_actionable_ids(client: &Client, project: &str) -> Result<Vec<St
                      WHERE d.task_id = t.id AND d.dep_type = 'blocks'),
                     COALESCE(t.is_escalated, FALSE) OR t.escalated_at IS NOT NULL
              FROM tasks t
-             WHERE t.project_id = $1::text::uuid AND t.claimed_by_session_id IS NOT NULL
-               AND t.closed_at IS NULL
+             WHERE ($1::text IS NULL OR t.project_id = $1::text::uuid)
+               AND t.claimed_by_session_id IS NOT NULL AND t.closed_at IS NULL
              ORDER BY t.priority ASC, t.created_at ASC, t.id ASC",
             &[&project],
         )
@@ -429,10 +421,11 @@ async fn batch_payload(
     }))
 }
 
-/// The installed, enabled skills visible to `project` that always apply
-/// (`HookSkillManager.recommend_skills`, `ParsedSkill.is_always_apply`). Per-category
-/// references come from an installed rule, never from code.
-async fn always_apply_skills(client: &Client, project: &str) -> Result<Vec<String>, Error> {
+/// The installed, enabled skills visible to `project` that always apply, or the global ones
+/// alone without a project (`HookSkillManager.recommend_skills`,
+/// `ParsedSkill.is_always_apply`). Per-category references come from an installed rule,
+/// never from code.
+async fn always_apply_skills(client: &Client, project: Option<&str>) -> Result<Vec<String>, Error> {
     let rows = client
         .query(
             "SELECT name, metadata::text FROM (

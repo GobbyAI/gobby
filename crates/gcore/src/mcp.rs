@@ -11,7 +11,7 @@ use std::pin::Pin;
 use jsonschema::{Draft, JSONSchema};
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::json::{CANONICAL, Json, dumps};
@@ -68,6 +68,7 @@ pub struct ToolDefinition {
     output_schema: Option<Value>,
     context_in_schema: bool,
     read_only: bool,
+    relay_argument: Option<&'static str>,
     handler: Handler,
 }
 
@@ -87,6 +88,7 @@ impl ToolDefinition {
             output_schema: None,
             context_in_schema,
             read_only: false,
+            relay_argument: None,
             handler: Box::new(move |ctx, arguments| {
                 // The registry validates first. Serde can still reject custom
                 // constraints that JSON Schema cannot express.
@@ -115,6 +117,13 @@ impl ToolDefinition {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Marks a call carrying `argument`, whatever its value, as one this handler does not
+    /// serve. The gateway relays such a call whole, before any policy pass or effect.
+    pub fn relay_with(mut self, argument: &'static str) -> Self {
+        self.relay_argument = Some(argument);
         self
     }
 }
@@ -167,6 +176,13 @@ impl RegisteredTool {
     }
     pub fn read_only(&self) -> bool {
         self.definition.read_only
+    }
+    /// Whether a call with `arguments` carries the argument this tool is marked to relay
+    /// with ([`ToolDefinition::relay_with`]).
+    pub fn relays(&self, arguments: &Map<String, Value>) -> bool {
+        self.definition
+            .relay_argument
+            .is_some_and(|argument| arguments.contains_key(argument))
     }
     pub fn definition_hash(&self) -> &str {
         &self.definition_hash

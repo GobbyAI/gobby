@@ -2,9 +2,11 @@
 
 pub mod detail;
 pub mod diff;
+pub mod family;
 pub mod files;
 pub mod git;
 pub mod graph;
+mod http;
 pub mod hub;
 pub mod mcp;
 pub mod model;

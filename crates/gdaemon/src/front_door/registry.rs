@@ -15,6 +15,7 @@ use gobby_core::route_family::RouteFamily;
 use gobby_projects::PROJECTS;
 use gobby_runtime::RuntimeFamily;
 use gobby_sessions::SESSIONS;
+use gobby_tasks::family::TASKS;
 
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
@@ -34,6 +35,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &PROJECTS,
     &SESSIONS,
     &StartupProgressFamily,
+    &TASKS,
     &TerminalFamily,
 ];
 
