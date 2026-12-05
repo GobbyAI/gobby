@@ -1542,9 +1542,14 @@ fn production_text(source: &str) -> &str {
 fn serve_builds_families_through_the_registry_and_shares_the_pool() {
     let serve = production_text(include_str!("../src/serve.rs"));
 
-    for call in ["build_serve(", "before_bind(", "selectable("] {
+    for call in ["build_serve_pool(", "before_bind(", "selectable("] {
         assert!(serve.contains(call), "serve.rs does not call {call}");
     }
+    let diagnostics = production_text(include_str!("../src/startup/diagnostics.rs"));
+    assert!(
+        diagnostics.contains("native_pools::build_serve("),
+        "startup diagnostics does not build the shared serve pool"
+    );
     let sequence = production_text(include_str!("../src/startup/sequence.rs"));
     assert!(
         sequence.contains("family_start::prepare("),
