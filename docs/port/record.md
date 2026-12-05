@@ -7149,6 +7149,8 @@ The exception covers the deletions and the rewrites they required, with no other
 ### AI-1A
 
 <!-- gport:kept found:AI-1A -->
+- AI-1A (registration): `crates/gdaemon/src/front_door/registry.rs` gains three FAMILIES lines and their `use` for `gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS}` (crates/gai/src/families.rs). Proxy default, empty routers, `claims` false, no claim rows, no other frozen file changes. `tests/contracts/http/manifest.json` declares `ai`, `ai-embedding-switch` and `providers` with parity "proxy", origin "python".
+- AI-1A (gate on CP-WAVE1-CUT): once `POST /api/embeddings` is Native it refuses a body over 16 MiB with 413, where Python sets no limit. gcode's embedding batcher sends whole batches with no byte budget, so before the cut makes embeddings Native it needs a byte budget and a rule for one oversized symbol. The coordinator adds this gate to CP-WAVE1-CUT by name.
 <!-- gport:end found:AI-1A -->
 
 ### AI-1B

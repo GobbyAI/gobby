@@ -2404,6 +2404,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-ai"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "gobby-core",
+ "gobby-runtime",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "gobby-client"
 version = "0.1.152"
 dependencies = [
@@ -2552,6 +2564,7 @@ dependencies = [
  "fancy-regex",
  "form_urlencoded",
  "futures-util",
+ "gobby-ai",
  "gobby-core",
  "gobby-projects",
  "gobby-runtime",
