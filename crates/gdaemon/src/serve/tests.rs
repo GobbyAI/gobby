@@ -938,3 +938,7 @@ async fn signal_task_leaves_a_held_reservation_and_python_mode_alone() {
     signal_stop(std::future::ready(()), None).await;
     assert!(requests.try_recv().is_none() && !control.in_progress());
 }
+
+/// The shutdown order of the owner and the doors.
+#[cfg(unix)]
+mod shutdown_order;
