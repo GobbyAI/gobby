@@ -29,6 +29,8 @@ pub use node::{
 };
 pub use selectors::{query_pairs, selectors_match};
 
+pub use crate::mcp::LauncherScope;
+
 /// Python's login guidance, the message for a refusal with no code or with one of the
 /// codes `missing_auth`, `invalid_token` and `session_invalid`.
 pub const LOGIN_GUIDANCE: &str = "Authentication required. CLI clients need an API key in \
@@ -111,18 +113,6 @@ pub enum Caller {
         pipeline_execution_id: Option<String>,
         /// The caller scope inherited from the request that launched the work.
         launcher: LauncherScope,
-    },
-}
-
-/// The caller scope daemon-owned work inherits from the request that launched it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LauncherScope {
-    /// No caller scope is bound: no request launched the work, or its caller binds none.
-    Unbound,
-    /// The launching request bound a caller scope, with this user or with none.
-    Bound {
-        /// The bound user, or `None` when the scope is bound with no user.
-        user_id: Option<String>,
     },
 }
 

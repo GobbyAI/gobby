@@ -74,7 +74,7 @@ test-group = 'gdaemon-native-ws'
 [[profile.default.overrides]]
 # Applying the schema writes the shared hub roles (pg_authid), which the catalog
 # lock test takes NOWAIT, so every schema-applying test runs in this group.
-filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract))'
+filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract) | (binary(suite) & test(/^tool_results_store::/)))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -222,3 +222,22 @@ filter = '''package(gobby-daemon) & binary(suite) & (
     test(/^service_lifecycle::/)
 )'''
 setup = ['gdaemon-test-gterm', 'gdaemon-test-prereqs']
+
+# Build gmcp before the stdio tests start their timeout or take the target lock.
+[scripts.setup.gdaemon-test-gmcp]
+command = ["cargo", "build", "--locked", "-p", "gobby-mcp", "--bin", "gmcp"]
+
+[[profile.default.scripts]]
+filter = '''package(gobby-daemon) & binary(suite) & (
+    test(/^mcp_gw2_stdio::/) |
+    test(=http_replay::mcp_session_tests::a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http) |
+    test(=http_replay::v3_cases_proxy_self_replay) |
+    test(=http_replay::mcp_session_tests::bound_stdio_discovery_replays_and_reports_a_response_mismatch) |
+    test(=http_replay::mcp_session_tests::an_unbound_stdio_mcp_case_replays_without_daemon_discovery) |
+    test(=http_replay::mcp_session_tests::run_differential_admits_the_http_and_stdio_mcp_transports)
+)'''
+setup = 'gdaemon-test-gmcp'
+
+[[profile.default.scripts]]
+filter = 'package(gobby-client) & binary(suite) & test(/^mcp_server::/)'
+setup = 'gdaemon-test-gmcp'

@@ -674,6 +674,255 @@ class TestBlockEffect:
         await _assert_evaluation(db, event, "block", expected_reason_contains="First block")
 
 
+_CACHE_ROOT = "/home/test-user/.gobby/cache/cargo-target-v2"
+_CACHE_PROJECT = f"{_CACHE_ROOT}/12345678-abcd-1234-5678-abcdef012345"
+_CACHE_ENTRY = f"{_CACHE_PROJECT}/checkout.01_test-A"
+
+
+_BLOCK_UNLESS_EXACT_CACHE_COMMAND = """\
+not (
+  not event.metadata.get('approval_method')
+  and not event.data.get('tool_input_truncated')
+  and any(
+    command == raw.get('command', raw.get('cmd', raw.get('CommandLine')))
+    and invocation[0] in ('rm -rf', 'chmod -R u+w')
+    and len(path) == 7
+    and path[0] in ('Users', 'home')
+    and path[2] == '.gobby' and path[3] == 'cache' and path[4] == 'cargo-target-v2'
+    and all(
+      name and name[0] != '-' and name != '.' and '..' not in name
+      and all(
+        char in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-'
+        for char in name
+      )
+      for name in (path[1], path[6])
+    )
+    and [len(group) for group in path[5].split('-')] == [8, 4, 4, 4, 12]
+    and all(char in '0123456789abcdefABCDEF-' for char in path[5])
+    for command in [tool_input.get('command')] if isinstance(command, str)
+    for raw in [event.data.get('_raw_tool_input', tool_input)] if isinstance(raw, dict)
+    for invocation in [command.partition(' /')]
+    for path in [invocation[2].split('/')]
+  )
+)
+"""
+
+
+@pytest.fixture
+def cache_maintenance_rules(manager: RuleDefinitionManager) -> None:
+    command_prefix = (
+        r"(?x)(^|(?<=[;&|(\x60\n]))\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+        r"(?:sudo\s+|command\s+|do\s+|then\s+|else\s+)*(?:[^\s;&|]*/)?"
+    )
+    command_arguments = (
+        r"""(?:(?!--[ \t]|'--'[ \t]|"--"[ \t])(?:[^\s;&|()'"\\]|'[^']*'|"[^"]*")+[ \t]+)*"""
+    )
+    for name, command, recursive_flag in (
+        ("synthetic-cache-delete", "rm", "[rR]"),
+        ("synthetic-cache-permissions", "(?:chmod|chown)", "R"),
+    ):
+        pattern = (
+            rf"{command_prefix}{command}[ \t]+{command_arguments}"
+            rf"(?:-[A-Za-z]*{recursive_flag}[A-Za-z]*|--recursive)(?=\s|$)"
+        )
+        _insert_rule(
+            manager,
+            name,
+            RuleDefinitionBody(
+                event=RuleTriggerEvent.BEFORE_TOOL,
+                effects=[
+                    RuleEffect(
+                        type="block",
+                        tools=["Bash"],
+                        command_pattern=pattern,
+                        when=_BLOCK_UNLESS_EXACT_CACHE_COMMAND,
+                        reason="Recursive command rejected",
+                    )
+                ],
+            ),
+        )
+
+
+@pytest.mark.usefixtures("cache_maintenance_rules")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "command"),
+    [
+        ("Bash", f"rm -rf {_CACHE_ENTRY}"),
+        ("exec_command", f"chmod -R u+w {_CACHE_ENTRY.replace('/home/', '/Users/')}"),
+        ("Bash", "rm -f /tmp/example"),
+        ("Bash", "rm -- -r"),
+        ("Bash", "echo rm -rf /tmp/example"),
+        ("Bash", "chmod u+w /tmp/example"),
+        ("Bash", "chmod -w /tmp/example"),
+        ("Bash", "chmod u+w -- -R"),
+    ],
+)
+async def test_cache_maintenance_allows_exact_and_nonrecursive_commands(
+    db: HubDatabase, tool_name: str, command: str
+) -> None:
+    event = _make_event(
+        HookEventType.BEFORE_TOOL, data={"tool_name": tool_name, "tool_input": {"command": command}}
+    )
+    await _assert_evaluation(db, event, "allow")
+
+
+@pytest.mark.usefixtures("cache_maintenance_rules")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invocation", ["rm -rf", "chmod -R u+w"])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        f"{{invocation}} {_CACHE_PROJECT}",
+        f"{{invocation}} {_CACHE_ENTRY}/child",
+        f"{{invocation}} {_CACHE_ROOT}/bad-uuid/checkout",
+        f"{{invocation}} {_CACHE_PROJECT}/..",
+        f"{{invocation}} {_CACHE_PROJECT}/.",
+        f"{{invocation}} {_CACHE_PROJECT}//checkout",
+        f"{{invocation}} {_CACHE_PROJECT}/-checkout",
+        f"{{invocation}} {_CACHE_PROJECT}/chëckout",
+        f"{{invocation}} {_CACHE_PROJECT}/checkout*",
+        f"{{invocation}} {_CACHE_ENTRY}/",
+        f"{{invocation}} {_CACHE_ENTRY}/*",
+        f"{{invocation}} {_CACHE_ENTRY} /tmp/other",
+        f"{{invocation}} {_CACHE_ENTRY} && true",
+        f"{{invocation}} {_CACHE_ENTRY}; true",
+        f"{{invocation}} {_CACHE_ENTRY} | cat",
+        f"{{invocation}} {_CACHE_ENTRY};",
+        f"{{invocation}} {_CACHE_ENTRY} &",
+        f"{{invocation}} {_CACHE_ENTRY} # comment",
+        f"{{invocation}} {_CACHE_ENTRY} > output.txt",
+        f"{{invocation}} {_CACHE_ENTRY} 2>output.txt",
+        f"{{invocation}} {_CACHE_ENTRY}\ntrue",
+        f"{{invocation}}\t{_CACHE_ENTRY}",
+        f"{{invocation}}  {_CACHE_ENTRY}",
+        f" {{invocation}} {_CACHE_ENTRY}",
+        f"{{invocation}} {_CACHE_ENTRY} ",
+        f"{{invocation}} {_CACHE_PROJECT}/$(printf checkout)",
+        f"MODE=1 {{invocation}} {_CACHE_ENTRY}",
+        f"sh -c '{{invocation}} {_CACHE_ENTRY}; {{invocation}} /tmp/other'",
+        "{invocation} /tmp/other",
+    ],
+)
+async def test_cache_maintenance_rejects_other_commands(
+    db: HubDatabase, invocation: str, shape: str
+) -> None:
+    event = _make_event(
+        HookEventType.BEFORE_TOOL,
+        data={"tool_name": "Bash", "tool_input": {"command": shape.format(invocation=invocation)}},
+    )
+    await _assert_evaluation(db, event, "block")
+
+
+@pytest.mark.usefixtures("cache_maintenance_rules")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invocation",
+    [
+        "rm -rf --no-preserve-root",
+        "chmod -R 777",
+        "rm -Rf",
+        "rm -frf",
+        "rm -f -r",
+        "rm -r -f",
+        "rm --recursive",
+        "rm -f --recursive",
+        r"\rm -rf",
+        "'rm' -rf",
+        '"rm" -rf',
+        "env rm -rf",
+        "command rm -rf",
+        "sudo rm -rf",
+        "xargs rm -rf",
+        "chmod --recursive u+w",
+        "chmod -f --recursive u+w",
+        "chmod -fR u+w",
+        "chmod -Rf u+w",
+        "chmod -f -R u+w",
+        "chmod -R -f u+w",
+        r"\chmod -R u+w",
+        "'chmod' -R u+w",
+        "env chmod -R u+w",
+        "command chmod -R u+w",
+        "sudo chmod -R u+w",
+        "xargs chmod -R u+w",
+        "chown --recursive owner",
+        "xargs chown -R owner",
+    ],
+)
+async def test_cache_maintenance_rejects_other_flags(db: HubDatabase, invocation: str) -> None:
+    event = _make_event(
+        HookEventType.BEFORE_TOOL,
+        data={"tool_name": "Bash", "tool_input": {"command": f"{invocation} {_CACHE_ENTRY}"}},
+    )
+    await _assert_evaluation(db, event, "block")
+
+
+@pytest.mark.usefixtures("cache_maintenance_rules")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_input",
+    [{}, {"command": None}, {"command": ["rm", "-rf", _CACHE_ENTRY]}],
+    ids=["missing", "none", "argv"],
+)
+async def test_cache_maintenance_rejects_non_string_input(
+    db: HubDatabase, tool_input: dict[str, object]
+) -> None:
+    event = _make_event(
+        HookEventType.BEFORE_TOOL, data={"tool_name": "Bash", "tool_input": tool_input}
+    )
+    await _assert_evaluation(db, event, "block")
+
+
+@pytest.mark.usefixtures("cache_maintenance_rules")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [SessionSource.CODEX, SessionSource.GROK, SessionSource.CLAUDE])
+async def test_cache_maintenance_rejects_projected_provider_input(
+    db: HubDatabase, source: SessionSource
+) -> None:
+    event = _make_event(
+        HookEventType.BEFORE_TOOL,
+        data={
+            "tool_name": "Bash",
+            "tool_input": {"command": f"rm -rf {_CACHE_ENTRY}"},
+            "tool_input_truncated": source == SessionSource.GROK,
+        },
+        source=source,
+    )
+    if source == SessionSource.CODEX:
+        event.metadata["approval_method"] = "item/commandExecution/requestApproval"
+    elif source == SessionSource.CLAUDE:
+        event.data["_raw_tool_input"] = {"command": f"rm -rf {_CACHE_ENTRY}; true"}
+    await _assert_evaluation(db, event, "block")
+
+
+@pytest.mark.asyncio
+async def test_block_effect_condition_failure_is_fail_closed(
+    db: HubDatabase, manager: RuleDefinitionManager
+) -> None:
+    _insert_rule(
+        manager,
+        "synthetic-failing-condition",
+        RuleDefinitionBody(
+            event=RuleTriggerEvent.BEFORE_TOOL,
+            effects=[
+                RuleEffect(
+                    type="block",
+                    tools=["Bash"],
+                    command_pattern=r"^rm\s+-rf\s+",
+                    when="not (tool_input.get('command')[1000] == 'x')",
+                    reason="Invalid condition cannot exempt recursive delete",
+                ),
+            ],
+        ),
+    )
+    event = _make_event(
+        HookEventType.BEFORE_TOOL,
+        data={"tool_name": "Bash", "tool_input": {"command": f"rm -rf {_CACHE_ENTRY}"}},
+    )
+    await _assert_evaluation(db, event, "block")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("source", "finding", "evidence", "decision"),

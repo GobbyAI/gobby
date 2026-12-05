@@ -192,6 +192,7 @@ async fn stop_drain_gives_a_leaving_member_the_group_wait() -> anyhow::Result<()
             deadline,
             deadline + budget::KILL_REAP,
             terminated,
+            || {},
         ),
     )
     .await;
