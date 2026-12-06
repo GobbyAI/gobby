@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
 use gobby_sessions::transcripts::gzip_seek::ensure_gzip_block_index;
 use gobby_sessions::transcripts::message_stats::compute_message_stats;
 use gobby_sessions::transcripts::normalize::normalize_transcript_records;
@@ -12,9 +11,15 @@ use gobby_sessions::transcripts::protocol::{ParsedMessage, TranscriptRecord};
 use gobby_sessions::transcripts::reader::{read_flat, read_summary, strict_live_counts};
 use gobby_sessions::transcripts::render::{RenderState, render_transcript};
 use gobby_sessions::transcripts::search::search_messages;
-use gobby_sessions::transcripts::window::{WindowOrder, WindowRequest, render_window};
+use gobby_sessions::transcripts::window::{
+    WindowOrder, WindowRequest, render_window, render_window_with_clock,
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+#[path = "support/transcript_clock.rs"]
+mod transcript_clock;
+use transcript_clock::fixed_clock;
 
 const CORPUS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -36,11 +41,6 @@ impl Drop for TestHome {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn fixed_clock() -> DateTime<Utc> {
-    // tests/contracts/vector_clock.py:27
-    DateTime::from_timestamp(1_795_435_200, 0).expect("valid fixed corpus instant")
 }
 
 fn cases(kind: &str) -> Result<Vec<Value>> {
@@ -223,7 +223,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
                 } else {
                     WindowOrder::Tail
                 };
-                let result = available(render_window(
+                let result = available(render_window_with_clock(
                     &path,
                     format,
                     SESSION,
@@ -241,6 +241,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
                             .unwrap_or(limit),
                         max_span: request["max_span"].as_u64().or(case["max_span"].as_u64()),
                     },
+                    fixed_clock,
                 ))?;
                 let mut actual = serde_json::to_value(result)?;
                 actual["query"] = request.clone();
@@ -249,7 +250,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
         } else {
             for page in case["expect"]["pages"].as_array().context("window pages")? {
                 let offset = number(&page["offset"])?;
-                let result = available(render_window(
+                let result = available(render_window_with_clock(
                     &path,
                     format,
                     SESSION,
@@ -263,6 +264,7 @@ fn windows_render_and_stats_match_python() -> Result<()> {
                             WindowOrder::Tail
                         },
                     },
+                    fixed_clock,
                 ))?;
                 let mut actual = serde_json::to_value(result)?;
                 actual["offset"] = json!(offset);
@@ -387,7 +389,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
     let mut offset = 0;
     let mut newest_first = Vec::new();
     for page in expected["pages"].as_array().context("archive tail pages")? {
-        let result = available(render_window(
+        let result = available(render_window_with_clock(
             &archive,
             format,
             SESSION,
@@ -397,6 +399,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
                 order: WindowOrder::Tail,
                 max_span: None,
             },
+            fixed_clock,
         ))?;
         let mut actual = serde_json::to_value(&result)?;
         actual["offset"] = json!(offset);
@@ -418,7 +421,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
         .context("archive reader windows")?
     {
         let query = &row["query"];
-        let result = available(render_window(
+        let result = available(render_window_with_clock(
             &archive,
             format,
             SESSION,
@@ -432,6 +435,7 @@ fn assert_gzip_windows(home: &Path, manifest: &Value, case: &Value) -> Result<()
                 },
                 max_span: None,
             },
+            fixed_clock,
         ))?;
         let mut actual = serde_json::to_value(result)?;
         actual["query"] = query.clone();

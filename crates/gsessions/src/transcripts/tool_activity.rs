@@ -291,7 +291,6 @@ fn normalized_name(name: &str) -> &str {
     }
 }
 
-#[allow(dead_code, reason = "the parser port precedes renderer integration")]
 pub(crate) fn classify_tool(
     name: Option<&str>,
     input: Option<&Value>,
@@ -299,16 +298,46 @@ pub(crate) fn classify_tool(
     let Some(name) = name.filter(|name| !name.is_empty()) else {
         return ("unknown", None);
     };
-    let (normalized, _) = canonical_tool_name(Some(name), input.unwrap_or(&Value::Null));
-    if let Some(mcp) = normalized.strip_prefix("mcp ")
-        && let Some((server, _)) = mcp.split_once(':')
-    {
+    let mcp = display_mcp_parts(name);
+    if name == "call_tool" || mcp == Some(("gobby", "call_tool")) {
+        if let Some(args) = input.and_then(Value::as_object) {
+            if let Some((route, _)) = wrapper_input(args)
+                && let Some((server, _)) = route
+                    .strip_prefix("mcp ")
+                    .and_then(|name| name.split_once(':'))
+            {
+                return ("mcp", Some(server.into()));
+            }
+            if let Some(server) = text(args, "server_name").filter(|value| !value.is_empty()) {
+                return ("mcp", Some(server.into()));
+            }
+            if text(args, "tool_name").is_some_and(|value| !value.is_empty()) {
+                return ("mcp", Some("unknown".into()));
+            }
+        }
+        if mcp.is_none() {
+            return ("mcp", Some("unknown".into()));
+        }
+    }
+    if let Some((server, _)) = mcp {
         return ("mcp", Some(server.into()));
     }
-    if is_dispatcher(name) || name == "mcp_gobby_call_tool" {
+    if name.starts_with("mcp__") {
         return ("mcp", Some("unknown".into()));
     }
-    let kind = match normalized.to_lowercase().as_str() {
+    if matches!(
+        name,
+        "run_command"
+            | "run_shell_command"
+            | "RunShellCommand"
+            | "ShellTool"
+            | "commandExecution"
+            | "exec_command"
+            | "functions.exec_command"
+    ) {
+        return ("bash", None);
+    }
+    let kind = match gobby_core::casefold::casefold(name).as_str() {
         "protocol_context" => "protocol",
         "bash" | "shell" | "run_terminal_command" => "bash",
         "use_tool" => "tool",
@@ -326,22 +355,33 @@ pub(crate) fn classify_tool(
         "agent" => "agent",
         "notebookedit" => "notebook",
         "update_plan" => "plan",
-        _ => {
-            if let Some(parts) = normalized.strip_prefix("mcp__") {
-                return (
-                    "mcp",
-                    Some(
-                        parts
-                            .split_once("__")
-                            .map_or("unknown", |(server, _)| server)
-                            .into(),
-                    ),
-                );
-            }
-            "unknown"
-        }
+        _ => "unknown",
     };
     (kind, None)
+}
+
+fn display_mcp_parts(name: &str) -> Option<(&str, &str)> {
+    if let Some(parts) = name.strip_prefix("mcp__") {
+        return parts.split_once("__");
+    }
+    if let Some((server, tool)) = name
+        .strip_prefix("mcp_")
+        .and_then(|parts| parts.split_once('_'))
+        && !server.is_empty()
+    {
+        return Some((server, tool));
+    }
+    if let Some((server, tool)) = name.split_once("___")
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        return Some((server, tool));
+    }
+    if name.starts_with("mcp_") {
+        return None;
+    }
+    name.split_once("__")
+        .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
 }
 
 pub fn extract_result_metadata(

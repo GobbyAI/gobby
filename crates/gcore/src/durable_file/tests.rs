@@ -165,3 +165,16 @@ fn lock_excludes_a_second_open_file_description() {
     );
     drop(lock);
 }
+
+#[test]
+fn lock_holds_the_exact_requested_path() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("cache").join("transcript-index.lock");
+    let lock = super::exclusive_lock_file(&path)?;
+    let probe = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    assert!(!super::try_exclusive_lock(&probe)?);
+    assert_eq!(entry_mode(&path), Some(0o600));
+    drop(lock);
+    assert!(super::try_exclusive_lock(&probe)?);
+    Ok(())
+}

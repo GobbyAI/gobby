@@ -1,10 +1,15 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use serde::Serialize;
 use serde_json::Value;
 
 use super::parser::CliFormat;
-use super::protocol::{TokenUsage, TranscriptRecord};
+use super::protocol::{ParsedMessage, TokenUsage, TranscriptRecord};
+use super::render_blocks::{
+    ContentKey, block, classify_role, content_key, pair_result, process_block, skip_render,
+};
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct RenderedBlock {
     #[serde(rename = "type")]
     pub kind: String,
@@ -12,13 +17,13 @@ pub struct RenderedBlock {
     pub tool_calls: Option<Vec<Value>>,
     pub tool_name: Option<String>,
     pub server_name: Option<String>,
-    pub source: Option<String>,
+    pub source: Option<Value>,
     pub raw: Option<Value>,
     pub source_line: Option<usize>,
     pub block_type: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RenderedMessage {
     pub id: String,
     pub role: String,
@@ -31,28 +36,196 @@ pub struct RenderedMessage {
 
 #[derive(Default)]
 pub struct RenderState {
-    _unavailable: (),
+    next_group: usize,
+    current: Option<(usize, RenderedMessage)>,
+    seen: HashSet<ContentKey>,
+    pending: HashMap<String, (usize, usize)>,
+    pending_counts: HashMap<usize, usize>,
+    closed_owners: HashMap<usize, RenderedMessage>,
+    resolved: HashSet<String>,
 }
 
 pub fn render_transcript(
     _format: CliFormat,
-    _session_id: &str,
-    _records: &[TranscriptRecord],
+    session_id: &str,
+    records: &[TranscriptRecord],
 ) -> Vec<RenderedMessage> {
-    Vec::new()
+    let mut state = RenderState::default();
+    let mut rendered = state.reduce(session_id, records, None);
+    if let Some((group, message)) = state.current {
+        rendered.insert(group, message);
+    }
+    rendered.into_values().collect()
 }
 
 impl RenderState {
+    /// Completed groups, including replacements for groups with a late tool result.
     pub fn append(
         &mut self,
         _format: CliFormat,
-        _session_id: &str,
-        _records: &[TranscriptRecord],
+        session_id: &str,
+        records: &[TranscriptRecord],
     ) -> Vec<RenderedMessage> {
-        Vec::new()
+        self.reduce(session_id, records, None)
+            .into_values()
+            .collect()
     }
 
     pub fn finish(self) -> Option<RenderedMessage> {
-        None
+        self.current.map(|(_, message)| message)
+    }
+
+    pub(super) fn replay(
+        &mut self,
+        session_id: &str,
+        records: &[TranscriptRecord],
+        first_open: &BTreeMap<String, usize>,
+        window_start: usize,
+    ) -> BTreeMap<usize, RenderedMessage> {
+        self.reduce(session_id, records, Some((first_open, window_start)))
+    }
+
+    fn reduce(
+        &mut self,
+        session_id: &str,
+        records: &[TranscriptRecord],
+        pre_window: Option<(&BTreeMap<String, usize>, usize)>,
+    ) -> BTreeMap<usize, RenderedMessage> {
+        let mut completed = BTreeMap::new();
+        for record in records {
+            let TranscriptRecord::Message(message) = record else {
+                continue;
+            };
+            if skip_render(&message.content_type)
+                || self.resolve_known_result(message, &mut completed, pre_window)
+            {
+                continue;
+            }
+            let role = classify_role(message);
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|(_, active)| starts_group(&active.role, role))
+            {
+                if let Some((group, active)) = self.current.take() {
+                    if self.pending_counts.contains_key(&group) {
+                        self.closed_owners.insert(group, active.clone());
+                    }
+                    completed.insert(group, active);
+                }
+                self.seen.clear();
+            }
+            let (group, active) = self.current.get_or_insert_with(|| {
+                let group = self.next_group;
+                self.next_group += 1;
+                (group, start_message(session_id, message, role))
+            });
+            if matches!(
+                message.content_type.as_str(),
+                "tool_result" | "mcp_tool_result"
+            ) {
+                active.content_blocks.push(block(
+                    "tool_chain",
+                    message.index,
+                    Value::Null,
+                    Some(vec![super::render_blocks::orphan_result(message)]),
+                ));
+                continue;
+            }
+            if active.model.as_deref().is_none_or(str::is_empty)
+                && message
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| !model.is_empty())
+            {
+                active.model.clone_from(&message.model);
+            }
+            active.usage = active.usage.or(message.usage);
+            if content_key(message).is_some_and(|key| !self.seen.insert(key)) {
+                continue;
+            }
+            if let Some(call_id) = process_block(active, message) {
+                let owner = (*group, active.content_blocks.len() - 1);
+                if let Some((previous, _)) = self.pending.insert(call_id.to_owned(), owner) {
+                    self.drop_pending_owner(previous);
+                }
+                *self.pending_counts.entry(owner.0).or_default() += 1;
+            }
+        }
+        completed
+    }
+
+    fn resolve_known_result(
+        &mut self,
+        message: &ParsedMessage,
+        completed: &mut BTreeMap<usize, RenderedMessage>,
+        pre_window: Option<(&BTreeMap<String, usize>, usize)>,
+    ) -> bool {
+        if !matches!(
+            message.content_type.as_str(),
+            "tool_result" | "mcp_tool_result"
+        ) {
+            return false;
+        }
+        let Some(id) = message.tool_use_id.as_deref().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        let Some((group, offset)) = self.pending.remove(id) else {
+            return self.resolved.contains(id)
+                || pre_window.is_some_and(|(tools, start)| {
+                    tools.get(id).is_some_and(|position| *position < start)
+                });
+        };
+        if let Some((_, owner)) = self.current.as_mut().filter(|(active, _)| *active == group) {
+            pair_result(&mut owner.content_blocks[offset], message);
+        } else if let Some(owner) = self.closed_owners.get_mut(&group) {
+            pair_result(&mut owner.content_blocks[offset], message);
+            completed.insert(group, owner.clone());
+        }
+        self.drop_pending_owner(group);
+        self.resolved.insert(id.to_owned());
+        true
+    }
+
+    fn drop_pending_owner(&mut self, group: usize) {
+        if let Some(count) = self.pending_counts.get_mut(&group) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_counts.remove(&group);
+                self.closed_owners.remove(&group);
+            }
+        }
+    }
+}
+
+pub(super) fn starts_group(previous_role: &str, role: &str) -> bool {
+    previous_role != role || matches!(role, "user" | "system")
+}
+
+pub(super) fn rendered_id(session_id: &str, message: &ParsedMessage, role: &str) -> String {
+    let session_id = if session_id.is_empty() {
+        "no-session"
+    } else {
+        session_id
+    };
+    let native_id = message
+        .message_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && role == "assistant");
+    match native_id {
+        Some(id) => format!("{session_id}-{role}-{id}"),
+        None => format!("{session_id}-{role}-{}", message.index),
+    }
+}
+
+fn start_message(session_id: &str, message: &ParsedMessage, role: &str) -> RenderedMessage {
+    RenderedMessage {
+        id: rendered_id(session_id, message, role),
+        role: role.into(),
+        timestamp: message.timestamp.clone(),
+        content: String::new(),
+        content_blocks: Vec::new(),
+        model: message.model.clone(),
+        usage: message.usage,
     }
 }

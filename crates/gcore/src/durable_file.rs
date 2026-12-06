@@ -8,7 +8,7 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-/// An exclusive lock on a file's `.<name>.lock` sidecar, released when dropped.
+/// An exclusive lock on an open file, released when dropped.
 #[derive(Debug)]
 pub struct FileLock {
     _file: File,
@@ -18,10 +18,15 @@ pub struct FileLock {
 /// 0600, held with `flock(LOCK_EX)` and no timeout, so it interlocks with Python's lock.
 #[cfg(unix)]
 pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
+    exclusive_lock_file(&sibling(path, ".", ".lock")?)
+}
+
+/// Opens the exact lock path at mode 0600 and holds an exclusive flock until drop.
+#[cfg(unix)]
+pub fn exclusive_lock_file(lock_path: &Path) -> io::Result<FileLock> {
     use std::os::fd::AsRawFd as _;
 
-    let lock_path = sibling(path, ".", ".lock")?;
-    fs::create_dir_all(parent_of(path))?;
+    fs::create_dir_all(parent_of(lock_path))?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -44,7 +49,13 @@ pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
 
 /// The bootstrap lock is unix-only; every other target refuses before the file is read.
 #[cfg(not(unix))]
-pub fn exclusive_file_lock(_path: &Path) -> io::Result<FileLock> {
+pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
+    exclusive_lock_file(path)
+}
+
+/// Exact-path file locking is unavailable on this platform.
+#[cfg(not(unix))]
+pub fn exclusive_lock_file(_lock_path: &Path) -> io::Result<FileLock> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "the bootstrap lock is not supported on this platform",

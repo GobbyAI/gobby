@@ -36,7 +36,7 @@ pub(super) fn byte_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CliFormat {
     Claude,
     Codex,
@@ -46,7 +46,7 @@ pub enum CliFormat {
 }
 
 impl CliFormat {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -311,65 +311,76 @@ impl TranscriptParser {
     }
 
     pub fn parse_events(&mut self, text: &str, start_index: usize) -> Vec<ParseEvent> {
-        if let Provider::Droid(parser) = &mut self.provider {
-            parser.start(&self.context);
-        }
+        self.start_positioned();
         let mut events = Vec::new();
         let mut index = start_index;
         let mut offset = 0;
         for (line_no, line) in text.split_inclusive('\n').enumerate() {
-            let byte_offset = offset;
-            offset += line.len() as u64;
             if matches!(self.format, CliFormat::Grok) {
                 index = start_index.saturating_add(line_no);
             }
-            if py_strip(line).is_empty() {
-                continue;
-            }
-            let mut event = ParseEvent {
-                byte_offset: Some(byte_offset),
-                raw_line_no: line_no,
-                parsed_index: index,
-                parser_safe: true,
-                ..ParseEvent::default()
-            };
-            let decoded = self.decode_line(line, index);
-            if let Some(raw) = decoded.as_ref() {
-                match &mut self.provider {
-                    Provider::Claude => claude::parse(raw, &self.context, &mut event),
-                    Provider::Codex(parser) => parser.parse(raw, &self.context, &mut event),
-                    Provider::Droid(parser) => parser.parse(raw, &self.context, &mut event),
-                    Provider::Grok => grok::parse(raw, &self.context, &mut event),
-                    Provider::Agy(parser) => parser.parse(raw, &self.context, &mut event),
-                }
-            } else if matches!(self.format, CliFormat::Agy) {
-                index = index.saturating_add(1);
-            }
-            for record in &mut event.records {
-                if let TranscriptRecord::Message(message) = record {
-                    message.index = index;
-                    message
-                        .source
-                        .get_or_insert_with(|| self.format.name().into());
-                    message.source_line.get_or_insert(line_no);
-                    message
-                        .source_ref
-                        .get_or_insert_with(|| line_no.to_string());
-                    index = index.saturating_add(1);
-                } else if matches!(self.format, CliFormat::Agy) {
-                    index = index.saturating_add(1);
-                }
-            }
-            if matches!(self.format, CliFormat::Grok)
-                || (matches!(self.format, CliFormat::Agy) && decoded.is_none())
-                || !event.records.is_empty()
-                || !event.codex_exec_outcomes.is_empty()
-                || !event.codex_mcp_calls.is_empty()
-            {
-                events.push(event);
-            }
+            events.extend(self.parse_positioned_line(line, line_no, Some(offset), &mut index));
+            offset += line.len() as u64;
         }
         events
+    }
+
+    pub(super) fn start_positioned(&mut self) {
+        if let Provider::Droid(parser) = &mut self.provider {
+            parser.start(&self.context);
+        }
+    }
+
+    pub(super) fn parse_positioned_line(
+        &mut self,
+        line: &str,
+        line_no: usize,
+        byte_offset: Option<u64>,
+        index: &mut usize,
+    ) -> Option<ParseEvent> {
+        if py_strip(line).is_empty() {
+            return None;
+        }
+        let mut event = ParseEvent {
+            byte_offset,
+            raw_line_no: line_no,
+            parsed_index: *index,
+            parser_safe: true,
+            ..ParseEvent::default()
+        };
+        let decoded = self.decode_line(line, *index);
+        if let Some(raw) = decoded.as_ref() {
+            match &mut self.provider {
+                Provider::Claude => claude::parse(raw, &self.context, &mut event),
+                Provider::Codex(parser) => parser.parse(raw, &self.context, &mut event),
+                Provider::Droid(parser) => parser.parse(raw, &self.context, &mut event),
+                Provider::Grok => grok::parse(raw, &self.context, &mut event),
+                Provider::Agy(parser) => parser.parse(raw, &self.context, &mut event),
+            }
+        } else if matches!(self.format, CliFormat::Agy) {
+            *index = index.saturating_add(1);
+        }
+        for record in &mut event.records {
+            if let TranscriptRecord::Message(message) = record {
+                message.index = *index;
+                message
+                    .source
+                    .get_or_insert_with(|| self.format.name().into());
+                message.source_line.get_or_insert(line_no);
+                message
+                    .source_ref
+                    .get_or_insert_with(|| line_no.to_string());
+                *index = index.saturating_add(1);
+            } else if matches!(self.format, CliFormat::Agy) {
+                *index = index.saturating_add(1);
+            }
+        }
+        (matches!(self.format, CliFormat::Grok)
+            || (matches!(self.format, CliFormat::Agy) && decoded.is_none())
+            || !event.records.is_empty()
+            || !event.codex_exec_outcomes.is_empty()
+            || !event.codex_mcp_calls.is_empty())
+        .then_some(event)
     }
 
     pub fn finalize(&mut self) -> Vec<ParsedAdjustment> {

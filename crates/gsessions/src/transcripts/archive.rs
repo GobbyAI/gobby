@@ -1,5 +1,7 @@
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 
-pub fn decompress_archive(_reader: &mut impl Read, _writer: &mut impl Write) -> io::Result<u64> {
-    Err(io::ErrorKind::Unsupported.into())
+use super::gzip_seek::GzipReader;
+
+pub fn decompress_archive(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
+    io::copy(&mut GzipReader::new(BufReader::new(reader)), writer)
 }

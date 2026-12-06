@@ -70,7 +70,7 @@ const OTHER_HEADINGS: [&str; 7] = [
     "formatting rules",
 ];
 
-enum Segment {
+pub(super) enum Segment {
     Text(String),
     Protocol(Value),
 }
@@ -96,7 +96,7 @@ pub(super) fn is_instruction_dump(text: &str) -> bool {
     protocol
 }
 
-fn sanitize_visible(text: &str) -> Cow<'_, str> {
+pub(super) fn sanitize_visible(text: &str) -> Cow<'_, str> {
     if !text.contains('<') {
         return Cow::Borrowed(text);
     }
@@ -104,7 +104,7 @@ fn sanitize_visible(text: &str) -> Cow<'_, str> {
     Cow::Owned(BLANK_LINES.replace_all(&plain, "\n\n").into_owned())
 }
 
-fn looks_like_bootstrap(text: &str) -> bool {
+pub(super) fn looks_like_bootstrap(text: &str) -> bool {
     let text = py_strip(text);
     if text.is_empty() {
         return false;
@@ -238,7 +238,7 @@ fn push_text(segments: &mut Vec<Segment>, text: &str, source_index: usize, ordin
     }
 }
 
-fn protocol_segment(
+pub(super) fn protocol_segment(
     tag: &str,
     body: &str,
     attrs: &str,
@@ -282,7 +282,7 @@ fn matched_tag<'a>(capture: &Captures<'a>) -> Option<(Match<'a>, Match<'a>, &'a 
     Some((matched, tag, attrs))
 }
 
-fn segments(content: &str, source_index: usize) -> Vec<Segment> {
+pub(super) fn segments(content: &str, source_index: usize) -> Vec<Segment> {
     if !content.contains('<') && !looks_like_bootstrap(content) {
         return if content.is_empty() {
             Vec::new()

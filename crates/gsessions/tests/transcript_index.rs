@@ -5,11 +5,17 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use gobby_sessions::transcripts::index::{TranscriptIndex, build_index, get_or_build_index};
+use gobby_sessions::transcripts::index::{
+    TranscriptIndex, build_index, get_or_build_index, get_or_build_index_with_clock,
+};
 use gobby_sessions::transcripts::index_sidecar::load_index_sidecar;
 use gobby_sessions::transcripts::parser::CliFormat;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+#[path = "support/transcript_clock.rs"]
+mod transcript_clock;
+use transcript_clock::fixed_clock;
 
 const SESSION: &str = "synthetic-session";
 const RAW: &[u8] = include_bytes!(concat!(
@@ -102,7 +108,7 @@ fn python_count(output: Output) -> Result<Value> {
 fn assert_concurrent_publish(home: &Path, path: &Path, cache: &Path) -> Result<()> {
     let key = format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()));
     let lock = cache.join(format!("{key}.gobby-index.json.lock"));
-    let guard = gobby_core::durable_file::exclusive_file_lock(&lock)?;
+    let guard = gobby_core::durable_file::exclusive_lock_file(&lock)?;
     let mut child = python(home, PYTHON_APPEND_INDEX, path)
         .arg(&lock)
         .stdin(Stdio::piped())
@@ -213,7 +219,8 @@ fn sidecars_and_resume_are_shared_with_python() -> Result<()> {
     File::options().write(true).open(&path)?.set_times(
         FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos(exact)),
     )?;
-    let built = get_or_build_index(&path, &cache, CliFormat::Claude, SESSION);
+    let built =
+        get_or_build_index_with_clock(&path, &cache, CliFormat::Claude, SESSION, fixed_clock);
     assert_eq!(
         built
             .as_ref()
@@ -339,11 +346,12 @@ fn sidecars_and_resume_are_shared_with_python() -> Result<()> {
     ));
     let before = fs::read(&path)?;
     assert_eq!(
-        available(get_or_build_index(
+        available(get_or_build_index_with_clock(
             &path,
             &cache,
             CliFormat::Claude,
-            SESSION
+            SESSION,
+            fixed_clock,
         ))?,
         built
     );

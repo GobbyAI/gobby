@@ -2696,6 +2696,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "flate2",
  "gobby-core",
  "gobby-tasks",
  "gobby-test-support",

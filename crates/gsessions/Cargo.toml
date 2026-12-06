@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
 gobby-tasks = { path = "../gtasks" }
 regex = "1"
