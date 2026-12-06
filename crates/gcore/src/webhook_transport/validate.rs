@@ -2,10 +2,10 @@
 
 use std::net::IpAddr;
 
-use reqwest::header::{HOST, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT_ENCODING, HOST, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Url};
 
-use super::{WebhookError, WebhookRequest};
+use super::{WebhookError, WebhookRequest, decode};
 
 /// Python `ALLOWED_METHODS`.
 const ALLOWED_METHODS: [&str; 5] = ["DELETE", "GET", "PATCH", "POST", "PUT"];
@@ -31,6 +31,8 @@ pub(super) fn method(method: &str) -> Result<Method, WebhookError> {
 /// Python `HEADER_NAME_PATTERN` and the CR/LF value check.
 ///
 /// A caller's `Host` is dropped: the URL authority supplies it, as Python overrides it.
+/// Accept-Encoding is the transport's too, replacing any caller value, so a server is
+/// only ever offered the codings the transport decodes.
 pub(super) fn headers(pairs: &[(&str, &str)]) -> Result<HeaderMap, WebhookError> {
     let mut map = HeaderMap::with_capacity(pairs.len());
     for &(name, value) in pairs {
@@ -46,6 +48,7 @@ pub(super) fn headers(pairs: &[(&str, &str)]) -> Result<HeaderMap, WebhookError>
             map.append(name, value);
         }
     }
+    map.insert(ACCEPT_ENCODING, HeaderValue::from_static(decode::ACCEPTED));
     Ok(map)
 }
 
@@ -70,10 +73,19 @@ pub(super) fn limits(request: &WebhookRequest<'_>) -> Result<(), WebhookError> {
 ///
 /// The Host header is Python `_host_header`: the validated host, with the port only when
 /// the URL spells one, even the scheme default.
+///
+/// The authority must be spelled as Python splits it, so WHATWG parsing never repairs a
+/// missing or empty one (`http:host`, `http:///host`). An explicit port 0 is Python's
+/// `parsed.port or default`: it connects to the scheme default and is rendered in Host.
 pub(super) fn target(raw: &str) -> Result<Target, WebhookError> {
-    let url = Url::parse(raw).map_err(|_| WebhookError::InvalidRequest)?;
+    let host_port = spelled_host_port(raw).ok_or(WebhookError::InvalidRequest)?;
+    let mut url = Url::parse(raw).map_err(|_| WebhookError::InvalidRequest)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(WebhookError::InvalidRequest);
+    }
+    if url.port() == Some(0) {
+        url.set_port(None)
+            .map_err(|()| WebhookError::InvalidRequest)?;
     }
     let host = url
         .host_str()
@@ -88,7 +100,7 @@ pub(super) fn target(raw: &str) -> Result<Target, WebhookError> {
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(&host);
     let literal = bare.parse().ok();
-    let authority = if spells_port(raw) {
+    let authority = if spells_port(&host_port) {
         format!("{host}:{port}")
     } else {
         host.clone()
@@ -104,12 +116,28 @@ pub(super) fn target(raw: &str) -> Result<Target, WebhookError> {
     })
 }
 
-/// Python `SplitResult.port is not None`: the authority, after any userinfo and past an IPv6
-/// bracket, carries a colon followed by digits. Only called on a URL that already parsed.
-fn spells_port(raw: &str) -> bool {
-    let rest = raw.split_once("//").map_or(raw, |(_, rest)| rest);
-    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
+/// The authority's host and port as Python `urlsplit` sees them, after its input cleanup
+/// (leading C0 controls and spaces stripped, tab, CR and LF removed), without userinfo.
+///
+/// `None` when no `//` follows the scheme or the host is empty. A backslash also ends the
+/// authority here, since WHATWG reads it as a slash.
+fn spelled_host_port(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let (_, rest) = cleaned.split_once(':')?;
+    let authority = rest
+        .strip_prefix("//")?
+        .split(['/', '\\', '?', '#'])
+        .next()?;
+    let host_port = authority.rsplit('@').next()?;
+    (!host_port.is_empty() && !host_port.starts_with(':')).then(|| host_port.to_owned())
+}
+
+/// Python `SplitResult.port is not None`: past any IPv6 bracket, a colon followed by digits.
+fn spells_port(host_port: &str) -> bool {
     let after_host = match host_port.find(']') {
         Some(close) => &host_port[close + 1..],
         None => host_port,
@@ -121,7 +149,17 @@ fn spells_port(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{WebhookError, target};
+    use reqwest::header::ACCEPT_ENCODING;
+
+    use super::{WebhookError, headers, target};
+
+    #[test]
+    fn transport_owns_accept_encoding_over_a_caller_value() {
+        let map = headers(&[("Accept-Encoding", "br"), ("accept-encoding", "zstd")])
+            .expect("valid headers");
+        let values: Vec<_> = map.get_all(ACCEPT_ENCODING).iter().collect();
+        assert_eq!(values, ["gzip, deflate"]);
+    }
 
     #[test]
     fn host_header_keeps_a_spelled_port_even_the_default() {

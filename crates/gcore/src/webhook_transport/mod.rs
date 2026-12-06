@@ -9,6 +9,7 @@
 //! reuses connections nor retries on its own.
 
 mod address;
+mod decode;
 mod validate;
 
 use std::future::Future;
@@ -17,6 +18,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
+use decode::{DecodeError, Decoder};
 use reqwest::header::{HOST, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, Response, retry};
@@ -90,6 +92,17 @@ const RETRY_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
 enum AttemptError {
     Transport,
     TooLarge,
+    /// An unsupported coding or a corrupt encoded body; terminal, never retried.
+    Undecodable,
+}
+
+impl From<DecodeError> for AttemptError {
+    fn from(error: DecodeError) -> Self {
+        match error {
+            DecodeError::TooLarge => Self::TooLarge,
+            DecodeError::Invalid => Self::Undecodable,
+        }
+    }
 }
 
 struct Reply {
@@ -141,7 +154,12 @@ fn pinned_client(target: &Target, address: SocketAddr) -> Result<Client, Webhook
         .no_proxy()
         .redirect(Policy::none())
         .retry(retry::never())
-        .pool_max_idle_per_host(0);
+        .pool_max_idle_per_host(0)
+        // Decoding is ours, under the cap; these stay off however features unify.
+        .no_gzip()
+        .no_deflate()
+        .no_brotli()
+        .no_zstd();
     let builder = match target.literal {
         Some(_) => builder,
         None => builder.resolve_to_addrs(&target.host, &[address]),
@@ -182,6 +200,7 @@ async fn deliver(
             }
             Err(_) | Ok(Err(AttemptError::Transport)) => {}
             Ok(Err(AttemptError::TooLarge)) => return Err(WebhookError::ResponseTooLarge),
+            Ok(Err(AttemptError::Undecodable)) => return Err(WebhookError::DeliveryFailed),
             Ok(Ok(reply)) if !last && RETRY_STATUSES.contains(&reply.status) => {
                 retry_after = reply.retry_after;
             }
@@ -215,7 +234,7 @@ async fn send(
     Err(AttemptError::Transport)
 }
 
-/// Reads the body under the cap, refusing a chunk that would cross it.
+/// Reads and decodes the body under the cap, which counts decoded bytes.
 async fn read(mut response: Response, limit: usize) -> Result<Reply, AttemptError> {
     let status = response.status().as_u16();
     let retry_after = response
@@ -223,17 +242,15 @@ async fn read(mut response: Response, limit: usize) -> Result<Reply, AttemptErro
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, SystemTime::now()));
-    let mut body = Vec::new();
+    let mut decoder = Decoder::new(response.headers(), limit)?;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| AttemptError::Transport)?
     {
-        if body.len().saturating_add(chunk.len()) > limit {
-            return Err(AttemptError::TooLarge);
-        }
-        body.extend_from_slice(&chunk);
+        decoder.write(&chunk)?;
     }
+    let body = decoder.finish()?;
     Ok(Reply {
         status,
         retry_after,

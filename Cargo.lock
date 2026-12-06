@@ -2601,6 +2601,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fernet",
+ "flate2",
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
