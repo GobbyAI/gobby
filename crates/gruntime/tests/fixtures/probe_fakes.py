@@ -9,13 +9,28 @@ shim named ``codex`` that execs this with an absolute interpreter path, so the p
 client starts is this one and ``PATH`` can be reduced to the shim's directory.
 
 ``probe_fakes.py serve <case dir>`` is the HTTP endpoint. It writes its port to
-``<case dir>/port``.
+``<case dir>/port``. With ``"tls": true`` in the scenario it serves HTTPS with a certificate
+for 127.0.0.1 that a CA made at its start signs. The CA is ``<case dir>/ca.pem``, again
+``<case dir>/certs/<subject hash>.0``, where OpenSSL's directory lookup finds it, and
+``<case dir>/unhashed/ca.pem``, under a name that lookup skips. More directories test that
+lookup, with OTHER the subject hash with every bit flipped and BAD a PEM block that holds no
+certificate:
+
+- ``empty/``, with no file;
+- ``misnamed/<OTHER>.0``, the CA under another hash;
+- ``mixed/<subject hash>.0``, the CA, beside ``mixed/<OTHER>.0``, BAD;
+- ``second_index/<subject hash>.1``, the CA with no ``.0`` before it;
+- ``bad_first/<subject hash>.0``, BAD, before ``bad_first/<subject hash>.1``, the CA.
+
+They are written before the port.
 
 ``<case dir>/scenario.json`` scripts both. The n-th ``codex`` process takes entry n of
-``codex`` and the n-th HTTP request takes entry n of ``http``:
+``codex`` and the n-th HTTP request takes entry n of ``http``. A ``codex`` entry with
+``term_delay`` (seconds) waits that long after ``SIGTERM`` before it exits:
 
 - ``{"mode": "exec"}`` with optional ``delay`` (seconds), ``stdout``, ``stderr``, ``exit``,
-  ``last_message`` and ``descendant`` (start a second process in the group that sleeps too);
+  ``last_message`` and ``descendant`` (start a second process in the group that sleeps too
+  and keeps the default action of ``SIGTERM``);
 - ``{"mode": "app-server", "steps": [...]}``. A step names the ``method`` it expects next,
   with optional ``stderr``, ``delay``, ``before`` (lines to send first), ``requests``
   (server requests to send first, each answered before the step goes on), ``exit`` (exit
@@ -30,9 +45,13 @@ answered, or ``none`` without a valid one, and ``{other_color}`` another probe c
 ``<case dir>/log.jsonl`` gets one line per ``codex`` process, JSON-RPC line and HTTP
 request. It holds no path, port or pid: ``--output-last-message`` is reduced to its file
 name, ``CODEX_HOME`` is relative to ``<case dir>/home``, and a probe image becomes
-``<probe image>``, or ``<invalid image>`` when it is not a 64x64 8-bit RGB PNG of one probe
-colour whose rows use filter 0. Pids go to ``<case dir>/pids`` and colours to
-``<case dir>/colors``.
+``<probe image as FORM>``, or ``<invalid image as FORM>`` when it is not a 64x64 8-bit RGB PNG
+of one probe colour whose rows use filter 0. FORM is how the client sent it: ``data URL``,
+``base64`` or ``file``. Pids go to ``<case dir>/pids``, the pid of each ``codex`` process
+the client started also to ``<case dir>/codex-pids``, and colours to ``<case dir>/colors``.
+
+A request that comes through a proxy has its whole URL as ``path``, so the log shows whether
+the client used the proxy that its environment names.
 """
 
 from __future__ import annotations
@@ -40,7 +59,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import signal
+import ssl
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -53,6 +76,20 @@ OTHER_COLOR = {"red": "green", "green": "blue", "blue": "red"}
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _DATA_URL = "data:image/png;base64,"
 _SIZE = 64
+# An absolute path: the fakes run with the case's reduced PATH.
+_OPENSSL = "/usr/bin/openssl"
+# A named curve: Python's default context refuses keys with explicit curve parameters.
+_EC_KEY = (
+    "-newkey",
+    "ec",
+    "-pkeyopt",
+    "ec_paramgen_curve:prime256v1",
+    "-pkeyopt",
+    "ec_param_enc:named_curve",
+    "-nodes",
+)
+# A PEM block whose content is no certificate ("not a certificate" in base64).
+_BAD_PEM = "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n"
 
 
 def _append(path: Path, line: str) -> None:
@@ -112,18 +149,23 @@ def _png_color(data: bytes) -> str | None:
     return None
 
 
-def _image_bytes(text: str) -> bytes | None:
-    """Return the bytes of a string that carries a PNG, or None for any other string."""
+def _image(text: str) -> tuple[str, bytes] | None:
+    """Return the form and bytes of a string that carries a PNG, or None for any other string."""
+    if text.startswith(_DATA_URL):
+        form, encoded = "data URL", text[len(_DATA_URL) :]
+    elif text.startswith("iVBORw0KGgo"):
+        form, encoded = "base64", text
+    elif text.startswith("/") and text.endswith(".png"):
+        form, encoded = "file", ""
+    else:
+        return None
     try:
-        if text.startswith(_DATA_URL):
-            return base64.b64decode(text[len(_DATA_URL) :], validate=True)
-        if text.startswith("iVBORw0KGgo"):
-            return base64.b64decode(text, validate=True)
-        if text.startswith("/") and text.endswith(".png"):
-            return Path(text).read_bytes()
+        data = (
+            Path(text).read_bytes() if form == "file" else base64.b64decode(encoded, validate=True)
+        )
     except (OSError, ValueError):
-        return b""
-    return None
+        data = b""
+    return form, data
 
 
 def _shown(value: Any, colors: list[str]) -> Any:
@@ -132,14 +174,15 @@ def _shown(value: Any, colors: list[str]) -> Any:
         return {key: _shown(item, colors) for key, item in value.items()}
     if isinstance(value, list):
         return [_shown(item, colors) for item in value]
-    data = _image_bytes(value) if isinstance(value, str) else None
-    if data is None:
+    image = _image(value) if isinstance(value, str) else None
+    if image is None:
         return value
+    form, data = image
     color = _png_color(data)
     if color is None:
-        return "<invalid image>"
+        return f"<invalid image as {form}>"
     colors.append(color)
-    return "<probe image>"
+    return f"<probe image as {form}>"
 
 
 def _filled(value: Any, color: str) -> Any:
@@ -168,9 +211,22 @@ def _codex_home(case: Path) -> str | None:
     return os.path.relpath(os.path.realpath(value), os.path.realpath(case / "home"))
 
 
+def _stop_late(delay: float) -> None:
+    """Exit ``delay`` seconds after ``SIGTERM``, as a process busy with its shutdown does."""
+
+    def stop(_signal: int, _frame: Any) -> None:
+        time.sleep(delay)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
 def _codex(case: Path, argv: list[str]) -> int:
     _append(case / "pids", str(os.getpid()))
+    _append(case / "codex-pids", str(os.getpid()))
     entry = _claim(case, "codex")
+    if entry is not None and "term_delay" in entry:
+        _stop_late(entry["term_delay"])
     mode = "app-server" if "app-server" in argv else "exec"
     started: dict[str, Any] = {
         "codex": list(argv),
@@ -211,6 +267,7 @@ def _exec(case: Path, started: dict[str, Any], entry: dict[str, Any]) -> int:
     )
     _log(case, started)
     if entry.get("descendant") and os.fork() == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         _append(case / "pids", str(os.getpid()))
         time.sleep(entry["delay"])
         os._exit(0)
@@ -314,10 +371,69 @@ class _Handler(BaseHTTPRequestHandler):
         """Keep request lines out of the test output."""
 
 
+def _openssl(*arguments: str | Path) -> str:
+    done = subprocess.run(
+        [_OPENSSL, *map(str, arguments)], check=True, capture_output=True, text=True
+    )
+    return done.stdout
+
+
+def _tls_context(case: Path) -> ssl.SSLContext:
+    """Make the CA and the server's certificate, and return a context that serves with it."""
+    ca, ca_key = case / "ca.pem", case / "ca.key"
+    leaf, leaf_key, request = case / "leaf.pem", case / "leaf.key", case / "leaf.csr"
+    extensions = case / "leaf.ext"
+    ca_extensions = (
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign",
+        "-addext",
+        "subjectKeyIdentifier=hash",
+    )
+    # LibreSSL signs with SHA-1 unless told otherwise, which TLS libraries refuse.
+    self_signed = ("-x509", "-sha256", "-days", "1", "-subj", "/CN=gobby-probe-ca", *ca_extensions)
+    _openssl("req", *self_signed, *_EC_KEY, "-keyout", ca_key, "-out", ca)
+    _openssl("req", *_EC_KEY, "-keyout", leaf_key, "-out", request, "-subj", "/CN=127.0.0.1")
+    extensions.write_text(
+        # Python's default context is strict and wants both key identifiers.
+        "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n",
+        encoding="utf-8",
+    )
+    signing = ("-CA", ca, "-CAkey", ca_key, "-set_serial", "2", "-days", "1", "-sha256")
+    _openssl("x509", "-req", "-in", request, *signing, "-extfile", extensions, "-out", leaf)
+    subject_hash = _openssl("x509", "-hash", "-noout", "-in", ca).strip()
+    other = f"{int(subject_hash, 16) ^ 0xFFFFFFFF:08x}"
+    placed = (
+        ("certs", f"{subject_hash}.0", ca),
+        ("unhashed", "ca.pem", ca),
+        ("misnamed", f"{other}.0", ca),
+        ("mixed", f"{subject_hash}.0", ca),
+        ("mixed", f"{other}.0", None),
+        ("second_index", f"{subject_hash}.1", ca),
+        ("bad_first", f"{subject_hash}.0", None),
+        ("bad_first", f"{subject_hash}.1", ca),
+    )
+    (case / "empty").mkdir()
+    for directory, name, source in placed:
+        (case / directory).mkdir(exist_ok=True)
+        if source is None:
+            (case / directory / name).write_text(_BAD_PEM, encoding="ascii")
+        else:
+            shutil.copyfile(source, case / directory / name)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(leaf, leaf_key)
+    return context
+
+
 def _serve(case: Path) -> None:
     _append(case / "pids", str(os.getpid()))
     server = _Server(("127.0.0.1", 0), _Handler)
     server.case = case
+    if json.loads((case / "scenario.json").read_text(encoding="utf-8")).get("tls"):
+        context = _tls_context(case)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
     written = case / "port.part"
     written.write_text(str(server.server_address[1]), encoding="utf-8")
     written.rename(case / "port")

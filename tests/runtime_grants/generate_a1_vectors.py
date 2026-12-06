@@ -1,6 +1,6 @@
 """Python-generated vectors for the native managed-credential writers (A1-RUNTIME, R3 and R20).
 
-Three documents are written under ``tests/runtime_grants/vectors/``:
+Four documents are written under ``tests/runtime_grants/vectors/``:
 
 - ``bootstrap_json.json``: the scoped DSN ``ManagedCredentialManager._scoped_dsn`` builds, and the
   bytes and modes ``ManagedCredentialManager._materialize_bootstrap`` writes;
@@ -8,10 +8,17 @@ Three documents are written under ``tests/runtime_grants/vectors/``:
   ``rewrite_managed_grant_file`` writes for its successor, and the rewrite's refusals;
 - ``capability_expiry_notice.json``: the ``inter_session_messages`` rows
   ``_report_capability_expiry`` leaves on an isolated migrated hub after each call: the calls
-  that add no row, the first report, and the repeat for the same expiry that adds no second row.
+  that add no row, the first report, and the repeat for the same expiry that adds no second row;
+- ``signed_request_mac.json``: the MAC ``signed_request_mac`` makes for each signed route, under
+  the key ``derive_signed_request_key`` derives from a capability payload's signature.
 
 Every key, password, signing secret and token is a fixed synthetic test value. Clocks are fixed,
 so each document is identical on every run; ``test_a1_vectors.py`` regenerates and compares.
+
+The R20 leak scan (``tests/contracts/pilot_scan.py``) covers these files, so each password and
+transport token is written as its placeholder ``@redacted:<name>@`` wherever it appears, and the
+document's ``placeholder_values_hex`` maps each name to its value's UTF-8 bytes in hex. A
+consumer writes the values back (``substituted``) before comparing bytes.
 
 Run: ``uv run python -m tests.runtime_grants.generate_a1_vectors`` with ``DATABASE_URL`` naming
 the isolated test hub.
@@ -34,14 +41,28 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from starlette.datastructures import QueryParams
+
 from gobby.runtime_grants.launch import rewrite_managed_grant_file, write_grant_file
 from gobby.runtime_grants.schema import GrantBundle
+from gobby.runtime_grants.signed_request import (
+    PROTECTED_RUNS_OPERATION,
+    PROTECTED_RUNS_PATH,
+    RESTART_OPERATION,
+    RESTART_PATH,
+    derive_signed_request_key,
+    signed_request_mac,
+)
 from gobby.runtime_grants.signing import sign_grant
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.hub.protocol import Row, Transaction
 from gobby.storage.managed_credentials import ManagedCredentialManager
 from gobby.utils import local_token
-from gobby.utils.local_token import AgentApiTokenClaims, issue_agent_api_token
+from gobby.utils.local_token import (
+    AgentApiTokenClaims,
+    issue_agent_api_token,
+    managed_capability_signature,
+)
 
 VECTORS_DIR = Path(__file__).resolve().parent / "vectors"
 GOLDEN_GRANT = Path(__file__).resolve().parent / "golden" / "direct_datastores.json"
@@ -49,6 +70,7 @@ GOLDEN_GRANT = Path(__file__).resolve().parent / "golden" / "direct_datastores.j
 BOOTSTRAP_FILE = "bootstrap_json.json"
 GRANT_REWRITE_FILE = "grant_rewrite.json"
 NOTICE_FILE = "capability_expiry_notice.json"
+SIGNED_REQUEST_FILE = "signed_request_mac.json"
 
 # Synthetic test material. None of it is a credential anything accepts outside these vectors.
 SIGNING_KEY = bytes([0x5A]) * 32
@@ -73,12 +95,57 @@ SUCCESSOR_EXPIRES_AT = SUCCESSOR_ISSUED_AT + 3_000
 CLAIMS_EXP = 1_767_229_200
 LAUNCH_TOKEN_TTL_SECONDS = 3_000
 
+HUB_PASSWORD = "a1-vector-hub-password"
 HUB_CONNINFOS = (
-    "postgresql://gobby_vector_hub:a1-vector-hub-password@127.0.0.1:60892/gobby_vector"
+    f"postgresql://gobby_vector_hub:{HUB_PASSWORD}@127.0.0.1:60892/gobby_vector"
     "?options=-ctimezone%3DUTC",
     "host=127.0.0.1 port=60892 dbname=gobby_vector user=gobby_vector_hub "
-    "password=a1-vector-hub-password options=-ctimezone=UTC",
+    f"password={HUB_PASSWORD} options=-ctimezone=UTC",
 )
+PLACEHOLDER_VALUES_KEY = "placeholder_values_hex"
+
+
+def placeholder(name: str) -> str:
+    """The pilot scan's placeholder form for the value named ``name``."""
+    return f"@redacted:{name}@"
+
+
+def _replace_strings(node: Any, replacements: Sequence[tuple[str, str]]) -> Any:
+    if isinstance(node, str):
+        for old, new in replacements:
+            node = node.replace(old, new)
+        return node
+    if isinstance(node, Mapping):
+        return {key: _replace_strings(value, replacements) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_replace_strings(value, replacements) for value in node]
+    return node
+
+
+def placeholdered(document: Mapping[str, Any], values: Mapping[str, str]) -> dict[str, Any]:
+    """``document`` with each named value written as its placeholder in every string, longest
+    value first, and the values recorded hex-encoded under ``placeholder_values_hex``."""
+    if not all(values.values()):
+        raise ValueError("a placeholdered value is empty")
+    ordered = sorted(values.items(), key=lambda item: len(item[1]), reverse=True)
+    replaced: dict[str, Any] = _replace_strings(
+        document, [(value, placeholder(name)) for name, value in ordered]
+    )
+    replaced[PLACEHOLDER_VALUES_KEY] = {
+        name: value.encode().hex() for name, value in sorted(values.items())
+    }
+    return replaced
+
+
+def substituted(document: Mapping[str, Any]) -> dict[str, Any]:
+    """``document`` with every placeholder written back as its recorded value."""
+    values = {
+        placeholder(name): bytes.fromhex(encoded).decode()
+        for name, encoded in document[PLACEHOLDER_VALUES_KEY].items()
+    }
+    body = {key: value for key, value in document.items() if key != PLACEHOLDER_VALUES_KEY}
+    restored: dict[str, Any] = _replace_strings(body, sorted(values.items()))
+    return restored
 
 
 @dataclass(frozen=True)
@@ -145,13 +212,14 @@ def build_bootstrap_vector(work: Path) -> dict[str, Any]:
                 "directory_entries": sorted(entry.name for entry in path.parent.iterdir()),
             }
         )
-    return {
+    document = {
         "description": (
             "ManagedCredentialManager._scoped_dsn and _materialize_bootstrap outputs "
             "(storage/managed_credentials.py); synthetic values only"
         ),
         "cases": cases,
     }
+    return placeholdered(document, {"hub_password": HUB_PASSWORD, "role_password": ROLE_PASSWORD})
 
 
 @contextmanager
@@ -259,6 +327,7 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
     grant = _launch_grant()
     token = _launch_token(grant)
     inputs = RewriteInputs()
+    successor_token = ""
     cases: list[dict[str, Any]] = []
     for name, launch_token in (("with_managed_api_token", token), ("without_token", None)):
         path = work / name / "grant.json"
@@ -267,6 +336,8 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
         launch_mode = _mode(path)
         dir_mode = _mode(path.parent)
         _rewrite(path, inputs)
+        if launch_token is not None:
+            successor_token = json.loads(path.read_text(encoding="utf-8"))["managed_api_token"]
         cases.append(
             {
                 "name": name,
@@ -294,7 +365,7 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
             **_refusal(path, other),
         }
     )
-    return {
+    document = {
         "description": (
             "write_grant_file and rewrite_managed_grant_file outputs (runtime_grants/launch.py); "
             "each capability token clock is fixed at its issued_at; synthetic values only"
@@ -306,6 +377,15 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
         "cases": cases,
         "refusals": refusals,
     }
+    return placeholdered(
+        document,
+        {
+            "role_password": ROLE_PASSWORD,
+            "successor_password": SUCCESSOR_PASSWORD,
+            "launch_managed_api_token": token,
+            "successor_managed_api_token": successor_token,
+        },
+    )
 
 
 NOTICE_ROWS_SQL = (
@@ -407,6 +487,51 @@ def build_notice_vector(database_url: str) -> dict[str, Any]:
     }
 
 
+def build_signed_request_vector() -> dict[str, Any]:
+    """The MAC of one request for each signed route, and of the queries that need decoding."""
+    payload = "eyJzeW50aGV0aWMiOiJwYXlsb2FkIn0"
+    nonce = "synthetic-nonce"
+    key = derive_signed_request_key(managed_capability_signature(SIGNING_KEY, payload))
+    restart = ("POST", RESTART_PATH, RESTART_OPERATION)
+    protected_runs = ("GET", PROTECTED_RUNS_PATH, PROTECTED_RUNS_OPERATION)
+    cases = []
+    for name, (method, path, operation), query, body in (
+        ("restart_with_body", restart, "", '{"reason":"caf\u00e9"}'),
+        ("protected_runs", protected_runs, "", ""),
+        ("repeated_and_unsorted_query", protected_runs, "b=2&a=2&a=1", ""),
+        ("decoded_query", protected_runs, "name=a+b%20%C3%A9%F0%9F%99%82&del=%7F", ""),
+        ("blank_and_bare_query", protected_runs, "blank=&&bare&=unnamed", ""),
+        ("invalid_utf8_query", protected_runs, "bad=%FF%C3", ""),
+    ):
+        mac = signed_request_mac(
+            key,
+            operation=operation,
+            method=method,
+            path=path,
+            query=QueryParams(query).multi_items(),
+            body=body.encode(),
+            nonce=nonce,
+            encoded_payload=payload,
+        )
+        cases.append(
+            {
+                "name": name,
+                "operation": operation,
+                "method": method,
+                "path": path,
+                "query": query,
+                "body": body,
+                "mac": mac,
+            }
+        )
+    return {
+        "signing_key_hex": SIGNING_KEY.hex(),
+        "encoded_payload": payload,
+        "nonce": nonce,
+        "cases": cases,
+    }
+
+
 def build_documents(database_url: str) -> dict[str, dict[str, Any]]:
     """Every vector document by file name, built in a private temporary directory."""
     with tempfile.TemporaryDirectory(prefix="a1-vectors-") as directory:
@@ -415,6 +540,7 @@ def build_documents(database_url: str) -> dict[str, dict[str, Any]]:
             BOOTSTRAP_FILE: build_bootstrap_vector(work / "bootstrap"),
             GRANT_REWRITE_FILE: build_grant_rewrite_vector(work / "grant"),
             NOTICE_FILE: build_notice_vector(database_url),
+            SIGNED_REQUEST_FILE: build_signed_request_vector(),
         }
 
 

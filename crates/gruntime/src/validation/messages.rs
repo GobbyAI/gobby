@@ -160,7 +160,7 @@ pub(crate) fn bound(value: &Json) -> String {
 }
 
 /// Python's `repr` of a JSON value.
-pub(super) fn value_repr(value: &Json) -> String {
+pub(crate) fn value_repr(value: &Json) -> String {
     match value {
         Json::Null => "None".to_string(),
         Json::Bool(true) => "True".to_string(),

@@ -295,12 +295,15 @@ async fn fixture_replay_dispatches_on_the_native_table() {
     use gobby_daemon::mcp::surface::GatewayMount;
     use serde_json::json;
 
+    use crate::common::fixture_args::fixture_args;
     use crate::http_replay::mcp_session::{session_call_as, session_door, stub_answer};
     use crate::http_replay::{Door, Presents};
     use crate::mcp_intercept::{CALLER_REF, FixtureSessions};
     use crate::mcp_runtime::{ContextHandles, no_node_name};
 
     struct Echo(Arc<AtomicUsize>);
+
+    fixture_args!(EchoArgs { "text" });
 
     impl ToolFamily for Echo {
         fn server(&self) -> ToolServer {
@@ -311,7 +314,7 @@ async fn fixture_replay_dispatches_on_the_native_table() {
                 vec![ToolDefinition::new(
                     "echo",
                     "Echo a value",
-                    move |_: ToolContext, arguments: Value| {
+                    move |_: ToolContext, EchoArgs(arguments)| {
                         calls.fetch_add(1, Ordering::Relaxed);
                         async move { Ok(json!({"echo": arguments["text"]})) }
                     },
