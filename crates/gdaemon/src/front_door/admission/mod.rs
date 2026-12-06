@@ -25,7 +25,7 @@ pub mod grant_route;
 pub mod local;
 pub mod matrix;
 pub mod session_ref;
-mod signed_body;
+pub(crate) mod signed_body;
 
 use axum::body::Body;
 use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};

@@ -1,49 +1,81 @@
-//! The bounded read of a signed protected-runs body, which the MAC binds. The read runs before
-//! the route family decides whether it claims the request, so a refused read must leave the
-//! body as it arrived: a request that is forwarded afterwards carries every frame the client
-//! sent, or fails as the client's body failed.
+//! The bounded read of a request body that may still be forwarded afterwards. Admission reads
+//! a signed protected-runs body with it, which the MAC binds, before the route family decides
+//! whether it claims the request, so a refused read must leave the body as it arrived: a
+//! request that is forwarded afterwards carries every byte the client sent, and its trailers,
+//! or fails as the client's body failed.
 
 use axum::body::Body;
-use bytes::{Bytes, BytesMut};
+use axum::http::HeaderMap;
+use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::body::Frame;
 
 /// Reads `body` when it holds at most `limit` data bytes, returning them and leaving a body
-/// that yields the same frames. A body over the bound, or one whose read fails, returns `None`
-/// and leaves a body that yields the frames already read and then the unread remainder, or the
-/// original error.
-pub(super) async fn read_bounded(body: &mut Body, limit: usize) -> Option<Bytes> {
+/// that yields the same bytes and trailers. The data read is held in one buffer that never
+/// exceeds `limit`, in data or in allocation, however many frames carried it. Trailers are held
+/// outside `limit`: the front door serves HTTP/1 only, where hyper caps chunked trailers at
+/// 16 KiB before they reach this read. A body over the bound, or one whose read
+/// fails, returns `None` and leaves a body that yields the bytes already read and then the
+/// frame that crossed the bound with the unread remainder, or the original error.
+pub(crate) async fn read_bounded(body: &mut Body, limit: usize) -> Option<Bytes> {
     let mut original = std::mem::take(body);
-    let mut frames = Vec::new();
-    let mut read = 0_usize;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut trailers: Option<HeaderMap> = None;
     while let Some(frame) = original.frame().await {
         let frame = match frame {
             Ok(frame) => frame,
             Err(error) => {
-                *body = rechain(frames, stream::once(async { Err(error) }));
+                let read = held(Bytes::from(buffer), trailers);
+                *body = rechain(read, stream::once(async { Err(error) }));
                 return None;
             }
         };
-        read = read.saturating_add(frame.data_ref().map_or(0, Bytes::len));
-        frames.push(frame);
-        if read > limit {
-            *body = rechain(frames, BodyStream::new(original));
-            return None;
+        match frame.into_data() {
+            // `buffer.len() <= limit` holds on every pass, so the subtraction cannot wrap.
+            Ok(data) if data.len() > limit - buffer.len() => {
+                let mut read = held(Bytes::from(buffer), trailers);
+                read.push(Frame::data(data));
+                *body = rechain(read, BodyStream::new(original));
+                return None;
+            }
+            Ok(data) => {
+                let needed = buffer.len() + data.len();
+                if needed > buffer.capacity() {
+                    // Grow by doubling but never past the bound, so the allocation stays
+                    // within `limit` too, not only the data in it.
+                    let target = needed.max(buffer.capacity() * 2).min(limit);
+                    buffer.reserve_exact(target - buffer.len());
+                }
+                buffer.extend_from_slice(&data);
+            }
+            Err(frame) => {
+                if let Ok(more) = frame.into_trailers() {
+                    let kept = trailers.get_or_insert_with(HeaderMap::new);
+                    for (name, value) in &more {
+                        kept.append(name, value.clone());
+                    }
+                }
+            }
         }
     }
-    let mut bytes = BytesMut::with_capacity(read);
-    for data in frames.iter().filter_map(Frame::data_ref) {
-        bytes.extend_from_slice(data);
-    }
-    let bytes = bytes.freeze();
+    let bytes = Bytes::from(buffer);
     // A body with no trailers is put back whole, so it keeps its exact length.
-    *body = if frames.iter().any(Frame::is_trailers) {
-        rechain(frames, stream::empty())
+    *body = if trailers.is_some() {
+        rechain(held(bytes.clone(), trailers), stream::empty())
     } else {
         Body::from(bytes.clone())
     };
     Some(bytes)
+}
+
+/// The frames holding what was read so far: the data, when there is any, then the trailers,
+/// when they arrived.
+fn held(data: Bytes, trailers: Option<HeaderMap>) -> Vec<Frame<Bytes>> {
+    let data = (!data.is_empty()).then(|| Frame::data(data));
+    data.into_iter()
+        .chain(trailers.map(Frame::trailers))
+        .collect()
 }
 
 /// A body yielding `frames` and then `rest`.
