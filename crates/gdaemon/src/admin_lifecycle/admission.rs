@@ -18,6 +18,7 @@ use crate::front_door::FrontDoorState;
 use crate::front_door::admission::cookie::bearer_token;
 use crate::front_door::admission::{SIGNED_HEADERS, is_signed_restart};
 use crate::front_door::auth::authenticated_headers;
+use crate::front_door::pre_proof::within_pre_proof_deadline;
 
 const SESSION_COOKIE: &str = "gobby_session";
 const BROWSER_COOKIE_PREFIX: &str = concat!("browser-", "testing.");
@@ -311,9 +312,10 @@ async fn admit_managed(
 ) -> Result<Caller, Response<Body>> {
     let (signed, body) = if has_signed_restart_headers(parts) {
         let signed = signed_shape(parts).ok_or_else(signed_rejected)?;
-        let body = to_bytes(body, MAX_MANAGED_BODY)
+        let body = within_pre_proof_deadline(to_bytes(body, MAX_MANAGED_BODY))
             .await
-            .map_err(|_| signed_rejected())?;
+            .and_then(Result::ok)
+            .ok_or_else(signed_rejected)?;
         (Some(signed), body)
     } else {
         // Bearer verification reads only the header and request target.

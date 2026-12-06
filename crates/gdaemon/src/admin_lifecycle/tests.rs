@@ -1,16 +1,23 @@
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
-use axum::http::StatusCode;
 use axum::http::header::RETRY_AFTER;
+use axum::http::{Response, StatusCode};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
 use gobby_core::recovery_step::RecoverySlot;
 use gobby_core::route_family::RouteFamily;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
+use super::ports::ManagedVerdict;
 use super::{AdminLifecycleFamily, LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use crate as daemon;
 use crate::front_door::FrontDoorState;
+use crate::front_door::pre_proof::PRE_PROOF_DEADLINE;
 use crate::front_door::worker_admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -135,6 +142,90 @@ async fn a_malformed_signed_set_is_rejected_before_the_worker_readiness_check() 
         );
         assert!(script.managed_requests.lock().unwrap().is_empty());
     }
+}
+
+/// Serves a well-formed signed restart whose body is `body`, with the worker serving, and
+/// returns the claim's answer, the time it took and the script. The outer bound only turns a
+/// read with no deadline into a failure.
+async fn serve_signed_body(
+    body: Body,
+    managed: ManagedVerdict,
+) -> (Response<Body>, Duration, Arc<Script>) {
+    let (stop, _requests) = StopControl::new();
+    let script = Arc::new(Script {
+        managed: Ok(managed),
+        ..Script::default()
+    });
+    let context = context(
+        Path::new(""),
+        RunnerMode::Rust,
+        Some(ports(script.clone(), stop)),
+    );
+    let mut state = state(peer(), context);
+    state.admission = Some(admission(AdmissionState::Open));
+    let request = request(RESTART_PATH)
+        .header("x-gobby-signed-payload", "payload")
+        .header("x-gobby-signed-nonce", "nonce")
+        .header("x-gobby-signed-mac", "mac")
+        .body(body)
+        .unwrap();
+    let started = Instant::now();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(60),
+        AdminLifecycleFamily.serve_claim(&state, peer(), request),
+    )
+    .await
+    .expect("the pre-proof body read ends at its deadline");
+    let elapsed = started.elapsed();
+    (answer.expect_err("the claim answers"), elapsed, script)
+}
+
+async fn assert_signed_rejected_at_the_deadline(body: Body) {
+    let (response, elapsed, script) = serve_signed_body(body, ManagedVerdict::Admitted).await;
+    assert_eq!(elapsed, PRE_PROOF_DEADLINE);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({"error": "Request rejected", "code": "signed_request_rejected"})
+    );
+    assert!(script.managed_requests.lock().unwrap().is_empty());
+}
+
+/// A signed body under the size cap that sends one frame and then stalls is refused at the
+/// pre-proof deadline, and no earlier, with no port call.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_signed_body_is_refused_at_the_pre_proof_deadline() {
+    let frames = stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"signed")) })
+        .chain(stream::pending());
+    assert_signed_rejected_at_the_deadline(Body::from_stream(frames)).await;
+}
+
+/// Zero-length frames keep no read open past the deadline: it is one total bound, not a
+/// per-frame one.
+#[tokio::test(start_paused = true)]
+async fn a_signed_body_of_empty_frames_is_refused_at_the_pre_proof_deadline() {
+    let frames = stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        Some((Ok::<_, Infallible>(Bytes::new()), ()))
+    });
+    assert_signed_rejected_at_the_deadline(Body::from_stream(frames)).await;
+}
+
+/// A prompt signed body is still read whole and reaches the managed port.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_signed_body_reaches_the_managed_port() {
+    let refused = ManagedVerdict::Refused {
+        status: StatusCode::UNAUTHORIZED,
+        body: json!({"code": "scripted"}),
+    };
+    let (response, elapsed, script) = serve_signed_body(Body::from("signed-form"), refused).await;
+    assert!(elapsed < PRE_PROOF_DEADLINE);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let requests = script.managed_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body, Bytes::from_static(b"signed-form"));
 }
 
 #[tokio::test]
