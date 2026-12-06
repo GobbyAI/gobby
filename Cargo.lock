@@ -2501,6 +2501,7 @@ dependencies = [
  "gobby-test-support",
  "serde_json",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]

@@ -24,6 +24,9 @@ gobby-runtime = { path = "../gruntime" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 gobby-test-support = { path = "../gtest-support" }
 tokio = { version = "1", features = ["macros"] }

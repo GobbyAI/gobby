@@ -226,6 +226,16 @@ impl AiConfigSnapshot {
         })
     }
 
+    /// Whether a non-empty key is configured, from the snapshot's own maps; never reads or
+    /// opens a secret. Mirrors Python's `bool(api_key)`.
+    pub(crate) fn has_secret_value(&self, key: &str) -> bool {
+        self.references.contains_key(key)
+            || self
+                .literals
+                .get(key)
+                .is_some_and(|literal| !literal.is_empty())
+    }
+
     /// A secret-reference key's value: a literal as stored, a reference opened from its own
     /// sealed binding with the binding's AAD. A reference never falls back to a named secret.
     async fn secret_value(
