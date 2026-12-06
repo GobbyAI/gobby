@@ -84,7 +84,7 @@ async fn admit_restart(
         request = request.header(*name, *value);
     }
     let (parts, body) = request.body(Body::empty()).unwrap().into_parts();
-    admit(&state, ports, &parts, peer(), body).await
+    admit(&state, ports, &parts, body).await
 }
 
 #[tokio::test(start_paused = true)]

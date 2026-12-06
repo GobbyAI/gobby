@@ -77,7 +77,7 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
     fn serve_claim<'a>(
         &'a self,
         state: &'a FrontDoorState,
-        peer: SocketAddr,
+        _peer: SocketAddr,
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
@@ -99,7 +99,7 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
                 return Err(bodies::unavailable(state));
             }
             let (parts, body) = request.into_parts();
-            let caller = admission::admit(state, &ports, &parts, peer, body).await?;
+            let caller = admission::admit(state, &ports, &parts, body).await?;
             let result = match parts.uri.path() {
                 RESTART_PATH => handlers::restart(state, &ports, &parts, &caller, admitted).await,
                 SHUTDOWN_PATH => handlers::shutdown(state, &ports, &parts, &caller, admitted).await,
