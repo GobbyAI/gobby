@@ -8,6 +8,7 @@
 use super::probes::resolve_tool_path;
 use std::fs::File;
 use std::io::Read;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -56,6 +57,10 @@ impl PrefixReads {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
         }
+        // A worker freed at or after the deadline is too late: expired queued work never starts.
+        if Instant::now() >= deadline {
+            return None;
+        }
         admission.running += 1;
         drop(admission);
 
@@ -66,12 +71,14 @@ impl PrefixReads {
         let spawned = thread::Builder::new()
             .name("gobby-hook-script-read".into())
             .spawn(move || {
-                // Released on unwind too, so a panicking read never keeps its worker.
                 let _release = WorkerRelease {
                     state,
                     parked: worker_parked,
                 };
-                let _ = sender.send(read());
+                // Sent before the release runs, a panic included: a released worker always
+                // leaves its result in the channel, so the caller never parks a finished read.
+                let result = panic::catch_unwind(AssertUnwindSafe(read)).unwrap_or(None);
+                let _ = sender.send(result);
             });
         if spawned.is_err() {
             lock_admission(lock).running -= 1;
@@ -84,7 +91,7 @@ impl PrefixReads {
             Err(RecvTimeoutError::Disconnected) => None,
             Err(RecvTimeoutError::Timeout) => {
                 let mut admission = lock_admission(lock);
-                // The worker's own release takes this lock, so it has either finished
+                // The worker sends, then releases under this lock, so it has either finished
                 // (and its result is waiting) or will see the parked mark.
                 match receiver.try_recv() {
                     Ok(result) => result,
@@ -135,3 +142,7 @@ pub(super) fn read_prefix_now(word: &str, base: Option<&Path>, limit: usize) -> 
         .ok()?;
     Some((path, bytes))
 }
+
+#[cfg(test)]
+#[path = "prefix/tests.rs"]
+mod tests;
