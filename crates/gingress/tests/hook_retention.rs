@@ -348,3 +348,40 @@ fn expired_session_retirement_terminalizes_spool_and_retires_budgets() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn workflow_audit_retention_beyond_timestamp_range_deletes_nothing() -> Result<()> {
+    let database = test_database()?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    admin.batch_execute(
+        "CREATE TABLE workflow_audit_log (id integer PRIMARY KEY, \"timestamp\" timestamptz);
+         GRANT SELECT, DELETE ON workflow_audit_log TO gobby_daemon_runtime;
+         INSERT INTO workflow_audit_log VALUES (1, '2000-01-01 00:00:00+00');",
+    )?;
+
+    let pool = pool(&database)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let now = fixed_now()?;
+    // u32::MAX overflows chrono; 3,000,000 days stays in chrono's range but reaches BC, a
+    // spelling PostgreSQL's timestamptz input refuses.
+    let deleted = [u32::MAX, 3_000_000]
+        .map(|days| {
+            runtime.block_on(gobby_ingress::maintenance::prune_workflow_audit(
+                &pool, now, days,
+            ))
+        })
+        .into_iter()
+        .collect::<anyhow::Result<Vec<u64>>>()?;
+    let retained: i64 = admin
+        .query_one("SELECT count(*) FROM workflow_audit_log", &[])?
+        .get(0);
+
+    assert_eq!(
+        (deleted, retained),
+        (vec![0, 0], 1),
+        "a retention reaching past the timestamp range deletes nothing and does not fail"
+    );
+    Ok(())
+}

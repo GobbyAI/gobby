@@ -4,7 +4,7 @@
 //! and selection stay with the shared activation owner. Every cutoff is strict: a row or file
 //! exactly at its boundary is retained.
 
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, TimeDelta, Utc};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 
 pub use crate::inbox::retention::{
@@ -141,15 +141,24 @@ pub async fn prune_startup_marks(pool: &Pool, now: DateTime<Utc>) -> anyhow::Res
 
 /// Deletes workflow audit entries older than `retention_days`
 /// (`session_lifecycle.workflow_audit_retention_days`, default 7).
+///
+/// A retention reaching before year 1 deletes nothing: no audit row is that old, and Python's
+/// cleanup reports zero when its interval leaves the timestamp range.
 pub async fn prune_workflow_audit(
     pool: &Pool,
     now: DateTime<Utc>,
     retention_days: u32,
 ) -> anyhow::Result<u64> {
+    let cutoff = TimeDelta::try_days(i64::from(retention_days))
+        .and_then(|retention| now.checked_sub_signed(retention))
+        .filter(|cutoff| cutoff.year() >= 1);
+    let Some(cutoff) = cutoff else {
+        return Ok(0);
+    };
     delete_older_than(
         pool,
         "DELETE FROM workflow_audit_log WHERE \"timestamp\" < $1::text::timestamptz",
-        now - TimeDelta::days(i64::from(retention_days)),
+        cutoff,
     )
     .await
 }
