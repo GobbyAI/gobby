@@ -13,6 +13,7 @@ pub(crate) mod revisions;
 mod rule_store;
 mod rule_sweep;
 pub mod rules;
+pub mod startup;
 mod variable_store;
 pub mod variables;
 

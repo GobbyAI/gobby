@@ -26,32 +26,10 @@ const CRATES: [&str; 6] = [
 const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
 
 /// Dormant writers whose listed activation pairs must remove these exceptions.
-const ALLOWED: [(&str, &str); 6] = [
-    (
-        "gtpl/src/sync/detection.rs::save_user_detection_manifest",
-        "DORMANT, no live caller. Remove in 21–22 with the detection writers.",
-    ),
-    (
-        "gtpl/src/sync/detection.rs::sync_bundled_detection_manifests",
-        "DORMANT, no live caller. Remove in 21–22 before startup publication.",
-    ),
-    (
-        "gtpl/src/sync/mcp_templates.rs::publish",
-        "DORMANT, no live caller. Remove in 21–22 before MCP startup publication.",
-    ),
-    (
-        "gtpl/src/sync/mcp_templates/instances.rs::adopt_legacy",
-        "DORMANT, no live caller. Remove in 21–22 before MCP startup publication calls adoption.",
-    ),
-    (
-        "gtpl/src/sync/mcp_templates/instances.rs::refresh_all",
-        "DORMANT, no live caller. Remove in 29–30 before managed MCP refresh.",
-    ),
-    (
-        "gtpl/src/sync/prompts.rs::sync_bundled_prompts",
-        "DORMANT, no live caller. Remove in 21–22 before startup publication.",
-    ),
-];
+const ALLOWED: [(&str, &str); 1] = [(
+    "gtpl/src/sync/mcp_templates/instances.rs::refresh_all",
+    "DORMANT, no live caller. Remove in 29–30 before managed MCP refresh.",
+)];
 
 /// Schema functions that write, so a `SELECT` of one is DML.
 const WRITING_FUNCTIONS: [&str; 11] = [

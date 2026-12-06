@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 
+mod common;
+
 const CATALOG: &str = include_str!("../../../tests/contracts/catalog/catalog_tpl/sync.json");
 const TEMPLATE_ROOT: &str = "shared/mcp/templates";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
@@ -487,6 +489,90 @@ fn template_yaml(name: &str, version: u32, extra: &str) -> String {
     format!(
         "name: {name}\nversion: {version}\ntransport: stdio\ncommand: synthetic-command\n{extra}"
     )
+}
+
+#[test]
+fn stale_fence_refuses_mcp_template_publication_and_orphan_cleanup() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    fixture.seed_template("synth-previous", "gobby", true, json!({}));
+    fixture.apply_files(&json!({
+        format!("{TEMPLATE_ROOT}/replacement.yaml"): template_yaml("synth-replacement", 1, ""),
+    }));
+    let before = fixture.rows();
+    common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let report = fixture.sync(&Value::Null);
+
+    assert_eq!(fixture.rows(), before);
+    assert!(report["errors"].as_array().unwrap().iter().any(|error| {
+        error
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to publish MCP templates:")
+    }));
+}
+
+#[test]
+fn stale_fence_refuses_mcp_legacy_adoption_even_without_template_root() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    fixture.seed_template("synth-legacy", "gobby", true, json!({}));
+    fixture.seed_server(&json!({
+        "name": "synth-legacy", "project_id": "<global>",
+        "transport": "stdio", "command": "synthetic-command",
+    }));
+    let before = fixture.rows();
+    assert!(before["mcp_servers"][0]["template_id"].is_null());
+    common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let report = fixture.sync(&Value::Null);
+
+    assert_eq!(fixture.rows(), before);
+    assert!(report["errors"].as_array().unwrap().iter().any(|error| {
+        error
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to scan legacy MCP instances:")
+    }));
+}
+
+#[test]
+fn mcp_template_database_error_preserves_sibling_and_suppresses_pruning() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    fixture.seed_template("synth-previous", "gobby", true, json!({}));
+    fixture
+        .client
+        .batch_execute(
+            "ALTER TABLE mcp_server_templates ADD CONSTRAINT synthetic_reject_template
+         CHECK (name <> 'synth-rejected')",
+        )
+        .unwrap();
+    fixture.apply_files(&json!({
+        format!("{TEMPLATE_ROOT}/a-rejected.yaml"): template_yaml("synth-rejected", 1, ""),
+        format!("{TEMPLATE_ROOT}/b-sibling.yaml"): template_yaml("synth-sibling", 1, ""),
+    }));
+
+    let report = fixture.sync(&Value::Null);
+
+    assert_eq!(report["synced"], 1);
+    assert_eq!(report["orphaned"], 0);
+    assert_eq!(report["errors"].as_array().unwrap().len(), 1);
+    let rows = fixture.rows();
+    let names: Vec<_> = rows["mcp_server_templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["synth-previous", "synth-sibling"]);
 }
 
 #[test]

@@ -15,6 +15,8 @@ use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 
+mod common;
+
 const CATALOG: &str = include_str!("../../../tests/contracts/catalog/catalog_tpl/sync.json");
 const ORACLE: &str = include_str!("fixtures/prompt_oracle.json");
 const PROJECT: &str = "7f3c0b6e-1d2a-4c55-9e10-00000000c7a2";
@@ -610,6 +612,29 @@ fn prompt_sync_keeps_python_defaults_and_id_collision_behavior() {
     );
     assert_eq!(fixture.sync(&tree)["skipped"], 1);
     assert_eq!(fixture.rows(), rows);
+}
+
+#[test]
+fn stale_fence_refuses_prompt_publication_and_orphan_cleanup() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let previous = Tree::from([(
+        "shared/prompts/synth/previous.md".to_owned(),
+        "previous".to_owned(),
+    )]);
+    assert_eq!(fixture.sync(&previous)["synced"], 1);
+    let before = fixture.rows();
+    common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let report = fixture.sync(&Tree::from([(
+        "shared/prompts/synth/replacement.md".to_owned(),
+        "replacement".to_owned(),
+    )]));
+
+    assert_eq!(fixture.rows(), before);
+    assert!(!report["errors"].as_array().unwrap().is_empty());
 }
 
 #[test]
