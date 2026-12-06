@@ -131,7 +131,13 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
     ];
     let (posix_got, posix_want): (Vec<_>, Vec<_>) = posix_cases.into_iter().unzip();
     assert_eq!(posix_got, posix_want);
+}
 
+/// `paths.py:103-108` with injected Windows inputs, as `ntpath.expanduser` reads them:
+/// `USERPROFILE`, else `HOMEDRIVE` and `HOMEPATH`, with `USERNAME` for a named account.
+#[test]
+fn python_gobby_home_matches_windows_inputs() {
+    let unresolved = Err(ExportError::HomeUnresolved.to_string());
     let profile = wide(r"C:\Users\me");
     let me = wide("me");
     let you = wide("you");
@@ -280,7 +286,7 @@ use super::{ExportKind, ExportRoot, ExportScope};
 #[cfg(unix)]
 use crate::files_home::hook::{Action, Hook, Point};
 #[cfg(unix)]
-use crate::files_home::{FilesHomeError, Untrusted};
+use crate::files_home::{FilesHome, FilesHomeError, Untrusted};
 
 #[cfg(unix)]
 fn refusal(outcome: Result<ExportRoot, ExportError>) -> Option<String> {
@@ -360,16 +366,19 @@ fn refuses_foreign_owned_anchor() {
 }
 
 /// When the anchor is `/` itself, the root passes the anchor gate: it must be owned by the
-/// effective uid, and `ExportAnchor` fires there. The hook refuses it before any component is
-/// created, whatever uid the test runs as.
+/// effective uid, and `ExportAnchor` fires there. With no suffix and no anchor creation the
+/// walk writes nothing, whatever the gate decides.
 #[cfg(unix)]
 #[test]
 fn the_root_as_anchor_passes_the_anchor_gate() {
-    let outcome = refusal(ExportRoot::hold_hooked(
-        ExportScope::Project(Path::new("/")),
-        ExportKind::Rule,
+    let outcome = FilesHome::hold_export_hooked(
+        Path::new("/"),
+        false,
+        &[],
         at_nth(Point::ExportAnchor, 0, || Action::ForeignOwner),
-    ));
+    )
+    .err()
+    .map(|error| format!("{error:?}"));
     assert_eq!(outcome, untrusted(Untrusted::RootOwner));
 }
 
