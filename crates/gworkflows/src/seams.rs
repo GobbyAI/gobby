@@ -2,13 +2,15 @@
 
 mod checkout;
 mod latch;
+mod local_checkout;
 pub mod memory;
 
 pub use checkout::{
-    CheckoutFacts, CheckoutReads, LocalCheckout, LocalProof, NodeCheckoutBackend, NodeGitResult,
-    NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
+    CheckoutFacts, CheckoutReads, LocalProof, NodeCheckoutBackend, NodeGitResult, NodeReadError,
+    NodeReply, NodeRequest, PathFact, PathKind,
 };
 pub use latch::{CheckoutReadCode, CheckoutReadError, CheckoutReadUnavailable};
+pub use local_checkout::LocalCheckout;
 
 #[cfg(test)]
 #[path = "seams/checkout_tests.rs"]

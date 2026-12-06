@@ -1,10 +1,18 @@
+//! The checkout-read facade: every read for one delivery goes through it, choosing the
+//! hub's disk or the delivery's node by origin (`src/gobby/hooks/checkout_reads.py`).
+
 use super::latch::{CheckoutReadCode, CheckoutReadError, LatchedReads};
+use super::local_checkout::{LocalCheckout, PrefixRead};
+use crate::normalize::pyre::py_strip;
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
+
+#[cfg(test)]
+pub(super) use super::local_checkout::TestProofs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
@@ -85,37 +93,6 @@ pub enum LocalProof<T> {
     Unproven,
 }
 
-#[derive(Default)]
-pub struct LocalCheckout {
-    #[cfg(test)]
-    _proofs: Option<TestProofs>,
-}
-
-type PrefixRead = Option<(PathBuf, Vec<u8>)>;
-
-#[cfg(test)]
-pub(super) struct TestProofs {
-    pub(super) _patch: fn(&Path, &Path) -> LocalProof<Vec<u8>>,
-    pub(super) _uv: fn(&Path) -> LocalProof<()>,
-}
-
-#[cfg(test)]
-impl LocalCheckout {
-    pub(super) fn with_test_proofs(proofs: TestProofs) -> Self {
-        Self {
-            _proofs: Some(proofs),
-        }
-    }
-
-    pub(super) fn read_prefix_with(
-        &self,
-        _timeout: Duration,
-        _read: impl FnOnce() -> PrefixRead + Send + 'static,
-    ) -> PrefixRead {
-        None
-    }
-}
-
 enum Checkout<'a, B: NodeCheckoutBackend> {
     Local(&'a LocalCheckout),
     Remote(LatchedReads<'a, B>),
@@ -141,58 +118,137 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         Self { checkout }
     }
 
+    /// Node facts for `paths`; a hub-local delivery has none (`_require_node_delivery`).
     pub fn path_facts(
         &mut self,
-        _cwd: Option<&str>,
-        _paths: &[String],
-        _read_limit: Option<usize>,
+        cwd: Option<&str>,
+        paths: &[String],
+        read_limit: Option<usize>,
     ) -> Result<CheckoutFacts, CheckoutReadError> {
-        Err(self.unavailable())
+        match &mut self.checkout {
+            Checkout::Local(_) => Err(CheckoutReadError::NotNodeDelivery),
+            Checkout::Remote(node) => node.path_facts(cwd, paths, read_limit),
+        }
     }
 
+    /// Git in `cwd`: the hub's runner for a hub-local delivery, the node's otherwise.
+    /// The inner result is Git's own outcome, a timeout included.
     pub fn run_git(
         &mut self,
-        _cwd: &Path,
-        _args: &[OsString],
-        _stdin: Option<&[u8]>,
-        _timeout: Duration,
+        cwd: &Path,
+        args: &[OsString],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
     ) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError> {
-        Err(self.unavailable())
+        match &mut self.checkout {
+            Checkout::Local(local) => Ok(local.run_git(cwd, args, stdin, timeout)),
+            Checkout::Remote(node) => {
+                let cwd = node_path(node, cwd)?;
+                node.run_git(cwd, args, stdin, timeout)
+            }
+        }
     }
 
-    pub fn local_path_exists(&self, _cwd: &Path, _paths: &[PathBuf]) -> LocalProof<bool> {
-        LocalProof::Unproven
+    /// Whether any of `paths` exists under `cwd` on the hub; a node path is never probed here.
+    pub fn local_path_exists(&self, cwd: &Path, paths: &[PathBuf]) -> LocalProof<bool> {
+        match &self.checkout {
+            Checkout::Local(local) => LocalProof::Proven(local.path_exists(cwd, paths)),
+            Checkout::Remote(_) => LocalProof::Unproven,
+        }
     }
 
+    /// At most `limit` bytes of the regular file `word` names, with its resolved path
+    /// (`_bounded_read`). `Ok(None)` when unresolved, missing, unreadable or too slow.
     pub fn read_prefix(
         &mut self,
-        _word: &str,
-        _base: Option<&Path>,
-        _limit: usize,
+        word: &str,
+        base: Option<&Path>,
+        limit: usize,
     ) -> Result<PrefixRead, CheckoutReadError> {
-        Ok(None)
-    }
-
-    pub fn checkout_root(&mut self, _path: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
-        Ok(None)
-    }
-
-    pub fn git_common_dir(&mut self, _path: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
-        Ok(None)
-    }
-
-    pub fn validated_patch_bytes(&self, _root: &Path, _operand: &Path) -> LocalProof<Vec<u8>> {
-        LocalProof::Unproven
-    }
-
-    pub fn uv_standalone_proof(&self, _directory: &Path) -> LocalProof<()> {
-        LocalProof::Unproven
-    }
-
-    fn unavailable(&self) -> CheckoutReadError {
-        match &self.checkout {
-            Checkout::Local(_local) => CheckoutReadError::NotNodeDelivery,
-            Checkout::Remote(node) => node.unavailable(CheckoutReadCode::NodeReplyLost),
+        let node = match &mut self.checkout {
+            Checkout::Local(local) => return Ok(local.read_prefix(word, base, limit)),
+            Checkout::Remote(node) => node,
+        };
+        // `resolve_tool_path` for a node delivery: the node expands `~` and resolves links.
+        if py_strip(word).is_empty() || (base.is_none() && !word.starts_with(['/', '~'])) {
+            return Ok(None);
         }
+        let base = match base.map(Path::to_str) {
+            None => None,
+            Some(Some(base)) => Some(base),
+            Some(None) => return Ok(None),
+        };
+        let facts = node.path_facts(base, &[word.to_owned()], None)?;
+        let resolved = first_fact(node, facts)?.resolved;
+        let facts = node.path_facts(None, std::slice::from_ref(&resolved), Some(limit))?;
+        let fact = first_fact(node, facts)?;
+        Ok(match (fact.kind, fact.data) {
+            (PathKind::File, Some(data)) => Some((PathBuf::from(resolved), data)),
+            _ => None,
+        })
+    }
+
+    /// The nearest enclosing checkout (`_path_scope.checkout_root`).
+    pub fn checkout_root(&mut self, path: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
+        match &mut self.checkout {
+            Checkout::Local(local) => Ok(local.checkout_root(path)),
+            Checkout::Remote(node) => Ok(node_fact(node, path)?.checkout_root.map(PathBuf::from)),
+        }
+    }
+
+    /// The checkout's Git common dir (`_path_scope._git_common_dir`).
+    pub fn git_common_dir(&mut self, path: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
+        match &mut self.checkout {
+            Checkout::Local(local) => Ok(local.git_common_dir(path)),
+            Checkout::Remote(node) => Ok(node_fact(node, path)?.git_common_dir.map(PathBuf::from)),
+        }
+    }
+
+    /// The checked patch bytes for a literal `git apply` operand; never for a node.
+    pub fn validated_patch_bytes(&self, root: &Path, operand: &Path) -> LocalProof<Vec<u8>> {
+        match &self.checkout {
+            Checkout::Local(local) => local.validated_patch_bytes(root, operand),
+            Checkout::Remote(_) => LocalProof::Unproven,
+        }
+    }
+
+    /// Proof that `directory` is a standalone UV project; never for a node.
+    pub fn uv_standalone_proof(&self, directory: &Path) -> LocalProof<()> {
+        match &self.checkout {
+            Checkout::Local(local) => local.uv_standalone_proof(directory),
+            Checkout::Remote(_) => LocalProof::Unproven,
+        }
+    }
+}
+
+/// A node path travels as text; a path that is not UTF-8 cannot name a node file.
+fn node_path<B: NodeCheckoutBackend>(
+    node: &mut LatchedReads<'_, B>,
+    path: &Path,
+) -> Result<String, CheckoutReadError> {
+    match path.to_str() {
+        Some(path) => Ok(path.to_owned()),
+        None => Err(node.unavailable(CheckoutReadCode::InvalidPayload)),
+    }
+}
+
+/// `path_facts([str(path)]).files[0]` on the delivery's cwd.
+fn node_fact<B: NodeCheckoutBackend>(
+    node: &mut LatchedReads<'_, B>,
+    path: &Path,
+) -> Result<PathFact, CheckoutReadError> {
+    let path = node_path(node, path)?;
+    let facts = node.path_facts(None, &[path], None)?;
+    first_fact(node, facts)
+}
+
+/// `facts.files[0]`; `path_facts` answers each requested path, so one is always there.
+fn first_fact<B: NodeCheckoutBackend>(
+    node: &mut LatchedReads<'_, B>,
+    facts: CheckoutFacts,
+) -> Result<PathFact, CheckoutReadError> {
+    match facts.files.into_iter().next() {
+        Some(fact) => Ok(fact),
+        None => Err(node.unavailable(CheckoutReadCode::InvalidPayload)),
     }
 }

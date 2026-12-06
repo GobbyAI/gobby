@@ -192,7 +192,19 @@ fn delivery_origin_and_scripted_reads() {
     entry.data = Some(vec![0, 255]);
     let entry_root = PathBuf::from(CWD);
     let common_dir = entry_root.join(".git");
+    // `_bounded_read` resolves the word on the node under the caller's base, then reads
+    // the resolved path under the delivery cwd (`shell_execution.py:228-235`).
+    let mut resolve = facts(vec![fact(path, PathKind::File)]);
+    resolve.root = "/different-base".into();
     let mut backend = ScriptedCheckout::new([
+        step(
+            NodeRequest::Files {
+                cwd: "/different-base".into(),
+                paths: paths(&[path]),
+                read_limit: None,
+            },
+            Ok(NodeReply::Files(resolve)),
+        ),
         files(&[path], Some(3), vec![entry.clone()]),
         files(&[path], None, vec![entry]),
         git_reply(Some(1), false, false),
@@ -339,6 +351,100 @@ fn git_common_dir_reads_first_line_like_python() -> std::io::Result<()> {
         fs::write(&marker, format!("gitdir: linked{separator}ignored"))?;
         assert_eq!(reads.git_common_dir(root), Ok(Some(git_dir.clone())));
     }
+    assert!(backend.is_complete(), "{backend:?}");
+    Ok(())
+}
+
+#[test]
+fn node_read_limits_and_missing_versus_outside() {
+    let local = LocalCheckout::default();
+    let first = fact("/node/project/a", PathKind::File);
+    let mut empty_cut = fact("/node/project/b", PathKind::File);
+    empty_cut.truncated = true;
+    empty_cut.data = Some(Vec::new());
+    let missing = fact("/node/project/gone", PathKind::Missing);
+    let mut outside = fact("/elsewhere", PathKind::Outside);
+    outside.project_root = None;
+    let both = ["/node/project/a", "/node/project/b"];
+    let mut backend = ScriptedCheckout::new([
+        files(&both, Some(0), vec![first.clone(), empty_cut.clone()]),
+        files(&both, None, vec![first.clone(), empty_cut.clone()]),
+        files(&["/node/project/gone"], Some(4), vec![missing.clone()]),
+        files(&["/elsewhere"], Some(4), vec![outside.clone()]),
+        // `read_prefix` resolves on the node first; its read then replays the memo.
+        files(&["/node/project/gone"], None, vec![missing.clone()]),
+        files(&["/elsewhere"], None, vec![outside.clone()]),
+    ]);
+    let mut reads = remote(&local, &mut backend);
+    for limit in [Some(0), None] {
+        assert_eq!(
+            reads.path_facts(None, &paths(&both), limit),
+            Ok(facts(vec![first.clone(), empty_cut.clone()])),
+            "read_limit {limit:?} never counts a later truncated entry as a budget cut",
+        );
+    }
+    for (path, kind) in [
+        ("/node/project/gone", PathKind::Missing),
+        ("/elsewhere", PathKind::Outside),
+    ] {
+        assert_eq!(
+            reads
+                .path_facts(None, &paths(&[path]), Some(4))
+                .map(|f| f.files[0].kind),
+            Ok(kind)
+        );
+    }
+    assert_eq!(reads.read_prefix("/node/project/gone", None, 4), Ok(None));
+    assert_eq!(reads.read_prefix("/elsewhere", None, 4), Ok(None));
+    assert_eq!(reads.read_prefix("relative", None, 4), Ok(None));
+    assert_eq!(
+        reads.read_prefix(" \u{1f}", Some(Path::new(CWD)), 4),
+        Ok(None)
+    );
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
+fn local_git_runs_in_the_checkout_with_stdin_bytes() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&root)
+        .status()?;
+    assert!(init.success());
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, CWD, &local, &mut backend);
+    let blob = b"a\0b\xff".as_slice();
+    let args = ["hash-object", "-w", "--stdin"].map(OsString::from);
+    let stored = reads.run_git(&root, &args, Some(blob), Duration::from_secs(10));
+    let id = match stored {
+        Ok(Ok(GitOutput {
+            status: GitExit::Code(0),
+            stdout,
+            ..
+        })) => stdout,
+        other => return Err(std::io::Error::other(format!("hash-object: {other:?}"))),
+    };
+    let id = String::from_utf8_lossy(&id).trim().to_owned();
+    let args = ["cat-file", "-p", id.as_str()].map(OsString::from);
+    let read_back = reads.run_git(&root, &args, None, Duration::from_secs(10));
+    assert_eq!(
+        read_back.map(|git| git.map(|out| (out.status, out.stdout))),
+        Ok(Ok((GitExit::Code(0), blob.to_vec()))),
+        "stdin bytes reach Git and stdout bytes come back unchanged",
+    );
+    let args = ["rev-parse", "--verify", "--quiet", "refs/heads/absent"].map(OsString::from);
+    let absent = reads.run_git(&root, &args, None, Duration::from_secs(10));
+    assert_eq!(
+        absent.map(|git| git.map(|out| out.status)),
+        Ok(Ok(GitExit::Code(1)))
+    );
+    let nested = root.join("nested");
+    fs::create_dir(&nested)?;
+    assert_eq!(reads.checkout_root(&nested), Ok(Some(root.clone())));
+    assert_eq!(reads.git_common_dir(&nested), Ok(Some(root.join(".git"))));
     assert!(backend.is_complete(), "{backend:?}");
     Ok(())
 }

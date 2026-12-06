@@ -22,6 +22,10 @@ uuid = "1"
 tracing = "0.1.44"
 time = "0.3"
 
+[target.'cfg(unix)'.dependencies]
+# `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`.
+nix = { version = "0.29", default-features = false, features = ["user"] }
+
 [dev-dependencies]
 serde = "1"
 gobby-assets = { path = "../gassets" }
