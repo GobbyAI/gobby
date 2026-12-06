@@ -5,7 +5,9 @@
 //! walks to the selected file from its handle without following links. A component
 //! swapped after selection, even for an in-root link, refuses the effect before any byte
 //! is read or written. A write stages the new content beside the file and renames it over
-//! the selected name, so a failed write leaves the prior content in place.
+//! the selected name, so the destination is never partly written; [`LocalRoot::write`]
+//! states its contract. Off unix every effect refuses until the Windows work lands
+//! (ruling O3).
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -167,11 +169,24 @@ impl LocalRoot {
         Ok(bytes)
     }
 
-    /// Replace the selected file's content. The new content is staged in the file's
-    /// directory with the file's permissions, synced, then exchanged atomically with the
-    /// selected name. The entry exchanged out must be the selected file; otherwise it is
-    /// exchanged back and the write is refused. On any failure the stage is removed and the
-    /// prior entry is left in place.
+    /// Replace the selected file's content (ruling O2).
+    ///
+    /// The new content is staged through the held directory descriptor with exclusive
+    /// create and no-follow, under a short random name, with the file's permissions, and
+    /// synced. The selected name is checked to still be the selected file, the stage is
+    /// renamed over it relative to the same descriptor, and the directory is synced.
+    ///
+    /// Tier 1 holds against any concurrent same-user change: no effect outside the
+    /// checkout, no link followed, the destination never partly written, and `Ok` only when
+    /// a check after publication finds the staged file at the selected name.
+    ///
+    /// Tier 2 holds when no other writer changes the directory during the call: a file
+    /// changed since selection refuses with `IdentityChanged` and nothing is displaced.
+    ///
+    /// Limitation: a same-user process that changes the directory during the call can have
+    /// its entry replaced, as with Python's `os.replace`. That process already holds write
+    /// access to the checkout, so no authority is crossed. A failed write unlinks the stage
+    /// only while its name still holds the staged file.
     pub fn write(&self, file: &SelectedFile, data: &[u8]) -> Result<(), LocalEffectError> {
         if data.len() > MAX_LOADED_FILE_BYTES {
             return Err(LocalEffectError::TooLarge);
@@ -232,15 +247,13 @@ mod sys {
     use std::io::{self, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
 
     use super::Identity;
 
     const STAGE_ATTEMPTS: usize = 16;
-    static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     /// Named points inside [`replace`] where a unit test acts on the directory.
     #[cfg(test)]
@@ -320,8 +333,9 @@ mod sys {
         })
     }
 
-    /// Stage `data` beside `name` in `directory` and exchange it with `name`. Returns false
-    /// when the exchanged-out entry is not `current`; that entry is then exchanged back.
+    /// Stage `data` in `directory` and rename it over `name`, all relative to the held
+    /// directory descriptor. Returns false when `name` is not `current` before publication,
+    /// or when the post-publication check does not find the staged file at `name`.
     pub(super) fn replace(
         directory: &File,
         current: &File,
@@ -330,48 +344,75 @@ mod sys {
     ) -> io::Result<bool> {
         let (expected, _) = identity(current)?;
         let mode = current.metadata()?.mode() & 0o7777;
-        let (stage, mut staged) = create_stage(directory, name)?;
-        let remove_stage = || {
-            let _ = rustix::fs::unlinkat(directory, &stage, AtFlags::empty());
-        };
-        let exchange =
-            || rustix::fs::renameat_with(directory, &stage, directory, name, RenameFlags::EXCHANGE);
+        let (stage, mut staged) = create_stage(directory)?;
+        // Without the staged identity the stage cannot be told from a swapped-in entry, so
+        // it is left in place rather than unlinked.
+        let (owned, _) = identity(&staged)?;
         let prepared = staged
             .set_permissions(Permissions::from_mode(mode))
             .and_then(|()| staged.write_all(data))
             .and_then(|()| staged.sync_all())
-            .and_then(|()| {
+            .and_then(|()| entry_is(directory, name, expected))
+            .and_then(|unchanged| {
+                if !unchanged {
+                    return Ok(false);
+                }
                 #[cfg(test)]
                 reach(Point::BeforeRename);
-                Ok(exchange()?)
+                rustix::fs::renameat(directory, &stage, directory, name)?;
+                Ok(true)
             });
-        if let Err(error) = prepared {
-            remove_stage();
-            return Err(error);
+        match prepared {
+            Ok(true) => {
+                directory.sync_all()?;
+                entry_is(directory, name, owned)
+            }
+            Ok(false) => {
+                remove_owned_stage(directory, &stage, owned);
+                Ok(false)
+            }
+            Err(error) => {
+                remove_owned_stage(directory, &stage, owned);
+                Err(error)
+            }
         }
-        let displaced = open_at(directory, &stage).and_then(|entry| identity(&entry));
-        if matches!(displaced, Ok((found, false)) if found == expected) {
-            // The displaced entry is the prior file; the new content is in place.
-            remove_stage();
-            return Ok(true);
-        }
-        // Return the foreign entry to its name, then drop the staged content.
-        exchange()?;
-        remove_stage();
-        Ok(false)
     }
 
-    fn create_stage(directory: &File, name: &OsStr) -> io::Result<(OsString, File)> {
+    /// Whether `name` in `directory` is, without following a link, the regular file
+    /// `identity`. Nothing is opened, so a FIFO at the name cannot block.
+    fn entry_is(directory: &File, name: &OsStr, identity: Identity) -> io::Result<bool> {
+        match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(
+                FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                    && stat_identity(&stat) == identity,
+            ),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The same widening `std::os::unix::fs::MetadataExt::{dev, ino}` applies, so a stat
+    /// identity equals [`identity`] of the same file. `dev_t` is `i32` on macOS and `u64`
+    /// on Linux, so the cast is a no-op on some targets.
+    #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+    fn stat_identity(stat: &rustix::fs::Stat) -> Identity {
+        (stat.st_dev as u64, stat.st_ino as u64)
+    }
+
+    /// Unlink the stage name only while it still names the staged file. A same-user
+    /// process may have put another entry there; that entry is left alone.
+    fn remove_owned_stage(directory: &File, stage: &OsStr, owned: Identity) {
+        if matches!(entry_is(directory, stage, owned), Ok(true)) {
+            let _ = rustix::fs::unlinkat(directory, stage, AtFlags::empty());
+        }
+    }
+
+    /// Create the stage under a short random name that is not built from the target name.
+    fn create_stage(directory: &File) -> io::Result<(OsString, File)> {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         for _ in 0..STAGE_ATTEMPTS {
-            let mut stage = OsString::from(".");
-            stage.push(name);
-            stage.push(format!(
-                ".{}.{}.stage",
-                std::process::id(),
-                STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
+            let stage = OsString::from(format!(".{}.stage", uuid::Uuid::new_v4().simple()));
             match rustix::fs::openat(directory, &stage, flags, Mode::RUSR | Mode::WUSR) {
                 Ok(descriptor) => return Ok((stage, File::from(descriptor))),
                 Err(Errno::EXIST) => continue,

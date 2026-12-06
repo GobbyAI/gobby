@@ -7270,6 +7270,8 @@ The exception covers the deletions and the rewrites they required, with no other
 ### SKILLS
 
 <!-- gport:kept found:SKILLS -->
+- A native local skill write (`LocalRoot::write`, `crates/gskills/src/local.rs`) stages the content under a random name and renames it over the selected file through the held directory descriptor. A same-user process that changes that directory during the call can have its entry replaced, as with Python's `os.replace`. That process already holds write access to the checkout, so no authority is crossed. Two operator-run CLI commands are such processes: `gobby skills init` with its scaffold, and `gobby install` writing the CLI skill folders. The write never follows a link, never writes outside the checkout, never leaves the destination partly written, and reports success only when a check after publication finds the staged file at the selected name. Coordinator ruling O2, `a8167712`.
+- Off unix the native local skill effects refuse every call with Unsupported. The Windows effects are owed before the SKILLS chunk closes, in pair 24-25 on the S16 Windows carrier (task 26174), to the same contract. Coordinator ruling O3, `687d2376`.
 <!-- gport:end found:SKILLS -->
 
 ### CRON

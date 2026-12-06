@@ -24,7 +24,7 @@ tree-sitter = "=0.25.10"
 tree-sitter-python = "=0.25.0"
 tree-sitter-yaml = "=0.7.2"
 unicode-normalization = "=0.1.25"
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 anyhow = "1"
