@@ -3,8 +3,10 @@
 //! A tree is removed only after `unlink_captured` has moved its root into the private capture
 //! and matched the expected identity there. Each directory is then reopened `O_NOFOLLOW` below
 //! its held parent, checked against the identity its parent's entry reported, and emptied
-//! bottom-up; a symlink is unlinked as a leaf, never followed, and nothing on another device
-//! is touched.
+//! bottom-up. Every descendant, leaf or emptied directory, is itself removed through
+//! `unlink_captured` against the identity its entry reported, so a descendant replaced through
+//! access held from before the capture is restored, never removed. A symlink is removed as a
+//! leaf, never followed, and nothing on another device is touched.
 
 use std::ffi::{CStr, CString, OsString};
 use std::io::{self, ErrorKind};
@@ -125,7 +127,8 @@ impl FilesHome {
     }
 
     /// Removes every descendant of the captured directory, setting `removed` at the first
-    /// removal. `TreeRemove` fires before each descendant's `unlinkat`.
+    /// removal. `TreeRemove` fires before each descendant's captured removal; a directory's
+    /// descriptor stays open until its own removal.
     fn empty_tree(
         &self,
         capture: RawFd,
@@ -148,9 +151,13 @@ impl FilesHome {
                     child.name = Some(entry);
                     stack.push(child);
                 } else {
-                    fault!(&self.hooks, TreeRemove)?;
-                    sys::unlink_at(parent, &entry, 0)?;
-                    *removed = true;
+                    self.remove_descendant(
+                        parent,
+                        &entry,
+                        capture,
+                        sys::identity(&status),
+                        removed,
+                    )?;
                 }
                 continue;
             }
@@ -165,15 +172,48 @@ impl FilesHome {
                 .ok_or_else(|| io::Error::other("a nested directory has no parent frame"))?
                 .directory
                 .as_raw_fd();
-            if sys::identity(&sys::stat_at(parent, &link)?) != done.identity {
-                return Err(io::Error::other("a directory changed during removal"));
-            }
+            self.remove_descendant(parent, &link, capture, done.identity, removed)?;
             drop(done.directory);
-            fault!(&self.hooks, TreeRemove)?;
-            sys::unlink_at(parent, &link, libc::AT_REMOVEDIR)?;
-            *removed = true;
         }
         Ok(())
+    }
+
+    /// Removes one descendant through the capture: `unlink_captured` moves it there, matches
+    /// `expected` and only then unlinks it, so a replacement is restored and never removed.
+    /// A descendant left parked counts as removed, since the tree is no longer intact.
+    fn remove_descendant(
+        &self,
+        parent: RawFd,
+        name: &CStr,
+        capture: RawFd,
+        expected: Identity,
+        removed: &mut bool,
+    ) -> io::Result<()> {
+        fault!(&self.hooks, TreeRemove)?;
+        match self.unlink_captured(parent, name, capture, expected, false) {
+            Ok(Unlinked::Removed) => {
+                *removed = true;
+                Ok(())
+            }
+            Ok(Unlinked::Missing) => Ok(()),
+            Ok(Unlinked::Changed) => Err(io::Error::other("a descendant changed during removal")),
+            Ok(Unlinked::Conflict { .. }) => {
+                *removed = true;
+                Err(io::Error::other("a changed descendant stayed parked"))
+            }
+            Err(error) => {
+                if matches!(
+                    error,
+                    FilesHomeError::AfterCapture {
+                        parked: Some(_),
+                        ..
+                    }
+                ) {
+                    *removed = true;
+                }
+                Err(io::Error::other(error))
+            }
+        }
     }
 }
 
