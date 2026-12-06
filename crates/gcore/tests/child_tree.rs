@@ -7,7 +7,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gobby_core::child::{
+#[path = "child_tree/adapter.rs"]
+mod adapter;
+
+use adapter::{
     BASE_ENV_ALLOW, EnvPolicy, KeyCase, LookupMode, ProviderEnvironment, compose_env,
     compose_env_with, is_drive_relative, resolve_executable,
 };
