@@ -17,7 +17,7 @@ axum = { version = "0.8", default-features = false }
 fancy-regex = "=0.11.0"
 regex = "1"
 serde_json = "1"
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger", "postgres-pool", "route-family"] }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"
@@ -28,4 +28,5 @@ gobby-assets = { path = "../gassets" }
 gobby-templates = { path = "../gtpl" }
 gobby-test-support = { path = "../gtest-support" }
 tokio = { version = "1", features = ["macros", "rt"] }
+tempfile = "3.27.0"
 tracing-subscriber = "0.3"

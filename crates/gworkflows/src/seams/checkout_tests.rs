@@ -1,0 +1,441 @@
+use super::checkout::TestProofs;
+use super::memory::{ScriptedCheckout, ScriptedRead};
+use super::{
+    CheckoutFacts, CheckoutReadCode as Code, CheckoutReadError, CheckoutReadUnavailable,
+    CheckoutReads, LocalCheckout, LocalProof, NodeGitResult, NodeReadError, NodeReply, NodeRequest,
+    PathFact, PathKind,
+};
+use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
+use gobby_core::hook_ledger::EpochScope;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+use uuid::Uuid;
+
+const MACHINE: Uuid = Uuid::from_u128(0x1234);
+const CWD: &str = "/node/project";
+const PROJECT: &str = "project-1";
+const GIT_TIMEOUT: Duration = Duration::from_secs(1);
+const READ_BUDGET: usize = 8 * 1024 * 1024;
+
+#[test]
+fn node_facts_match_python_budget_and_order() {
+    let local = LocalCheckout::default();
+    let mut first = fact("first", PathKind::File);
+    first.data = Some(vec![b'a'; READ_BUDGET]);
+    first.truncated = true;
+    let mut cut = fact("second", PathKind::File);
+    cut.truncated = true;
+    let mut second = cut.clone();
+    second.truncated = false;
+    second.data = Some(vec![b'b', 0, b'c']);
+    let dir = fact("dir", PathKind::Dir);
+    let other = fact("pipe", PathKind::Other);
+    let missing = fact("gone", PathKind::Missing);
+    let mut outside = fact("/outside", PathKind::Outside);
+    outside.project_root = None;
+    outside.project_id = None;
+    let limit = Some(READ_BUDGET);
+    let mut backend = ScriptedCheckout::new([
+        files(
+            &["first", "second", "dir", "pipe", "gone", "/outside"],
+            limit,
+            vec![
+                first.clone(),
+                cut,
+                dir.clone(),
+                other.clone(),
+                missing.clone(),
+                outside.clone(),
+            ],
+        ),
+        files(&["second"], limit, vec![second.clone()]),
+    ]);
+    let mut reads = remote(&local, &mut backend);
+    let requested = paths(&[
+        "first", "second", "first", "dir", "pipe", "gone", "/outside",
+    ]);
+    let expected = facts(vec![
+        first.clone(),
+        second.clone(),
+        first,
+        dir,
+        other,
+        missing,
+        outside,
+    ]);
+    assert_eq!(
+        reads
+            .path_facts(None, &requested, limit)
+            .map(|actual| actual == expected),
+        Ok(true),
+        "re-query the budget cut, preserve request order and retain duplicate positions",
+    );
+    assert_eq!(
+        reads.path_facts(Some(CWD), &paths(&["second", "second"]), limit),
+        Ok(facts(vec![second.clone(), second])),
+        "the same cwd and limit replay the memo without another read",
+    );
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
+fn node_header_only_and_malformed_replies() {
+    let local = LocalCheckout::default();
+    let a = fact("a", PathKind::File);
+    let b = fact("b", PathKind::Dir);
+    let mut backend = ScriptedCheckout::new([
+        files(&[], None, vec![]),
+        files(&["a", "b"], None, vec![a.clone()]),
+        files(&["a", "b"], None, vec![b.clone(), a.clone()]),
+        files(&["a", "b"], None, vec![]),
+        files(&["a", "b"], None, vec![a.clone(), b.clone()]),
+    ]);
+    let mut reads = remote(&local, &mut backend);
+    assert_eq!(reads.path_facts(None, &[], None), Ok(facts(vec![])));
+    assert_eq!(reads.path_facts(Some(CWD), &[], None), Ok(facts(vec![])));
+    let both = paths(&["a", "b"]);
+    for malformed in ["wrong count", "reordered paths", "missing first entry"] {
+        assert_eq!(
+            reads.path_facts(None, &both, None),
+            Err(unavailable(Code::InvalidPayload)),
+            "{malformed} must be rejected before inserting anything into the memo",
+        );
+    }
+    assert_eq!(reads.path_facts(None, &both, None), Ok(facts(vec![a, b])));
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
+fn latch_follows_python_codes() {
+    let local = LocalCheckout::default();
+    let present = fact("a", PathKind::File);
+    let path = paths(&["a"]);
+    for code in [Code::InvalidPayload, Code::NoProjectRoot, Code::Outside] {
+        let mut backend = ScriptedCheckout::new([
+            step(
+                file_request(&["a"], None),
+                Err(NodeReadError::Command(code.clone())),
+            ),
+            files(&["a"], None, vec![present.clone()]),
+        ]);
+        let mut reads = remote(&local, &mut backend);
+        assert_eq!(reads.path_facts(None, &path, None), Err(unavailable(code)));
+        assert_eq!(
+            reads.path_facts(None, &path, None),
+            Ok(facts(vec![present.clone()]))
+        );
+        assert!(backend.is_complete(), "{backend:?}");
+    }
+
+    let mut backend = ScriptedCheckout::new([
+        git_reply(None, true, true),
+        git_reply(None, false, true),
+        git_reply(Some(1), false, false),
+    ]);
+    let mut reads = remote(&local, &mut backend);
+    assert_eq!(run_git(&mut reads), Ok(Err(GitChildError::TimedOut)));
+    assert_eq!(run_git(&mut reads), Err(unavailable(Code::Truncated)));
+    assert_eq!(
+        run_git(&mut reads),
+        Ok(Ok(GitOutput {
+            status: GitExit::Code(1),
+            stdout: vec![0, 255],
+            stderr: "café".as_bytes().to_vec(),
+        })),
+    );
+    assert!(backend.is_complete(), "{backend:?}");
+
+    for (failure, expected) in [
+        (NodeReadError::TimedOut, Code::NodeTimeout),
+        (NodeReadError::ReplyLost, Code::NodeReplyLost),
+        (NodeReadError::TransportClosed, Code::ChannelClosed),
+        (
+            NodeReadError::Command(Code::Other("node_failed".into())),
+            Code::Other("node_failed".into()),
+        ),
+    ] {
+        let mut backend = ScriptedCheckout::new([
+            step(file_request(&["a"], None), Err(failure)),
+            files(&["a"], None, vec![present.clone()]),
+        ]);
+        let mut reads = remote(&local, &mut backend);
+        let error = unavailable(expected);
+        assert_eq!(reads.path_facts(None, &path, None), Err(error.clone()));
+        assert_eq!(run_git(&mut reads), Err(error.clone()));
+        assert_eq!(reads.read_prefix("a", Some(Path::new(CWD)), 5), Err(error));
+        let mut next = remote(&local, &mut backend);
+        assert_eq!(
+            next.path_facts(None, &path, None),
+            Ok(facts(vec![present.clone()]))
+        );
+        assert!(backend.is_complete(), "{backend:?}");
+    }
+
+    let mut backend = ScriptedCheckout::new([git_reply(None, false, false)]);
+    let mut reads = remote(&local, &mut backend);
+    assert_eq!(run_git(&mut reads), Err(unavailable(Code::NodeReplyLost)));
+    assert_eq!(
+        reads.path_facts(None, &path, None),
+        Err(unavailable(Code::NodeReplyLost))
+    );
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
+fn delivery_origin_and_scripted_reads() {
+    let local = LocalCheckout::default();
+    let path = "/node/project/sibling/entry";
+    let mut entry = fact(path, PathKind::File);
+    entry.data = Some(vec![0, 255]);
+    let entry_root = PathBuf::from(CWD);
+    let common_dir = entry_root.join(".git");
+    let mut backend = ScriptedCheckout::new([
+        files(&[path], Some(3), vec![entry.clone()]),
+        files(&[path], None, vec![entry]),
+        git_reply(Some(1), false, false),
+    ]);
+    let mut reads = remote(&local, &mut backend);
+    assert_eq!(
+        reads.read_prefix(path, Some(Path::new("/different-base")), 3),
+        Ok(Some((PathBuf::from(path), vec![0, 255]))),
+        "remote lookup uses the admitted machine and the delivery cwd",
+    );
+    assert_eq!(reads.checkout_root(Path::new(path)), Ok(Some(entry_root)));
+    assert_eq!(reads.git_common_dir(Path::new(path)), Ok(Some(common_dir)));
+    assert_eq!(
+        run_git(&mut reads).map(|result| result.map(|git| git.status)),
+        Ok(Ok(GitExit::Code(1)))
+    );
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
+fn local_checkout_has_no_path_facts() {
+    let local = LocalCheckout::default();
+    let mut local_backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, CWD, &local, &mut local_backend);
+    assert_eq!(
+        reads.path_facts(None, &[], None),
+        Err(CheckoutReadError::NotNodeDelivery)
+    );
+    assert!(local_backend.is_complete(), "{local_backend:?}");
+
+    let mut remote_backend = ScriptedCheckout::new([files(&[], None, vec![])]);
+    let mut reads = remote(&local, &mut remote_backend);
+    assert_eq!(
+        reads.path_facts(None, &[], None),
+        Ok(facts(vec![])),
+        "remote positive control"
+    );
+    assert!(remote_backend.is_complete(), "{remote_backend:?}");
+}
+
+#[test]
+fn local_only_operations_refuse_node_without_io() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let patch = root.join("patch");
+    fs::write(&patch, b"checked patch\n")?;
+    let local = LocalCheckout::with_test_proofs(TestProofs {
+        _patch: |_, operand| fs::read(operand).map_or(LocalProof::Unproven, LocalProof::Proven),
+        _uv: |_| LocalProof::Proven(()),
+    });
+    let mut remote_backend = ScriptedCheckout::default();
+    let reads = remote(&local, &mut remote_backend);
+    assert_eq!(
+        reads.local_path_exists(root, &[PathBuf::from("patch")]),
+        LocalProof::Unproven
+    );
+    assert_eq!(
+        reads.validated_patch_bytes(root, &patch),
+        LocalProof::Unproven
+    );
+    assert_eq!(reads.uv_standalone_proof(root), LocalProof::Unproven);
+    assert!(remote_backend.is_complete(), "{remote_backend:?}");
+
+    let mut local_backend = ScriptedCheckout::default();
+    let reads = CheckoutReads::new(EpochScope::Local, CWD, &local, &mut local_backend);
+    assert_eq!(
+        reads.local_path_exists(root, &[PathBuf::from("patch")]),
+        LocalProof::Proven(true)
+    );
+    assert_eq!(
+        reads.validated_patch_bytes(root, &patch),
+        LocalProof::Proven(b"checked patch\n".to_vec())
+    );
+    assert_eq!(reads.uv_standalone_proof(root), LocalProof::Proven(()));
+    assert!(local_backend.is_complete(), "{local_backend:?}");
+    Ok(())
+}
+
+#[test]
+fn bounded_prefix_timeout_does_not_hide_later_reads() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("script"), b"first\nsecond\n")?;
+    let local = LocalCheckout::default();
+    let timeout = Duration::from_secs(1);
+    let (release_first, park_first) = mpsc::channel::<()>();
+    let (started, observed_start) = mpsc::channel();
+    let first_started = started.clone();
+    assert_eq!(
+        local.read_prefix_with(timeout, move || {
+            let _ = first_started.send(1);
+            let _ = park_first.recv();
+            None
+        }),
+        None,
+    );
+
+    let mut backend = ScriptedCheckout::default();
+    let mut later = CheckoutReads::new(EpochScope::Local, CWD, &local, &mut backend);
+    let expected = (root.join("script").canonicalize()?, b"first".to_vec());
+    assert_eq!(
+        later.read_prefix("script", Some(root), 5),
+        Ok(Some(expected))
+    );
+    assert!(backend.is_complete(), "{backend:?}");
+
+    let (release_second, park_second) = mpsc::channel::<()>();
+    let second_started = started.clone();
+    assert_eq!(
+        local.read_prefix_with(timeout, move || {
+            let _ = second_started.send(2);
+            let _ = park_second.recv();
+            None
+        }),
+        None,
+    );
+    assert_eq!(
+        local.read_prefix_with(timeout, move || {
+            let _ = started.send(3);
+            Some((PathBuf::from("third"), vec![3]))
+        }),
+        None,
+        "two parked reads exhaust admission for this prefix reader",
+    );
+    assert_eq!(observed_start.try_iter().collect::<Vec<_>>(), [1, 2]);
+    drop((release_first, release_second));
+    Ok(())
+}
+
+#[test]
+fn git_common_dir_reads_first_line_like_python() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let marker = root.join(".git");
+    let git_dir = root.join("linked");
+    fs::create_dir(&git_dir)?;
+    let git_dir = git_dir.canonicalize()?;
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, CWD, &local, &mut backend);
+    fs::write(&marker, "")?;
+    assert_eq!(reads.git_common_dir(root), Ok(None));
+    for separator in ['\r', '\u{2028}'] {
+        fs::write(&marker, format!("gitdir: linked{separator}ignored"))?;
+        assert_eq!(reads.git_common_dir(root), Ok(Some(git_dir.clone())));
+    }
+    assert!(backend.is_complete(), "{backend:?}");
+    Ok(())
+}
+
+fn remote<'a>(
+    local: &'a LocalCheckout,
+    backend: &'a mut ScriptedCheckout,
+) -> CheckoutReads<'a, ScriptedCheckout> {
+    CheckoutReads::new(EpochScope::Remote(MACHINE), CWD, local, backend)
+}
+
+fn unavailable(code: Code) -> CheckoutReadError {
+    CheckoutReadError::Unavailable(CheckoutReadUnavailable {
+        code,
+        machine_id: MACHINE,
+    })
+}
+
+fn paths(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+fn facts(files: Vec<PathFact>) -> CheckoutFacts {
+    CheckoutFacts {
+        root: CWD.into(),
+        project_id: PROJECT.into(),
+        home: "/node".into(),
+        temp_dir: "/tmp".into(),
+        files,
+    }
+}
+
+fn fact(path: &str, kind: PathKind) -> PathFact {
+    PathFact {
+        path: path.into(),
+        resolved: if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("{CWD}/{path}")
+        },
+        kind,
+        checkout_root: Some(CWD.into()),
+        git_common_dir: Some(format!("{CWD}/.git")),
+        project_root: Some(CWD.into()),
+        project_id: Some(PROJECT.into()),
+        data: None,
+        truncated: false,
+    }
+}
+
+fn file_request(requested: &[&str], read_limit: Option<usize>) -> NodeRequest {
+    NodeRequest::Files {
+        cwd: CWD.into(),
+        paths: paths(requested),
+        read_limit,
+    }
+}
+
+fn step(request: NodeRequest, reply: Result<NodeReply, NodeReadError>) -> ScriptedRead {
+    ScriptedRead {
+        machine_id: MACHINE,
+        request,
+        reply,
+    }
+}
+
+fn files(requested: &[&str], limit: Option<usize>, entries: Vec<PathFact>) -> ScriptedRead {
+    step(
+        file_request(requested, limit),
+        Ok(NodeReply::Files(facts(entries))),
+    )
+}
+
+fn git_args() -> [OsString; 2] {
+    ["rev-parse", "--show-toplevel"].map(OsString::from)
+}
+
+fn git_reply(exit_code: Option<i32>, timed_out: bool, truncated: bool) -> ScriptedRead {
+    step(
+        NodeRequest::Git {
+            cwd: CWD.into(),
+            args: git_args().to_vec(),
+            stdin: Some(vec![0, 1]),
+            timeout_ms: 1_000,
+        },
+        Ok(NodeReply::Git(NodeGitResult {
+            exit_code,
+            timed_out,
+            stdout: vec![0, 255],
+            stderr: "café".into(),
+            truncated,
+        })),
+    )
+}
+
+fn run_git(
+    reads: &mut CheckoutReads<'_, ScriptedCheckout>,
+) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError> {
+    reads.run_git(Path::new(CWD), &git_args(), Some(&[0, 1]), GIT_TIMEOUT)
+}
