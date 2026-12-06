@@ -4415,6 +4415,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:HOOK-ADAPT-2 -->
+- The Git adapter allows only an explicit allow without permission denial. It uses the shared empty-block-reason sentinel for Deny or Block responses with absent or blank reasons and the Git fallback for other refused decisions with absent or blank reasons.
 - RTK probes the selected file with literal `--version` and `rewrite --help` arguments. Compatibility requires both probes to succeed and the help output to carry the rewrite marker. The positive cache uses the candidate path, file index, size and nanosecond modification time.
 - `rtk-named-tilde`: Rust skips `~name/…` and keeps its literal candidate key. Python expands existing user names, and an unknown user can raise during resolution.
 - `rtk_unix_path_execute_bit_limitation`: Rust selects a regular PATH entry with any execute bit. Python skips entries inaccessible to the current user and continues searching PATH. If the selected entry fails its probe, Rust reports RTK unavailable for that call.
