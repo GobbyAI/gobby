@@ -584,9 +584,14 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
 
     /// Load the calling session; a missing or autonomous caller cannot act on terminals.
     async fn actor(&self, reference: &str) -> Result<Actor, Value> {
+        let Ok(id) = Uuid::parse_str(reference) else {
+            return Err(refused(
+                "forbidden",
+                format!("Caller session {reference} not found"),
+            ));
+        };
         let row = async {
             let client = self.pool.get().await?;
-            let id = Uuid::parse_str(reference)?;
             let row = client
                 .query_opt(
                     "SELECT project_id, agent_run_id IS NOT NULL FROM sessions WHERE id = $1",
@@ -605,9 +610,15 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 "Autonomous agent sessions cannot act on terminals",
             )),
             Ok(Some((id, project_id, false))) => Ok(Actor { id, project_id }),
-            Ok(None) | Err(_) => Err(refused(
+            Ok(None) => Err(refused(
                 "forbidden",
                 format!("Caller session {reference} not found"),
+            )),
+            // A failed read confirms nothing about the caller: refuse it as the service
+            // being unavailable, never as an absent session.
+            Err(_) => Err(refused(
+                "terminal_service_unavailable",
+                "Daemon-tracked terminal service is unavailable",
             )),
         }
     }
