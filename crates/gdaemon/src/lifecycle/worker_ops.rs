@@ -6,7 +6,7 @@
 //! dispatched after a stop began writes a frame. A call already dispatched when the stop begins
 //! is the stop's in-flight call; the stop drains it. A call's own deadline never cancels a write
 //! in progress: a call that began and missed its deadline asks the supervisor to replace the
-//! worker.
+//! worker, except an unadmitted call, which the exchange alone bounds.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -17,7 +17,9 @@ use tokio::time::{Instant, timeout_at};
 
 use super::worker_channel::WorkerLink;
 pub use super::worker_exchange::StopFlag;
-use super::worker_exchange::{ExchangeClient, ExchangeError, LendFuture, Request, Retire, lend};
+use super::worker_exchange::{
+    ExchangeClient, ExchangeError, Lend, LendFuture, Request, Retire, lend,
+};
 use super::worker_handshake::{ErrorBody, WorkerCallError, WorkerChannel, perform_recovery_invoke};
 
 /// Why a lifecycle op produced no result.
@@ -96,6 +98,32 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
+        self.call(op, params, deadline, Admission::Admitted).await
+    }
+
+    /// Invokes `op` for a caller whose credential is not yet proven, answering by `deadline`.
+    ///
+    /// Refusals before the write are as [`Self::invoke`]'s. A call whose frame was written and
+    /// that misses `deadline` answers [`OpError::Deadline`] and retires nothing, so a caller
+    /// with no proven credential cannot replace the worker by giving up. The exchange holds the
+    /// frame to [`UNADMITTED_BOUND`](super::worker_exchange::UNADMITTED_BOUND) and retires the
+    /// generation if it is still unanswered then.
+    pub async fn invoke_unadmitted(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.call(op, params, deadline, Admission::Unadmitted).await
+    }
+
+    async fn call(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+        admission: Admission,
+    ) -> Result<Value, OpError> {
         if self.stop.is_set() {
             return Err(OpError::Channel);
         }
@@ -121,21 +149,28 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 perform_recovery_invoke(channel, session, &op, params).await
             })
         });
-        let reply =
-            self.client
-                .try_request(Request::Lend(sequence))
-                .map_err(|error| match error {
-                    ExchangeError::Busy => OpError::Unwritten,
-                    _ => OpError::Channel,
-                })?;
+        let request = match admission {
+            Admission::Admitted => Request::Lend(sequence),
+            Admission::Unadmitted => Request::Unadmitted(Unadmitted(sequence)),
+        };
+        let reply = self
+            .client
+            .try_request(request)
+            .map_err(|error| match error {
+                ExchangeError::Busy => OpError::Unwritten,
+                _ => OpError::Channel,
+            })?;
         let Ok(outcome) = timeout_at(deadline, reply).await else {
             if guard.0.abandon() {
                 return Err(OpError::Unwritten);
             }
-            // The frame was written and its outcome is unknown: the worker is replaced.
-            let _ = self.retire.send(Retire {
-                generation: self.generation,
-            });
+            // The frame was written and its outcome is unknown. An admitted caller's deadline
+            // replaces the worker; an unadmitted frame is left to the exchange's bound.
+            if admission == Admission::Admitted {
+                let _ = self.retire.send(Retire {
+                    generation: self.generation,
+                });
+            }
             return Err(OpError::Deadline);
         };
         match outcome {
@@ -150,6 +185,24 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             }),
             Err(_) => Err(OpError::Channel),
         }
+    }
+}
+
+/// Whether a call's caller holds a proven credential.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Admitted,
+    Unadmitted,
+}
+
+/// A lent sequence sent for a caller whose credential is not yet proven. Only
+/// [`WorkerOpClient::invoke_unadmitted`] builds one, so only it reaches the exchange's
+/// unadmitted bound.
+pub struct Unadmitted<C>(Lend<C>);
+
+impl<C> Unadmitted<C> {
+    pub(super) fn into_lend(self) -> Lend<C> {
+        self.0
     }
 }
 
@@ -230,6 +283,20 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
     ) -> Result<Value, OpError> {
         match self.current() {
             Some(client) => client.invoke(op, params, deadline).await,
+            None => Err(OpError::NotServing),
+        }
+    }
+
+    /// [`WorkerOpClient::invoke_unadmitted`] on the attached generation; with none attached,
+    /// answers [`OpError::NotServing`] without queueing anything.
+    pub async fn invoke_unadmitted(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        match self.current() {
+            Some(client) => client.invoke_unadmitted(op, params, deadline).await,
             None => Err(OpError::NotServing),
         }
     }

@@ -27,6 +27,7 @@ use crate::front_door::FrontDoorState;
 use crate::front_door::auth::authenticated_headers;
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::stop::control::StopControl;
+use crate::lifecycle::worker_exchange::UNADMITTED_BOUND;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
 
@@ -260,10 +261,17 @@ async fn managed_binding_maps_aborted_and_deadline_to_unavailable() {
         count + 5,
         "every call reached the worker"
     );
+    // Managed admission runs before the caller is proven, so its missed wait retires nothing;
+    // the exchange cuts the unanswered frame at its own bound and retires the worker then.
     assert!(
-        rig.retires.try_recv().is_ok(),
-        "a missed wait replaces the worker"
+        rig.retires.try_recv().is_err(),
+        "a missed wait alone replaces no worker"
     );
+    assert!(
+        rig.retires.recv().await.is_some(),
+        "the exchange's cut does"
+    );
+    assert_eq!(started.elapsed(), UNADMITTED_BOUND);
     let none = WorkerManagedActivation::new(detached())
         .admit(managed_request())
         .await;
