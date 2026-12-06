@@ -67,42 +67,72 @@ fn frame(owner: u32, script: &str, cwd: &Path) -> Vec<u8> {
     frame
 }
 
-/// Starts `command` with `endpoint` inherited at its own descriptor number. The test keeps its
-/// own copy of `endpoint`, so the socket's queue outlives the watchdog.
-fn spawn_with_endpoint(mut command: Command, endpoint: &UnixStream) -> Child {
-    let fd = endpoint.as_raw_fd();
+/// A spawned watchdog, or the shell that launched it, leading its own process group. Dropping
+/// it before [`Fixture::finish`] kills the whole group and reaps the leader, so an early test
+/// failure leaves neither the leader nor a watchdog the shell started.
+struct Fixture(Option<Child>);
+
+impl Fixture {
+    fn id(&self) -> u32 {
+        self.0.as_ref().map_or(0, Child::id)
+    }
+
+    /// Waits for the leader within the hang guard, killing its group if the guard passes.
+    fn finish(mut self) -> Output {
+        let mut child = self.0.take().expect("an unfinished fixture");
+        let deadline = Instant::now() + HANG_GUARD;
+        while child.try_wait().expect("poll the watchdog").is_none() {
+            if Instant::now() > deadline {
+                kill_group(&child);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output().expect("collect the watchdog")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            kill_group(&child);
+            let _ = child.wait();
+        }
+    }
+}
+
+fn kill_group(child: &Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: the leader is unreaped, so its group ID still names only this fixture's group.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+}
+
+/// Starts `command` leading its own process group, with `inherit` kept open at their
+/// descriptor numbers. The test keeps its own copies, so a socket's queue outlives the watchdog.
+fn spawn_inheriting(mut command: Command, inherit: &[RawFd]) -> Fixture {
+    let inherit = inherit.to_vec();
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     // SAFETY: the hook runs between fork and exec and only calls fcntl, which is
-    // async-signal-safe, on the descriptor the child must inherit.
+    // async-signal-safe, on the descriptors the child must inherit.
     unsafe {
-        command.pre_exec(move || clear_cloexec(fd));
+        command.pre_exec(move || inherit.iter().try_for_each(|&fd| clear_cloexec(fd)));
     }
-    command.spawn().expect("spawn the watchdog")
+    Fixture(Some(command.spawn().expect("spawn the watchdog")))
 }
 
-fn direct(endpoint: &UnixStream) -> Child {
+fn direct(endpoint: &UnixStream) -> Fixture {
     let mut command = Command::new(watchdog());
     command
         .arg("--acp-supervisor")
         .arg(endpoint.as_raw_fd().to_string());
-    spawn_with_endpoint(command, endpoint)
-}
-
-fn finish(mut child: Child) -> Output {
-    let deadline = Instant::now() + HANG_GUARD;
-    while child.try_wait().expect("poll the watchdog").is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    child.wait_with_output().expect("collect the watchdog")
+    spawn_inheriting(command, &[endpoint.as_raw_fd()])
 }
 
 #[test]
@@ -118,12 +148,12 @@ fn watchdog_checks_owner_before_reading_frame() {
         .arg(r#""$0" --acp-supervisor "$1"; exit $?"#)
         .arg(watchdog())
         .arg(endpoint.as_raw_fd().to_string());
-    let shell = spawn_with_endpoint(command, &endpoint);
+    let shell = spawn_inheriting(command, &[endpoint.as_raw_fd()]);
     let request = frame(shell.id(), "printf ran > provider-ran", scratch.path());
     foreign
         .write_all(&request)
         .expect("queue the foreign request");
-    let output = finish(shell);
+    let output = shell.finish();
 
     assert!(
         !scratch.path().join("provider-ran").exists(),
@@ -147,7 +177,7 @@ fn watchdog_rejects_oversized_frame_before_allocation() {
             .expect("send the header");
         owner.write_all(&TRAILER).expect("queue trailing bytes");
         owner.shutdown(Shutdown::Write).expect("end the request");
-        let output = finish(child);
+        let output = child.finish();
         assert_eq!(
             queued(&endpoint),
             TRAILER.len(),
@@ -170,7 +200,7 @@ fn watchdog_rejects_oversized_frame_before_allocation() {
         .expect("send the header");
     owner.write_all(&TRAILER).expect("queue body bytes");
     owner.shutdown(Shutdown::Write).expect("end the request");
-    let output = finish(child);
+    let output = child.finish();
     assert_eq!(
         queued(&endpoint),
         0,
