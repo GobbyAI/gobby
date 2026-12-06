@@ -6,18 +6,21 @@
 //! seam (activation); production stays dormant until the cut.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, Request};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use futures_util::stream;
 use gobby_core::admission::{self, AgentClaims};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{BoxFut, RouteFamily};
@@ -28,6 +31,7 @@ use gobby_daemon::admin_lifecycle::ports::{
     ManagedVerdict, PortUnavailable, SignedHeaders, VerifiedActivation,
 };
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::attach;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::RouteTable;
@@ -35,9 +39,13 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_runtime::RUNTIME_SIGNED;
 use gobby_runtime::signed::{MacFields, request_key, request_mac};
 use hmac::{Hmac, Mac as _};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
 use serde_json::{Value, json};
 use sha2::Sha256;
+use tokio::net::TcpListener;
 
 use super::super::admission_runtime_public::{home, recording_backend, signing_key};
 use super::{NONCE_PATH, activate};
@@ -51,9 +59,12 @@ type Served = Arc<Mutex<Vec<(String, Option<&'static str>, Bytes)>>>;
 const BODY_BOUND: usize = 1024 * 1024;
 
 /// A native family serving the protected-runs GET, recording its admission. It stands in for
-/// CRON's handler arm, which lands in the cut carrier.
+/// CRON's handler arm, which lands in the cut carrier. `claimed` is false for a spender that
+/// does not claim the route, as CRON's does not without its protected service, so the request
+/// is forwarded.
 struct Spender {
     served: Served,
+    claimed: bool,
 }
 
 impl RouteFamily<FrontDoorState> for Spender {
@@ -91,7 +102,7 @@ impl RouteFamily<FrontDoorState> for Spender {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        parts.method == Method::GET && parts.uri.path() == PROTECTED_RUNS
+        self.claimed && parts.method == Method::GET && parts.uri.path() == PROTECTED_RUNS
     }
 }
 
@@ -118,6 +129,23 @@ impl AgentAuthority for Live {
 /// A door over the activated runtime-signed family and the spender, both Native.
 async fn door(home: &tempfile::TempDir) -> (FrontDoor, Served) {
     let (target, _seen) = recording_backend().await;
+    let routed = routed_door(home, target, RouteBackend::Native, true).await;
+    (routed.door, routed.served)
+}
+
+/// A door over the activated runtime-signed family, Native, and the spender routed `backend`.
+struct Routed {
+    door: FrontDoor,
+    state: FrontDoorState,
+    served: Served,
+}
+
+async fn routed_door(
+    home: &tempfile::TempDir,
+    target: SocketAddr,
+    backend: RouteBackend,
+    claimed: bool,
+) -> Routed {
     activate(RouteBackend::Native).await;
     let auth = Arc::new(
         AuthState::new(
@@ -133,14 +161,69 @@ async fn door(home: &tempfile::TempDir) -> (FrontDoor, Served) {
     let served = Served::default();
     let spender: &'static Spender = Box::leak(Box::new(Spender {
         served: Arc::clone(&served),
+        claimed,
     }));
     let families: [&'static dyn RouteFamily<FrontDoorState>; 2] = [&RUNTIME_SIGNED, spender];
-    let routes = families
-        .iter()
-        .map(|family| (family.name().to_owned(), RouteBackend::Native))
-        .collect::<BTreeMap<_, _>>();
+    let routes = BTreeMap::from([
+        (families[0].name().to_owned(), RouteBackend::Native),
+        (spender.name().to_owned(), backend),
+    ]);
     let table = RouteTable::new(&families, &routes, &state);
-    (FrontDoor::new(state, table), served)
+    Routed {
+        door: FrontDoor::new(state.clone(), table),
+        state,
+        served,
+    }
+}
+
+/// What the Python stand-in received: each forwarded path, with its body, or `None` when the
+/// body stream failed before it completed.
+type Upstream = Arc<Mutex<Vec<(String, Option<Bytes>)>>>;
+
+/// Python's stand-in: it records each request it is sent and answers `"python"`.
+async fn upstream() -> (SocketAddr, Upstream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+    let addr = listener.local_addr().expect("upstream address");
+    let seen = Upstream::default();
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let record = Arc::clone(&record);
+                    async move {
+                        let path = request.uri().path().to_owned();
+                        let body = request.into_body().collect().await.ok();
+                        record
+                            .lock()
+                            .unwrap()
+                            .push((path, body.map(|body| body.to_bytes())));
+                        let mut response =
+                            Response::new(Full::new(Bytes::from_static(b"\"python\"")));
+                        *response.status_mut() = StatusCode::OK;
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// A body that yields `prefix` and then fails, as a client that goes away mid-body.
+fn failing_body(prefix: &'static [u8]) -> Body {
+    Body::new(StreamBody::new(stream::iter([
+        Ok(Frame::data(Bytes::from_static(prefix))),
+        Err(std::io::Error::other("the client went away")),
+    ])))
+}
+
+fn python() -> (u16, Value) {
+    (200, Value::String("python".into()))
 }
 
 async fn answer(door: &FrontDoor, request: Request<Body>) -> (u16, Value) {
@@ -241,6 +324,11 @@ impl Capability {
 
     /// The signed protected-runs request carrying `body`.
     fn protected_runs_carrying(&self, nonce: &str, mac: &str, body: Bytes) -> Request<Body> {
+        self.protected_runs_streaming(nonce, mac, Body::from(body))
+    }
+
+    /// The signed protected-runs request whose body is `body`.
+    fn protected_runs_streaming(&self, nonce: &str, mac: &str, body: Body) -> Request<Body> {
         Request::builder()
             .method(Method::GET)
             .uri(PROTECTED_RUNS)
@@ -248,7 +336,7 @@ impl Capability {
             .header("x-gobby-signed-payload", &self.payload)
             .header("x-gobby-signed-nonce", nonce)
             .header("x-gobby-signed-mac", mac)
-            .body(Body::from(body))
+            .body(body)
             .expect("a request")
     }
 }
@@ -416,6 +504,184 @@ async fn signed_protected_runs_reads_a_body_up_to_the_bound() {
         answer(&door, capability.protected_runs(&nonce, &empty)).await,
         (200, Value::String("spent".into())),
         "the refused read spent nothing"
+    );
+}
+
+/// gobby#23082's Medium on 7e06a6ef: the bounded read runs before the family decides whether it
+/// claims the request. A route nothing claims is forwarded, so a body over the bound reaches
+/// Python whole, as it would have without the read.
+#[tokio::test]
+async fn an_over_bound_signed_body_on_a_forwarded_route_reaches_python_whole() {
+    let home = home();
+    let (target, seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, false).await;
+    let capability = Capability::new();
+    let over = Bytes::from(vec![b'a'; BODY_BOUND + 1]);
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac_over(
+        "protected-runs",
+        &Method::GET,
+        PROTECTED_RUNS,
+        &nonce,
+        &over,
+    );
+    let request = capability.protected_runs_carrying(&nonce, &mac, over.clone());
+    assert_eq!(answer(&routed.door, request).await, python());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(PROTECTED_RUNS.to_owned(), Some(over))],
+        "Python receives the body that arrived"
+    );
+    assert_eq!(*routed.served.lock().unwrap(), vec![]);
+}
+
+/// A body that fails mid-read on a forwarded route is forwarded failing: Python never
+/// receives a complete request whose body is empty or cut short.
+#[tokio::test]
+async fn a_failed_signed_body_read_on_a_forwarded_route_is_never_forwarded_complete() {
+    let home = home();
+    let (target, seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, false).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let request = capability.protected_runs_streaming(&nonce, &mac, failing_body(b"partial"));
+    let (status, _) = answer(&routed.door, request).await;
+    assert_ne!(status, 200, "the failed body is not answered as a success");
+    let completed: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body.is_some())
+        .cloned()
+        .collect();
+    assert_eq!(completed, vec![], "no complete request reaches Python");
+    assert_eq!(*routed.served.lock().unwrap(), vec![]);
+}
+
+/// A Compare route keeps Python's answer: the body over the bound reaches Python whole.
+#[tokio::test]
+async fn an_over_bound_signed_body_on_a_compare_route_reaches_python_whole() {
+    let home = home();
+    let (target, seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Compare, true).await;
+    let capability = Capability::new();
+    let over = Bytes::from(vec![b'a'; BODY_BOUND + 1]);
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac_over(
+        "protected-runs",
+        &Method::GET,
+        PROTECTED_RUNS,
+        &nonce,
+        &over,
+    );
+    let request = capability.protected_runs_carrying(&nonce, &mac, over.clone());
+    assert_eq!(answer(&routed.door, request).await, python());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(PROTECTED_RUNS.to_owned(), Some(over))],
+        "Python receives the body that arrived"
+    );
+}
+
+/// Compare collects the body before either leg; a body that fails mid-read keeps Compare's
+/// own 400, and Python is never called.
+#[tokio::test]
+async fn a_failed_signed_body_read_on_a_compare_route_answers_400_without_python() {
+    let home = home();
+    let (target, seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Compare, true).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let request = capability.protected_runs_streaming(&nonce, &mac, failing_body(b"partial"));
+    let (status, _) = answer(&routed.door, request).await;
+    assert_eq!(status, 400);
+    assert_eq!(*seen.lock().unwrap(), vec![], "Python is never called");
+}
+
+/// The claimed Native spender refuses a body that fails mid-read, before the family and before
+/// the proof, so its nonce is unspent.
+#[tokio::test]
+async fn a_failed_signed_body_read_on_the_native_spender_is_refused_with_the_nonce_unspent() {
+    let home = home();
+    let (door, served) = door(&home).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let request = capability.protected_runs_streaming(&nonce, &mac, failing_body(b"partial"));
+    assert_eq!(answer(&door, request).await, rejected());
+    assert_eq!(
+        *served.lock().unwrap(),
+        vec![],
+        "the family is never reached"
+    );
+    assert_eq!(
+        answer(&door, capability.protected_runs(&nonce, &mac)).await,
+        (200, Value::String("spent".into())),
+        "the refused read spent nothing"
+    );
+}
+
+/// A refused read leaves the request as it arrived: every frame read, the unread remainder and
+/// its trailers, or the frames read and then the original error.
+#[tokio::test]
+async fn a_refused_signed_body_read_leaves_the_request_body_as_it_arrived() {
+    let home = home();
+    let (target, _seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, false).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let refused = Some(admission::Refusal::new(
+        StatusCode::UNAUTHORIZED,
+        Some("signed_request_rejected"),
+    ));
+
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-trailer", HeaderValue::from_static("kept"));
+    let frames = vec![
+        Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![b'a'; BODY_BOUND]))),
+        Ok(Frame::data(Bytes::from_static(b"bc"))),
+        Ok(Frame::trailers(trailers.clone())),
+    ];
+    let mut request = capability.protected_runs_streaming(
+        &nonce,
+        &mac,
+        Body::new(StreamBody::new(stream::iter(frames))),
+    );
+    assert_eq!(attach(&routed.state, &mut request).await, refused);
+    let collected = request.into_body().collect().await.expect("the body");
+    assert_eq!(
+        collected.trailers(),
+        Some(&trailers),
+        "the trailers are kept"
+    );
+    let mut whole = vec![b'a'; BODY_BOUND];
+    whole.extend_from_slice(b"bc");
+    assert_eq!(
+        collected.to_bytes(),
+        Bytes::from(whole),
+        "every byte is kept"
+    );
+
+    let mut request = capability.protected_runs_streaming(&nonce, &mac, failing_body(b"partial"));
+    assert_eq!(attach(&routed.state, &mut request).await, refused);
+    let mut body = request.into_body();
+    let first = body
+        .frame()
+        .await
+        .expect("a frame")
+        .expect("the read prefix");
+    assert_eq!(first.into_data().ok(), Some(Bytes::from_static(b"partial")));
+    let error = body
+        .frame()
+        .await
+        .expect("the error")
+        .expect_err("the original error");
+    assert!(
+        error.to_string().contains("the client went away"),
+        "{error}"
     );
 }
 
