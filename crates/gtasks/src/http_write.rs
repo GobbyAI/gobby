@@ -287,10 +287,12 @@ pub(super) async fn create_comment(
                 }
                 other => route_internal(other),
             })?;
-        zulu_comment(&mut row);
+        // The frame keeps `isoformat()` timestamps (`json_dumps`); only the HTTP body is
+        // FastAPI-encoded with `Z`.
         if let Some(publisher) = &handles.publisher {
             publish_comment_added(publisher.as_ref(), &task, &row);
         }
+        zulu_comment(&mut row);
         Ok(row)
     };
     answer(write.await)

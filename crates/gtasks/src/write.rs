@@ -1,5 +1,5 @@
-//! Native task writes: create, update, delete, the dependency graph and task
-//! annotations.
+//! Native task writes: create, update, delete, the dependency graph, comments and
+//! task annotations.
 //!
 //! Every entry point runs inside the shared fenced transaction
 //! (`Pool::transaction`), so a write under a revoked lease refuses before any
