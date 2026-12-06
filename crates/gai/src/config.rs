@@ -1,12 +1,20 @@
 //! The AI configuration snapshot read from the active configuration state, and the secret
 //! source that resolves its credentials.
 
+mod snapshot;
+
+use std::collections::BTreeMap;
 use std::fmt;
 
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_runtime::config::ActiveState;
+use gobby_runtime::config::{ActiveState, active_state};
+use gobby_runtime::json::Json;
 use gobby_runtime::secrets::{SecretError, SecretStore};
+
+use snapshot::{Reference, field, text, unsigned};
+
+const EMBEDDING_API_KEY: &str = "ai.embeddings.api_key";
 
 /// Where the AI family reads sealed and named secrets.
 pub trait SecretSource: Send + Sync {
@@ -113,39 +121,108 @@ pub enum BindingError {
     Unresolved { key: String },
 }
 
-/// The AI configuration of one active-state revision.
-#[derive(Debug)]
+/// The AI configuration of one active-state revision: the validated `ai` and `voice` trees,
+/// and every secret reference with the sealed binding of that same revision.
 pub struct AiConfigSnapshot {
     revision: i64,
+    deployment_token: String,
+    tree: Json,
+    references: BTreeMap<String, Reference>,
+    literals: BTreeMap<String, String>,
+}
+
+/// Prints the revision only: the tree and the bindings can carry credentials.
+impl fmt::Debug for AiConfigSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiConfigSnapshot")
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AiConfigSnapshot {
-    pub fn from_active(_active: ActiveState, _deployment_token: &str) -> Result<Self, ConfigError> {
-        Err(ConfigError::Unavailable)
+    pub fn from_active(active: ActiveState, deployment_token: &str) -> Result<Self, ConfigError> {
+        let revision = active.revision;
+        let parts = snapshot::parts(active)?;
+        Ok(Self {
+            revision,
+            deployment_token: deployment_token.to_owned(),
+            tree: parts.tree,
+            references: parts.references,
+            literals: parts.literals,
+        })
     }
 
     /// Reads the active state once and builds the snapshot from it.
-    pub async fn capture(
-        _pool: &Pool,
-        _deployment_token: &str,
-    ) -> Result<Option<Self>, ConfigError> {
-        Ok(None)
+    pub async fn capture(pool: &Pool, deployment_token: &str) -> Result<Option<Self>, ConfigError> {
+        match active_state(pool, deployment_token).await {
+            Ok(Some(active)) => Self::from_active(active, deployment_token).map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(ConfigError::Database(error)),
+        }
     }
 
+    /// The embedding endpoint, its key opened from this revision's sealed binding.
     pub async fn embedding_binding(
         &self,
-        _secrets: &dyn SecretSource,
+        secrets: &dyn SecretSource,
     ) -> Result<EmbeddingBinding, BindingError> {
-        Err(BindingError::Unavailable)
+        let embeddings = field(&self.tree, "embeddings");
+        let (Some(model), Some(dim)) = (
+            text(field(embeddings, "model")),
+            unsigned(field(embeddings, "dim")),
+        ) else {
+            return Err(BindingError::Unavailable);
+        };
+        Ok(EmbeddingBinding {
+            model: model.to_owned(),
+            api_base: text(field(embeddings, "api_base")).map(str::to_owned),
+            api_key: self.secret_value(EMBEDDING_API_KEY, secrets).await?,
+            dim,
+            query_prefix: text(field(embeddings, "query_prefix")).map(str::to_owned),
+        })
+    }
+
+    /// A secret-reference key's value: a literal as stored, a reference opened from its own
+    /// sealed binding with the binding's AAD. A reference never falls back to a named secret.
+    async fn secret_value(
+        &self,
+        key: &str,
+        secrets: &dyn SecretSource,
+    ) -> Result<Option<String>, BindingError> {
+        if let Some(literal) = self.literals.get(key) {
+            return Ok(Some(literal.clone()));
+        }
+        let Some(reference) = self.references.get(key) else {
+            return Ok(None);
+        };
+        let unresolved = || BindingError::Unresolved {
+            key: key.to_owned(),
+        };
+        let binding = reference
+            .binding
+            .as_ref()
+            .filter(|binding| binding.reference == reference.reference)
+            .ok_or_else(unresolved)?;
+        let sealed = binding.sealed.as_deref().ok_or_else(unresolved)?;
+        let aad = format!(
+            "config-binding:{}:{key}:{}",
+            self.deployment_token, binding.fingerprint
+        );
+        let plaintext = secrets
+            .open_sealed(sealed, aad.as_bytes())
+            .await
+            .map_err(|_| unresolved())?;
+        String::from_utf8(plaintext)
+            .map(Some)
+            .map_err(|_| unresolved())
     }
 
     pub fn revision(&self) -> i64 {
         self.revision
     }
 
-    pub fn decision_route(&self, _kind: DecisionKind) -> DecisionRoute {
-        DecisionRoute::Unavailable {
-            reason: String::new(),
-        }
+    pub fn decision_route(&self, kind: DecisionKind) -> DecisionRoute {
+        snapshot::decision_route(field(field(&self.tree, "ai"), "decisions"), kind)
     }
 }
