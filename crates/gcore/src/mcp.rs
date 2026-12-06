@@ -41,15 +41,20 @@ pub enum ToolCaller {
     /// A session's own bearer, the token kind `session`. `session_id` is the session its
     /// verified claims name, which can differ from [`ToolContext::session_id`], the session
     /// the call is dispatched for. `user_id` is the owner of the machine the claims name; no
-    /// user means that owner is unknown, which grants no ownership.
+    /// user means that owner is unknown, which grants no ownership. `project_id` is the
+    /// project the claims name, which can differ from [`ToolContext::project_id`].
     Session {
         session_id: String,
         user_id: Option<String>,
+        project_id: String,
     },
-    /// An agent bearer of any other token kind, with the same two facts as `Session`.
+    /// An agent bearer of any other token kind, with the same facts as `Session` and the
+    /// agent run its claims name. A managed token that names only its execution has no run.
     Agent {
         session_id: String,
         user_id: Option<String>,
+        project_id: String,
+        agent_run_id: Option<String>,
     },
     /// Execution the daemon owns, with the caller scope of the request that launched it.
     DaemonOwned { launcher: LauncherScope },

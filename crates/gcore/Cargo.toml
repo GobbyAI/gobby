@@ -30,6 +30,8 @@ ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "req
 route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
 # The loopback break-glass credential: OS-random bytes, base64url-encoded.
 break-glass = ["dep:rand", "dep:base64"]
+# The hook replay journal and its per-machine STOP epochs.
+hook-ledger = ["dep:time", "dep:tokio"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
@@ -58,6 +60,7 @@ deadpool-postgres = { version = "0.14.2", optional = true, features = ["rt_tokio
 tokio = { version = "1", optional = true, features = ["macros", "rt", "sync", "time"] }
 # Spools `daemon_git` stream output to anonymous files, as Python's TemporaryFile does.
 tempfile = { version = "3", optional = true }
+time = { version = "0.3", optional = true, features = ["formatting", "parsing"] }
 # Non-optional + vendored on purpose: `fernet` (always-compiled, used by
 # `secrets`) pulls `openssl`/`openssl-sys` into *every* dependency graph,
 # including graphs that omit the `postgres` feature (ghook's whole graph,
@@ -85,6 +88,7 @@ urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
 
 # The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
+# The hook ledger's: LockFileEx and process start times.
 # The ACP client's Windows leg: owner-only pipe and staging ACLs, the job-object watchdog.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
