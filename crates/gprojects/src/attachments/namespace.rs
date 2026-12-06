@@ -14,8 +14,11 @@ pub enum AttachmentNamespace {
 
 impl AttachmentNamespace {
     /// Returns the canonical content path once the hub attachment namespace is active.
-    pub fn canonical_content_path(self, _id: Uuid) -> Option<String> {
-        None
+    pub fn canonical_content_path(self, id: Uuid) -> Option<String> {
+        match self {
+            Self::Legacy => None,
+            Self::Canonical => Some(format!("/api/hub/chat/attachments/{id}/content")),
+        }
     }
 }
 
