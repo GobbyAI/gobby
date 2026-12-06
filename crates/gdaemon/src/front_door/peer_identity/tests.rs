@@ -680,13 +680,14 @@ async fn the_socket_observation_runs_once_even_when_its_first_reader_is_cancelle
 // The owner scan, one arm per test, each beside a positive control (coordinator ruling
 // d8045776). This daemon runs as 501. Pid 77 runs as 501, pid 900 as root (a set-user-id
 // `login` whose real user is 501 included), and every other pid's user is unknown.
-const OWN_UID: u32 = 501;
+/// This daemon's effective user.
+const OWN_EUID: u32 = 501;
 const HOLDER: (u32, Holding) = (4242, Holding::Holds);
 const SECOND_HOLDER: (u32, Holding) = (4243, Holding::Holds);
 
 fn effective_uid(pid: u32) -> Option<u32> {
     match pid {
-        77 => Some(OWN_UID),
+        77 => Some(OWN_EUID),
         900 => Some(0),
         _ => None,
     }
@@ -694,7 +695,7 @@ fn effective_uid(pid: u32) -> Option<u32> {
 
 /// The peer fact the resolver proves when both socket reads see this scan.
 fn scan_fact(scan: &[(u32, Holding)]) -> Option<VerifiedSocketPeer> {
-    let owners = complete_owners(scan.iter().copied(), OWN_UID, effective_uid);
+    let owners = complete_owners(scan.iter().copied(), OWN_EUID, effective_uid);
     owners_fact(&[owners.as_deref(), owners.as_deref()])
 }
 
@@ -739,6 +740,12 @@ fn a_listing_that_fills_its_buffer_proves_nothing() {
     );
     assert_eq!(whole_listing(65, 64), None);
     assert_eq!(whole_listing(63, 64), Some(63));
+    // A cut listing proves nothing whoever runs the process: unlike a refused read, it
+    // is not passed over for another user.
+    assert_eq!(scan_fact(&[HOLDER, (900, Holding::Incomplete)]), None);
+    assert_eq!(scan_fact(&[HOLDER, (77, Holding::Incomplete)]), None);
+    assert_eq!(scan_fact(&[HOLDER, (78, Holding::Incomplete)]), None);
+    assert!(scan_fact(&[HOLDER, (900, Holding::Unread)]).is_some());
 }
 
 #[test]

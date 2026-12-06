@@ -50,23 +50,27 @@ enum Holding {
     Holds,
     /// It holds no such socket, or it exited or closed the descriptor during the scan.
     Clear,
-    /// A read the OS refused or failed: the process may hold the socket.
+    /// A read the OS refused for want of permission: the process may hold the socket.
     Unread,
+    /// Any other failed read, including a listing that filled its buffer and may have been
+    /// cut short. Unlike a refusal, it proves nothing whoever runs the process.
+    Incomplete,
 }
 
 /// The pids holding the socket, or `None` when a process that might hold it went unread.
 /// An unread process is passed over only when `effective_uid` reports an effective user
-/// other than `own`: without privilege the OS hides those processes' descriptors from
-/// this daemon, as it hides them from Python, so they are outside every observation
-/// either can make. An unread process running as this daemon's user, or whose user is
-/// unknown, leaves ownership unproven.
+/// other than `own_euid`, the daemon's effective user: without privilege the OS hides
+/// those processes' descriptors from this daemon, as it hides them from Python, so they
+/// are outside every observation either can make. An unread process running as this
+/// daemon's effective user, or whose user is unknown, leaves ownership unproven, and so
+/// does an incomplete read (any failure but a refusal), whoever runs the process.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     allow(dead_code, reason = "only the platform readers scan processes")
 )]
 fn complete_owners(
     scan: impl IntoIterator<Item = (u32, Holding)>,
-    own: u32,
+    own_euid: u32,
     effective_uid: impl Fn(u32) -> Option<u32>,
 ) -> Option<Vec<u32>> {
     let mut owners = Vec::new();
@@ -74,8 +78,8 @@ fn complete_owners(
         match holding {
             Holding::Holds => owners.push(pid),
             Holding::Clear => {}
-            Holding::Unread if effective_uid(pid).is_some_and(|uid| uid != own) => {}
-            Holding::Unread => return None,
+            Holding::Unread if effective_uid(pid).is_some_and(|uid| uid != own_euid) => {}
+            Holding::Unread | Holding::Incomplete => return None,
         }
     }
     Some(owners)

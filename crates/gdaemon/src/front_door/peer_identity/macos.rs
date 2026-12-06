@@ -40,8 +40,11 @@ enum Listing {
     Sockets(Vec<c_int>),
     /// The process exited, so it holds nothing.
     Gone,
-    /// The OS refused or failed the listing.
-    Unread,
+    /// The OS refused the listing for want of permission.
+    Refused,
+    /// Any other failure, including a listing that filled its buffer and may have been cut
+    /// short.
+    Failed,
 }
 
 /// Every pid holding the tuple's client socket, or `None` when the evidence is incomplete
@@ -50,7 +53,14 @@ pub(super) fn socket_owners(tuple: AcceptedTuple) -> Option<Vec<u32>> {
     let scan = all_pids()?
         .into_iter()
         .map(|pid| (pid as u32, holding(pid, tuple)));
-    complete_owners(scan, own_uid(), effective_uid)
+    complete_owners(scan, own_euid(), effective_uid)
+}
+
+/// This daemon's effective user, which decides whose unread processes the scan may pass
+/// over (the shared-host claimant compares real users through `own_uid`).
+fn own_euid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// The process's effective user, from the short BSD info, which the OS answers for every
@@ -76,18 +86,20 @@ fn effective_uid(pid: u32) -> Option<u32> {
 }
 
 /// What `pid`'s descriptors show about the tuple. A process that exited or a descriptor
-/// it closed holds nothing; a refused or failed read is unread.
+/// it closed holds nothing; a listing refused for want of permission is unread; any other
+/// failed read, a socket read of a listed process included, leaves the scan incomplete.
 fn holding(pid: c_int, tuple: AcceptedTuple) -> Holding {
     let fds = match socket_fds(pid) {
         Listing::Sockets(fds) => fds,
         Listing::Gone => return Holding::Clear,
-        Listing::Unread => return Holding::Unread,
+        Listing::Refused => return Holding::Unread,
+        Listing::Failed => return Holding::Incomplete,
     };
     let mut holds = false;
     for fd in fds {
         match socket_endpoints(pid, fd) {
             Some(endpoints) => holds |= endpoints == Some(tuple),
-            None => return Holding::Unread,
+            None => return Holding::Incomplete,
         }
     }
     if holds {
@@ -105,6 +117,21 @@ fn vanished() -> bool {
         // ENOTSOCK: the descriptor was closed and its number reused for another file.
         Some(libc::ESRCH | libc::EBADF | libc::ENOTSOCK)
     )
+}
+
+/// Whether the last libproc call failed for want of permission.
+fn refused() -> bool {
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM | libc::EACCES)
+    )
+}
+
+/// Clears errno before a libproc call, so a failure that sets none is not read as an
+/// earlier call's error.
+fn clear_errno() {
+    // SAFETY: __error returns this thread's errno location, valid for the thread's life.
+    unsafe { *libc::__error() = 0 }
 }
 
 pub(super) fn start(pid: u32) -> Option<ProcessStart> {
@@ -149,19 +176,22 @@ fn all_pids() -> Option<Vec<c_int>> {
 }
 
 fn socket_fds(pid: c_int) -> Listing {
-    let unread = || {
+    let failure = || {
         if vanished() {
             Listing::Gone
+        } else if refused() {
+            Listing::Refused
         } else {
-            Listing::Unread
+            Listing::Failed
         }
     };
     let entry = size_of::<libc::proc_fdinfo>();
+    clear_errno();
     // SAFETY: a null buffer asks only for the size the listing needs.
     let needed =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     let Some(room) = usize::try_from(needed).ok().filter(|room| *room > 0) else {
-        return unread();
+        return failure();
     };
     let room = room / entry + 16;
     let mut listing = vec![
@@ -172,8 +202,9 @@ fn socket_fds(pid: c_int) -> Listing {
         room
     ];
     let Ok(bytes) = c_int::try_from(room * entry) else {
-        return Listing::Unread;
+        return Listing::Failed;
     };
+    clear_errno();
     // SAFETY: proc_pidinfo writes at most `bytes` bytes into `listing`, which holds that many.
     let written = unsafe {
         libc::proc_pidinfo(
@@ -185,10 +216,11 @@ fn socket_fds(pid: c_int) -> Listing {
         )
     };
     let Some(written) = usize::try_from(written).ok().filter(|written| *written > 0) else {
-        return unread();
+        return failure();
     };
+    // The call wrote something, so a listing that is not whole filled its buffer.
     let Some(listed) = whole_listing((written / entry) as isize, room) else {
-        return Listing::Unread;
+        return Listing::Failed;
     };
     listing.truncate(listed);
     Listing::Sockets(
@@ -206,6 +238,7 @@ fn socket_fds(pid: c_int) -> Listing {
 fn socket_endpoints(pid: c_int, fd: c_int) -> Option<Option<AcceptedTuple>> {
     let mut reply = [0u64; SOCKET_FDINFO_SIZE / 8];
     let size = SOCKET_FDINFO_SIZE as c_int;
+    clear_errno();
     // SAFETY: proc_pidfdinfo writes at most `size` bytes into `reply`, which holds that many.
     let written = unsafe {
         libc::proc_pidfdinfo(

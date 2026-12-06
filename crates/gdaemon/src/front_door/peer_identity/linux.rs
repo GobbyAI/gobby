@@ -45,25 +45,39 @@ pub(super) fn socket_owners(tuple: AcceptedTuple) -> Option<Vec<u32>> {
             continue;
         };
         let base = entry.path();
-        // A process that exited holds nothing; a refused or failed read is unread.
         let holding = match std::fs::read_link(base.join("ns/net")) {
             Ok(namespace) if namespace != own_namespace => Holding::Clear,
-            Ok(_) => match holds_inode(&base, &inodes) {
-                Some(true) => Holding::Holds,
-                Some(false) => Holding::Clear,
-                None => Holding::Unread,
-            },
-            Err(error) if gone(&error) => Holding::Clear,
-            Err(_) => Holding::Unread,
+            Ok(_) => holds_inode(&base, &inodes),
+            Err(error) => failed_read(&error),
         };
         scan.push((pid, holding));
     }
-    complete_owners(scan, own_uid(), effective_uid)
+    complete_owners(scan, own_euid(), effective_uid)
+}
+
+/// This daemon's effective user, which decides whose unread processes the scan may pass
+/// over (the shared-host claimant compares real users through `own_uid`).
+fn own_euid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 /// Whether a /proc read failed because the process or descriptor is gone.
 fn gone(error: &std::io::Error) -> bool {
     error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// What a failed `/proc` read shows: a process or descriptor that no longer exists holds
+/// nothing, a read refused for want of permission is unread, and any other failure leaves
+/// the scan incomplete.
+fn failed_read(error: &std::io::Error) -> Holding {
+    if gone(error) {
+        Holding::Clear
+    } else if error.kind() == ErrorKind::PermissionDenied {
+        Holding::Unread
+    } else {
+        Holding::Incomplete
+    }
 }
 
 /// The process's effective user: the second field of the `Uid:` line.
@@ -110,19 +124,23 @@ fn parse_endpoint(text: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-/// Whether the process at `base` holds one of `inodes`, or `None` when a read failed for a
-/// reason other than the process or the descriptor having gone.
-fn holds_inode(base: &Path, inodes: &[u64]) -> Option<bool> {
+/// Whether the process at `base` holds one of `inodes`; a failed read is classified by
+/// `failed_read`, and a descriptor closed during the scan is skipped.
+fn holds_inode(base: &Path, inodes: &[u64]) -> Holding {
     let entries = match std::fs::read_dir(base.join("fd")) {
         Ok(entries) => entries,
-        Err(error) if gone(&error) => return Some(false),
-        Err(_) => return None,
+        Err(error) => return failed_read(&error),
     };
     for entry in entries {
-        let target = match std::fs::read_link(entry.ok()?.path()) {
+        let target = match entry.and_then(|entry| std::fs::read_link(entry.path())) {
             Ok(target) => target,
-            Err(error) if gone(&error) => continue,
-            Err(_) => return None,
+            Err(error) => match failed_read(&error) {
+                // The descriptor was closed during the scan.
+                Holding::Clear => continue,
+                outcome @ (Holding::Holds | Holding::Unread | Holding::Incomplete) => {
+                    return outcome;
+                }
+            },
         };
         let inode = target.to_str().and_then(|text| {
             text.strip_prefix("socket:[")?
@@ -131,10 +149,10 @@ fn holds_inode(base: &Path, inodes: &[u64]) -> Option<bool> {
                 .ok()
         });
         if inode.is_some_and(|inode| inodes.contains(&inode)) {
-            return Some(true);
+            return Holding::Holds;
         }
     }
-    Some(false)
+    Holding::Clear
 }
 
 pub(super) fn start(pid: u32) -> Option<ProcessStart> {
