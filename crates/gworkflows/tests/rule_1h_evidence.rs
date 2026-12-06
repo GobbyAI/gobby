@@ -490,9 +490,38 @@ fn assert_snapshot_validity() {
             Ok(Value::Null),
         );
     }
-    let mut invalid = checkpoint;
-    invalid["tail_len"] = json!(65_537);
-    check(EvidenceCase::SnapshotSuffix, invalid, [], Ok(Value::Null));
+    let mut past_watermark = checkpoint;
+    past_watermark["tail_len"] = json!(6);
+    check(
+        EvidenceCase::SnapshotSuffix,
+        past_watermark,
+        [],
+        Ok(Value::Null),
+    );
+
+    let watermark = 65_537;
+    let tail = "x".repeat(65_536);
+    let mut at_cap = json!({
+        "session": SESSION, "transcript": TRANSCRIPT,
+        "watermark": watermark, "tail_len": tail.len(),
+        "tail_sha256": "1f8745f0d2d1387ec1af2211a3cf417b2e9e885e853472649c1d979d0e9370e3"
+    });
+    check(
+        EvidenceCase::SnapshotSuffix,
+        at_cap.clone(),
+        [(
+            Invocation::ReadSuffix(json!({
+                "session": SESSION, "transcript": TRANSCRIPT,
+                "tail_start": 1, "tail_len": tail.len(), "suffix_start": watermark
+            })),
+            Ok(json!({"file_bytes": watermark, "tail": tail, "suffix": ""})),
+        )],
+        Ok(json!({"watermark": watermark, "lines": [], "has_partial_tail": false, "tail": tail})),
+    );
+    at_cap["tail_len"] = json!(watermark);
+    at_cap["tail_sha256"] =
+        json!("1abe08ebecf1c18cab71f6fe28aaddf20268f85bad78bb9a72f88ca47c874662");
+    check(EvidenceCase::SnapshotSuffix, at_cap, [], Ok(Value::Null));
 }
 
 #[test]
@@ -589,11 +618,6 @@ fn open_tool_errors_match_python() {
             Some(false)
         ))
     );
-    assert!(result.is_ok_and(|value| {
-        value["public_diagnostics"]
-            .as_str()
-            .is_some_and(|text| !text.contains(SENTINEL))
-    }));
     assert!(reads.is_empty());
     check(
         EvidenceCase::OpenToolError,
@@ -615,6 +639,44 @@ fn open_tool_errors_match_python() {
             [],
             Ok(json!({"wrapper_echo": true, "recorded": false, "public_diagnostics": ""})),
         );
+    }
+}
+
+#[test]
+fn public_tool_error_omits_raw_credential_text() {
+    const SENTINEL: &str = "SYNTHETIC_CREDENTIAL_DO_NOT_RENDER_3C81";
+    const CALLER_TASK_ID: &str = "synthetic-caller-task-781";
+    let fixed = json!({
+        "message": "unknown tool failure", "reason": "tool_failure", "class": "tool_error"
+    });
+    for (tool_result, expected) in [
+        (
+            json!({"error": {"message": format!("credential={SENTINEL}")}}),
+            fixed.clone(),
+        ),
+        (
+            json!({"task_id": CALLER_TASK_ID}),
+            json!({
+                "message": fixed["message"], "reason": fixed["reason"], "class": fixed["class"],
+                "task_id": CALLER_TASK_ID
+            }),
+        ),
+    ] {
+        let event = json!({
+            "tool_name": "SyntheticTool", "tool_input": {},
+            "tool_result": tool_result, "is_failure": true
+        });
+        let mut reads = Vec::new();
+        let result = run(EvidenceCase::OpenToolError, event, &mut |call| {
+            reads.push(call);
+            Err(Failure::ReadUnavailable)
+        });
+        assert_eq!(
+            result.as_ref().map(|value| &value["public_diagnostics"]),
+            Ok(&expected)
+        );
+        assert!(!result.is_ok_and(|value| value.to_string().contains(SENTINEL)));
+        assert!(reads.is_empty());
     }
 }
 
