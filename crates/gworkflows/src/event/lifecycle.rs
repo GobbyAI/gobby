@@ -2,6 +2,9 @@ use std::fmt;
 
 use gobby_core::json::Json;
 
+/// Populate common provider correlation fields from normalized event data.
+pub fn correlate_hook_lifecycle(_event: &mut super::HookEvent) {}
+
 /// The normalized reason for a turn ending, when known.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TurnDisposition {
