@@ -872,6 +872,80 @@ async fn a_signed_body_read_cut_at_the_deadline_leaves_the_request_body_as_it_ar
     );
 }
 
+/// gobby#23082 on d1741f553: the deadline is checked before each frame, so a frame that is
+/// ready only at the deadline, and the frames ready after it, are never read, even when they
+/// complete a body the MAC binds.
+#[tokio::test(start_paused = true)]
+async fn a_signed_body_frame_ready_at_the_deadline_is_refused() {
+    let home = home();
+    let (door, served) = door(&home).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&door).await;
+    let body = Bytes::from_static(b"ab");
+    let mac = capability.mac_over(
+        "protected-runs",
+        &Method::GET,
+        PROTECTED_RUNS,
+        &nonce,
+        &body,
+    );
+    let frames = stream::once(async {
+        tokio::time::sleep(PRE_PROOF_DEADLINE).await;
+        Ok::<_, Infallible>(Bytes::from_static(b"a"))
+    })
+    .chain(stream::iter([Ok(Bytes::from_static(b"b"))]));
+    let request = capability.protected_runs_streaming(&nonce, &mac, Body::from_stream(frames));
+    let (refused, elapsed) = answer_timed(&door, declaring(request, body.len())).await;
+    assert_eq!(elapsed, PRE_PROOF_DEADLINE);
+    assert_eq!(refused, rejected());
+    assert_eq!(
+        *served.lock().unwrap(),
+        vec![],
+        "the family is never reached"
+    );
+    assert_eq!(
+        answer(
+            &door,
+            capability.protected_runs_carrying(&nonce, &mac, body)
+        )
+        .await,
+        (200, Value::String("spent".into())),
+        "the refused read spent nothing"
+    );
+}
+
+/// gobby#23082 on d1741f553: a read the deadline cuts on a route nothing claims is forwarded,
+/// and Python receives every byte the client sent. Real time, since the forward crosses a
+/// loopback socket.
+#[tokio::test]
+async fn a_signed_body_read_cut_at_the_deadline_on_a_forwarded_route_reaches_python_whole() {
+    let home = home();
+    let (target, seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, false).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let frames = stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"read"))]).chain(
+        stream::once(async {
+            tokio::time::sleep(PRE_PROOF_DEADLINE + Duration::from_millis(500)).await;
+            Ok(Bytes::from_static(b"-unread"))
+        }),
+    );
+    let request = capability.protected_runs_streaming(&nonce, &mac, Body::from_stream(frames));
+    let (answered, elapsed) = answer_timed(&routed.door, declaring(request, 11)).await;
+    assert!(elapsed >= PRE_PROOF_DEADLINE, "{elapsed:?}");
+    assert_eq!(answered, python());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(
+            PROTECTED_RUNS.to_owned(),
+            Some(Bytes::from_static(b"read-unread"))
+        )],
+        "Python receives the body that arrived"
+    );
+    assert_eq!(*routed.served.lock().unwrap(), vec![]);
+}
+
 /// The worker binding, which a signed restart never reaches while the store is owned here.
 #[derive(Default)]
 struct Worker {
