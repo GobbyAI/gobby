@@ -5,6 +5,7 @@ pub(super) type Handler = fn(&Value) -> Value;
 fn handler(entry: &str) -> Option<Handler> {
     super::patterns::HANDLERS
         .iter()
+        .chain(super::python_source::HANDLERS)
         .find_map(|&(name, run)| (entry == name).then_some(run))
 }
 
