@@ -237,6 +237,53 @@ fn tree_removal_restores_before_any_destruction() -> TestResult {
     Ok(())
 }
 
+/// A descendant replaced through access held from before the capture is never removed: the
+/// replacement stays and the untouched tree is restored to its name.
+#[test]
+fn a_replaced_descendant_is_kept_and_the_tree_restored() -> TestResult {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let mut home = FilesHome::hold(&root)?;
+    fs::create_dir(root.join("doomed"))?;
+    fs::write(root.join("doomed/only"), b"original")?;
+    let expected = home.dir_identity(&rel("doomed"))?;
+    let capture = capture_dir(&root);
+    let aside = base.join("aside");
+    let mut fired = false;
+    home.set_hook(Box::new(move |at| {
+        if at == Point::TreeRemove && !fired {
+            fired = true;
+            let captured = fs::read_dir(&capture)
+                .expect("list the capture")
+                .next()
+                .expect("the captured tree")
+                .expect("a capture entry")
+                .path();
+            fs::rename(captured.join("only"), &aside).expect("move the descendant aside");
+            fs::write(captured.join("only"), b"replacement").expect("write the replacement");
+        }
+        Action::Proceed
+    }));
+
+    let outcome = home.remove_tree_if(&rel("doomed"), expected);
+    assert!(
+        matches!(
+            outcome,
+            Err(FilesHomeError::AfterCapture {
+                step: CaptureStep::TreeRemove,
+                parked: None,
+                restored: true,
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(identity_of(&root.join("doomed")), expected);
+    assert_eq!(fs::read(root.join("doomed/only"))?, b"replacement");
+    assert_eq!(fs::read(base.join("aside"))?, b"original");
+    assert_eq!(fs::read_dir(capture_dir(&root))?.count(), 0);
+    Ok(())
+}
+
 /// A captured tree that is not the expected one is never traversed: when a competitor takes
 /// its name before the restore, it stays parked and the competitor is kept.
 #[test]
