@@ -1,3 +1,5 @@
+#[path = "rule_n2_support/cwd.rs"]
+mod cwd;
 #[path = "rule_n2_support/interpreters.rs"]
 mod interpreters;
 #[path = "rule_n2_support/patterns.rs"]
