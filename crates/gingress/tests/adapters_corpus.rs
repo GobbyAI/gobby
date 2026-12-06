@@ -182,3 +182,6 @@ fn adapter_loader_keeps_every_row() {
         }),
     );
 }
+
+#[path = "adapters_corpus/git.rs"]
+mod git;

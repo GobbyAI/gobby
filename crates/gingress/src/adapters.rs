@@ -310,3 +310,5 @@ pub fn copy_platform_session_metadata(native: &Value, metadata: &mut Map<String,
         metadata.insert(FIELD.to_owned(), Value::String(session_id.to_owned()));
     }
 }
+
+pub mod git;
