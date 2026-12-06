@@ -2815,6 +2815,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-skills"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "gobby-core",
+ "gobby-test-support",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+ "yaml_serde",
+]
+
+[[package]]
 name = "gobby-templates"
 version = "0.5.0"
 dependencies = [
