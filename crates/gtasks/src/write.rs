@@ -13,6 +13,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
 pub mod annotations;
+pub mod comments;
 pub mod create;
 pub mod crud;
 pub mod dependencies;

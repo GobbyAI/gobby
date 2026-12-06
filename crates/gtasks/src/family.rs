@@ -12,8 +12,8 @@ use axum::Router;
 use axum::http::Method;
 use axum::http::request::Parts;
 use gobby_core::admission::{BrowserScope, ObjectScope};
-use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
@@ -21,9 +21,11 @@ use crate::http;
 
 const PREFIX: &str = "/api/tasks";
 
-/// The Tasks family and the serve pool its start hook takes from the context.
+/// The Tasks family and the serve pool and frame publisher its start hook takes from the
+/// context.
 pub struct TasksFamily {
     pool: Mutex<Option<Arc<Pool>>>,
+    publisher: Mutex<Option<Arc<dyn FramePublisher>>>,
 }
 
 /// The one Tasks family the daemon registers.
@@ -39,6 +41,7 @@ impl TasksFamily {
     pub const fn new() -> Self {
         Self {
             pool: Mutex::new(None),
+            publisher: Mutex::new(None),
         }
     }
 
@@ -76,8 +79,8 @@ fn read(method: &Method, path: &str) -> Option<Read> {
         .then_some(Read::Object)
 }
 
-/// The native writes: create, delete and the two dependency edge routes. PATCH stays
-/// with Python until the shared field-presence contract lands.
+/// The native writes: create, delete, the two dependency edge routes and comment create
+/// and delete. PATCH stays with Python until the shared field-presence contract lands.
 fn write(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix(PREFIX) else {
         return false;
@@ -95,7 +98,8 @@ fn write(method: &Method, path: &str) -> bool {
     }
     matches!(
         (method, segments.as_slice()),
-        (&Method::POST, [] | [_, "dependencies"]) | (&Method::DELETE, [_] | [_, "dependencies", _])
+        (&Method::POST, [] | [_, "dependencies" | "comments"])
+            | (&Method::DELETE, [_] | [_, "dependencies" | "comments", _])
     )
 }
 
@@ -111,7 +115,15 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
     /// The read and write routes over the pool the latest start took. Each table keeps the pool its
     /// own start gave it.
     fn router(&self) -> Router<S> {
-        http::router(self.pool())
+        let publisher = self
+            .publisher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        http::router(http::Handles {
+            pool: self.pool(),
+            publisher,
+        })
     }
 
     fn claims(&self, parts: &Parts) -> bool {
@@ -130,6 +142,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
     fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
             *self.pool.lock().unwrap_or_else(PoisonError::into_inner) = ctx.serve_pool();
+            *self
+                .publisher
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(ctx.publisher());
             Ok(())
         })
     }
@@ -178,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn create_delete_and_edge_writes_are_owned() {
+    fn create_delete_edge_and_comment_writes_are_owned() {
         for (method, path, expected) in [
             (Method::POST, "/api/tasks", true),
             (Method::DELETE, "/api/tasks/%239", true),
@@ -191,7 +207,10 @@ mod tests {
             (Method::DELETE, "/api/tasks/", false),
             (Method::DELETE, "/api/tasks/1.2/dependencies", false),
             (Method::DELETE, "/api/tasks/1.2/dependencies/", false),
-            (Method::POST, "/api/tasks/1.2/comments", false),
+            (Method::POST, "/api/tasks/1.2/comments", true),
+            (Method::DELETE, "/api/tasks/1.2/comments/7", true),
+            (Method::DELETE, "/api/tasks/1.2/comments", false),
+            (Method::PATCH, "/api/tasks/1.2/comments/7", false),
             (Method::POST, "/api/tasks/1.2/claim", false),
             (Method::POST, "/api/tasksx", false),
         ] {

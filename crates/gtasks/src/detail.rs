@@ -715,28 +715,35 @@ pub async fn task_comments(
         .try_get(0)?;
     let rows = client
         .query(
-            "SELECT id::text AS id, task_id::text AS task_id,
-                    parent_comment_id::text AS parent_comment_id, author, author_type, body,
-                    created_at, updated_at
-             FROM task_comments WHERE task_id = $1::text::uuid
-             ORDER BY created_at ASC LIMIT $2 OFFSET $3",
+            &format!(
+                "SELECT {COMMENT_COLUMNS} FROM task_comments WHERE task_id = $1::text::uuid
+                 ORDER BY created_at ASC LIMIT $2 OFFSET $3"
+            ),
             &[&task_id, &limit, &offset],
         )
         .await?;
     let comments = rows
         .iter()
-        .map(|row| {
-            Ok(json!({
-                "id": row.try_get::<_, String>("id")?,
-                "task_id": row.try_get::<_, String>("task_id")?,
-                "parent_comment_id": row.try_get::<_, Option<String>>("parent_comment_id")?,
-                "author": row.try_get::<_, String>("author")?,
-                "author_type": row.try_get::<_, String>("author_type")?,
-                "body": row.try_get::<_, String>("body")?,
-                "created_at": timestamp(row, "created_at")?,
-                "updated_at": timestamp(row, "updated_at")?,
-            }))
-        })
+        .map(comment_json)
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(json!({"comments": comments, "count": comments.len(), "total": total}))
+}
+
+/// The `task_comments` columns [`comment_json`] reads, in Python's row order.
+pub(crate) const COMMENT_COLUMNS: &str = "id::text AS id, task_id::text AS task_id,
+    parent_comment_id::text AS parent_comment_id, author, author_type, body,
+    created_at, updated_at";
+
+/// One comment row selected with [`COMMENT_COLUMNS`].
+pub(crate) fn comment_json(row: &Row) -> Result<Value, Error> {
+    Ok(json!({
+        "id": row.try_get::<_, String>("id")?,
+        "task_id": row.try_get::<_, String>("task_id")?,
+        "parent_comment_id": row.try_get::<_, Option<String>>("parent_comment_id")?,
+        "author": row.try_get::<_, String>("author")?,
+        "author_type": row.try_get::<_, String>("author_type")?,
+        "body": row.try_get::<_, String>("body")?,
+        "created_at": timestamp(row, "created_at")?,
+        "updated_at": timestamp(row, "updated_at")?,
+    }))
 }

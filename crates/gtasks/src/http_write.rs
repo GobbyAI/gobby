@@ -1,28 +1,37 @@
-//! The task writes over HTTP: `POST /api/tasks`, `DELETE /api/tasks/{id}` and the
-//! dependency edge routes (`servers/routes/tasks.py:305-332,394-417`,
-//! `tasks_dependency_routes.py:23-29,160-186`).
+//! The task writes over HTTP: `POST /api/tasks`, `DELETE /api/tasks/{id}`, the
+//! dependency edge routes and comment create and delete
+//! (`servers/routes/tasks.py:305-332,394-417`, `tasks_dependency_routes.py:23-29,160-186`,
+//! `tasks_comment_routes.py:74-185`).
 //!
 //! Python's routes call storage directly, with no session protection policy. The
 //! vacated parent a delete reports goes to closure only once B0-CLOSE binds the
 //! walk, and `task_created`/`task_deleted` frames wait on the plan's change events,
 //! so the family stays proxied until both land.
 
+use std::time::SystemTime;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::request::Parts;
 use axum::http::{Response, StatusCode};
 use gobby_core::admission::{json_text, py_strip};
+use gobby_core::family::FramePublisher;
 use gobby_core::session_ref::py_isdigit;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 use super::{
-    Failure, Reads, admitted_task, answer, confined, connect, id, internal, project, reply,
+    Failure, Handles, Reads, admitted_task, answer, confined, connect, id, internal, project,
+    reply, zulu_comment,
 };
 use crate::detail::{resolve_mcp_task_reference, scoped_reference};
+use crate::model::isoformat;
 use crate::query::hydrate;
 use crate::write::WriteError;
+use crate::write::comments::{
+    CommentDeletion, NewComment, create_comment as insert_comment, delete_comment as remove_comment,
+};
 use crate::write::create::{NewTask, create_task};
 use crate::write::crud::{DeleteMode, delete_task};
 use crate::write::dependencies::{DependencyType, add_dependency, remove_dependency};
@@ -227,6 +236,128 @@ pub(super) async fn remove_edge(
             ));
         }
         Ok(json!({"removed": true, "task_id": id(&task), "depends_on": blocker}))
+    };
+    answer(write.await)
+}
+
+/// `POST /api/tasks/{id}/comments` (`tasks_comment_routes.py:74-138`). The comment is
+/// committed before its `task_comment_added` frame is published.
+pub(super) async fn create_comment(
+    State(handles): State<Handles>,
+    Path(reference): Path<String>,
+    parts: Parts,
+    body: Bytes,
+) -> Response<Body> {
+    let write = async {
+        let mut body = JsonBody::of(&body)?;
+        let text = body.string("body", false);
+        let author = body.string("author", false);
+        // A `str` with a default: absent is "session", null is refused.
+        let author_type = if body.fields.contains_key("author_type") {
+            body.string("author_type", false)
+        } else {
+            Some(Some("session".to_owned()))
+        };
+        let parent_comment_id = body.string("parent_comment_id", true);
+        body.finish()?;
+        let text = text.flatten().unwrap_or_default();
+        let author = author.flatten().unwrap_or_default();
+        let author_type = author_type.flatten().unwrap_or_default();
+        if let Some(detail) = create_refusal(&author_type, &author) {
+            return Err(Failure::value_error(StatusCode::FORBIDDEN, detail.into()));
+        }
+
+        let client = connect(&handles.pool).await?;
+        let task = admitted_task(&client, &parts, &reference, StatusCode::BAD_REQUEST).await?;
+        let pool = handles.pool.as_ref().ok_or(Failure::Unavailable)?;
+        drop(client);
+        let parent_comment_id = parent_comment_id.flatten();
+        let comment = NewComment {
+            task_id: id(&task),
+            parent_comment_id: parent_comment_id.as_deref(),
+            author: &author,
+            author_type: &author_type,
+            body: &text,
+        };
+        let mut row = insert_comment(pool, &comment)
+            .await
+            .map_err(|error| match error {
+                WriteError::Invalid(message) => {
+                    Failure::value_error(StatusCode::BAD_REQUEST, message)
+                }
+                other => route_internal(other),
+            })?;
+        zulu_comment(&mut row);
+        if let Some(publisher) = &handles.publisher {
+            publish_comment_added(publisher.as_ref(), &task, &row);
+        }
+        Ok(row)
+    };
+    answer(write.await)
+}
+
+/// The route's 403 for an author type only the daemon records.
+fn create_refusal(author_type: &str, author: &str) -> Option<&'static str> {
+    match author_type {
+        "task_claim_flow" => Some("Claim flow records are daemon-owned"),
+        "close_receipt" => {
+            Some("Close receipts cannot be created here; only land_commit records them")
+        }
+        "task_attestation" => {
+            Some("Task attestations are recorded only through record_attestation")
+        }
+        "task_step" => Some("Retired task evidence cannot be created through comments"),
+        "system" if author.starts_with("migration:") => {
+            Some("Migration snapshots are recorded only by schema migrations")
+        }
+        _ => None,
+    }
+}
+
+/// `broadcast_task("task_comment_added", {**row, "task_ref": ...})`. Python's broadcast
+/// is best-effort, so a refused publication leaves the committed comment as it is.
+fn publish_comment_added(publisher: &dyn FramePublisher, task: &Value, row: &Value) {
+    let task_ref = match task["seq_num"].as_i64() {
+        Some(seq) if seq != 0 => format!("#{seq}"),
+        _ => id(task).chars().take(8).collect(),
+    };
+    let mut payload = row.clone();
+    payload["task_ref"] = json!(task_ref);
+    payload["owner_session_ref"] = Value::Null;
+    let message = json!({
+        "type": "task_event",
+        "event": "task_comment_added",
+        "task_id": row["id"],
+        "timestamp": isoformat(SystemTime::now().into()),
+        "task": payload,
+    });
+    let _refused = publisher.publish_frames(&message, vec![message.to_string()]);
+}
+
+/// `DELETE /api/tasks/{id}/comments/{comment_id}` (`tasks_comment_routes.py:140-185`).
+pub(super) async fn delete_comment(
+    State(pool): State<Reads>,
+    Path((reference, comment_id)): Path<(String, String)>,
+    parts: Parts,
+) -> Response<Body> {
+    let write = async {
+        let client = connect(&pool).await?;
+        let task = admitted_task(&client, &parts, &reference, StatusCode::BAD_REQUEST).await?;
+        let store = pool.as_ref().ok_or(Failure::Unavailable)?;
+        drop(client);
+        match remove_comment(store, id(&task), &comment_id)
+            .await
+            .map_err(route_internal)?
+        {
+            CommentDeletion::Deleted => Ok(json!({"deleted": true})),
+            CommentDeletion::Protected(detail) => {
+                Err(Failure::value_error(StatusCode::FORBIDDEN, detail.into()))
+            }
+            CommentDeletion::Missing => Err(Failure::value_error(
+                StatusCode::NOT_FOUND,
+                "Comment not found".into(),
+            )),
+        }
     };
     answer(write.await)
 }
