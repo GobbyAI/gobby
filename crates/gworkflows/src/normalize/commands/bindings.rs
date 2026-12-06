@@ -67,7 +67,15 @@ const SET_OPTION_NAMES: &[&str] = &[
     "xtrace",
 ];
 const LOOP_BINDING_UNSAFE_COMMANDS: &[&str] = &[
-    ".", "declare", "eval", "getopts", "mapfile", "read", "readarray", "source", "unset",
+    ".",
+    "declare",
+    "eval",
+    "getopts",
+    "mapfile",
+    "read",
+    "readarray",
+    "source",
+    "unset",
 ];
 
 static SHELL_IDENTIFIER: LazyLock<Regex> =
@@ -94,7 +102,8 @@ fn command_name(word: &str) -> &str {
 
 /// Whether Bash gives `variable` ordinary scalar expansion semantics.
 pub(crate) fn loop_binding_variable_is_stable(variable: &str) -> bool {
-    SHELL_IDENTIFIER.is_match(variable) && !BASH_LOOP_BINDING_UNSTABLE_PARAMETERS.contains(&variable)
+    SHELL_IDENTIFIER.is_match(variable)
+        && !BASH_LOOP_BINDING_UNSTABLE_PARAMETERS.contains(&variable)
 }
 
 /// Prove a source word contains no active Bash expansion or glob syntax.
@@ -125,7 +134,9 @@ pub(crate) fn raw_shell_word_is_literal(raw_word: &str) -> bool {
         if matches!(ch, '$' | '`') {
             return false;
         }
-        if !in_double_quote && (matches!(ch, '*' | '?' | '[' | '{' | '}') || (index == 0 && ch == '~')) {
+        if !in_double_quote
+            && (matches!(ch, '*' | '?' | '[' | '{' | '}') || (index == 0 && ch == '~'))
+        {
             return false;
         }
     }
@@ -217,7 +228,10 @@ pub(crate) fn shell_option_setup(words: &[String], raw_words: &[String]) -> bool
         } else {
             letters
         };
-        if !letters.chars().all(|letter| SET_OPTION_LETTERS.contains(letter)) {
+        if !letters
+            .chars()
+            .all(|letter| SET_OPTION_LETTERS.contains(letter))
+        {
             return false;
         }
     }
@@ -294,7 +308,11 @@ pub(crate) fn literal_assignment_bindings(
     Some(
         literal_assignment_values(words, raw_words, bound)?
             .into_iter()
-            .filter_map(|(name, value)| value.filter(|value| value.starts_with('/')).map(|value| (name, value)))
+            .filter_map(|(name, value)| {
+                value
+                    .filter(|value| value.starts_with('/'))
+                    .map(|value| (name, value))
+            })
             .collect(),
     )
 }
@@ -306,7 +324,8 @@ pub(crate) fn plain_loop_binding_reference(
     raw_words: &[String],
 ) -> Option<(String, String)> {
     let found = PLAIN_REFERENCE.captures(path)?;
-    if raw_words.is_empty() {
+    // Python's `zip(strict=True)` raises on a length mismatch; refuse the same input.
+    if raw_words.is_empty() || words.len() != raw_words.len() {
         return None;
     }
     let variable = found
@@ -329,14 +348,22 @@ pub(crate) fn plain_loop_binding_reference(
 }
 
 /// Python's `(?<![A-Za-z0-9_])VAR(?:\[[^]]*\])?\+?=` searched anywhere in `word`.
+///
+/// `re.search` tries every start, so overlapping occurrences of `VAR` all count.
 fn assigns_variable(word: &str, variable: &str) -> bool {
-    word.match_indices(variable).any(|(start, _)| {
-        !word[..start]
-            .chars()
-            .next_back()
-            .is_some_and(|before| before.is_ascii_alphanumeric() || before == '_')
-            && ASSIGNMENT_TAIL.is_match(&word[start + variable.len()..])
-    })
+    let starts = word
+        .char_indices()
+        .map(|(start, _)| start)
+        .chain([word.len()]);
+    starts
+        .filter(|&start| word[start..].starts_with(variable))
+        .any(|start| {
+            !word[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|before| before.is_ascii_alphanumeric() || before == '_')
+                && ASSIGNMENT_TAIL.is_match(&word[start + variable.len()..])
+        })
 }
 
 /// Prove that one simple shell segment cannot rebind `variable`.
@@ -400,9 +427,11 @@ impl LeadingLiteralBindings {
             None
         };
         if let Some(assigned) = assigned
-            && assigned
-                .iter()
-                .all(|(_, value)| value.as_ref().is_some_and(|value| !value.contains("__gobby_")))
+            && assigned.iter().all(|(_, value)| {
+                value
+                    .as_ref()
+                    .is_some_and(|value| !value.contains("__gobby_"))
+            })
         {
             for (name, value) in assigned {
                 match value {

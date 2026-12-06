@@ -2,7 +2,7 @@
 //! (`_normalization_compound.py`). Every position is a code-point index.
 
 use super::ansi_c::opens_ansi_c_quote;
-use super::pyre::{py_isspace, py_strip};
+use super::pyre::{py_isspace, py_strip, py_word_char};
 use super::shell::substitution::{backtick_body, substitution_end};
 use super::syntax::case::case_pattern_end;
 use super::syntax::{ShellText, joined_prefix_end, skip_line_continuations};
@@ -19,11 +19,31 @@ static FUNCTION_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("function header pattern")
 });
-static FUNCTION_BODY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A(?:[({]|(?:if|while|until|case|for|select)\b)").expect("function body pattern")
-});
-static CASE_KEYWORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:case|esac)\b").expect("case keyword pattern"));
+/// Python's `\b` at byte offset `at`: a Python word character (`isalnum()` or `_`) on
+/// exactly one side. The regex crate's Unicode `\b` uses another word definition.
+fn py_word_boundary(text: &str, at: usize) -> bool {
+    let before = text[..at].chars().next_back().is_some_and(py_word_char);
+    let after = text[at..].chars().next().is_some_and(py_word_char);
+    before != after
+}
+
+/// `_FUNCTION_BODY.match(text)`: `(?:[({]|(?:if|while|until|case|for|select)\b)`.
+fn opens_function_body(text: &str) -> bool {
+    text.starts_with(['(', '{'])
+        || ["if", "while", "until", "case", "for", "select"]
+            .into_iter()
+            .any(|keyword| text.starts_with(keyword) && py_word_boundary(text, keyword.len()))
+}
+
+/// `re.search(r"\b(?:case|esac)\b", text)`, trying every start as Python does.
+fn has_case_keyword(text: &str) -> bool {
+    text.char_indices().any(|(start, _)| {
+        py_word_boundary(text, start)
+            && ["case", "esac"].into_iter().any(|keyword| {
+                text[start..].starts_with(keyword) && py_word_boundary(text, start + keyword.len())
+            })
+    })
+}
 
 /// A token with its source span and raw source text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,9 +115,7 @@ pub(crate) fn shell_function_bodies(
         }
         let unquoted = quote.is_none() && !escaped;
         word_start = unquoted
-            && (py_isspace(ch)
-                || ";&|()<>".contains(ch)
-                || (ch == '-' && less_than_run % 3 == 2));
+            && (py_isspace(ch) || ";&|()<>".contains(ch) || (ch == '-' && less_than_run % 3 == 2));
         less_than_run = if unquoted && ch == '<' {
             less_than_run + 1
         } else {
@@ -153,7 +171,7 @@ pub(crate) fn shell_function_bodies(
             continue;
         };
         let header_end = at + char_count(&rest[..header.get(0).map_or(0, |m| m.end())]);
-        if FUNCTION_BODY.is_match(normalized.slice(header_end, normalized.len())) {
+        if opens_function_body(normalized.slice(header_end, normalized.len())) {
             let end = if joins_lines {
                 offsets[header_end]
             } else {
@@ -172,7 +190,8 @@ pub(crate) fn shell_function_bodies(
     }
     let mut masked: Vec<char> = chars.to_vec();
     for (start, end) in headers {
-        for slot in &mut masked[start..end.min(length)] {
+        let end = end.min(length);
+        for slot in &mut masked[start.min(end)..end] {
             *slot = ' ';
         }
     }
@@ -180,16 +199,24 @@ pub(crate) fn shell_function_bodies(
 }
 
 /// Reuse unchanged words after headers are blanked, with conservative fallbacks.
-pub(crate) fn scan_function_program(command: &str, program: &str, scan: &ShellScan) -> Option<ShellScan> {
-    if !scan.heredocs.is_empty() || CASE_KEYWORD.is_match(command) {
+pub(crate) fn scan_function_program(
+    command: &str,
+    program: &str,
+    scan: &ShellScan,
+) -> Option<ShellScan> {
+    if !scan.heredocs.is_empty() || has_case_keyword(command) {
         return None;
     }
     let source = ShellText::new(command);
     let blanked = ShellText::new(program);
+    // Python's `zip(strict=True)` raises on a length mismatch; refuse the same input.
+    if scan.tokens.len() != scan.spans.len() {
+        return None;
+    }
     let mut tokens = Vec::new();
     let mut spans = Vec::new();
     for (token, &(start, end)) in scan.tokens.iter().zip(&scan.spans) {
-        let part = blanked.slice(start.min(blanked.len()), end.min(blanked.len()));
+        let part = blanked.slice(start, end);
         if part == source.slice(start, end) {
             tokens.push(token.clone());
             spans.push((start, end));
@@ -297,7 +324,8 @@ pub(crate) fn command_substitution_bodies(
                 bodies.push((index, substitution_body(&source, start, end, backtick)));
                 // Keep an unquoted substitution inside one shell word. Spaces would
                 // split assignment prefixes into `x=$(` and `)` tokens.
-                for slot in &mut masked[start..end.min(chars.len())] {
+                let stop = end.min(chars.len());
+                for slot in &mut masked[start.min(stop)..stop] {
                     *slot = '_';
                 }
                 index = end + 1;
@@ -367,9 +395,14 @@ pub(crate) fn case_pattern_process_bodies(
         else {
             continue;
         };
+        // A failed scan is opaque. So is a token/span length mismatch, where Python's
+        // `zip(strict=True)` raises.
         let Ok(scan) = scan_shell_command(inner, ShellDialect::Bash) else {
             return Ok((bodies, true));
         };
+        if scan.tokens.len() != scan.spans.len() {
+            return Ok((bodies, true));
+        }
         let inner_text = ShellText::new(inner);
         let inner_tokens: Vec<SpannedToken> = scan
             .tokens
@@ -464,6 +497,10 @@ pub(crate) fn case_arm_tokens(
             // their identity and quote provenance.
             let tail_start = terminator + 1;
             let tail = scan_shell_command(source.slice(tail_start, word_end), ShellDialect::Bash)?;
+            // Python's `zip(strict=True)` raises on a length mismatch: leave it unresolved.
+            if tail.tokens.len() != tail.spans.len() {
+                return Ok((Vec::new(), case_depth, true));
+            }
             for (token, (left, right)) in tail.tokens.into_iter().zip(tail.spans) {
                 let span = (tail_start + left, tail_start + right);
                 kept.push(SpannedToken {

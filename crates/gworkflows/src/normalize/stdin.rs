@@ -115,7 +115,11 @@ pub(crate) fn shell_stdin_arguments(
             } else {
                 ""
             };
-            let position = segment.positions[index + 1];
+            // Tokens and positions come from one split, so the entry exists; without
+            // it the stdin stays unproven (Python would raise).
+            let Some(&position) = segment.positions.get(index + 1) else {
+                return unchanged();
+            };
             if operator == "<<<" && raw_is_literal(raw, position) {
                 source = Some(format!("{}\n", operand.value));
             } else if matches!(operator, "<<" | "<<-") {

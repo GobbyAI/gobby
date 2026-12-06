@@ -43,7 +43,11 @@ impl<'a> ShellText<'a> {
         self.chars.get(index).copied()
     }
 
+    /// `source[start:end]` in code points, clamped as a Python slice is: an index past
+    /// the end stops at the end, and `start >= end` gives the empty string.
     pub(super) fn slice(&self, start: usize, end: usize) -> &'a str {
+        let end = end.min(self.len());
+        let start = start.min(end);
         &self.source[self.offsets[start]..self.offsets[end]]
     }
 

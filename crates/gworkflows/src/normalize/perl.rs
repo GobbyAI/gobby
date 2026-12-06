@@ -61,6 +61,9 @@ pub(crate) fn perl_inplace_operands(words: &[String]) -> Option<Vec<String>> {
         index += 1;
     }
     let any = |set: &str| set.chars().any(|switch| seen.contains(&switch));
-    (seen.contains(&'i') && any(INLINE_PROGRAM_SWITCHES) && any(LOOP_SWITCHES) && !any(OPAQUE_SWITCHES))
-        .then(|| words.get(index..).unwrap_or_default().to_vec())
+    (seen.contains(&'i')
+        && any(INLINE_PROGRAM_SWITCHES)
+        && any(LOOP_SWITCHES)
+        && !any(OPAQUE_SWITCHES))
+    .then(|| words.get(index..).unwrap_or_default().to_vec())
 }

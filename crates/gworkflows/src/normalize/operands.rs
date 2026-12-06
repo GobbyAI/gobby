@@ -164,7 +164,15 @@ fn value_options(cmd: &str) -> (&'static str, &'static [&'static str]) {
         "touch" => ("Adrt", &["--date", "--reference", "--time"]),
         "mkdir" => ("m", &["--mode"]),
         "mv" | "ln" => ("St", &["--suffix", "--target-directory"]),
-        "cp" => ("St", &["--no-preserve", "--sparse", "--suffix", "--target-directory"]),
+        "cp" => (
+            "St",
+            &[
+                "--no-preserve",
+                "--sparse",
+                "--suffix",
+                "--target-directory",
+            ],
+        ),
         "install" => (
             "gmoSt",
             &[
@@ -190,10 +198,15 @@ pub(crate) fn sort_output_paths(parts: &[String]) -> (bool, Vec<String>) {
         if word == "--" {
             break;
         }
-        let option = resolve_long_option(word.split('=').next().unwrap_or(word), SORT_VALUE_OPTIONS);
+        let option =
+            resolve_long_option(word.split('=').next().unwrap_or(word), SORT_VALUE_OPTIONS);
         if option == Some("--output") && word.contains('=') {
             writes = true;
-            paths.push(word.split_once('=').map_or("", |(_, value)| value).to_owned());
+            paths.push(
+                word.split_once('=')
+                    .map_or("", |(_, value)| value)
+                    .to_owned(),
+            );
         } else if word == "-o" || option == Some("--output") {
             writes = true;
             index += 1;
@@ -336,7 +349,10 @@ pub(crate) fn tar_extract_paths(parts: &[String], cwd: Option<&str>) -> (bool, V
 }
 
 /// Resolve `option` exactly or as GNU's unambiguous abbreviation of one of `names`.
-pub(crate) fn resolve_long_option<'a, S: AsRef<str>>(option: &str, names: &'a [S]) -> Option<&'a str> {
+pub(crate) fn resolve_long_option<'a, S: AsRef<str>>(
+    option: &str,
+    names: &'a [S],
+) -> Option<&'a str> {
     if let Some(name) = names.iter().find(|name| name.as_ref() == option) {
         return Some(name.as_ref());
     }
@@ -352,10 +368,14 @@ pub(crate) fn resolve_long_option<'a, S: AsRef<str>>(option: &str, names: &'a [S
 }
 
 /// Operands, the `-t`/`--target-directory` value, and install directory mode.
-pub(crate) fn file_command_operands(cmd: &str, parts: &[String]) -> (Vec<String>, Option<String>, bool) {
+pub(crate) fn file_command_operands(
+    cmd: &str,
+    parts: &[String],
+) -> (Vec<String>, Option<String>, bool) {
     let (short_values, long_values) = value_options(cmd);
     if cmd == "install" {
-        let bsd = parse_file_command_operands(cmd, parts, &short_values.replace('S', ""), long_values);
+        let bsd =
+            parse_file_command_operands(cmd, parts, &short_values.replace('S', ""), long_values);
         if bsd.2 {
             return bsd;
         }
@@ -408,7 +428,10 @@ fn parse_file_command_operands(
             for (offset, flag) in part.chars().skip(1).enumerate() {
                 if short_values.contains(flag) {
                     let rest = chars_from(part, offset + 2);
-                    found = Some((format!("-{flag}"), (!rest.is_empty()).then(|| rest.to_owned())));
+                    found = Some((
+                        format!("-{flag}"),
+                        (!rest.is_empty()).then(|| rest.to_owned()),
+                    ));
                     break;
                 }
                 if cmd == "install" && flag == 'd' {
@@ -643,7 +666,11 @@ pub(crate) fn search_value_options(cmd: &str) -> BTreeSet<String> {
         .collect();
     match cmd {
         "rg" => options.extend(RG_VALUE_OPTIONS.iter().map(|&option| option.to_owned())),
-        "git" => options.extend(GIT_SEARCH_VALUE_OPTIONS.iter().map(|&option| option.to_owned())),
+        "git" => options.extend(
+            GIT_SEARCH_VALUE_OPTIONS
+                .iter()
+                .map(|&option| option.to_owned()),
+        ),
         "grep" => {
             options.extend(GREP_VALUE_OPTIONS.iter().map(|&option| option.to_owned()));
             options.extend(
@@ -796,7 +823,8 @@ pub(crate) fn find_has_mutation_predicate(parts: &[String]) -> bool {
         if part != "-exec" || parts.get(index + 1).map(String::as_str) != Some("stat") {
             return true;
         }
-        let end = (index + 2..parts.len()).find(|&offset| parts[offset] == "+" && parts[offset - 1] == "{}");
+        let end = (index + 2..parts.len())
+            .find(|&offset| parts[offset] == "+" && parts[offset - 1] == "{}");
         let Some(end) = end else {
             return true;
         };
@@ -895,8 +923,9 @@ pub(crate) fn grep_is_recursive(parts: &[String]) -> bool {
 
 /// Path operands of rg, grep, git grep and find.
 pub(crate) fn search_command_paths(cmd: &str, parts: &[String]) -> Vec<String> {
-    let is_path_operand =
-        |candidate: &str| looks_path_target(candidate) || contains_unexpanded_shell_reference(candidate);
+    let is_path_operand = |candidate: &str| {
+        looks_path_target(candidate) || contains_unexpanded_shell_reference(candidate)
+    };
     let keep = |candidates: &[String]| -> Vec<String> {
         candidates
             .iter()

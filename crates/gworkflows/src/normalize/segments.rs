@@ -240,8 +240,15 @@ fn closer_openers(closer: &str) -> &'static [&'static str] {
 /// The opener of a compound stage that ends immediately before a pipe.
 pub(crate) fn compound_stage_start(segments: &[ShellSegment], end: usize) -> usize {
     let mut pending: Vec<&str> = Vec::new();
-    for index in (0..=end).rev() {
-        let prefixes: Vec<&str> = segments[index]
+    // Callers pass an existing segment. An index past the end (where Python would raise)
+    // scans from the last segment instead of panicking.
+    for (index, segment) in segments
+        .iter()
+        .enumerate()
+        .take(end.saturating_add(1))
+        .rev()
+    {
+        let prefixes: Vec<&str> = segment
             .tokens
             .iter()
             .take_while(|token| {
@@ -285,7 +292,12 @@ pub(crate) fn pipeline_read_indices(segments: &[ShellSegment], index: usize) -> 
     let mut indices = Vec::new();
     let mut prior = index.checked_sub(1);
     while let Some(end) = prior {
-        if segments[end + 1].separator_before.as_deref() != Some("|") {
+        // An index past the segments has no pipe into it; Python would raise.
+        if segments
+            .get(end + 1)
+            .and_then(|segment| segment.separator_before.as_deref())
+            != Some("|")
+        {
             break;
         }
         let start = compound_stage_start(segments, end);
@@ -383,14 +395,20 @@ pub(crate) fn mark_pipeline_read_escape(
                     other => other.clone(),
                 })
                 .collect();
-            extra.insert("_canonical_pending_source_reads".into(), Value::Array(records));
+            extra.insert(
+                "_canonical_pending_source_reads".into(),
+                Value::Array(records),
+            );
         }
         if let Some(Value::Array(scopes)) = extra.get("canonical_code_navigation_segments") {
             let scopes = scopes
                 .iter()
                 .map(|scope| exposed_value(scope, channels))
                 .collect();
-            extra.insert("canonical_code_navigation_segments".into(), Value::Array(scopes));
+            extra.insert(
+                "canonical_code_navigation_segments".into(),
+                Value::Array(scopes),
+            );
         }
         item.extra = Some(extra);
     }

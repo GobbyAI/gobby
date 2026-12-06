@@ -23,8 +23,7 @@ use super::paths::{rebase_shell_paths, unique};
 use super::sed::classify_sed_segment;
 use super::segments::{Confidence, SegmentKind, ShellSegmentMetadata};
 use super::shell::{
-    contains_unexpanded_shell_reference, looks_file_like, looks_path_target,
-    shell_positional_args,
+    contains_unexpanded_shell_reference, looks_file_like, looks_path_target, shell_positional_args,
 };
 use super::words::{EnvironmentChange, UnwrapOptions, unwrap};
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
@@ -52,7 +51,13 @@ const XARGS_BATCH_FLAGS: [&str; 10] = [
     "--max-chars",
     "--delimiter",
 ];
-const TAIL_VALUE_OPTIONS: [&str; 5] = ["-b", "-s", "--sleep-interval", "--pid", "--max-unchanged-stats"];
+const TAIL_VALUE_OPTIONS: [&str; 5] = [
+    "-b",
+    "-s",
+    "--sleep-interval",
+    "--pid",
+    "--max-unchanged-stats",
+];
 const NAVIGATION_SEGMENTS: &str = "canonical_code_navigation_segments";
 const FORMATTER_MUTATION: &str = "canonical_formatter_mutation";
 
@@ -84,7 +89,9 @@ fn wrapper_options_end(parts: &[String], mut start: usize, value_options: &[&str
             start += 2;
             continue;
         }
-        if matches!(part, "-m" | "-c") || part.split_once('=').map_or(part, |(name, _)| name) == "--call" {
+        if matches!(part, "-m" | "-c")
+            || part.split_once('=').map_or(part, |(name, _)| name) == "--call"
+        {
             break;
         }
         start += 1;
@@ -121,9 +128,9 @@ pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> E
         let command = shell_command_name(first);
         let index;
         if command == "rtk"
-            && parts
-                .get(1)
-                .is_some_and(|next| matches!(next.as_str(), "uv" | "ruff" | "npx" | "bunx" | "prettier"))
+            && parts.get(1).is_some_and(|next| {
+                matches!(next.as_str(), "uv" | "ruff" | "npx" | "bunx" | "prettier")
+            })
         {
             // These RTK routes preserve the runner/formatter argv. Other RTK
             // subcommands (e.g. format, read, recall) have their own semantics.
@@ -139,7 +146,11 @@ pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> E
                 .all(|option| NODE_RUNNER_SAFE_OPTIONS.contains(&option.as_str()));
             parts = parts.get(end..).unwrap_or_default().to_vec();
             if let Some(first) = parts.first()
-                && (first == "-c" || first.split_once('=').map_or(first.as_str(), |(name, _)| name) == "--call")
+                && (first == "-c"
+                    || first
+                        .split_once('=')
+                        .map_or(first.as_str(), |(name, _)| name)
+                        == "--call")
             {
                 // A shell program string is not an executable argv; submit must fail closed.
                 return ExecutionCommand {
@@ -192,10 +203,17 @@ pub(crate) fn execution_context_is_read_only(parts: &[String]) -> bool {
             }
         }
         // Only presentation/locale variables have known harmless effects here.
-        if assignments.iter().any(|name| !HARMLESS.contains(&name.as_str())) {
+        if assignments
+            .iter()
+            .any(|name| !HARMLESS.contains(&name.as_str()))
+        {
             return false;
         }
-        if unwrapped.words.first().is_some_and(|first| first.contains('=')) {
+        if unwrapped
+            .words
+            .first()
+            .is_some_and(|first| first.contains('='))
+        {
             return false; // env also accepts names outside the shell assignment grammar.
         }
         let execution = unwrap_execution_command(&unwrapped.words, None);
@@ -218,7 +236,9 @@ pub(crate) fn formatter_mutates(parts: &[String]) -> bool {
     let command = shell_command_name(first);
     let mut arguments = &parts[1..];
     let has = |arguments: &[String], options: &[&str]| {
-        arguments.iter().any(|argument| options.contains(&argument.as_str()))
+        arguments
+            .iter()
+            .any(|argument| options.contains(&argument.as_str()))
     };
     match command {
         "ruff" => {
@@ -294,7 +314,10 @@ pub(crate) fn unresolved_execution_metadata(
         Value::Array(unique_values(scope)),
     );
     if stdin_arguments && (item.repo_mutation || !outputs.is_empty()) {
-        extra.insert("_canonical_repo_mutation_scope_unknown".into(), Value::Bool(true));
+        extra.insert(
+            "_canonical_repo_mutation_scope_unknown".into(),
+            Value::Bool(true),
+        );
     }
     let mut metadata = item.clone();
     if !outputs.is_empty() {
@@ -349,7 +372,10 @@ pub(crate) fn xargs_reader(parts: &[String]) -> Option<(Vec<String>, bool)> {
         return None;
     }
     // GNU xargs may substitute into the utility name itself.
-    if replacement.as_ref().is_some_and(|value| first.contains(value.as_str())) {
+    if replacement
+        .as_ref()
+        .is_some_and(|value| first.contains(value.as_str()))
+    {
         return None;
     }
     Some((reader, replacement.is_some()))
@@ -364,7 +390,10 @@ fn unported_git_search_or_uv(
     _preprocessor_read_only: bool,
 ) -> ShellSegmentMetadata {
     let fallback = base_cwd.map(|base| base.to_string_lossy().into_owned());
-    let cwd = cwd.filter(|cwd| !cwd.is_empty()).map(str::to_owned).or(fallback);
+    let cwd = cwd
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_owned)
+        .or(fallback);
     unresolved_execution_metadata(
         &ShellSegmentMetadata::new(SegmentKind::Execute),
         cwd.as_deref(),
@@ -388,7 +417,10 @@ fn formatter_mutation() -> ShellSegmentMetadata {
 }
 
 /// Classify one plain command segment.
-#[allow(clippy::too_many_arguments, reason = "mirrors Python's keyword arguments")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors Python's keyword arguments"
+)]
 pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
     parts: &[String],
     cwd: Option<&str>,
@@ -449,7 +481,8 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
     if let Some(interpreter) = interpreter_parts.first() {
         let interpreter = shell_command_name(interpreter);
         let arguments = &interpreter_parts[1..];
-        if matches!(interpreter, "python" | "python3") && arguments.iter().any(|word| word == "-c") {
+        if matches!(interpreter, "python" | "python3") && arguments.iter().any(|word| word == "-c")
+        {
             let (classification, mutation) = inputs.interpreters.python_pipeline_evidence(parts);
             return Ok(match classification {
                 PythonExecution::ReadOnly => execute(Some(true)),
@@ -461,7 +494,8 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
                 PythonExecution::Mutation => python_write_segment(mutation.as_ref(), cwd),
             });
         }
-        let has_inline_program = (interpreter == "ruby" && arguments.iter().any(|word| word == "-e"))
+        let has_inline_program = (interpreter == "ruby"
+            && arguments.iter().any(|word| word == "-e"))
             || (interpreter == "node"
                 && arguments.iter().any(|argument| {
                     matches!(argument.as_str(), "-e" | "--eval") || argument.starts_with("--eval=")
@@ -528,7 +562,10 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
             return Ok(execute(None));
         }
         let fallback = base_cwd.map(|base| base.to_string_lossy().into_owned());
-        let scope = cwd.filter(|cwd| !cwd.is_empty()).map(str::to_owned).or(fallback);
+        let scope = cwd
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned)
+            .or(fallback);
         return Ok(unresolved_execution_metadata(
             &execute(None),
             scope.as_deref(),
@@ -546,7 +583,10 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
         parts = &awk_parts;
         cmd = "cat".into();
     }
-    if matches!(cmd.as_str(), "cat" | "head" | "tail" | "bat" | "nl" | "less") {
+    if matches!(
+        cmd.as_str(),
+        "cat" | "head" | "tail" | "bat" | "nl" | "less"
+    ) {
         return Ok(classify_source_read(&cmd, parts, cwd, inputs.navigation));
     }
     if cmd == "sed" && parts.len() >= 2 {
@@ -582,7 +622,9 @@ fn classify_source_read(
     };
     let candidates: Vec<String> = positional
         .into_iter()
-        .filter(|candidate| looks_file_like(candidate) || contains_unexpanded_shell_reference(candidate))
+        .filter(|candidate| {
+            looks_file_like(candidate) || contains_unexpanded_shell_reference(candidate)
+        })
         .collect();
     let paths = navigation.rebase_paths(&candidates, cwd);
     let (line_count, byte_count) = if head_tail {
@@ -628,7 +670,10 @@ fn classify_source_read(
 /// The loop body arrives as separate segments whose operands are unexpanded variables
 /// (dropped as path evidence), so the header's literal list is the only scope signal a
 /// `for f in <paths>; do grep ... "$f"` command has.
-pub(crate) fn classify_for_loop_header(parts: &[String], cwd: Option<&str>) -> ShellSegmentMetadata {
+pub(crate) fn classify_for_loop_header(
+    parts: &[String],
+    cwd: Option<&str>,
+) -> ShellSegmentMetadata {
     let Some(in_index) = parts.iter().position(|part| part == "in") else {
         return execute(None);
     };

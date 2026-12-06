@@ -148,7 +148,8 @@ pub(crate) fn sed_file_operands(
                     if py_str_isdigit(&rest) {
                         break;
                     }
-                    if rest.is_empty() && parts.get(index).is_some_and(|next| py_str_isdigit(next)) {
+                    if rest.is_empty() && parts.get(index).is_some_and(|next| py_str_isdigit(next))
+                    {
                         index += 1;
                         break;
                     }
@@ -196,7 +197,11 @@ pub(crate) fn sed_file_operands(
     }
     let skip = usize::from(!explicit_script);
     SedOperands {
-        inputs: positional.into_iter().skip(skip).map(|(word, _)| word).collect(),
+        inputs: positional
+            .into_iter()
+            .skip(skip)
+            .map(|(word, _)| word)
+            .collect(),
         script_files,
         programs: parser.programs,
         unresolved: unresolved_script,

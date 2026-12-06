@@ -93,8 +93,12 @@ pub(crate) fn source_output_destinations(tokens: &[ShellToken]) -> BTreeMap<Stri
         if redirect.is_none() && !both {
             continue;
         }
-        let number = redirect.as_ref().map_or("", |found| found.get(1).map_or("", |m| m.as_str()));
-        let operator = redirect.as_ref().map_or("", |found| found.get(2).map_or("", |m| m.as_str()));
+        let number = redirect
+            .as_ref()
+            .map_or("", |found| found.get(1).map_or("", |m| m.as_str()));
+        let operator = redirect
+            .as_ref()
+            .map_or("", |found| found.get(2).map_or("", |m| m.as_str()));
         let mut target = tokens.get(index + 1).map_or("", |next| next.value.as_str());
         let mut fd = if redirect.is_some() && !number.is_empty() {
             descriptor_key(number)
@@ -174,11 +178,17 @@ pub(crate) fn tee_output_channels(paths: &[String], tokens: &[ShellToken]) -> BT
     }
     for pair in tokens.windows(2) {
         let (token, following) = (&pair[0], &pair[1]);
-        if token.quoted || token.value != ">" || following.quoted || !following.value.starts_with('(') {
+        if token.quoted
+            || token.value != ">"
+            || following.quoted
+            || !following.value.starts_with('(')
+        {
             continue;
         }
         let inner: Vec<char> = following.value.chars().collect();
-        let inner: String = inner[1..inner.len().saturating_sub(1).max(1)].iter().collect();
+        let inner: String = inner[1..inner.len().saturating_sub(1).max(1)]
+            .iter()
+            .collect();
         let Ok(scan) = scan_shell_command(&inner, ShellDialect::Bash) else {
             channels.insert("unknown".into());
             continue;
@@ -296,7 +306,11 @@ pub(crate) fn redirect_source_read_metadata(
     }
     let mut child_scopes: Vec<Map<String, Value>> = Vec::new();
     if let Some(Value::Array(segments)) = result.get(NAVIGATION_SEGMENTS) {
-        child_scopes.extend(segments.iter().filter_map(|scope| scope.as_object().cloned()));
+        child_scopes.extend(
+            segments
+                .iter()
+                .filter_map(|scope| scope.as_object().cloned()),
+        );
     }
     if let Some(Value::Array(records)) = result.get(PENDING_READS) {
         child_scopes.extend(
@@ -333,9 +347,13 @@ pub(crate) fn redirect_source_read_metadata(
         None => {
             result.retain(|key, _| {
                 key == NAVIGATION_SEGMENTS
-                    || !["canonical_code_navigation_", "canonical_source_", "canonical_narrow_"]
-                        .iter()
-                        .any(|prefix| key.starts_with(prefix))
+                    || ![
+                        "canonical_code_navigation_",
+                        "canonical_source_",
+                        "canonical_narrow_",
+                    ]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
             });
             // A discarded read must not be reconstructed by the read-kind fallback.
             result.insert("canonical_code_navigation_broad".into(), Value::Bool(false));
@@ -361,7 +379,9 @@ pub(crate) fn has_mutating_output_redirection(tokens: &[ShellToken]) -> bool {
         if duplicates_descriptor(&token.value, &candidate.value) {
             continue;
         }
-        if is_unquoted_shell_control_token(candidate) || !is_benign_redirect_target(&candidate.value) {
+        if is_unquoted_shell_control_token(candidate)
+            || !is_benign_redirect_target(&candidate.value)
+        {
             return true;
         }
     }

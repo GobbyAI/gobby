@@ -2,11 +2,13 @@
 //! Python functions these classifiers port; each refusal has a positive control.
 
 use super::pair6::{ReplayInterpreters, ReplayNavigation, metadata_json};
+use crate::normalize::archives::classify_archive_command;
 use crate::normalize::commands::{
     CommandInputs, LeadingLiteralBindings, classify_base_command, literal_assignment_values,
     plain_loop_binding_reference, shell_segment_preserves_loop_binding,
     unresolved_execution_metadata, unwrap_execution_command,
 };
+use crate::normalize::compound::{scan_function_program, shell_function_bodies};
 use crate::normalize::interpreter_segments::{
     InlineProgram, InterpreterSource, PythonExecution, PythonMutationEvidence,
 };
@@ -20,9 +22,14 @@ use crate::normalize::pipeline::{
 };
 use crate::normalize::sed::classify_sed_segment;
 use crate::normalize::segments::{
-    Confidence, SegmentKind, ShellSegmentMetadata, split_shell_segments,
+    Confidence, SegmentKind, ShellSegmentMetadata, compound_stage_start, pipeline_read_indices,
+    split_shell_segments,
 };
-use crate::normalize::{ShellToken, tokenize_shell_command};
+use crate::normalize::stdin::shell_stdin_arguments;
+use crate::normalize::syntax::ShellText;
+use crate::normalize::{
+    ShellDialect, ShellParseError, ShellToken, scan_shell_command, tokenize_shell_command,
+};
 use crate::seams::memory::ScriptedCheckout;
 use crate::seams::{CheckoutReadError, CheckoutReads, LocalCheckout};
 use gobby_core::hook_ledger::EpochScope;
@@ -167,6 +174,9 @@ fn binding_patterns_match_python_cases() {
         ("D+=x", "D", false),
         ("D.x=x", "D.x", false),
         ("Dxx=x", "D.x", true),
+        // `re.search` retries every start: the second `aéa` follows `é`, outside the
+        // ASCII lookbehind, so the overlapping occurrence rebinds.
+        ("aéaéa=/etc", "aéa", false),
     ] {
         assert_eq!(
             shell_segment_preserves_loop_binding(&words(&["echo", word]), variable, true),
@@ -398,6 +408,110 @@ fn perl_inplace_operands_match_python() {
             perl_inplace_operands(&words(parts)),
             expected.map(words),
             "{parts:?}"
+        );
+    }
+}
+
+#[test]
+fn function_keywords_use_python_word_boundaries() -> Result<(), ShellParseError> {
+    // Python's `\b` (`_normalization_compound.py`) counts only `isalnum()` and `_` as
+    // word characters, so a combining mark or superscript ends the keyword.
+    for command in ["f() if\u{301} x", "f() if x"] {
+        let scan = scan_shell_command(command, ShellDialect::Bash)?;
+        let bodies = shell_function_bodies(command, &scan)?;
+        let expected = (
+            command.replacen("f()", "   ", 1),
+            BTreeMap::from([(4, "f".to_owned())]),
+        );
+        assert_eq!(bodies, Some(expected), "{command:?}");
+    }
+    for (command, reused) in [
+        ("f() { :; }; echo esac\u{301}", None),
+        (
+            "f() { :; }; echo esac\u{b2}",
+            Some(&["{", ":", ";", "}", ";", "echo", "esac\u{b2}"][..]),
+        ),
+    ] {
+        let scan = scan_shell_command(command, ShellDialect::Bash)?;
+        let Some((program, _)) = shell_function_bodies(command, &scan)? else {
+            panic!("{command:?} defines a function");
+        };
+        let tokens =
+            scan_function_program(command, &program, &scan).map(|scan| values(&scan.tokens));
+        assert_eq!(tokens, reused.map(words), "{command:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn inputs_python_would_raise_on_fail_closed() -> Result<(), ShellParseError> {
+    // `zip(strict=True)` raises on a length mismatch; the port refuses instead.
+    let path = "$ROOT/src";
+    let reference =
+        |raw: &[&str]| plain_loop_binding_reference(path, &words(&["cat", path]), &words(raw));
+    assert_eq!(
+        reference(&["cat", "\"$ROOT/src\""]),
+        Some(("ROOT".to_owned(), "/src".to_owned()))
+    );
+    assert_eq!(reference(&["\"$ROOT/src\""]), None);
+
+    // Python slices clamp: past the end stops at the end, and `start > end` is empty.
+    let text = ShellText::new("aé\u{301}b");
+    assert_eq!(text.slice(1, 9), "é\u{301}b");
+    assert_eq!(text.slice(3, 1), "");
+    assert_eq!(text.slice(9, 12), "");
+
+    // Indices past the segments neither panic nor invent a pipe.
+    let segments = split_shell_segments(&tokens("cat a | wc -l"));
+    assert_eq!(pipeline_read_indices(&segments, 1), vec![0]);
+    assert_eq!(pipeline_read_indices(&segments, 5), Vec::<usize>::new());
+    assert_eq!(compound_stage_start(&segments, 1), 1);
+    assert_eq!(compound_stage_start(&segments, 9), 1);
+
+    // A stdin operand without its source position stays unproven.
+    let command = "bash <<< 'echo hi'";
+    let scan = scan_shell_command(command, ShellDialect::Bash)?;
+    let raw = words(&["bash", "<<<", "'echo hi'"]);
+    let Ok([segment]) = <[_; 1]>::try_from(split_shell_segments(&scan.tokens)) else {
+        panic!("{command:?} is one segment");
+    };
+    let (_, proven) = shell_stdin_arguments(&segment, None, &scan, &raw);
+    assert_eq!(proven, words(&["bash", "-c", "echo hi\n"]));
+    let mut truncated = segment.clone();
+    truncated.positions.pop();
+    let (_, unproven) = shell_stdin_arguments(&truncated, None, &scan, &raw);
+    assert_eq!(unproven, words(&["bash", "<<<", "echo hi"]));
+    Ok(())
+}
+
+#[test]
+fn archive_options_casefold_like_python() {
+    // `str.casefold` folds `ſ` to `s` and `ﬀ` to `ff`; `ß` folds to `ss`, which is not `-spf`.
+    for (cmd, option, unknown) in [
+        ("7z", "-\u{17f}pf", true),
+        ("7z", "-sp\u{fb00}", true),
+        ("7z", "-spf", true),
+        ("7z", "-\u{df}pf", false),
+        ("unrar", "-\u{17f}pf", false),
+        ("unrar", "-ep3", true),
+    ] {
+        let parts = words(&[cmd, "x", option, "a.7z"]);
+        let Some(metadata) = classify_archive_command(cmd, &parts, Some("/r")) else {
+            panic!("{cmd} {option} extracts");
+        };
+        assert!(metadata.repo_mutation, "{cmd} {option}");
+        let mut expected = json!({
+            "canonical_tree_write_paths": ["/r"],
+            "canonical_tree_write_cwds": {"/r": ["/r"]},
+        });
+        if unknown {
+            expected["_canonical_repo_mutation_scope_unknown"] = json!(true);
+            expected["canonical_tree_write_scope_unknown"] = json!(true);
+        }
+        assert_eq!(
+            metadata.extra.map(Value::Object),
+            Some(expected),
+            "{cmd} {option}"
         );
     }
 }

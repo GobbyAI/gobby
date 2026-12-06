@@ -4,14 +4,13 @@ mod arguments;
 pub(super) mod expansion;
 mod program;
 
-use super::execution::{SCRIPT_READ_BUDGET, read_script_body};
 use super::commands::CommandInputs;
+use super::execution::{SCRIPT_READ_BUDGET, read_script_body};
 use super::navigation::{ReadScope, SourceRead};
 use super::paths::{rebase_shell_paths, unique};
 use super::segments::{SegmentKind, ShellSegmentMetadata};
 use super::shell::{
-    contains_unexpanded_shell_reference, looks_file_like, looks_path_target,
-    shell_positional_args,
+    contains_unexpanded_shell_reference, looks_file_like, looks_path_target, shell_positional_args,
 };
 use crate::seams::{CheckoutReadError, NodeCheckoutBackend};
 use arguments::{SedOperands, sed_file_operands};
@@ -63,7 +62,10 @@ pub(crate) fn classify_sed_segment<B: NodeCheckoutBackend>(
         && bsd_operands.script_files.is_empty()
         && let [program] = bsd_operands.programs.as_slice()
     {
-        extra.insert("_canonical_sed_bsd_program".into(), Value::String(program.clone()));
+        extra.insert(
+            "_canonical_sed_bsd_program".into(),
+            Value::String(program.clone()),
+        );
     }
     let mut metadata = ShellSegmentMetadata::new(SegmentKind::Write);
     metadata.paths = writes.clone();

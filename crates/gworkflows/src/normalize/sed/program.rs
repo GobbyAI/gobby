@@ -209,7 +209,12 @@ fn program_write_paths(program: &[char], regex_brackets: bool, bsd: bool) -> (Ve
                     index += 1;
                 }
                 let label = text(program, start, index);
-                if label.split(py_isspace).filter(|word| !word.is_empty()).count() > 1 {
+                if label
+                    .split(py_isspace)
+                    .filter(|word| !word.is_empty())
+                    .count()
+                    > 1
+                {
                     // GNU ends labels at whitespace; BSD may consume the whole line.
                     return (paths, true);
                 }

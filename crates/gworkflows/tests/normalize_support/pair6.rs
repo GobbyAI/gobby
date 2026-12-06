@@ -735,7 +735,6 @@ fn checkout(vector: &Vector) -> Result<Checkout, String> {
     })
 }
 
-/// Replace `{repo}` in every string, keys included.
 /// Absolute directories that rows with a checkout name outside it. Each is rebased under
 /// the temporary root, in input and expectation alike, so no replay probes the host disk.
 const HOST_DIRECTORIES: [&str; 1] = ["/worktree"];
@@ -753,6 +752,7 @@ fn rebase_host(text: &str, root: &str) -> String {
     text.replace("{repo}", root)
 }
 
+/// Replace `{repo}` in every string, keys included.
 fn substitute(value: &Value, root: Option<&str>) -> Value {
     let Some(root) = root else {
         return value.clone();

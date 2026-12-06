@@ -60,8 +60,10 @@ pub(crate) fn classify_file_command<B: NodeCheckoutBackend>(
     let rest = parts.get(1..).unwrap_or_default();
     Ok(match cmd {
         "uniq" => {
-            let mut option_args: BTreeSet<String> =
-                UNIQ_VALUE_OPTIONS.iter().map(|&option| option.to_owned()).collect();
+            let mut option_args: BTreeSet<String> = UNIQ_VALUE_OPTIONS
+                .iter()
+                .map(|&option| option.to_owned())
+                .collect();
             option_args.extend(
                 rest.iter()
                     .map(|part| option_name(part))
@@ -72,7 +74,11 @@ pub(crate) fn classify_file_command<B: NodeCheckoutBackend>(
             if operands.len() > 1 && operands[1] != "-" {
                 write(rebase_shell_paths(&operands[1..2], cwd), true)
             } else {
-                let first: Vec<&String> = operands.iter().take(1).filter(|path| *path != "-").collect();
+                let first: Vec<&String> = operands
+                    .iter()
+                    .take(1)
+                    .filter(|path| *path != "-")
+                    .collect();
                 let mut metadata = ShellSegmentMetadata::new(SegmentKind::Read);
                 metadata.paths = rebase_shell_paths(&first, cwd);
                 metadata
@@ -97,7 +103,10 @@ pub(crate) fn classify_file_command<B: NodeCheckoutBackend>(
             metadata
         }
         "perl" => match perl_inplace_operands(parts) {
-            Some(inplace) => write(unique(rebase_shell_paths(&path_targets(&inplace), cwd)), true),
+            Some(inplace) => write(
+                unique(rebase_shell_paths(&path_targets(&inplace), cwd)),
+                true,
+            ),
             None => ShellSegmentMetadata::new(SegmentKind::Execute),
         },
         "tee" => {
@@ -116,7 +125,10 @@ pub(crate) fn classify_file_command<B: NodeCheckoutBackend>(
             let paths = file_transfer_paths(cmd, parts, cwd, base_cwd, reads)?;
             write(paths, !matches!(cmd, "mv" | "ln"))
         }
-        "truncate" => write(rebase_shell_paths(&truncate_positional_paths(parts), cwd), true),
+        "truncate" => write(
+            rebase_shell_paths(&truncate_positional_paths(parts), cwd),
+            true,
+        ),
         _ => ShellSegmentMetadata::new(SegmentKind::Execute),
     })
 }

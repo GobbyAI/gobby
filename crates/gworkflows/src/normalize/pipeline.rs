@@ -5,9 +5,7 @@ use super::commands::{CommandInputs, classify_base_command, shell_command_name};
 use super::interpreter_segments::{InterpreterSource, PythonExecution};
 use super::redirects::has_mutating_output_redirection;
 use super::segments::SegmentKind;
-use super::shell::{
-    ShellToken, has_shell_input_redirection, kept_after_redirections,
-};
+use super::shell::{ShellToken, has_shell_input_redirection, kept_after_redirections};
 use crate::seams::{CheckoutReadError, NodeCheckoutBackend};
 use std::path::Path;
 
@@ -68,14 +66,20 @@ pub(crate) fn is_read_only_pipeline_stage<B: NodeCheckoutBackend>(
     }
     let cmd = shell_command_name(first);
     if !READ_ONLY_FILTERS.contains(&cmd) {
-        return Ok(inputs.interpreters.python_pipeline_evidence(parts).0 == PythonExecution::ReadOnly);
+        return Ok(
+            inputs.interpreters.python_pipeline_evidence(parts).0 == PythonExecution::ReadOnly
+        );
     }
     let command_tokens = &tokens[tokens.len().saturating_sub(parts.len())..];
     let kept = kept_after_redirections(command_tokens, true);
     let raw_parts = match raw_parts {
         // Python pairs tokens and raw words strictly; a length mismatch proves nothing.
         Some(raw) if raw.len() != command_tokens.len() => return Ok(false),
-        Some(raw) => Some(kept.iter().map(|&index| raw[index].clone()).collect::<Vec<_>>()),
+        Some(raw) => Some(
+            kept.iter()
+                .map(|&index| raw[index].clone())
+                .collect::<Vec<_>>(),
+        ),
         None => None,
     };
     let words: Vec<String> = kept
@@ -84,8 +88,15 @@ pub(crate) fn is_read_only_pipeline_stage<B: NodeCheckoutBackend>(
         .collect();
     // Only stdin-only filters can skip ordinary command classification. Explicit file
     // operands retain the same read or mutation semantics at every stage.
-    let metadata =
-        classify_base_command(&words, cwd, true, base_cwd, raw_parts.as_deref(), false, inputs)?;
+    let metadata = classify_base_command(
+        &words,
+        cwd,
+        true,
+        base_cwd,
+        raw_parts.as_deref(),
+        false,
+        inputs,
+    )?;
     Ok(metadata.paths.is_empty()
         && !metadata.repo_mutation
         && metadata.proven_read_only()
@@ -94,7 +105,10 @@ pub(crate) fn is_read_only_pipeline_stage<B: NodeCheckoutBackend>(
 
 /// Side-effect-free `echo` segments used as output markers.
 pub(crate) fn is_neutral_echo_segment(tokens: &[ShellToken], parts: &[String]) -> bool {
-    if parts.first().is_none_or(|first| shell_command_name(first) != "echo") {
+    if parts
+        .first()
+        .is_none_or(|first| shell_command_name(first) != "echo")
+    {
         return false;
     }
     if has_shell_input_redirection(tokens) || has_mutating_output_redirection(tokens) {

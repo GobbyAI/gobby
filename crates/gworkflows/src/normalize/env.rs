@@ -6,9 +6,8 @@ use std::sync::LazyLock;
 pub(crate) const UNRESOLVED_DIRECTORY: &str = "$GOBBY_UNRESOLVED_DIRECTORY";
 pub(crate) const UNRESOLVED_WRAPPER: &str = "$GOBBY_UNRESOLVED_WRAPPER";
 
-static DURATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A(?:\d+(?:\.\d*)?|\.\d+)[smhd]?\z").expect("duration pattern")
-});
+static DURATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A(?:\d+(?:\.\d*)?|\.\d+)[smhd]?\z").expect("duration pattern"));
 static ASSIGNMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[A-Za-z_][A-Za-z0-9_]*\+?=").expect("assignment pattern"));
 static TIME_REPORT_FLAGS: LazyLock<Regex> =
@@ -116,14 +115,20 @@ pub(crate) fn utility_command(parts: &[String]) -> Vec<String> {
             return Vec::new();
         }
         let takes_value = match name {
-            "time" if TIME_REPORT_FLAGS.is_match(word)
-                || matches!(word, "--portability" | "--quiet" | "--verbose") =>
+            "time"
+                if TIME_REPORT_FLAGS.is_match(word)
+                    || matches!(word, "--portability" | "--quiet" | "--verbose") =>
             {
                 false
             }
             "time" if matches!(word, "-f" | "--format") => true,
             "time" if word.starts_with("--format=") => false,
-            "timeout" if matches!(word, "--foreground" | "--preserve-status" | "--verbose" | "-v") => {
+            "timeout"
+                if matches!(
+                    word,
+                    "--foreground" | "--preserve-status" | "--verbose" | "-v"
+                ) =>
+            {
                 false
             }
             "timeout" if matches!(word, "-s" | "--signal" | "-k" | "--kill-after") => true,
@@ -138,7 +143,12 @@ pub(crate) fn utility_command(parts: &[String]) -> Vec<String> {
                 true
             }
             "nice" if NICE_ADJUSTMENT.is_match(word) => false,
-            "stdbuf" if matches!(word, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") => {
+            "stdbuf"
+                if matches!(
+                    word,
+                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                ) =>
+            {
                 true
             }
             "stdbuf" if starts(&["-i", "-o", "-e", "--input=", "--output=", "--error="]) => false,
@@ -155,10 +165,7 @@ pub(crate) fn utility_command(parts: &[String]) -> Vec<String> {
         }
     }
     if name == "timeout" {
-        if !parts
-            .get(index)
-            .is_some_and(|word| DURATION.is_match(word))
-        {
+        if !parts.get(index).is_some_and(|word| DURATION.is_match(word)) {
             return unresolved();
         }
         index += 1;

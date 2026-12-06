@@ -26,6 +26,9 @@ pub(crate) fn unknown_write_metadata() -> Map<String, Value> {
     metadata.insert("canonical_tool_kind".into(), Value::from("write"));
     metadata.insert("canonical_tool_confidence".into(), Value::from("low"));
     metadata.insert("canonical_repo_mutation".into(), Value::Bool(true));
-    metadata.insert("canonical_repo_mutation_scope_unknown".into(), Value::Bool(true));
+    metadata.insert(
+        "canonical_repo_mutation_scope_unknown".into(),
+        Value::Bool(true),
+    );
     metadata
 }

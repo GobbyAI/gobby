@@ -65,7 +65,10 @@ pub(crate) struct ArchiveGrammar<'a> {
 }
 
 /// Keep option operands out of mode flags and destination switches.
-pub(crate) fn archive_options(parts: &[String], grammar: &ArchiveGrammar<'_>) -> (BTreeSet<String>, Vec<String>) {
+pub(crate) fn archive_options(
+    parts: &[String],
+    grammar: &ArchiveGrammar<'_>,
+) -> (BTreeSet<String>, Vec<String>) {
     let mut flags = BTreeSet::new();
     let mut directories = Vec::new();
     let mut index = 1;
@@ -85,7 +88,10 @@ pub(crate) fn archive_options(parts: &[String], grammar: &ArchiveGrammar<'_>) ->
                     Some(value) => value.to_owned(),
                     None => {
                         index += 1;
-                        parts.get(index).map_or(UNRESOLVED, String::as_str).to_owned()
+                        parts
+                            .get(index)
+                            .map_or(UNRESOLVED, String::as_str)
+                            .to_owned()
                     }
                 };
                 if grammar.directory_options.contains(&option) {
@@ -111,9 +117,15 @@ pub(crate) fn archive_options(parts: &[String], grammar: &ArchiveGrammar<'_>) ->
                 };
                 if value.is_empty() {
                     index += 1;
-                    value = parts.get(index).map_or(UNRESOLVED, String::as_str).to_owned();
+                    value = parts
+                        .get(index)
+                        .map_or(UNRESOLVED, String::as_str)
+                        .to_owned();
                 }
-                if grammar.directory_options.contains(&option.to_string().as_str()) {
+                if grammar
+                    .directory_options
+                    .contains(&option.to_string().as_str())
+                {
                     directories.push(value);
                 }
                 if !old_options {
@@ -137,7 +149,10 @@ fn unzip_grammar() -> ArchiveGrammar<'static> {
 
 pub(crate) fn unzip_destination(parts: &[String], cwd: Option<&str>) -> Option<Vec<String>> {
     let (flags, directories) = archive_options(parts, &unzip_grammar());
-    if "Zlptvczh".chars().any(|flag| flags.contains(&flag.to_string())) {
+    if "Zlptvczh"
+        .chars()
+        .any(|flag| flags.contains(&flag.to_string()))
+    {
         return None;
     }
     if directories.is_empty() {
@@ -147,12 +162,41 @@ pub(crate) fn unzip_destination(parts: &[String], cwd: Option<&str>) -> Option<V
     }
 }
 
-/// Python `str.casefold` for the ASCII option spellings compared here.
+/// Python `str.casefold`, as far as the comparisons here can tell: every result is
+/// compared to an ASCII spelling, by equality or prefix. Casefolding differs from
+/// lowercasing only for the characters below where its result holds ASCII; any other
+/// difference yields non-ASCII text, which fails those comparisons either way.
 fn fold(word: &str) -> String {
-    word.to_lowercase()
+    let mut folded = String::with_capacity(word.len());
+    for ch in word.chars() {
+        match ch {
+            'ß' | 'ẞ' => folded.push_str("ss"),
+            'ŉ' => folded.push_str("ʼn"),
+            'ſ' => folded.push('s'),
+            'ǰ' => folded.push_str("j\u{30c}"),
+            'ẖ' => folded.push_str("h\u{331}"),
+            'ẗ' => folded.push_str("t\u{308}"),
+            'ẘ' => folded.push_str("w\u{30a}"),
+            'ẙ' => folded.push_str("y\u{30a}"),
+            'ẚ' => folded.push_str("aʾ"),
+            'ﬀ' => folded.push_str("ff"),
+            'ﬁ' => folded.push_str("fi"),
+            'ﬂ' => folded.push_str("fl"),
+            'ﬃ' => folded.push_str("ffi"),
+            'ﬄ' => folded.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => folded.push_str("st"),
+            _ => folded.extend(ch.to_lowercase()),
+        }
+    }
+    folded
 }
 
-pub(crate) fn option_directories(parts: &[String], cwd: Option<&str>, short: &str, long: &str) -> Vec<String> {
+pub(crate) fn option_directories(
+    parts: &[String],
+    cwd: Option<&str>,
+    short: &str,
+    long: &str,
+) -> Vec<String> {
     let mut directories = Vec::new();
     let mut index = 1;
     let short_length = short.chars().count();
@@ -164,9 +208,18 @@ pub(crate) fn option_directories(parts: &[String], cwd: Option<&str>, short: &st
         let option = fold(word);
         if option == short || option == long {
             index += 1;
-            directories.push(parts.get(index).map_or(UNRESOLVED, String::as_str).to_owned());
+            directories.push(
+                parts
+                    .get(index)
+                    .map_or(UNRESOLVED, String::as_str)
+                    .to_owned(),
+            );
         } else if option.starts_with(&format!("{long}=")) {
-            directories.push(word.split_once('=').map_or("", |(_, value)| value).to_owned());
+            directories.push(
+                word.split_once('=')
+                    .map_or("", |(_, value)| value)
+                    .to_owned(),
+            );
         } else if option.starts_with(short) && word.chars().count() > short_length {
             directories.push(word.chars().skip(short_length).collect());
         }
@@ -183,7 +236,11 @@ fn options_before_separator(parts: &[String]) -> &[String] {
     }
 }
 
-pub(crate) fn other_archive_destinations(cmd: &str, parts: &[String], cwd: Option<&str>) -> Option<Vec<String>> {
+pub(crate) fn other_archive_destinations(
+    cmd: &str,
+    parts: &[String],
+    cwd: Option<&str>,
+) -> Option<Vec<String>> {
     match cmd {
         "unzip" => unzip_destination(parts, cwd),
         "7z" | "7za" | "7zz" | "7zr" | "unrar" | "rar" => {
@@ -197,7 +254,8 @@ pub(crate) fn other_archive_destinations(cmd: &str, parts: &[String], cwd: Optio
                 return None;
             }
             if matches!(cmd, "unrar" | "rar") {
-                let output_directories = option_directories(parts, cwd, "-op", "--output-directory");
+                let output_directories =
+                    option_directories(parts, cwd, "-op", "--output-directory");
                 let operands: Vec<&String> = parts[operation + 1..]
                     .iter()
                     .filter(|word| !word.starts_with('-'))
@@ -223,7 +281,10 @@ pub(crate) fn other_archive_destinations(cmd: &str, parts: &[String], cwd: Optio
                 }
                 return Some(rebase_shell_paths(&paths, cwd));
             }
-            if options_before_separator(parts).iter().any(|word| word == "-so") {
+            if options_before_separator(parts)
+                .iter()
+                .any(|word| word == "-so")
+            {
                 return None;
             }
             let directories = option_directories(parts, cwd, "-o", "--output-directory");
@@ -259,7 +320,11 @@ pub(crate) fn other_archive_destinations(cmd: &str, parts: &[String], cwd: Optio
             };
             match cmd {
                 "cpio" => {
-                    if !(has("i") || has("--extract")) || has("t") || has("--list") || has("--to-stdout") {
+                    if !(has("i") || has("--extract"))
+                        || has("t")
+                        || has("--list")
+                        || has("--to-stdout")
+                    {
                         return None;
                     }
                     Some(with_default(directories))
@@ -306,7 +371,10 @@ pub(crate) fn classify_ditto_command(parts: &[String], cwd: Option<&str>) -> She
         metadata.read_only = Some(true);
         return metadata;
     }
-    let value_options: BTreeSet<String> = DITTO_VALUE_OPTIONS.iter().map(|&option| option.to_owned()).collect();
+    let value_options: BTreeSet<String> = DITTO_VALUE_OPTIONS
+        .iter()
+        .map(|&option| option.to_owned())
+        .collect();
     let operands = shell_positional_args_after(parts, 1, "", Some(&value_options), None);
     let destination: Vec<&str> = match operands.split_last() {
         Some((last, rest)) if !rest.is_empty() => vec![last.as_str()],
@@ -331,12 +399,22 @@ pub(crate) fn classify_ditto_command(parts: &[String], cwd: Option<&str>) -> She
             || DITTO_KNOWN_LONG_FLAGS.contains(&flag.as_str())
     };
     // Unknown switches (including --keepBinaries) can add destinations not proved here.
-    let unknown = flags.iter().any(|flag| !known(flag)) || (flags.contains("c") && flags.contains("x"));
+    let unknown =
+        flags.iter().any(|flag| !known(flag)) || (flags.contains("c") && flags.contains("x"));
     let mut extra = Map::new();
     extra.insert("canonical_tree_write_paths".into(), json!(tree_paths));
-    extra.insert("canonical_tree_write_cwds".into(), tree_write_cwds(&tree_paths, cwd));
-    extra.insert("canonical_tree_write_scope_unknown".into(), Value::Bool(unknown));
-    extra.insert("_canonical_repo_mutation_scope_unknown".into(), Value::Bool(unknown));
+    extra.insert(
+        "canonical_tree_write_cwds".into(),
+        tree_write_cwds(&tree_paths, cwd),
+    );
+    extra.insert(
+        "canonical_tree_write_scope_unknown".into(),
+        Value::Bool(unknown),
+    );
+    extra.insert(
+        "_canonical_repo_mutation_scope_unknown".into(),
+        Value::Bool(unknown),
+    );
     write_metadata(paths, extra)
 }
 
@@ -358,7 +436,9 @@ pub(crate) fn classify_archive_command(
         // option spelling alone does not prove arbitrary archive contents confined.
         let unknown = match cmd {
             "unzip" => archive_options(parts, &unzip_grammar()).0.contains(":"),
-            "7z" | "7za" | "7zz" | "7zr" => options.iter().any(|word| fold(word).starts_with("-spf")),
+            "7z" | "7za" | "7zz" | "7zr" => {
+                options.iter().any(|word| fold(word).starts_with("-spf"))
+            }
             "unrar" | "rar" => options.iter().any(|word| fold(word).starts_with("-ep3")),
             _ => matches!(cmd, "cpio" | "pax"),
         };
@@ -366,10 +446,19 @@ pub(crate) fn classify_archive_command(
     };
     let mut extra = Map::new();
     extra.insert("canonical_tree_write_paths".into(), json!(paths));
-    extra.insert("canonical_tree_write_cwds".into(), tree_write_cwds(&paths, cwd));
+    extra.insert(
+        "canonical_tree_write_cwds".into(),
+        tree_write_cwds(&paths, cwd),
+    );
     if unknown {
-        extra.insert("_canonical_repo_mutation_scope_unknown".into(), Value::Bool(true));
-        extra.insert("canonical_tree_write_scope_unknown".into(), Value::Bool(true));
+        extra.insert(
+            "_canonical_repo_mutation_scope_unknown".into(),
+            Value::Bool(true),
+        );
+        extra.insert(
+            "canonical_tree_write_scope_unknown".into(),
+            Value::Bool(true),
+        );
     }
     Some(write_metadata(paths, extra))
 }

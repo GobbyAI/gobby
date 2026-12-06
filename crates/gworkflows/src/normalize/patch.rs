@@ -140,7 +140,14 @@ fn lines_keeping_ends(text: &str) -> Vec<&str> {
     for (index, ch) in text.char_indices() {
         if matches!(
             ch,
-            '\n' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            '\n' | '\u{b}'
+                | '\u{c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
         ) {
             let end = index + ch.len_utf8();
             lines.push(&text[start..end]);
@@ -231,15 +238,17 @@ pub(crate) fn classify_patch<B: NodeCheckoutBackend>(
         return Ok(metadata);
     }
     // A different input grammar, backup prefix or debug mode invalidates the proof.
-    if options
-        .flags
-        .iter()
-        .any(|flag| !matches!(flag.as_str(), "u" | "f" | "t" | "s" | "R" | "N" | "l" | "E" | "posix"))
-        || options
-            .values
-            .iter()
-            .any(|(key, _)| !matches!(key.as_str(), "d" | "i" | "o" | "r" | "z" | "V" | "g" | "p" | "F"))
-    {
+    if options.flags.iter().any(|flag| {
+        !matches!(
+            flag.as_str(),
+            "u" | "f" | "t" | "s" | "R" | "N" | "l" | "E" | "posix"
+        )
+    }) || options.values.iter().any(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "d" | "i" | "o" | "r" | "z" | "V" | "g" | "p" | "F"
+        )
+    }) {
         return Ok(unknown_write());
     }
     let value = |key: &str| {
