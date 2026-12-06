@@ -233,7 +233,7 @@ pub enum FilesHomeError {
     #[error("staging cleanup failed after {cause}: {cleanup}")]
     StageCleanup {
         cause: Box<FilesHomeError>,
-        cleanup: std::io::Error,
+        cleanup: Box<FilesHomeError>,
     },
     #[error("files_home I/O failed: {0}")]
     Io(#[from] std::io::Error),

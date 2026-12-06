@@ -511,11 +511,11 @@ impl FilesHome {
             self.publish(&parent, &temp)
         })();
         if let Err(error) = staged {
-            if let Err(cleanup) = remove_stage(directory, &temp, &file) {
+            if let Err(cleanup) = self.remove_stage(directory, &temp, &file) {
                 if self.held.regular_leaf {
                     return Err(FilesHomeError::StageCleanup {
                         cause: Box::new(error),
-                        cleanup,
+                        cleanup: Box::new(cleanup),
                     });
                 }
                 log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
@@ -644,20 +644,59 @@ impl FilesHome {
             Err(error) => return Err(error),
         };
         let directory = parent.directory.as_raw_fd();
+        self.unlink_captured(directory, &parent.leaf, capture.as_raw_fd(), expected)
+    }
+
+    /// Removes this publication's stage `temp`, which holds `file`. An export hold takes the
+    /// name through the capture, so only that object is removed: an entry found there instead
+    /// is restored and refused, and an entry that takes the name after the stage left it is
+    /// never touched. The private home, whose root no other user can write, unlinks by name.
+    fn remove_stage(
+        &self,
+        directory: RawFd,
+        temp: &CStr,
+        file: &File,
+    ) -> Result<(), FilesHomeError> {
+        if !self.held.regular_leaf {
+            return Ok(sys::unlink_at(directory, temp, 0)?);
+        }
+        let staged = sys::identity(&sys::fstat(file.as_fd())?);
+        let capture = self.capture().ok_or(FilesHomeError::CaptureUnavailable)?;
+        match self.unlink_captured(directory, temp, capture.as_raw_fd(), staged)? {
+            Unlinked::Removed | Unlinked::Missing => Ok(()),
+            Unlinked::Changed => {
+                Err(io::Error::other("the staging name holds another object").into())
+            }
+            Unlinked::Conflict { parked } => Err(FilesHomeError::AfterCapture {
+                step: CaptureStep::Restore,
+                parked: Some(parked),
+                restored: false,
+            }),
+        }
+    }
+
+    /// Moves `leaf` below `directory` into `capture`, then removes it there only when it is the
+    /// object `expected` identifies; another object is restored to `leaf`, or parked when a
+    /// third took that name meanwhile.
+    fn unlink_captured(
+        &self,
+        directory: RawFd,
+        leaf: &CStr,
+        capture: RawFd,
+        expected: Identity,
+    ) -> Result<Unlinked, FilesHomeError> {
         let captured = RelName(Uuid::new_v4().simple().to_string());
         let captured_name = sys::c_name(captured.0.as_bytes())?;
-        let capture = capture.as_raw_fd();
         pause!(&self.hooks, BeforeCapture);
-        match sys::rename_at(directory, &parent.leaf, capture, &captured_name) {
+        match sys::rename_at(directory, leaf, capture, &captured_name) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Unlinked::Missing),
             Err(error) => return Err(error.into()),
         }
         pause!(&self.hooks, AfterCapture);
         let restore = || {
-            fault!(&self.hooks, CaptureRestore).and_then(|()| {
-                sys::rename_no_replace(capture, &captured_name, directory, &parent.leaf)
-            })
+            fault!(&self.hooks, CaptureRestore)
+                .and_then(|()| sys::rename_no_replace(capture, &captured_name, directory, leaf))
         };
         let recover = |step: CaptureStep, error: io::Error| {
             log::warn!("files_home unlink failed at {step:?} after capture: {error}");
@@ -785,17 +824,5 @@ fn regular_leaf(parent: &Parent) -> Result<Option<Identity>, FilesHomeError> {
         },
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
-    }
-}
-
-/// Removes the staging name `temp` only while it still names `file`; a name already gone is
-/// nothing to clean, and another object found there is left in place and refused.
-fn remove_stage(directory: RawFd, temp: &CStr, file: &File) -> io::Result<()> {
-    let staged = sys::identity(&sys::fstat(file.as_fd())?);
-    match sys::stat_at(directory, temp) {
-        Ok(status) if sys::identity(&status) == staged => sys::unlink_at(directory, temp, 0),
-        Ok(_) => Err(io::Error::other("the staging name holds another object")),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
     }
 }
