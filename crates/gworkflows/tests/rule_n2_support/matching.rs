@@ -253,13 +253,14 @@ fn exhaust_fallback(pattern: &CompiledPattern, subject: &str) -> Result<bool, Pa
 fn fallback_exhaustion_preserves_block_and_denies_exemption() {
     let run = MATCH_WITH_SEARCH.expect("missing RULE-N2 command matcher search seam");
     let fallback = r"^(?=printf)printf";
+    let fallback_miss = r"^(?=echo)echo";
     let command = "printf sample";
     let ordinary = [
         ("positive", json!([fallback]), Value::Null, true, false),
         ("negated", json!([fallback]), Value::Null, false, false),
         (
             "any",
-            json!([fallback, "^printf"]),
+            json!([fallback_miss, "^printf"]),
             Value::Null,
             true,
             false,
