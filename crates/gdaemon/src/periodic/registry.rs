@@ -147,9 +147,6 @@ impl NativeStop {
 /// One run of a native step.
 pub type NativeFuture = Pin<Box<dyn Future<Output = NativeOutcome> + Send>>;
 
-pub type NativeIterationFuture =
-    Pin<Box<dyn Future<Output = (NativeOutcome, Option<Duration>)> + Send>>;
-
 /// A Rust step the driver runs as its own task, timed by the driver.
 pub trait NativeStep: Send + Sync {
     fn run(&self, stop: NativeStop) -> NativeFuture;
@@ -157,19 +154,6 @@ pub trait NativeStep: Send + Sync {
     /// Run within a worker attempt using the exchange that owns that generation.
     fn run_for_worker(&self, stop: NativeStop, _worker: &dyn super::WorkerPort) -> NativeFuture {
         self.run(stop)
-    }
-
-    /// Return this iteration's outcome and its optional override of the group cadence.
-    fn run_iteration(
-        &self,
-        stop: NativeStop,
-        worker: Option<&dyn super::WorkerPort>,
-    ) -> NativeIterationFuture {
-        let run = match worker {
-            Some(worker) => self.run_for_worker(stop, worker),
-            None => self.run(stop),
-        };
-        Box::pin(async move { (run.await, None) })
     }
 }
 

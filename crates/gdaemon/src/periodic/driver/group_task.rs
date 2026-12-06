@@ -439,7 +439,10 @@ impl GroupTask {
             return Err(Halt::Exit);
         }
         let stop = NativeStop(self.native_stop.clone());
-        let mut run = native.run_iteration(stop, worker);
+        let mut run = match worker {
+            Some(worker) => native.run_for_worker(stop, worker),
+            None => native.run(stop),
+        };
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,
@@ -457,7 +460,7 @@ impl GroupTask {
             }
             _ = stopping(&mut self.mode) => None,
         };
-        let Some((outcome, next_delay)) = outcome else {
+        let Some(outcome) = outcome else {
             // The step was told to stop with the lease; it gets a bounded time to do so.
             let _ = timeout(NATIVE_STOP_BOUND, run).await;
             return Err(Halt::Exit);
@@ -468,7 +471,7 @@ impl GroupTask {
             error: outcome.error,
             timed_out: false,
             end: Instant::now(),
-            next_delay,
+            next_delay: outcome.next_delay,
         })
     }
 }

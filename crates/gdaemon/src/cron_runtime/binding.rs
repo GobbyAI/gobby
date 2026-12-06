@@ -22,8 +22,7 @@ use uuid::Uuid;
 
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, LEASE_LOSS_BOUND};
 use crate::periodic::driver::Backoff;
-use crate::periodic::registry::NativeIterationFuture;
-use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry, WorkerPort};
+use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry};
 
 use super::actions::DomainActions;
 use super::{CLEANUP_GROUP, CronRuntime, TICK_GROUP};
@@ -486,16 +485,7 @@ struct CronStep {
 }
 
 impl NativeStep for CronStep {
-    fn run(&self, stop: NativeStop) -> NativeFuture {
-        let run = self.run_iteration(stop, None);
-        Box::pin(async move { run.await.0 })
-    }
-
-    fn run_iteration(
-        &self,
-        mut stop: NativeStop,
-        _worker: Option<&dyn WorkerPort>,
-    ) -> NativeIterationFuture {
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
         let lease = Arc::clone(&self.lease);
         let group = self.group;
         Box::pin(async move {
@@ -516,14 +506,11 @@ impl NativeStep for CronStep {
                 () = stop.stopped() => Ok(()),
                 result = action => result,
             };
-            (
-                NativeOutcome {
-                    ok: result.is_ok(),
-                    error: result.err().map(|error| error.to_string()),
-                    next_delay: None,
-                },
+            NativeOutcome {
+                ok: result.is_ok(),
+                error: result.err().map(|error| error.to_string()),
                 next_delay,
-            )
+            }
         })
     }
 }

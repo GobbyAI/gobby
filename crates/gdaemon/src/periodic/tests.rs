@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 use super::*;
-use crate::periodic::registry::NativeIterationFuture;
 
 const GENERATION: u64 = 7;
 const MS: Duration = Duration::from_millis(1);
@@ -1348,21 +1347,19 @@ async fn command_loop_keeps_native_cadence_while_admission_waits() {
     );
 }
 
+/// A step that implements only `run` and reports a 3 s next delay from its first run.
 struct VariableCadence(ProbeNative);
 
 impl NativeStep for VariableCadence {
     fn run(&self, stop: NativeStop) -> NativeFuture {
-        self.0.run(stop)
-    }
-
-    fn run_iteration(
-        &self,
-        stop: NativeStop,
-        _worker: Option<&dyn WorkerPort>,
-    ) -> NativeIterationFuture {
-        let delay = (self.0.run_count() == 0).then_some(3 * SECOND);
-        let run = self.run(stop);
-        Box::pin(async move { (run.await, delay) })
+        let next_delay = (self.0.run_count() == 0).then_some(3 * SECOND);
+        let run = self.0.run(stop);
+        Box::pin(async move {
+            NativeOutcome {
+                next_delay,
+                ..run.await
+            }
+        })
     }
 }
 

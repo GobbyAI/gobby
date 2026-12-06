@@ -430,25 +430,6 @@ async fn stale_schedule_cannot_displace_the_active_generation() {
     assert_eq!(generation, Some(GENERATION + 1));
 }
 
-/// A step that implements only `run` and reports an explicit next delay from its first run.
-struct ReportedDelay {
-    probe: ProbeNative,
-    delay: Duration,
-}
-
-impl NativeStep for ReportedDelay {
-    fn run(&self, stop: NativeStop) -> NativeFuture {
-        let next_delay = (self.probe.run_count() == 0).then_some(self.delay);
-        let run = self.probe.run(stop);
-        Box::pin(async move {
-            NativeOutcome {
-                next_delay,
-                ..run.await
-            }
-        })
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn native_delay_anchors_at_finish() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
@@ -458,12 +439,8 @@ async fn native_delay_anchors_at_finish() {
         "anchored-step",
         10 * SECOND,
     )]));
-    let step = ReportedDelay {
-        probe: probe.clone(),
-        delay: 3 * SECOND,
-    };
     registry
-        .bind_native("anchored-step", Arc::new(step))
+        .bind_native("anchored-step", Arc::new(VariableCadence(probe.clone())))
         .expect("bind the native step");
     let origin = Instant::now();
     let handle = driver(&registry);
@@ -486,12 +463,8 @@ async fn mixed_native_explicit_delay_keeps_worker_order() {
         "alpha",
         vec![python("a1"), native("a2", false)],
     )]));
-    let step = ReportedDelay {
-        probe: probe.clone(),
-        delay: 3 * SECOND,
-    };
     registry
-        .bind_native("a2", Arc::new(step))
+        .bind_native("a2", Arc::new(VariableCadence(probe.clone())))
         .expect("bind the native step");
     let worker = FakeWorker::scheduling(&[("alpha", 0, &["python", "native:a2"])]);
     worker.script(
