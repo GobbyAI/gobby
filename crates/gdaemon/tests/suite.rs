@@ -237,6 +237,9 @@ mod node_internal_route;
 #[path = "nodes.rs"]
 mod nodes;
 
+#[path = "obs_family.rs"]
+mod obs_family;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 
