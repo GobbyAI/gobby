@@ -61,7 +61,9 @@ pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes)
                 "Code tasks require implementation_domain.".into(),
             ));
         }
-        let pool = pool.as_ref().ok_or(Failure::Unavailable)?;
+        let store = pool.as_ref().ok_or(Failure::Unavailable)?;
+        // Storage checks out its own connection: hold none across it.
+        drop(client);
         let task = NewTask {
             project_id,
             title: title.flatten().unwrap_or_default(),
@@ -74,7 +76,7 @@ pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes)
             validation_criteria: validation_criteria.flatten(),
             implementation_domain,
         };
-        let created = create_task(pool, &task)
+        let created = create_task(store, &task)
             .await
             .map_err(|error| match error {
                 WriteError::Invalid(message) => {
@@ -86,6 +88,7 @@ pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes)
                 other => route_internal(other),
             })?;
         let created = Uuid::parse_str(&created).map_err(route_internal)?;
+        let client = connect(&pool).await?;
         let reader: &Client = &client;
         hydrate(reader, &[created])
             .await
@@ -110,6 +113,7 @@ pub(super) async fn delete(
         let client = connect(&pool).await?;
         let task = admitted_task(&client, &parts, &reference, StatusCode::NOT_FOUND).await?;
         let pool = pool.as_ref().ok_or(Failure::Unavailable)?;
+        drop(client);
         let mode = DeleteMode {
             cascade,
             unlink: false,
@@ -165,6 +169,7 @@ pub(super) async fn add_edge(
         .await?
         .map_err(|message| Failure::value_error(StatusCode::BAD_REQUEST, message))?;
         let pool = pool.as_ref().ok_or(Failure::Unavailable)?;
+        drop(client);
         let dep_type = dep_type.unwrap_or(DependencyType::Blocks);
         let edge = add_dependency(pool, id(&task), &blocker, dep_type)
             .await
@@ -203,6 +208,7 @@ pub(super) async fn remove_edge(
             .await?
             .map_err(|message| Failure::value_error(StatusCode::NOT_FOUND, message))?;
         let pool = pool.as_ref().ok_or(Failure::Unavailable)?;
+        drop(client);
         let removed = remove_dependency(pool, id(&task), &blocker, DependencyType::Blocks)
             .await
             .map_err(|error| match error {
