@@ -567,6 +567,7 @@ async def test_release_control_is_idempotent_and_races_takeover(
     )
     stale = ws.messages_of_type("terminal_control_result")[-1]
     assert stale["reason"] == "stale_attachment"
+    assert "lease_generation" not in stale or type(stale["lease_generation"]) is int
     del first
 
 

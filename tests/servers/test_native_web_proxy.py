@@ -658,6 +658,68 @@ async def test_native_attach_history_comes_from_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_proxy_attach_reply_closes_the_opened_host_frame(
+    temp_db: HubDatabase, sample_project: dict[str, Any]
+) -> None:
+    harness = _harness(temp_db, sample_project)
+    reply_started = asyncio.Event()
+
+    class WaitingWebSocket(MockWebSocket):
+        async def send(self, message: str) -> None:
+            if json.loads(message).get("type") == "terminal_attach_result":
+                reply_started.set()
+                await asyncio.Event().wait()
+            await super().send(message)
+
+    ws = WaitingWebSocket()
+    attach = asyncio.create_task(_attach(harness, ws, harness.native_row))
+    try:
+        async with asyncio.timeout(2):
+            await reply_started.wait()
+        frame = _frame_for(harness, harness.native_row)
+        attach.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attach
+        assert frame.closed or frame.detached
+    finally:
+        if not attach.done():
+            attach.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await attach
+        await harness.server._cleanup_terminal_client(ws)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_closes_proxy_frame_before_sizing_finishes(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _harness(temp_db, sample_project)
+    ws = MockWebSocket()
+    attachment = await _attach(harness, ws, harness.native_row)
+    await _take(harness, ws, harness.native_row, attachment)
+    frame = _frame_for(harness, harness.native_row)
+    sizing_started = asyncio.Event()
+    release_sizing = asyncio.Event()
+
+    async def pause_sizing(*_args: object) -> None:
+        sizing_started.set()
+        await release_sizing.wait()
+
+    monkeypatch.setattr(harness.server, "_apply_terminal_sizing", pause_sizing)
+    cleanup = asyncio.create_task(harness.server._cleanup_terminal_client(ws))
+    try:
+        async with asyncio.timeout(2):
+            await sizing_started.wait()
+        assert harness.server.lease_registry.get(attachment) is None
+        assert frame.closed or frame.detached
+    finally:
+        release_sizing.set()
+        await cleanup
+
+
+@pytest.mark.asyncio
 async def test_disconnect_releases_lease(
     temp_db: HubDatabase, sample_project: dict[str, Any]
 ) -> None:
