@@ -153,6 +153,7 @@ impl Fixture {
         let auth = AuthState::new("fixture-boot-secret".into(), None, Default::default())
             .expect("auth state");
         let state = FrontDoorState {
+            client: gobby_daemon::front_door::proxy::client_for(StartForm::NoWorker),
             context: Arc::new(context),
             browser_testing,
             ..FrontDoorState::new(
