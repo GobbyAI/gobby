@@ -1,0 +1,218 @@
+//! Building an [`AiConfigSnapshot`] from one active-state revision.
+
+use std::collections::BTreeMap;
+
+use gobby_core::config::is_secret_reference_key;
+use gobby_runtime::config::{ActiveState, SealedBinding};
+use gobby_runtime::json::Json;
+use gobby_runtime::validation::candidate::{
+    LocatedError, LocatedTreeError, document_candidate_located,
+};
+
+use super::{ConfigError, ConfigViolation, DecisionKind, DecisionRoute};
+
+/// What a stored secret reference starts with.
+const REFERENCE: &str = "$secret:";
+/// The text the validator sees in place of a secret reference. Python validates the
+/// plaintext; a reference field's own validators accept any string.
+const REFERENCE_STANDIN: &str = "[secret reference]";
+/// The configuration roots the AI family reads: `ai.*` (the AI namespace and the
+/// embeddings) and `voice.*` (the audio capabilities).
+const ROOTS: [&str; 2] = ["ai.", "voice."];
+/// pydantic's prefix on a validator's own message, which Python's config surfaces drop.
+const VALUE_ERROR: &str = "Value error, ";
+
+/// One secret reference of the captured revision and its sealed binding, if any.
+pub(super) struct Reference {
+    pub(super) reference: String,
+    pub(super) binding: Option<SealedBinding>,
+}
+
+pub(super) struct Parts {
+    pub(super) tree: Json,
+    pub(super) references: BTreeMap<String, Reference>,
+    pub(super) literals: BTreeMap<String, String>,
+}
+
+/// Validates the AI roots of `active` as Python's `DaemonConfig` and keeps every secret
+/// reference with its own revision's binding.
+pub(super) fn parts(active: ActiveState) -> Result<Parts, ConfigError> {
+    let ActiveState { document, .. } = active;
+    let mut bindings = document.active_bindings;
+    let mut values = Vec::new();
+    let mut references = BTreeMap::new();
+    let mut literals = BTreeMap::new();
+    for (key, value) in &document.active_values {
+        if !ROOTS.iter().any(|root| key.starts_with(root)) {
+            continue;
+        }
+        let value = Json::from(value);
+        let value = match value {
+            Json::Str(text) if is_secret_reference_key(key) => {
+                if text.starts_with(REFERENCE) {
+                    let binding = bindings.remove(key);
+                    references.insert(
+                        key.clone(),
+                        Reference {
+                            reference: text,
+                            binding,
+                        },
+                    );
+                } else {
+                    literals.insert(key.clone(), text);
+                }
+                Json::Str(REFERENCE_STANDIN.to_owned())
+            }
+            other => other,
+        };
+        values.push((key.clone(), value));
+    }
+    let tree = document_candidate_located(&values).map_err(refusal)?;
+    Ok(Parts {
+        tree,
+        references,
+        literals,
+    })
+}
+
+fn refusal(error: LocatedTreeError) -> ConfigError {
+    match error {
+        LocatedTreeError::Invalid(errors) => {
+            ConfigError::Invalid(errors.into_iter().map(violation).collect())
+        }
+        LocatedTreeError::Integrity(message) | LocatedTreeError::Unported(message) => {
+            ConfigError::Invalid(vec![ConfigViolation {
+                key: String::new(),
+                message: scrub(message),
+            }])
+        }
+    }
+}
+
+/// The config key of a `DaemonConfig` location: `embeddings` is stored under `ai.`, and
+/// every other AI root is stored at its own path.
+fn violation(error: LocatedError) -> ConfigViolation {
+    let key = if error.loc == "embeddings" || error.loc.starts_with("embeddings.") {
+        format!("ai.{}", error.loc)
+    } else {
+        error.loc
+    };
+    let message = error
+        .message
+        .strip_prefix(VALUE_ERROR)
+        .map(str::to_owned)
+        .unwrap_or(error.message);
+    ConfigViolation {
+        key,
+        message: scrub(message),
+    }
+}
+
+/// Removes the one validator text that echoes its input: urllib's NFKC netloc refusal
+/// prints the netloc, which can hold userinfo.
+fn scrub(message: String) -> String {
+    const OPEN: &str = "netloc '";
+    const CLOSE: &str = "' contains invalid characters";
+    match (message.find(OPEN), message.rfind(CLOSE)) {
+        (Some(start), Some(end)) if start + OPEN.len() <= end => format!(
+            "{}[redacted]{}",
+            &message[..start + OPEN.len()],
+            &message[end..]
+        ),
+        _ => message,
+    }
+}
+
+pub(super) fn field<'a>(value: &'a Json, name: &str) -> &'a Json {
+    match value {
+        Json::Object(entries) => entries
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or(&Json::Null, |(_, item)| item),
+        _ => &Json::Null,
+    }
+}
+
+pub(super) fn text(value: &Json) -> Option<&str> {
+    match value {
+        Json::Str(text) => Some(text),
+        _ => None,
+    }
+}
+
+pub(super) fn unsigned(value: &Json) -> Option<u32> {
+    match value {
+        Json::Int(digits) => digits.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Python's `_DECISION_PROVIDERS`.
+fn decision_provider(wire_api: &str) -> Option<&'static str> {
+    match wire_api {
+        "systemone" => Some("systemone"),
+        "openrouter-decisions" => Some("openrouter"),
+        "workers-ai" => Some("cloudflare"),
+        _ => None,
+    }
+}
+
+/// Python's `DECISION_WIRES`: box needs image input, which only OpenRouter's wire carries.
+fn decision_wires(kind: DecisionKind) -> &'static [&'static str] {
+    match kind {
+        DecisionKind::Box => &["openrouter-decisions"],
+        _ => &["openrouter-decisions", "systemone", "workers-ai"],
+    }
+}
+
+fn kind_name(kind: DecisionKind) -> &'static str {
+    match kind {
+        DecisionKind::Choice => "choice",
+        DecisionKind::Noul => "noul",
+        DecisionKind::Score => "score",
+        DecisionKind::Box => "box",
+    }
+}
+
+/// Python's `_decision_route` over the validated `ai.decisions` tree.
+pub(super) fn decision_route(decisions: &Json, kind: DecisionKind) -> DecisionRoute {
+    let name = kind_name(kind);
+    let unserved = || DecisionRoute::Unavailable {
+        reason: format!("no decisions endpoint serves {name}"),
+    };
+    // `DecisionsConfig.endpoint_for`: the override, else the default when it has a base.
+    let override_entry = field(field(decisions, "overrides"), name);
+    let endpoint = if *override_entry != Json::Null {
+        override_entry
+    } else if *field(decisions, "api_base") != Json::Null {
+        decisions
+    } else {
+        return unserved();
+    };
+    let Some(model) = text(field(endpoint, "model")) else {
+        return unserved();
+    };
+    let wire_api = text(field(endpoint, "wire_api")).unwrap_or_default();
+    let serving = decision_wires(kind);
+    if !serving.contains(&wire_api) {
+        return DecisionRoute::Unavailable {
+            reason: format!(
+                "{name} cannot run on wire_api {}; route {name} to a backend that can serve it: {}",
+                gobby_runtime::pystr::repr(wire_api),
+                serving.join(", ")
+            ),
+        };
+    }
+    match (
+        decision_provider(wire_api),
+        unsigned(field(endpoint, "max_input_tokens")),
+    ) {
+        (Some(provider), Some(max_input_tokens)) => DecisionRoute::Available {
+            provider: provider.to_owned(),
+            wire_api: wire_api.to_owned(),
+            model: model.to_owned(),
+            max_input_tokens,
+        },
+        _ => unserved(),
+    }
+}

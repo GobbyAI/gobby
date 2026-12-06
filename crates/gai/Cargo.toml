@@ -29,7 +29,7 @@ tracing = "0.1.44"
 [dev-dependencies]
 gobby-test-support = { path = "../gtest-support" }
 tempfile = "3"
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["macros", "test-util"] }
 
 [[test]]
 name = "catalog"
@@ -38,3 +38,6 @@ path = "tests/catalog.rs"
 [[test]]
 name = "switch_coordinator"
 path = "tests/switch_coordinator.rs"
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
