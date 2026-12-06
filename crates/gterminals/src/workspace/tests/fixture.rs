@@ -85,6 +85,7 @@ impl Fixture {
             setup.batch_execute(SEED_LAYOUT)?;
             setup.batch_execute(&format!(
                 "GRANT USAGE ON SCHEMA {} TO gobby_daemon_runtime;
+                 GRANT UPDATE ON machines TO gobby_daemon_runtime;
                  GRANT SELECT ON machines, projects, worktrees, terminals TO gobby_daemon_runtime;",
                 schema.name,
             ))?;

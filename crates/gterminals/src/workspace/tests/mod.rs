@@ -19,13 +19,86 @@ const SIBLING_TAB: &str = "a3110000-0000-4000-8000-00000000001c";
 const SIBLING_PANE: &str = "a3110000-0000-4000-8000-00000000001d";
 
 async fn invoke(
-    _pool: &Pool,
-    _local_machine: &str,
-    _op: &str,
-    _args: Value,
+    pool: &Pool,
+    local_machine: &str,
+    op: &str,
+    args: Value,
 ) -> Result<Value, &'static str> {
-    // The storage port is unavailable until the green commit binds this test adapter.
-    Err("native_unavailable")
+    use super::{layout::Axis, model::Error, repository};
+
+    let local = local_machine.parse().unwrap();
+    let id = |key: &str| args[key].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+    let result: Result<Value, Error> = async {
+        Ok(match op {
+            "resolve_workspace" | "resolve_pane" => {
+                let target = repository::resolve(pool, local, args["ref"].as_str().unwrap())
+                    .await?
+                    .require_local(local)?;
+                if op == "resolve_workspace" {
+                    json!(target.into_workspace()?)
+                } else {
+                    json!(target.into_pane()?)
+                }
+            }
+            "create" => {
+                let (workspace, created) =
+                    repository::create(pool, local, args["name"].as_str()).await?;
+                json!({"workspace": workspace, "created": created})
+            }
+            "hints" => {
+                let (workspace, tab) = repository::set_focus_hints(
+                    pool,
+                    id("workspace"),
+                    None,
+                    Some(id("tab")),
+                    Some(id("pane")),
+                )
+                .await?;
+                json!({"workspace": workspace, "tab": tab})
+            }
+            "select" => {
+                let (workspace, tab) = repository::select(pool, id("workspace"), id("tab")).await?;
+                json!({"workspace": workspace, "tab": tab})
+            }
+            "swap" => json!(repository::swap_panes(pool, id("first"), id("second")).await?),
+            "add_tab" => json!(repository::create_tab(
+                pool, id("workspace"), id("pane"), PROJECT.parse().unwrap(),
+            ).await?),
+            "reorder" => {
+                let tabs = serde_json::from_value::<Vec<uuid::Uuid>>(args["tabs"].clone()).unwrap();
+                json!(repository::reorder_tabs(pool, id("workspace"), &tabs).await?)
+            }
+            "move_tab" => json!(
+                repository::move_tab(
+                    pool,
+                    id("tab"),
+                    id("workspace"),
+                    args["position"].as_i64().unwrap(),
+                )
+                .await?
+            ),
+            "move_pane" => {
+                let axis = Axis::try_from(args["axis"].as_str().unwrap())?;
+                json!(
+                    repository::move_pane(pool, id("pane"), id("tab"), Some(id("beside")), axis,)
+                        .await?
+                )
+            }
+            "remove_pane" => json!(repository::remove_pane(pool, id("pane")).await?),
+            "close_tab" => {
+                let panes = serde_json::from_value(args["expected_panes"].clone()).unwrap();
+                json!(repository::close_tab(pool, id("tab"), Some(&panes)).await?)
+            }
+            _ => panic!("Unknown workspace test operation: {op}"),
+        })
+    }
+    .await;
+    result.map_err(|error| {
+        if matches!(error, Error::Database(_) | Error::Encoding(_)) {
+            eprintln!("{op}: {error:?}");
+        }
+        error.code()
+    })
 }
 
 async fn observed(pool: &Pool, op: &str, args: Value) -> Value {
