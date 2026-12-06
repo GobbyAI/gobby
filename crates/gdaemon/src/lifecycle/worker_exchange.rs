@@ -26,6 +26,7 @@ use super::worker_handshake::{
     COMMAND_REPLY_DEADLINE, ErrorBody, WorkerCallError, WorkerChannel, WorkerSession,
     perform_recovery_invoke,
 };
+use super::worker_ops::Unadmitted;
 use crate::periodic::{
     Delivered, NativeFuture, NativeOutcome, PeriodicRequest, PortError, PortFuture, WorkerPort,
     agent_monitor,
@@ -39,6 +40,10 @@ pub const PERIODIC_DEADLINE: Duration = Duration::from_secs(30);
 pub const INVOKE_DEADLINE: Duration = COMMAND_REPLY_DEADLINE;
 /// The deadline of a whole lent sequence.
 pub const LEND_DEADLINE: Duration = Duration::from_secs(300);
+/// The bound on an unadmitted sequence, one sent before its caller's credential is proven. Its
+/// caller's own deadline retires nothing, so the exchange cuts it here and retires the
+/// generation.
+pub const UNADMITTED_BOUND: Duration = Duration::from_secs(30);
 /// At drain, the in-flight request runs at most this long past the drain.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(30);
 /// Lease loss aborts the in-flight request and joins the driver within this bound.
@@ -157,6 +162,9 @@ pub enum Request<C = WorkerLink> {
     },
     /// A lent sequence, held to [`LEND_DEADLINE`] as a whole.
     Lend(Lend<C>),
+    /// A lent sequence for a caller whose credential is not yet proven, held to
+    /// [`UNADMITTED_BOUND`] as a whole.
+    Unadmitted(Unadmitted<C>),
 }
 
 /// One accepted request's outcome.
@@ -591,6 +599,9 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                 )
             }
             Request::Lend(sequence) => (sequence(channel, session), LEND_DEADLINE),
+            Request::Unadmitted(sequence) => {
+                (sequence.into_lend()(channel, session), UNADMITTED_BOUND)
+            }
         };
         let flight = core.fly(call, dispatched_at + deadline).await;
         let received_at = Instant::now();

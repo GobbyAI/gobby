@@ -22,6 +22,30 @@ use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, St
 /// A boxed future that may borrow from the family or the request state for `'a`.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Compare's read point for one GET or HEAD: the ordered forward-only revision values the
+/// family read, compared for equality only. Each value is one the writing transaction
+/// advances under a row lock, so equal points mean no write to the rows the route reads
+/// committed between them. The values never appear in `Debug`, a log or a response.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReadPoint(Vec<i64>);
+
+impl ReadPoint {
+    /// The point for `revisions`, in the family's fixed order.
+    pub fn new(revisions: Vec<i64>) -> Self {
+        Self(revisions)
+    }
+}
+
+impl std::fmt::Debug for ReadPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadPoint(..)")
+    }
+}
+
+/// The family could not read its point; Compare records the pair `unstable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPointUnavailable;
+
 /// Where a claim runs relative to the front door's refusal gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
@@ -159,6 +183,22 @@ pub trait RouteFamily<S>: Send + Sync {
         _response: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = ProxiedCheck> + Send + 'a>> {
         Box::pin(async { ProxiedCheck::Skipped })
+    }
+    /// Compare mode, claimed GET/HEAD from an admitted caller: a probe of the read point
+    /// for the rows this request reads, taken once before the paired legs and once after
+    /// both answer. `None`, the default, means the route has no probe.
+    ///
+    /// An override parses its selector with the same family function its read handler
+    /// calls, reads only the verified scope `Admission` carries in `parts`, and copies both
+    /// into owned values before returning, so the future borrows only the family.
+    /// A failure returns the unit error: the probe never formats a probe value or a
+    /// value-bearing error into panic text, because a caught panic's message still
+    /// reaches the runtime log through the default panic hook.
+    fn read_point(
+        &self,
+        _parts: &Parts,
+    ) -> Option<BoxFut<'_, Result<ReadPoint, ReadPointUnavailable>>> {
+        None
     }
     /// Whether the front door answers a CORS preflight for `method` on `path` itself. A
     /// route-table family's `claims` may depend on the caller, which a preflight does not
