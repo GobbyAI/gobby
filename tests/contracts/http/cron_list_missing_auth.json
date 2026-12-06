@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "name": "cron_list_missing_auth",
+  "family": "cron",
+  "backend": "down",
+  "credential": "none",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

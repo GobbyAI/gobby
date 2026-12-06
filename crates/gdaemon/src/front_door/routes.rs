@@ -428,7 +428,7 @@ async fn compare(
         );
         let (proxied_parts, proxied_body) = match proxied {
             Ok(proxied) => proxied,
-            Err(error) => return unanswered(entry, state, &parts, error),
+            Err(error) => return unanswered(entry, state, &parts, error).await,
         };
         let (outcome, native_status, detail) = match native {
             Ok((native_parts, native_body)) => {
@@ -454,7 +454,8 @@ async fn compare(
             native_status,
             proxied_status,
             detail,
-        );
+        )
+        .await;
         return Response::from_parts(proxied_parts, Body::from(proxied_body));
     }
 
@@ -462,7 +463,7 @@ async fn compare(
     // answer against the request bytes.
     let (proxied_parts, proxied_body) = match proxied_leg(state, proxied_request).await {
         Ok(proxied) => proxied,
-        Err(error) => return unanswered(entry, state, &parts, error),
+        Err(error) => return unanswered(entry, state, &parts, error).await,
     };
     let check = entry
         .family
@@ -474,7 +475,7 @@ async fn compare(
         ProxiedCheck::Mismatch(detail) => (Outcome::Mismatch, Some(detail)),
     };
     let proxied_status = Some(proxied_parts.status);
-    record(entry, state, &parts, outcome, None, proxied_status, detail);
+    record(entry, state, &parts, outcome, None, proxied_status, detail).await;
     Response::from_parts(proxied_parts, Body::from(proxied_body))
 }
 
@@ -535,7 +536,7 @@ async fn proxied_leg(
 
 /// Python gave no answer to compare: record `skipped` and return the response
 /// `proxy::forward` builds for the same failure.
-fn unanswered(
+async fn unanswered(
     entry: &Entry,
     state: &FrontDoorState,
     parts: &Parts,
@@ -553,7 +554,8 @@ fn unanswered(
         None,
         None,
         Some(detail.to_owned()),
-    );
+    )
+    .await;
     error.into_response(state)
 }
 
@@ -624,8 +626,9 @@ fn first_difference(native: &Value, proxied: &Value, pointer: String) -> Option<
     }
 }
 
-/// Appends one compare record; the path drops its query and no body value is kept.
-fn record(
+/// Appends one compare record on the blocking pool; the path drops its query and no body
+/// value is kept.
+async fn record(
     entry: &Entry,
     state: &FrontDoorState,
     parts: &Parts,
@@ -642,7 +645,7 @@ fn record(
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
         });
-    log.append(&Record {
+    log.write(Record {
         ts,
         family: entry.family.name().to_owned(),
         method: parts.method.to_string(),
@@ -653,7 +656,8 @@ fn record(
         detail,
         waiver: None,
         ledger_key: None,
-    });
+    })
+    .await;
 }
 
 #[cfg(test)]

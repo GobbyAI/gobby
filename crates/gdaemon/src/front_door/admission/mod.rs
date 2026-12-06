@@ -245,7 +245,7 @@ async fn credential(
         )));
     }
     let key = request.extensions.get::<ResolvedKey>();
-    let break_glass = presents_break_glass(state, request);
+    let break_glass = presents_break_glass(state, request).await;
     // Neither a key, break-glass nor the machine key presented as a bearer that
     // authentication did not resolve names a session, so a session selector beside any of
     // them is refused before any other credential is read. The bootstrap file is read
@@ -285,23 +285,38 @@ fn grant_refusal(legacy: Option<Admission>) -> Refusal {
 }
 
 /// Whether the request is break-glass: the credential home is set, and the decision
-/// reads the socket peer the front door observed, never a forwarding header.
-fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> bool {
-    let Some(home) = state.credential_home.as_deref() else {
+/// reads the socket peer the front door observed, never a forwarding header. Only a request
+/// that presents the header from a loopback peer, outside a WebSocket upgrade, reads the
+/// credential file, and that read runs on the blocking pool, so a slow file never holds an
+/// async worker, and an ineligible request is refused without waiting on that pool.
+async fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> bool {
+    let Some(home) = state.credential_home.clone() else {
         return false;
     };
+    if !request.headers.contains_key(local::BREAK_GLASS_HEADER) {
+        return false;
+    }
     let peer = request
         .extensions
         .get::<ObservedPeer>()
         .map(|ObservedPeer(peer)| peer.ip());
-    break_glass_admits(
-        home,
-        &BreakGlassRequest {
-            peer,
-            websocket: ws::is_upgrade(request.headers),
-            headers: request.headers,
-        },
-    )
+    let websocket = ws::is_upgrade(request.headers);
+    if !local::break_glass_eligible(peer, websocket) {
+        return false;
+    }
+    let headers = request.headers.clone();
+    tokio::task::spawn_blocking(move || {
+        break_glass_admits(
+            &home,
+            &BreakGlassRequest {
+                peer,
+                websocket,
+                headers: &headers,
+            },
+        )
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Python's legacy precedence: a resolved API key names the caller, then break-glass,
@@ -367,3 +382,7 @@ fn unix_now() -> i64 {
         .unwrap_or_default();
     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
 }
+
+// The fixtures write an owner-only credential file, which needs unix mode bits.
+#[cfg(all(test, unix))]
+mod tests;

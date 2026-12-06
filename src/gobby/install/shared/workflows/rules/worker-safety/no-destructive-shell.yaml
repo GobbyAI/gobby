@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [worker-safety, enforcement, gobby]
 
 rules:
@@ -11,7 +11,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?rm\\s+(-\\w*r|--recursive)"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?rm\\s+(-\\w*r|--recursive)"
         reason: "Recursive delete is not allowed. Do not recursively delete files or directories."
 
   no-secure-delete:
@@ -23,7 +23,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(shred|srm)\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(shred|srm)\\b"
         reason: "Secure/permanent delete is not allowed."
 
   no-truncate:
@@ -35,7 +35,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(?:^|&&|;|\\|\\|)\\s*truncate\\b|(?:^|&&|;|\\|\\|)\\s*>\\s*['\"]?/(?!dev/null)"
+        command_pattern: "(?:^|&&|;|\\|\\|)\\s*truncate\\b|(?:^|&&|;|\\|\\|)\\s*>\\s*['\"]?/(?:[^d]|d[^e]|de[^v]|dev[^/]|dev/[^n]|dev/n[^u]|dev/nu[^l]|dev/nul[^l]|$|d$|de$|dev$|dev/$|dev/n$|dev/nu$|dev/nul$)"
         reason: "File truncation is not allowed."
 
   no-force-kill:
@@ -47,7 +47,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?kill\\s+(-\\w*9|-KILL)|(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?killall\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?kill\\s+(-\\w*9|-KILL)|(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?killall\\b"
         reason: "Force-killing processes is not allowed. Use graceful signals."
 
   no-recursive-permissions:
@@ -59,7 +59,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(chmod|chown)\\s+.*-R\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(chmod|chown)\\s+.*-R\\b"
         reason: "Recursive permission changes are not allowed."
 
   no-dd:
@@ -71,7 +71,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?dd\\s+"
+        command_pattern: "(?:^|[;&|(`\\n])[\\s\\x1c-\\x1f]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s\\x1c-\\x1f]*[\\s\\x1c-\\x1f]+)*(?:sudo[\\s\\x1c-\\x1f]+|command[\\s\\x1c-\\x1f]+|do[\\s\\x1c-\\x1f]+|then[\\s\\x1c-\\x1f]+|else[\\s\\x1c-\\x1f]+)*(?:[^\\s\\x1c-\\x1f;\\&|]*/)?dd[\\s\\x1c-\\x1f]+"
         reason: "Low-level disk operations are not allowed."
 
   no-npm-publish:
@@ -83,7 +83,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*npm\\s+publish\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*npm\\s+publish\\b"
         reason: "Package publishing is not allowed."
 
   no-twine-upload:
@@ -95,7 +95,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*twine\\s+upload\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*twine\\s+upload\\b"
         reason: "Package publishing is not allowed."
 
   no-cargo-publish:
@@ -107,7 +107,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*cargo\\s+(?:\\+\\S+\\s+)?publish\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*cargo\\s+(?:\\+\\S+\\s+)?publish\\b"
         reason: "Package publishing is not allowed."
 
   no-gem-push:
@@ -119,5 +119,5 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*gem\\s+push\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*gem\\s+push\\b"
         reason: "Package publishing is not allowed."

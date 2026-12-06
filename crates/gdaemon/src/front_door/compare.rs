@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,14 @@ impl CompareLog {
             file: Mutex::new(file),
             write_failed: AtomicBool::new(false),
         })
+    }
+
+    /// [`Self::append`] on the blocking pool, for a caller on an async worker. It returns once
+    /// the line is written, so a reader after the request sees it.
+    pub async fn write(self: &Arc<Self>, record: Record) {
+        let log = Arc::clone(self);
+        // append reports its own failure and never panics, so the join error carries nothing.
+        let _ = tokio::task::spawn_blocking(move || log.append(&record)).await;
     }
 
     /// Writes one line with a single `write_all` on the append-mode file, so lines
@@ -236,3 +244,6 @@ fn check_waiver(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
