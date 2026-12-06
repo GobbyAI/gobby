@@ -56,7 +56,7 @@ const BLOCKER: &str = "d4000000-0000-4000-8000-000000000002";
 const CLOSED: &str = "d4000000-0000-4000-8000-000000000003";
 const FENCE: &str = "tasks-http-write-test";
 
-fn with_single_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<()>) -> Result<()> {
+fn with_one_free_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<()>) -> Result<()> {
     let Some(database) = crate::fixture_database::ready_database() else {
         return Ok(());
     };
@@ -67,13 +67,13 @@ fn with_single_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<()
         let pool = Pool::build(
             database.url(),
             PoolSettings {
-                max_size: 1,
+                max_size: 2,
                 application_name: "gobby-gdaemon-tasks-http-write-test".into(),
                 acquire_timeout: Duration::from_secs(2),
             },
         )?;
-        let client = pool.get().await?;
-        client
+        let reserved = pool.get().await?;
+        reserved
             .batch_execute(&format!(
                 "INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'tasks-http-write');
                  INSERT INTO tasks (id, project_id, title, seq_num, path_cache)
@@ -84,7 +84,6 @@ fn with_single_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<()
                  VALUES ('{FENCE}', 1, 'fixture');"
             ))
             .await?;
-        drop(client);
         let pool = Arc::new(pool.with_fence(WriteFence::new(FENCE, 1)));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let context = FamilyContext::new(ContextParts {
@@ -104,7 +103,10 @@ fn with_single_connection(test: impl AsyncFnOnce(Router, Arc<Pool>) -> Result<()
         RouteFamily::<()>::start(&family, &context)
             .await
             .map_err(|error| anyhow::anyhow!("starting Tasks test family: {error:?}"))?;
-        test(family.router(), pool).await
+        // Hold one checkout so the HTTP handlers share the only free connection.
+        let result = test(family.router(), pool).await;
+        drop(reserved);
+        result
     });
     database.teardown()?;
     result
@@ -130,8 +132,8 @@ async fn http(
 }
 
 #[test]
-fn native_http_writes_complete_with_one_connection() -> Result<()> {
-    with_single_connection(async |mut router, pool| {
+fn native_http_writes_complete_with_one_free_connection() -> Result<()> {
+    with_one_free_connection(async |mut router, pool| {
         let (status, created) = http(
             &mut router,
             Method::POST,
@@ -178,7 +180,7 @@ fn native_http_writes_complete_with_one_connection() -> Result<()> {
 
 #[test]
 fn native_http_create_reports_closed_parent_and_priority_overflow() -> Result<()> {
-    with_single_connection(async |mut router, pool| {
+    with_one_free_connection(async |mut router, pool| {
         let (status, closed) = http(
             &mut router,
             Method::POST,
