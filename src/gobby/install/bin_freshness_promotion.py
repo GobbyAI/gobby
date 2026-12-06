@@ -98,6 +98,7 @@ def stage_and_promote_binary_file(
     workspace_root: Path | None = None,
     identity: BinaryReleaseIdentity | None = None,
     after_swap: Callable[[], None] | None = None,
+    source_commit: str | None = None,
 ) -> None:
     """Copy a local binary to staging and atomically promote it.
 
@@ -105,7 +106,8 @@ def stage_and_promote_binary_file(
     codesigning and version probes belong there. `after_swap` runs once the new bytes are in
     place and before the promotion is recorded. For a managed member it runs under the store
     lock, so it should only write sidecars. A failure in it raises BinaryStampsNotSettledError
-    with the hook's error as the cause; the new bytes stay installed.
+    with the hook's error as the cause; the new bytes stay installed. The promotion is recorded
+    with `source_commit`.
     """
 
     name = destination.stem if destination.suffix == ".exe" else destination.name
@@ -129,6 +131,7 @@ def stage_and_promote_binary_file(
         write_staged=write_staged,
         identity=identities.get(name),
         after_swap=after_swap,
+        source_commit=source_commit,
     )
 
 
@@ -256,6 +259,7 @@ def _stage_and_promote(
     write_staged: Callable[[Path], None],
     identity: BinaryReleaseIdentity | None = None,
     after_swap: Callable[[], None] | None = None,
+    source_commit: str | None = None,
 ) -> None:
     with _staged(binary_name, bin_dir=bin_dir, write_staged=write_staged) as staged_binary:
         name = _member_name(binary_name)
@@ -269,6 +273,7 @@ def _stage_and_promote(
             binary_name=binary_name,
             identity=identity,
             after_swap=after_swap,
+            source_commit=source_commit,
         )
 
 
@@ -279,6 +284,7 @@ def swap_staged_binary(
     binary_name: str,
     identity: BinaryReleaseIdentity | None,
     after_swap: Callable[[], None] | None = None,
+    source_commit: str | None = None,
 ) -> None:
     """Swap a staged candidate in as binary_name, then run after_swap and record the promotion.
 
@@ -309,7 +315,7 @@ def swap_staged_binary(
             if after_swap is not None:
                 _settle_after_swap(name, after_swap)
         finally:
-            _record_promotion(bin_dir, name)
+            _record_promotion(bin_dir, name, source_commit)
 
 
 def _settle_after_swap(name: str, after_swap: Callable[[], None]) -> None:
@@ -383,10 +389,10 @@ def _record_receipt(bin_dir: Path, name: str, identity: BinaryReleaseIdentity) -
         )
 
 
-def _record_promotion(bin_dir: Path, name: str) -> None:
+def _record_promotion(bin_dir: Path, name: str, source_commit: str | None) -> None:
     """Note a promotion whose binary is already in place; a failure here must not undo it."""
     try:
-        record_promotion(bin_dir, [name])
+        record_promotion(bin_dir, [name], source_commit=source_commit)
     except GenerationStoreError:
         logger.warning(
             "%s was promoted but its installed record was not written", name, exc_info=True

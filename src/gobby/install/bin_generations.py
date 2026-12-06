@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -144,9 +144,15 @@ def record_promotion(
     members: Iterable[str],
     *,
     source_commit: str | None = None,
+    source_commits: Mapping[str, str | None] | None = None,
     now: datetime | None = None,
 ) -> None:
-    """Record when each managed member was promoted, and under which hold if one is set."""
+    """Record when each managed member was promoted, and under which hold if one is set.
+
+    A member named in source_commits records that commit; every other member records
+    source_commit. All members are written in one locked state update.
+    """
+    per_member = source_commits or {}
     names = {name for name in members if name in MANAGED_BINARIES}
     if not names:
         return
@@ -161,7 +167,7 @@ def record_promotion(
                 binary = _binary(bin_dir, name)
                 installed[name] = {
                     "promoted_at": moment.isoformat(),
-                    "source_commit": source_commit,
+                    "source_commit": per_member.get(name, source_commit),
                     "session_id": identity.get("session_id"),
                     "task_id": identity.get("task_id"),
                     "sha256": _sha256(binary) if binary.is_file() else None,
