@@ -44,8 +44,11 @@ use super::{NONCE_PATH, activate};
 
 const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
 
-/// What the spender family saw: the caller's class and the proved operation.
-type Served = Arc<Mutex<Vec<(String, Option<&'static str>)>>>;
+/// What the spender family saw: the caller's class, the proved operation and the body it read.
+type Served = Arc<Mutex<Vec<(String, Option<&'static str>, Bytes)>>>;
+
+/// The signed admission boundary's body bound, R6's `MAX_MANAGED_BODY`.
+const BODY_BOUND: usize = 1024 * 1024;
 
 /// A native family serving the protected-runs GET, recording its admission. It stands in for
 /// CRON's handler arm, which lands in the cut carrier.
@@ -69,13 +72,14 @@ impl RouteFamily<FrontDoorState> for Spender {
             get(move |request: Request<Body>| {
                 let served = Arc::clone(&served);
                 async move {
-                    let (parts, _) = request.into_parts();
+                    let (parts, body) = request.into_parts();
                     let class = match admission::of(&parts) {
                         admission::Admission::Admitted(caller) => format!("{:?}", caller.class()),
                         other => format!("{other:?}"),
                     };
                     let operation = admission::signed_operation(&parts);
-                    served.lock().unwrap().push((class, operation));
+                    let body = body.collect().await.expect("the body").to_bytes();
+                    served.lock().unwrap().push((class, operation, body));
                     "spent"
                 }
             }),
@@ -204,6 +208,18 @@ impl Capability {
     }
 
     fn mac(&self, operation: &str, method: &Method, path: &str, nonce: &str) -> String {
+        self.mac_over(operation, method, path, nonce, b"")
+    }
+
+    /// The MAC binding `body`.
+    fn mac_over(
+        &self,
+        operation: &str,
+        method: &Method,
+        path: &str,
+        nonce: &str,
+        body: &[u8],
+    ) -> String {
         request_mac(
             &request_key(&self.signature),
             &MacFields {
@@ -211,7 +227,7 @@ impl Capability {
                 method,
                 path,
                 query: "",
-                body: b"",
+                body,
                 nonce,
                 payload: &self.payload,
             },
@@ -220,6 +236,11 @@ impl Capability {
     }
 
     fn protected_runs(&self, nonce: &str, mac: &str) -> Request<Body> {
+        self.protected_runs_carrying(nonce, mac, Bytes::new())
+    }
+
+    /// The signed protected-runs request carrying `body`.
+    fn protected_runs_carrying(&self, nonce: &str, mac: &str, body: Bytes) -> Request<Body> {
         Request::builder()
             .method(Method::GET)
             .uri(PROTECTED_RUNS)
@@ -227,7 +248,7 @@ impl Capability {
             .header("x-gobby-signed-payload", &self.payload)
             .header("x-gobby-signed-nonce", nonce)
             .header("x-gobby-signed-mac", mac)
-            .body(Body::empty())
+            .body(Body::from(body))
             .expect("a request")
     }
 }
@@ -252,7 +273,7 @@ async fn signed_protected_runs_attaches_agent_and_operation_after_proof() {
     );
     assert_eq!(
         *served.lock().unwrap(),
-        vec![("Agent".to_owned(), Some("protected-runs"))],
+        vec![("Agent".to_owned(), Some("protected-runs"), Bytes::new())],
         "the family sees the agent caller and the proved operation"
     );
     // The front door spent the nonce: the same request is refused before the family.
@@ -279,6 +300,122 @@ async fn signed_protected_runs_forged_refused_before_family() {
         *served.lock().unwrap(),
         vec![],
         "the family is never reached"
+    );
+}
+
+/// Python binds the received body into the MAC (middleware/auth.py:126-127,
+/// auth_service.py:527); gobby#23059's finding on c542e233, ruling 161e79d9 (B).
+#[tokio::test]
+async fn signed_protected_runs_binds_the_body_it_carries() {
+    let home = home();
+    let (door, served) = door(&home).await;
+    let capability = Capability::new();
+    let body = Bytes::from_static(b"{\"reason\":\"inspect\"}");
+    let nonce = capability.nonce(&door).await;
+    let mac = capability.mac_over(
+        "protected-runs",
+        &Method::GET,
+        PROTECTED_RUNS,
+        &nonce,
+        &body,
+    );
+    assert_eq!(
+        answer(
+            &door,
+            capability.protected_runs_carrying(&nonce, &mac, body.clone())
+        )
+        .await,
+        (200, Value::String("spent".into()))
+    );
+    assert_eq!(
+        *served.lock().unwrap(),
+        vec![("Agent".to_owned(), Some("protected-runs"), body)],
+        "the handler reads the body the proof bound"
+    );
+}
+
+#[tokio::test]
+async fn signed_protected_runs_refuses_a_body_its_mac_does_not_bind() {
+    let home = home();
+    let (door, served) = door(&home).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let carried = Bytes::from_static(b"{\"reason\":\"inspect\"}");
+    assert_eq!(
+        answer(
+            &door,
+            capability.protected_runs_carrying(&nonce, &mac, carried)
+        )
+        .await,
+        rejected()
+    );
+    assert_eq!(
+        *served.lock().unwrap(),
+        vec![],
+        "the family is never reached"
+    );
+    // The refusal spent nothing: the request its MAC binds is admitted on the same nonce.
+    assert_eq!(
+        answer(&door, capability.protected_runs(&nonce, &mac)).await,
+        (200, Value::String("spent".into()))
+    );
+}
+
+/// A body at the bound is read and bound; one byte over is refused fail-closed, before the
+/// family, with the nonce unspent.
+#[tokio::test]
+async fn signed_protected_runs_reads_a_body_up_to_the_bound() {
+    let home = home();
+    let (door, served) = door(&home).await;
+    let capability = Capability::new();
+    let at_bound = Bytes::from(vec![b'a'; BODY_BOUND]);
+    let nonce = capability.nonce(&door).await;
+    let mac = capability.mac_over(
+        "protected-runs",
+        &Method::GET,
+        PROTECTED_RUNS,
+        &nonce,
+        &at_bound,
+    );
+    assert_eq!(
+        answer(
+            &door,
+            capability.protected_runs_carrying(&nonce, &mac, at_bound.clone())
+        )
+        .await,
+        (200, Value::String("spent".into()))
+    );
+    assert_eq!(served.lock().unwrap().len(), 1);
+    assert_eq!(served.lock().unwrap()[0].2.len(), BODY_BOUND);
+
+    let over = Bytes::from(vec![b'a'; BODY_BOUND + 1]);
+    let nonce = capability.nonce(&door).await;
+    let mac = capability.mac_over(
+        "protected-runs",
+        &Method::GET,
+        PROTECTED_RUNS,
+        &nonce,
+        &over,
+    );
+    assert_eq!(
+        answer(
+            &door,
+            capability.protected_runs_carrying(&nonce, &mac, over)
+        )
+        .await,
+        rejected()
+    );
+    assert_eq!(
+        served.lock().unwrap().len(),
+        1,
+        "the family is never reached"
+    );
+    let empty = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    assert_eq!(
+        answer(&door, capability.protected_runs(&nonce, &empty)).await,
+        (200, Value::String("spent".into())),
+        "the refused read spent nothing"
     );
 }
 

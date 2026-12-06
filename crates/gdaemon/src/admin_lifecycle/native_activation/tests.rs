@@ -595,3 +595,22 @@ fn verified_activation_debug_redacts_the_bearer() {
     assert!(!shown.contains(&capability.payload), "{shown}");
     assert!(shown.contains("<redacted>"), "{shown}");
 }
+
+/// The worker request the interim binding sends carries the reconstructed bearer, so its
+/// Debug form redacts it as `VerifiedActivation`'s does (gobby#23082's Low on c542e233).
+#[test]
+fn managed_request_debug_redacts_the_bearer() {
+    let capability = Capability::new();
+    let request = ManagedRequest {
+        method: Method::POST,
+        raw_path: RESTART_PATH.to_owned(),
+        raw_query: Bytes::new(),
+        body: Bytes::new(),
+        signed: None,
+        bearer: Some(capability.bearer()),
+        identity: HeaderMap::new(),
+    };
+    let shown = format!("{request:?}");
+    assert!(!shown.contains(&capability.bearer()), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+}
