@@ -142,7 +142,11 @@ fn credential(caller: &Caller) -> Option<VerifiedCredential> {
                 bound,
             })
         }
-        Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
+        Caller::BreakGlass
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. }
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_) => None,
     }
 }
 
@@ -752,14 +756,17 @@ fn a_native_agent_handler_sees_the_verified_machines_owner() {
                 Some(ToolCaller::Session {
                     session_id: CALLER_SESSION.into(),
                     user_id: Some(CLASS_A_USER.into()),
+                    project_id: CALLER_PROJECT.into(),
                 }),
                 Some(ToolCaller::Session {
                     session_id: CALLER_SESSION.into(),
                     user_id: None,
+                    project_id: CALLER_PROJECT.into(),
                 }),
                 Some(ToolCaller::Session {
                     session_id: CALLER_SESSION.into(),
                     user_id: None,
+                    project_id: CALLER_PROJECT.into(),
                 }),
             ],
         );

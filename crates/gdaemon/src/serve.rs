@@ -64,6 +64,8 @@ use crate::startup::sequence::{BeforeBind, NativeContentSteps, PgHubStep, StartO
 use crate::websocket::broker::BroadcastBrokerPublisher;
 use crate::websocket::transport::NativeWs;
 #[cfg(unix)]
+use gobby_runtime::active_credentials::ActiveCredentials;
+#[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 
 pub use doors::serve_doors;
@@ -370,8 +372,10 @@ where
             Arc::clone(&auth),
             form,
         );
-        let registry = mcp::registry_hook::production_registry(&mcp::registry_hook::ServeDeps {
+        extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
+            services: &mut extensions,
         })?;
         let compiled = BackendTable::compiled_default(&registry);
         let table = BackendTable::new(
