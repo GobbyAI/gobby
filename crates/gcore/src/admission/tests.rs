@@ -53,6 +53,20 @@ fn agent_claims() -> AgentClaims {
     }
 }
 
+/// A runtime-grant caller presented by `bearer`.
+fn runtime_grant(bearer: grant::GrantBearer) -> Caller {
+    let grant = crate::grant::managed_direct_grant(
+        "project-a",
+        "machine-1",
+        &crate::grant::DirectConnections::postgres("postgresql://grant@127.0.0.1:1/grant"),
+    );
+    Caller::RuntimeGrant(Box::new(grant::RuntimeGrantCaller {
+        principal: grant.principal.clone(),
+        grant,
+        bearer,
+    }))
+}
+
 /// One caller of every variant, paired with the class it must read as.
 fn every_caller() -> Vec<(Caller, CallerClass)> {
     vec![
@@ -69,6 +83,14 @@ fn every_caller() -> Vec<(Caller, CallerClass)> {
             CallerClass::BrowserConfined,
         ),
         (Caller::Agent(agent_claims()), CallerClass::Agent),
+        (
+            Caller::AgentRenewal(agent_claims()),
+            CallerClass::AgentRenewal,
+        ),
+        (
+            runtime_grant(grant::GrantBearer::BreakGlass),
+            CallerClass::RuntimeGrant,
+        ),
         (
             Caller::Internal {
                 family: "probe",
@@ -219,7 +241,7 @@ fn every_caller_variant_reads_as_its_own_distinct_class() {
     let expected: Vec<CallerClass> = callers.iter().map(|(_, class)| *class).collect();
 
     assert_eq!(classes, expected);
-    assert_eq!(classes.iter().collect::<HashSet<_>>().len(), 7);
+    assert_eq!(classes.iter().collect::<HashSet<_>>().len(), 9);
 }
 
 #[test]
@@ -351,6 +373,109 @@ fn daemon_owned_work_inherits_the_launching_callers_scope() {
         actual
             .iter()
             .all(|(_, caller)| caller.class() == CallerClass::DaemonOwned)
+    );
+}
+
+/// The Debug of an admitted runtime-grant caller names its principal and bearer and never a
+/// credential its grant carries.
+#[test]
+fn runtime_grant_caller_debug_redacts_the_grant() {
+    const MARKERS: [&str; 6] = [
+        "SECRET-PG-DSN",
+        "SECRET-FALKOR-PASSWORD",
+        "SECRET-QDRANT-API-KEY",
+        "SECRET-QDRANT-URL",
+        "SECRET-SIGNATURE",
+        "SECRET-DEPLOYMENT-TOKEN",
+    ];
+    let mut grant = crate::grant::managed_direct_grant(
+        "project-a",
+        "machine-1",
+        &crate::grant::DirectConnections::postgres(
+            "postgresql://grant:SECRET-PG-DSN@127.0.0.1:1/g",
+        ),
+    );
+    grant.capabilities.falkordb = crate::grant::FalkorCapability::Direct {
+        host: "127.0.0.1".into(),
+        port: 6379,
+        password: "SECRET-FALKOR-PASSWORD".into(),
+    };
+    grant.capabilities.qdrant = crate::grant::QdrantCapability::Direct {
+        url: "http://SECRET-QDRANT-URL:6333".into(),
+        api_key: "SECRET-QDRANT-API-KEY".into(),
+    };
+    grant.signature = "SECRET-SIGNATURE".into();
+    grant.deployment.token = "SECRET-DEPLOYMENT-TOKEN".into();
+    let caller = Caller::RuntimeGrant(Box::new(grant::RuntimeGrantCaller {
+        principal: grant.principal.clone(),
+        grant,
+        bearer: grant::GrantBearer::Agent(agent_claims()),
+    }));
+
+    let rendered = [
+        format!("{caller:?}"),
+        format!("{caller:#?}"),
+        format!("{:?}", Admission::Admitted(caller.clone())),
+        format!("{:#?}", Admission::Admitted(caller)),
+    ];
+
+    for text in &rendered {
+        let leaked: Vec<&str> = MARKERS
+            .iter()
+            .copied()
+            .filter(|marker| text.contains(marker))
+            .collect();
+        assert_eq!(leaked, Vec::<&str>::new(), "the grant leaks into Debug");
+        assert!(
+            text.contains("project-a") && text.contains("session-1"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn runtime_grant_work_inherits_its_bearers_scope() {
+    let operator = |user_id: Option<&str>| {
+        runtime_grant(grant::GrantBearer::Operator {
+            user_id: user_id.map(str::to_owned),
+            machine_id: Some("machine-1".into()),
+            key_id: Some("key-1".into()),
+        })
+    };
+    let owner = Some("owner-9");
+
+    let actual = vec![
+        ("operator", launched(Some(&operator(Some("user-5"))), owner)),
+        ("operator, no user", launched(Some(&operator(None)), owner)),
+        (
+            "break-glass",
+            launched(Some(&runtime_grant(grant::GrantBearer::BreakGlass)), owner),
+        ),
+        (
+            "agent, a machine owner",
+            launched(
+                Some(&runtime_grant(grant::GrantBearer::Agent(agent_claims()))),
+                owner,
+            ),
+        ),
+        (
+            "agent, no machine owner",
+            launched(
+                Some(&runtime_grant(grant::GrantBearer::Agent(agent_claims()))),
+                None,
+            ),
+        ),
+    ];
+
+    assert_eq!(
+        actual,
+        vec![
+            ("operator", bound(Some("user-5"))),
+            ("operator, no user", bound(None)),
+            ("break-glass", unbound()),
+            ("agent, a machine owner", bound(Some("owner-9"))),
+            ("agent, no machine owner", bound(None)),
+        ]
     );
 }
 

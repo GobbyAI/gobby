@@ -558,12 +558,24 @@ async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> 
 /// A worker that leaves early in the grace closes admission at its exit, not at the grace's end.
 #[tokio::test]
 async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> Result<()> {
-    // sleep ends at once on the drain's SIGTERM; the grace is far longer than the test's bound.
+    // The leader's sleep ends at once on the drain's SIGTERM; the grace is far longer than the
+    // test's bound. The group member ignores SIGTERM and is armed only after its trap, so the
+    // group stays non-empty and the exited leader stays unreaped through the group wait. A close
+    // at the exit then sees the leader exited and unreaped; a close at the reap sees it reaped.
     let grace = Duration::from_secs(20);
-    let observed = observe_stop_drain(r#"["/bin/sleep","60"]"#, grace).await?;
+    let observed = observe_armed_stop_drain(
+        r#"["/bin/sh","-c","(trap '' TERM; : > \"$GOBBY_HOME/armed\"; exec sleep 60) & exec sleep 60"]"#,
+        grace,
+        Some("armed"),
+    )
+    .await?;
     assert!(
         observed.exited_at_close,
         "admission closed while the worker still ran"
+    );
+    assert!(
+        observed.unreaped_at_close,
+        "admission closed only after the reap, not at the worker's exit"
     );
     assert!(
         observed.open_after_stop < Duration::from_secs(5),
@@ -838,13 +850,9 @@ async fn a_worker_s_own_exit_closes_admission_before_the_group_wait() -> Result<
 }
 
 /// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
-/// it closes. The worker never answers its handshake, so only the stop drain ends it.
-async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
-    observe_armed_stop_drain(command, drain_timeout, None).await
-}
-
-/// [`observe_stop_drain`], stopping only once the worker has written `armed` under its home,
-/// so a worker that installs a signal trap first has it in place when the stop arrives.
+/// it closes. The worker never answers its handshake, so only the stop drain ends it. With
+/// `armed`, the stop waits until the worker has written that file under its home, so a worker
+/// that installs a signal trap first has it in place when the stop arrives.
 async fn observe_armed_stop_drain(
     command: &str,
     drain_timeout: Duration,

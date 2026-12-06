@@ -728,8 +728,10 @@ async fn a_claimed_request_is_served_or_refused_by_its_admission_and_an_unclaime
             (
                 vec![],
                 vec![],
-                Answer::backend(),
-                vec![Forwarded::unstamped(handshake, None, Some(AGENT_BEARER))],
+                // The runtime family claims the refusal on its handshake (R25), as Python's
+                // middleware refuses the bearer with 401.
+                Answer::refused(401, &login_refusal("invalid_token")),
+                vec![],
             ),
         ),
     ];

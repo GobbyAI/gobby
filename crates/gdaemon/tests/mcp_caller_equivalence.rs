@@ -176,7 +176,11 @@ fn credential(caller: &Caller) -> Option<VerifiedCredential> {
             authorization: HeaderValue::from_static(BEARER),
             bound: header_map(&[("x-gobby-session-id", &claims.session_id)]),
         }),
-        Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
+        Caller::BreakGlass
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. }
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_) => None,
     }
 }
 
@@ -205,7 +209,12 @@ fn reach(caller: &Caller) -> Reach {
     match caller {
         Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::Agent(_) => Reach::Outbound,
         Caller::BreakGlass | Caller::BrowserConfined(_) => Reach::Relayed,
-        Caller::Internal { .. } | Caller::DaemonOwned { .. } => Reach::Unrequested,
+        // A renewal bearer and a runtime grant are admitted only on the runtime handshake
+        // and the grant routes, so no gateway request yields them.
+        Caller::Internal { .. }
+        | Caller::DaemonOwned { .. }
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_) => Reach::Unrequested,
     }
 }
 

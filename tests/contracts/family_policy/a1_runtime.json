@@ -3,8 +3,33 @@
   "cannot_record": [
     {
       "item": "a1_runtime_handshake_maintenance_ok: a maintenance-principal handshake that succeeds",
-      "reason": "The handshake refuses every maintenance token. The token is live only while its execution holds a login-capable principal binding (src/gobby/servers/auth_service.py, _managed_capability_is_live), and issue_maintenance_principal refuses an execution that already has a binding (crates/gcore/assets/schema/baseline.sql). The route then answers 403 credential_issuance_failed (src/gobby/runner_init/servers.py). No case issues a gobby_mnt_ role.",
-      "owner": "Port session: the 403 a maintenance child receives is not recorded"
+      "reason": "The handshake refuses every maintenance token. The token is live only while its execution holds a login-capable principal binding (src/gobby/servers/auth_service.py, _managed_capability_is_live), and issue_maintenance_principal refuses an execution that already has a binding (crates/gcore/assets/schema/baseline.sql). The route then answers 403 credential_issuance_failed (src/gobby/runner_init/servers.py). The recorder cannot reach that 403 yet: the handshake row of _AGENT_CAPABILITY_MATRIX binds identity, so the bearer must come with X-Gobby-Project-Id and an X-Gobby-Session-Id equal to the token's session claim, which is the execution id (issue_maintenance_api_token). The maintenance recipe sends the bearer alone and no template placeholder names the execution id, so a1_runtime_handshake_maintenance_refused records the 401 identity_mismatch that comes first.",
+      "owner": "A1-RUNTIME (O59, R15, R38.7): the native handshake renews a live maintenance execution. a1_native_replay::maintenance_renewal_follows_o59 and, from commit 16, crates/gruntime/tests/handshake_maintenance.rs::maintenance_handshake_rotates_its_own_live_generation assert the success; the recipe headers that reach Python's 403 are with gobby#22918 (batch-r41.md)"
+    },
+    {
+      "item": "a1_runtime_handshake_renewal_forged_signature: an expired seat token signed with a key other than the daemon's answers 401 and renews nothing",
+      "reason": "No recorder credential form signs a token with a foreign key, and the recorder is REC-PILOT's file (R41 coordinator ruling). Python pins it in tests/servers/routes/test_runtime_handshake_renewal.py:241-287, test_expired_capability_renews_only_for_live_matching_seat with refusal forged_signature: 401 and the live binding generation unchanged.",
+      "owner": "A1-RUNTIME commit 14: the forged-signature red of crates/gdaemon/tests/admission_renewal.rs (R17), asserting 401, zero principal_bindings delta and zero inter_session_messages rows"
+    },
+    {
+      "item": "a1_runtime_config_malformed_grant: GET /api/runtime/config with a grant header that does not decode answers 400 malformed grant",
+      "reason": "The recorder's invalid grant forms do not produce a header that fails decoding, and the recorder is REC-PILOT's file (R41 coordinator ruling). Python pins it in tests/servers/routes/test_runtime_config.py:321-347, test_grant_carrying_image_extraction_capability_is_malformed: 400 with detail \"malformed grant\" (src/gobby/servers/routes/runtime_config.py:22-49, step 4 of R16's order).",
+      "owner": "A1-RUNTIME commits 18-19: crates/gruntime/tests/config.rs, a malformed-grant red asserting 400 \"malformed grant\" after the service check (the plan names config::malformed_with_missing_service_503 for the 503 branch)"
+    },
+    {
+      "item": "a1_runtime_handshake_renewal_repeat_failure: a second failed renewal for the same expiry writes no second capability_expired notice",
+      "reason": "The recorder sends one request per case and cannot assert a row count across two, and the recorder is REC-PILOT's file (R41 coordinator ruling). Python pins it in tests/servers/routes/test_runtime_handshake_renewal.py:324-339, test_persistent_renewal_failure_reports_capability_expiry_to_parent: both answers are credential_issuance_failed and the parent holds exactly one agent_recovery capability_expired message.",
+      "owner": "A1-RUNTIME commits 14-15: renewal::repeat_failure_adds_no_row"
+    },
+    {
+      "item": "a1_runtime_handshake_renewal_notice_write_failed: a renewal whose capability_expired notice cannot be written still answers 403",
+      "reason": "Python reaches the failed write only with the notice insert patched to raise (src/gobby/servers/routes/runtime_handshake.py:99-127 logs the failure and never changes the answer). Against a real daemon the insert of the parent's agent_recovery row does not fail.",
+      "owner": "A1-RUNTIME commit 14: renewal::failed_notice_insert_keeps_403"
+    },
+    {
+      "item": "a1_runtime_handshake_renewal_no_parent: a failed renewal of a run with no parent session writes no notice",
+      "reason": "agent_runs.parent_session_id is NOT NULL in the hub schema, so a run with no parent cannot exist. The only reachable no-row branch is a run id that names no run, which tests/runtime_grants/vectors/capability_expiry_notice.json records as run_not_found.",
+      "owner": "A1-RUNTIME commit 3 notice vector (run_not_found) and commit 14: renewal::no_parent_no_row"
     },
     {
       "item": "grant_error_response code signing_key_unavailable",
@@ -24,5 +49,10 @@
       "owner": "R2 (#25470): the native readiness check requires Qdrant through gcore's config resolver (docs/port/map-v2.md, R2.goal). Daemon-free coverage: crates/gruntime/tests/fixtures/capability_vectors.json qdrant_missing_url_unavailable"
     }
   ],
-  "admits": []
+  "admits": [],
+  "role_issuers": {
+    "gobby_mnt_": [
+      "a1_runtime_handshake_maintenance_refused"
+    ]
+  }
 }

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_nonce_invalid_payload",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/runtime/signed-request/nonce",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/signed-request/nonce",
+    "query": {},
+    "headers": {},
+    "body": {
+      "payload": "bm90LWpzb24"
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

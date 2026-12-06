@@ -736,22 +736,12 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
             0,
         ),
         (
-            "an expired token on the runtime handshake",
+            "an expired token's POST on a path no family claims",
             Method::POST,
-            HANDSHAKE,
+            UNBOUND,
             expired.as_str(),
             bound(RUN),
             0,
-        ),
-        // The handshake is a matrix route, so the live run is read once for liveness
-        // before the runtime family declines the agent caller.
-        (
-            "a live token on the runtime handshake",
-            Method::POST,
-            HANDSHAKE,
-            live.as_str(),
-            bound(RUN),
-            1,
         ),
     ];
     let mut observed = Vec::new();
@@ -794,6 +784,33 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
         ));
     }
     assert_eq!(observed, expected);
+
+    // The runtime handshake is the family's for a live run (R25), whether its token is live or has
+    // expired and may renew: the run is read once for liveness, the family claims the caller, and
+    // the body, which is not a handshake request, answers 422 as FastAPI's validation does.
+    // Nothing is forwarded.
+    for (label, bearer) in [("a live token", &live), ("an expired token", &expired)] {
+        let mut request = request(Method::POST, HANDSHAKE, &with_bearer(bearer, bound(RUN)));
+        *request.body_mut() = Body::from(HANDSHAKE_BODY);
+        let before = authority.reads();
+        let answer = send(&door, request).await;
+        let delivered = std::mem::take(&mut *seen.lock().expect("backend record"));
+        assert_eq!(
+            (
+                answer,
+                families.take_served(),
+                delivered.len(),
+                authority.reads() - before
+            ),
+            (
+                (422, json!({"detail": "invalid handshake request"})),
+                Vec::<String>::new(),
+                0,
+                1
+            ),
+            "{label} on the runtime handshake"
+        );
+    }
 }
 
 /// Python's answers to bearers the front door cannot parse, recorded from Python's own

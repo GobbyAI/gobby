@@ -992,6 +992,8 @@ fn admitted_on_mcp(caller: &Caller) -> bool {
         | Caller::BrowserConfined(_)
         | Caller::Internal { .. }
         | Caller::DaemonOwned { .. } => true,
+        // Admitted only on the runtime handshake and the grant routes, never on /mcp.
+        Caller::AgentRenewal(_) | Caller::RuntimeGrant(_) => false,
     }
 }
 

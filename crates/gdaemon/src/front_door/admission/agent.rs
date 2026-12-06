@@ -19,7 +19,9 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use deadpool_postgres::tokio_postgres::Client;
 use gobby_core::admission::{Admission, AgentClaims, Caller, Refusal};
 use gobby_core::capability_signing_key::read_capability_signing_key;
-use gobby_core::capability_token::{SESSION_TOKEN_KIND, TokenClaims, classify_agent_token};
+use gobby_core::capability_token::{
+    SESSION_TOKEN_KIND, TokenClaims, TokenRefusal, classify_agent_token, verify_expired_agent_token,
+};
 use gobby_core::postgres_pool::{Pool, quote_identifier};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::auth_schema_for;
@@ -62,8 +64,44 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuthorityUnavailable;
 
+/// Why a hub lookup gave no answer: no connection could be had, or the query failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupError {
+    /// No hub connection could be made.
+    Pool,
+    /// The query failed or passed its deadline.
+    Query,
+}
+
 /// The hub state an agent token's admission reads on every request.
 pub trait AgentAuthority: Send + Sync {
+    /// Whether the session, agent run or managed execution behind `claims` is live, with a
+    /// failed query kept apart from a hub that cannot be reached. Only the runtime-grant
+    /// adapter reads the difference. The default reads [`AgentAuthority::is_live`], whose
+    /// failed query is already `Ok(false)`.
+    fn liveness<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, Result<bool, LookupError>> {
+        Box::pin(async move {
+            self.is_live(claims)
+                .await
+                .map_err(|AuthorityUnavailable| LookupError::Pool)
+        })
+    }
+
+    /// [`AgentAuthority::resolve_session`] with a failed query kept apart from an unresolved
+    /// reference. Only the runtime-grant adapter reads the difference. The default reads
+    /// `resolve_session`, whose failed query is already `Ok(None)`.
+    fn resolve_session_checked<'a>(
+        &'a self,
+        reference: &'a str,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, LookupError>> {
+        Box::pin(async move {
+            self.resolve_session(reference, project_id)
+                .await
+                .map_err(|AuthorityUnavailable| LookupError::Pool)
+        })
+    }
+
     /// Whether the session, agent run or managed execution behind `claims` is live. A query
     /// that fails reads as `Ok(false)`; `Err` means no query could be made.
     fn is_live<'a>(
@@ -103,7 +141,15 @@ pub async fn classify(
     let key = read_capability_signing_key(gobby_home).ok();
     let verified = match classify_agent_token(token, key.as_ref(), now) {
         Ok(verified) => verified,
-        Err(refusal) => return refused(refusal.code()),
+        Err(refusal) => {
+            if matches!(refusal, TokenRefusal::CapabilityExpired)
+                && let Some(expired) = verify_expired_agent_token(token, key.as_ref(), now)
+                && let Some(claims) = renewal(expired, authority, request).await
+            {
+                return Admission::Admitted(Caller::AgentRenewal(claims));
+            }
+            return refused(refusal.code());
+        }
     };
     let Some(entry) = capability_allows(request.method, request.path) else {
         return refused("route_not_permitted");
@@ -121,10 +167,32 @@ pub async fn classify(
     }
 }
 
+/// The handshake, the one route an expired token may still reach.
+const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+
+/// The claims of an expired token that may renew its own grant (`expired_renewal_claims`,
+/// auth_service.py): on the handshake alone, for a live agent run, from the seat the claims
+/// name. A lookup that fails reads as not live or not matching, a hub outage included, so every
+/// other request keeps the refusal of an expired token.
+async fn renewal(
+    expired: TokenClaims,
+    authority: &dyn AgentAuthority,
+    request: &AgentRequest<'_>,
+) -> Option<AgentClaims> {
+    if *request.method != Method::POST || request.path != HANDSHAKE_PATH {
+        return None;
+    }
+    let claims = agent_claims(expired);
+    claims.agent_run_id.as_ref()?;
+    let live = authority.liveness(&claims).await == Ok(true);
+    (live && identity_matches_checked(authority, &claims, request.headers, true).await == Ok(true))
+        .then_some(claims)
+}
+
 /// The admitted claims of a verified token. A token with no kind carries the empty kind:
 /// the verifier refuses an empty one, so it can only mean absent, and it never reads as a
 /// session token.
-fn agent_claims(verified: TokenClaims) -> AgentClaims {
+pub(super) fn agent_claims(verified: TokenClaims) -> AgentClaims {
     AgentClaims {
         kind: verified.kind.unwrap_or_default(),
         session_id: verified.session_id,
@@ -146,6 +214,11 @@ fn or_else<'a>(first: Option<&'a str>, second: Option<&'a str>) -> Option<&'a st
     first.filter(|value| !value.is_empty()).or(second)
 }
 
+/// How a session reference is resolved: through `resolve_session`, or through
+/// `resolve_session_checked`.
+type Resolve<E> =
+    for<'a> fn(&'a dyn AgentAuthority, &'a str, &'a str) -> BoxFut<'a, Result<Option<String>, E>>;
+
 /// Python's `_agent_identity_matches`: the identity headers against the claims. A header
 /// that is present but empty is still present for the presence checks.
 async fn identity_matches(
@@ -154,6 +227,31 @@ async fn identity_matches(
     headers: &HeaderMap,
     bind_identity: bool,
 ) -> Result<bool, AuthorityUnavailable> {
+    let resolve: Resolve<AuthorityUnavailable> =
+        |authority, reference, project| authority.resolve_session(reference, project);
+    identity_matches_by(authority, resolve, claims, headers, bind_identity).await
+}
+
+/// [`identity_matches`] with a failed session-reference query kept apart from an unresolved
+/// reference, for the runtime-grant adapter.
+pub(super) async fn identity_matches_checked(
+    authority: &dyn AgentAuthority,
+    claims: &AgentClaims,
+    headers: &HeaderMap,
+    bind_identity: bool,
+) -> Result<bool, LookupError> {
+    let resolve: Resolve<LookupError> =
+        |authority, reference, project| authority.resolve_session_checked(reference, project);
+    identity_matches_by(authority, resolve, claims, headers, bind_identity).await
+}
+
+async fn identity_matches_by<E>(
+    authority: &dyn AgentAuthority,
+    resolve: Resolve<E>,
+    claims: &AgentClaims,
+    headers: &HeaderMap,
+    bind_identity: bool,
+) -> Result<bool, E> {
     let header = |name: &str| headers.get(name).map(latin1);
     let caller_project_header = header(CALLER_PROJECT_HEADER);
     let target_project_header = header(TARGET_PROJECT_HEADER);
@@ -175,9 +273,7 @@ async fn identity_matches(
     {
         // A `#N`, a prefix or an external id is a legal spelling of the claimed session, so
         // the resolved id is compared, never the raw reference.
-        let resolved = authority
-            .resolve_session(reference, &claims.project_id)
-            .await?;
+        let resolved = resolve(authority, reference, &claims.project_id).await?;
         if resolved.as_deref() != Some(claims.session_id.as_str()) {
             return Ok(false);
         }
@@ -221,45 +317,86 @@ impl HubAgentAuthority {
             AuthorityUnavailable
         })
     }
+
+    /// The liveness of `claims`, a failed query reading as `Err(Query)`.
+    async fn checked_liveness(&self, claims: &AgentClaims) -> Result<bool, LookupError> {
+        if claims.kind != SESSION_TOKEN_KIND
+            && claims.agent_run_id.is_none()
+            && claims.managed_execution_id.is_none()
+        {
+            return Ok(false);
+        }
+        let client = self
+            .client()
+            .await
+            .map_err(|AuthorityUnavailable| LookupError::Pool)?;
+        let live = if claims.kind == SESSION_TOKEN_KIND {
+            bounded(status_in(
+                &client,
+                "SELECT status FROM sessions WHERE id = $1::text::uuid",
+                &claims.session_id,
+                &LIVE_SESSION_STATUSES,
+            ))
+            .await
+        } else if let Some(run_id) = claims.agent_run_id.as_deref() {
+            bounded(status_in(
+                &client,
+                "SELECT status FROM agent_runs WHERE id = $1::text::uuid",
+                run_id,
+                &ACTIVE_AGENT_RUN_STATUSES,
+            ))
+            .await
+        } else {
+            let execution_id = claims.managed_execution_id.as_deref().unwrap_or_default();
+            bounded(login_capable(&client, execution_id)).await
+        };
+        live.map_err(|error| {
+            tracing::warn!(error = %error, "agent liveness query failed");
+            LookupError::Query
+        })
+    }
 }
 
 impl AgentAuthority for HubAgentAuthority {
+    /// A failed query reads as not live, as Python reads it; a hub that cannot be reached is
+    /// `AuthorityUnavailable`.
     fn is_live<'a>(
         &'a self,
         claims: &'a AgentClaims,
     ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
         Box::pin(async move {
-            if claims.kind != SESSION_TOKEN_KIND
-                && claims.agent_run_id.is_none()
-                && claims.managed_execution_id.is_none()
-            {
-                return Ok(false);
+            match self.checked_liveness(claims).await {
+                Ok(live) => Ok(live),
+                Err(LookupError::Query) => Ok(false),
+                Err(LookupError::Pool) => Err(AuthorityUnavailable),
             }
-            let client = self.client().await?;
-            let live = if claims.kind == SESSION_TOKEN_KIND {
-                bounded(status_in(
-                    &client,
-                    "SELECT status FROM sessions WHERE id = $1::text::uuid",
-                    &claims.session_id,
-                    &LIVE_SESSION_STATUSES,
-                ))
+        })
+    }
+
+    fn liveness<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, Result<bool, LookupError>> {
+        Box::pin(self.checked_liveness(claims))
+    }
+
+    fn resolve_session_checked<'a>(
+        &'a self,
+        reference: &'a str,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, LookupError>> {
+        Box::pin(async move {
+            let client = self
+                .client()
                 .await
-            } else if let Some(run_id) = claims.agent_run_id.as_deref() {
-                bounded(status_in(
-                    &client,
-                    "SELECT status FROM agent_runs WHERE id = $1::text::uuid",
-                    run_id,
-                    &ACTIVE_AGENT_RUN_STATUSES,
-                ))
-                .await
-            } else {
-                let execution_id = claims.managed_execution_id.as_deref().unwrap_or_default();
-                bounded(login_capable(&client, execution_id)).await
-            };
-            Ok(live.unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "agent liveness query failed; read as not live");
-                false
-            }))
+                .map_err(|AuthorityUnavailable| LookupError::Pool)?;
+            bounded(async {
+                session_ref::resolve(&client, reference, Some(project_id))
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "session reference lookup failed");
+                LookupError::Query
+            })
         })
     }
 
