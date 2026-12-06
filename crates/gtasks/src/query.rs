@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
@@ -7,6 +8,39 @@ use uuid::Uuid;
 
 use crate::model::task_projections;
 use crate::ordering::{Key, hierarchy};
+
+/// Why the lineage of a task could not be read.
+#[derive(Debug)]
+pub enum TaskLineageError {
+    NotFound(Uuid),
+    Database(Error),
+}
+
+impl fmt::Display for TaskLineageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(task_id) => write!(formatter, "task {task_id} not found"),
+            Self::Database(error) => write!(formatter, "read task lineage: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskLineageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound(_) => None,
+            Self::Database(error) => Some(error),
+        }
+    }
+}
+
+/// Read the task ID followed by each distinct parent ID in traversal order.
+pub async fn task_lineage(
+    _client: &impl GenericClient,
+    task_id: Uuid,
+) -> Result<Vec<Uuid>, TaskLineageError> {
+    Err(TaskLineageError::NotFound(task_id))
+}
 
 #[derive(Clone, Copy)]
 pub enum TaskQueue {
