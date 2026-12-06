@@ -1,12 +1,17 @@
-//! Windows watchdog (`child_supervisor.py`): the watchdog joins a kill-on-close job
-//! before it starts the provider, so the provider and every descendant are in the job
-//! before any provider code runs. Cleanup is forced platform termination of the job.
+//! Windows watchdog (`child_supervisor.py`): the watchdog joins a kill-on-close job before it
+//! starts the provider, so the provider and every descendant are in the job before any provider
+//! code runs. Cleanup is forced platform termination of the job.
+//!
+//! Admission comes from launch and kernel identity, never from a request field: the expected
+//! owner is the watchdog's parent at entry, pinned by a process handle whose creation time
+//! precedes the watchdog's own, and the pipe's kernel-reported server must be that parent. Both
+//! are checked, with the owner's liveness, before the first byte of the request is read.
 //!
 //! NEVER COMPILED on any Windows target (rulings §10, ruling 31); see the record.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::path::Path;
@@ -15,9 +20,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GetLastError, HANDLE,
+    CloseHandle, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, FILETIME, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -34,37 +39,28 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_NOWAIT,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     SetNamedPipeHandleState,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
-use super::{ChildEnvironment, ClientError, SupervisorCommand};
+use super::watchdog::{
+    LaunchReply, LaunchRequest, WATCHDOG_REFUSED, read_frame, read_reply, write_frame, write_reply,
+};
+use super::{LaunchError, ProviderEnvironment};
 
-const PIPE_PREFIX: &str = r"\\.\pipe\gobby-acp-";
+const PIPE_PREFIX: &str = r"\\.\pipe\gobby-child-";
 const POLL_INTERVAL_MS: u32 = 1000;
 const CONNECT_POLL: Duration = Duration::from_millis(10);
 
-#[derive(Serialize, Deserialize)]
-struct LaunchRequest {
-    owner: u32,
-    argv: Vec<Vec<u16>>,
-    env: Vec<(Vec<u16>, Vec<u16>)>,
-    cwd: Vec<u16>,
-}
-
-#[derive(Serialize, Deserialize)]
-enum LaunchReply {
-    Spawned { pid: i32 },
-    Failed { error: String },
-}
-
-/// The watchdog child plus the owner end of its liveness channel.
-pub(crate) struct Supervised {
-    pub(crate) watchdog: tokio::process::Child,
+/// A watched provider: the watchdog child plus the owner end of its liveness channel.
+pub struct Supervised {
+    /// The watchdog; the provider inherits its standard streams.
+    pub watchdog: tokio::process::Child,
     _channel: File,
 }
 
@@ -77,12 +73,17 @@ fn wide_z(text: &str) -> Vec<u16> {
 }
 
 /// A protected DACL granting access only to the object's owner (`D:P(A;;GA;;;OW)`).
-pub(crate) struct OwnerOnlySecurity {
+pub struct OwnerOnlySecurity {
     descriptor: PSECURITY_DESCRIPTOR,
 }
 
 impl OwnerOnlySecurity {
-    pub(crate) fn new() -> io::Result<Self> {
+    /// Builds the owner-only descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform error when the descriptor cannot be built.
+    pub fn new() -> io::Result<Self> {
         let sddl = wide_z("D:P(A;;GA;;;OW)");
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `sddl` is NUL-terminated; the descriptor is freed in Drop.
@@ -101,7 +102,8 @@ impl OwnerOnlySecurity {
     }
 
     /// Non-inheritable attributes that borrow this descriptor.
-    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    #[must_use]
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.descriptor,
@@ -123,10 +125,6 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     }
     // SAFETY: a freshly returned, valid handle that nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-}
-
-fn launch_error(context: &str, error: impl std::fmt::Display) -> ClientError {
-    ClientError::Launch(format!("{context}: {error}"))
 }
 
 fn create_pipe(name: &str) -> io::Result<OwnedHandle> {
@@ -185,55 +183,51 @@ fn blocking_mode(pipe: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
-/// Start the watchdog with argv `[exe, dispatch_arg, pipe]`, accept only that
-/// watchdog on an owner-only pipe, send the launch request and wait for the PID.
-pub(crate) async fn launch(
-    command: &SupervisorCommand,
+/// Starts the watchdog `executable` with argv `[executable, dispatch_arg, pipe]`, accepts only
+/// that watchdog on an owner-only pipe, sends the launch request and waits for its reply. The
+/// provider runs with exactly `env`, in `cwd`.
+pub async fn launch_watched(
+    executable: &Path,
+    dispatch_arg: &OsStr,
     argv: &[OsString],
-    env: &ChildEnvironment,
+    env: &ProviderEnvironment,
     cwd: &Path,
-) -> Result<Supervised, ClientError> {
+) -> Result<Supervised, LaunchError> {
     let name = format!("{PIPE_PREFIX}{}", uuid::Uuid::new_v4().simple());
-    let pipe = create_pipe(&name).map_err(|error| launch_error("ACP supervisor channel", error))?;
-    let mut watchdog = tokio::process::Command::new(&command.executable);
+    let pipe = create_pipe(&name).map_err(LaunchError::Channel)?;
+    let mut watchdog = tokio::process::Command::new(executable);
     watchdog
-        .arg(&command.dispatch_arg)
+        .arg(dispatch_arg)
         .arg(&name)
         .env_clear()
         .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = watchdog
-        .spawn()
-        .map_err(|error| launch_error("failed to start the ACP supervisor", error))?;
+    let mut child = watchdog.spawn().map_err(LaunchError::Start)?;
     drop(watchdog);
-    let exited =
-        || ClientError::Launch("ACP supervisor exited before reporting the provider launch".into());
     loop {
         match connected(&pipe) {
             Ok(true) => break,
             Ok(false) => {}
             Err(error) => {
                 let _ = child.kill().await;
-                return Err(launch_error("ACP supervisor channel", error));
+                return Err(LaunchError::Channel(error));
             }
         }
         if !matches!(child.try_wait(), Ok(None)) {
-            return Err(exited());
+            return Err(LaunchError::Exited);
         }
         tokio::time::sleep(CONNECT_POLL).await;
     }
     let expected = child.id();
     if expected.is_none() || client_pid(&pipe) != expected {
         let _ = child.kill().await;
-        return Err(ClientError::Refused(
-            "ACP supervisor channel was opened by another process".into(),
-        ));
+        return Err(LaunchError::Refused);
     }
     if let Err(error) = blocking_mode(&pipe) {
         let _ = child.kill().await;
-        return Err(launch_error("ACP supervisor channel", error));
+        return Err(LaunchError::Channel(error));
     }
     let channel = File::from(pipe);
 
@@ -248,24 +242,12 @@ pub(crate) async fn launch(
     };
     let exchange = tokio::task::spawn_blocking(move || -> io::Result<(File, Vec<u8>)> {
         let mut channel = channel;
-        let body = serde_json::to_vec(&request)?;
-        channel.write_all(&(body.len() as u64).to_be_bytes())?;
-        channel.write_all(&body)?;
-        let mut reply = Vec::new();
-        let mut byte = [0_u8; 1];
-        loop {
-            match channel.read(&mut byte) {
-                Ok(0) => break,
-                Ok(_) if byte[0] == b'\n' => break,
-                Ok(_) => reply.push(byte[0]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
+        write_frame(&mut channel, &serde_json::to_vec(&request)?)?;
+        let reply = read_reply(&mut channel)?;
         Ok((channel, reply))
     })
     .await
-    .map_err(|error| launch_error("ACP supervisor exchange", error))?;
+    .map_err(|error| LaunchError::Exchange(io::Error::other(error.to_string())))?;
     let failure = match exchange {
         Ok((channel, reply)) => match serde_json::from_slice::<LaunchReply>(&reply) {
             Ok(LaunchReply::Spawned { .. }) => {
@@ -274,25 +256,24 @@ pub(crate) async fn launch(
                     _channel: channel,
                 });
             }
-            Ok(LaunchReply::Failed { error }) => {
-                launch_error("failed to start the ACP provider", error)
-            }
-            Err(_) => exited(),
+            Ok(LaunchReply::Failed { error }) => LaunchError::Provider(error),
+            Err(_) => LaunchError::Exited,
         },
-        Err(error) => launch_error("ACP supervisor exchange", error),
+        Err(error) => LaunchError::Exchange(error),
     };
     let _ = child.wait().await;
     Err(failure)
 }
 
 impl Supervised {
-    /// End the watchdog; its kill-on-close job then terminates the provider tree,
-    /// as Python's `Popen.terminate` is TerminateProcess on Windows.
-    pub(crate) fn terminate(&mut self) {
+    /// Ends the watchdog; its kill-on-close job then terminates the provider tree, as Python's
+    /// `Popen.terminate` is TerminateProcess on Windows.
+    pub fn terminate(&mut self) {
         let _ = self.watchdog.start_kill();
     }
 
-    pub(crate) fn kill(&mut self) {
+    /// Ends the watchdog and, through its job, the provider tree.
+    pub fn kill(&mut self) {
         let _ = self.watchdog.start_kill();
     }
 }
@@ -301,34 +282,67 @@ impl Supervised {
 // Watchdog process
 // ---------------------------------------------------------------------------
 
-fn read_request(channel: &mut File) -> io::Result<Option<LaunchRequest>> {
-    let mut length = [0_u8; 8];
-    match channel.read_exact(&mut length) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let length = usize::try_from(u64::from_be_bytes(length))
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-    let mut body = vec![0_u8; length];
-    match channel.read_exact(&mut body) {
-        Ok(()) => Ok(Some(serde_json::from_slice(&body)?)),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn reply(channel: &mut File, message: &LaunchReply) {
-    if let Ok(mut line) = serde_json::to_vec(message) {
-        line.push(b'\n');
-        let _ = channel.write_all(&line);
-    }
-}
-
 fn alive(process: &OwnedHandle) -> bool {
     // SAFETY: a valid process handle opened with SYNCHRONIZE. A failed wait counts
     // as exited, so the watchdog cleans up rather than lingering.
     unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+}
+
+/// The process ID this process was started by, as the kernel records it.
+fn parent_pid() -> Option<u32> {
+    let mut info = PROCESS_BASIC_INFORMATION::default();
+    // SAFETY: querying this process's basic information into a correctly sized local.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            GetCurrentProcess(),
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (status >= 0)
+        .then(|| u32::try_from(info.InheritedFromUniqueProcessId).ok())
+        .flatten()
+        .filter(|&pid| pid != 0)
+}
+
+fn creation_time(process: HANDLE) -> Option<u64> {
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a process handle with query rights and four valid out parameters.
+    let read =
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    (read != 0)
+        .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// The launching parent, pinned by a handle: a live process with the parent's ID that was
+/// created before this watchdog, so a reused ID cannot stand in for it.
+fn pinned_parent() -> Option<(u32, OwnedHandle)> {
+    let pid = parent_pid()?;
+    // SAFETY: opening the parent for SYNCHRONIZE and limited query only.
+    let owner = owned(unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    })
+    .ok()?;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle with full rights.
+    let own = creation_time(unsafe { GetCurrentProcess() })?;
+    let parent = creation_time(owner.as_raw_handle())?;
+    (parent <= own && alive(&owner)).then_some((pid, owner))
+}
+
+fn server_pid(channel: &File) -> Option<u32> {
+    let mut pid = 0_u32;
+    // SAFETY: a valid pipe client handle and a local out parameter.
+    (unsafe { GetNamedPipeServerProcessId(channel.as_raw_handle(), &mut pid) } != 0).then_some(pid)
 }
 
 fn kill_on_close_job() -> io::Result<OwnedHandle> {
@@ -356,8 +370,8 @@ fn kill_on_close_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-/// Point the standard handles at NUL and close the inherited provider pipes, so
-/// the owner sees EOF once the provider's own copies close.
+/// Point the standard handles at NUL and close the inherited provider pipes, so the owner sees
+/// EOF once the provider's own copies close.
 fn detach_stdio() {
     let Ok(null) = std::fs::OpenOptions::new()
         .read(true)
@@ -385,33 +399,50 @@ fn detach_stdio() {
     }
 }
 
-/// Private host dispatch for the independent watchdog. `endpoint` is the owner's
-/// pipe name. Returns the process exit code.
-pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
-    let name = endpoint
-        .to_str()
-        .filter(|name| {
-            name.strip_prefix(PIPE_PREFIX)
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        })
-        .ok_or_else(|| ClientError::Launch("invalid ACP supervisor endpoint".into()))?;
-    let mut channel = std::fs::OpenOptions::new()
+fn valid_endpoint(endpoint: &OsStr) -> Option<&str> {
+    endpoint.to_str().filter(|name| {
+        name.strip_prefix(PIPE_PREFIX)
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    })
+}
+
+/// The watchdog process. `endpoint` is the owner's pipe name. Returns the process exit status:
+/// the provider's own status, 0 when the owner went away first, or [`WATCHDOG_REFUSED`] for a
+/// refused invocation, which launches nothing and writes nothing.
+pub fn watchdog_main(endpoint: &OsStr) -> i32 {
+    let Some(name) = valid_endpoint(endpoint) else {
+        return WATCHDOG_REFUSED;
+    };
+    let Some((owner_pid, owner)) = pinned_parent() else {
+        return WATCHDOG_REFUSED;
+    };
+    let Ok(mut channel) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(name)?;
-    let Some(request) = read_request(&mut channel)? else {
-        return Ok(0);
+        .open(name)
+    else {
+        return WATCHDOG_REFUSED;
     };
-    // SAFETY: opening the named owner for SYNCHRONIZE only.
-    let Ok(owner) = owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, request.owner) }) else {
-        return Ok(0);
+    if server_pid(&channel) != Some(owner_pid) || !alive(&owner) {
+        return WATCHDOG_REFUSED;
+    }
+    let body = match read_frame(&mut channel) {
+        Ok(Some(body)) => body,
+        Ok(None) => return 0,
+        Err(_) => return WATCHDOG_REFUSED,
     };
+    let Ok(request) = serde_json::from_slice::<LaunchRequest<u16>>(&body) else {
+        return WATCHDOG_REFUSED;
+    };
+    if request.owner != owner_pid {
+        return WATCHDOG_REFUSED;
+    }
     if !alive(&owner) {
-        return Ok(0);
+        return 0;
     }
     let failed = |channel: &mut File, error: String| {
-        reply(channel, &LaunchReply::Failed { error });
-        Ok(1)
+        write_reply(channel, &LaunchReply::Failed { error });
+        1
     };
     let job = match kill_on_close_job() {
         Ok(job) => job,
@@ -436,7 +467,7 @@ pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
         Err(error) => return failed(&mut channel, error.to_string()),
     };
     let provider = i32::try_from(child.id()).unwrap_or(0);
-    reply(&mut channel, &LaunchReply::Spawned { pid: provider });
+    write_reply(&mut channel, &LaunchReply::Spawned { pid: provider });
     detach_stdio();
 
     let closed = Arc::new(AtomicBool::new(false));
@@ -464,5 +495,5 @@ pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
     // Forced platform termination of the provider tree; this watchdog is in the job too.
     // SAFETY: a valid job handle owned by this process.
     unsafe { TerminateJobObject(job.as_raw_handle(), code as u32) };
-    Ok(code)
+    code
 }

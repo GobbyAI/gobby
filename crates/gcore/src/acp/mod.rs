@@ -142,25 +142,19 @@ mod launch;
 mod protocol;
 mod requests;
 mod session;
-#[cfg(unix)]
-mod supervisor;
-#[cfg(windows)]
-#[path = "supervisor_windows.rs"]
-mod supervisor;
 mod terminal;
 mod transport;
 
 pub use content::{normalize_acp_tool_name, normalize_available_commands};
+pub use launch::supervisor_main;
 pub use protocol::AcpPrompt;
 pub use session::extract_session_infos;
-#[cfg(any(unix, windows))]
-pub use supervisor::supervisor_main;
 
 /// A started ACP provider connection.
 pub struct AcpClient {
     conn: Arc<protocol::Connection>,
     #[cfg(any(unix, windows))]
-    process: supervisor::Supervised,
+    process: crate::child::Supervised,
     sandbox_cleanup: launch::SandboxCleanup,
     session_id: Option<SessionId>,
     cwd: PathBuf,

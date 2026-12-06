@@ -14,7 +14,9 @@ autotests = false
 
 [features]
 default = []
-acp-client = ["dep:tokio", "tokio/process", "tokio/io-util", "tokio/net"]
+# The one shared child-process launcher and its private watchdog.
+child-process = ["dep:tokio", "tokio/process", "tokio/io-util", "tokio/net"]
+acp-client = ["child-process"]
 postgres = ["dep:postgres", "dep:postgres-openssl", "dep:base64", "dep:scrypt"]
 postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio"]
 falkor = ["dep:redis"]
@@ -88,6 +90,7 @@ axum = { version = "0.8", default-features = false, optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
+    "Wdk_System_Threading",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
@@ -96,6 +99,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

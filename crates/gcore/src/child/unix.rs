@@ -1,9 +1,14 @@
-//! External watchdog (`child_supervisor.py`): the provider runs in its own process
-//! group under an independent supervisor that reaps it and its descendants when the
-//! owner stops, dies or the provider exits.
+//! Unix watchdog (`child_supervisor.py`): the provider runs in its own process group under an
+//! independent watchdog that reaps it and its descendants when the owner stops, dies or the
+//! provider exits.
+//!
+//! Admission comes from launch and kernel identity, never from a request field: the expected
+//! owner is the watchdog's parent at entry, and the inherited channel must be a connected
+//! Unix-domain stream whose kernel-reported peer is that parent. Both are checked, with the
+//! owner's liveness, before the first byte of the request is read.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
@@ -13,32 +18,20 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-
-use super::{ChildEnvironment, ClientError, SupervisorCommand};
+use super::watchdog::{
+    LaunchReply, LaunchRequest, WATCHDOG_REFUSED, read_frame, read_reply, write_frame, write_reply,
+};
+use super::{LaunchError, ProviderEnvironment};
 
 const POLL_INTERVAL_MS: libc::c_int = 1000;
 const CLEANUP_POLL: Duration = Duration::from_millis(50);
 const GROUP_GRACE: Duration = Duration::from_secs(2);
 const ROOT_GRACE: Duration = Duration::from_secs(1);
 
-#[derive(Serialize, Deserialize)]
-struct LaunchRequest {
-    owner: u32,
-    argv: Vec<Vec<u8>>,
-    env: Vec<(Vec<u8>, Vec<u8>)>,
-    cwd: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-enum LaunchReply {
-    Spawned { pid: i32 },
-    Failed { error: String },
-}
-
-/// The watchdog child plus the owner end of its liveness channel.
-pub(crate) struct Supervised {
-    pub(crate) watchdog: tokio::process::Child,
+/// A watched provider: the watchdog child plus the owner end of its liveness channel.
+pub struct Supervised {
+    /// The watchdog; the provider inherits its standard streams.
+    pub watchdog: tokio::process::Child,
     _channel: UnixStream,
     provider: i32,
 }
@@ -62,24 +55,20 @@ fn set_cloexec(fd: RawFd, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn launch_error(context: &str, error: impl std::fmt::Display) -> ClientError {
-    ClientError::Launch(format!("{context}: {error}"))
-}
-
-/// Start the watchdog with argv `[exe, dispatch_arg, fd]`, send the launch request
-/// over the inherited channel and wait for the provider PID.
-pub(crate) async fn launch(
-    command: &SupervisorCommand,
+/// Starts the watchdog `executable` with argv `[executable, dispatch_arg, fd]`, sends it the
+/// launch request and waits for its reply. The provider runs with exactly `env`, in `cwd`.
+pub async fn launch_watched(
+    executable: &Path,
+    dispatch_arg: &OsStr,
     argv: &[OsString],
-    env: &ChildEnvironment,
+    env: &ProviderEnvironment,
     cwd: &Path,
-) -> Result<Supervised, ClientError> {
-    let (channel, endpoint) =
-        UnixStream::pair().map_err(|error| launch_error("ACP supervisor channel", error))?;
+) -> Result<Supervised, LaunchError> {
+    let (channel, endpoint) = UnixStream::pair().map_err(LaunchError::Channel)?;
     let fd = endpoint.as_raw_fd();
-    let mut watchdog = tokio::process::Command::new(&command.executable);
+    let mut watchdog = tokio::process::Command::new(executable);
     watchdog
-        .arg(&command.dispatch_arg)
+        .arg(dispatch_arg)
         .arg(fd.to_string())
         .env_clear()
         .stdin(Stdio::piped())
@@ -90,9 +79,7 @@ pub(crate) async fn launch(
     unsafe {
         watchdog.pre_exec(move || set_cloexec(fd, false));
     }
-    let mut child = watchdog
-        .spawn()
-        .map_err(|error| launch_error("failed to start the ACP supervisor", error))?;
+    let mut child = watchdog.spawn().map_err(LaunchError::Start)?;
     drop(watchdog);
     drop(endpoint);
 
@@ -107,24 +94,12 @@ pub(crate) async fn launch(
     };
     let exchange = tokio::task::spawn_blocking(move || -> io::Result<(UnixStream, Vec<u8>)> {
         let mut channel = channel;
-        let body = serde_json::to_vec(&request)?;
-        channel.write_all(&(body.len() as u64).to_be_bytes())?;
-        channel.write_all(&body)?;
-        let mut reply = Vec::new();
-        let mut byte = [0_u8; 1];
-        loop {
-            match channel.read(&mut byte) {
-                Ok(0) => break,
-                Ok(_) if byte[0] == b'\n' => break,
-                Ok(_) => reply.push(byte[0]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
+        write_frame(&mut channel, &serde_json::to_vec(&request)?)?;
+        let reply = read_reply(&mut channel)?;
         Ok((channel, reply))
     })
     .await
-    .map_err(|error| launch_error("ACP supervisor exchange", error))?;
+    .map_err(|error| LaunchError::Exchange(io::Error::other(error.to_string())))?;
     let failure = match exchange {
         Ok((channel, reply)) => match serde_json::from_slice::<LaunchReply>(&reply) {
             Ok(LaunchReply::Spawned { pid }) => {
@@ -134,30 +109,26 @@ pub(crate) async fn launch(
                     provider: pid,
                 });
             }
-            Ok(LaunchReply::Failed { error }) => {
-                launch_error("failed to start the ACP provider", error)
-            }
-            Err(_) => ClientError::Launch(
-                "ACP supervisor exited before reporting the provider launch".into(),
-            ),
+            Ok(LaunchReply::Failed { error }) => LaunchError::Provider(error),
+            Err(_) => LaunchError::Exited,
         },
-        Err(error) => launch_error("ACP supervisor exchange", error),
+        Err(error) => LaunchError::Exchange(error),
     };
     let _ = child.wait().await;
     Err(failure)
 }
 
 impl Supervised {
-    /// Ask the watchdog to run its cleanup ladder.
-    pub(crate) fn terminate(&self) {
+    /// Asks the watchdog to run its cleanup ladder.
+    pub fn terminate(&self) {
         if let Some(pid) = self.watchdog.id().and_then(|pid| i32::try_from(pid).ok()) {
             // SAFETY: signalling our own unreaped watchdog child; the PID cannot be reused.
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
     }
 
-    /// Kill the provider group and the watchdog.
-    pub(crate) fn kill(&mut self) {
+    /// Kills the provider group and the watchdog.
+    pub fn kill(&mut self) {
         if self.provider > 0 {
             // SAFETY: the provider leads its own group, so this signals only that group.
             unsafe { libc::killpg(self.provider, libc::SIGKILL) };
@@ -190,10 +161,17 @@ fn install_handler(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
     }
 }
 
-fn owner_alive(channel: &UnixStream, owner: u32) -> bool {
+/// This process's parent, unless it has been reparented to init.
+fn parent() -> Option<u32> {
     // SAFETY: getppid has no preconditions.
-    let parent = unsafe { libc::getppid() };
-    if u32::try_from(parent).ok() != Some(owner) {
+    u32::try_from(unsafe { libc::getppid() })
+        .ok()
+        .filter(|&pid| pid > 1)
+}
+
+/// True while `owner` is still this process's parent and has not closed its channel end.
+fn owner_alive(channel: &UnixStream, owner: u32) -> bool {
+    if parent() != Some(owner) {
         return false;
     }
     let mut byte = 0_u8;
@@ -216,28 +194,93 @@ fn owner_alive(channel: &UnixStream, owner: u32) -> bool {
         })
 }
 
-fn read_request(channel: &mut UnixStream) -> io::Result<Option<LaunchRequest>> {
-    let mut length = [0_u8; 8];
-    match channel.read_exact(&mut length) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
+/// True when `fd` is a Unix-domain stream socket.
+fn is_unix_stream(fd: RawFd) -> bool {
+    let mut kind: libc::c_int = 0;
+    let mut length = socklen::<libc::c_int>();
+    // SAFETY: SO_TYPE writes one c_int into a valid local; a non-socket fails with ENOTSOCK.
+    let typed = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut kind).cast(),
+            &raw mut length,
+        )
+    };
+    if typed != 0 || kind != libc::SOCK_STREAM {
+        return false;
     }
-    let length = usize::try_from(u64::from_be_bytes(length))
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-    let mut body = vec![0_u8; length];
-    match channel.read_exact(&mut body) {
-        Ok(()) => Ok(Some(serde_json::from_slice(&body)?)),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(error) => Err(error),
+    // SAFETY: an all-zero sockaddr_storage is a valid value.
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = socklen::<libc::sockaddr_storage>();
+    // SAFETY: a valid descriptor, and a buffer of `length` bytes.
+    let named = unsafe { libc::getsockname(fd, (&raw mut address).cast(), &raw mut length) };
+    named == 0 && libc::c_int::from(address.ss_family) == libc::AF_UNIX
+}
+
+fn socklen<T>() -> libc::socklen_t {
+    libc::socklen_t::try_from(size_of::<T>()).unwrap_or(0)
+}
+
+/// The process the kernel reports at the other end of a connected Unix-domain socket; for a
+/// socket pair, the process that created it.
+#[cfg(target_os = "macos")]
+fn peer_pid(channel: &UnixStream) -> Option<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut length = socklen::<libc::pid_t>();
+    // SAFETY: LOCAL_PEERPID writes one pid_t into a valid local.
+    let read = unsafe {
+        libc::getsockopt(
+            channel.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut length,
+        )
+    };
+    if read == 0 {
+        u32::try_from(pid).ok()
+    } else {
+        None
     }
 }
 
-fn reply(channel: &mut UnixStream, message: &LaunchReply) {
-    if let Ok(mut line) = serde_json::to_vec(message) {
-        line.push(b'\n');
-        let _ = channel.write_all(&line);
+#[cfg(target_os = "linux")]
+fn peer_pid(channel: &UnixStream) -> Option<u32> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = socklen::<libc::ucred>();
+    // SAFETY: SO_PEERCRED writes one ucred into a valid local.
+    let read = unsafe {
+        libc::getsockopt(
+            channel.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &raw mut length,
+        )
+    };
+    if read == 0 {
+        u32::try_from(credentials.pid).ok()
+    } else {
+        None
     }
+}
+
+/// No kernel peer identity is wired for this target, so every channel is refused.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn peer_pid(_channel: &UnixStream) -> Option<u32> {
+    None
+}
+
+/// The launching parent, when it is the channel's kernel peer and is still alive.
+fn admit(channel: &UnixStream) -> Option<u32> {
+    let owner = parent()?;
+    (peer_pid(channel) == Some(owner) && owner_alive(channel, owner)).then_some(owner)
 }
 
 fn detach_stdio() {
@@ -254,35 +297,51 @@ fn detach_stdio() {
     }
 }
 
-/// Private host dispatch for the independent watchdog. `endpoint` is the inherited
-/// channel descriptor. Returns the process exit code.
-pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
-    let fd: RawFd = endpoint
+/// The watchdog process. `endpoint` is the inherited channel's descriptor number. Returns the
+/// process exit status: the provider's own status, 0 when the owner went away first, or
+/// [`WATCHDOG_REFUSED`] for a refused invocation, which launches nothing and writes nothing.
+pub fn watchdog_main(endpoint: &OsStr) -> i32 {
+    let Some(fd) = endpoint
         .to_str()
-        .and_then(|text| text.parse().ok())
+        .and_then(|text| text.parse::<RawFd>().ok())
         .filter(|fd| *fd > 2)
-        .ok_or_else(|| ClientError::Launch("invalid ACP supervisor endpoint".into()))?;
-    // SAFETY: the owner passed this descriptor for the watchdog's exclusive use.
+    else {
+        return WATCHDOG_REFUSED;
+    };
+    if !is_unix_stream(fd) || set_cloexec(fd, true).is_err() {
+        return WATCHDOG_REFUSED;
+    }
+    // SAFETY: a Unix stream socket the owner passed for the watchdog's exclusive use.
     let mut channel = unsafe { UnixStream::from_raw_fd(fd) };
-    set_cloexec(fd, true)?;
+    let Some(owner) = admit(&channel) else {
+        return WATCHDOG_REFUSED;
+    };
     install_handler(libc::SIGTERM, on_stop);
     install_handler(libc::SIGINT, on_stop);
     install_handler(libc::SIGCHLD, on_child);
 
-    let Some(request) = read_request(&mut channel)? else {
-        return Ok(0);
+    let body = match read_frame(&mut channel) {
+        Ok(Some(body)) => body,
+        Ok(None) => return 0,
+        Err(_) => return WATCHDOG_REFUSED,
     };
-    if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, request.owner) {
-        return Ok(0);
+    let Ok(request) = serde_json::from_slice::<LaunchRequest<u8>>(&body) else {
+        return WATCHDOG_REFUSED;
+    };
+    if request.owner != owner {
+        return WATCHDOG_REFUSED;
+    }
+    if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, owner) {
+        return 0;
     }
     let Some((program, args)) = request.argv.split_first() else {
-        reply(
+        write_reply(
             &mut channel,
             &LaunchReply::Failed {
                 error: "empty provider argv".into(),
             },
         );
-        return Ok(1);
+        return 1;
     };
     let mut command = std::process::Command::new(OsStr::from_bytes(program));
     command
@@ -299,17 +358,17 @@ pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            reply(
+            write_reply(
                 &mut channel,
                 &LaunchReply::Failed {
                     error: error.to_string(),
                 },
             );
-            return Ok(1);
+            return 1;
         }
     };
     let provider = i32::try_from(child.id()).unwrap_or(0);
-    reply(&mut channel, &LaunchReply::Spawned { pid: provider });
+    write_reply(&mut channel, &LaunchReply::Spawned { pid: provider });
     detach_stdio();
 
     let mut tracked = Vec::new();
@@ -317,7 +376,7 @@ pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
         if let Ok(Some(status)) = child.try_wait() {
             break Some(status);
         }
-        if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, request.owner) {
+        if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, owner) {
             break None;
         }
         descendants::track(provider, &mut tracked);
@@ -329,14 +388,13 @@ pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
         // SAFETY: one valid pollfd; EINTR from SIGCHLD or SIGTERM simply loops.
         unsafe { libc::poll(&raw mut poll, 1, POLL_INTERVAL_MS) };
     };
-    let exit = cleanup(&mut child, provider, &mut tracked, exit);
-    Ok(match exit {
+    match cleanup(&mut child, provider, &mut tracked, exit) {
         Some(status) if !STOP.load(Ordering::SeqCst) => status
             .code()
             .or_else(|| status.signal().map(|signal| 128 + signal))
             .unwrap_or(1),
         _ => 0,
-    })
+    }
 }
 
 fn signal_tree(provider: i32, tracked: &[descendants::Tracked], signal: libc::c_int) {

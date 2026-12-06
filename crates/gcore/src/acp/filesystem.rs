@@ -355,7 +355,7 @@ impl Directory {
         use windows_sys::Win32::Foundation::GENERIC_WRITE;
         use windows_sys::Win32::Storage::FileSystem::{DELETE, WRITE_DAC};
 
-        let security = super::supervisor::OwnerOnlySecurity::new()?;
+        let security = crate::child::OwnerOnlySecurity::new()?;
         self.nt_create(
             name,
             GENERIC_WRITE | DELETE | WRITE_DAC,
@@ -435,7 +435,7 @@ impl Directory {
         share: u32,
         disposition: u32,
         options: u32,
-        security: Option<&super::supervisor::OwnerOnlySecurity>,
+        security: Option<&crate::child::OwnerOnlySecurity>,
     ) -> io::Result<File> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle};
         use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;

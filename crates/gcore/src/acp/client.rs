@@ -65,7 +65,7 @@ impl AcpClient {
             let caller_roots =
                 admit_roots(options.roots.iter().map(|root| lossy(root)).collect()).await?;
             let cwd_root = admit_cwd(options.cwd.to_str().map(str::to_owned)).await?;
-            let mut process = super::supervisor::launch(
+            let mut process = super::launch::launch_supervised(
                 &options.supervisor,
                 &plan.argv,
                 &plan.env,

@@ -85,8 +85,12 @@ const INHERITED_IDENTITY: [&str; 8] = [
 ];
 
 fn main() -> Result<()> {
+    if let Some(code) = gobby_core::child::dispatch_watchdog() {
+        std::process::exit(code);
+    }
     for name in INHERITED_IDENTITY {
-        // SAFETY: this is the first statement of `main`, so no other thread reads the environment.
+        // SAFETY: only the watchdog dispatch, which starts no thread here, runs before this, so
+        // no other thread reads the environment.
         unsafe { std::env::remove_var(name) };
     }
     // Before any thread exists: the local offset read is refused once others run.

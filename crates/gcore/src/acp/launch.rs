@@ -287,3 +287,45 @@ pub(crate) fn provider_cwd(options: &AcpLaunchOptions) -> PathBuf {
         options.cwd.clone()
     }
 }
+
+/// Starts the provider under the shared watchdog and keeps ACP's launch error wording.
+#[cfg(any(unix, windows))]
+pub(crate) async fn launch_supervised(
+    command: &super::SupervisorCommand,
+    argv: &[OsString],
+    env: &ChildEnvironment,
+    cwd: &Path,
+) -> Result<crate::child::Supervised, ClientError> {
+    use crate::child::LaunchError;
+    crate::child::launch_watched(&command.executable, &command.dispatch_arg, argv, env, cwd)
+        .await
+        .map_err(|error| match error {
+            LaunchError::Channel(error) => {
+                ClientError::Launch(format!("ACP supervisor channel: {error}"))
+            }
+            LaunchError::Start(error) => {
+                ClientError::Launch(format!("failed to start the ACP supervisor: {error}"))
+            }
+            LaunchError::Exchange(error) => {
+                ClientError::Launch(format!("ACP supervisor exchange: {error}"))
+            }
+            LaunchError::Provider(error) => {
+                ClientError::Launch(format!("failed to start the ACP provider: {error}"))
+            }
+            LaunchError::Exited => ClientError::Launch(
+                "ACP supervisor exited before reporting the provider launch".into(),
+            ),
+            LaunchError::Refused => {
+                ClientError::Refused("ACP supervisor channel was opened by another process".into())
+            }
+        })
+}
+
+/// Private host dispatch for the independent watchdog; see [`crate::child::watchdog_main`].
+///
+/// # Errors
+///
+/// Never; the watchdog reports every outcome, refusals included, as its exit status.
+pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
+    Ok(crate::child::watchdog_main(endpoint))
+}

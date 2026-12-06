@@ -108,7 +108,7 @@ async fn output_pipe() -> io::Result<(
         uuid::Uuid::new_v4().simple()
     );
     let reader = {
-        let security = super::supervisor::OwnerOnlySecurity::new()?;
+        let security = crate::child::OwnerOnlySecurity::new()?;
         let mut attributes = security.attributes();
         // SAFETY: The attributes and descriptor live through CreateNamedPipeW.
         unsafe {
