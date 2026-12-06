@@ -437,3 +437,75 @@ fn publication_preserves_supplied_bytes() -> TestResult {
     );
     Ok(())
 }
+
+/// Hold, replace and observe create no capture directory; the checked unlink creates it when
+/// it first needs it.
+#[test]
+fn only_a_checked_unlink_creates_the_capture_directory() -> TestResult {
+    let (_temp, checkout) = fixture::scratch();
+    let name = ExportName::new("example")?;
+    let capture = checkout.join(".gobby/workflows/.rules.gobby-capture");
+    let root = hold(&checkout)?;
+    assert!(fs::symlink_metadata(&capture).is_err(), "hold created it");
+    root.replace(&name, BEFORE)?;
+    let token = observed(root.observe(&name));
+    assert!(
+        fs::symlink_metadata(&capture).is_err(),
+        "replace or observe created it"
+    );
+    assert!(matches!(root.unlink_checked(token), Ok(Unlinked::Removed)));
+    assert!(fs::symlink_metadata(&capture)?.is_dir());
+    Ok(())
+}
+
+/// When the staging name no longer holds this publication's file, cleanup removes nothing
+/// and the failure says so, carrying the error that stopped publication.
+#[test]
+fn cleanup_refuses_a_stage_another_object_took() -> TestResult {
+    let (_temp, checkout) = fixture::scratch();
+    let name = ExportName::new("example")?;
+    let dir = workflow_path(&checkout);
+    let target = dir.join(name.as_str());
+    let stolen = checkout.join("stolen");
+    let stage_name = Arc::new(Mutex::new(None));
+    let (record, stage_dir, prior, aside) = (
+        Arc::clone(&stage_name),
+        dir.clone(),
+        target.clone(),
+        stolen.clone(),
+    );
+    let root = hold_hooked(
+        &checkout,
+        Box::new(move |point| {
+            if point != Point::FileSync {
+                return Action::Proceed;
+            }
+            let stage = fs::read_dir(&stage_dir)
+                .expect("list the root")
+                .map(|entry| entry.expect("root entry").path())
+                .find(|path| *path != prior)
+                .expect("one staging entry");
+            fs::rename(&stage, &aside).expect("move the stage aside");
+            fs::write(&stage, COMPETITOR).expect("take the staging name");
+            *record.lock().expect("stage name") = Some(stage);
+            stage_fault()
+        }),
+    )?;
+    fs::write(&target, BEFORE)?;
+
+    let outcome = root.replace(&name, AFTER);
+    assert!(
+        matches!(
+            &outcome,
+            Err(ExportError::Files(FilesHomeError::StageCleanup { cause, .. }))
+                if matches!(**cause, FilesHomeError::Io(_))
+        ),
+        "{outcome:?}"
+    );
+    let stage = stage_name.lock().expect("stage name").clone();
+    let stage = stage.ok_or("the hook saw no stage")?;
+    assert_eq!(fs::read(&stage)?, COMPETITOR);
+    assert_eq!(fs::read(&stolen)?, AFTER);
+    assert_eq!(fs::read(&target)?, BEFORE);
+    Ok(())
+}

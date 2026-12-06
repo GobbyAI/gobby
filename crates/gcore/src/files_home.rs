@@ -230,6 +230,11 @@ pub enum FilesHomeError {
         parked: Option<RelName>,
         restored: bool,
     },
+    #[error("staging cleanup failed after {cause}: {cleanup}")]
+    StageCleanup {
+        cause: Box<FilesHomeError>,
+        cleanup: std::io::Error,
+    },
     #[error("files_home I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
