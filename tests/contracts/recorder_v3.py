@@ -860,7 +860,14 @@ def _run_case(
             if wait is not None:
                 check_after_activation(request["method"], request["path"], client, daemon, wait)
         # The wait is last: a plain shutdown's probe must not be delayed past the worker's grace.
-        final_marker_reads(admin_context, daemon.home, effects, markers_before, drained)
+        final_marker_reads(
+            admin_context,
+            daemon.home,
+            effects,
+            markers_before,
+            drained,
+            response=collected.response,
+        )
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
     ]

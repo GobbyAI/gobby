@@ -598,20 +598,28 @@ def final_marker_reads(
     effects: Sequence[Mapping[str, Any]],
     markers_before: Mapping[int, str | None],
     drained: dict[int, list[Any]],
+    *,
+    response: Any,
 ) -> None:
     """Read each shutdown-marker effect's empty capture again once the case has ended.
 
     gdaemon writes the marker just after it answers, so a marker can land after the first read
-    whether or not the recording holds one. A case whose recording holds one waits for it, and
-    a primed case waits for its seed's; any other case reads once without waiting.
+    whether or not the recording holds one. A replayed case waits only when its recording holds
+    a marker. A case being recorded (its effect has no ``recorded`` key yet) waits when the live
+    ``response`` is a 2xx: every committed marker follows a 2xx answer, and no refusal writes
+    one. A primed case also waits for its seed's marker. Any other case reads once without
+    waiting. Every wait is bounded by ``PROTECTED_RUN_WAIT_SECONDS``.
     """
     primed = context is not None and context.priming is not None
+    status = response.get("status") if isinstance(response, Mapping) else None
+    answered_2xx = isinstance(status, int) and 200 <= status < 300
     for index, digest in markers_before.items():
         if drained[index]:
             continue
-        recorded = bool(effects[index].get("recorded"))
+        effect = effects[index]
+        expected = bool(effect["recorded"]) if "recorded" in effect else answered_2xx
         drained[index] = case_marker_captures(
-            context, home, digest, expected=recorded, final=recorded or primed
+            context, home, digest, expected=expected, final=expected or primed
         )
 
 
