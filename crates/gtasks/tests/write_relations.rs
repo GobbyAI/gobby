@@ -236,10 +236,11 @@ fn comments_keep_thread_and_evidence_integrity() -> Result<()> {
             let kind = body["author_type"]
                 .as_str()
                 .context("recorded protected kind")?;
+            let author = body["author"].as_str().context("recorded protected author")?;
             client
                 .execute(
-                    "UPDATE task_comments SET author_type = $1 WHERE id = $2::text::uuid",
-                    &[&kind, &PROTECTED_COMMENT],
+                    "UPDATE task_comments SET author_type = $1, author = $2 WHERE id = $3::text::uuid",
+                    &[&kind, &author, &PROTECTED_COMMENT],
                 )
                 .await?;
             let before = comment_rows(&client).await?;
