@@ -76,6 +76,14 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
         home: None,
         account: &no_accounts,
     };
+    let empty_home = PosixHomeInputs {
+        home: Some(b""),
+        account: &accounts,
+    };
+    let tilde_home = PosixHomeInputs {
+        home: Some(b"~foo"),
+        account: &accounts,
+    };
     let posix = |configured: Option<&str>, inputs: &PosixHomeInputs<'_>| {
         posix_gobby_home(configured.map(str::as_bytes), inputs)
             .map(|path| String::from_utf8_lossy(&path).into_owned())
@@ -107,6 +115,19 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
         (posix(Some("~unknown/x"), &with_home), unresolved.clone()),
         (posix(Some("~"), &nothing), unresolved.clone()),
         (posix(None, &nothing), unresolved.clone()),
+        // pathlib expands the first parsed component: leading `.` parts are skipped, and a
+        // later or rooted `~` is literal.
+        (
+            posix(Some("./~/x"), &with_home),
+            Ok("/home/me/x".to_owned()),
+        ),
+        (posix(Some("a/~/x"), &with_home), Ok("a/~/x".to_owned())),
+        (posix(Some("/~/x"), &with_home), Ok("/~/x".to_owned())),
+        // An empty HOME expands to the root.
+        (posix(Some("~/x"), &empty_home), Ok("/x".to_owned())),
+        // Path.home() refuses only an exact `~`; a configured tilde refuses any `~` result.
+        (posix(None, &tilde_home), Ok("~foo/.gobby".to_owned())),
+        (posix(Some("~/x"), &tilde_home), unresolved.clone()),
     ];
     let (posix_got, posix_want): (Vec<_>, Vec<_>) = posix_cases.into_iter().unzip();
     assert_eq!(posix_got, posix_want);
@@ -134,6 +155,18 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
     let drive_path = WindowsHomeInputs {
         homedrive: Some(&drive),
         homepath: Some(&homepath),
+        ..WindowsHomeInputs::default()
+    };
+    let empty = wide("");
+    let empty_profile = WindowsHomeInputs {
+        userprofile: Some(&empty),
+        username: Some(&me),
+        ..WindowsHomeInputs::default()
+    };
+    let tilde = wide("~foo");
+    let tilde_profile = WindowsHomeInputs {
+        userprofile: Some(&tilde),
+        username: Some(&me),
         ..WindowsHomeInputs::default()
     };
     let windows_cases = vec![
@@ -165,8 +198,20 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
         ),
         (
             windows(Some("~"), &WindowsHomeInputs::default()),
-            unresolved,
+            unresolved.clone(),
         ),
+        // The first parsed component, below no drive and no root.
+        (
+            windows(Some(r".\~\x"), &profiled),
+            Ok(r"C:\Users\me\x".to_owned()),
+        ),
+        (windows(Some(r"C:~\x"), &profiled), Ok(r"C:~\x".to_owned())),
+        (windows(Some(r"\~\x"), &profiled), Ok(r"\~\x".to_owned())),
+        // An empty USERPROFILE is an empty relative base, so the tail stays relative.
+        (windows(Some(r"~\x"), &empty_profile), Ok("x".to_owned())),
+        // Path.home() refuses only an exact `~`.
+        (windows(None, &tilde_profile), Ok(r"~foo\.gobby".to_owned())),
+        (windows(Some(r"~\x"), &tilde_profile), unresolved),
     ];
     let (windows_got, windows_want): (Vec<_>, Vec<_>) = windows_cases.into_iter().unzip();
     assert_eq!(windows_got, windows_want);
@@ -312,6 +357,20 @@ fn refuses_foreign_owned_anchor() {
     ));
     assert_eq!(outcome, untrusted(Untrusted::RootOwner));
     assert_eq!(fixture::mode_of(&checkout.join(".gobby")), None);
+}
+
+/// When the anchor is `/` itself, the root passes the anchor gate: it must be owned by the
+/// effective uid, and `ExportAnchor` fires there. The hook refuses it before any component is
+/// created, whatever uid the test runs as.
+#[cfg(unix)]
+#[test]
+fn the_root_as_anchor_passes_the_anchor_gate() {
+    let outcome = refusal(ExportRoot::hold_hooked(
+        ExportScope::Project(Path::new("/")),
+        ExportKind::Rule,
+        at_nth(Point::ExportAnchor, 0, || Action::ForeignOwner),
+    ));
+    assert_eq!(outcome, untrusted(Untrusted::RootOwner));
 }
 
 /// Each suffix component (`.gobby`, `workflows`, the kind directory, and the coverage
