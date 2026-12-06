@@ -3,14 +3,15 @@
 
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::lifecycle::worker_exchange::QUEUE_DEPTH;
-use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
+use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
 const PANE: &str = "a3110000-0000-4000-8000-0000000000b1";
 const OTHER_PANE: &str = "a3110000-0000-4000-8000-0000000000b2";
@@ -148,9 +149,29 @@ async fn owner_probe_busy_at_enqueue_is_unwritten_and_uncertain() {
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
+    assert!(
+        queued.iter().all(|call| !call.is_finished()),
+        "every filler call is admitted to the queue"
+    );
+    // Saturation: an admitted call stays pending on its first poll, while the exchange
+    // refuses a call at a full queue as Busy before any await.
+    assert_eq!(
+        busy.ops
+            .invoke("probe.saturated", json!({}), Instant::now() + FAR)
+            .now_or_never(),
+        Some(Err(OpError::Unwritten)),
+        "the queue is full"
+    );
     for set in [Set::Panes, Set::Terminals] {
+        let started = Instant::now();
         let answer = probe(&attached(&busy), set, &[uuid(PANE)]).await;
         assert_eq!(answer, None, "Unwritten (Busy at enqueue) on {set:?}");
+        // A probe admitted to the queue would wait out its deadline on the paused clock.
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "Busy at enqueue answers at once on {set:?}"
+        );
     }
     assert_eq!(
         busy.worker.ops(),

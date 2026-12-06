@@ -5,7 +5,10 @@
 //! re-validated by state. A failed, foreign or stalled probe never reads as "Python
 //! owns nothing": a guard answers busy with no row delta, and the sweep keeps every
 //! unbound candidate while still removing dead bound panes.
-#![expect(dead_code, reason = "the owner double is unread until green 5a binds the adapters")]
+#![expect(
+    dead_code,
+    reason = "the owner double is unread until green 5a binds the adapters"
+)]
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -84,9 +87,14 @@ impl<'a> Owners<'a> {
     }
 
     fn calls(&self) -> Vec<Probe> {
-        let mut calls = self.calls.lock().unwrap().clone();
+        let mut calls = self.sequence();
         calls.sort();
         calls
+    }
+
+    /// The probes in the order the guard made them.
+    fn sequence(&self) -> Vec<Probe> {
+        self.calls.lock().unwrap().clone()
     }
 
     /// Python's workspace spawns in flight among `pane_ids`.
@@ -283,6 +291,7 @@ async fn guard_checks_both_owners_once_and_refuses_without_delta() -> anyhow::Re
         ];
         for (case, panes, terminals, reason) in cases {
             let label = format!("{} with {case}", guarded_op.op);
+            let panes_clear = matches!(&panes, Reply::Held(ids) if ids.is_empty());
             let owners = Owners::new(&fixture, panes, terminals);
             let result = bounded(
                 &label,
@@ -301,6 +310,17 @@ async fn guard_checks_both_owners_once_and_refuses_without_delta() -> anyhow::Re
                 .filter(|call| matches!(call, Probe::Panes(_)))
                 .count();
             assert!(panes <= 1 && calls.len() - panes <= 1, "{label}: {calls:?}");
+            if panes_clear {
+                // The refusal follows the pane set's clear answer, then the terminal set's.
+                assert_eq!(
+                    owners.sequence(),
+                    vec![
+                        Probe::Panes(uuids(guarded_op.panes)),
+                        Probe::Terminals(uuids(guarded_op.terminals)),
+                    ],
+                    "{label}",
+                );
+            }
             assert_eq!(fixture.snapshot().await?, before, "{label}");
         }
     }
