@@ -114,6 +114,11 @@ filter = 'package(gobby-daemon) & binary(suite) & (test(/^a1_native_replay::(nat
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
+# The A1 native replay legs seed runs whose handshakes and tool seats create hub roles.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^a1_native_replay::native_leg_/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
 # Fresh Cargo/Zig builds must not starve host tests sharing this run's machine:
 # upgrade tests exercise the product's fixed 15s budget, including rollback.
 # Include every host-prefixed module: they reuse the built executable and must
@@ -140,6 +145,12 @@ test-group = 'gterm-pty'
 [[profile.default.overrides]]
 filter = 'package(gobby-client) & binary(suite) & test(/^loop_liveness::/) & test(keystroke_latency)'
 # These acceptance measurements require isolation from sibling test workloads.
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# Each runs the Python proof generator for longer than the leak-timeout period, so a
+# test spawned beside it can read as leaky (see the leak-timeout note above).
+filter = 'package(gobby-workflows) & binary(prepared_regex) & (test(=every_rule_pattern_compiles) | test(=changed_patterns_preserve_consumer_observables))'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
