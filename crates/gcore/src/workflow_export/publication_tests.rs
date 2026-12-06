@@ -509,3 +509,50 @@ fn cleanup_refuses_a_stage_another_object_took() -> TestResult {
     assert_eq!(fs::read(&target)?, BEFORE);
     Ok(())
 }
+
+/// Cleanup takes the stage into the private capture before it checks and removes it, so an
+/// entry that reaches the staging name after the stage left it is never removed.
+#[test]
+fn cleanup_removes_the_stage_only_through_the_capture() -> TestResult {
+    let (_temp, checkout) = fixture::scratch();
+    let name = ExportName::new("example")?;
+    let dir = workflow_path(&checkout);
+    let target = dir.join(name.as_str());
+    let capture = checkout.join(".gobby/workflows/.rules.gobby-capture");
+    let stage_name = Arc::new(Mutex::new(None));
+    let (record, stage_dir, prior) = (Arc::clone(&stage_name), dir.clone(), target.clone());
+    let root = hold_hooked(
+        &checkout,
+        Box::new(move |point| match point {
+            Point::FileSync => {
+                let stage = fs::read_dir(&stage_dir)
+                    .expect("list the root")
+                    .map(|entry| entry.expect("root entry").path())
+                    .find(|path| *path != prior)
+                    .expect("one staging entry");
+                *record.lock().expect("stage name") = Some(stage);
+                stage_fault()
+            }
+            Point::AfterCapture => {
+                let stage = record.lock().expect("stage name").clone();
+                let stage = stage.expect("FileSync ran first");
+                fs::write(&stage, COMPETITOR).expect("take the vacated staging name");
+                Action::Proceed
+            }
+            _ => Action::Proceed,
+        }),
+    )?;
+    fs::write(&target, BEFORE)?;
+
+    let outcome = root.replace(&name, AFTER);
+    assert!(
+        matches!(&outcome, Err(ExportError::Files(FilesHomeError::Io(_)))),
+        "the cleanup succeeds and the stage failure is reported: {outcome:?}"
+    );
+    let stage = stage_name.lock().expect("stage name").clone();
+    let stage = stage.ok_or("the hook saw no stage")?;
+    assert_eq!(fs::read(&stage)?, COMPETITOR, "the late entry survives");
+    assert_eq!(fs::read_dir(&capture)?.count(), 0, "the stage was removed");
+    assert_eq!(fs::read(&target)?, BEFORE);
+    Ok(())
+}
