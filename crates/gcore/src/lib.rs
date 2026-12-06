@@ -19,6 +19,7 @@ pub mod project;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+pub mod casefold;
 pub mod config;
 pub mod degradation;
 pub mod deployment;
