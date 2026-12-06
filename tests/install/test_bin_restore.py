@@ -416,16 +416,63 @@ def test_restore_refuses_if_trusted_checkout_lacks_the_cut_tag(
     _assert_cut_refusal(bin_dir, generation, ["gdaemon"])
 
 
+def _outgoing_companion_store(
+    tmp_path: Path, retained_members: tuple[str, ...]
+) -> tuple[Path, Generation]:
+    bin_dir = tmp_path / "bin"
+    _write_stamp(bin_dir)
+    for name in retained_members:
+        _install(bin_dir, name, "1.0.0", marker="old")
+    generation = _retain(bin_dir, list(retained_members), 0)
+    _install(bin_dir, "gmcp", "1.0.1", marker="new")
+    return bin_dir, generation
+
+
 def test_partial_restore_uses_the_generations_gdaemon_source(
     tmp_path: Path, checkout: Path
 ) -> None:
-    bin_dir = tmp_path / "bin"
-    _write_stamp(bin_dir)
-    for name in ("gdaemon", "gmcp"):
-        _install(bin_dir, name, "1.0.0", marker="old")
-    generation = _retain(bin_dir, ["gdaemon", "gmcp"], 0)
+    bin_dir, generation = _outgoing_companion_store(tmp_path, ("gdaemon", "gmcp"))
     _set_retained_commit(generation, "gdaemon", _git(checkout, "rev-parse", "HEAD^"))
-    _install(bin_dir, "gmcp", "1.0.1", marker="new")
+
+    _assert_cut_refusal(bin_dir, generation, ["gmcp"])
+
+
+@pytest.mark.parametrize("source", ["pre-cut", "missing"])
+def test_gdaemon_generation_restores_companion_with_eligible_provenance(
+    tmp_path: Path, checkout: Path, source: str
+) -> None:
+    bin_dir, generation = _outgoing_companion_store(tmp_path, ("gdaemon", "gmcp"))
+    source_commit = _git(checkout, "rev-parse", "HEAD^") if source == "pre-cut" else None
+    _set_retained_commit(generation, "gmcp", source_commit)
+
+    outcome = _restore(bin_dir, generation, ["gmcp"], _Daemon())
+    recaptured = retain_outgoing(bin_dir, ["gmcp"], now=_at(11))
+
+    assert recaptured is not None
+    installed: dict[str, object] = read_state(bin_dir)["installed"]["gmcp"]
+    retained: dict[str, object] = recaptured.manifest["members"]["gmcp"]
+    assert (outcome.restored, installed.get("source_commit"), retained.get("source_commit")) == (
+        {"gmcp": "1.0.0"},
+        source_commit,
+        source_commit,
+    )
+
+
+@pytest.mark.parametrize(
+    ("members", "source_commit"),
+    [
+        pytest.param(("gdaemon", "gmcp"), "0" * 40, id="gdaemon-companion-unknown"),
+        pytest.param(("gdaemon", "gmcp"), "HEAD", id="gdaemon-companion-malformed"),
+        pytest.param(("gmcp",), None, id="companion-only-missing"),
+        pytest.param(("gmcp",), "0" * 40, id="companion-only-unknown"),
+        pytest.param(("gmcp",), "HEAD", id="companion-only-malformed"),
+    ],
+)
+def test_restore_refuses_selected_companion_with_unproven_provenance(
+    tmp_path: Path, members: tuple[str, ...], source_commit: str | None
+) -> None:
+    bin_dir, generation = _outgoing_companion_store(tmp_path, members)
+    _set_retained_commit(generation, "gmcp", source_commit)
 
     _assert_cut_refusal(bin_dir, generation, ["gmcp"])
 
