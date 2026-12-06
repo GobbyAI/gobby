@@ -72,7 +72,8 @@ fn assert_no_connection(listener: TcpListener) -> Result<()> {
     Ok(())
 }
 
-fn respond(listener: TcpListener, response: String) -> JoinHandle<Result<Vec<String>>> {
+fn respond(listener: TcpListener, response: impl Into<Vec<u8>>) -> JoinHandle<Result<Vec<String>>> {
+    let response = response.into();
     tokio::spawn(async move {
         let (connection, _) = listener.accept().await?;
         let mut connection = BufReader::new(connection);
@@ -84,7 +85,7 @@ fn respond(listener: TcpListener, response: String) -> JoinHandle<Result<Vec<Str
             }
             request.push(line);
         }
-        connection.get_mut().write_all(response.as_bytes()).await?;
+        connection.get_mut().write_all(&response).await?;
         Ok(request)
     })
 }
@@ -290,5 +291,96 @@ async fn hostile_headers_methods_and_chunked_over_limit() -> Result<()> {
         .await;
     assert_eq!(result, Err(WebhookError::ResponseTooLarge));
     server.await.context("join chunked response fixture")??;
+    Ok(())
+}
+
+const BLOCK_DECISION: &[u8] = br#"{"decision":"block"}"#;
+// Python gzip.compress(BLOCK_DECISION, mtime=0) and zlib.compress(BLOCK_DECISION).
+const GZIP_DECISION: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\x56\x4a\x49\x4d\xce\
+    \x2c\xce\xcc\xcf\x53\xb2\x52\x4a\xca\xc9\x4f\xce\x56\xaa\x05\x00\x1c\x55\x3a\x7f\x14\x00\x00\x00";
+const DEFLATE_DECISION: &[u8] = b"\x78\x9c\xab\x56\x4a\x49\x4d\xce\x2c\xce\xcc\xcf\x53\xb2\
+    \x52\x4a\xca\xc9\x4f\xce\x56\xaa\x05\x00\x4b\x34\x07\x14";
+// Python gzip.compress(b"x" * 512, mtime=0).
+const GZIP_LARGE: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\xa8\x18\x05\x23\x19\
+    \x00\x00\x5d\x6d\x0b\x3b\x00\x02\x00\x00";
+
+async fn encoded_exchange(
+    coding: &str,
+    body: &[u8],
+    limit: usize,
+) -> Result<(Result<WebhookResponse, WebhookError>, Vec<String>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{HOST}:{}/fixture", listener.local_addr()?.port());
+    let mut wire = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(body);
+    let server = respond(listener, wire);
+    let dns = StaticDns::new(vec![loopback()]);
+    let response = WebhookTransport { resolver: &dns }
+        .execute(WebhookRequest {
+            allow_private_addresses: true,
+            max_response_bytes: limit,
+            ..request(&url)
+        })
+        .await;
+    let captured = tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok((response, captured))
+}
+
+#[tokio::test]
+async fn gzip_webhook_response_exposes_the_blocking_decision() -> Result<()> {
+    let (response, request) = encoded_exchange("gzip", GZIP_DECISION, 64).await?;
+    assert_eq!(
+        response,
+        Ok(WebhookResponse {
+            status: 200,
+            body: BLOCK_DECISION.to_vec(),
+        })
+    );
+    assert!(
+        request
+            .iter()
+            .any(|line| { line.eq_ignore_ascii_case("accept-encoding: gzip, deflate\r\n") })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deflate_webhook_response_exposes_the_blocking_decision() -> Result<()> {
+    let (response, _) = encoded_exchange("deflate", DEFLATE_DECISION, 64).await?;
+    assert_eq!(
+        response,
+        Ok(WebhookResponse {
+            status: 200,
+            body: BLOCK_DECISION.to_vec(),
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gzip_webhook_response_cap_counts_decoded_bytes() -> Result<()> {
+    let (response, _) = encoded_exchange("gzip", GZIP_LARGE, 64).await?;
+    assert_eq!(response, Err(WebhookError::ResponseTooLarge));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_gzip_checksum_refuses_the_response() -> Result<()> {
+    let mut corrupt = GZIP_DECISION.to_vec();
+    let checksum = corrupt.len() - 8;
+    corrupt[checksum] ^= 1;
+    let (response, _) = encoded_exchange("gzip", &corrupt, 64).await?;
+    assert_eq!(response, Err(WebhookError::DeliveryFailed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_content_encoding_cannot_supply_a_decision() -> Result<()> {
+    let (response, _) = encoded_exchange("br", BLOCK_DECISION, 64).await?;
+    assert_eq!(response, Err(WebhookError::DeliveryFailed));
     Ok(())
 }

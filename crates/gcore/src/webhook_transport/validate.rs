@@ -121,7 +121,7 @@ fn spells_port(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::target;
+    use super::{WebhookError, target};
 
     #[test]
     fn host_header_keeps_a_spelled_port_even_the_default() {
@@ -139,6 +139,42 @@ mod tests {
         for (url, expected) in cases {
             let parsed = target(url).expect("valid target");
             assert_eq!(parsed.host_header, expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn url_requires_an_explicit_nonempty_authority() {
+        for url in [
+            "http:hook.example/path",
+            "http:/hook.example/path",
+            "http:///hook.example/path",
+            r"http:\hook.example\path",
+            "http://:80/path",
+            "http://user@/path",
+        ] {
+            assert!(
+                matches!(target(url), Err(WebhookError::InvalidRequest)),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_port_uses_the_scheme_default_for_connection_and_host() {
+        for (url, expected_port, expected_host) in [
+            ("http://hook.example:0/", 80, "hook.example:80"),
+            ("https://[::1]:0/", 443, "[::1]:443"),
+        ] {
+            let parsed = target(url).expect("valid target");
+            assert_eq!(
+                (
+                    parsed.port,
+                    parsed.url.port_or_known_default(),
+                    parsed.host_header.to_str().expect("ASCII host header")
+                ),
+                (expected_port, Some(expected_port), expected_host),
+                "{url}"
+            );
         }
     }
 }
