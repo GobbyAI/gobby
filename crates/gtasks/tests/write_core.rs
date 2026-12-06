@@ -388,15 +388,17 @@ fn seam_opposite_blocks_edges_share_the_python_lock() -> Result<()> {
         });
         let waited = tokio::time::timeout(Duration::from_secs(5), async {
             while !rust.is_finished() {
+                // A transaction can cache pg_stat_activity before Rust connects.
+                // Match the held advisory lock directly in the live lock table.
                 let waiting: bool = python
                     .query_one(
                         "SELECT EXISTS (
-                            SELECT 1 FROM pg_stat_activity a JOIN pg_locks l USING (pid)
-                            WHERE a.datname = current_database() AND a.application_name = $1
-                              AND l.locktype = 'advisory' AND NOT l.granted
-                              AND l.objid = hashtext('task_dependency_mutation')::oid
+                            SELECT 1 FROM pg_locks held
+                            JOIN pg_locks waiter USING (locktype, database, classid, objid, objsubid)
+                            WHERE held.pid = pg_backend_pid() AND held.locktype = 'advisory'
+                              AND held.granted AND NOT waiter.granted
                         )",
-                        &[&WRITE_APP],
+                        &[],
                     )
                     .await?
                     .get(0);
