@@ -1,8 +1,38 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::rule_n2_support::{Handler, require_handler};
 
 pub(super) const HANDLERS: &[(&str, Handler)] = &[];
+
+#[test]
+fn stdin_python_replays_exact_oracle_rows() {
+    const ENTRY: &str = "gobby.hooks._normalization_interpreter_segments._classify_stdin_python";
+    const IDS: [&str; 3] = [
+        "required-gobby.hooks._normalization_interpreter_segments._classify_stdin_python",
+        "hand-_normalization_interpreter_segments._classify_stdin_python",
+        "hand-_normalization_interpreter_segments._classify_stdin_python-2",
+    ];
+
+    let run = require_handler(ENTRY);
+    let oracle: Value =
+        serde_json::from_str(super::NORMALIZE_VECTORS).expect("normalization oracle");
+    let rows: Vec<_> = oracle["vectors"]
+        .as_array()
+        .expect("normalization vectors")
+        .iter()
+        .filter(|row| row["entry"] == ENTRY)
+        .collect();
+    assert_eq!(rows.len(), IDS.len(), "oracle row count for {ENTRY}");
+    for id in IDS {
+        let row = rows.iter().find(|row| row["id"] == id).expect(id);
+        let actual = run(&json!({"input": row["input"], "construct": row["construct"]}));
+        assert_eq!(
+            &actual,
+            row.get("expect").expect("recorded return value"),
+            "{id}"
+        );
+    }
+}
 
 fn mismatches(entry: &str, required_rows: &[&str]) -> Vec<String> {
     let run = require_handler(entry);

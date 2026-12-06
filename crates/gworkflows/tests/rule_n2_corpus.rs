@@ -15,3 +15,6 @@ mod rule_n2_support;
 mod scope;
 #[path = "rule_n2_support/tools.rs"]
 mod tools;
+
+const NORMALIZE_VECTORS: &str =
+    include_str!("../../../tests/contracts/rules/normalize_vectors.json");
