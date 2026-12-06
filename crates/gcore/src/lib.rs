@@ -73,6 +73,9 @@ pub mod ai;
 #[cfg(feature = "break-glass")]
 pub mod break_glass;
 
+#[cfg(feature = "hook-ledger")]
+pub mod hook_ledger;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
