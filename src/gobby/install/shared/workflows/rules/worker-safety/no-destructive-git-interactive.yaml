@@ -1,4 +1,4 @@
-version: "1.0.1"
+version: "1.0.2"
 tags: [worker-safety, enforcement, default, gobby]
 
 rules:
@@ -23,5 +23,5 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+(reset\\s+--hard|clean\\s+-[fdx]+|checkout\\s+(--\\s+)?\\.|restore\\s+\\.|branch\\s+-D|(?:revert|cherry-pick)\\s+--abort)"
+        command_pattern: "(?:^|[;&|(`\\n])[\\s\\x1c-\\x1f]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s\\x1c-\\x1f]*[\\s\\x1c-\\x1f]+)*(?:sudo[\\s\\x1c-\\x1f]+|command[\\s\\x1c-\\x1f]+|do[\\s\\x1c-\\x1f]+|then[\\s\\x1c-\\x1f]+|else[\\s\\x1c-\\x1f]+)*(?:[^\\s\\x1c-\\x1f;\\&|]*/)?git(?:[\\s\\x1c-\\x1f]+(?:-C[\\s\\x1c-\\x1f]+[^\\s\\x1c-\\x1f]+|-c[\\s\\x1c-\\x1f]+[^\\s\\x1c-\\x1f]+|--git-dir(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--work-tree(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--namespace(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--exec-path(?:=|[\\s\\x1c-\\x1f]+)[^\\s\\x1c-\\x1f]+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*[\\s\\x1c-\\x1f]+(reset[\\s\\x1c-\\x1f]+--hard|clean[\\s\\x1c-\\x1f]+-[fdx]+|checkout[\\s\\x1c-\\x1f]+(--[\\s\\x1c-\\x1f]+)?\\.|restore[\\s\\x1c-\\x1f]+\\.|branch[\\s\\x1c-\\x1f]+-D|(?:revert|cherry-pick)[\\s\\x1c-\\x1f]+--abort)"
         reason: "Destructive git operations are not allowed without explicit approval. Ask the user for permission to disable this rule if you need to proceed."
