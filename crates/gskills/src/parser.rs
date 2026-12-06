@@ -130,6 +130,6 @@ fn non_mapping() -> ParseError {
     ParseError::Frontmatter("Frontmatter must be a YAML mapping".to_owned())
 }
 
-fn trim(text: &str) -> &str {
+pub(crate) fn trim(text: &str) -> &str {
     text.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}'))
 }

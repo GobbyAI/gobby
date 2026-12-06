@@ -399,6 +399,27 @@ fn markdown_scan_keeps_paragraph_continuation_indentation() -> Result<()> {
 }
 
 #[test]
+fn markdown_scan_trims_python_control_whitespace_at_paragraph_edges() -> Result<()> {
+    let rules = r#"[
+        {"id":"TRIM_MARKER","severity":"MEDIUM","pattern":"^marker$","flags":"MULTILINE"}
+    ]"#;
+    let report = Scanner::from_rules_json(rules).scan(
+        "\u{1c}marker\u{1f}",
+        &[ScanFile {
+            path: "references/quoted.md",
+            content: "> \u{1f}marker\n> tail\u{1c}",
+        }],
+    )?;
+    let locations: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| finding.location.as_str())
+        .collect();
+    assert_eq!(locations, ["SKILL.md:1", "references/quoted.md:1"]);
+    Ok(())
+}
+
+#[test]
 fn python_scan_matches_nfkc_identifiers_and_falls_back_on_syntax_error() -> Result<()> {
     let report = Scanner::embedded().scan(
         "A benign body",

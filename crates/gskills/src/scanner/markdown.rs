@@ -4,6 +4,7 @@ use std::ops::Range;
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
 use super::{Context, LocatedFinding, Rule, ScanError, scan_text};
+use crate::parser::trim as python_trim;
 
 #[derive(Clone, Copy)]
 enum Container {
@@ -156,14 +157,14 @@ fn scan_block<'a>(
             let line = line_at(range.start);
             let raw = &source[range];
             let text = if containers.is_empty() || !raw.contains('\n') {
-                Cow::Borrowed(raw.trim())
+                Cow::Borrowed(python_trim(raw))
             } else {
                 let mut lines = raw.split_inclusive('\n');
                 let mut joined = String::from(lines.next().unwrap_or_default());
                 for line in lines {
                     append_continuation(&mut joined, line, containers);
                 }
-                Cow::Owned(joined.trim().to_owned())
+                Cow::Owned(python_trim(&joined).to_owned())
             };
             (text, Context::Prose, line)
         }
