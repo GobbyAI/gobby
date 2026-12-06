@@ -1409,6 +1409,33 @@ def test_a_recorded_shutdown_marker_is_waited_for_and_one_that_never_comes_fails
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("late_marker", [True, False])
+def test_an_unrecorded_case_rereads_its_marker_after_the_case_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_marker: bool
+) -> None:
+    """A marker written after the first read is still the case's, recorded or not."""
+
+    def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"an unrecorded case waited {seconds}s for a marker")
+
+    monkeypatch.setattr(
+        recorder_admin, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=no_sleep)
+    )
+    before = recorder_admin.marker_digest(tmp_path)
+    drained: dict[int, list[Any]] = {0: recorder_admin.marker_captures(tmp_path, before)}
+    assert drained == {0: []}
+    marker = {"source": "http_restart", "intent": "restart"}
+    if late_marker:
+        (tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(marker))
+
+    recorder_admin.final_marker_reads(
+        None, tmp_path, [{"channel": "shutdown_marker"}], {0: before}, drained
+    )
+
+    assert drained == {0: [marker] if late_marker else []}
+
+
+@pytest.mark.unit
 def test_a_recorder_recipe_without_its_run_is_refused_as_a_recorder_error() -> None:
     with (
         _unreachable_client() as client,

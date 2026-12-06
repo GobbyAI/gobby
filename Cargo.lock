@@ -2518,6 +2518,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-chat"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-client"
 version = "0.1.152"
 dependencies = [
@@ -2830,12 +2846,16 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "log",
+ "nix 0.29.0",
  "num-bigint",
  "openssl",
+ "png",
  "postgres",
  "rand 0.8.6",
  "regex",
+ "reqwest",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -2844,6 +2864,7 @@ dependencies = [
  "tokio-postgres",
  "tower-service",
  "tracing",
+ "unicode-properties",
  "url",
  "uuid",
  "yaml_serde",
