@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -20,7 +20,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use futures_util::stream;
+use futures_util::{StreamExt as _, stream};
 use gobby_core::admission::{self, AgentClaims};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{BoxFut, RouteFamily};
@@ -34,6 +34,7 @@ use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavai
 use gobby_daemon::front_door::admission::attach;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::pre_proof::PRE_PROOF_DEADLINE;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_runtime::RUNTIME_SIGNED;
@@ -46,6 +47,7 @@ use hyper::service::service_fn;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 
 use super::super::admission_runtime_public::{home, recording_backend, signing_key};
 use super::{NONCE_PATH, activate};
@@ -775,6 +777,101 @@ async fn a_signed_body_in_many_small_chunks_is_held_in_one_buffer() {
         sizes,
         vec![BODY_BOUND, CHUNK, CHUNK],
         "the buffered bound, the crossing frame, the unread remainder"
+    );
+}
+
+/// Answers `request` at the door and returns the answer with the time it took. The outer bound
+/// only turns a read with no deadline into a failure.
+async fn answer_timed(door: &FrontDoor, request: Request<Body>) -> ((u16, Value), Duration) {
+    let started = Instant::now();
+    let answer = tokio::time::timeout(Duration::from_secs(60), answer(door, request))
+        .await
+        .expect("the signed body read ends at the pre-proof deadline");
+    (answer, started.elapsed())
+}
+
+/// A signed body that stalls under the bound is refused at the pre-proof deadline, and no
+/// earlier, before the family and before the proof, so its nonce is unspent.
+async fn assert_stalled_signed_body_refused_at_the_deadline(body: Body) {
+    let home = home();
+    let (door, served) = door(&home).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let request = capability.protected_runs_streaming(&nonce, &mac, body);
+    let (refused, elapsed) = answer_timed(&door, request).await;
+    assert_eq!(elapsed, PRE_PROOF_DEADLINE);
+    assert_eq!(refused, rejected());
+    assert_eq!(
+        *served.lock().unwrap(),
+        vec![],
+        "the family is never reached"
+    );
+    assert_eq!(
+        answer(&door, capability.protected_runs(&nonce, &mac)).await,
+        (200, Value::String("spent".into())),
+        "the refused read spent nothing"
+    );
+}
+
+/// A signed body that sends one frame and then stalls is refused at the pre-proof deadline.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_signed_body_is_refused_at_the_pre_proof_deadline() {
+    let frames = stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"signed")) })
+        .chain(stream::pending());
+    assert_stalled_signed_body_refused_at_the_deadline(Body::from_stream(frames)).await;
+}
+
+/// Zero-length frames keep no read open past the deadline: it is one total bound, not a
+/// per-frame one.
+#[tokio::test(start_paused = true)]
+async fn a_signed_body_of_empty_frames_is_refused_at_the_pre_proof_deadline() {
+    let frames = stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        Some((Ok::<_, Infallible>(Bytes::new()), ()))
+    });
+    assert_stalled_signed_body_refused_at_the_deadline(Body::from_stream(frames)).await;
+}
+
+/// A read the deadline cuts leaves the request as it arrived, as a refused read does: the
+/// frames read before the deadline, then the unread remainder, so a request the family does
+/// not claim is forwarded with every byte.
+#[tokio::test(start_paused = true)]
+async fn a_signed_body_read_cut_at_the_deadline_leaves_the_request_body_as_it_arrived() {
+    let home = home();
+    let (target, _seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, false).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let frames = stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"read"))]).chain(
+        stream::once(async {
+            tokio::time::sleep(PRE_PROOF_DEADLINE + Duration::from_secs(1)).await;
+            Ok(Bytes::from_static(b"-unread"))
+        }),
+    );
+    let mut request =
+        capability.protected_runs_streaming(&nonce, &mac, Body::from_stream(frames));
+    let started = Instant::now();
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(60),
+        attach(&routed.state, &mut request),
+    )
+    .await
+    .expect("the signed body read ends at the pre-proof deadline");
+    assert_eq!(started.elapsed(), PRE_PROOF_DEADLINE);
+    assert_eq!(
+        refusal,
+        Some(admission::Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("signed_request_rejected"),
+        ))
+    );
+    let collected = request.into_body().collect().await.expect("the body");
+    assert_eq!(
+        collected.to_bytes(),
+        Bytes::from_static(b"read-unread"),
+        "every byte is kept"
     );
 }
 
