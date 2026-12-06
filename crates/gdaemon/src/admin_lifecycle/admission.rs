@@ -264,7 +264,7 @@ fn has_signed_restart_headers(parts: &Parts) -> bool {
 
 /// Whether the signed verifier owns the request's credential decision: a signed header on the
 /// signed restart route, with no browser-testing cookie.
-fn signed_selected(parts: &Parts) -> bool {
+pub(crate) fn signed_selected(parts: &Parts) -> bool {
     let browser_cookie = session_cookie(&parts.headers)
         .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
     !browser_cookie && has_signed_restart_headers(parts)

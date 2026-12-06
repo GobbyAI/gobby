@@ -85,14 +85,24 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             // The signed verifier's shape check reads only the request head, so a malformed
             // signed set is refused as signed ahead of every availability answer.
             admission::refuse_malformed_signed(&parts).map_err(|refusal| *refusal)?;
+            // A signed request's identity stays unresolved until the worker checks its proof,
+            // so every claim-local availability check answers it with one generic closed body.
+            let unresolved = admission::signed_selected(&parts);
+            let closed = |detailed: fn(&FrontDoorState) -> Response<Body>| {
+                if unresolved {
+                    bodies::closed()
+                } else {
+                    detailed(state)
+                }
+            };
             let Some(ports) = state.context.extension::<ports::AdminLifecyclePorts>() else {
-                return Err(bodies::unavailable(state));
+                return Err(closed(bodies::unavailable));
             };
             // Taken before the readiness check: the commit compares it under the reservation lock,
             // so a preflight that suspends across a respawn or a lease lifetime commits nothing.
             let admitted = ports.stop.admitted_under();
             if ports.stop.in_progress() {
-                return Err(bodies::shutdown_in_progress());
+                return Err(closed(|_| bodies::shutdown_in_progress()));
             }
             if state.client.forwards()
                 && !state
@@ -100,7 +110,7 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
                     .as_ref()
                     .is_some_and(AdmissionHandle::is_open)
             {
-                return Err(bodies::unavailable(state));
+                return Err(closed(bodies::unavailable));
             }
             let caller = admission::admit(state, &ports, &parts, body).await?;
             let result = match parts.uri.path() {
