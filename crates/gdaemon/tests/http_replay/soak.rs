@@ -509,7 +509,7 @@ fn expected_counts_are_the_case_list_minus_the_excluded_set() {
 fn excluded_cases_are_listed_with_their_reason() {
     let cases = corpus();
     let (_, excluded) = partition(&cases, FAMILIES);
-    assert_eq!(excluded.len(), 20, "22 v2 cases minus the two health cases");
+    assert_eq!(excluded.len(), 21, "23 v2 cases minus the two health cases");
     let by_name: BTreeMap<&str, &Excluded> = excluded
         .iter()
         .map(|entry| (entry.case.as_str(), entry))
