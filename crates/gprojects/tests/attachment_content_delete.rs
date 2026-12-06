@@ -1092,3 +1092,59 @@ async fn owner_cleanup_rechecks_staleness_in_the_canonical_namespace() {
     assert_eq!(fs::read(fresh_path).unwrap(), BYTES);
     assert!(!old_path.exists());
 }
+
+#[tokio::test]
+async fn owner_cleanup_retries_an_expired_upload_after_a_file_refusal() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let old = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let outside = tempfile::tempdir().unwrap();
+    let outside_path = outside.path().join(NAME);
+    fs::write(&outside_path, BYTES).unwrap();
+    let temp_path = old.path.with_file_name(format!("{NAME}.tmp"));
+    symlink(&outside_path, &temp_path).unwrap();
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE chat_attachments SET published = FALSE, claim_token = $2, \
+             claimed_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+            &[&old.id, &Uuid::new_v4()],
+        )
+        .await
+        .unwrap();
+    let owner = AttachmentOwner {
+        pool: &pool,
+        files_home: Some(&fixture.files),
+        namespace: AttachmentNamespace::Legacy,
+    };
+    let cutoff = chrono::Utc::now() - chrono::TimeDelta::days(1);
+    let project = Uuid::parse_str(PROJECT).unwrap();
+
+    let first = remove_owned_attachment(
+        &owner,
+        old.id,
+        project,
+        CleanupScope::StaleUpload { cutoff },
+    )
+    .await;
+    assert!(first.is_err());
+    assert_eq!(fs::read(&old.path).unwrap(), BYTES);
+    assert_eq!(old.claim(&pool).await, Some(None));
+
+    fs::remove_file(temp_path).unwrap();
+    let retry = remove_owned_attachment(
+        &owner,
+        old.id,
+        project,
+        CleanupScope::StaleUpload { cutoff },
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry, CleanupOutcome::Removed);
+    assert_eq!(old.claim(&pool).await, None);
+    assert!(!old.path.exists());
+    assert_eq!(fs::read(outside_path).unwrap(), BYTES);
+}

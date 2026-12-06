@@ -103,14 +103,14 @@ async fn remove(
 
 /// The files to remove. Each stays open until it is removed, so its inode number cannot pass to
 /// a file that replaces it.
-struct OpenFiles {
+pub(super) struct OpenFiles {
     home: FilesHome,
     files: Vec<(RelPath, Admitted<File>)>,
 }
 
 impl OpenFiles {
     /// Opens every file that exists, or none when one of them is refused.
-    fn open(root: Option<&Path>, locators: &[String]) -> Result<Self, FilesHomeError> {
+    pub(super) fn open(root: Option<&Path>, locators: &[String]) -> Result<Self, FilesHomeError> {
         let home = hold(root)?;
         let mut files = Vec::new();
         for locator in locators {
@@ -125,7 +125,7 @@ impl OpenFiles {
     }
 
     /// Removes the opened files. False when a name may still hold something.
-    fn unlink(self) -> bool {
+    pub(super) fn unlink(self) -> bool {
         self.files.iter().all(|(path, file)| {
             let outcome = self.home.unlink_if(path, file.identity());
             let is_gone = matches!(outcome, Ok(Unlinked::Removed | Unlinked::Missing));
