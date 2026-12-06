@@ -6226,6 +6226,10 @@ The exception covers the deletions and the rewrites they required, with no other
 ### SEAM-FAMILY
 
 <!-- gport:kept found:SEAM-FAMILY -->
+- S5-COMPARE (#26176): `crates/gcore/src/route_family.rs` adds the opaque `ReadPoint`, the unit `ReadPointUnavailable` and the defaulted `RouteFamily::read_point` hook (`None` means the route has no probe). An override parses its selector with the read handler's parser, reads only the verified scope, and never formats a probe value or a value-bearing error into panic text.
+- S5-COMPARE (#26176): `crates/gdaemon/src/front_door/routes.rs` replaces the Compare GET/HEAD block with one `compare::paired` call. Only `Admission::Admitted(_)` with no scope refusal reaches the probe; absent, `Rejected`, `Unauthenticated` and refused requests make zero probe calls.
+- S5-COMPARE (#26176): `crates/gdaemon/src/front_door/compare.rs` samples the read point before either leg is polled and after both answer, and records `unstable` for a moved, failed, panicking or missing point. Precedence: missing proxied answer (`skipped`), then `native_error`, then `unstable`, then `match`/`diff`. `Report::passes` counts `unstable` as neither readiness evidence nor a failure.
+- S5-COMPARE (#26176): declared limitation. A probe panic is caught and recorded as `unstable`, and the Compare JSONL, summary and responses carry no probe value or error. The panic message itself still reaches the daemon runtime log through the default panic hook, as native handler panics do (coordinator ruling, option A). Review item for every family that adds a `read_point` probe: no `unwrap` or `expect` on a value-bearing result and no panic that formats a value.
 <!-- gport:end found:SEAM-FAMILY -->
 
 ### R2
