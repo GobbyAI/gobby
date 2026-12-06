@@ -557,6 +557,43 @@ async fn an_over_bound_signed_body_on_a_forwarded_route_reaches_python_whole() {
     assert_eq!(*routed.served.lock().unwrap(), vec![]);
 }
 
+/// Pins the recorded limitation (gobby#23088 ruling b77d35b1): the front door forwards a GET body
+/// only when the request declares its length. A chunked GET's `transfer-encoding` is stripped as
+/// hop-by-hop, and the forwarded body has no size hint, so hyper sends it as length 0: Python
+/// receives an empty body and its answer is still served.
+#[tokio::test]
+async fn a_chunked_signed_get_body_reaches_python_empty_and_is_still_served() {
+    let home = home();
+    let (target, seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, false).await;
+    let capability = Capability::new();
+    let sent = Bytes::from_static(b"chunked");
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac_over(
+        "protected-runs",
+        &Method::GET,
+        PROTECTED_RUNS,
+        &nonce,
+        &sent,
+    );
+    let frames = [Ok::<_, std::io::Error>(Frame::data(sent))];
+    let mut request = capability.protected_runs_streaming(
+        &nonce,
+        &mac,
+        Body::new(StreamBody::new(stream::iter(frames))),
+    );
+    request
+        .headers_mut()
+        .insert("transfer-encoding", HeaderValue::from_static("chunked"));
+    assert_eq!(answer(&routed.door, request).await, python());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(PROTECTED_RUNS.to_owned(), Some(Bytes::new()))],
+        "Python receives an empty body"
+    );
+    assert_eq!(*routed.served.lock().unwrap(), vec![]);
+}
+
 /// A body that fails mid-read on a forwarded route is forwarded failing: Python never
 /// receives a complete request whose body is empty or cut short.
 #[tokio::test]
