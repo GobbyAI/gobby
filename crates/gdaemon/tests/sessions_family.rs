@@ -3560,11 +3560,32 @@ fn release_composer_reports_missing_live_terminal() -> anyhow::Result<()> {
     })
 }
 
+#[derive(Default)]
+struct ComposerCallProbe(std::sync::atomic::AtomicUsize);
+
+impl ComposerCallProbe {
+    fn invocations(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl gobby_sessions::composer::ComposerRelease for ComposerCallProbe {
+    fn release<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _caller_session_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, gobby_core::domain_error::DomainError>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        panic!("self-release must be refused before calling the available composer owner");
+    }
+}
+
 #[test]
 fn release_composer_refuses_the_target_session_on_http() -> anyhow::Result<()> {
     use gobby_core::admission::{Admission, Caller};
     use gobby_core::route_family::RouteFamily;
     use gobby_sessions::SESSIONS;
+    use gobby_sessions::composer::ComposerReleasePort;
     use tower_service::Service;
 
     with_sessions_hub(async |door, pool, _, _| {
@@ -3589,7 +3610,10 @@ fn release_composer_refuses_the_target_session_on_http() -> anyhow::Result<()> {
         )?;
         let mut state =
             FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth));
-        state.context = context(home.path(), Arc::clone(pool), Extensions::new());
+        let owner = Arc::new(ComposerCallProbe::default());
+        let mut extensions = Extensions::new();
+        extensions.insert(ComposerReleasePort(owner.clone()));
+        state.context = context(home.path(), Arc::clone(pool), extensions);
         let mut router = RouteFamily::<FrontDoorState>::router(&SESSIONS).with_state::<()>(state);
         let mut request = Request::post(path)
             .header("x-gobby-session-id", SESSION)
@@ -3608,14 +3632,16 @@ fn release_composer_refuses_the_target_session_on_http() -> anyhow::Result<()> {
             (status, body),
             (403, json!({"detail": oracle["response"]["error"]}))
         );
+        assert_eq!(owner.invocations(), 0);
         Ok(())
     })
 }
 
 #[test]
 fn release_composer_refuses_the_target_session_on_mcp() -> anyhow::Result<()> {
-    use gobby_core::mcp::ToolContext;
-    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+    use gobby_core::mcp::{ToolContext, ToolRegistry};
+    use gobby_daemon::front_door::sessions::tools;
+    use gobby_sessions::composer::ComposerReleasePort;
 
     with_sessions_hub(async |_, pool, _, _| {
         pool.get()
@@ -3627,9 +3653,9 @@ fn release_composer_refuses_the_target_session_on_mcp() -> anyhow::Result<()> {
             )
             .await?;
         let oracle = recording("sessions_mcp_release_composer_own");
-        let registry = production_registry(&ServeDeps {
-            pool: Arc::clone(pool),
-        })?;
+        let owner = Arc::new(ComposerCallProbe::default());
+        let family = tools(pool).with_composer_release(ComposerReleasePort(owner.clone()));
+        let registry = ToolRegistry::new(vec![Box::new(family)])?;
         let result = registry
             .call(
                 "gobby-sessions",
@@ -3643,6 +3669,7 @@ fn release_composer_refuses_the_target_session_on_mcp() -> anyhow::Result<()> {
             )
             .await?;
         assert_eq!(result, oracle["response"]);
+        assert_eq!(owner.invocations(), 0);
         Ok(())
     })
 }

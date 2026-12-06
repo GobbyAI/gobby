@@ -23,13 +23,10 @@ fn loop_progress_classifies_and_cleans_like_python() -> Result<()> {
         assert_eq!(old.kind, ProgressKind::TestPassed);
         record_event(&pool, SESSION, old).await?;
 
-        let wait = json!({"tool_name": "wait_for_coordination"});
+        let wait = json!({"tool_name": "wait_for_agent"});
         let started = classify_tool_start("mcp__gobby__call_tool", &wait, boundary);
         assert_eq!(started.kind, ProgressKind::ToolStarted);
-        assert_eq!(
-            started.details["effective_tool_name"],
-            "wait_for_coordination"
-        );
+        assert_eq!(started.details["effective_tool_name"], "wait_for_agent");
         assert_eq!(started.details["is_passive_wait"], true);
         let started = record_event(&pool, SESSION, started).await?;
         assert_eq!(started.details["consecutive_passive_waits"], 0);

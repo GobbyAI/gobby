@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::composer::ComposerReleasePort;
 use crate::lookup::find_current;
 use crate::model::McpSession;
 use crate::ports::{ProjectScope, TaskRead};
@@ -41,6 +42,7 @@ pub struct SessionsTools {
     pool: Arc<Pool>,
     tasks: Arc<dyn TaskRead>,
     flusher: Arc<TranscriptFlusher>,
+    _composer_release: Option<ComposerReleasePort>,
 }
 
 impl SessionsTools {
@@ -49,7 +51,13 @@ impl SessionsTools {
             pool,
             tasks,
             flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
+            _composer_release: None,
         }
+    }
+
+    pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
+        self._composer_release = Some(port);
+        self
     }
 
     /// Bind the owner that catches up a session's transcript before its status line is set.
