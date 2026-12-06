@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use super::rule_n2_support::{Handler, require_handler};
 
 pub(super) const HANDLERS: &[(&str, Handler)] = &[];
+const NATIVE_DEPTH_BOUND: usize = 6000;
 
 // D18 entries pair each measured CPython-accepted mismatch with its native error.
 const MEASURED_MISMATCHES: &[(&str, &str)] = &[];
@@ -40,6 +41,9 @@ fn source(row: &Value) -> String {
     match builder["kind"].as_str() {
         Some("unary_prefix") => "-".repeat(count) + "1",
         Some("wide_flat") => "value\n".repeat(count),
+        Some("binary_chain") => format!("1{}", "+1".repeat(count)),
+        Some("postfix_call_chain") => format!("f{}", "()".repeat(count)),
+        Some("attribute_chain") => format!("a{}", ".b".repeat(count)),
         other => panic!("unexpected Python source builder {other:?}"),
     }
 }
@@ -185,13 +189,13 @@ fn python_depth_last_accepted_is_analyzed() {
     let rows = cpython_314_rows();
 
     for (mode, category) in [("exec", "Expr"), ("eval", "UnaryOp")] {
-        let id = format!("unary-{mode}-6000");
+        let id = format!("unary-{mode}-{NATIVE_DEPTH_BOUND}");
         let row = oracle_case(&rows, &id);
         assert_eq!(row["mode"], mode, "{id}");
-        assert_eq!(row["builder"]["count"], 6000, "{id}");
+        assert_eq!(row["builder"]["count"], NATIVE_DEPTH_BOUND, "{id}");
         assert_eq!(
             run_case(row, "unary_prefix", module, expression),
-            json!({"ok": {"categories": [category], "prefix_count": 6000}}),
+            json!({"ok": {"categories": [category], "prefix_count": NATIVE_DEPTH_BOUND}}),
             "{id}: CPython result {}",
             row["result"]
         );
@@ -214,15 +218,53 @@ fn python_depth_next_is_restrictive() {
     let rows = cpython_314_rows();
 
     for mode in ["exec", "eval"] {
-        let id = format!("unary-{mode}-6001");
+        let count = NATIVE_DEPTH_BOUND + 1;
+        let id = format!("unary-{mode}-{count}");
         let row = oracle_case(&rows, &id);
         assert_eq!(row["mode"], mode, "{id}");
-        assert_eq!(row["builder"]["count"], 6001, "{id}");
+        assert_eq!(row["builder"]["count"], count, "{id}");
         assert_eq!(
             run_case(row, "unary_prefix", module, expression),
             json!({"err": "Depth"}),
             "{id}: CPython result {}",
             row["result"]
         );
+    }
+}
+
+#[test]
+fn python_depth_bounds_left_deep_operator_and_postfix_chains() {
+    let module = require_handler("python_source.parse_module");
+    let expression = require_handler("python_source.parse_expression");
+    let rows = cpython_314_rows();
+
+    for (kind, expression_category) in [
+        ("binary_chain", "BinOp"),
+        ("postfix_call_chain", "Call"),
+        ("attribute_chain", "Attribute"),
+    ] {
+        for (mode, category) in [("exec", "Expr"), ("eval", expression_category)] {
+            for count in [NATIVE_DEPTH_BOUND, NATIVE_DEPTH_BOUND + 1, 100_000] {
+                let id = format!("left-deep-{kind}-{mode}-{count}");
+                let row = oracle_case(&rows, &id);
+                assert_eq!(row["mode"], mode, "{id}");
+                assert_eq!(
+                    row["builder"],
+                    json!({"kind": kind, "count": count}),
+                    "{id}"
+                );
+                let expected = if count == NATIVE_DEPTH_BOUND {
+                    json!({"ok": {"categories": [category]}})
+                } else {
+                    json!({"err": "Depth"})
+                };
+                assert_eq!(
+                    run_case(row, "categories", module, expression),
+                    expected,
+                    "{id}: CPython result {}",
+                    row["result"]
+                );
+            }
+        }
     }
 }

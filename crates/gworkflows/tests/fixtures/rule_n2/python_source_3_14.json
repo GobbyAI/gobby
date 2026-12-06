@@ -166,6 +166,204 @@
         "count": 5975
       },
       "result": "MemoryError"
+    },
+    {
+      "id": "left-deep-binary_chain-exec-6000",
+      "mode": "exec",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-exec-6001",
+      "mode": "exec",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-exec-100000",
+      "mode": "exec",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-postfix_call_chain-exec-6000",
+      "mode": "exec",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-exec-6001",
+      "mode": "exec",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-exec-100000",
+      "mode": "exec",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-attribute_chain-exec-6000",
+      "mode": "exec",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-exec-6001",
+      "mode": "exec",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-exec-100000",
+      "mode": "exec",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-binary_chain-eval-6000",
+      "mode": "eval",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "BinOp"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-eval-6001",
+      "mode": "eval",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "BinOp"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-eval-100000",
+      "mode": "eval",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-postfix_call_chain-eval-6000",
+      "mode": "eval",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Call"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-eval-6001",
+      "mode": "eval",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Call"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-eval-100000",
+      "mode": "eval",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-attribute_chain-eval-6000",
+      "mode": "eval",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Attribute"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-eval-6001",
+      "mode": "eval",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Attribute"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-eval-100000",
+      "mode": "eval",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
     }
   ]
 }

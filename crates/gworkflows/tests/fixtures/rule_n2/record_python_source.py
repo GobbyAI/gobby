@@ -3,25 +3,44 @@
 import ast
 import json
 import platform
+import resource
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import Literal, TypedDict
 
 type ParseMode = Literal["exec", "eval"]
+type LeftDeepKind = Literal["binary_chain", "postfix_call_chain", "attribute_chain"]
+NATIVE_DEPTH_BOUND = 6000
+LEFT_DEEP_KINDS: tuple[LeftDeepKind, ...] = (
+    "binary_chain",
+    "postfix_call_chain",
+    "attribute_chain",
+)
 
 
 class SourceBuilder(TypedDict):
-    kind: Literal["unary_prefix", "wide_flat"]
+    kind: Literal["unary_prefix", "wide_flat"] | LeftDeepKind
     count: int
 
 
 def parse_row(row_id: str, mode: ParseMode, source: str | SourceBuilder) -> dict[str, object]:
     if isinstance(source, str):
         text = source
-    elif source["kind"] == "unary_prefix":
-        text = "-" * source["count"] + "1"
     else:
-        text = "value\n" * source["count"]
+        count = source["count"]
+        match source["kind"]:
+            case "unary_prefix":
+                text = "-" * count + "1"
+            case "wide_flat":
+                text = "value\n" * count
+            case "binary_chain":
+                text = "1" + "+1" * count
+            case "postfix_call_chain":
+                text = "f" + "()" * count
+            case "attribute_chain":
+                text = "a" + ".b" * count
 
     row: dict[str, object] = {"id": row_id, "mode": mode}
     row["source" if isinstance(source, str) else "builder"] = source
@@ -67,15 +86,15 @@ def depth_row(mode: ParseMode, count: int) -> dict[str, object]:
 
 
 def depth_rows(mode: ParseMode) -> list[dict[str, object]]:
-    at_limit = depth_row(mode, 6000)
-    above_limit = depth_row(mode, 6001)
+    at_limit = depth_row(mode, NATIVE_DEPTH_BOUND)
+    above_limit = depth_row(mode, NATIVE_DEPTH_BOUND + 1)
     rows = [at_limit, above_limit]
     if at_limit["result"] == "accepted":
         return rows
 
     # A longer unary prefix chain extends the same grammar path. Record the
     # two adjacent counts where this interpreter first refuses that path.
-    accepted, refused = 0, 6000
+    accepted, refused = 0, NATIVE_DEPTH_BOUND
     while refused - accepted > 1:
         midpoint = (accepted + refused) // 2
         if depth_row(mode, midpoint)["result"] == "accepted":
@@ -83,8 +102,38 @@ def depth_rows(mode: ParseMode) -> list[dict[str, object]]:
         else:
             refused = midpoint
     rows.append(depth_row(mode, accepted))
-    if refused != 6000:
+    if refused != NATIVE_DEPTH_BOUND:
         rows.append(depth_row(mode, refused))
+    return rows
+
+
+def left_deep_rows(mode: ParseMode) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for kind in LEFT_DEEP_KINDS:
+        for count in (NATIVE_DEPTH_BOUND, NATIVE_DEPTH_BOUND + 1, 100_000):
+            row_id = f"left-deep-{kind}-{mode}-{count}"
+            builder: SourceBuilder = {"kind": kind, "count": count}
+            # A parser process can terminate on a deep AST. Keep each result separate.
+            probe = subprocess.run(
+                [sys.executable, str(Path(__file__)), "--parse-probe"],
+                input=json.dumps([row_id, mode, builder]),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            if probe.returncode < 0:
+                rows.append(
+                    {
+                        "id": row_id,
+                        "mode": mode,
+                        "builder": builder,
+                        "result": signal.Signals(-probe.returncode).name,
+                    }
+                )
+            else:
+                probe.check_returncode()
+                rows.append(json.loads(probe.stdout))
     return rows
 
 
@@ -92,6 +141,10 @@ def main() -> None:
     version = sys.version_info[:3]
     if platform.python_implementation() != "CPython" or version not in ((3, 14, 3), (3, 13, 12)):
         raise SystemExit("record_python_source.py requires CPython 3.14.3 or 3.13.12")
+    if sys.argv[1:] == ["--parse-probe"]:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        print(json.dumps(parse_row(*json.load(sys.stdin))))
+        return
 
     rows = grammar_rows()
     if version == (3, 14, 3):
@@ -106,6 +159,8 @@ def main() -> None:
                 parse_row("wide-flat-module", "exec", {"kind": "wide_flat", "count": 50_000}),
                 *depth_rows("exec"),
                 *depth_rows("eval"),
+                *left_deep_rows("exec"),
+                *left_deep_rows("eval"),
             ]
         )
     output = f"python_source_{version[0]}_{version[1]}.json"
