@@ -13,6 +13,7 @@
 //! are its own; `gobby_tasks::refs::resolve_scoped_ref` classifies the candidates.
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
+use gobby_core::session_ref::{py_int, py_isdigit};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_scoped_ref};
 use uuid::Uuid;
 
@@ -46,9 +47,9 @@ pub async fn resolve_session_ref(
 
     let hashed = reference.strip_prefix('#');
     let sequence = hashed.unwrap_or(reference);
-    if is_digits(sequence) {
+    if py_isdigit(sequence) {
         // A bare numeric ref of eight or more digits is first an ID prefix.
-        if hashed.is_none() && sequence.len() >= 8 {
+        if hashed.is_none() && sequence.chars().count() >= 8 {
             let by_id = classify(
                 tx,
                 r"SELECT id, project_id::text FROM sessions
@@ -61,10 +62,13 @@ pub async fn resolve_session_ref(
                 return Ok(by_id);
             }
         }
+        let Ok(sequence) = py_int(sequence) else {
+            return Ok(SessionReference::NotFound);
+        };
         let Some(project) = project_id else {
             return Ok(SessionReference::ProjectRequired);
         };
-        return by_sequence(tx, project, sequence).await;
+        return by_sequence(tx, project, &sequence).await;
     }
 
     if let Some(canonical) = python_uuid(reference) {
