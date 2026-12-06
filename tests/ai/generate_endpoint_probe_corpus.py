@@ -1027,10 +1027,17 @@ def _tls_cases() -> Iterator[Case]:
             protocol, "tls_ca_in_ssl_cert_file", trust={"SSL_CERT_FILE": "ca.pem"}, **options
         )
         yield _chat(protocol, "tls_ca_not_configured", **refused, **options)
-        # An issuer must be a CA to OpenSSL, and Python's default context is strict, so a
-        # certificate with the CA's subject and key but CA:FALSE or no basic constraints
-        # anchors nothing.
-        not_ca = (("tls_non_ca_issuer", "not_ca"), ("tls_unconstrained_issuer", "no_constraints"))
+        # Python's default context is strict, so OpenSSL wants an issuer to be a CA with
+        # critical basic constraints and a key usage that signs certificates. Certificates
+        # with the CA's subject and key that miss one of these are recorded as Python
+        # answers them.
+        not_ca = (
+            ("tls_non_ca_issuer", "not_ca"),
+            ("tls_unconstrained_issuer", "no_constraints"),
+            ("tls_noncritical_constraints_issuer", "constraints_not_critical"),
+            ("tls_issuer_without_key_usage", "no_key_usage"),
+            ("tls_issuer_without_cert_sign", "no_cert_sign"),
+        )
         for name, certificate in not_ca:
             yield _chat(
                 protocol,
