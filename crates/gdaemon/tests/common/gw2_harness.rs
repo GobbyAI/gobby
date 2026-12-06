@@ -808,55 +808,58 @@ pub struct BoundSession {
     pub checkout: PathBuf,
 }
 
-/// Each recorded stdio case and the one test that replays it.
-pub const STDIO_REPLAYS: [(&str, &str); 10] = [
+/// Each recorded stdio case and the test responsible for its replay coverage.
+pub const STDIO_REPLAYS: [(&str, &str); 11] = [
     (
         "mcp_stdio_gobby_list_tools",
         "http_replay::mcp_session_tests::a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http",
     ),
     (
+        "mcp_stdio_gobby_list_tools_bound",
+        "http_replay::mcp_session_tests::bound_stdio_discovery_replays_and_reports_a_response_mismatch",
+    ),
+    (
         "projects_stdio_init_project",
-        "mcp_gw2_stdio::init_project_without_arguments_answers_gmcps_refusal",
+        "mcp_gw2_stdio::init_project_without_arguments_matches_pythons_validation_error",
     ),
     (
         "projects_stdio_init_project_named",
-        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
     ),
     (
         "mux_stdio_list_mcp_servers",
-        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
     ),
     (
         "mux_stdio_add_mcp_server",
-        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
     ),
     (
         "mux_stdio_remove_mcp_server",
-        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
     ),
     (
         "mux_stdio_import_mcp_server",
-        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
     ),
     (
         "mux_stdio_add_mcp_server_unbound",
-        "mcp_gw2_stdio::unbound_stdio_cases_answer_gmcps_refusal_text",
+        "mcp_gw2_stdio::unbound_stdio_cases_omit_only_the_shared_app_server_sentence",
     ),
     (
         "mux_stdio_remove_mcp_server_unbound",
-        "mcp_gw2_stdio::unbound_stdio_cases_answer_gmcps_refusal_text",
+        "mcp_gw2_stdio::unbound_stdio_cases_omit_only_the_shared_app_server_sentence",
     ),
     (
         "mux_stdio_import_mcp_server_unbound",
-        "mcp_gw2_stdio::unbound_stdio_cases_answer_gmcps_refusal_text",
+        "mcp_gw2_stdio::unbound_stdio_cases_omit_only_the_shared_app_server_sentence",
     ),
 ];
 
 /// The recorded stdio cases this process has replayed.
 static REPLAYED: ReplayClaims = ReplayClaims::new();
 
-/// Holds each recorded stdio case to one replay: by its [`STDIO_REPLAYS`] test only, so no
-/// other test or test process replays it, and once within that test.
+/// Allows each recorded case one replay through `GmcpStdio`, in its [`STDIO_REPLAYS`] test.
 #[derive(Default)]
 pub struct ReplayClaims(Mutex<BTreeSet<String>>);
 

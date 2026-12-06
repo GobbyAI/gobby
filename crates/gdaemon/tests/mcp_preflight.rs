@@ -51,6 +51,8 @@ use serde_json::{Map, Value as Json, json};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
+use crate::common::fixture_args::fixture_args;
+
 /// The synthetic server the fixture tools are registered on.
 const SERVER: &str = "fixture-preflight";
 /// The caller session and project every call is seeded with.
@@ -269,6 +271,8 @@ struct FixtureFamily {
     script: Arc<Script>,
 }
 
+fixture_args!(FixtureArgs { "a", "b", "decided" });
+
 impl ToolFamily for FixtureFamily {
     fn server(&self) -> ToolServer {
         let tool = |name: &'static str| {
@@ -277,7 +281,7 @@ impl ToolFamily for FixtureFamily {
             ToolDefinition::new(
                 name,
                 "Fixture tool",
-                move |_ctx: ToolContext, arguments: Json| {
+                move |_ctx: ToolContext, FixtureArgs(arguments)| {
                     shared
                         .dispatched
                         .lock()

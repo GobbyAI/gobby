@@ -460,7 +460,7 @@ async fn terminal_drain_marker_reaches_runtime_owner() -> Result<()> {
                 stop.send(true)?;
                 assert_eq!(supervisor.run(rx).await?, SupervisorExit::Stopped);
             }
-            // The PID artifact persists; a fresh claim proves that stop released ownership.
+            // A fresh claim proves that stop released ownership.
             let successor = claim_pid_file(&pid_file, Role::Daemon)?
                 .context("stopped supervisor retained native PID ownership")?;
             drop(successor);

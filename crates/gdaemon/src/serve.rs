@@ -64,6 +64,8 @@ use crate::startup::sequence::{BeforeBind, NativeContentSteps, PgHubStep, StartO
 use crate::websocket::broker::BroadcastBrokerPublisher;
 use crate::websocket::transport::NativeWs;
 #[cfg(unix)]
+use gobby_runtime::active_credentials::ActiveCredentials;
+#[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 
 pub use doors::serve_doors;
@@ -200,6 +202,7 @@ where
             "gdaemon serve: warning: could not raise the fd soft limit: {error}"
         ),
     }
+    let diagnostics = crate::startup::diagnostics::StartupDiagnostics::default();
     let native = if bootstrap.mode == RunMode::Node {
         None
     } else {
@@ -210,7 +213,7 @@ where
         let pool = bootstrap
             .database_url
             .as_deref()
-            .map(|url| crate::native_pools::build_serve(url).map(Arc::new))
+            .map(|url| diagnostics.build_serve_pool(url).map(Arc::new))
             .transpose()?;
         let resolver = pool
             .clone()
@@ -353,21 +356,26 @@ where
             .context("backend requires database_url")?;
         let broker = crate::websocket::broker::BroadcastBroker::default();
         let hub = PgHubStep {
-            connector: Arc::new(PgHubConnector::new(database_url)),
+            connector: Arc::new(
+                PgHubConnector::new(database_url).with_startup_diagnostics(diagnostics.clone()),
+            ),
             home: home.to_owned(),
             bootstrap_path: path.clone(),
             runtime_role: PgHubStep::RUNTIME_ROLE,
         };
         let secrets = SecretStore::new(Arc::clone(&pool), home.to_owned());
-        let reader = StoredConfigReader::new(Arc::clone(&pool), secrets);
+        let reader = StoredConfigReader::new(Arc::clone(&pool), secrets)
+            .with_startup_diagnostics(diagnostics.clone());
         let probes = probes(Arc::clone(&pool));
         let mut extensions = InternalCaller::extensions(
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
             Arc::clone(&auth),
             form,
         );
-        let registry = mcp::registry_hook::production_registry(&mcp::registry_hook::ServeDeps {
+        extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
+            services: &mut extensions,
             worker_ops: supervisor.worker_ops(),
         })?;
         let compiled = BackendTable::compiled_default(&registry);
@@ -395,9 +403,12 @@ where
         ));
         extensions.insert(tools);
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
+        extensions.insert(diagnostics.clone());
+        let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
+            extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
         // The admin lifecycle claim is live only when the families see Rust mode here.
         extensions.insert(runner);
@@ -481,6 +492,7 @@ where
                     settings: crate::logging::LogSettings::for_home(home),
                     backend_command: routed_backend_command(form, home)?,
                     start_warnings: started.start_warnings.clone(),
+                    diagnostics,
                     config: started.ctx.subscribe_config(),
                 };
                 routed.start(started.config_read).await?
@@ -560,7 +572,7 @@ where
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
         {
-            supervisor = supervisor.with_recovery(Arc::new(
+            let driver = Arc::new(
                 RecoveryDriver::new(
                     RECOVERY_ORDER,
                     native,
@@ -571,7 +583,9 @@ where
                     start_horizon_ms,
                 )
                 .with_admission(writer),
-            ));
+            );
+            let _ = cron_owner.set(Arc::downgrade(&driver));
+            supervisor = supervisor.with_recovery(driver);
         }
         stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
         let owner = Owner {
@@ -642,6 +656,8 @@ pub(crate) async fn install_mcp_runtime(
         startup: parts.startup.clone(),
         extensions: parts.extensions.clone(),
     });
+    // Before admission, so no family dispatches through an empty slot.
+    mcp::registry_hook::fill_native_tools(&ctx);
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native
     {

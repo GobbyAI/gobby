@@ -24,6 +24,7 @@ pub(super) struct RoutedActivation {
     pub(super) settings: crate::logging::LogSettings,
     pub(super) backend_command: Option<String>,
     pub(super) start_warnings: Vec<String>,
+    pub(super) diagnostics: crate::startup::diagnostics::StartupDiagnostics,
     pub(super) config: tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
 }
 
@@ -45,6 +46,7 @@ impl RoutedActivation {
             settings,
             backend_command,
             start_warnings,
+            diagnostics,
             mut config,
         } = self;
         // The files open under the epoch current at activation; the applier then applies
@@ -54,7 +56,9 @@ impl RoutedActivation {
                 settings,
                 backend_command.as_deref(),
                 &current.active_values,
-            )
+            )?;
+            diagnostics.emit();
+            Ok(())
         };
         if config_read {
             crate::family_start::activate_after_first_read(None, config.clone(), activate).await?;
