@@ -18,6 +18,7 @@ pub mod lookup;
 pub mod mcp;
 pub mod model;
 pub mod mutate;
+pub mod open_tool_errors;
 mod operator;
 pub mod ports;
 pub mod progress;
