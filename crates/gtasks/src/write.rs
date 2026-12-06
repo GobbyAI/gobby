@@ -11,6 +11,7 @@ use gobby_core::postgres_pool::{RowError, TransactionError};
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
+pub mod create;
 pub mod crud;
 pub mod dependencies;
 
@@ -24,6 +25,12 @@ pub enum WriteError {
     /// A request Python refuses with `ValueError` (HTTP 400); the text is
     /// Python's message.
     Invalid(String),
+    /// The parent a new task would attach to is closed (`ParentTaskClosedError`, a
+    /// `ValueError`, HTTP 400). `parent_ref` is `#N`, or the id when it has none.
+    ParentClosed {
+        parent_task_id: String,
+        parent_ref: String,
+    },
     /// The named task does not exist.
     NotFound(String),
     /// `add_dependency` with the same task on both ends.
@@ -46,6 +53,12 @@ impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) => f.write_str(message),
+            // src/gobby/storage/tasks/_models.py:179-182
+            Self::ParentClosed { parent_ref, .. } => write!(
+                f,
+                "Parent task {parent_ref} is closed. Reopen it, or choose an open parent, \
+                 before attaching work to it."
+            ),
             Self::NotFound(task_id) => write!(f, "Task {task_id} not found"),
             // src/gobby/storage/task_dependencies.py:60
             Self::SelfDependency => f.write_str("Task cannot depend on itself"),

@@ -15,7 +15,7 @@ use axum::extract::{Path, State};
 use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use gobby_core::admission::{self, Admission, Caller, Refusal, py_strip, query_pairs, scoped_get};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::{find_project_root, read_project_id};
@@ -29,20 +29,31 @@ use crate::graph::{DependencyDirection, enriched_dependency_tree};
 use crate::mcp::{sort, task_type_filter_values};
 use crate::query::{ListFilters, count_by_state, hydrate, list_tasks_snapshot};
 
+#[path = "http_write.rs"]
+mod write;
+
 type Reads = Option<Arc<Pool>>;
 
-/// The four read routes. axum answers HEAD from a GET handler, so HEAD is refused by name.
+/// The four read routes and the create, delete and edge writes. axum answers HEAD from
+/// a GET handler, so HEAD is refused by name.
 pub(crate) fn router<S: Clone + Send + Sync + 'static>(pool: Reads) -> Router<S> {
     let only_get = |route: axum::routing::MethodRouter<Reads>| {
         route.head(method_not_allowed).fallback(method_not_allowed)
     };
     Router::new()
-        .route("/api/tasks", only_get(get(list)))
-        .route("/api/tasks/{task_id}", only_get(get(task)))
+        .route("/api/tasks", only_get(get(list).post(write::create)))
+        .route(
+            "/api/tasks/{task_id}",
+            only_get(get(task).delete(write::delete)),
+        )
         .route("/api/tasks/{task_id}/comments", only_get(get(comments)))
         .route(
             "/api/tasks/{task_id}/dependencies",
-            only_get(get(dependencies)),
+            only_get(get(dependencies).post(write::add_edge)),
+        )
+        .route(
+            "/api/tasks/{task_id}/dependencies/{depends_on_id}",
+            delete(write::remove_edge).fallback(method_not_allowed),
         )
         .with_state(pool)
 }

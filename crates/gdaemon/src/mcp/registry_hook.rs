@@ -11,7 +11,7 @@ use std::sync::Arc;
 use gobby_core::family::Extensions;
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
-use gobby_tasks::mcp::{compose, read_fragments};
+use gobby_tasks::mcp::{compose, read_fragments, write_fragments};
 
 /// What the production composer hands its contributors. A contributor that needs more
 /// adds a field here in its own commit.
@@ -31,7 +31,11 @@ pub struct ServeDeps<'a> {
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    compose(read_fragments(Arc::clone(&deps.pool)))
+    // Python registers each write before the reads of its slot (create_task before
+    // get_task, add_dependency before get_dependency_tree).
+    let mut tasks = write_fragments(Arc::clone(&deps.pool));
+    tasks.extend(read_fragments(Arc::clone(&deps.pool)));
+    compose(tasks)
 }
 
 /// The production registry: `production_families` compiled by `ToolRegistry::new`.

@@ -53,7 +53,7 @@ impl ToolFamily for Family {
 }
 
 #[test]
-fn the_production_hook_contributes_the_task_reads_on_proxy() {
+fn the_production_hook_contributes_the_task_reads_and_writes_on_proxy() {
     let mut services = Extensions::new();
     let mut deps = ServeDeps {
         pool: lazy_pool(),
@@ -68,10 +68,13 @@ fn the_production_hook_contributes_the_task_reads_on_proxy() {
             (server.to_owned(), tools.collect())
         })
         .collect();
-    let expected: [(&str, &[&str]); 9] = [
+    let expected: [(&str, &[&str]); 12] = [
+        ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
+        ("gobby-tasks", &["delete_task"]),
         ("gobby-tasks", &["get_session_tasks", "get_task_sessions"]),
         ("gobby-tasks", &["search_tasks"]),
+        ("gobby-tasks", &["add_dependency", "remove_dependency"]),
         (
             "gobby-tasks",
             &["get_dependency_tree", "check_dependency_cycles"],
