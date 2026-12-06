@@ -125,7 +125,7 @@ fn adapter_loader_keeps_every_row() {
         timestamp: time::OffsetDateTime::UNIX_EPOCH,
         data: json!({
             "items": ["/srv/run/7a1e2b3c-4d5e-4f60-8172-839405162738.jsonl", "/tmp/tool.log",
-                      "C:\\Users\\fixture\\tool.log", "2026-11-19T12:00:00.25+00:00",
+                      "C:\\Users\\fixture\\tool.log", "2026-11-19T12:00:00.25+00:00", "2026-11-19 12:00:00+0000", "2026-11-19T12:00:00+0000",
                       "0011223344556677"],
             "nested": {"latency_ms": 3, "keep": true},
         })
@@ -161,7 +161,7 @@ fn adapter_loader_keeps_every_row() {
                 "source": "claude",
                 "timestamp": "<volatile>",
                 "data": {
-                    "items": ["/srv/run/<uuid>.jsonl", "<path>", "<path>", "<timestamp>", "<token>"],
+                    "items": ["/srv/run/<uuid>.jsonl", "<path>", "<path>", "<timestamp>", "<timestamp>", "<timestamp>", "<token>"],
                     "nested": {"latency_ms": "<volatile>", "keep": true},
                 },
                 "machine_id": "<uuid>",

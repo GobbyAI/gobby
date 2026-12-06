@@ -89,7 +89,7 @@ fn scrub(value: &mut Value) {
             static PATTERNS: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
                 [
                     (r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "<uuid>"),
-                    (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)?", "<timestamp>"),
+                    (r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:?\d{2}|Z)?", "<timestamp>"),
                     (r"\b[0-9a-f]{16}\b", "<token>"),
                     (r"/(?:Users|home|private|tmp|var)/\S*", "<path>"),
                     (r"[A-Za-z]:\\\S*", "<path>"),
