@@ -242,6 +242,32 @@ mod sys {
     const STAGE_ATTEMPTS: usize = 16;
     static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+    /// Named points inside [`replace`] where a unit test acts on the directory.
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Point {
+        /// The staged bytes are synced and the target was checked; publication is next.
+        BeforeRename,
+    }
+
+    #[cfg(test)]
+    type Hook = Box<dyn FnMut(Point)>;
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static HOOK: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn reach(point: Point) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(point);
+            }
+        });
+    }
+
     pub(super) fn open_root(path: &Path) -> io::Result<File> {
         // The checkout path comes from the project record. Links above the checkout, such
         // as /var on macOS, resolve once here. The checkout entry itself is opened by name
@@ -314,7 +340,11 @@ mod sys {
             .set_permissions(Permissions::from_mode(mode))
             .and_then(|()| staged.write_all(data))
             .and_then(|()| staged.sync_all())
-            .and_then(|()| Ok(exchange()?));
+            .and_then(|()| {
+                #[cfg(test)]
+                reach(Point::BeforeRename);
+                Ok(exchange()?)
+            });
         if let Err(error) = prepared {
             remove_stage();
             return Err(error);
@@ -394,3 +424,7 @@ mod sys {
         Err(unsupported())
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "local/tests.rs"]
+mod tests;
