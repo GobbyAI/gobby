@@ -271,6 +271,9 @@ mod ui_dispatch;
 #[cfg(unix)]
 mod ui_lifecycle;
 
+#[cfg(unix)]
+mod webui_replay;
+
 #[path = "waivers.rs"]
 mod waivers;
 

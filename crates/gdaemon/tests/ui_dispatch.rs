@@ -1,5 +1,12 @@
 //! UI ownership at the front door in both startup forms.
 
+#[path = "ui_dispatch/class_b.rs"]
+mod class_b;
+#[path = "ui_dispatch/fixture.rs"]
+pub(crate) mod fixture;
+#[path = "ui_dispatch/production.rs"]
+mod production;
+
 mod preflight {
     use std::collections::BTreeMap;
     use std::sync::Arc;
