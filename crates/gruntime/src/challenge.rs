@@ -273,7 +273,7 @@ pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, ErrorSt
 
 /// A refusal raised inside Python's `challenge_proof` call, which it logs by code only.
 fn proof_rejected(rejection: &Rejection) -> Response<Body> {
-    log::warn!("handshake challenge rejected: {}", rejection.code);
+    tracing::warn!(target: "gobby.runtime", "handshake challenge rejected: {}", rejection.code);
     grant_error(rejection)
 }
 

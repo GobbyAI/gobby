@@ -20,6 +20,7 @@
 //! before any is printed, and failure messages print no bootstrap or grant bytes.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -29,12 +30,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, ensure};
 use gobby_core::grant::deployment_token;
+use gobby_core::write_fence::WriteFence;
 use gobby_runtime::managed::{
     Bootstrap, CredentialError, GrantSigning, IssueRequest, MaintenanceRequest, ManagedCredential,
     ManagedCredentials, NoProbe, OwnedGrantSigning, OwnerKind, ProbeFuture, ReuseRequest,
     RotationContext, RotationError, RotationOutcome, RotationPoint, RotationProbe,
-    SWEEP_APPLICATION_NAME, SweepError, materialize_bootstrap, rotate_due, rotate_due_on_hub,
-    scoped_dsn, write_grant_file,
+    SWEEP_APPLICATION_NAME, SweepError, issue_managed_with_retry, materialize_bootstrap,
+    rotate_due, rotate_due_on_hub, scoped_dsn, write_grant_file,
 };
 use serde_json::Value;
 use tokio_postgres::Client;
@@ -503,28 +505,60 @@ fn role(execution: Uuid, generation: i32) -> String {
     format!("gobby_agent_{}_{generation}", execution.simple())
 }
 
-// Captured logs: the crate's own records, kept so tests can check them for credential material.
+// Captured logs: the crate's own events, kept so tests can check them for credential material.
+// They are what gdaemon's subscriber records, which takes `tracing` events under a `gobby`
+// target and nothing from the `log` macros.
 
 struct Capture;
 
 static CAPTURE: Capture = Capture;
-static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+static RECORDS: Mutex<Vec<(tracing::Level, String)>> = Mutex::new(Vec::new());
 /// What `tokio_postgres` sent, in order: each statement it prepared and each batch, which is how
 /// it opens and ends a transaction. Its records of executed statements hold parameters, such as
 /// a role's password, and are never kept.
 static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// An event's message and fields as one text.
+struct EventText(String);
+
+impl tracing::field::Visit for EventText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let _ = write!(self.0, "{field}={value:?} ");
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "gobby.runtime"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = EventText(String::new());
+        event.record(&mut text);
+        if let Ok(mut records) = RECORDS.lock() {
+            records.push((*event.metadata().level(), text.0));
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 impl log::Log for Capture {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("gobby_runtime")
+        metadata.target().starts_with("tokio_postgres")
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata())
-            && let Ok(mut records) = RECORDS.lock()
-        {
-            records.push((record.level(), format!("{}", record.args())));
-        }
         if record.target().starts_with("tokio_postgres") {
             let message = format!("{}", record.args());
             if ["preparing query ", "executing statement batch: "]
@@ -547,11 +581,13 @@ fn log_mark() -> usize {
         if log::set_logger(&CAPTURE).is_ok() {
             log::set_max_level(log::LevelFilter::Trace);
         }
+        tracing::subscriber::set_global_default(Capture)
+            .expect("no other subscriber in the test process");
     });
     RECORDS.lock().map_or(0, |records| records.len())
 }
 
-fn logs_since(mark: usize) -> Vec<(log::Level, String)> {
+fn logs_since(mark: usize) -> Vec<(tracing::Level, String)> {
     RECORDS
         .lock()
         .map(|records| records.get(mark..).unwrap_or_default().to_vec())
@@ -2092,7 +2128,7 @@ async fn rotation_restore_failure_still_revokes_successor() -> Result<()> {
         assert!(
             logs_since(mark)
                 .iter()
-                .any(|(level, _)| *level <= log::Level::Warn),
+                .any(|(level, _)| *level <= tracing::Level::WARN),
             "the restore failure is logged (managed_credentials.py:665-668)"
         );
         assert!(
@@ -2162,7 +2198,7 @@ async fn post_rename_dir_fsync_failure_counts_as_success() -> Result<()> {
         assert!(
             logs_since(mark)
                 .iter()
-                .any(|(level, _)| *level <= log::Level::Warn),
+                .any(|(level, _)| *level <= tracing::Level::WARN),
             "the directory sync failure is logged"
         );
         assert_eq!(
@@ -2478,7 +2514,7 @@ async fn sweep_skips_failed_candidates() -> Result<()> {
             assert_eq!(
                 logged
                     .iter()
-                    .filter(|(level, message)| *level == log::Level::Error
+                    .filter(|(level, message)| *level == tracing::Level::ERROR
                         && message.contains(&failed.run.to_string()))
                     .count(),
                 1,
@@ -2694,7 +2730,7 @@ async fn sweep_from_the_home_rotates_and_closes_its_pool() -> Result<()> {
         due_run(db, &fixture, owner, 0o600).await?;
 
         hold_execution_lock(db, owner.run).await?;
-        let mut running = Box::pin(rotate_due_on_hub(&db.url, fixture.work.path()));
+        let mut running = Box::pin(rotate_due_on_hub(&db.url, fixture.work.path(), None));
         let mut early = None;
         let parked = tokio::select! {
             result = &mut running => {
@@ -2742,7 +2778,7 @@ async fn owner_liveness_db_error_stops_that_sweep_only() -> Result<()> {
         let waiting = state(db, &fixture, owner.run).await?;
 
         rename_function(db, "managed_binding_states", "renamed_away").await?;
-        let result = rotate_due_on_hub(&db.url, fixture.work.path()).await;
+        let result = rotate_due_on_hub(&db.url, fixture.work.path(), None).await;
         rename_function(db, "renamed_away", "managed_binding_states").await?;
         assert!(result.is_err(), "the error ends the sweep");
         assert!(
@@ -2751,7 +2787,7 @@ async fn owner_liveness_db_error_stops_that_sweep_only() -> Result<()> {
         );
         assert_eq!(
             swept_on_hub(
-                rotate_due_on_hub(&db.url, fixture.work.path()).await,
+                rotate_due_on_hub(&db.url, fixture.work.path(), None).await,
                 "next sweep"
             ),
             [(owner.run, 2)]
@@ -2774,10 +2810,191 @@ async fn sweep_without_a_deployment_row_rotates_a_run_without_a_grant() -> Resul
         age_current(db, owner.run, false).await?;
         assert_eq!(
             swept_on_hub(
-                rotate_due_on_hub(&db.url, fixture.work.path()).await,
+                rotate_due_on_hub(&db.url, fixture.work.path(), None).await,
                 "no deployment row"
             ),
             [(owner.run, 2)]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A signing read that fails costs only the candidates whose launch grant needs it, as Python
+/// asks for the signing context inside the rewriter (runner_init/servers.py:632-649). The sweep
+/// records its heartbeat, refuses the run with a grant, whose grant, bootstrap and binding stay
+/// current, and rotates the run without one after it.
+#[tokio::test]
+async fn failed_signing_read_refuses_only_a_run_with_a_grant() -> Result<()> {
+    database_case(async |db| {
+        let fixture = home_fixture(db).await?;
+        let [granted, grantless] = owners(db, &fixture).await?;
+        due_run(db, &fixture, granted, 0o600).await?;
+        issue_first(&fixture, grantless).await?;
+        age_current(db, grantless.run, false).await?;
+        let before = state(db, &fixture, granted.run).await?;
+        let heartbeat = heartbeat_row(db, fixture.machine).await?;
+        admin_sql(
+            db,
+            &format!(
+                "ALTER TABLE \"{}\".deployment_runtime \
+                 RENAME COLUMN grant_signing_secret TO renamed_away",
+                db.schema
+            ),
+        )
+        .await?;
+
+        let mark = log_mark();
+        let result = rotate_due_on_hub(&db.url, fixture.work.path(), None).await;
+        assert_logs_secret_free(mark, &[SECRET], "failed signing read");
+        let logged = logs_since(mark);
+        for named in ["no grant signing context", &granted.run.to_string()] {
+            assert_eq!(
+                logged
+                    .iter()
+                    .filter(|(level, message)| *level == tracing::Level::ERROR
+                        && message.contains(named))
+                    .count(),
+                1,
+                "one error names {named}"
+            );
+        }
+        assert_ne!(
+            heartbeat_row(db, fixture.machine).await?,
+            heartbeat,
+            "the sweep records its heartbeat"
+        );
+        assert_eq!(
+            swept_on_hub(result, "failed signing read"),
+            [(grantless.run, 2)],
+            "only the run without a grant is rotated"
+        );
+        assert_eq!(
+            marks(db, granted.run).await?,
+            [
+                (1, false, false, false, false, None),
+                (2, true, true, false, false, None),
+            ],
+            "the refused rotation leaves its predecessor current"
+        );
+        assert_eq!(
+            login(db, &role(granted.run, 1)).await?,
+            Some(true),
+            "the predecessor's role still logs in"
+        );
+        assert!(
+            before.files == state(db, &fixture, granted.run).await?.files,
+            "the grant and the bootstrap are unchanged"
+        );
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lease fence (R54)
+
+/// The machine's row in the daemon registry, which every heartbeat rewrites.
+async fn heartbeat_row(db: &TestDb, machine: Uuid) -> Result<String> {
+    Ok(db
+        .admin()
+        .query_one(
+            &format!(
+                "SELECT row_to_json(registry)::text FROM \"{}\".daemon_registry registry \
+                 WHERE machine_id = $1",
+                db.auth
+            ),
+            &[&machine],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+/// A sweep whose lease another daemon has taken over is refused before its first write, the
+/// heartbeat. The same sweep under the hub's own epoch recovers and rotates.
+#[tokio::test]
+async fn stale_fence_sweep_writes_nothing() -> Result<()> {
+    database_case(async |db| {
+        let fixture = home_fixture(db).await?;
+        let [revoked, due] = owners(db, &fixture).await?;
+        revoked_run(db, &fixture, revoked, 0o600).await?;
+        due_run(db, &fixture, due, 0o600).await?;
+        let waiting = [
+            state(db, &fixture, revoked.run).await?,
+            state(db, &fixture, due.run).await?,
+        ];
+        let heartbeat = heartbeat_row(db, fixture.machine).await?;
+        let home = fixture.work.path();
+        let token = deployment_token(home);
+
+        let stale = WriteFence::new(&token, EPOCH - 1);
+        let result = rotate_due_on_hub(&db.url, home, Some(&stale)).await;
+        assert!(result.is_err(), "the stale fence ends the sweep");
+        assert!(
+            waiting
+                == [
+                    state(db, &fixture, revoked.run).await?,
+                    state(db, &fixture, due.run).await?,
+                ],
+            "no credential is written"
+        );
+        assert_eq!(
+            heartbeat_row(db, fixture.machine).await?,
+            heartbeat,
+            "no heartbeat is written"
+        );
+
+        let held = WriteFence::new(&token, EPOCH);
+        assert_eq!(
+            swept_on_hub(
+                rotate_due_on_hub(&db.url, home, Some(&held)).await,
+                "held fence"
+            ),
+            [(revoked.run, 2), (due.run, 2)]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// An issuance runs on a task of its own, which keeps the fence its request was admitted under:
+/// a pool rebound to the next lease since then does not let it write.
+#[tokio::test]
+async fn detached_issuance_keeps_its_admitted_fence() -> Result<()> {
+    database_case(async |db| {
+        let fixture = home_fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let token = deployment_token(fixture.work.path());
+        let serving = pool(&db.url)?;
+        serving.rebind_fence(WriteFence::new(&token, EPOCH - 1));
+        let admitted = serving.capture_fence();
+        serving.rebind_fence(WriteFence::new(&token, EPOCH));
+        let manager = Arc::new(ManagedCredentials::new(
+            serving,
+            db.url.clone(),
+            fixture.machine,
+            fixture.runtime_root.clone(),
+        ));
+        let before = state(db, &fixture, owner.run).await?;
+        let issue = || {
+            issue_managed_with_retry(
+                Arc::clone(&manager),
+                reuse_request(&fixture, owner),
+                expiry(30),
+                None,
+            )
+        };
+
+        let refused = admitted.scope(issue()).await;
+        assert!(refused.is_err(), "the admitted fence is stale");
+        assert!(
+            before == state(db, &fixture, owner.run).await?,
+            "nothing is written"
+        );
+        let issued = issue().await;
+        assert!(
+            issued.is_ok_and(|credential| credential.credential_generation == 1),
+            "an issuance admitted under the hub's own epoch writes"
         );
         Ok(())
     })

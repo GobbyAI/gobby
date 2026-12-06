@@ -3,38 +3,38 @@
   "rows": [
     {
       "row": "HTTP * /mcp",
-      "status": "partial",
-      "evidence": "native mount built and pinned; no Native entry in production until GW-2 binds PreDispatch (R28.3); answers past admission and 413 are Python's (R28.1). red bb7a7f6090 green c2aa5ce500; red aa3c0b2f1d green a68f9d2e77; red b9fb1783ee green 254d597d19; corpus replay on both mounts f247723a54, f790bc2c00, f4fbd347c9; red 5f099fdb60 green 1fd23f2e5d; red e6a6e7ff35 green cda8538367, 4459e0f94e. test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_(mount|session|guards|hosts|gateway)::/)'"
+      "status": "done",
+      "evidence": "red 9ee39a7c30da3d593e45b5a020d41f5fdd5aed4a green 1c6d9f287d072ccc98448a10499f5e9a3006eff5 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_policy_bind::/)'"
     },
     {
       "row": "MCP HTTP gobby:call_tool",
-      "status": "partial",
-      "evidence": "native mount built and pinned; no Native entry in production until GW-2 binds PreDispatch (R28.3); answers past admission and 413 are Python's (R28.1). red bd7b92247d green b5dc8d8436; red 8d83b2e07b green e61095e007; red 548b9e44ee green 4456d1f012; red c45446d102 green 28e23da2ed; red c62bf2deeb green d7155ff7fd; red 5f099fdb60 green 1fd23f2e5d; pin ef59ac6692, b8faef8896. test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_(intercept|discovery|cancel)::/)'; cargo nextest run -p gobby-daemon --lib -E 'test(/mcp::/)'"
+      "status": "done",
+      "evidence": "red 9ee39a7c30da3d593e45b5a020d41f5fdd5aed4a green 1c6d9f287d072ccc98448a10499f5e9a3006eff5 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_policy_bind::/)'"
     },
     {
       "row": "MCP HTTP gobby:get_tool_schema",
-      "status": "partial",
-      "evidence": "native mount built and pinned; no Native entry in production until GW-2 binds PreDispatch (R28.3); answers past admission and 413 are Python's (R28.1). red 4fe2be5fdd green bff32290af. test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_discovery::/)'"
+      "status": "done",
+      "evidence": "red 9ee39a7c30da3d593e45b5a020d41f5fdd5aed4a green 1c6d9f287d072ccc98448a10499f5e9a3006eff5 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_policy_bind::/)'"
     },
     {
       "row": "MCP HTTP gobby:list_tools",
-      "status": "partial",
-      "evidence": "native mount built and pinned; no Native entry in production until GW-2 binds PreDispatch (R28.3); answers past admission and 413 are Python's (R28.1). red 4fe2be5fdd green bff32290af; red c9b5f44f09 green ef8be02535, ab034b08e8; red 92fc291279 green eceb7d992f. test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_discovery::/)'"
+      "status": "done",
+      "evidence": "red 9ee39a7c30da3d593e45b5a020d41f5fdd5aed4a green 1c6d9f287d072ccc98448a10499f5e9a3006eff5 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_policy_bind::/)'"
     },
     {
       "row": "MCP stdio gobby:call_tool",
-      "status": "partial",
-      "evidence": "native once GW-2's REST routes bind this dispatcher (R7). The shared call entry is red c45446d102 green 28e23da2ed; test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_cancel::/)'"
+      "status": "done",
+      "evidence": "red 4959374b09474d07d8dcf5da7fcd55604c91f968 green 655f219454b6374e134b35bc2eda261dfd11c3e9 test Nextest 66105ff1-0c8c-423a-8893-74b9d1ecc5b1 on the isolated test hub: 15/15 passed, including live Python stdio parity for all three meta-tools and exact recorded stdio replies with the approved unbound text omission"
     },
     {
       "row": "MCP stdio gobby:get_tool_schema",
-      "status": "partial",
-      "evidence": "native once GW-2's REST routes bind this dispatcher (R7). The shared discovery is red 4fe2be5fdd green bff32290af; test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_discovery::/)'"
+      "status": "done",
+      "evidence": "red 4959374b09474d07d8dcf5da7fcd55604c91f968 green 655f219454b6374e134b35bc2eda261dfd11c3e9 test Nextest 66105ff1-0c8c-423a-8893-74b9d1ecc5b1 on the isolated test hub: 15/15 passed, including live Python stdio parity for all three meta-tools and exact recorded stdio replies with the approved unbound text omission"
     },
     {
       "row": "MCP stdio gobby:list_tools",
-      "status": "partial",
-      "evidence": "native once GW-2's REST routes bind this dispatcher (R7). The shared discovery is red 4fe2be5fdd green bff32290af; test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_discovery::/)'"
+      "status": "done",
+      "evidence": "red 4959374b09474d07d8dcf5da7fcd55604c91f968 green 655f219454b6374e134b35bc2eda261dfd11c3e9 test Nextest 66105ff1-0c8c-423a-8893-74b9d1ecc5b1 on the isolated test hub: 15/15 passed, including live Python stdio parity for all three meta-tools and exact recorded stdio replies with the approved unbound text omission"
     }
   ]
 }

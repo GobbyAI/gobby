@@ -27,9 +27,17 @@ use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Method, Request};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use gobby_core::admission::AgentClaims;
+use gobby_core::admission::CallerClass;
+use gobby_core::admission::grant::{BrokerOperation, GrantRequirement, RequiredCapability};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::grant::presentation::{sign_grant, signature_matches};
+use gobby_core::capability_token::SESSION_TOKEN_KIND;
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
+    config_channel,
+};
+use gobby_core::grant::presentation::{decode_grant_header, sign_grant, signature_matches};
 use gobby_core::grant::{
     AGENT_RUN_HEADER, CALLER_PROJECT_HEADER, GRANT_HEADER, GrantBundle, MANAGED_EXECUTION_HEADER,
     SESSION_HEADER, TARGET_PROJECT_HEADER, encode_grant_header, expected_schema_identity,
@@ -37,16 +45,19 @@ use gobby_core::grant::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
-use gobby_daemon::front_door::admission::agent::HubAgentAuthority;
-use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::agent::{HubAgentAuthority, LookupError};
+use gobby_daemon::front_door::admission::browser::{BrowserTestingOwner, BrowserTestingRegistry};
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
+use gobby_daemon::front_door::admission::grant::{GrantContext, GrantService, GrantTable};
 use gobby_daemon::front_door::admission::grant_route::match_grant_route;
 use gobby_daemon::front_door::auth::{AuthState, KeyResolver, PostgresKeyResolver};
 use gobby_daemon::front_door::compare::CompareLog;
 use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::registry::selectable;
+use gobby_daemon::front_door::registry::{selectable, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_test_support::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, request_target};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -57,6 +68,7 @@ use rand::RngCore as _;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
+use crate::admission_grant::grant_claimant::{GrantClaimant, Served};
 use crate::fixture_database::migrated_database;
 use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use crate::http_replay::compare::{first_difference, normalized_document, recorded_document};
@@ -67,7 +79,7 @@ use crate::http_replay::secret_places::{declarations, write_confined};
 use crate::http_replay::side_effects::{home_captures, home_root_snapshot};
 use crate::http_replay::{
     Door, Replay, Transports, classify, mcp_session, no_waivers, observe_on, open_window,
-    v3_manifest,
+    proxied_cases, v3_manifest,
 };
 use seed::{E2E_PROJECT, MACHINE, Seeded, VECTORS_TOKEN, VECTORS_URL};
 
@@ -85,9 +97,6 @@ const OPERATOR_SEED: [u8; 32] = [0x31; 32];
 pub(super) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
 const SIGNED_NONCE_PATH: &str = "/api/runtime/signed-request/nonce";
 const PROTECTED_RUNS_PATH: &str = "/api/admin/cron/protected-runs";
-const SIGN_IN_LINK_PATH: &str = "/api/auth/sign-in-link";
-const SIGN_IN_PATH: &str = "/api/auth/sign-in";
-const LOGOUT_PATH: &str = "/api/auth/logout";
 const COOKIE_NAME: &str = "gobby_session";
 const ALLOWED_ORIGIN: &str = "http://localhost:5173";
 const BREAK_GLASS_HEADER: &str = "X-Gobby-Break-Glass";
@@ -101,9 +110,217 @@ const TOOL_TTL_SECONDS: i64 = 300;
 /// `recorder_v3_credentials.EXPIRED_GRANT_MARGIN_SECONDS`.
 const EXPIRED_GRANT_MARGIN_SECONDS: i64 = 60;
 
-/// The test claimants that bind the runtime-grant class on the grant routes (R38.6). Empty until
-/// the commit that binds a test claimant turns `native_leg_grant_routes` green.
-const GRANT_CLAIMANTS: &[&dyn RouteFamily<FrontDoorState>] = &[];
+/// Every `_GRANT_ROUTES` row (grant_auth.py:85-163) with Python's requirement, for the test
+/// claimant that binds the runtime-grant class on the grant routes (R38.6).
+static GRANT_ROWS: [GrantRequirement; 11] = [
+    grant_row(
+        Method::POST,
+        "/api/embeddings",
+        true,
+        "embed",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/embeddings/status",
+        false,
+        "embed",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/embeddings/doctor",
+        false,
+        "embed",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/llm/status",
+        false,
+        "text_generate",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/llm/generate",
+        true,
+        "text_generate",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/llm/chat/completions",
+        true,
+        "tool_chat",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::GET,
+        "/api/voice/status",
+        false,
+        "audio_transcribe",
+        None,
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/voice/transcribe",
+        true,
+        "audio_transcribe",
+        Some("daemon"),
+        None,
+    ),
+    grant_row(
+        Method::POST,
+        "/api/code-index/graph/clear",
+        true,
+        "falkordb",
+        None,
+        Some(("clear_projection", "POST")),
+    ),
+    grant_row(
+        Method::POST,
+        "/api/code-index/graph/rebuild",
+        true,
+        "falkordb",
+        None,
+        Some(("rebuild_projection", "POST")),
+    ),
+    grant_row(
+        Method::POST,
+        "/api/code-index/invalidate",
+        true,
+        "qdrant",
+        None,
+        Some(("invalidate_projection", "POST")),
+    ),
+];
+
+/// One grant row; a broker operation (its kind and method) names the row's own path.
+const fn grant_row(
+    method: Method,
+    path: &'static str,
+    effectful: bool,
+    name: &'static str,
+    mode: Option<&'static str>,
+    operation: Option<(&'static str, &'static str)>,
+) -> GrantRequirement {
+    let operation = match operation {
+        Some((kind, operation_method)) => Some(BrokerOperation {
+            kind,
+            method: operation_method,
+            path,
+        }),
+        None => None,
+    };
+    GrantRequirement {
+        method,
+        path,
+        effectful,
+        required: RequiredCapability {
+            name,
+            mode,
+            operation,
+        },
+    }
+}
+
+/// A fresh test claimant binding [`GRANT_ROWS`], so its record holds one replay run's admissions
+/// only. No production family binds the runtime-grant class.
+fn grant_claimant() -> &'static GrantClaimant {
+    GrantClaimant::leak_with(
+        "grant_claimant",
+        &[
+            "/api/embeddings",
+            "/api/llm",
+            "/api/voice",
+            "/api/code-index",
+        ],
+        &GRANT_ROWS,
+        &[],
+    )
+}
+
+/// The admission a claimant-served success must show.
+#[derive(Clone, Copy, Debug)]
+enum Admits {
+    /// A runtime-grant caller whose principal kind and project are the presented grant's.
+    PresentedGrant,
+    /// A caller of this class.
+    Class(CallerClass),
+}
+
+/// The grant-group cases Python recorded as a success. The claimant serves them, but no native
+/// family serves their bodies yet: the owning family's replay proves those. While the claimant
+/// serves one, its body and the body-derived headers are left out of the comparison and the
+/// claimant's record must show exactly the listed admission instead.
+const CLAIMANT_SUCCESSES: [(&str, Admits); 4] = [
+    ("a1_runtime_grant_presented_ok", Admits::PresentedGrant),
+    (
+        "callers_get_embeddings_doctor_grant_for_seat",
+        Admits::PresentedGrant,
+    ),
+    (
+        "callers_get_embeddings_status_grant_for_seat",
+        Admits::PresentedGrant,
+    ),
+    (
+        "callers_browser_embeddings_status",
+        Admits::Class(CallerClass::BrowserConfined),
+    ),
+];
+
+/// The headers a success's body decides, which the claimant's own body would decide instead.
+const BODY_HEADERS: [&str; 2] = ["content-type", "content-length"];
+
+/// The admission summary [`Admits`] expects of a case sent with `headers`, as the claimant's
+/// `summary` writes it: a prefix for a grant (the bearer follows), the whole line for a class.
+fn expected_admission(admits: Admits, headers: &[(String, String)]) -> Result<String, String> {
+    match admits {
+        Admits::PresentedGrant => {
+            let raw = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(GRANT_HEADER))
+                .map(|(_, value)| value)
+                .ok_or("the case presents no grant")?;
+            let grant = decode_grant_header(raw).map_err(|error| error.to_string())?;
+            Ok(format!(
+                "grant {:?} {} ",
+                grant.principal.kind, grant.principal.project_id
+            ))
+        }
+        Admits::Class(class) => Ok(format!("{class:?}")),
+    }
+}
+
+/// Whether the claimant served exactly one request, admitted as `expected` says.
+fn served_once(served: &[Served], expected: &str) -> Result<(), String> {
+    let [(summary, _)] = served else {
+        return Err(format!(
+            "the claimant served {} requests, not one",
+            served.len()
+        ));
+    };
+    let matches = if expected.ends_with(' ') {
+        summary.starts_with(expected)
+    } else {
+        summary == expected
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(format!(
+            "the claimant admitted {summary:?}, not {expected:?}"
+        ))
+    }
+}
 
 /// The replay groups, each turned green by its own later commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -387,10 +604,11 @@ enum Minted {
 }
 
 /// What a recipe reads: the door to mint through, the run database, the home, the operator's
-/// key, the break-glass value and the case's seeds.
+/// key, the break-glass value, the door's class B registry and the case's seeds.
 struct Recipe<'a> {
     door: &'a FrontDoor,
     db: &'a Client,
+    class_b: &'a BrowserTestingRegistry,
     home: &'a Path,
     operator: &'a str,
     break_glass: &'a str,
@@ -510,19 +728,9 @@ impl Recipe<'_> {
             }
             ("signed", label) => return self.signed(self.principal(label)?).await,
             ("cookie" | "cookie_revoked", _) => {
-                return self
-                    .cookie(vec![bearer(self.operator)], kind == "cookie_revoked")
-                    .await;
+                return self.class_a_cookie(kind == "cookie_revoked").await;
             }
-            ("browser", label) => {
-                let principal = self.principal(label)?;
-                let minting = vec![
-                    bearer(&self.token(principal, "session", TOKEN_MAX_TTL_SECONDS)),
-                    header(SESSION_HEADER, &principal.session_id),
-                    header(TARGET_PROJECT_HEADER, &principal.project_id),
-                ];
-                return self.cookie(minting, false).await;
-            }
+            ("browser", label) => return Ok(self.class_b_cookie(self.principal(label)?)),
             ("session", label) => {
                 let principal = self.principal(label)?;
                 vec![
@@ -726,84 +934,58 @@ impl Recipe<'_> {
         ))
     }
 
-    /// A sign-in cookie minted with `minting` and exchanged, logged out again when `revoked`
-    /// (`recorder_v3_credentials._cookie_headers`).
-    async fn cookie(
-        &self,
-        minting: Vec<(String, String)>,
-        revoked: bool,
-    ) -> Result<Minted, String> {
-        let link = exchange(
-            self.door,
-            &json!({"method": "POST", "path": SIGN_IN_LINK_PATH, "headers": {}, "body": null}),
-            &minting,
-        )
-        .await;
-        if link.proxied() {
-            return Ok(Minted::Proxied(
-                "proxied while minting the sign-in link".to_owned(),
-            ));
-        }
-        if link.status != 200 {
-            return Err(format!(
-                "the sign-in link mint answered HTTP {}",
-                link.status
-            ));
-        }
-        let url = link.json()["url"].as_str().unwrap_or_default().to_owned();
-        let token = url
-            .split_once("token=")
-            .map(|(_, rest)| rest.split('&').next().unwrap_or_default().to_owned())
-            .filter(|token| !token.is_empty())
-            .ok_or("the sign-in link names no token")?;
-        let exchanged = exchange(
-            self.door,
-            &json!({"method": "GET", "path": SIGN_IN_PATH, "query": {"token": token},
-                    "headers": {}, "body": null}),
-            &[],
-        )
-        .await;
-        if exchanged.proxied() {
-            return Ok(Minted::Proxied(
-                "proxied while exchanging the sign-in link".to_owned(),
-            ));
-        }
-        let cookie = exchanged
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-            .find_map(|(_, value)| {
-                let pair = value.split(';').next()?.trim();
-                let (name, value) = pair.split_once('=')?;
-                (name == COOKIE_NAME && !value.is_empty())
-                    .then(|| value.trim_matches('"').to_owned())
-            });
-        let cookie = match (exchanged.status, cookie) {
-            (303, Some(cookie)) => cookie,
-            (status, _) => return Err(format!("the sign-in exchange answered HTTP {status}")),
-        };
-        let headers = vec![
-            header("Cookie", &format!("{COOKIE_NAME}={cookie}")),
-            header("Origin", ALLOWED_ORIGIN),
-        ];
-        if revoked {
-            let logout = exchange(
-                self.door,
-                &json!({"method": "POST", "path": LOGOUT_PATH, "headers": {}, "body": null}),
-                &headers,
+    /// A class A `gobby_session` cookie for the operator, seeded as Python's sign-in exchange
+    /// stores it (`AuthStore.create_session`, src/gobby/storage/auth.py:28-52: id, user_id,
+    /// token_hash, expires_at and remember_me false) and deleted again when `revoked`, as
+    /// logout's `delete_session` leaves it (auth.py:86-91). No native sign-in link exists yet;
+    /// when AUTH's lands, this recipe mints through it again and the seed goes. The blocking
+    /// `insert_session` helpers (admission_cookie.rs:259, callers_replay.rs:1111) cannot run
+    /// inside this harness's runtime, so the same statement runs here on the async client.
+    async fn class_a_cookie(&self, revoked: bool) -> Result<Minted, String> {
+        let cookie = random_text();
+        let hash = token_hash(&cookie);
+        self.db
+            .execute(
+                "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour', false)",
+                &[&seed::TEST_USER, &hash],
             )
-            .await;
-            if logout.proxied() {
-                return Ok(Minted::Proxied(
-                    "proxied while logging the cookie out".to_owned(),
-                ));
-            }
-            if logout.status != 200 {
-                return Err(format!("the logout answered HTTP {}", logout.status));
-            }
+            .await
+            .map_err(|error| format!("seed the session row: {error}"))?;
+        if revoked {
+            self.db
+                .execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash])
+                .await
+                .map_err(|error| format!("log the seeded session out: {error}"))?;
         }
-        Ok(Minted::Headers(headers))
+        Ok(Minted::Headers(cookie_headers(&cookie)))
     }
+
+    /// A class B cookie for `principal`'s session token, minted by the door's native registry
+    /// from the claims Python's exchange verifies (routes/browser_sign_in.py:203-220). Python
+    /// keeps class B cookies in memory and writes no row.
+    fn class_b_cookie(&self, principal: &seed::Principal) -> Minted {
+        let now = now_seconds();
+        let claims = AgentClaims {
+            kind: SESSION_TOKEN_KIND.to_owned(),
+            session_id: principal.session_id.clone(),
+            project_id: principal.project_id.clone(),
+            machine_id: MACHINE.to_owned(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: now,
+            exp: now + TOKEN_MAX_TTL_SECONDS,
+        };
+        Minted::Headers(cookie_headers(&self.class_b.mint(seed::TEST_USER, &claims)))
+    }
+}
+
+/// The headers a browser sends with `cookie`.
+fn cookie_headers(cookie: &str) -> Vec<(String, String)> {
+    vec![
+        header("Cookie", &format!("{COOKIE_NAME}={cookie}")),
+        header("Origin", ALLOWED_ORIGIN),
+    ]
 }
 
 fn encode(grant: &GrantBundle) -> Result<String, String> {
@@ -942,12 +1124,14 @@ fn side_snapshots(case: &Case, home: &Path) -> Result<Vec<BTreeMap<String, Strin
 
 /// The comparison of one native answer against its recording, as `classify` compares a replay:
 /// the recorded side with its masks, the observed side normalized by the case's rules. The
-/// recording's vector store token stands for the URL the run published.
+/// recording's vector store token stands for the URL the run published. A `bodiless` comparison
+/// leaves the body and [`BODY_HEADERS`] out on both sides.
 fn compare(
     case: &Case,
     observed: &Value,
     db_delta: &[Value],
     side_effects: &[Value],
+    bodiless: bool,
 ) -> Result<Option<String>, String> {
     let window = open_window();
     let recorded_db = recorded_db_delta(case).map_err(|error| format!("{error:?}"))?;
@@ -966,15 +1150,29 @@ fn compare(
         *identity =
             serde_json::to_value(expected_schema_identity()).map_err(|error| error.to_string())?;
     }
-    let expected = normalize_document(
+    let mut expected = normalize_document(
         &recorded_document(case, &recorded, &recorded_db, &recorded_side),
         &case.mask,
         &[],
         &window,
     )
     .map_err(|error| format!("{error:?}"))?;
-    let actual = normalized_document(case, observed, db_delta, side_effects, &window)
+    let mut actual = normalized_document(case, observed, db_delta, side_effects, &window)
         .map_err(|error| format!("{error:?}"))?;
+    if bodiless {
+        for document in [&mut expected, &mut actual] {
+            let response = document
+                .get_mut("response")
+                .and_then(Value::as_object_mut)
+                .ok_or("a comparison document carries a response")?;
+            response.remove("body");
+            if let Some(headers) = response.get_mut("headers").and_then(Value::as_object_mut) {
+                for name in BODY_HEADERS {
+                    headers.remove(name);
+                }
+            }
+        }
+    }
     Ok(first_difference(&expected, &actual).map(|pointer| {
         let at = |document: &Value| document.pointer(&pointer).cloned().unwrap_or(Value::Null);
         format!(
@@ -1002,6 +1200,10 @@ pub(super) struct RunContext<'a> {
     pub(super) run_url: &'a str,
     pub(super) operator: &'a str,
     break_glass: &'a str,
+    /// The registry that mints and decides the door's class B cookies.
+    class_b: &'a BrowserTestingRegistry,
+    /// The run's own test claimant, when its door has one.
+    claimant: Option<&'static GrantClaimant>,
 }
 
 async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, String> {
@@ -1014,6 +1216,7 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
     let recipe = Recipe {
         door: run.door,
         db: run.db,
+        class_b: run.class_b,
         home: run.home,
         operator: run.operator,
         break_glass: run.break_glass,
@@ -1055,7 +1258,14 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
         Minted::Headers(headers) => headers,
         Minted::Proxied(reason) => return Ok(Outcome::NotNative(reason)),
     };
+    if let Some(claimant) = run.claimant {
+        claimant.take_served();
+    }
     let answer = exchange(run.door, &spec, &headers).await;
+    let served = run
+        .claimant
+        .map(GrantClaimant::take_served)
+        .unwrap_or_default();
     if answer.proxied() {
         return Ok(Outcome::NotNative(format!(
             "proxied: no native claim on {} {}",
@@ -1063,6 +1273,21 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
             spec["path"].as_str().unwrap_or_default()
         )));
     }
+    // A listed success is bodiless only while the claimant served it; a case a production family
+    // serves compares in full.
+    let admits = CLAIMANT_SUCCESSES
+        .iter()
+        .find(|(name, _)| *name == case.name)
+        .map(|&(_, admits)| admits);
+    let bodiless = match admits {
+        Some(admits) if !served.is_empty() => {
+            if let Err(difference) = served_once(&served, &expected_admission(admits, &headers)?) {
+                return Ok(Outcome::Diff(difference));
+            }
+            true
+        }
+        _ => false,
+    };
     let window = open_window();
     let mut db_delta = Vec::new();
     for (entry, before) in case.db_delta.iter().zip(&before) {
@@ -1089,10 +1314,12 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
     let document = write_confined(&answer.document(case.cors_headers)?, declarations(), &held)
         .map_err(|error| format!("{error:?}"))?;
     let observed = contract_body_placeholders(document, &lengths, &case.b64json_answers);
-    Ok(match compare(case, &observed, &db_delta, &side_effects)? {
-        None => Outcome::Match,
-        Some(difference) => Outcome::Diff(difference),
-    })
+    Ok(
+        match compare(case, &observed, &db_delta, &side_effects, bodiless)? {
+            None => Outcome::Match,
+            Some(difference) => Outcome::Diff(difference),
+        },
+    )
 }
 
 /// A tool seat seeded as `case_name`: its handshake request and its credential's headers.
@@ -1108,6 +1335,7 @@ pub(super) async fn tool_handshake(
     let recipe = Recipe {
         door: run.door,
         db: run.db,
+        class_b: run.class_b,
         home: run.home,
         operator: run.operator,
         break_glass: run.break_glass,
@@ -1126,13 +1354,44 @@ pub(super) async fn tool_handshake(
 }
 
 /// [`hub_door`] with the runtime family routed Native and a dead backend.
+/// A door with a test claimant also binds its grant rows and presents grants to the run's seeded
+/// deployment row signed with `grant_secret`; every other door is [`hub_door`]'s. Every native
+/// door decides class B cookies itself, with `class_b`: the test-only native owner, where
+/// production proxies class B cookies to Python until the cutover that switches the owner
+/// (front_door/mod.rs:105-120).
 fn native_door(
     pool: &Arc<Pool>,
     home: &Path,
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    claimant: Option<&'static GrantClaimant>,
+    grant_secret: &str,
+    class_b: &Arc<BrowserTestingRegistry>,
 ) -> FrontDoor {
     let backend = DEAD_BACKEND.parse().expect("the dead backend address");
-    hub_door(pool, home, extra, backend, RouteBackend::Native)
+    let class_b = Some(Arc::clone(class_b));
+    let Some(claimant) = claimant else {
+        return door(
+            pool,
+            home,
+            &[],
+            backend,
+            RouteBackend::Native,
+            None,
+            class_b,
+        );
+    };
+    let grants = RunGrants {
+        deployment_token: gobby_core::grant::deployment_token(home),
+        signing_secret: grant_secret.to_owned(),
+    };
+    door(
+        pool,
+        home,
+        &[claimant],
+        backend,
+        RouteBackend::Native,
+        Some(grants),
+        class_b,
+    )
 }
 
 /// The production front door over the run: every selectable family plus `extra`, the runtime
@@ -1144,6 +1403,20 @@ pub(super) fn hub_door(
     extra: &[&'static dyn RouteFamily<FrontDoorState>],
     backend: SocketAddr,
     runtime: RouteBackend,
+) -> FrontDoor {
+    door(pool, home, extra, backend, runtime, None, None)
+}
+
+/// [`hub_door`], with `grants` and the grant table of its families in the family context when
+/// `grants` is given, and class B cookies decided natively by `class_b` when it is given.
+fn door(
+    pool: &Arc<Pool>,
+    home: &Path,
+    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    backend: SocketAddr,
+    runtime: RouteBackend,
+    grants: Option<RunGrants>,
+    class_b: Option<Arc<BrowserTestingRegistry>>,
 ) -> FrontDoor {
     let resolver: Arc<dyn KeyResolver> = Arc::new(PostgresKeyResolver::new(Arc::clone(pool)));
     let auth = Arc::new(
@@ -1158,14 +1431,75 @@ pub(super) fn hub_door(
         .with_credential_home(home.to_path_buf())
         .with_session_cookies(Arc::new(SessionCookieVerifier::new(Arc::clone(pool))))
         .with_agent_authority(Arc::new(HubAgentAuthority::new(Arc::clone(pool))));
+    if let Some(registry) = class_b {
+        state = state.with_browser_testing(
+            BrowserTestingOwner::Native,
+            registry,
+            Arc::new(HubAgentAuthority::new(Arc::clone(pool))),
+        );
+    }
     if runtime == RouteBackend::Compare {
         state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
     }
     let mut families = selectable(Some(pool), home);
     families.extend_from_slice(extra);
+    if let Some(grants) = grants {
+        let table = GrantTable::build(&families, &surfaces())
+            .unwrap_or_else(|error| panic!("the claimants' grant table: {error}"));
+        state.context = Arc::new(grant_context(table, grants));
+    }
     let routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
     let table = RouteTable::new(&families, &routes, &state);
     FrontDoor::new(state, table)
+}
+
+/// The grant service of a door with test claimants: the run's seeded deployment row is its
+/// signing context, as Python's grant service holds it. No production grant service exists yet,
+/// and Python's durable revocation callback (servers.py:577-595) is not ported, so no generation
+/// reads revoked; no grant-group recording presents a revoked generation.
+struct RunGrants {
+    deployment_token: String,
+    signing_secret: String,
+}
+
+impl GrantService for RunGrants {
+    fn context(&self) -> Option<GrantContext> {
+        Some(GrantContext {
+            deployment_token: self.deployment_token.clone(),
+            fencing_epoch: seed::FENCING_EPOCH,
+            signing_secret: self.signing_secret.clone(),
+            local_machine_id: Some(MACHINE.to_owned()),
+        })
+    }
+
+    fn principal_revoked<'a>(
+        &'a self,
+        _grant: &'a GrantBundle,
+    ) -> BoxFut<'a, Result<bool, LookupError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+/// An unconfigured family context carrying `table` and `grants`.
+fn grant_context(table: GrantTable, grants: RunGrants) -> FamilyContext {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = ContextExtensions::new();
+    extensions.insert(table);
+    let service: Arc<dyn GrantService> = Arc::new(grants);
+    extensions.insert(service);
+    FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: PathBuf::new(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })
 }
 
 pub(super) fn run_pool(url: &str) -> Arc<Pool> {
@@ -1186,7 +1520,7 @@ pub(super) fn run_pool(url: &str) -> Arc<Pool> {
 async fn in_run<T>(
     url: &str,
     home: &Path,
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    claimant: Option<&'static GrantClaimant>,
     body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
 ) -> (Result<T, String>, Vec<String>) {
     let (db, connection) = match tokio_postgres::connect(url, NoTls).await {
@@ -1205,9 +1539,11 @@ async fn in_run<T>(
         db.batch_execute("SET TIME ZONE 'UTC'")
             .await
             .map_err(|error| error.to_string())?;
-        seed::seed_run(&db, home, url, &operator, &random_text(), &break_glass).await?;
+        let grant_secret = random_text();
+        seed::seed_run(&db, home, url, &operator, &grant_secret, &break_glass).await?;
         let pool = run_pool(url);
-        let door = native_door(&pool, home, extra);
+        let class_b = Arc::new(BrowserTestingRegistry::new());
+        let door = native_door(&pool, home, claimant, &grant_secret, &class_b);
         let run = RunContext {
             door: &door,
             db: &db,
@@ -1215,6 +1551,8 @@ async fn in_run<T>(
             run_url: url,
             operator: &operator,
             break_glass: &break_glass,
+            class_b: &class_b,
+            claimant,
         };
         body(&run).await
     }
@@ -1226,13 +1564,10 @@ async fn in_run<T>(
 }
 
 /// Replays `group` in a fresh migrated run database and tears it down, with the roles it created,
-/// before anything is asserted.
-fn replay_group(
-    group: Group,
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
-) -> Vec<(String, Outcome)> {
+/// before anything is asserted. A `claimant` belongs to this run alone.
+fn replay_group(group: Group, claimant: Option<&'static GrantClaimant>) -> Vec<(String, Outcome)> {
     let cases = group_cases(group);
-    let outcomes = in_fresh_run(extra, async |run| {
+    let outcomes = in_fresh_run(claimant, async |run| {
         let mut outcomes = Vec::new();
         for case in &cases {
             outcomes.push((case.name.clone(), replay_case(case, run).await));
@@ -1248,9 +1583,9 @@ fn replay_group(
 }
 
 /// Runs `body` in a fresh migrated run database and tears it down, with the roles it created,
-/// before anything is asserted.
+/// before anything is asserted. The door carries `claimant` when one is given.
 pub(super) fn in_fresh_run<T>(
-    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    claimant: Option<&'static GrantClaimant>,
     body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
 ) -> T {
     let hub = match database_url_for_tests() {
@@ -1268,7 +1603,7 @@ pub(super) fn in_fresh_run<T>(
         .enable_all()
         .build()
         .expect("a tokio runtime");
-    let (outcomes, roles) = runtime.block_on(in_run(&url, home.path(), extra, body));
+    let (outcomes, roles) = runtime.block_on(in_run(&url, home.path(), claimant, body));
     drop(runtime);
     run.teardown().expect("tear down the run database");
     let mut admin = connect_readwrite_without_grant(&hub).expect("connect the test hub");
@@ -1365,7 +1700,7 @@ fn case_map_places_every_case_once() {
 /// commit lands; until then the managed case reaches the down backend.
 #[test]
 fn native_leg_challenge() {
-    let outcomes = replay_group(Group::Challenge, &[]);
+    let outcomes = replay_group(Group::Challenge, None);
     assert_native(
         Group::Challenge,
         &outcomes,
@@ -1378,7 +1713,7 @@ fn native_leg_challenge() {
 /// issuance lands.
 #[test]
 fn native_leg_handshake_managed() {
-    let outcomes = replay_group(Group::HandshakeManaged, &[]);
+    let outcomes = replay_group(Group::HandshakeManaged, None);
     assert_native(
         Group::HandshakeManaged,
         &outcomes,
@@ -1392,7 +1727,7 @@ fn native_leg_handshake_managed() {
 /// 14-15).
 #[test]
 fn native_leg_renewal() {
-    let outcomes = replay_group(Group::Renewal, &[]);
+    let outcomes = replay_group(Group::Renewal, None);
     assert_native(
         Group::Renewal,
         &outcomes,
@@ -1407,7 +1742,7 @@ fn native_leg_renewal() {
 /// where O59's renewal is asserted: [`maintenance_renewal_follows_o59`] asserts the success.
 #[test]
 fn native_leg_maintenance() {
-    let outcomes = replay_group(Group::Maintenance, &[]);
+    let outcomes = replay_group(Group::Maintenance, None);
     assert_native(
         Group::Maintenance,
         &outcomes,
@@ -1422,7 +1757,7 @@ fn native_leg_maintenance() {
 /// the next generation, still a maintenance binding of the same project.
 #[test]
 fn maintenance_renewal_follows_o59() {
-    let (status, before, after) = in_fresh_run(&[], async |run| {
+    let (status, before, after) = in_fresh_run(None, async |run| {
         let name = "a1_native_replay_maintenance_o59";
         let steps = [
             json!({"project": {}}),
@@ -1437,6 +1772,7 @@ fn maintenance_renewal_follows_o59() {
         let recipe = Recipe {
             door: run.door,
             db: run.db,
+            class_b: run.class_b,
             home: run.home,
             operator: run.operator,
             break_glass: run.break_glass,
@@ -1502,7 +1838,7 @@ async fn maintenance_bindings(
 /// `GET /api/runtime/config` with every grant form and every caller class.
 #[test]
 fn native_leg_config() {
-    let outcomes = replay_group(Group::Config, &[]);
+    let outcomes = replay_group(Group::Config, None);
     assert_native(
         Group::Config,
         &outcomes,
@@ -1510,30 +1846,112 @@ fn native_leg_config() {
     );
 }
 
-/// The runtime-grant routes. [`GRANT_CLAIMANTS`] stays empty until a test claimant binds the
-/// runtime-grant class (R38.6), so every grant route reaches the down backend until then.
+/// The runtime-grant routes, through the test claimant binding every grant row (R38.6). The
+/// listed successes compare without their bodies while the claimant serves them. The class B
+/// case (callers_browser_embeddings_status) is proven under the test-only native class B owner;
+/// production proxies class B cookies to Python until the cutover that switches the owner
+/// (front_door/mod.rs:105-120).
 #[test]
 fn native_leg_grant_routes() {
-    let outcomes = replay_group(Group::GrantRoutes, GRANT_CLAIMANTS);
+    let outcomes = replay_group(Group::GrantRoutes, Some(grant_claimant()));
     assert_native(
         Group::GrantRoutes,
         &outcomes,
-        "no family binds the runtime-grant class yet",
+        "a grant route reached the down backend",
     );
 }
 
-/// The signed-request nonce and the protected-runs spenders. With the backend down, every case
-/// observes the front door's backend-down answer (proxied, no native claim) until plan commit 29
-/// flips `runtime_signed` to Native: the nonce route, and the nonce every signed credential is
-/// minted with, are proxied. At commit 29 the nonce is issued natively and each case must replay
-/// native and equal its recording; any other difference fails the first assertion.
+/// [`CLAIMANT_SUCCESSES`] is exactly the grant-group cases Python recorded as a 2xx: a recorded
+/// success outside it fails, and so does a listed name that is absent or not recorded 2xx.
+#[test]
+fn claimant_successes_are_the_recorded_grant_successes() {
+    let recorded: BTreeSet<String> = group_cases(Group::GrantRoutes)
+        .into_iter()
+        .filter(|case| {
+            let status = case
+                .response
+                .as_ref()
+                .and_then(|response| response["status"].as_u64())
+                .expect("a grant case records a status");
+            (200..300).contains(&status)
+        })
+        .map(|case| case.name)
+        .collect();
+    let listed: BTreeSet<String> = CLAIMANT_SUCCESSES
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        listed.len(),
+        CLAIMANT_SUCCESSES.len(),
+        "a name is listed twice"
+    );
+    assert_eq!(listed, recorded);
+}
+
+/// The admission check that stands in for body equality refuses each wrong record for its own
+/// reason, and accepts the right one.
+#[test]
+fn served_once_refuses_every_wrong_admission_record() {
+    let grant = "grant AgentRun 11111111-0000-4000-8000-000000000001 ";
+    let served = |summaries: &[&str]| -> Vec<Served> {
+        summaries
+            .iter()
+            .map(|summary| ((*summary).to_owned(), None))
+            .collect()
+    };
+    let admitted = "grant AgentRun 11111111-0000-4000-8000-000000000001 agent agent_run";
+    assert_eq!(served_once(&served(&[admitted]), grant), Ok(()));
+    assert_eq!(served_once(&served(&["Browser"]), "Browser"), Ok(()));
+    let wrong_kind = "grant Interactive 11111111-0000-4000-8000-000000000001 operator -";
+    assert_eq!(
+        served_once(&served(&[wrong_kind]), grant),
+        Err(format!(
+            "the claimant admitted {wrong_kind:?}, not {grant:?}"
+        ))
+    );
+    let wrong_project = "grant AgentRun 22222222-0000-4000-8000-000000000002 agent agent_run";
+    assert_eq!(
+        served_once(&served(&[wrong_project]), grant),
+        Err(format!(
+            "the claimant admitted {wrong_project:?}, not {grant:?}"
+        ))
+    );
+    assert_eq!(
+        served_once(&served(&["ApiKey"]), "Browser"),
+        Err("the claimant admitted \"ApiKey\", not \"Browser\"".to_owned())
+    );
+    assert_eq!(
+        served_once(&served(&[]), grant),
+        Err("the claimant served 0 requests, not one".to_owned())
+    );
+    assert_eq!(
+        served_once(&served(&[admitted, admitted]), grant),
+        Err("the claimant served 2 requests, not one".to_owned())
+    );
+}
+
+/// The signed-request nonce and the protected-runs spenders, while no native owner is set
+/// (`gobby_runtime::signed::native_owner`). The runtime-signed family then claims nothing: the
+/// nonce route, and the nonce every signed credential is minted with, reach the down backend, so
+/// every case is proxied and none answers natively, differs or fails to replay. The native
+/// expectation for a set owner is plan commit 28's red.
 #[test]
 fn native_leg_nonce() {
-    let outcomes = replay_group(Group::Nonce, &[]);
-    assert_native(
-        Group::Nonce,
-        &outcomes,
-        "expected proxied until plan commit 29 flips runtime_signed to Native",
+    let outcomes = replay_group(Group::Nonce, None);
+    for (name, outcome) in &outcomes {
+        eprintln!("Nonce {name}: {outcome:?}");
+    }
+    let answered: Vec<&(String, Outcome)> = outcomes
+        .iter()
+        .filter(|(_, outcome)| !matches!(outcome, Outcome::NotNative(_)))
+        .collect();
+    assert!(!outcomes.is_empty(), "the nonce group has cases");
+    assert!(
+        answered.is_empty(),
+        "Nonce: {} of {} cases did not reach the down backend with no native owner: {answered:?}",
+        answered.len(),
+        outcomes.len()
     );
 }
 
@@ -1560,7 +1978,9 @@ async fn dormant_leg_replays_unchanged() {
     );
     let door = Door::of(&families);
     let mut replayed = 0;
-    for case in corpus::load_manifest(&v3_manifest()).expect("v3 manifest") {
+    // As the compiled self-replay loads them: a waiver covers only a native answer, so no waiver
+    // applies here.
+    for case in proxied_cases(&v3_manifest()) {
         let entered = match case.kind {
             Kind::Http => true,
             Kind::Mcp => mcp_session::transport(&case) != Some("stdio"),

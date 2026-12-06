@@ -12,6 +12,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
+from gobby.events.wake_batch import notice_dispatch
 from gobby.sessions.mailbox import MailboxService
 from gobby.shutdown_intent import ShutdownIntent, read_active_shutdown_intent
 from gobby.storage.hub.operation_deadline import database_operation_deadline
@@ -65,7 +66,10 @@ async def send_daemon_notice(
                     wake=True,
                     message_type=NOTICE_MESSAGE_TYPE,
                 )
-            result.wake_results = await mailbox.dispatch_wakes(result)
+            # A notice's batch wake prepares its recipients together, so preparing
+            # dozens of seats in turn does not run out the bound before any wake.
+            with notice_dispatch():
+                result.wake_results = await mailbox.dispatch_wakes(result)
     except TimeoutError:
         logger.warning("Daemon notice exceeded %.1fs", timeout_seconds)
         return

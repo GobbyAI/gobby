@@ -1,0 +1,50 @@
+{
+  "chunk": "GW-2",
+  "rows": [
+    {
+      "row": "HTTP GET /api/mcp/tools",
+      "status": "done",
+      "evidence": "red d7ed39c23e2af82cacd46f4888ef703b2754942b green 9308dc38c0a8d70622faf16b34d6199931609a80 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_rest::/)'"
+    },
+    {
+      "row": "HTTP GET /api/mcp/{server_name}/tools",
+      "status": "done",
+      "evidence": "red d7ed39c23e2af82cacd46f4888ef703b2754942b green 9308dc38c0a8d70622faf16b34d6199931609a80 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_rest::/)'"
+    },
+    {
+      "row": "HTTP POST /api/internal/mcp-compat/tools/call",
+      "status": "done",
+      "evidence": "red 2e3068a73c8b0719b9f9a27dc797b6f8113d1038 green 97475abab62213e8dcf9012dac68b8a106de2c9b test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 uv run --no-sync pytest tests/servers/routes/mcp/test_compat_endpoint.py -q"
+    },
+    {
+      "row": "HTTP POST /api/internal/mcp-compat/tools/context",
+      "status": "done",
+      "evidence": "red 2e3068a73c8b0719b9f9a27dc797b6f8113d1038 green 97475abab62213e8dcf9012dac68b8a106de2c9b test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 uv run --no-sync pytest tests/servers/routes/mcp/test_compat_endpoint.py -q"
+    },
+    {
+      "row": "HTTP POST /api/internal/mcp-compat/tools/list",
+      "status": "done",
+      "evidence": "red 2e3068a73c8b0719b9f9a27dc797b6f8113d1038 green 97475abab62213e8dcf9012dac68b8a106de2c9b test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 uv run --no-sync pytest tests/servers/routes/mcp/test_compat_endpoint.py -q"
+    },
+    {
+      "row": "HTTP POST /api/internal/mcp-compat/tools/schema",
+      "status": "done",
+      "evidence": "red 2e3068a73c8b0719b9f9a27dc797b6f8113d1038 green 97475abab62213e8dcf9012dac68b8a106de2c9b test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 uv run --no-sync pytest tests/servers/routes/mcp/test_compat_endpoint.py -q"
+    },
+    {
+      "row": "HTTP POST /api/mcp/tools/call",
+      "status": "done",
+      "evidence": "red d7ed39c23e2af82cacd46f4888ef703b2754942b green 9308dc38c0a8d70622faf16b34d6199931609a80 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_rest::/)'"
+    },
+    {
+      "row": "HTTP POST /api/mcp/tools/schema",
+      "status": "done",
+      "evidence": "red d7ed39c23e2af82cacd46f4888ef703b2754942b green 9308dc38c0a8d70622faf16b34d6199931609a80 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_rest::/)'"
+    },
+    {
+      "row": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+      "status": "done",
+      "evidence": "red d7ed39c23e2af82cacd46f4888ef703b2754942b green 9308dc38c0a8d70622faf16b34d6199931609a80 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_rest::/)'"
+    }
+  ]
+}

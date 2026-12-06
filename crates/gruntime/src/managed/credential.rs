@@ -297,6 +297,17 @@ impl ManagedCredentials {
         request: IssueRequest<'_>,
         rewriter: Option<&RotationContext<'_>>,
     ) -> Result<ManagedCredential, CredentialError> {
+        self.issue_attempt(request, rewriter).await?
+    }
+
+    /// [`Self::issue_rewriting`], with its refusal apart from what Python raises as another
+    /// error: the inner error is `CredentialIssuanceError` or `CredentialAuthorizationError`, the
+    /// outer one a failed expiry check or heartbeat, or a rollback whose `revoke` raised.
+    pub(super) async fn issue_attempt(
+        &self,
+        request: IssueRequest<'_>,
+        rewriter: Option<&RotationContext<'_>>,
+    ) -> Result<Result<ManagedCredential, CredentialError>, CredentialError> {
         let issued_at = SystemTime::now();
         let expires_at = validate_expiry(issued_at, request.expires_at)?;
         self.heartbeat().await?;
@@ -313,10 +324,10 @@ impl ManagedCredentials {
             .await;
         drop(password);
         match issued {
-            Ok(credential) => Ok(credential),
+            Ok(credential) => Ok(Ok(credential)),
             Err(failure) => {
-                self.roll_back(request.managed_execution_id, minted).await;
-                Err(issue_refusal(failure))
+                self.roll_back(request.managed_execution_id, minted).await?;
+                Ok(Err(issue_refusal(failure)))
             }
         }
     }
@@ -434,7 +445,7 @@ impl ManagedCredentials {
         match issued {
             Ok(credential) => Ok(credential),
             Err(failure) => {
-                self.roll_back(request.managed_execution_id, minted).await;
+                let _ = self.roll_back(request.managed_execution_id, minted).await;
                 Err(failure.into_issuance())
             }
         }
@@ -500,13 +511,18 @@ impl ManagedCredentials {
         })
     }
 
-    /// The `except` arm's revoke of a generation that was issued; its outcome is not read.
-    async fn roll_back(&self, managed_execution_id: Uuid, minted: Option<i32>) {
+    /// The `except` arm's revoke of a generation that was issued. An incomplete revocation is
+    /// not an error; one that raises is.
+    async fn roll_back(
+        &self,
+        managed_execution_id: Uuid,
+        minted: Option<i32>,
+    ) -> Result<(), CredentialError> {
         if let Some(generation) = minted {
-            let _ = self
-                .revoke(managed_execution_id, Some(generation), ISSUANCE_ROLLBACK)
-                .await;
+            self.revoke(managed_execution_id, Some(generation), ISSUANCE_ROLLBACK)
+                .await?;
         }
+        Ok(())
     }
 
     /// `revoke` (:299-350): `revoke_principal(execution, generation)`, or

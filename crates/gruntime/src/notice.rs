@@ -82,7 +82,8 @@ impl CapabilityExpiryNotice for HubNotice {
                 return;
             };
             if let Err(error) = self.write(claims, run_id).await {
-                eprintln!(
+                tracing::error!(
+                    target: "gobby.runtime",
                     "gdaemon runtime: failed to report capability expiry for run {run_id}: {error}"
                 );
             }

@@ -28,12 +28,12 @@ pub(super) const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
 /// The project the recorder's `grant` recipe mints for (`recorder_v3_support.E2E_PROJECT_ID`).
 pub(super) const E2E_PROJECT: &str = "00000000-0000-0000-0000-000000000e2e";
 /// The machine owner (`tests/fixtures/postgres.py` `TEST_USER_ID`).
-const TEST_USER: &str = "20000000-0000-4000-8000-000000000001";
+pub(super) const TEST_USER: &str = "20000000-0000-4000-8000-000000000001";
 /// The head of every seeded agent-run id: the recorder takes it from its run database's name, so
 /// any eight hex digits stand for it.
 const RUN_TOKEN: &str = "a1a1a1a1";
 /// The deployment's fencing epoch and config revision, as a fresh recorder daemon publishes them.
-const FENCING_EPOCH: i64 = 1;
+pub(super) const FENCING_EPOCH: i64 = 1;
 const CONFIG_REVISION: i64 = 1;
 /// The recorder's managed execution lifetime (`recorder_v3_seeds.EXECUTION_LIFETIME`).
 const EXECUTION_LIFETIME_SECONDS: i64 = 3600;

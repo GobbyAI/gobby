@@ -673,9 +673,11 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         selected,
         [
             "admin_lifecycle",
+            "cron",
             "code_index",
             "health",
             "projects",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -729,7 +731,11 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 7, "one family per line in FAMILIES");
+    assert_eq!(
+        entries.len(),
+        FAMILIES.len(),
+        "one family per line in FAMILIES"
+    );
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -749,7 +755,10 @@ fn no_registered_family_owns_its_route_table_preflights() {
     let mut owning: Vec<(&str, String, &str)> = Vec::new();
     for family in FAMILIES.iter().copied().chain(surfaces()) {
         let claimed = family.route_claims().iter().map(|claim| match claim.path {
-            PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => path,
+            PathMatch::Exact(path)
+            | PathMatch::Segment(path)
+            | PathMatch::RawPrefix(path)
+            | PathMatch::Template(path) => path,
             PathMatch::Any => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {
@@ -776,7 +785,10 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["code_index", "health", "projects", "ws_native"]);
+    assert_eq!(
+        scoped,
+        ["cron", "code_index", "health", "projects", "ws_native"]
+    );
 }
 
 #[test]
@@ -786,9 +798,11 @@ fn families_list_holds_no_surface() {
         names,
         [
             "admin_lifecycle",
+            "cron",
             "code_index",
             "health",
             "projects",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -1280,9 +1294,11 @@ fn activation_plan_excludes_surfaces() {
         names,
         [
             "admin_lifecycle",
+            "cron",
             "code_index",
             "health",
             "projects",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -1322,9 +1338,11 @@ async fn composition_preserves_startup() {
         family_names(&families),
         [
             "admin_lifecycle",
+            "cron",
             "code_index",
             "health",
             "projects",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -1349,9 +1367,11 @@ async fn composition_preserves_startup() {
             family_names(&selectable(Some(&pool), home)),
             [
                 "admin_lifecycle",
+                "cron",
                 "code_index",
                 "health",
                 "projects",
+                "rules",
                 "runtime_signed",
                 "startup_progress",
                 "terminal_ws",
@@ -1544,9 +1564,14 @@ fn production_text(source: &str) -> &str {
 fn serve_builds_families_through_the_registry_and_shares_the_pool() {
     let serve = production_text(include_str!("../src/serve.rs"));
 
-    for call in ["build_serve(", "before_bind(", "selectable("] {
+    for call in ["build_serve_pool(", "before_bind(", "selectable("] {
         assert!(serve.contains(call), "serve.rs does not call {call}");
     }
+    let diagnostics = production_text(include_str!("../src/startup/diagnostics.rs"));
+    assert!(
+        diagnostics.contains("native_pools::build_serve("),
+        "startup diagnostics does not build the shared serve pool"
+    );
     let sequence = production_text(include_str!("../src/startup/sequence.rs"));
     assert!(
         sequence.contains("family_start::prepare("),
@@ -1577,7 +1602,7 @@ fn worker_form_binds_before_the_supervisor_runs_the_phases() {
     let start = first("startup::sequence::before_bind(");
     let publish = first("publish_start_outcome(&supervisor");
     let listeners = first("let mut listeners = bind(");
-    let spawn = first("owner_run(");
+    let spawn = first("serve_owned(");
 
     assert!(
         start < listeners && listeners < spawn,

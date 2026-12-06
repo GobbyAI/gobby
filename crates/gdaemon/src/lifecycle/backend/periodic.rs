@@ -9,25 +9,25 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::write_fence::WriteFence;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout_at};
+use uuid::Uuid;
 
 use super::{BackendSupervisor, SupervisorExit};
+use crate::cron_runtime::{CronBinding, CronLease, CronRuntime};
 use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
-use crate::periodic::driver::NATIVE_STOP_BOUND;
+use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
-use crate::periodic::{
-    self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor, steps,
-};
+use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor};
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -85,6 +85,9 @@ pub(super) struct LeaseWork {
     cut_join_end: Mutex<Option<Instant>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
+    cron_source: Option<(Uuid, Arc<CronBinding>)>,
+    /// Retain the previous owner so lease reacquisition inherits its drain fence.
+    cron_lease: Mutex<Option<Arc<CronLease>>>,
     /// The families this process runs Native; only their family-gated natives bind.
     native_families: BTreeSet<&'static str>,
 }
@@ -103,6 +106,8 @@ impl LeaseWork {
             #[cfg(test)]
             cut_join_end: Mutex::new(None),
             attached: Mutex::new(None),
+            cron_source: None,
+            cron_lease: Mutex::new(None),
             native_families: BTreeSet::new(),
         }
     }
@@ -118,8 +123,8 @@ fn daemon_lease(
     entries: &[NativeEntry],
     native_families: &BTreeSet<&'static str>,
     fence: Option<&WriteFence>,
+    native_cron: bool,
 ) -> (Arc<Registry>, AdmissionDeps) {
-    let registry = Arc::new(Registry::new(steps::groups()));
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
         Ok(bootstrap) => bootstrap,
         Err(error) => {
@@ -128,7 +133,10 @@ fn daemon_lease(
                 "periodic natives unbound and no hub-only group admitted: the bootstrap file \
                  did not read: {error:#}"
             );
-            return (registry, AdmissionDeps { hub: false });
+            return (
+                Arc::new(Registry::new(CronRuntime::group_specs(false))),
+                AdmissionDeps { hub: false },
+            );
         }
     };
     let deps = AdmissionDeps {
@@ -136,6 +144,9 @@ fn daemon_lease(
             .as_ref()
             .is_none_or(|bootstrap| bootstrap.mode != RunMode::Node),
     };
+    let registry = Arc::new(Registry::new(CronRuntime::group_specs(
+        native_cron && deps.hub,
+    )));
     let Some(database_url) = bootstrap.and_then(|bootstrap| bootstrap.database_url) else {
         tracing::warn!(
             target: "gobby.lifecycle",
@@ -148,8 +159,7 @@ fn daemon_lease(
         entries,
         &NativeContext {
             database_url: &database_url,
-            // Not carried yet.
-            home: Path::new(""),
+            home,
             fence,
         },
         native_families,
@@ -216,6 +226,19 @@ fn native_families<S>(activation: &[ActivationEntry<S>]) -> BTreeSet<&'static st
 }
 
 impl BackendSupervisor {
+    /// Supply the native cron services for an explicit activation. The lease must
+    /// still be acquired before they become the owner of the two cron groups.
+    pub fn with_native_cron(
+        mut self,
+        machine_id: Uuid,
+        backend: RouteBackend,
+        binding: CronBinding,
+    ) -> Self {
+        self.lease_work.cron_source =
+            (backend == RouteBackend::Native).then(|| (machine_id, Arc::new(binding)));
+        self
+    }
+
     /// Binds each lease's family-gated periodic natives for the families `activation`
     /// resolves to Native. Without it, or for a family under Proxy or Compare, such a step
     /// stays unbound and the worker keeps running it.
@@ -251,18 +274,44 @@ impl BackendSupervisor {
         if self.mode != RunnerMode::Rust {
             return Ok(());
         }
+        let source = self.lease_work.cron_source.as_ref().filter(|_| {
+            self.fence.is_some()
+                && self.recovery.is_some()
+                && matches!(&self.lease_work.source, LeaseSource::Daemon)
+        });
         let (registry, deps) = match &self.lease_work.source {
             LeaseSource::Daemon => daemon_lease(
                 &self.config.home,
                 NATIVE_STEPS,
                 &self.lease_work.native_families,
                 self.fence.as_ref(),
+                source.is_some(),
             ),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
         if let Some(recovery) = &self.recovery {
             agent_monitor::bind(&registry, recovery)?;
             recovery.monitor_readiness.set_registry(&registry);
+            if let Some((machine_id, binding)) = source.filter(|_| deps.hub) {
+                let mut previous = lock(&self.lease_work.cron_lease);
+                let owner_id = Uuid::new_v4();
+                let runtime = match previous.as_ref() {
+                    Some(predecessor) => predecessor.successor(owner_id)?,
+                    None => CronRuntime::prepare(
+                        self.mode,
+                        deps,
+                        true,
+                        RouteBackend::Native,
+                        *machine_id,
+                        owner_id,
+                    )
+                    .context("native cron requires the active Rust hub lease")?,
+                };
+                let cron = CronLease::new(Arc::clone(binding), runtime);
+                cron.bind(&registry)?;
+                recovery.set_cron_lease(Some(Arc::clone(&cron)));
+                *previous = Some(cron);
+            }
         }
         let started = periodic::start(self.mode, registry, deps);
         // A driver a previous lifetime did not end stops as its command channel closes.
@@ -374,7 +423,16 @@ impl BackendSupervisor {
         };
         let deadline = (budget.t0 + NATIVE_STOP_BOUND + CUT_MARGIN)
             .min(budget.reap_end(budget.sigterm_cap) - CUT_MARGIN);
-        let handle = tokio::spawn(driver.drain_by(deadline));
+        let cron = self.stop_admitting_cron();
+        let drain = driver.drain_by(deadline);
+        let handle = tokio::spawn(async move {
+            tokio::join!(drain, async {
+                if let Some(cron) = cron {
+                    cron.stop(deadline.saturating_duration_since(Instant::now()))
+                        .await;
+                }
+            });
+        });
         let join_end = t1_join_end(budget, deadline, Instant::now());
         #[cfg(test)]
         {
@@ -401,6 +459,13 @@ impl BackendSupervisor {
         {
             self.begin_periodic_cut(&budget);
         }
+    }
+
+    fn stop_admitting_cron(&self) -> Option<Arc<CronLease>> {
+        if let Some(recovery) = &self.recovery {
+            recovery.set_cron_lease(None);
+        }
+        lock(&self.lease_work.cron_lease).clone()
     }
 
     /// Ends this lease's work while the lease is still held (`exit` is None for an error). On
@@ -438,8 +503,20 @@ impl BackendSupervisor {
             );
             return Some(join_end);
         }
-        // The two ends run together, so the whole end keeps the one bound.
-        if exit == Some(SupervisorExit::LeaseLost) {
+        let cron = self.stop_admitting_cron();
+        let lease_lost = exit == Some(SupervisorExit::LeaseLost);
+        let drain_cron = async {
+            if let Some(cron) = cron {
+                let bound = if lease_lost {
+                    LEASE_LOSS_BOUND
+                } else {
+                    DRAIN_BOUND
+                };
+                cron.stop(bound).await;
+            }
+        };
+        // The ends run together, so the whole end keeps the one bound.
+        if lease_lost {
             tokio::join!(
                 async {
                     if let Some(exchange) = exchange {
@@ -451,6 +528,7 @@ impl BackendSupervisor {
                         driver.lease_lost().await;
                     }
                 },
+                drain_cron,
             );
         } else {
             tokio::join!(
@@ -464,6 +542,7 @@ impl BackendSupervisor {
                         driver.drain().await;
                     }
                 },
+                drain_cron,
             );
         }
         None

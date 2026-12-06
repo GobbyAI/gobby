@@ -14,7 +14,7 @@ use axum::routing::any;
 use gobby_core::admission::grant::{
     BrokerOperation, GrantBearer, GrantRequirement, RequiredCapability, claims_row,
 };
-use gobby_core::admission::{self, Admission, Caller};
+use gobby_core::admission::{self, Admission, BrowserScope, Caller, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{RouteClaim, RouteFamily};
 use gobby_daemon::front_door::FrontDoorState;
@@ -154,6 +154,22 @@ impl RouteFamily<FrontDoorState> for GrantClaimant {
 
     fn grant_requirements(&self) -> &'static [GrantRequirement] {
         self.rows
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&SelectorScope)
+    }
+}
+
+/// Serves a caller a class B cookie confines on every row under the selector checks alone, as
+/// Python's browser confinement serves an allowed request whose selectors match. The same shape
+/// as callers_replay.rs's `SelectorScope` (callers_replay.rs:240-247), mirrored because that one
+/// is private to its module.
+struct SelectorScope;
+
+impl BrowserScope for SelectorScope {
+    fn object_scope(&self, _method: &Method, _path: &str) -> Option<ObjectScope> {
+        Some(ObjectScope::ProjectSelector)
     }
 }
 

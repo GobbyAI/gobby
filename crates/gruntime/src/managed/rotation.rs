@@ -240,7 +240,7 @@ impl BindingState {
 }
 
 /// The hub failure Python lets escape as the driver's error; an outage stays an outage.
-fn hub_failure(failure: impl Into<Failure>) -> RotationError {
+pub(super) fn hub_failure(failure: impl Into<Failure>) -> RotationError {
     RotationError::Credential(failure.into().into_issuance())
 }
 
@@ -413,7 +413,8 @@ impl ManagedCredentials {
                     Err(error) => Err(error),
                 };
                 if let Err(error) = restored {
-                    log::error!(
+                    tracing::error!(
+                        target: "gobby.runtime",
                         "Failed to restore managed bootstrap for {managed_execution_id}: {}",
                         error.kind()
                     );
@@ -838,7 +839,8 @@ pub(super) async fn rewrite_launch_grant(
         Err(error) => Err(error),
     };
     if let Err(error) = synced {
-        log::warn!(
+        tracing::warn!(
+            target: "gobby.runtime",
             "managed launch grant directory sync failed after the rename: {}",
             error.kind()
         );

@@ -594,7 +594,7 @@ async fn granted(
 
 #[test]
 fn managed_handshake_compare_rejects_wrong_refusal_or_generation() {
-    let (spec, compared) = in_fresh_run(&[], async |run| {
+    let (spec, compared) = in_fresh_run(None, async |run| {
         let (spec, headers) = tool_handshake(run, "a1_runtime_compare_managed").await?;
         let response = granted(run, &spec, &headers).await?;
 
@@ -651,7 +651,7 @@ fn managed_handshake_compare_rejects_wrong_refusal_or_generation() {
 /// record, an operator's grant is verified, and an operator's refusal is skipped.
 #[test]
 fn interactive_compare_unchanged() {
-    let (spec, compared, challenge) = in_fresh_run(&[], async |run| {
+    let (spec, compared, challenge) = in_fresh_run(None, async |run| {
         let (spec, _) = tool_handshake(run, "a1_runtime_compare_interactive").await?;
         let headers = vec![bearer(run.operator)];
         let response = granted(run, &spec, &headers).await?;

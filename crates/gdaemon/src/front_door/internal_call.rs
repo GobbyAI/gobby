@@ -9,37 +9,50 @@
 //! front-door proof `x-gobby-front-door`, the break-glass proof `x-gobby-break-glass`, the
 //! identity headers `x-gobby-user-id`, `x-gobby-machine-id` and `x-gobby-key-id`, the four
 //! session selectors, the two project headers, every `x-gobby-pipeline-execution*` header,
-//! the proxy's fixed hop-by-hop set and every field `Connection` names (from the trailers
-//! too). It then carries only the verified credential's own set: an API key's identity
-//! headers and the front-door proof, the class A cookie, or a bearer with the owner, project
-//! and session headers agent admission checked beside it.
+//! the internal-call proof and caller-class headers, the proxy's fixed hop-by-hop set and
+//! every field `Connection` names (from the trailers too). It then carries only the verified
+//! credential's own set: an API key's identity headers and the front-door proof, the class A
+//! cookie, or a bearer with the owner, project and session headers agent admission checked
+//! beside it. A request to the compatibility endpoint also carries the internal-call proof
+//! and the inbound request's own session selectors and project headers, which select the
+//! call's scope there as on Python's route; no other path does, and no forwarded request
+//! carries the caller-class header.
 //!
 //! `X-Gobby-CLI-Internal` and `X-Gobby-Runtime-Grant` stay forwardable. Neither is a
 //! credential the front door verifies: family code sets the CLI-internal marker on purpose,
 //! as Python's own call path does, and Python verifies a runtime grant against the
 //! forwarded credential's principal.
 //!
-//! Daemon-owned execution has no backend endpoint to call, and the backend cannot verify a
-//! forwarded class B cookie, so both are refused before anything is sent.
+//! An inbound daemon-owned caller has no credential to forward, and the backend cannot
+//! verify a forwarded class B cookie, so both are refused before anything is sent.
+//! Daemon-owned execution reaches the backend only through
+//! [`InternalCaller::forward_daemon_owned`], whose destination and headers are fixed.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, HttpBody as _};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE};
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE};
 use axum::http::request::Parts;
-use axum::http::{Extensions, HeaderMap, HeaderValue, Request, Response, Uri};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, Request, Response, Uri};
 use gobby_core::admission::grant::GrantBearer;
 use gobby_core::admission::{Admission, Caller, InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{Extensions as ContextExtensions, IDENTITY_ENTRY_HEADERS};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_credential::SESSION_SELECTOR_HEADERS;
+use serde_json::Value as Json;
 
 use super::FrontDoorState;
 use super::admission::cookie::{SESSION_COOKIE, class_a_candidate, session_cookie};
-use super::auth::{AuthState, FRONT_DOOR_PROOF_HEADER, KeyIdentity, ResolvedKey};
+use super::auth::{
+    AuthState, CALLER_CLASS_HEADER, FRONT_DOOR_PROOF_HEADER, INBOUND_STRIPPED_ONLY, KeyIdentity,
+    ResolvedKey,
+};
 use super::health::BackendState;
 use super::proxy::{self, ForwardError};
+use crate::mcp::authority::DaemonOwnedAuthority;
+use crate::mcp::compat_client::{COMPAT_CALL_PATH, COMPAT_PREFIX};
 use crate::startup::StartForm;
 
 /// The project headers a bearer binds beside its session selectors.
@@ -146,6 +159,13 @@ impl InternalCaller {
         Self { state }
     }
 
+    /// The same caller with every connect to the backend bounded by `timeout`. A connect
+    /// past it is unavailable, as a refused one is.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.state.client = self.state.client.with_connect_timeout(timeout);
+        self
+    }
+
     /// The family context extensions holding the service as an `Arc<dyn InternalCall>`:
     /// the backend at `target`, over a proxy client built for the daemon's start `form`,
     /// proving the front door with `auth`'s secret.
@@ -162,9 +182,11 @@ impl InternalCaller {
         extensions
     }
 
-    /// The outgoing request for `outbound` carrying only `credential`'s set.
+    /// The outgoing request for `outbound` carrying only `credential`'s set, plus, to the
+    /// compatibility endpoint, the `inbound` request's scope headers.
     fn request(
         &self,
+        inbound: &HeaderMap,
         credential: &VerifiedCredential,
         outbound: OutboundRequest,
     ) -> Result<Request<Body>, InternalCallError> {
@@ -200,6 +222,10 @@ impl InternalCaller {
                 }
             }
         }
+        if is_compat_path(&path) {
+            carry_scope_headers(inbound, &mut headers);
+            self.state.auth.stamp_internal_call(&mut headers);
+        }
         let target = match query {
             Some(query) => format!("{path}?{query}"),
             None => path,
@@ -222,6 +248,66 @@ impl InternalCaller {
     }
 }
 
+impl InternalCaller {
+    /// Sends one daemon-owned `tools/call` to the compatibility endpoint under
+    /// `authority`, with `body` as the call.
+    ///
+    /// The request is fixed: one `POST` to the compatibility call path whose body gains
+    /// `authority`'s wire object, carrying only the content type, the internal-call proof
+    /// and the daemon-owned class header. A body that is not an object, or that already
+    /// names an authority, is refused before anything is sent.
+    pub fn forward_daemon_owned<'a>(
+        &'a self,
+        authority: &'a DaemonOwnedAuthority,
+        body: Json,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async move {
+            let Json::Object(mut call) = body else {
+                return Err(InternalCallError::DaemonOwnedUnsupported);
+            };
+            if call.contains_key("authority") {
+                return Err(InternalCallError::DaemonOwnedUnsupported);
+            }
+            call.insert("authority".to_owned(), authority.to_wire());
+            let bytes = serde_json::to_vec(&call)
+                .map_err(|_| bad_gateway("the daemon-owned call is not JSON"))?;
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            headers.insert(
+                CALLER_CLASS_HEADER,
+                HeaderValue::from_static("daemon_owned"),
+            );
+            self.state.auth.stamp_internal_call(&mut headers);
+            let mut request = Request::new(Body::from(bytes));
+            *request.method_mut() = Method::POST;
+            *request.uri_mut() = Uri::from_static(COMPAT_CALL_PATH);
+            *request.headers_mut() = headers;
+            self.send(request).await
+        })
+    }
+
+    /// Sends `request` through the backend proxy client.
+    async fn send(&self, request: Request<Body>) -> Result<Response<Body>, InternalCallError> {
+        proxy::try_forward(&self.state, request)
+            .await
+            .map_err(|error| match error {
+                ForwardError::Unavailable => InternalCallError::Unavailable,
+                ForwardError::BadGateway(error) => InternalCallError::BadGateway(error.to_string()),
+            })
+    }
+}
+
+/// Whether `path` is under the compatibility prefix with no dot segment and no escape,
+/// the only paths the internal-call proof is stamped on.
+fn is_compat_path(path: &str) -> bool {
+    path.strip_prefix(COMPAT_PREFIX).is_some_and(|rest| {
+        rest.starts_with('/')
+            && !rest.contains('%')
+            && !rest.split('/').any(|segment| matches!(segment, "." | ".."))
+    })
+}
+
 impl InternalCall for InternalCaller {
     fn forward<'a>(
         &'a self,
@@ -237,16 +323,37 @@ impl InternalCall for InternalCaller {
             {
                 return Err(InternalCallError::DaemonOwnedUnsupported);
             }
-            let request = self.request(credential, outbound)?;
-            proxy::try_forward(&self.state, request)
-                .await
-                .map_err(|error| match error {
-                    ForwardError::Unavailable => InternalCallError::Unavailable,
-                    ForwardError::BadGateway(error) => {
-                        InternalCallError::BadGateway(error.to_string())
-                    }
-                })
+            let request = self.request(&inbound.headers, credential, outbound)?;
+            self.send(request).await
         })
+    }
+}
+
+/// Carries the inbound request's session selectors and project headers into `headers`,
+/// since the compatibility endpoint selects a call's scope from them as Python's own
+/// route does. A header the credential already bound keeps its bound values. A header the
+/// inbound `Connection` field nominates is neither carried nor kept from the bound set, as
+/// no hop forwards it to Python.
+fn carry_scope_headers(inbound: &HeaderMap, headers: &mut HeaderMap) {
+    let nominated: Vec<String> = inbound
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .collect();
+    for name in SESSION_SELECTOR_HEADERS.into_iter().chain(PROJECT_HEADERS) {
+        let name = header_name(name);
+        if nominated.iter().any(|token| token == name.as_str()) {
+            headers.remove(&name);
+            continue;
+        }
+        if headers.contains_key(&name) {
+            continue;
+        }
+        for value in inbound.get_all(&name) {
+            headers.append(name.clone(), value.clone());
+        }
     }
 }
 
@@ -263,6 +370,7 @@ fn strip_identity(headers: &mut HeaderMap) -> Vec<axum::http::HeaderName> {
     ];
     for name in fixed
         .into_iter()
+        .chain(INBOUND_STRIPPED_ONLY)
         .chain(IDENTITY_ENTRY_HEADERS)
         .chain(SESSION_SELECTOR_HEADERS)
         .chain(PROJECT_HEADERS)

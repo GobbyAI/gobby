@@ -1017,18 +1017,20 @@ def test_kill_all_gobby_daemons_config_fallback() -> None:
     assert mock_proc_cls.call_count == 1
 
 
-def test_kill_all_gobby_daemons_kills_runner_process() -> None:
-    """Finds and gracefully stops a gobby.runner process."""
+def test_kill_all_gobby_daemons_kills_runner_process(tmp_path: Path) -> None:
+    """Finds and gracefully stops a gobby.runner process of this home."""
     from gobby.cli.utils import kill_all_gobby_daemons
 
     mock_config = MagicMock()
     mock_config.daemon_port = 60887
     mock_config.websocket_port = 60888
+    mock_config.bind_host = "127.0.0.1"
 
     # Create a fake process that matches gobby.runner
     fake_proc = MagicMock()
     fake_proc.pid = 99999
     fake_proc.cmdline.return_value = ["python", "-m", "gobby.runner"]
+    fake_proc.environ.return_value = {"GOBBY_HOME": str(tmp_path)}
     fake_proc.net_connections.return_value = []
     fake_proc.send_signal = MagicMock()
     fake_proc.wait = MagicMock()  # Graceful shutdown succeeds
@@ -1042,6 +1044,7 @@ def test_kill_all_gobby_daemons_kills_runner_process() -> None:
     with (
         patch.dict(os.environ, {"GOBBY_TEST_PROTECT": ""}),
         patch("gobby.cli.utils_process.load_bootstrap", return_value=mock_config),
+        patch("gobby.cli.utils.get_gobby_home", return_value=tmp_path),
         patch("gobby.cli.utils.os.getpid", return_value=10000),
         patch("gobby.cli.utils.os.getppid", return_value=10001),
         patch("gobby.cli.utils.psutil.Process", return_value=parent_proc),
@@ -1051,14 +1054,14 @@ def test_kill_all_gobby_daemons_kills_runner_process() -> None:
         result = kill_all_gobby_daemons()
     assert result == 1
     messages = [call.args[0] for call in echo.call_args_list]
-    assert messages[0].startswith("Found gobby daemon (PID 99999)")
+    assert messages[0] == "Found gobby daemon (PID 99999)"
     assert messages[1] == "Gracefully stopped PID 99999"
     fake_proc.send_signal.assert_called_once_with(signal.SIGTERM)
     fake_proc.wait.assert_called_once_with(timeout=5)
-    fake_proc.net_connections.assert_called_once_with()
+    fake_proc.net_connections.assert_called_once_with(kind="tcp")
 
 
-def test_kill_all_gobby_daemons_force_kill_on_timeout() -> None:
+def test_kill_all_gobby_daemons_force_kill_on_timeout(tmp_path: Path) -> None:
     """Force kills when graceful shutdown times out."""
     from gobby.cli.utils import kill_all_gobby_daemons
 
@@ -1069,6 +1072,7 @@ def test_kill_all_gobby_daemons_force_kill_on_timeout() -> None:
     fake_proc = MagicMock()
     fake_proc.pid = 99999
     fake_proc.cmdline.return_value = ["python", "-m", "gobby.runner"]
+    fake_proc.environ.return_value = {"GOBBY_HOME": str(tmp_path)}
     fake_proc.send_signal = MagicMock()
     # First wait (after SIGTERM) times out, second wait (after kill) succeeds
     fake_proc.wait = MagicMock(side_effect=[psutil.TimeoutExpired(5), None])
@@ -1081,6 +1085,7 @@ def test_kill_all_gobby_daemons_force_kill_on_timeout() -> None:
     with (
         patch.dict(os.environ, {"GOBBY_TEST_PROTECT": ""}),
         patch("gobby.cli.utils_process.load_bootstrap", return_value=mock_config),
+        patch("gobby.cli.utils.get_gobby_home", return_value=tmp_path),
         patch("gobby.cli.utils.os.getpid", return_value=10000),
         patch("gobby.cli.utils.os.getppid", return_value=10001),
         patch("gobby.cli.utils.psutil.Process", return_value=parent_proc),
@@ -1100,6 +1105,7 @@ def test_kill_all_gobby_daemons_skips_unverified_port_match() -> None:
     mock_config = MagicMock()
     mock_config.daemon_port = 60887
     mock_config.websocket_port = 60888
+    mock_config.bind_host = "127.0.0.1"
 
     # A python process on the daemon port but not matching gobby.runner
     conn = MagicMock()
@@ -1139,14 +1145,14 @@ def test_kill_all_gobby_daemons_kills_pid_file_match(tmp_path: Path) -> None:
     mock_config = MagicMock()
     mock_config.daemon_port = 60887
     mock_config.websocket_port = 60888
+    mock_config.bind_host = "127.0.0.1"
     (tmp_path / "gobby.pid").write_text("88888")
 
     fake_proc = MagicMock()
     fake_proc.pid = 88888
     fake_proc.cmdline.return_value = ["python", "some_script.py"]
-    conn = MagicMock()
-    conn.laddr = MagicMock()
-    conn.laddr.port = 60887
+    conn = MagicMock(status=psutil.CONN_LISTEN)
+    conn.laddr = MagicMock(ip="127.0.0.1", port=60887)
     fake_proc.net_connections.return_value = [conn]
     fake_proc.send_signal = MagicMock()
     fake_proc.wait = MagicMock()
@@ -1173,7 +1179,7 @@ def test_kill_all_gobby_daemons_kills_pid_file_match(tmp_path: Path) -> None:
     assert messages[1] == "Gracefully stopped PID 88888"
     fake_proc.send_signal.assert_called_once_with(signal.SIGTERM)
     fake_proc.wait.assert_called_once_with(timeout=5)
-    fake_proc.net_connections.assert_called_once_with()
+    fake_proc.net_connections.assert_called_once_with(kind="tcp")
 
 
 def test_kill_all_gobby_daemons_skips_self() -> None:
