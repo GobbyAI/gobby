@@ -850,15 +850,12 @@ async fn a_signed_body_read_cut_at_the_deadline_leaves_the_request_body_as_it_ar
             Ok(Bytes::from_static(b"-unread"))
         }),
     );
-    let mut request =
-        capability.protected_runs_streaming(&nonce, &mac, Body::from_stream(frames));
+    let mut request = capability.protected_runs_streaming(&nonce, &mac, Body::from_stream(frames));
     let started = Instant::now();
-    let refusal = tokio::time::timeout(
-        Duration::from_secs(60),
-        attach(&routed.state, &mut request),
-    )
-    .await
-    .expect("the signed body read ends at the pre-proof deadline");
+    let refusal =
+        tokio::time::timeout(Duration::from_secs(60), attach(&routed.state, &mut request))
+            .await
+            .expect("the signed body read ends at the pre-proof deadline");
     assert_eq!(started.elapsed(), PRE_PROOF_DEADLINE);
     assert_eq!(
         refusal,

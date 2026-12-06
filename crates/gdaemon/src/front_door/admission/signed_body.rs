@@ -10,6 +10,9 @@ use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::body::Frame;
+use tokio::time::{Instant, timeout_at};
+
+use crate::front_door::pre_proof::PRE_PROOF_DEADLINE;
 
 /// Reads `body` when it holds at most `limit` data bytes, returning them and leaving a body
 /// that yields the same bytes and trailers. The data read is held in one buffer that never
@@ -18,11 +21,27 @@ use hyper::body::Frame;
 /// 16 KiB before they reach this read. A body over the bound, or one whose read
 /// fails, returns `None` and leaves a body that yields the bytes already read and then the
 /// frame that crossed the bound with the unread remainder, or the original error.
+///
+/// The whole read runs under one deadline, [`PRE_PROOF_DEADLINE`] from entry, never reset by
+/// a frame, since the body is read before the caller's credential is proven. A read the
+/// deadline cuts returns `None` and leaves the bytes already read and then the unread
+/// remainder, so a request forwarded afterwards still carries every byte.
 pub(crate) async fn read_bounded(body: &mut Body, limit: usize) -> Option<Bytes> {
+    let deadline = Instant::now() + PRE_PROOF_DEADLINE;
     let mut original = std::mem::take(body);
     let mut buffer: Vec<u8> = Vec::new();
     let mut trailers: Option<HeaderMap> = None;
-    while let Some(frame) = original.frame().await {
+    loop {
+        // Polling a frame takes nothing from the body until it yields, so the cut frame
+        // future drops no byte.
+        let Ok(next) = timeout_at(deadline, original.frame()).await else {
+            let read = held(Bytes::from(buffer), trailers);
+            *body = rechain(read, BodyStream::new(original));
+            return None;
+        };
+        let Some(frame) = next else {
+            break;
+        };
         let frame = match frame {
             Ok(frame) => frame,
             Err(error) => {
