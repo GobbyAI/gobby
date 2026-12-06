@@ -1,0 +1,237 @@
+use gobby_templates::prompt_loader::{PromptError, PromptTemplate};
+use gobby_templates::sync::rules::sync_embedded_rules;
+use gobby_workflows::definitions::RuleDefinitionBody;
+use serde_json::{Map, Value, json};
+
+mod support;
+#[path = "support/templates.rs"]
+mod templates;
+
+use support::{fixture_pool, fixture_runtime, migrated_database};
+use templates::{
+    LiteralPattern, Mode, RegexFilter, RenderError, Templates, bundled_agent_templates,
+    effect_templates, subject,
+};
+
+#[test]
+fn modes_match_python_undefined_regex_and_whitespace() {
+    let renderer = subject();
+    let context = json!({"name": "aa", "version": "version 12.3", "word": "two words"});
+    let context = context.as_object().unwrap();
+    let render = |source| renderer.render(Mode::Rule, source, context);
+
+    assert_eq!(
+        render("{{ name | regex_replace('a', 'b') }}"),
+        Ok("bb".into())
+    );
+    for (source, expected) in [
+        ("plain text\n", "plain text\n"),
+        ("before{{ absent }}after", "beforeafter"),
+        (
+            "begin\n  {% if name %}\n  hello\n  {% endif %}\nend\n",
+            "begin\n  hello\nend",
+        ),
+        (r"{{ version | regex_search('(\\d+)\\.\\d+') }}", "12"),
+        (r"{{ version | regex_search('(\\d+)\\.\\d+', 9) }}", "12.3"),
+        ("{{ name | regex_search('(z)') }}", ""),
+        (
+            r"{{ version | regex_replace('(\\d+)\\.(\\d+)', '\\2/\\1') }}",
+            "version 3/12",
+        ),
+        ("{{ word | shlex_quote }}", "'two words'"),
+        (
+            "{{ name | filter_that_does_not_exist }}",
+            "{{ name | filter_that_does_not_exist }}",
+        ),
+    ] {
+        assert_eq!(render(source).as_deref(), Ok(expected), "{source}");
+    }
+    assert_eq!(
+        renderer.render(Mode::Prompt, "{{ absent }}", context),
+        Err(RenderError::Undefined("'absent' is undefined".into()))
+    );
+}
+
+#[test]
+fn sandbox_refuses_mutation_and_unsafe_attributes() {
+    let renderer = subject();
+    let values = json!({"items": ["original"], "fields": {"key": "value"}});
+    let context = values.as_object().unwrap();
+    let original = context.clone();
+    for mode in [Mode::Rule, Mode::Prompt] {
+        assert_eq!(
+            renderer.render(mode, "{{ 1 + 1 }}", context),
+            Ok("2".into())
+        );
+        assert_eq!(
+            renderer.render(mode, "{{ fields.get('key') }}", context),
+            Ok("value".into())
+        );
+        for (source, attribute, kind) in [
+            ("{{ items.append('extra') }}", "append", "list"),
+            ("{{ fields.update({'key': 'changed'}) }}", "update", "dict"),
+            ("{{ items.__class__() }}", "__class__", "list"),
+        ] {
+            assert_eq!(
+                renderer.render(mode, source, context),
+                Err(RenderError::Security(format!(
+                    "access to attribute '{attribute}' of '{kind}' object is unsafe."
+                ))),
+                "{mode:?}: {source}"
+            );
+            assert_eq!(context, &original, "{mode:?}: {source} changed the input");
+        }
+    }
+}
+
+#[test]
+fn prompt_renderer_delimits_untrusted_and_refuses_without_renderer() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../gtpl/tests/fixtures/prompt_oracle.json")).unwrap();
+    let notice = fixture["tree"]["shared/prompts/synth/notice.md"]
+        .as_str()
+        .unwrap()
+        .split_once("\n---\n")
+        .unwrap()
+        .1;
+    let prompt = PromptTemplate {
+        name: "synth/notice".into(),
+        description: "notice metadata".into(),
+        content: notice.into(),
+        version: "2.3".into(),
+        variables: Some(fixture["variables"].clone()),
+        source_path: None,
+        scope: "bundled".into(),
+    };
+    let renderer = subject();
+    let render = |body: &str, context: &Map<String, Value>| {
+        renderer
+            .render(Mode::Prompt, body, context)
+            .map_err(|error| error.to_string())
+    };
+    let empty = Map::new();
+    assert_eq!(
+        prompt.render(&empty, true, None),
+        Err(PromptError::RendererUnavailable)
+    );
+    for (context, expected) in [
+        (&empty, "default_render"),
+        (fixture["context"].as_object().unwrap(), "context_render"),
+    ] {
+        let rendered = prompt.render(context, true, Some(&render)).unwrap();
+        assert_eq!(
+            rendered.as_bytes(),
+            fixture[expected].as_str().unwrap().as_bytes()
+        );
+    }
+
+    let with_list = json!({"items": []});
+    for (name, context) in [
+        ("undefined", &empty),
+        ("immutable", with_list.as_object().unwrap()),
+    ] {
+        let path = format!("shared/prompts/synth/{name}.md");
+        let invalid = PromptTemplate {
+            name: format!("synth/{name}"),
+            description: String::new(),
+            content: fixture["tree"][path.as_str()].as_str().unwrap().into(),
+            version: prompt.version.clone(),
+            variables: None,
+            source_path: None,
+            scope: prompt.scope.clone(),
+        };
+        assert_eq!(
+            invalid.render(context, true, Some(&render)),
+            Err(PromptError::Rendering(
+                fixture[name].as_str().unwrap().into()
+            ))
+        );
+    }
+}
+
+#[test]
+fn literal_regex_inventory_uses_jinja_ast() {
+    let source = r#"é
+{% raw %}{{ value | regex_search('raw') }}{% endraw %}
+{# {{ value | regex_search('comment') }} #}
+{{ "value | regex_replace('string', 'replacement')" }}
+{{ (value | regex_search('\\d+')) | regex_replace(pattern='x\t', replacement='z') }}
+{{ value | regex_search(variable_pattern) }}"#;
+    let span = |literal: &str| {
+        let start = source.find(literal).unwrap();
+        start..start + literal.len()
+    };
+    assert_eq!(
+        subject().literal_patterns(source),
+        Ok(vec![
+            LiteralPattern {
+                filter: RegexFilter::Search,
+                pattern: r"\d+".into(),
+                literal_span: span(r"'\\d+'"),
+            },
+            LiteralPattern {
+                filter: RegexFilter::Replace,
+                pattern: "x\t".into(),
+                literal_span: span(r"'x\t'"),
+            },
+        ])
+    );
+}
+
+#[test]
+fn every_bundled_template_compiles() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let pool = fixture_pool(db.url());
+    let rows = fixture_runtime().block_on(async {
+        let report = sync_embedded_rules(&pool).await;
+        assert!(report.errors.is_empty(), "{report:?}");
+        pool.get()
+            .await
+            .expect("connect to the isolated registry")
+            .query(
+                "SELECT name, definition_json::text FROM rule_definitions \
+                 WHERE deleted_at IS NULL ORDER BY name",
+                &[],
+            )
+            .await
+            .expect("read published rows")
+    });
+    let renderer = subject();
+    let mut failures = Vec::new();
+    let mut rule_templates = 0;
+    for row in rows {
+        let name: &str = row.get(0);
+        let body: Value = serde_json::from_str(row.get(1)).expect("persisted rule JSON");
+        let body =
+            RuleDefinitionBody::parse(&body).unwrap_or_else(|error| panic!("{name}: {error}"));
+        for (index, effect) in body.effects.iter().enumerate() {
+            for source in effect_templates(effect) {
+                rule_templates += 1;
+                if let Err(error) = renderer.compile(Mode::Rule, source) {
+                    failures.push(format!("rule {name}, effect {index}: {error}"));
+                }
+            }
+        }
+    }
+    assert!(
+        rule_templates > 0,
+        "no bundled rule templates were discovered"
+    );
+    let agent_templates = bundled_agent_templates();
+    assert!(
+        !agent_templates.is_empty(),
+        "no bundled agent prompt templates were discovered"
+    );
+    for (path, field, source) in agent_templates {
+        if let Err(error) = renderer.compile(Mode::Rule, &source) {
+            failures.push(format!("{path}, prompts.{field}: {error}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "bundled template compilation failed:\n{}",
+        failures.join("\n")
+    );
+}
