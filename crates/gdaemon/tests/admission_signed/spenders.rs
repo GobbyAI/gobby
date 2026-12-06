@@ -685,6 +685,40 @@ async fn a_refused_signed_body_read_leaves_the_request_body_as_it_arrived() {
     );
 }
 
+/// gobby#23082's Medium on ea78b762: the read holds its data in one contiguous buffer, so many
+/// small chunks retain no more than the bound. A refused read gives back that one buffer, then
+/// the frame that crossed the bound, then the unread remainder.
+#[tokio::test]
+async fn a_signed_body_in_many_small_chunks_is_held_in_one_buffer() {
+    const CHUNK: usize = 1024;
+    let home = home();
+    let (target, _seen) = upstream().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, false).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let chunks = BODY_BOUND / CHUNK + 2;
+    let frames =
+        (0..chunks).map(|_| Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![b'a'; CHUNK]))));
+    let mut request = capability.protected_runs_streaming(
+        &nonce,
+        &mac,
+        Body::new(StreamBody::new(stream::iter(frames))),
+    );
+    assert!(attach(&routed.state, &mut request).await.is_some());
+    let mut body = request.into_body();
+    let mut sizes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.expect("a frame");
+        sizes.push(frame.into_data().expect("data").len());
+    }
+    assert_eq!(
+        sizes,
+        vec![BODY_BOUND, CHUNK, CHUNK],
+        "the buffered bound, the crossing frame, the unread remainder"
+    );
+}
+
 /// The worker binding, which a signed restart never reaches while the store is owned here.
 #[derive(Default)]
 struct Worker {
