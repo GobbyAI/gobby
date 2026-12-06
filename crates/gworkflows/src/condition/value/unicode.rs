@@ -12,7 +12,7 @@ pub(super) fn is_printable(character: char) -> bool {
     in_ranges(character, data::PRINTABLE)
 }
 
-pub(super) fn is_space(character: char) -> bool {
+pub(crate) fn is_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 

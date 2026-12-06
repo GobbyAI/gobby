@@ -2,8 +2,8 @@ use num_traits::ToPrimitive;
 
 use super::container::bound;
 use super::number::integer;
-use super::unicode::{is_space, lowercase, uppercase};
-use super::{Result, Value, ValueErrorKind, error, string, type_error};
+use super::unicode::{lowercase, uppercase};
+use super::{Result, Value, ValueErrorKind, error, is_space, string, type_error};
 
 fn strip(text: &str, name: &str, args: &[Value]) -> Result<Value> {
     let chars = match args {

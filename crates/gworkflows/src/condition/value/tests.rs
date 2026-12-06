@@ -48,6 +48,7 @@ fn python_numeric_comparison_is_exact() {
     assert!(!py_eq(&integer, &float).unwrap());
     assert!(compare(CmpOp::Gt, &integer, &float).unwrap());
     assert!(compare(CmpOp::Le, &float, &integer).unwrap());
+    assert!(compare(CmpOp::Ge, &int(7), &int(7)).unwrap());
     let nan = Value::Float(f64::NAN);
     assert!(!py_eq(&nan, &nan).unwrap());
     for op in [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
@@ -101,10 +102,15 @@ fn python_arithmetic_preserves_types_and_bounds() {
     let a = Value::Complex { re: 1.0, im: 2.0 };
     let b = Value::Complex { re: 3.0, im: -4.0 };
     check(
+        add(&a, &b),
+        json!({"$python":"complex", "real":4.0, "imag":-2.0}),
+    );
+    check(
         sub(&a, &b),
         json!({"$python":"complex", "real":-2.0, "imag":6.0}),
     );
     error_kind(floordiv(&a, &int(2)), Error::TypeError);
+    error_kind(modulo(&a, &int(2)), Error::TypeError);
     error_kind(floordiv(&int(7), &int(0)), Error::ZeroDivisionError);
     error_kind(
         modulo(&Value::Float(1.0), &Value::Float(-0.0)),
@@ -147,6 +153,10 @@ fn python_lookup_and_membership() {
     let bytes = Value::Bytes(b"hi".as_slice().into());
     check(subscript(&bytes, &Value::Bool(true)), json!(105));
     check(subscript(&string("é🙂"), &int(-1)), json!("🙂"));
+    check(
+        subscript(&Value::Tuple(vec![int(1), int(2)]), &int(-1)),
+        json!(2),
+    );
     let list = Value::List(vec![int(0)]);
     error_kind(
         subscript(&list, &int(BigInt::from(10).pow(30))),
@@ -161,9 +171,11 @@ fn python_lookup_and_membership() {
     assert!(contains(&Value::Bool(true), &table).unwrap());
     check(attribute(&table, "x"), json!(1));
     error_kind(subscript(&table, &int(3)), Error::KeyError);
+    error_kind(subscript(&table, &Value::List(vec![])), Error::TypeError);
     error_kind(attribute(&table, "y"), Error::KeyError);
     error_kind(attribute(&table, "__class__"), Error::Unsupported);
     check(attribute(&Value::Bool(true), "numerator"), json!(1));
+    check(attribute(&int(7), "denominator"), json!(1));
     check(attribute(&int(-4), "imag"), json!(0));
     check(
         attribute(&Value::Complex { re: 0.0, im: 2.0 }, "imag"),
@@ -351,6 +363,13 @@ fn python_builtins_and_integer_parsing() {
     ] {
         check(call_builtin(builtin, args, keywords), expected);
     }
+    let decimal = "9".repeat(4300);
+    let parsed = call_builtin(Builtin::Int, vec![string(decimal.as_str())], vec![]).unwrap();
+    let Value::Int(integer) = &parsed else {
+        panic!("expected int")
+    };
+    assert_eq!(integer.bits(), 14_285);
+    check(modulo(&string("%r"), &parsed), json!(decimal));
     let pairs = Value::List(vec![
         Value::Tuple(vec![int(1), string("a")]),
         Value::Tuple(vec![Value::Bool(true), string("b")]),
@@ -361,6 +380,11 @@ fn python_builtins_and_integer_parsing() {
     );
     for (builtin, args, expected) in [
         (Builtin::Int, vec![string("010"), int(0)], Error::ValueError),
+        (
+            Builtin::Int,
+            vec![string("9".repeat(4301))],
+            Error::ValueError,
+        ),
         (
             Builtin::Int,
             vec![Value::Float(f64::NAN)],
@@ -412,6 +436,10 @@ fn python_string_and_percent_formatting() {
             json!(expected),
         );
     }
+    error_kind(
+        modulo(&string("%r"), &int(BigInt::from(10).pow(4300))),
+        Error::ValueError,
+    );
     for (template, operand, expected) in [
         (
             "%s %r %d %i %%",
