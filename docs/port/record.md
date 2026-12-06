@@ -4159,6 +4159,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:CHAT-1 -->
+- D84 (ruling 32): For foreign writes containing JSONB `true` or a nonzero number in a chat history JSON column, Rust returns that column's fallback (`[]` for `tool_calls` and `content_blocks`, `{}` for `metadata`). Python passes the decoded scalar to `json.loads`, raises `TypeError`, and returns HTTP 500 (`src/gobby/storage/hub/postgres_pool.py:694-719`, `src/gobby/storage/chat_messages.py:102-122`).
 <!-- gport:end debt:CHAT-1 -->
 
 ### CHAT-2: CHAT-2: WS chat runtime, web chat and ACP sessions (single owner)
