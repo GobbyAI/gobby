@@ -9,19 +9,23 @@
 //! door refuses a foreign project selector before the route runs, and [`GatewayScope`]
 //! serves a confined caller GET on the two lists and no other gateway route.
 
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::request::Parts;
-use axum::http::{Method, Request, Response};
+use axum::http::{Method, Request, Response, StatusCode};
 use gobby_core::admission::{
-    Admission, BrowserScope, Caller, ObjectScope, Refusal, Scoped, scoped_list,
+    self, Admission, BrowserScope, Caller, ObjectScope, Refusal, Scoped, scoped_list,
 };
 use gobby_core::route_family::{BoxFut, Kind, PathMatch};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::rest::{REST_CLAIMS, SERVER_TOOLS_TEMPLATE, TOOLS_PATH};
+use super::rest_shapes;
+use super::runtime::NativeRuntime;
 use crate::front_door::FrontDoorState;
+use crate::front_door::request_path::DecodedPath;
 
 /// The object kind the two lists address, for [`ObjectScope::Object`].
 const OBJECT_KIND: &str = "mcp_server";
@@ -135,7 +139,7 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
 
 /// The internal registries' servers, each a global row.
 fn internal_rows(state: &FrontDoorState) -> Vec<ExternalServer> {
-    let Some(runtime) = state.context.extension::<super::runtime::NativeRuntime>() else {
+    let Some(runtime) = state.context.extension::<NativeRuntime>() else {
         return Vec::new();
     };
     let Some(tools) = runtime.tools() else {
@@ -158,11 +162,165 @@ fn internal_rows(state: &FrontDoorState) -> Vec<ExternalServer> {
 
 /// The list answer built from the rows the guard admitted.
 async fn answer(
-    _state: &FrontDoorState,
-    _parts: &Parts,
-    _rows: Vec<Scoped<ExternalServer>>,
+    state: &FrontDoorState,
+    parts: &Parts,
+    rows: Vec<Scoped<ExternalServer>>,
 ) -> Response<Body> {
-    Refusal::not_found().into_response()
+    let path = DecodedPath::decode(parts.uri.path());
+    let query: HashMap<_, _> =
+        form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes()).collect();
+    let global_only = query.get("scope").is_some_and(|scope| scope == "global");
+    if path.as_str() != TOOLS_PATH {
+        let Some(server) = path.as_str().split('/').nth(3) else {
+            return Refusal::not_found().into_response();
+        };
+        let mut selected = select_rows(rows, Some(server), global_only);
+        let Some(tools) = selected.remove(server) else {
+            return rest_shapes::refused(
+                StatusCode::NOT_FOUND,
+                &format!("Server '{server}' not found"),
+            );
+        };
+        return rest_shapes::ok(
+            &json!({"success": true, "tool_count": tools.len(), "tools": tools}),
+        );
+    }
+
+    let include_metrics = match query
+        .get("include_metrics")
+        .map(|flag| parse_metrics_flag(flag))
+    {
+        Some(Ok(flag)) => flag,
+        Some(Err(body)) => return rest_shapes::answer(StatusCode::UNPROCESSABLE_ENTITY, &body),
+        None => false,
+    };
+    let filter = query
+        .get("server_filter")
+        .map(|name| name.as_ref())
+        .filter(|name| !name.is_empty());
+    let mut listed = select_rows(rows, filter, global_only);
+    if include_metrics {
+        let Admission::Admitted(Caller::BrowserConfined(scope)) = admission::of(parts) else {
+            return Refusal::not_found().into_response();
+        };
+        if let Err(error) = enrich_metrics(state, &scope.project_id, &mut listed).await {
+            tracing::warn!(%error, "Could not load confined MCP list metrics");
+            return rest_shapes::internal_error();
+        }
+    }
+    rest_shapes::ok(&json!({"success": true, "tools": listed}))
+}
+
+fn select_rows(
+    rows: Vec<Scoped<ExternalServer>>,
+    server: Option<&str>,
+    global_only: bool,
+) -> BTreeMap<String, Vec<Value>> {
+    let mut selected: BTreeMap<String, ExternalServer> = BTreeMap::new();
+    for row in rows.into_iter().map(Scoped::into_inner) {
+        if (global_only && row.project_id.is_some())
+            || server.is_some_and(|server| row.name != server)
+            || (server.is_none() && !row.enabled)
+        {
+            continue;
+        }
+        match selected.entry(row.name.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(row);
+            }
+            Entry::Occupied(mut entry)
+                if entry.get().project_id.is_none() && row.project_id.is_some() =>
+            {
+                entry.insert(row);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    selected
+        .into_iter()
+        .map(|(name, row)| (name, if row.enabled { row.tools } else { Vec::new() }))
+        .collect()
+}
+
+fn parse_metrics_flag(input: &str) -> Result<bool, Value> {
+    match input.to_ascii_lowercase().as_str() {
+        "1" | "on" | "t" | "true" | "y" | "yes" => Ok(true),
+        "0" | "off" | "f" | "false" | "n" | "no" => Ok(false),
+        _ => Err(json!({"detail": [{
+            "type": "bool_parsing",
+            "loc": ["query", "include_metrics"],
+            "msg": "Input should be a valid boolean, unable to interpret input",
+            "input": input,
+        }]})),
+    }
+}
+
+#[derive(Default)]
+struct ToolMetrics {
+    call_count: i32,
+    success_rate: Option<f64>,
+    avg_latency_ms: Option<f32>,
+}
+
+async fn enrich_metrics(
+    state: &FrontDoorState,
+    project: &str,
+    listed: &mut BTreeMap<String, Vec<Value>>,
+) -> anyhow::Result<()> {
+    let servers: Vec<&str> = listed
+        .iter()
+        .filter(|(_, tools)| !tools.is_empty())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if servers.is_empty() {
+        return Ok(());
+    }
+
+    let mut metrics = HashMap::<String, HashMap<String, ToolMetrics>>::new();
+    let runtime = state.context.extension::<NativeRuntime>();
+    if let Some(pool) = runtime
+        .as_deref()
+        .and_then(|runtime| runtime.metrics_pool.as_deref())
+    {
+        let client = pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT server_name, tool_name, call_count,
+                    CASE WHEN call_count > 0 THEN success_count::double precision / call_count END,
+                    avg_latency_ms
+               FROM tool_metrics
+              WHERE project_id = $1::text::uuid AND server_name = ANY($2)",
+                &[&project, &servers],
+            )
+            .await?;
+        for row in rows {
+            metrics.entry(row.try_get(0)?).or_default().insert(
+                row.try_get(1)?,
+                ToolMetrics {
+                    call_count: row.try_get(2)?,
+                    success_rate: row.try_get(3)?,
+                    avg_latency_ms: row.try_get(4)?,
+                },
+            );
+        }
+    }
+
+    let missing = ToolMetrics::default();
+    for (server, tools) in listed {
+        let server_metrics = metrics.get(server);
+        for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let values = server_metrics
+                .and_then(|metrics| metrics.get(name))
+                .unwrap_or(&missing);
+            tool.insert("call_count".into(), json!(values.call_count));
+            tool.insert("success_rate".into(), json!(values.success_rate));
+            tool.insert("avg_latency_ms".into(), json!(values.avg_latency_ms));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
