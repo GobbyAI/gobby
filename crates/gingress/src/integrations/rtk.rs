@@ -70,7 +70,11 @@ pub fn rtk_candidates(env: &HashMap<OsString, OsString>, home: &Path) -> Vec<Pat
 
 fn expand_candidate(path: &Path) -> Option<Cow<'_, Path>> {
     let mut components = path.components();
-    match components.next() {
+    let mut first = components.next();
+    if first == Some(Component::CurDir) {
+        first = components.next();
+    }
+    match first {
         Some(Component::Normal(name)) if name == "~" => {
             let mut home = process_home()?;
             if !components.as_path().as_os_str().is_empty() {
@@ -121,13 +125,11 @@ fn which_rtk(env: &HashMap<OsString, OsString>) -> Option<PathBuf> {
     let path = env
         .get(OsStr::new("PATH"))
         .filter(|path| !path.is_empty())?;
-    let extensions = env
-        .get(OsStr::new("PATHEXT"))
-        .filter(|extensions| !extensions.is_empty())
-        .map_or(
-            OsStr::new(".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"),
-            OsString::as_os_str,
-        );
+    let extensions = std::env::var_os("PATHEXT").filter(|extensions| !extensions.is_empty());
+    let extensions = extensions
+        .as_deref()
+        .unwrap_or(OsStr::new(".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"));
+
     let extensions: Vec<_> = extensions.encode_wide().collect();
     let names: Vec<_> = extensions
         .split(|ch| *ch == u16::from(b';'))
@@ -142,7 +144,8 @@ fn which_rtk(env: &HashMap<OsString, OsString>) -> Option<PathBuf> {
             name
         })
         .collect();
-    let current = (!env.contains_key(OsStr::new("NoDefaultCurrentDirectoryInExePath")))
+    let current = std::env::var_os("NoDefaultCurrentDirectoryInExePath")
+        .is_none()
         .then(|| PathBuf::from("."));
     current
         .into_iter()
@@ -240,7 +243,7 @@ pub fn probe_rtk(runner: &impl ProbeRunner, path: &Path, timeout: Duration) -> R
         return RtkProbe::failed(path, printed, "rewrite contract is unavailable");
     }
 
-    let Ok(absolute_path) = path.canonicalize().or_else(|_| std::path::absolute(&path)) else {
+    let Ok(absolute_path) = resolved_probe_path(&path) else {
         return RtkProbe::failed(path, printed, "executable identity probe failed");
     };
     RtkProbe {
@@ -346,4 +349,44 @@ pub fn resolve_rtk(
         let probe = cache.probe(runner, &expanded, timeout);
         probe.compatible.then_some(probe)
     })
+}
+
+fn resolved_probe_path(path: &Path) -> std::io::Result<PathBuf> {
+    let resolved = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+    #[cfg(windows)]
+    let resolved = ordinary_windows_path(path, resolved);
+    Ok(resolved)
+}
+
+#[cfg(windows)]
+fn ordinary_windows_path(original: &Path, resolved: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Prefix;
+
+    if let Some(Component::Prefix(prefix)) = original.components().next()
+        && prefix.kind().is_verbatim()
+    {
+        return resolved;
+    }
+    let Some(Component::Prefix(prefix)) = resolved.components().next() else {
+        return resolved;
+    };
+    let (strip, replace) = match prefix.kind() {
+        Prefix::VerbatimDisk(_) => (r"\\?\", ""),
+        Prefix::VerbatimUNC(..) => (r"\\?\UNC\", r"\\"),
+        _ => return resolved,
+    };
+    let spelling: Vec<_> = replace
+        .encode_utf16()
+        .chain(resolved.as_os_str().encode_wide().skip(strip.len()))
+        .collect();
+    let ordinary = PathBuf::from(OsString::from_wide(&spelling));
+    if ordinary
+        .canonicalize()
+        .is_ok_and(|checked| checked == resolved)
+    {
+        ordinary
+    } else {
+        resolved
+    }
 }

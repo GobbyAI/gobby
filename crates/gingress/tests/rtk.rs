@@ -147,7 +147,7 @@ fn rtk_explicit_managed_path_precedence_and_dedup() {
     );
     assert_eq!(
         probe.map(|probe| probe.path),
-        Some(managed.canonicalize().unwrap())
+        Some(resolved_fixture_path(&managed))
     );
     assert_eq!(
         *runner.calls.borrow(),
@@ -169,6 +169,13 @@ fn rtk_explicit_managed_path_precedence_and_dedup() {
         std::slice::from_ref(&tilde)
     );
     assert_eq!(rtk_candidates(&env, &home), [tilde, managed]);
+    let dot_tilde = Path::new(".")
+        .join("~")
+        .join(".gobby")
+        .join("bin")
+        .join(EXE_NAME);
+    let env = rtk_env(&dot_tilde, &[]);
+    assert_eq!(rtk_candidates(&env, &process_home), [dot_tilde]);
 
     let fixture_name = fixture.0.file_name().unwrap();
     for tilde in [
@@ -239,7 +246,7 @@ fn rtk_incompatible_or_unconfirmed_candidate_is_skipped() {
         let probe = resolve_rtk(&cache, &runner, &env, &fixture.0, timeout);
         assert_eq!(
             probe.map(|probe| probe.path),
-            Some(managed.canonicalize().unwrap()),
+            Some(resolved_fixture_path(&managed)),
             "{name}"
         );
         assert_eq!(runner.calls.borrow().len(), rejected_calls + 2, "{name}");
@@ -286,7 +293,7 @@ fn rtk_probe_passes_exact_argv_timeout_and_output_bound() {
         ]
     );
     assert!(accepted.compatible);
-    assert_eq!(accepted.path, path.canonicalize().unwrap());
+    assert_eq!(accepted.path, resolved_fixture_path(&path));
     assert_eq!(accepted.error, None);
 
     let runner = ScriptedRunner::new([
@@ -522,23 +529,25 @@ fn rtk_skips_existing_named_tilde_override() {
     const CHILD: &str = "GOBBY_RTK_TILDE_FIXTURE_CHILD";
     let relative = Path::new("~rtk-fixture").join(EXE_NAME);
     if std::env::var_os(CHILD).is_some() {
-        assert!(relative.is_file(), "literal relative override fixture");
-        let home = Path::new("missing-home");
-        let env = rtk_env(&relative, &[]);
-        let runner = ScriptedRunner::default();
-        let result = resolve_rtk(
-            &RtkProbeCache::default(),
-            &runner,
-            &env,
-            home,
-            DEFAULT_PROBE_TIMEOUT,
-        );
-        assert!(result.is_none());
-        assert!(runner.calls.borrow().is_empty());
-        assert_eq!(
-            rtk_candidates(&env, home),
-            [relative, home.join(".gobby").join("bin").join(EXE_NAME)]
-        );
+        for relative in [relative.clone(), Path::new(".").join(relative)] {
+            assert!(relative.is_file(), "literal relative override fixture");
+            let home = Path::new("missing-home");
+            let env = rtk_env(&relative, &[]);
+            let runner = ScriptedRunner::default();
+            let result = resolve_rtk(
+                &RtkProbeCache::default(),
+                &runner,
+                &env,
+                home,
+                DEFAULT_PROBE_TIMEOUT,
+            );
+            assert!(result.is_none());
+            assert!(runner.calls.borrow().is_empty());
+            assert_eq!(
+                rtk_candidates(&env, home),
+                [relative, home.join(".gobby").join("bin").join(EXE_NAME)]
+            );
+        }
         return;
     }
 
@@ -561,6 +570,66 @@ fn rtk_skips_existing_named_tilde_override() {
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "named-tilde fixture child exited {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn resolved_fixture_path(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let resolved = resolved.to_str().expect("fixture path is UTF-8");
+        if let Some(path) = resolved.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{path}"));
+        }
+        if let Some(path) = resolved.strip_prefix(r"\\?\") {
+            return PathBuf::from(path);
+        }
+    }
+    resolved
+}
+
+#[cfg(windows)]
+#[test]
+fn rtk_windows_path_uses_process_pathext_and_cwd_setting() {
+    const CHILD: &str = "GOBBY_RTK_WINDOWS_PATH_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let path_dir = Path::new("path");
+        let env = HashMap::from([(OsString::from("PATH"), path_dir.as_os_str().to_owned())]);
+        let home = Path::new("managed");
+        assert_eq!(
+            rtk_candidates(&env, home),
+            [
+                home.join(".gobby").join("bin").join(EXE_NAME),
+                path_dir.join("rtk.cmd")
+            ]
+        );
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let path_dir = fixture.0.join("path");
+    fs::create_dir(&path_dir).unwrap();
+    executable(&fixture.0.join("rtk.cmd"));
+    executable(&path_dir.join("rtk.cmd"));
+    executable(&path_dir.join(EXE_NAME));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&fixture.0)
+        .env(CHILD, "1")
+        .env("PATHEXT", ".CMD")
+        .env("NoDefaultCurrentDirectoryInExePath", "1")
+        .args([
+            "--exact",
+            "rtk_windows_path_uses_process_pathext_and_cwd_setting",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "Windows PATH fixture child exited {}\n{stdout}\n{}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
