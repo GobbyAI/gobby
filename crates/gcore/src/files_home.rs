@@ -175,6 +175,8 @@ pub enum CaptureStep {
     Stat,
     Unlink,
     Restore,
+    /// `remove_tree_if`, removing the captured tree's descendants.
+    TreeRemove,
 }
 
 /// Why `hold` refused a root.
@@ -519,6 +521,30 @@ impl FilesHome {
             Err(FilesHomeError::Unsupported)
         }
     }
+
+    /// Red stand-in: enumerates the held root itself.
+    #[cfg(test)]
+    pub fn scan_root(&self) -> Result<DirectoryScan, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    /// Red stand-in: the identity of the descendant directory at `rel`, opened no-follow.
+    #[cfg(test)]
+    pub fn dir_identity(&self, rel: &RelPath) -> Result<Identity, FilesHomeError> {
+        let _ = rel;
+        Err(FilesHomeError::Unsupported)
+    }
+
+    /// Red stand-in: removes the directory tree at `rel` only when its root is `expected`.
+    #[cfg(test)]
+    pub fn remove_tree_if(
+        &self,
+        rel: &RelPath,
+        expected: Identity,
+    ) -> Result<Unlinked, FilesHomeError> {
+        let _ = (rel, expected);
+        Err(FilesHomeError::Unsupported)
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -588,6 +614,8 @@ pub mod hook {
         FileSync,
         /// Export publication, the sync of each directory link the walk created.
         CreatedDirectorySync,
+        /// `remove_tree_if`, before each descendant's `unlinkat` in the captured tree.
+        TreeRemove,
     }
 
     /// What the operation does at a point.
@@ -689,3 +717,6 @@ pub mod hook {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod scan_tests;
