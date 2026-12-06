@@ -270,6 +270,47 @@ async fn start_refusal_is_not_respawned() -> Result<()> {
 }
 
 #[tokio::test]
+async fn unmarked_python_boot_is_a_sticky_refusal() -> Result<()> {
+    database_case(async |db| {
+        let home = TempDir::new()?;
+        let script = r#"
+import os
+from pathlib import Path
+
+from gobby import runner
+from gobby.start_refusal import StartRefusal
+from gobby.utils import dev
+
+async def fail_if_runner_starts(**_kwargs):
+    raise StartRefusal("fixture reached the old runner")
+
+with (Path(os.environ["GOBBY_HOME"]) / "starts").open("a") as starts:
+    starts.write("x")
+os.environ.pop("GOBBY_WORKER_MARKER", None)
+dev.worktree_daemon_refusal = lambda: None
+runner.run_gobby = fail_if_runner_starts
+runner.main()
+"#;
+        let mut supervisor = db.supervisor(home.path(), script).await?;
+        let (_shutdown, rx) = watch::channel(false);
+        assert_eq!(
+            timeout(Duration::from_secs(10), supervisor.run(rx.clone())).await??,
+            SupervisorExit::Refused
+        );
+        assert_eq!(
+            *supervisor.subscribe().borrow(),
+            BackendStatus::Refused {
+                reason: "The Python runner has been retired. Start Gobby through gdaemon.".into(),
+            }
+        );
+        assert_eq!(supervisor.run(rx).await?, SupervisorExit::Refused);
+        assert_eq!(fs::read_to_string(home.path().join("starts"))?, "x");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn refused_daemon_releases_lease_to_standby() -> Result<()> {
     database_case(async |db| {
         let home = TempDir::new()?;
