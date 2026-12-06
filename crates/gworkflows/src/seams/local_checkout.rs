@@ -17,8 +17,31 @@ pub(super) use prefix::PrefixRead;
 #[derive(Default)]
 pub struct LocalCheckout {
     prefix_reads: PrefixReads,
+    #[cfg(any(test, feature = "test-support"))]
+    prefix_reader: Option<(Duration, PrefixReader)>,
     #[cfg(test)]
     proofs: Option<TestProofs>,
+}
+
+/// A stand-in for the hub's prefix read body: `(word, base, limit)`.
+#[cfg(any(test, feature = "test-support"))]
+type PrefixReader =
+    std::sync::Arc<dyn Fn(&str, Option<&Path>, usize) -> PrefixRead + Send + Sync + 'static>;
+
+#[cfg(any(test, feature = "test-support"))]
+impl LocalCheckout {
+    /// A checkout whose prefix reads run `read` in place of the disk read, under the real
+    /// worker admission, parking and the given deadline, so a test can stage a timed-out
+    /// or parked read deterministically.
+    pub fn with_prefix_reader(
+        timeout: Duration,
+        read: impl Fn(&str, Option<&Path>, usize) -> Option<(PathBuf, Vec<u8>)> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            prefix_reader: Some((timeout, std::sync::Arc::new(read))),
+            ..Self::default()
+        }
+    }
 }
 
 /// Stand-ins for the checked patch read and the UV proof until their pairs land.
@@ -47,6 +70,11 @@ impl LocalCheckout {
     pub(super) fn read_prefix(&self, word: &str, base: Option<&Path>, limit: usize) -> PrefixRead {
         let word = word.to_owned();
         let base = base.map(Path::to_path_buf);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((timeout, read)) = &self.prefix_reader {
+            let read = std::sync::Arc::clone(read);
+            return self.read_prefix_with(*timeout, move || read(&word, base.as_deref(), limit));
+        }
         self.read_prefix_with(PREFIX_READ_TIMEOUT, move || {
             read_prefix_now(&word, base.as_deref(), limit)
         })

@@ -26,7 +26,12 @@ time = "0.3"
 # `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`.
 nix = { version = "0.29", default-features = false, features = ["user"] }
 
+[features]
+# Test-only seams for integration tests: never enabled by a production build.
+test-support = []
+
 [dev-dependencies]
+gobby-workflows = { path = ".", features = ["test-support"] }
 serde = "1"
 gobby-assets = { path = "../gassets" }
 gobby-templates = { path = "../gtpl" }

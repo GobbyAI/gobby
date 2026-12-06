@@ -2924,6 +2924,7 @@ dependencies = [
  "gobby-core",
  "gobby-templates",
  "gobby-test-support",
+ "gobby-workflows",
  "nix 0.29.0",
  "regex",
  "serde",
