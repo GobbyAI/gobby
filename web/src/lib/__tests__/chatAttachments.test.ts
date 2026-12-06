@@ -84,7 +84,7 @@ describe("uploadChatAttachment", () => {
     await expect(upload.promise).rejects.toThrow(
       "Attachment exceeds 4 B limit",
     );
-    expect(fetch).toHaveBeenCalledWith("/api/chat/attachments/limits", {
+    expect(fetch).toHaveBeenCalledWith("/api/hub/chat/attachments/limits", {
       credentials: "include",
       signal: expect.any(AbortSignal),
     });
@@ -190,12 +190,12 @@ describe("uploadChatAttachment", () => {
       filename: "note.txt",
       mime_type: "text/plain",
       size_bytes: 5,
-      content_url: `${window.location.origin}/api/chat/attachments/att-1/content?download=1`,
+      content_url: `${window.location.origin}/api/hub/chat/attachments/att-1/content?download=1`,
     });
     xhr.onload?.();
 
     await expect(upload.promise).resolves.toMatchObject({
-      content_url: "/api/chat/attachments/att-1/content?download=1",
+      content_url: "/api/hub/chat/attachments/att-1/content?download=1",
     });
   });
 
@@ -261,7 +261,7 @@ describe("deleteChatAttachment", () => {
     );
 
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/chat/attachments/id%2Fwith%20slash",
+      "/api/hub/chat/attachments/id%2Fwith%20slash",
       {
         method: "DELETE",
         credentials: "include",

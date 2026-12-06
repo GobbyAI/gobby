@@ -1,0 +1,290 @@
+//! Attachment requests a remote-mode daemon sends to the files owner, its hub.
+//!
+//! The owner holds the bytes and the rows, so nothing here reads or writes a local file. The
+//! caller's own credential travels with the request, and the owner admits or refuses on it.
+
+use axum::body::{Body, to_bytes};
+use axum::http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value, json};
+
+/// Marks a request one daemon already relayed to the files owner.
+pub const HOP_HEADER: &str = "x-gobby-files-proxy-hop";
+
+/// Sends one request to the files owner. Both bodies stream, and the answer keeps the owner's
+/// status and headers. An owner that cannot be reached is an error response.
+pub trait FilesOwner: Send + Sync {
+    fn forward(&self, request: Request<Body>) -> BoxFut<'_, Response<Body>>;
+}
+
+/// An attachment route the files owner answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentRoute {
+    Upload,
+    Content,
+    Delete,
+}
+
+impl AttachmentRoute {
+    /// The route `method` and the decoded `path` name.
+    pub fn of(method: &Method, path: &str) -> Option<Self> {
+        let rest: Vec<&str> = path
+            .strip_prefix("/api/chat/attachments")?
+            .split('/')
+            .collect();
+        match (method, rest.as_slice()) {
+            (&Method::POST, [""]) => Some(Self::Upload),
+            (&Method::GET, ["", id, "content"]) if !id.is_empty() => Some(Self::Content),
+            (&Method::DELETE, ["", id]) if !id.is_empty() => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+/// Relays one attachment request. A request that was already relayed is refused before its
+/// body is read. A successful upload or delete must answer a JSON object.
+pub async fn relay(
+    owner: &dyn FilesOwner,
+    route: AttachmentRoute,
+    mut request: Request<Body>,
+) -> Response<Body> {
+    if was_relayed(request.headers()) {
+        return detail(
+            StatusCode::CONFLICT,
+            json!({"error": "hop_refused", "message": "repeated files proxy hop"}),
+        );
+    }
+    mark_relayed(request.headers_mut());
+    if route == AttachmentRoute::Content {
+        return owner.forward(request).await;
+    }
+    // The answer is read here, so it must arrive unencoded.
+    request.headers_mut().remove(ACCEPT_ENCODING);
+    let response = owner.forward(request).await;
+    if response.status().is_success() {
+        require_object(response).await
+    } else {
+        response
+    }
+}
+
+/// A blank marker does not count.
+fn was_relayed(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(HOP_HEADER)
+        .iter()
+        .any(|value| !value.as_bytes().trim_ascii().is_empty())
+}
+
+/// Sets the marker. A `Connection` token naming it is dropped, or the hop-by-hop strip would
+/// delete the marker and the next daemon could relay the request again.
+fn mark_relayed(headers: &mut HeaderMap) {
+    let kept: Vec<&str> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case(HOP_HEADER))
+        .collect();
+    let kept = HeaderValue::try_from(kept.join(", ")).ok();
+    headers.remove(CONNECTION);
+    if let Some(kept) = kept.filter(|value| !value.is_empty()) {
+        headers.insert(CONNECTION, kept);
+    }
+    headers.insert(HOP_HEADER, HeaderValue::from_static("1"));
+}
+
+/// Passes the owner's answer through unchanged when it is a JSON object.
+async fn require_object(response: Response<Body>) -> Response<Body> {
+    let (parts, body) = response.into_parts();
+    let is_json = parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("application/json"));
+    if is_json {
+        match to_bytes(body, usize::MAX).await {
+            Ok(bytes) if serde_json::from_slice::<Map<String, Value>>(&bytes).is_ok() => {
+                return Response::from_parts(parts, Body::from(bytes));
+            }
+            Ok(_) => {}
+            Err(error) => log::warn!("files owner answer could not be read: {error}"),
+        }
+    }
+    detail(
+        StatusCode::BAD_GATEWAY,
+        json!("hub returned a non-object JSON body"),
+    )
+}
+
+fn detail(status: StatusCode, detail: Value) -> Response<Body> {
+    let mut response = Response::new(Body::from(json!({ "detail": detail }).to_string()));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Answers every request alike and keeps the headers it was sent.
+    struct Owner {
+        status: StatusCode,
+        content_type: &'static str,
+        body: &'static str,
+        seen: Mutex<Vec<HeaderMap>>,
+    }
+
+    impl Owner {
+        fn answering(status: StatusCode, content_type: &'static str, body: &'static str) -> Self {
+            Self {
+                status,
+                content_type,
+                body,
+                seen: Mutex::default(),
+            }
+        }
+    }
+
+    impl FilesOwner for Owner {
+        fn forward(&self, request: Request<Body>) -> BoxFut<'_, Response<Body>> {
+            self.seen.lock().unwrap().push(request.headers().clone());
+            Box::pin(async move {
+                Response::builder()
+                    .status(self.status)
+                    .header(CONTENT_TYPE, self.content_type)
+                    .body(Body::from(self.body))
+                    .unwrap()
+            })
+        }
+    }
+
+    async fn answer(
+        owner: &Owner,
+        route: AttachmentRoute,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, String) {
+        let mut request = Request::builder();
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = relay(owner, route, request.body(Body::empty()).unwrap()).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    const OBJECT_REQUIRED: &str = r#"{"detail":"hub returned a non-object JSON body"}"#;
+
+    #[test]
+    fn only_the_three_owner_routes_are_relayed() {
+        const ROOT: &str = "/api/chat/attachments";
+        let cases = [
+            (Method::POST, "", Some(AttachmentRoute::Upload)),
+            (Method::GET, "/a/content", Some(AttachmentRoute::Content)),
+            (Method::DELETE, "/a", Some(AttachmentRoute::Delete)),
+            (Method::GET, "", None),
+            (Method::GET, "/limits", None),
+            (Method::GET, "//content", None),
+            (Method::DELETE, "/", None),
+            (Method::DELETE, "/a/b", None),
+            (Method::POST, "-other", None),
+        ];
+        for (method, rest, route) in cases {
+            let path = format!("{ROOT}{rest}");
+            assert_eq!(
+                AttachmentRoute::of(&method, &path),
+                route,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_route_refuses_a_repeated_hop() {
+        for route in [
+            AttachmentRoute::Upload,
+            AttachmentRoute::Content,
+            AttachmentRoute::Delete,
+        ] {
+            let owner = Owner::answering(StatusCode::OK, "application/json", "{}");
+            let (status, _) = answer(&owner, route, &[(HOP_HEADER, " "), (HOP_HEADER, "1")]).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{route:?}");
+            assert!(owner.seen.lock().unwrap().is_empty(), "{route:?}");
+
+            let (status, _) = answer(&owner, route, &[(HOP_HEADER, " ")]).await;
+            assert_eq!(status, StatusCode::OK, "{route:?} with a blank marker");
+            assert_eq!(owner.seen.lock().unwrap()[0][HOP_HEADER], "1");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_header_cannot_remove_the_marker() {
+        let owner = Owner::answering(StatusCode::OK, "application/json", "{}");
+        let headers = [(
+            "connection",
+            "x-caller, X-Gobby-Files-Proxy-Hop, keep-alive",
+        )];
+        answer(&owner, AttachmentRoute::Upload, &headers).await;
+        let seen = owner.seen.lock().unwrap();
+        assert_eq!(seen[0][CONNECTION], "x-caller, keep-alive");
+        assert_eq!(seen[0][HOP_HEADER], "1");
+    }
+
+    #[tokio::test]
+    async fn a_successful_upload_or_delete_must_answer_an_object() {
+        let object = r#"{"b": 1, "a": 2}"#;
+        for route in [AttachmentRoute::Upload, AttachmentRoute::Delete] {
+            for (content_type, body, expected) in [
+                (
+                    "application/json; charset=utf-8",
+                    object,
+                    (StatusCode::OK, object),
+                ),
+                (
+                    "application/json",
+                    "not json",
+                    (StatusCode::BAD_GATEWAY, OBJECT_REQUIRED),
+                ),
+                (
+                    "application/json",
+                    "",
+                    (StatusCode::BAD_GATEWAY, OBJECT_REQUIRED),
+                ),
+                (
+                    "text/plain",
+                    object,
+                    (StatusCode::BAD_GATEWAY, OBJECT_REQUIRED),
+                ),
+            ] {
+                let owner = Owner::answering(StatusCode::OK, content_type, body);
+                let (status, answered) =
+                    answer(&owner, route, &[("accept-encoding", "gzip")]).await;
+                assert_eq!((status, answered.as_str()), expected, "{route:?}");
+                assert!(!owner.seen.lock().unwrap()[0].contains_key(ACCEPT_ENCODING));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_owners_refusal_passes_through() {
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let owner = Owner::answering(status, "text/plain", "refused");
+            assert_eq!(
+                answer(&owner, AttachmentRoute::Upload, &[]).await,
+                (status, "refused".to_owned())
+            );
+        }
+    }
+}

@@ -3,7 +3,24 @@
 //! Each top-level test file is one module of this program, so the crate builds a
 //! single integration test binary.
 
+#[cfg(unix)]
+#[path = "attachment_content_delete.rs"]
+mod attachment_content_delete;
+#[cfg(unix)]
+#[path = "attachment_upload.rs"]
+mod attachment_upload;
+#[cfg(unix)]
+#[path = "checkout_reads.rs"]
+mod checkout_reads;
 #[path = "family.rs"]
 mod family;
+#[cfg(unix)]
+#[path = "files_migration.rs"]
+mod files_migration;
 #[path = "node_admission.rs"]
 mod node_admission;
+#[cfg(unix)]
+#[path = "project_reads.rs"]
+mod project_reads;
+#[path = "user_document.rs"]
+mod user_document;

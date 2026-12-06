@@ -758,8 +758,15 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
 /// takes a class B upgrade. Every other registered route a confined caller reaches is one
 /// Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 2] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 9] = [
     ("health", "GET", "/api/health"),
+    ("projects", "GET", "/api/files/user-md"),
+    ("projects", "GET", "/api/chat/attachments/limits"),
+    ("projects", "GET", "/api/projects"),
+    ("projects", "GET", "/api/files/projects"),
+    ("projects", "GET", "/api/files/tree"),
+    ("projects", "GET", "/api/files/read"),
+    ("projects", "GET", "/api/files/image"),
     ("ws_native", "GET", "/ws"),
 ];
 

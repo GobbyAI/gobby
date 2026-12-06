@@ -41,6 +41,8 @@ pub(crate) fn worker_admission(
 pub struct NodeServices {
     pub bootstrap_path: PathBuf,
     pub relay: HubRelay,
+    /// Whether attachment requests take the Projects family's relay, read once at start.
+    pub serves_attachments: bool,
     pub hook_ledger: crate::nodes::hooks::ledger::Ledger,
     pub agents: Arc<crate::nodes::agents::NodeAgents>,
     /// Command launches read this. Its installation is verified once at startup, so a node
@@ -122,6 +124,9 @@ impl NodeServices {
         let node = Arc::new(Self {
             bootstrap_path: path.to_owned(),
             relay,
+            serves_attachments: crate::front_door::files_owner::serves_attachments(
+                &bootstrap.front_door.routes,
+            ),
             hook_ledger: crate::nodes::hooks::ledger::Ledger::new(home.join("hooks/inbox")),
             agents: Arc::new(crate::nodes::agents::NodeAgents::open(home)?),
             launch: Arc::new(launch),

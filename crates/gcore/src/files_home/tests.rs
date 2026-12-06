@@ -1226,6 +1226,29 @@ fn a_directory_fsync_failure_after_rename_returns_uncertain() {
     assert_eq!(names(&root), vec!["f.txt"], "no staging is left");
 }
 
+/// An Io refusal means nothing was published, so a failed `fstat` of the written file must come
+/// before the rename.
+#[test]
+fn a_failed_stat_of_the_written_file_publishes_nothing() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    fs::write(root.join("f.txt"), OLD_BYTES).expect("seed the predecessor");
+
+    let outcome = FilesHome::hold_hooked(&root, once_at(Point::WrittenStat, eio))
+        .and_then(|home| write_through(&home, "f.txt", NEW_BYTES));
+
+    assert!(
+        matches!(outcome, Err(FilesHomeError::Io(_))),
+        "the failed fstat is reported: {outcome:?}"
+    );
+    assert_eq!(
+        bytes_at(&root.join("f.txt")).as_deref(),
+        Some(OLD_BYTES),
+        "predecessor kept"
+    );
+    assert_eq!(names(&root), vec!["f.txt"], "no staging is left");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Conditional unlink through the capture namespace.
 // ---------------------------------------------------------------------------------------------

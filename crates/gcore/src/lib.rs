@@ -30,6 +30,8 @@ pub mod descriptor_seal;
 pub mod durable_file;
 pub mod files_home;
 pub mod grant;
+#[cfg(unix)]
+pub mod held_directory;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
 pub mod installed_set;
@@ -44,6 +46,7 @@ pub mod machine;
 pub mod markdown;
 pub mod mcp;
 pub mod mermaid;
+pub mod presence;
 pub mod progress;
 pub mod project_metadata;
 pub mod session_credential;
@@ -81,6 +84,8 @@ pub mod postgres;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod project_fence;
 #[cfg(feature = "postgres-pool")]
 pub mod session_variables;
 

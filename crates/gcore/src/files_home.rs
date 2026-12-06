@@ -522,6 +522,8 @@ pub mod hook {
         AfterRename,
         /// `write_stream`, the directory fsync.
         DirectorySync,
+        /// `write_stream`, the `fstat` of the written file.
+        WrittenStat,
         /// `ensure_dir`, after a component's open found no entry and before its `mkdirat`.
         BeforeCreate,
     }

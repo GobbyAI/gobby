@@ -61,6 +61,13 @@ mod admission_signed;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[cfg(unix)]
+mod attachment_config;
+
+#[cfg(unix)]
+#[path = "attachment_owner_relay.rs"]
+mod attachment_owner_relay;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 

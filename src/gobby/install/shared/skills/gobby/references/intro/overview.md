@@ -11,7 +11,7 @@ first-session onboarding. This menu performs no writes and loads no topic.
 The working profile is `<files_home>/USER.md` on the hub owner. It is global,
 not repository content. There is no
 personal-profile MCP tool. The supported profile transport is the owner's
-`GET`/`PUT /api/files/user-md` or its local files-home path.
+`GET`/`PUT /api/hub/user` or its local files-home path.
 
 Use [profile](profile.md) for an actual intro request. Use
 [onboarding](onboarding.md) if location, authentication or fresh-session injection
@@ -21,4 +21,4 @@ the availability of a write route does not authorize unrelated deployment work.
 
 Human starting point: [working profile](../../../../../../../../docs/guides/README.md#working-profile).
 
-_Version: 1.0.0_
+_Version: 1.0.1_

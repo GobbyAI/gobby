@@ -190,6 +190,15 @@ and Droid rows seed an empty store with stale health until a live refresh
 succeeds. The CLI may use this response to populate choices. Capability availability
 still comes from the grant, not from this enumeration route.
 
+## Hub-owned chat attachments
+
+At CP-WAVE3-CUT, chat attachment producers and consumers switch together
+to `/api/hub/chat/attachments`. The web client uses GET `/limits`, POST on the
+collection and DELETE `/{attachment_id}` within that route family. The daemon
+serializes the attachment's `content_url` with the canonical `/{attachment_id}/content`
+path for upload responses and stored conversation playback. The former
+`/api/chat/attachments` routes return 404 after the cut.
+
 ## Per-Request Resolution
 
 Each request resolves capability, provider, and model in this order:

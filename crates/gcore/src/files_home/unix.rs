@@ -464,23 +464,28 @@ impl FilesHome {
         let leaf = parent.leaf.to_string_lossy();
         let temp = sys::temp_name(&leaf)?;
         let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
-        let staged = (|| {
-            stream_into(&mut file, src, limit, cancel)?;
+        let staged = stream_into(&mut file, src, limit, cancel).and_then(|()| {
+            // Before the rename, so that a failed `fstat` publishes nothing.
+            fault!(&self.hooks, WrittenStat)?;
+            let written = sys::identity(&sys::fstat(file.as_fd())?);
             if let Some(before_publish) = before_publish {
-                let identity = sys::identity(&sys::fstat(file.as_fd())?);
-                before_publish(identity)?;
+                before_publish(written)?;
                 if cancel.is_cancelled() {
                     return Err(FilesHomeError::Cancelled);
                 }
             }
-            self.publish(&parent, &temp)
-        })();
-        if let Err(error) = staged {
-            if let Err(cleanup) = sys::unlink_at(directory, &temp, 0) {
-                log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+            self.publish(&parent, &temp)?;
+            Ok(written)
+        });
+        let written = match staged {
+            Ok(written) => written,
+            Err(error) => {
+                if let Err(cleanup) = sys::unlink_at(directory, &temp, 0) {
+                    log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         pause!(&self.hooks, AfterRename);
         let durability = match fault!(&self.hooks, DirectorySync)
             .and_then(|()| sys::sync_directory(&parent.directory))
@@ -491,7 +496,6 @@ impl FilesHome {
                 Durability::Uncertain
             }
         };
-        let written = sys::identity(&sys::fstat(file.as_fd())?);
         let named = sys::stat_at(directory, &parent.leaf).map(|status| sys::identity(&status));
         if named.ok() != Some(written) {
             return Err(FilesHomeError::Replaced);

@@ -1,0 +1,293 @@
+//! The project reads: the two inventories, one project, and its checkout on this machine.
+
+mod read;
+mod repository;
+
+use std::convert::Infallible;
+use std::future::ready;
+
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{Method, Request, Response, StatusCode};
+use gobby_core::admission::{
+    Admission, Caller, LauncherScope, of, query_pairs, scoped_get, scoped_list,
+};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::{PathMatch, RouteClaim};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::attachments::database;
+use crate::services::ProjectServices;
+use crate::user_document::{Refused, admitted, blocking, claim, reply};
+use read::{Times, checkout, payload};
+use repository::{CheckoutMachine, ProjectRow, Selection, machine_owner, projects};
+
+/// The inventory route.
+pub const PATH: &str = "/api/projects";
+/// The file browser's inventory route.
+pub const FILES_PATH: &str = "/api/files/projects";
+
+/// What the paths that address one project start with. A claim cannot match an id in a path,
+/// so [`serve`] passes on every other path below it.
+const BELOW: &str = "/api/projects/";
+
+/// The read rows, answered after the refusal gate and the credential check.
+pub const CLAIMS: &[RouteClaim] = &[
+    claim(Method::GET, PathMatch::Exact(PATH)),
+    claim(Method::GET, PathMatch::RawPrefix(BELOW)),
+    claim(Method::GET, PathMatch::Exact(FILES_PATH)),
+];
+
+/// A read. An id that is not a UUID names no project.
+#[derive(Clone, Copy)]
+enum Route {
+    List,
+    Files,
+    Project(Option<Uuid>),
+    Checkout(Option<Uuid>),
+}
+
+impl Route {
+    fn of(path: &str) -> Option<Self> {
+        match path {
+            PATH => return Some(Self::List),
+            FILES_PATH => return Some(Self::Files),
+            _ => {}
+        }
+        let rest: Vec<&str> = path.strip_prefix(BELOW)?.split('/').collect();
+        match rest.as_slice() {
+            [""] | ["", _] => None,
+            [id] => Some(Self::Project(Uuid::parse_str(id).ok())),
+            [id, "checkouts"] => Some(Self::Checkout(Uuid::parse_str(id).ok())),
+            _ => None,
+        }
+    }
+}
+
+/// Answers the claimed request, or returns one that names no read.
+pub async fn serve(
+    services: Option<&ProjectServices>,
+    request: Request<Body>,
+) -> Result<Request<Body>, Response<Body>> {
+    let Some(route) = Route::of(request.uri().path()) else {
+        return Ok(request);
+    };
+    let (parts, _) = request.into_parts();
+    let services = admitted(services, &parts).map_err(|refusal| refusal.into_response())?;
+    let pool = services.serve_pool().ok_or_else(|| {
+        Refused::detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session manager not available",
+        )
+        .into_response()
+    })?;
+    let body = match route {
+        Route::List => list(services, pool, &parts).await,
+        Route::Files => {
+            let machine = this_machine(services);
+            inventory(pool, &parts, Selection::LiveAndPersonal, machine, Times::Z).await
+        }
+        Route::Project(id) => match one(services, pool, &parts, id).await {
+            Ok(row) => blocking(move || Ok(payload(&row, Times::Z, true)))
+                .await
+                .map_err(Refused::into_response),
+            Err(refused) => Err(refused),
+        },
+        Route::Checkout(id) => one(services, pool, &parts, id)
+            .await
+            .map(|row| json!({ "checkout": checkout(&row) })),
+    }?;
+    Err(reply(StatusCode::OK, &body))
+}
+
+/// This daemon's checkouts, for every project.
+fn this_machine(services: &ProjectServices) -> CheckoutMachine {
+    CheckoutMachine {
+        id: services
+            .hub_machine_id()
+            .and_then(|id| Uuid::parse_str(id).ok()),
+        required: false,
+    }
+}
+
+/// The inventory of the machine the query names, or of this one. Another machine lists only the
+/// projects it has a checkout of.
+async fn list(
+    services: &ProjectServices,
+    pool: &Pool,
+    parts: &Parts,
+) -> Result<Value, Response<Body>> {
+    let requested = query_pairs(parts.uri.query().unwrap_or_default())
+        .into_iter()
+        .rfind(|(name, _)| name == "machine_id")
+        .map(|(_, value)| value);
+    let local = services.hub_machine_id();
+    require_owned(pool, parts, requested.as_deref(), local).await?;
+    let machine = match requested.as_deref() {
+        Some(other) if Some(other) != local => CheckoutMachine {
+            id: Some(machine_uuid(other).map_err(Refused::into_response)?),
+            required: true,
+        },
+        _ => this_machine(services),
+    };
+    inventory(pool, parts, Selection::Live, machine, Times::Offset).await
+}
+
+/// The selected projects the caller may read. No file is opened for a project the guard dropped,
+/// or for a checkout on another machine, whose path names nothing here.
+async fn inventory(
+    pool: &Pool,
+    parts: &Parts,
+    selection: Selection,
+    machine: CheckoutMachine,
+    times: Times,
+) -> Result<Value, Response<Body>> {
+    let rows = projects(pool, selection, machine)
+        .await
+        .map_err(|error| database(error).into_response())?;
+    let rows = rows.into_iter().map(|row| {
+        let project = Some(row.id.clone());
+        (row, project)
+    });
+    let rows = scoped_list(parts, |_| ready(Ok::<_, Infallible>(rows.collect())))
+        .await
+        .map_err(|refusal| refusal.into_response())?;
+    blocking(move || {
+        Ok(rows
+            .iter()
+            .map(|row| payload(row.get(), times, !machine.required))
+            .collect())
+    })
+    .await
+    .map_err(Refused::into_response)
+}
+
+/// The project `id` names, with its checkout on this machine. A project the caller may not read
+/// answers as a missing one.
+async fn one(
+    services: &ProjectServices,
+    pool: &Pool,
+    parts: &Parts,
+    id: Option<Uuid>,
+) -> Result<ProjectRow, Response<Body>> {
+    let row = match id {
+        Some(id) => projects(pool, Selection::One(id), this_machine(services))
+            .await
+            .map_err(|error| database(error).into_response())?
+            .pop(),
+        None => None,
+    };
+    let found = row.map(|row| {
+        let project = Some(row.id.clone());
+        (row, project)
+    });
+    match scoped_get(parts, || ready(Ok::<_, Infallible>(found))).await {
+        Ok(row) => Ok(row.into_inner()),
+        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => {
+            Err(Refused::detail(StatusCode::NOT_FOUND, "Project not found").into_response())
+        }
+        Err(refusal) => Err(refusal.into_response()),
+    }
+}
+
+/// Refuses a machine the caller's user does not own. No machine, or an empty one, means this
+/// one. A break-glass or internal caller is bound to no user and passes.
+async fn require_owned(
+    pool: &Pool,
+    parts: &Parts,
+    requested: Option<&str>,
+    local: Option<&str>,
+) -> Result<(), Response<Body>> {
+    let Admission::Admitted(caller) = of(parts) else {
+        return Err(machine_refused("machine_not_owned"));
+    };
+    let agent_owner = match caller {
+        // An owner that cannot be looked up is no user, which is refused below.
+        Caller::Agent(claims) => match Uuid::parse_str(&claims.machine_id) {
+            Ok(id) => machine_owner(pool, id).await.ok().flatten(),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let Caller::DaemonOwned {
+        launcher: LauncherScope::Bound { user_id },
+        ..
+    } = Caller::daemon_owned(Some(caller), agent_owner, None)
+    else {
+        return Ok(());
+    };
+    let Some(user_id) = user_id else {
+        return Err(machine_refused("machine_not_owned"));
+    };
+    let machine = requested
+        .filter(|id| !id.is_empty())
+        .or(local)
+        .ok_or_else(|| Refused::Internal("this machine's id is unknown".into()))
+        .and_then(machine_uuid)
+        .map_err(Refused::into_response)?;
+    match machine_owner(pool, machine).await {
+        Ok(Some(owner)) if owner == user_id => Ok(()),
+        Ok(Some(_)) => Err(machine_refused("machine_not_owned")),
+        Ok(None) => Err(machine_refused("machine_not_found")),
+        Err(error) => Err(database(error).into_response()),
+    }
+}
+
+/// Python raises on a machine id that is not a UUID, so it is an internal error here too.
+fn machine_uuid(id: &str) -> Result<Uuid, Refused> {
+    Uuid::parse_str(id).map_err(|_| Refused::Internal("the machine id is not a UUID".into()))
+}
+
+fn machine_refused(code: &str) -> Response<Body> {
+    reply(
+        StatusCode::FORBIDDEN,
+        &json!({"success": false, "error": code, "error_code": code, "stage": "none"}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use gobby_core::admission::BrowserScope as _;
+
+    use super::*;
+    use crate::scope::ProjectsScope;
+
+    #[tokio::test]
+    async fn paths_that_name_no_read_are_passed_on() {
+        for path in [
+            "/api/projects/",
+            "/api/projects//checkouts",
+            "/api/projects/a/",
+            "/api/projects/a/checkouts/b",
+            "/api/projects/a/purge",
+        ] {
+            assert!(
+                CLAIMS
+                    .iter()
+                    .any(|row| row.matches(&Method::GET, path, false)),
+                "{path} is claimed"
+            );
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let passed = serve(None, request).await.expect("it is passed on");
+            assert_eq!(passed.uri().path(), path);
+            // The front door refuses a confined caller a route the scope does not name.
+            assert_eq!(
+                ProjectsScope.object_scope(&Method::GET, path),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    /// Python should answer 500 to both spellings: PostgreSQL refuses the first, and the second
+    /// reads as a node number.
+    #[test]
+    fn unusual_id_spellings_are_read_as_uuids() {
+        let id = Uuid::from_u128(0x1234_5678_9012_3456_7890_1234_5678_9012);
+        let route = Route::of(&format!("{BELOW}{}", id.urn()));
+        assert!(matches!(route, Some(Route::Project(Some(found))) if found == id));
+        assert_eq!(machine_uuid("12345678901234567890123456789012"), Ok(id));
+        assert!(matches!(machine_uuid("12"), Err(Refused::Internal(_))));
+    }
+}

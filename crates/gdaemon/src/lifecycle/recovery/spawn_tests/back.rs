@@ -1,10 +1,30 @@
 //! Observe each healthy-generation hook and its worker notice.
 
 use super::*;
+use crate::front_door::worker_admission::{AdmissionHandle, AdmissionWriter};
 use crate::lifecycle::stop::budget::NOTICE;
 use crate::lifecycle::worker_ops::WorkerOps;
 
 const BACK: &str = "restart_notice";
+
+/// A rig whose driver owns worker admission, as production's does, over `native` steps.
+fn admitted(script: Value, native: Vec<Registration>) -> (Rig, AdmissionHandle) {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let ctx = FamilyContext::unconfigured();
+    let progress = RecoveryProgress::new();
+    let config = fixture_config(home.path(), &script);
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = Arc::new(driver(&ctx, &progress, native, Vec::new()).with_admission(writer));
+    let supervisor = supervisor(home.path(), config, RunnerMode::Rust, driver.clone());
+    let rig = Rig {
+        home,
+        ctx,
+        progress,
+        driver,
+        supervisor,
+    };
+    (rig, admission)
+}
 
 fn backs(home: &Path, spawn: u64) -> Vec<Value> {
     spawn_records(home, spawn, "op")
@@ -37,7 +57,10 @@ async fn back_arrived(home: &Path, spawn: u64) -> bool {
 
 #[tokio::test]
 async fn back_exactly_once_after_healthy_respawn() {
-    let mut rig = Rig::rust(json!({"record_back": true, "exit_on_spawn_marker": true}));
+    let (mut rig, _admission) = admitted(
+        json!({"record_back": true, "exit_on_spawn_marker": true}),
+        Vec::new(),
+    );
     let home = rig.home.path();
     let ops = rig.supervisor.worker_ops();
     let observed = supervise(&mut rig.supervisor, async {
@@ -69,12 +92,17 @@ async fn back_exactly_once_after_healthy_respawn() {
     }
 }
 
+/// A failed drain leaves the barrier incomplete, which seals the generation shut: it never
+/// opens, so it gets no BACK.
 #[tokio::test]
-async fn no_back_after_failed_recovery() {
-    let mut rig = Rig::rust(json!({
-        "record_back": true,
-        "by_spawn": {"1": {(DRAIN): {"op_failed": "probe drain failure"}}}
-    }));
+async fn no_back_for_a_generation_whose_admission_never_opens() {
+    let (mut rig, _admission) = admitted(
+        json!({
+            "record_back": true,
+            "by_spawn": {"1": {(DRAIN): {"op_failed": "probe drain failure"}}}
+        }),
+        Vec::new(),
+    );
     let home = rig.home.path();
     let ops = rig.supervisor.worker_ops();
     let clean_sent = supervise(&mut rig.supervisor, async {
@@ -120,8 +148,10 @@ async fn after_healthy_runs_once_per_healthy_spawn() {
     assert_eq!(family.healthy_calls(), 2);
 }
 
+/// Python's runner sends BACK once its subsystems started, whichever of them failed. A failed
+/// step that cannot open admission leaves an opened generation serving, so it still gets BACK.
 #[tokio::test]
-async fn back_withheld_for_a_generation_with_failed_steps_and_sent_after_a_clean_respawn() {
+async fn back_sent_for_an_open_generation_with_a_failed_non_opening_step() {
     let step = Scripted::new(|call| {
         if call == 0 {
             Err(HookError::Ordinary {
@@ -140,14 +170,13 @@ async fn back_withheld_for_a_generation_with_failed_steps_and_sent_after_a_clean
             step,
         )
         .expect("the synthetic monitor slot is available");
-    let mut rig = Rig::with(
+    let (mut rig, admission) = admitted(
         json!({"record_back": true, "exit_on_spawn_marker": true}),
         registry.freeze(),
-        Vec::new(),
     );
     let home = rig.home.path();
     let ops = rig.supervisor.worker_ops();
-    let clean_sent = supervise(&mut rig.supervisor, async {
+    let sent = supervise(&mut rig.supervisor, async {
         ready(home, &ops, 1).await;
         assert_eq!(
             failed_steps(home, 1),
@@ -157,17 +186,25 @@ async fn back_withheld_for_a_generation_with_failed_steps_and_sent_after_a_clean
             ]))
         );
         assert!(
-            !back_arrived(home, 1).await,
-            "BACK is withheld for the failed generation"
+            matches!(
+                timeout(SPAWN_WAIT, admission.wait_open(1)).await,
+                Ok(Ok(()))
+            ),
+            "the failed step left generation 1 open"
         );
+        let first = back_arrived(home, 1).await;
         crash(home, 1);
         ready(home, &ops, 2).await;
-        back_arrived(home, 2).await
+        (first, back_arrived(home, 2).await)
     })
     .await;
-    assert!(backs(home, 1).is_empty());
+    assert_eq!(
+        sent,
+        (true, true),
+        "the open generation with a failed step and its clean successor each sent BACK"
+    );
+    assert_eq!(backs(home, 1).len(), 1);
     assert_eq!(failed_steps(home, 2), Some(json!([])));
-    assert!(clean_sent, "the clean successor sends BACK");
     assert_eq!(backs(home, 2).len(), 1);
 }
 
