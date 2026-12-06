@@ -8,12 +8,12 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::files_home::{
-    Cancel, FilesHome, FilesHomeError, Identity, Published, RelPath, Unlinked,
+    Admitted, Cancel, FilesHome, FilesHomeError, Published, RelPath, Unlinked,
 };
 
 #[path = "workflow_export/home.rs"]
@@ -95,12 +95,14 @@ pub struct ExportRoot {
     id: u64,
 }
 
-/// A regular file [`ExportRoot::observe`] found: its name and identity, bound to that root.
+/// A regular file [`ExportRoot::observe`] found, bound to that root: its name, and the file
+/// itself, held open until [`ExportRoot::unlink_checked`] consumes the observation, so its
+/// identity cannot be reused by another object meanwhile.
 #[derive(Debug)]
 pub struct ObservedExport {
     root: u64,
     name: ExportName,
-    identity: Identity,
+    file: Admitted<File>,
 }
 
 /// The next [`ExportRoot`] instance id.
@@ -161,10 +163,10 @@ impl ExportRoot {
     /// dangling or not, and any other non-regular entry are refused and left in place.
     pub fn observe(&self, name: &ExportName) -> Result<Option<ObservedExport>, ExportError> {
         let rel = RelPath::new(name.as_str())?;
-        Ok(self.home.observe(&rel)?.map(|identity| ObservedExport {
+        Ok(self.home.observe(&rel)?.map(|file| ObservedExport {
             root: self.id,
             name: name.clone(),
-            identity,
+            file,
         }))
     }
 
@@ -176,7 +178,7 @@ impl ExportRoot {
             return Err(ExportError::ForeignObservation);
         }
         let rel = RelPath::new(observed.name.as_str())?;
-        Ok(self.home.unlink_if(&rel, observed.identity)?)
+        Ok(self.home.unlink_if(&rel, observed.file.identity())?)
     }
 
     fn walk(destination: Destination<'_>) -> Result<Self, ExportError> {

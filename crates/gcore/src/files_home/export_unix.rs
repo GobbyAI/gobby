@@ -20,11 +20,12 @@ use std::io::ErrorKind;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use super::sys::{self, DIRECTORY_FLAGS};
 use super::unix::{
-    Anchor, Held, capture_name, effective_uid, list_parked, open_capture, refuse_component,
+    Anchor, CaptureSource, Held, capture_name, effective_uid, list_parked, open_capture,
+    refuse_component,
 };
 use super::{FilesHomeError, Hooks, RelName, Untrusted};
 
@@ -165,20 +166,31 @@ pub(super) fn hold_export(
         anchors.push(anchor_of(&directory, &walked, euid, Place::Suffix, hooks)?);
     }
     let root_anchor = anchors.pop().ok_or(FilesHomeError::InvalidPath)?;
-    let (capture, parked) = match (&parent, walked.file_name()) {
+    // An existing capture directory is opened now, for its parked names; a missing one is
+    // created only by the first checked unlink.
+    let (capture, capture_source, parked) = match (parent, walked.file_name()) {
         (Some(parent), Some(root)) => {
             let name = capture_name(root.as_bytes())?;
-            let capture = open_capture(parent, &name, root_anchor.identity.dev, euid, hooks);
-            let parked = capture.as_ref().map(list_parked).unwrap_or_default();
-            (capture, parked)
+            let dev = root_anchor.identity.dev;
+            match open_capture(&parent, &name, dev, euid, false, hooks) {
+                Some(opened) => {
+                    let parked = list_parked(&opened);
+                    (OnceLock::from(Some(opened)), None, parked)
+                }
+                None => {
+                    let source = CaptureSource { parent, name, dev };
+                    (OnceLock::new(), Some(source), Vec::new())
+                }
+            }
         }
-        _ => (None, Vec::new()),
+        _ => (OnceLock::new(), None, Vec::new()),
     };
     let held = Held {
         root: directory,
         root_anchor,
         ancestors: anchors,
         capture,
+        capture_source,
         regular_leaf: true,
         created: Mutex::new(created_links),
     };

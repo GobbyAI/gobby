@@ -460,9 +460,10 @@ impl FilesHome {
         }
     }
 
-    /// The identity of the regular file at `rel`, or `None` when nothing holds the name. A
-    /// symlink or other non-regular entry is refused and left in place.
-    pub(crate) fn observe(&self, rel: &RelPath) -> Result<Option<Identity>, FilesHomeError> {
+    /// The regular file at `rel`, opened without following a symlink and held open, or `None`
+    /// when nothing holds the name. A symlink or other non-regular entry is refused and left in
+    /// place.
+    pub(crate) fn observe(&self, rel: &RelPath) -> Result<Option<Admitted<File>>, FilesHomeError> {
         #[cfg(unix)]
         {
             self.observe_unix(rel)

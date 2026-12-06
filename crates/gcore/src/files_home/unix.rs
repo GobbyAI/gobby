@@ -10,7 +10,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use uuid::Uuid;
 
@@ -37,7 +37,12 @@ pub(super) struct Held {
     pub(super) root: OwnedFd,
     pub(super) root_anchor: Anchor,
     pub(super) ancestors: Vec<Anchor>,
-    pub(super) capture: Option<OwnedFd>,
+    /// The capture directory, once opened. An export hold opens an existing one at hold and
+    /// creates a missing one only at its first checked unlink, from `capture_source`.
+    pub(super) capture: OnceLock<Option<OwnedFd>>,
+    /// Where a missing capture directory is created on first use; `None` when the hold
+    /// resolved its capture at hold time.
+    pub(super) capture_source: Option<CaptureSource>,
     /// The export policy: a symlink or non-regular leaf is refused before staging and again
     /// before the rename.
     pub(super) regular_leaf: bool,
@@ -47,6 +52,14 @@ pub(super) struct Held {
 }
 
 /// A descendant's parent directory, reached from the root, and the leaf name below it.
+/// The parent directory, name and root device a capture directory is created with.
+#[derive(Debug)]
+pub(super) struct CaptureSource {
+    pub(super) parent: OwnedFd,
+    pub(super) name: CString,
+    pub(super) dev: u64,
+}
+
 struct Parent {
     directory: OwnedFd,
     names: Vec<CString>,
@@ -184,6 +197,7 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         &capture_name,
         root_anchor.identity.dev,
         euid,
+        true,
         hooks,
     );
     let parked = match &capture {
@@ -194,7 +208,8 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         root,
         root_anchor,
         ancestors,
-        capture,
+        capture: OnceLock::from(capture),
+        capture_source: None,
         regular_leaf: false,
         created: Mutex::new(Vec::new()),
     };
@@ -217,19 +232,23 @@ pub(super) fn open_capture(
     name: &CStr,
     root_dev: u64,
     euid: libc::uid_t,
+    create: bool,
     hooks: &Hooks,
 ) -> Option<OwnedFd> {
     let unusable = |why: &dyn std::fmt::Display| {
         log::warn!("files_home capture directory {name:?} is unusable: {why}");
         None
     };
-    match sys::mkdir_at(parent.as_raw_fd(), name) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return unusable(&error),
+    if create {
+        match sys::mkdir_at(parent.as_raw_fd(), name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return unusable(&error),
+        }
     }
     let capture = match sys::open_at(parent.as_raw_fd(), name, DIRECTORY_FLAGS, 0) {
         Ok(capture) => capture,
+        Err(error) if !create && error.kind() == ErrorKind::NotFound => return None,
         Err(error) => return unusable(&error),
     };
     let status = match sys::fstat(capture.as_fd()) {
@@ -492,7 +511,13 @@ impl FilesHome {
             self.publish(&parent, &temp)
         })();
         if let Err(error) = staged {
-            if let Err(cleanup) = sys::unlink_at(directory, &temp, 0) {
+            if let Err(cleanup) = remove_stage(directory, &temp, &file) {
+                if self.held.regular_leaf {
+                    return Err(FilesHomeError::StageCleanup {
+                        cause: Box::new(error),
+                        cleanup,
+                    });
+                }
                 log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
             }
             return Err(error);
@@ -561,9 +586,47 @@ impl FilesHome {
     }
 
     /// The regular file at `rel` and its identity, or `None` when nothing holds the name.
-    pub(super) fn observe_unix(&self, rel: &RelPath) -> Result<Option<Identity>, FilesHomeError> {
+    pub(super) fn observe_unix(
+        &self,
+        rel: &RelPath,
+    ) -> Result<Option<Admitted<File>>, FilesHomeError> {
         self.revalidate()?;
-        regular_leaf(&self.open_parent(rel)?)
+        let parent = self.open_parent(rel)?;
+        let directory = parent.directory.as_raw_fd();
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let opened = match sys::open_at(directory, &parent.leaf, flags, 0) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(refuse_leaf(directory, &parent.leaf, error)),
+        };
+        let status = sys::fstat(opened.as_fd())?;
+        if sys::kind(&status) != libc::S_IFREG {
+            return Err(FilesHomeError::NotRegular);
+        }
+        Ok(Some(Admitted {
+            inner: File::from(opened),
+            identity: sys::identity(&status),
+            len: u64::try_from(status.st_size).unwrap_or(0),
+        }))
+    }
+
+    /// The capture directory, created from the hold's capture source on first use.
+    fn capture(&self) -> Option<&OwnedFd> {
+        self.held
+            .capture
+            .get_or_init(|| {
+                let source = self.held.capture_source.as_ref()?;
+                let euid = effective_uid();
+                open_capture(
+                    &source.parent,
+                    &source.name,
+                    source.dev,
+                    euid,
+                    true,
+                    &self.hooks,
+                )
+            })
+            .as_ref()
     }
 
     pub(super) fn unlink_if_unix(
@@ -571,12 +634,8 @@ impl FilesHome {
         rel: &RelPath,
         expected: Identity,
     ) -> Result<Unlinked, FilesHomeError> {
-        let capture = self
-            .held
-            .capture
-            .as_ref()
-            .ok_or(FilesHomeError::CaptureUnavailable)?;
         self.revalidate()?;
+        let capture = self.capture().ok_or(FilesHomeError::CaptureUnavailable)?;
         let parent = match self.open_parent(rel) {
             Ok(parent) => parent,
             Err(FilesHomeError::Io(error)) if error.kind() == ErrorKind::NotFound => {
@@ -726,5 +785,17 @@ fn regular_leaf(parent: &Parent) -> Result<Option<Identity>, FilesHomeError> {
         },
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Removes the staging name `temp` only while it still names `file`; a name already gone is
+/// nothing to clean, and another object found there is left in place and refused.
+fn remove_stage(directory: RawFd, temp: &CStr, file: &File) -> io::Result<()> {
+    let staged = sys::identity(&sys::fstat(file.as_fd())?);
+    match sys::stat_at(directory, temp) {
+        Ok(status) if sys::identity(&status) == staged => sys::unlink_at(directory, temp, 0),
+        Ok(_) => Err(io::Error::other("the staging name holds another object")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
