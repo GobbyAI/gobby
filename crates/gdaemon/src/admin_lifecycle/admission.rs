@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt;
 
 use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, COOKIE};
@@ -30,13 +31,26 @@ const MANAGED_IDENTITY_HEADERS: [&str; 5] = [
 const MAX_MANAGED_BODY: usize = 1024 * 1024;
 
 /// The authenticated principal and the reusable credential, if any, for the protected-run read.
-#[derive(Debug, PartialEq, Eq)]
+/// Its `Debug` names the variant and never the credential.
+#[derive(PartialEq, Eq)]
 pub enum Caller {
     ApiKey(HeaderMap),
     BreakGlass(String),
     Cookie(String),
     Signed,
     Managed,
+}
+
+impl fmt::Debug for Caller {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ApiKey(_) => "ApiKey(..)",
+            Self::BreakGlass(_) => "BreakGlass(..)",
+            Self::Cookie(_) => "Cookie(..)",
+            Self::Signed => "Signed",
+            Self::Managed => "Managed",
+        })
+    }
 }
 
 /// Admit an admin row after the front door has authenticated and stamped the request headers.

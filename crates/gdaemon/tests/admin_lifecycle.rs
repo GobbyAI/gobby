@@ -21,6 +21,7 @@ mod admission_fixes;
 mod admitted_identity;
 mod blockers;
 mod marker_oracle;
+mod redaction;
 mod restart;
 pub(crate) mod seat;
 mod shared_principal;
