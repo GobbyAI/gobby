@@ -21,10 +21,13 @@ It records unresolved code collections under `unresolved_code_collections` and s
 and verifies those collections along with registered project and non-code collections.
 The cold volume archive still contains the full Qdrant volume.
 
-`gobby hub-backup restore` restores PostgreSQL and the hub's files. To recover the managed
-store volumes, unpack the corresponding `volumes/*.tar.gz` into empty target volumes with
-the target services stopped. This includes the complete Qdrant volume, with worktree
-collections. For logical Qdrant recovery, upload the snapshots listed in
+Recover PostgreSQL only through `gobby hub-backup restore`, which also restores the hub's files.
+Cold PostgreSQL archives retain source password verifiers. See the
+[disaster recovery guide](../guides/cli-commands.md#hub-backup-disaster-recovery).
+
+To recover the cold Qdrant and FalkorDB volumes, unpack their `volumes/*.tar.gz` archives into
+empty target volumes with the target services stopped. The complete Qdrant volume includes
+worktree collections. For logical Qdrant recovery, upload the snapshots listed in
 `stores.qdrant.details.collections` to the destination collections using Qdrant's snapshot
 recovery endpoint, as the verifier does with disposable collections. For logical FalkorDB
 recovery, stage `falkordb/dump.rdb` as `dump.rdb` in the target data directory before starting
