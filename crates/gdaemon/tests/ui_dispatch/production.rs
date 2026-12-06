@@ -3,12 +3,12 @@ use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{HeaderValue, Method, Request, StatusCode};
 use axum::routing::get;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::break_glass;
 use gobby_core::route_family::RouteFamily;
-use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::startup::StartForm;
 
 use super::fixture::{Answer, Site, door, send};
@@ -80,12 +80,9 @@ async fn native_entry_with_worker_off(path: &str) -> (Answer, usize) {
     let mut request = request(Method::GET, path);
     let credential_home = tempfile::tempdir().expect("fixture credential home");
     let state = if path == OWNED_TABLE_ENTRY {
-        break_glass::ensure_credential(credential_home.path()).expect("create fixture credential");
-        let credential = break_glass::credential(&break_glass::path(credential_home.path()))
-            .expect("read fixture credential");
         request.headers_mut().insert(
             break_glass::HEADER,
-            credential.parse().expect("fixture credential header"),
+            fixture_credential(credential_home.path()),
         );
         state.with_credential_home(credential_home.path().to_owned())
     } else {
@@ -96,13 +93,47 @@ async fn native_entry_with_worker_off(path: &str) -> (Answer, usize) {
     (answer, calls.load(Ordering::SeqCst))
 }
 
+fn fixture_credential(home: &std::path::Path) -> HeaderValue {
+    break_glass::ensure_credential(home).expect("create fixture credential");
+    break_glass::credential(&break_glass::path(home))
+        .expect("read fixture credential")
+        .parse()
+        .expect("fixture credential header")
+}
+
+async fn send_admitted(
+    app: &FrontDoor,
+    method: Method,
+    path: &str,
+    credential: &HeaderValue,
+) -> Answer {
+    let anonymous = send(app, request(method.clone(), path)).await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{method} {path}"
+    );
+    let mut admitted = request(method, path);
+    admitted
+        .headers_mut()
+        .insert(break_glass::HEADER, credential.clone());
+    send(app, admitted).await
+}
+
 #[tokio::test]
 async fn owned_path_worker_on_proxied() {
     let site = production_site();
     let (state, calls) = site.state("production", StartForm::Worker).await;
-    let app = door(state, &[], RouteBackend::Native).await;
+    let home = tempfile::tempdir().expect("fixture credential home");
+    let credential = fixture_credential(home.path());
+    let app = door(
+        state.with_credential_home(home.path().to_owned()),
+        &[],
+        RouteBackend::Native,
+    )
+    .await;
     for path in [NO_ENTRY, "/%61pi/fixture-missing"] {
-        let answer = send(&app, request(Method::GET, path)).await;
+        let answer = send_admitted(&app, Method::GET, path, &credential).await;
         assert_eq!(answer.status, StatusCode::OK, "{path}");
         assert_eq!(answer.body.as_ref(), b"recorded", "{path}");
     }
@@ -113,9 +144,16 @@ async fn owned_path_worker_on_proxied() {
 async fn owned_path_worker_off_get_404() {
     let site = production_site();
     let (state, calls) = site.state("production", StartForm::NoWorker).await;
-    let app = door(state, &[], RouteBackend::Native).await;
+    let home = tempfile::tempdir().expect("fixture credential home");
+    let credential = fixture_credential(home.path());
+    let app = door(
+        state.with_credential_home(home.path().to_owned()),
+        &[],
+        RouteBackend::Native,
+    )
+    .await;
     for path in [NO_ENTRY, "/%61pi/fixture-missing"] {
-        let answer = send(&app, request(Method::GET, path)).await;
+        let answer = send_admitted(&app, Method::GET, path, &credential).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(answer.body.as_ref(), br#"{"detail":"Not Found"}"#, "{path}");
     }
@@ -126,8 +164,15 @@ async fn owned_path_worker_off_get_404() {
 async fn owned_path_worker_off_post_405() {
     let site = production_site();
     let (state, calls) = site.state("production", StartForm::NoWorker).await;
-    let app = door(state, &[], RouteBackend::Native).await;
-    let answer = send(&app, request(Method::POST, NO_ENTRY)).await;
+    let home = tempfile::tempdir().expect("fixture credential home");
+    let credential = fixture_credential(home.path());
+    let app = door(
+        state.with_credential_home(home.path().to_owned()),
+        &[],
+        RouteBackend::Native,
+    )
+    .await;
+    let answer = send_admitted(&app, Method::POST, NO_ENTRY, &credential).await;
     assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(answer.headers["allow"], "GET");
     assert_eq!(answer.body.as_ref(), br#"{"detail":"Method Not Allowed"}"#);
@@ -260,6 +305,30 @@ async fn present_dist_without_assets_serves_the_spa() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn spa_fallback_index_must_resolve_inside_dist() {
+    let site = production_site();
+    let web = site.web();
+    let dist = web.join("dist");
+    fs::write(web.join("outside.html"), "outside fixture").expect("write outside fixture");
+    fs::write(dist.join("inside.txt"), "inside fixture").expect("write inside fixture");
+    fs::remove_file(dist.join("index.html")).expect("replace fixture index");
+    std::os::unix::fs::symlink("../outside.html", dist.join("index.html"))
+        .expect("link fallback index to outside fixture");
+    let (state, calls) = site.state("production", StartForm::Worker).await;
+    let app = door(state, &[], RouteBackend::Native).await;
+
+    let inside = send(&app, request(Method::GET, "/inside.txt")).await;
+    assert_eq!(inside.status, StatusCode::OK);
+    assert_eq!(inside.body.as_ref(), b"inside fixture");
+
+    let fallback = send(&app, request(Method::GET, "/fixture-spa/path")).await;
+    assert_eq!(fallback.status, StatusCode::NOT_FOUND);
+    assert_eq!(fallback.body.as_ref(), br#"{"detail":"Not Found"}"#);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn file_ranges_are_served_by_both_production_mounts() {
     let site = production_site();
@@ -283,6 +352,95 @@ async fn file_ranges_are_served_by_both_production_mounts() {
         assert_eq!(answer.headers["content-length"], "4");
         assert_eq!(answer.body.as_ref(), &INDEX.as_bytes()[1..5]);
     }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn assets_honor_validators_and_spa_files_keep_their_body() {
+    let site = production_site();
+    let assets = site.web().join("dist/assets");
+    fs::create_dir(&assets).expect("create assets mount");
+    fs::write(assets.join("cache.txt"), INDEX).expect("write cache fixture");
+    let (state, calls) = site.state("production", StartForm::Worker).await;
+    let app = door(state, &[], RouteBackend::Native).await;
+
+    let first = send(&app, request(Method::GET, "/assets/cache.txt")).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let spa_path = "/fixture-spa/path";
+    let first_spa = send(&app, request(Method::GET, spa_path)).await;
+    assert_eq!(first_spa.status, StatusCode::OK);
+    for name in ["if-none-match", "if-modified-since"] {
+        let source = if name == "if-none-match" {
+            "etag"
+        } else {
+            "last-modified"
+        };
+        let mut conditional = request(Method::GET, "/assets/cache.txt");
+        conditional
+            .headers_mut()
+            .insert(name, first.headers[source].clone());
+        let cached = send(&app, conditional).await;
+        assert_eq!(cached.status, StatusCode::NOT_MODIFIED, "{name}");
+        assert_eq!(cached.headers["etag"], first.headers["etag"]);
+        assert!(cached.body.is_empty());
+
+        let mut conditional = request(Method::GET, spa_path);
+        conditional
+            .headers_mut()
+            .insert(name, first_spa.headers[source].clone());
+        let spa = send(&app, conditional).await;
+        assert_eq!(spa.status, StatusCode::OK, "{name}");
+        assert_eq!(spa.body.as_ref(), INDEX.as_bytes());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn multiple_asset_ranges_use_multipart_only_when_if_range_matches() {
+    let site = production_site();
+    let assets = site.web().join("dist/assets");
+    fs::create_dir(&assets).expect("create assets mount");
+    fs::write(assets.join("range.txt"), "abcdefgh").expect("write range fixture");
+    let (state, calls) = site.state("production", StartForm::Worker).await;
+    let app = door(state, &[], RouteBackend::Native).await;
+    let path = "/assets/range.txt";
+    let first = send(&app, request(Method::GET, path)).await;
+    assert_eq!(first.status, StatusCode::OK);
+
+    let mut ranged = request(Method::GET, path);
+    ranged
+        .headers_mut()
+        .insert("range", "bytes=0-1,5-6".parse().unwrap());
+    ranged
+        .headers_mut()
+        .insert("if-range", first.headers["etag"].clone());
+    let answer = send(&app, ranged).await;
+    assert_eq!(answer.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        answer.headers["content-length"],
+        answer.body.len().to_string()
+    );
+    let media_type = answer.headers["content-type"]
+        .to_str()
+        .expect("multipart media type");
+    let boundary = media_type
+        .strip_prefix("multipart/byteranges; boundary=")
+        .expect("boundary");
+    let expected = format!(
+        "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 0-1/8\r\n\r\nab\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 5-6/8\r\n\r\nfg\r\n--{boundary}--"
+    );
+    assert_eq!(answer.body.as_ref(), expected.as_bytes());
+
+    let mut ranged = request(Method::GET, path);
+    ranged
+        .headers_mut()
+        .insert("range", "bytes=0-1,5-6".parse().unwrap());
+    ranged
+        .headers_mut()
+        .insert("if-range", "\"stale\"".parse().unwrap());
+    let full = send(&app, ranged).await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert_eq!(full.body.as_ref(), b"abcdefgh");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 

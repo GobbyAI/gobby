@@ -786,7 +786,10 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["auth", "cron", "health", "projects", "ws_native"]);
+    assert_eq!(
+        scoped,
+        ["auth", "cron", "health", "projects", "ui", "ws_native"]
+    );
 }
 
 #[test]
@@ -1376,8 +1379,9 @@ async fn composition_preserves_startup() {
                 "runtime_signed",
                 "startup_progress",
                 "terminal_ws",
+                "runtime",
+                // G3 gives UiFamily the maximum start_rank.
                 "ui",
-                "runtime"
             ],
             "projects sits at its sorted place with a pool"
         );

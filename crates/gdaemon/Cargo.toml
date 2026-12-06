@@ -54,6 +54,8 @@ toml = "1"
 toml_edit = "0.25"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 num-bigint = "0.4"
+md-5 = "0.11"
+mime_guess = "2"
 rand = "0.8"
 sha2 = "0.10"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }

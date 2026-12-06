@@ -2710,6 +2710,8 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "md-5",
+ "mime_guess",
  "nix 0.29.0",
  "num-bigint",
  "postgres",

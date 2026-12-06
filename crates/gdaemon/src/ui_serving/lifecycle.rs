@@ -41,6 +41,10 @@ impl ViteLifecycle {
         Ok(())
     }
 
+    pub(super) fn ui_port(&self) -> Option<u16> {
+        self.endpoint.get().map(|endpoint| endpoint.ui_port)
+    }
+
     pub(super) fn activate(
         &self,
         activation: &Activation<'_>,

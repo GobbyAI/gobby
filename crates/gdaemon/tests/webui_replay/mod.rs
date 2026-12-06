@@ -286,16 +286,15 @@ async fn production_http_recordings() {
     let site = Site::new();
     write_recorded_site(&site.web());
     let empty = Site::new();
-    // The recorder mounts its synthetic API probe without the daemon's admission layer.
-    // Admit that one replay through the real local front door with an isolated credential.
-    let probe_home = tempfile::tempdir().expect("probe credential home");
-    break_glass::ensure_credential(probe_home.path()).expect("create probe credential");
-    let credential = break_glass::credential(&break_glass::path(probe_home.path()))
-        .expect("read probe credential");
+    // The UI-only recorder runs without the daemon's admission layer.
+    let credential_home = tempfile::tempdir().expect("replay credential home");
+    break_glass::ensure_credential(credential_home.path()).expect("create replay credential");
+    let credential = break_glass::credential(&break_glass::path(credential_home.path()))
+        .expect("read replay credential");
     let (state, dials) = site.state("production", StartForm::NoWorker).await;
     let (empty_state, empty_dials) = empty.state("production", StartForm::NoWorker).await;
     let app = door(
-        state.with_credential_home(probe_home.path().to_owned()),
+        state.with_credential_home(credential_home.path().to_owned()),
         &[&RecordedProbe],
         RouteBackend::Native,
     )
@@ -315,16 +314,29 @@ async fn production_http_recordings() {
         } else {
             &app
         };
-        let mut request = Request::builder()
-            .method(Method::from_bytes(case.request.method.as_bytes()).expect("recorded method"))
-            .uri(&case.request.path)
-            .header("host", "testserver")
-            .body(Body::empty())
-            .expect("recorded request");
-        if case.name == "registered_route_wins" {
+        let recorded_request = || {
+            Request::builder()
+                .method(
+                    Method::from_bytes(case.request.method.as_bytes()).expect("recorded method"),
+                )
+                .uri(&case.request.path)
+                .header("host", "testserver")
+                .body(Body::empty())
+                .expect("recorded request")
+        };
+        let protected = matches!(
+            case.name.as_str(),
+            "api_missing_post" | "memory_not_owned" | "owned_api" | "owned_mcp"
+        );
+        if protected {
+            let anonymous = send_over_http(app, &listener, recorded_request()).await;
+            assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{}", case.name);
+        }
+        let mut request = recorded_request();
+        if protected || case.name == "registered_route_wins" {
             request.headers_mut().insert(
                 break_glass::HEADER,
-                credential.parse().expect("probe credential header"),
+                credential.parse().expect("replay credential header"),
             );
         }
         let answer = send_over_http(app, &listener, request).await;
