@@ -116,8 +116,11 @@ pub async fn protection_refusal(
     .await
 }
 
-/// [`protection_refusal`] inside a caller's transaction, so the mutation it guards
-/// commits under the same snapshot of the chain.
+/// [`protection_refusal`] inside a caller's transaction. The walk takes no locks and
+/// each statement reads its own snapshot, so a concurrent claim, relabel or reparent
+/// can change the chain between this check and the guarded mutation's commit. A
+/// caller whose refusal must bind locks the chain first (the D63 order, project lock
+/// first); until then the refusal is advisory.
 pub(crate) async fn refusal_in(
     tx: &Transaction<'_>,
     task_id: &str,
