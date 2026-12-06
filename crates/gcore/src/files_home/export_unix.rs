@@ -123,7 +123,12 @@ pub(super) fn hold_export(
     let euid = effective_uid();
     let mut walked = PathBuf::from("/");
     let mut directory = sys::open_at(libc::AT_FDCWD, c"/", DIRECTORY_FLAGS, 0)?;
-    let mut anchors = vec![anchor_of(&directory, &walked, euid, Place::Above, hooks)?];
+    let root_place = if names.is_empty() {
+        Place::Anchor
+    } else {
+        Place::Above
+    };
+    let mut anchors = vec![anchor_of(&directory, &walked, euid, root_place, hooks)?];
     let last = names.len();
     for (index, name) in names.iter().enumerate() {
         let is_anchor = index + 1 == last;

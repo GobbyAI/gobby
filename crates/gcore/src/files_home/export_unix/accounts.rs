@@ -5,11 +5,9 @@ use std::ffi::{CStr, CString};
 /// The buffer size to start with when `sysconf` gives none.
 const START: usize = 1024;
 
-/// The largest buffer a lookup may grow to.
-const LIMIT: usize = 1 << 20;
-
 /// Runs a reentrant lookup with a growing buffer: `call` returns the error number, and `ERANGE`
-/// retries with twice the buffer. Any other error, or a size past `LIMIT`, finds nothing.
+/// retries with twice the buffer. Any other error, a size that overflows, or an allocation that
+/// fails finds nothing.
 fn with_buffer<T>(
     hint: libc::c_int,
     mut call: impl FnMut(&mut [libc::c_char]) -> Result<Option<T>, libc::c_int>,
@@ -21,10 +19,12 @@ fn with_buffer<T>(
         .filter(|size| *size > 0)
         .unwrap_or(START);
     loop {
-        let mut buffer = vec![0 as libc::c_char; size];
+        let mut buffer: Vec<libc::c_char> = Vec::new();
+        buffer.try_reserve_exact(size).ok()?;
+        buffer.resize(size, 0);
         match call(&mut buffer) {
             Ok(found) => return found,
-            Err(libc::ERANGE) => size = size.checked_mul(2).filter(|size| *size <= LIMIT)?,
+            Err(libc::ERANGE) => size = size.checked_mul(2)?,
             Err(_) => return None,
         }
     }

@@ -63,18 +63,72 @@ fn posix_expand(path: &[u8], inputs: &PosixHomeInputs<'_>) -> Option<Vec<u8>> {
     Some(expanded)
 }
 
-/// pathlib's `expanduser` over POSIX inputs: expand a leading tilde, refusing a result that
-/// still begins with one.
-fn posix_expanduser(path: &[u8], inputs: &PosixHomeInputs<'_>) -> Result<Vec<u8>, ExportError> {
-    if path.first() != Some(&b'~') {
-        return Ok(path.to_vec());
+/// The first component pathlib parses from an unrooted path, as a range: separators and `.`
+/// components before it are skipped. `None` when the path starts with a separator or has no
+/// component.
+fn first_component<T: Copy + PartialEq>(
+    path: &[T],
+    is_sep: impl Fn(T) -> bool,
+    dot: T,
+) -> Option<(usize, usize)> {
+    if path.first().copied().is_some_and(&is_sep) {
+        return None;
     }
-    posix_expand(path, inputs)
-        .filter(|expanded| expanded.first() != Some(&b'~'))
-        .ok_or(ExportError::HomeUnresolved)
+    let mut start = 0;
+    loop {
+        start += path[start..]
+            .iter()
+            .take_while(|unit| is_sep(**unit))
+            .count();
+        if start == path.len() {
+            return None;
+        }
+        let end = path[start..]
+            .iter()
+            .position(|unit| is_sep(*unit))
+            .map_or(path.len(), |at| start + at);
+        if path[start..end] != [dot] {
+            return Some((start, end));
+        }
+        start = end;
+    }
 }
 
-/// `paths.py:103-108` over POSIX inputs.
+/// The components after the first, without their leading separators.
+fn tail<T: Copy>(path: &[T], end: usize, is_sep: impl Fn(T) -> bool) -> &[T] {
+    let rest = &path[end..];
+    &rest[rest.iter().take_while(|unit| is_sep(**unit)).count()..]
+}
+
+/// `home / tail` as pathlib joins parsed POSIX parts.
+fn posix_join(mut home: Vec<u8>, tail: &[u8]) -> Vec<u8> {
+    if !tail.is_empty() {
+        if !home.is_empty() && home.last() != Some(&b'/') {
+            home.push(b'/');
+        }
+        home.extend_from_slice(tail);
+    }
+    home
+}
+
+/// pathlib's `expanduser` over POSIX inputs (CPython 3.14.3 `pathlib/__init__.py`): an unrooted
+/// path whose first component starts with `~` has that component expanded and the rest joined
+/// below it; an expansion that still starts with `~` is refused.
+fn posix_expanduser(path: &[u8], inputs: &PosixHomeInputs<'_>) -> Result<Vec<u8>, ExportError> {
+    let is_sep = |byte: u8| byte == b'/';
+    match first_component(path, is_sep, b'.') {
+        Some((start, end)) if path[start] == b'~' => {
+            let home = posix_expand(&path[start..end], inputs)
+                .filter(|home| home.first() != Some(&b'~'))
+                .ok_or(ExportError::HomeUnresolved)?;
+            Ok(posix_join(home, tail(path, end, is_sep)))
+        }
+        _ => Ok(path.to_vec()),
+    }
+}
+
+/// `paths.py:103-108` over POSIX inputs. The default is `Path.home() / ".gobby"`, and
+/// `Path.home()` refuses only an expansion of `~` that is exactly `~`.
 pub(crate) fn posix_gobby_home(
     configured: Option<&[u8]>,
     inputs: &PosixHomeInputs<'_>,
@@ -84,12 +138,10 @@ pub(crate) fn posix_gobby_home(
             posix_expanduser(value, inputs)
         }
         _ => {
-            let mut home = posix_expanduser(b"~", inputs)?;
-            if home.last() != Some(&b'/') {
-                home.push(b'/');
-            }
-            home.extend_from_slice(b".gobby");
-            Ok(home)
+            let home = posix_expand(b"~", inputs)
+                .filter(|home| home.as_slice() != b"~")
+                .ok_or(ExportError::HomeUnresolved)?;
+            Ok(posix_join(home, b".gobby"))
         }
     }
 }
@@ -103,9 +155,13 @@ fn is_sep(unit: u16) -> bool {
     unit == BACKSLASH || unit == SLASH
 }
 
-/// `ntpath.join(head, tail)` for a relative `tail` without a drive.
+/// `ntpath.join(head, tail)` for a relative `tail` without a drive; an empty `tail` leaves
+/// `head` as it is, as pathlib's join of parsed parts does.
 fn windows_join(head: &[u16], tail: &[u16]) -> Vec<u16> {
     let mut joined = head.to_vec();
+    if tail.is_empty() {
+        return joined;
+    }
     if tail.first().copied().is_some_and(is_sep) || head.is_empty() {
         joined.extend_from_slice(tail);
         return joined;
@@ -152,20 +208,25 @@ fn windows_expand(path: &[u16], inputs: &WindowsHomeInputs<'_>) -> Option<Vec<u1
     Some(home)
 }
 
-/// pathlib's `expanduser` over Windows inputs.
+/// pathlib's `expanduser` over Windows inputs: as on POSIX, for a path with neither a drive
+/// (`X:`) nor a root.
 fn windows_expanduser(
     path: &[u16],
     inputs: &WindowsHomeInputs<'_>,
 ) -> Result<Vec<u16>, ExportError> {
-    if path.first() != Some(&TILDE) {
-        return Ok(path.to_vec());
+    let drive = path.get(1) == Some(&COLON);
+    match first_component(path, is_sep, u16::from(b'.')) {
+        Some((start, end)) if !drive && path[start] == TILDE => {
+            let home = windows_expand(&path[start..end], inputs)
+                .filter(|home| home.first() != Some(&TILDE))
+                .ok_or(ExportError::HomeUnresolved)?;
+            Ok(windows_join(&home, tail(path, end, is_sep)))
+        }
+        _ => Ok(path.to_vec()),
     }
-    windows_expand(path, inputs)
-        .filter(|expanded| expanded.first() != Some(&TILDE))
-        .ok_or(ExportError::HomeUnresolved)
 }
 
-/// `paths.py:103-108` over Windows inputs.
+/// `paths.py:103-108` over Windows inputs; `Path.home()` refuses only an exact `~`.
 pub(crate) fn windows_gobby_home(
     configured: Option<&[u16]>,
     inputs: &WindowsHomeInputs<'_>,
@@ -173,7 +234,9 @@ pub(crate) fn windows_gobby_home(
     match configured {
         Some(value) if !blank(String::from_utf16(value).ok()) => windows_expanduser(value, inputs),
         _ => {
-            let home = windows_expanduser(&[TILDE], inputs)?;
+            let home = windows_expand(&[TILDE], inputs)
+                .filter(|home| home.as_slice() != [TILDE])
+                .ok_or(ExportError::HomeUnresolved)?;
             Ok(windows_join(
                 &home,
                 &".gobby".encode_utf16().collect::<Vec<_>>(),
