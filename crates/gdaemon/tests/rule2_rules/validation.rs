@@ -1,0 +1,515 @@
+//! Rule authoring diagnostics and publication boundaries.
+
+use super::{DETAIL, PROBE, RULES, definition, seed, status, stored};
+use crate::rule2_support::Fixture;
+use anyhow::{Context, Result};
+use axum::http::Method;
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn rule_detail_returns_ordered_dry_run_warnings() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut body = definition("synthetic-group");
+    body["when"] = json!("synthetic_runtime_flag");
+    body["effects"][0]["when"] = json!("synthetic_effect_flag");
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let warnings = json!([
+        {
+            "field": "when",
+            "code": "unresolved",
+            "message": "Invalid expression: Runtime variable 'synthetic_runtime_flag' is unavailable",
+        },
+        {
+            "field": "effects.0.when",
+            "code": "unresolved",
+            "message": "Invalid expression: Runtime variable 'synthetic_effect_flag' is unavailable",
+        },
+    ]);
+    let created = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&created, 201, "warnings-only rule publishes");
+    assert_eq!(created.body["rule"]["warnings"], warnings);
+    let after = stored(&fixture).await?;
+    let revision = before["revision"].as_i64().context("rules revision")? + 1;
+    assert_eq!(after["revision"], revision);
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("rules:{revision}")]
+    );
+    let frames = fixture.frames();
+    let detail = fixture
+        .send(Method::GET, DETAIL, &Value::Null, None)
+        .await?;
+    status(&detail, 200, "read ordered warnings");
+    assert_eq!(detail.body["rule"]["warnings"], warnings);
+    assert_eq!(stored(&fixture).await?, after);
+    assert_eq!(fixture.frames(), frames);
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rule_authored_pattern_accepts_the_configured_cap() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let mut body = definition("synthetic-group");
+    let pattern = "a".repeat(2048);
+    body["effects"][0]["reason"] =
+        json!(format!("{{{{ '{pattern}' | regex_search('{pattern}') }}}}"));
+    let before = stored(&fixture).await?;
+    let created = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&created, 201, "pattern exactly at configured cap");
+    assert_eq!(created.body["rule"]["warnings"], json!([]));
+    let after = stored(&fixture).await?;
+    assert_eq!(
+        after["rules"][0]["definition_json"]["effects"],
+        body["effects"]
+    );
+    let revision = before["revision"].as_i64().context("rules revision")? + 1;
+    assert_eq!(after["revision"], revision);
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("rules:{revision}")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_admission_reports_diagnostics_without_publishing() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let mut malformed = definition("synthetic-group");
+    malformed["when"] = json!("assistant_response_matches_any(['('], regex=True)");
+    malformed["effects"][0]["reason"] = json!(format!(
+        "{{{{ 'a' | regex_search('{}') }}}}",
+        "a".repeat(2049)
+    ));
+    let before = stored(&fixture).await?;
+    let create = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": malformed}),
+            None,
+        )
+        .await?;
+    status(
+        &create,
+        400,
+        "create validates the syntax before the configured cap",
+    );
+    let detail = create.body["detail"]
+        .as_str()
+        .context("create diagnostic")?;
+    assert!(detail.contains("when"), "{detail}");
+    assert!(detail.contains("both regex engines"), "{detail}");
+    assert!(!detail.contains("2048"), "{detail}");
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+
+    seed(
+        &fixture,
+        PROBE,
+        None,
+        false,
+        "synthetic-group",
+        &definition("synthetic-group"),
+    )
+    .await?;
+    let before = stored(&fixture).await?;
+    let update = fixture
+        .send(Method::PUT, DETAIL, &json!({"definition": malformed}), None)
+        .await?;
+    status(
+        &update,
+        400,
+        "update checks the incoming-body cap before dry run",
+    );
+    let detail = update.body["detail"]
+        .as_str()
+        .context("update diagnostic")?;
+    assert_eq!(
+        detail,
+        format!(
+            "Definition '{PROBE}' field 'effects[0].reason': regex length 2049 exceeds configured cap 2048"
+        )
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_direct_pattern_over_cap_refuses_without_publication() -> Result<()> {
+    let mut body = definition("synthetic-group");
+    body["event"] = json!("before_tool");
+    body["effects"][0]["command_pattern"] = json!("a".repeat(2049));
+    expect_over_cap_without_publication(body, "effects[0].command_pattern").await
+}
+
+#[tokio::test]
+async fn authored_regex_list_over_cap_refuses_without_publication() -> Result<()> {
+    let mut body = definition("synthetic-group");
+    body["effects"] = json!([{
+        "type": "set_variable",
+        "variable": "synthetic_pattern",
+        "value": {"regex": ["ok", "a".repeat(2049)]}
+    }]);
+    expect_over_cap_without_publication(body, "effects[0].value.regex[1]").await
+}
+
+#[tokio::test]
+async fn authored_condition_pattern_over_cap_refuses_without_publication() -> Result<()> {
+    let mut body = definition("synthetic-group");
+    body["when"] = json!(format!(
+        "assistant_response_matches_any(['ok', '{}'], regex=True)",
+        "a".repeat(2049)
+    ));
+    expect_over_cap_without_publication(body, "when").await
+}
+
+#[tokio::test]
+async fn authored_jinja_pattern_over_cap_refuses_without_publication() -> Result<()> {
+    let mut body = definition("synthetic-group");
+    body["effects"][0]["reason"] = json!(format!(
+        "{{{{ 'a' | regex_search('{}') }}}}",
+        "a".repeat(2049)
+    ));
+    expect_over_cap_without_publication(body, "effects[0].reason").await
+}
+
+async fn expect_over_cap_without_publication(body: Value, field: &str) -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let export = fixture
+        .home()
+        .join("workflows/rules")
+        .join(format!("{PROBE}.yaml"));
+    let diagnostic = format!(
+        "Definition '{PROBE}' field '{field}': regex length 2049 exceeds configured cap 2048"
+    );
+    let before = stored(&fixture).await?;
+    let create = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&create, 400, field);
+    assert_eq!(create.body["detail"], diagnostic);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    assert!(!export.exists());
+
+    seed(
+        &fixture,
+        PROBE,
+        None,
+        false,
+        "synthetic-group",
+        &definition("synthetic-group"),
+    )
+    .await?;
+    let before = stored(&fixture).await?;
+    let update = fixture
+        .send(Method::PUT, DETAIL, &json!({"definition": body}), None)
+        .await?;
+    status(&update, 400, field);
+    assert_eq!(update.body["detail"], diagnostic);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+    assert!(!export.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
+    for (label, field, source, path, reason) in [
+        (
+            "expression syntax",
+            "/when",
+            "assistant_response_matches_any(, regex=True)",
+            "when",
+            "syntax",
+        ),
+        (
+            "expression tokenization",
+            "/when",
+            "assistant_response_matches_any(",
+            "when",
+            "token",
+        ),
+        (
+            "template syntax",
+            "/effects/0/reason",
+            "{{ 'x' | regex_search( }}",
+            "effects.0.reason",
+            "template",
+        ),
+        (
+            "verbose regex",
+            "/effects/0/reason",
+            "{{ 'x' | regex_search('(?x) x') }}",
+            "effects.0.reason",
+            "verbose",
+        ),
+    ] {
+        let mut candidate = definition("synthetic-group");
+        *candidate
+            .pointer_mut(field)
+            .context("fixture target field")? = json!(source);
+        let reply = fixture
+            .send(
+                Method::POST,
+                RULES,
+                &json!({"name": PROBE, "definition": candidate}),
+                None,
+            )
+            .await?;
+        status(&reply, 400, label);
+        let diagnostic = reply.body["detail"].as_str().context("parser diagnostic")?;
+        assert!(diagnostic.contains(path), "{label}: {diagnostic}");
+        assert!(
+            diagnostic.to_ascii_lowercase().contains(reason),
+            "{label}: {diagnostic}"
+        );
+        assert_eq!(stored(&fixture).await?, before);
+        assert!(revisions.through_fence().await?.is_empty());
+        assert!(fixture.frames().is_empty());
+    }
+
+    let mut opaque = definition("synthetic-group");
+    opaque["event"] = json!("before_tool");
+    opaque["match"] = json!({"synthetic_extension": "assistant_response_matches_any("});
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": opaque}),
+            None,
+        )
+        .await?;
+    status(&reply, 400, "unproved executable source refuses");
+    let diagnostic = reply.body["detail"]
+        .as_str()
+        .context("unproved field diagnostic")?;
+    assert!(
+        diagnostic.contains("match.synthetic_extension"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.to_ascii_lowercase().contains("inert"),
+        "{diagnostic}"
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+
+    let mut closure = definition("synthetic-group");
+    closure["attestation_shape"] = json!({
+        "kinds": ["synthetic-evidence"],
+        "result": "approved",
+        "applies_when": "synthetic_unknown_helper(task)",
+    });
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": closure}),
+            None,
+        )
+        .await?;
+    status(
+        &reply,
+        400,
+        "invalid closure applicability expression refuses",
+    );
+    let diagnostic = reply.body["detail"]
+        .as_str()
+        .context("applicability diagnostic")?;
+    assert!(diagnostic.contains("applies_when"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("synthetic_unknown_helper"),
+        "{diagnostic}"
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+
+    let mut inert = definition("synthetic-group");
+    inert["description"] = json!("{{ 'x' | regex_search( }}");
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": inert}),
+            None,
+        )
+        .await?;
+    status(&reply, 201, "inert metadata");
+    assert_eq!(reply.body["rule"]["warnings"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rule_authored_extraction_depth_accepts_6000_and_refuses_6001() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
+    let mut body = definition("synthetic-group");
+    body["event"] = json!("before_tool");
+    // The comment sends the candidate through source extraction without adding AST depth.
+    body["match"] = json!({
+        "synthetic_extension": format!("{}1 # assistant_response_matches_any", "-".repeat(6001))
+    });
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&reply, 400, "first depth refused");
+    let diagnostic = reply.body["detail"].as_str().context("depth diagnostic")?;
+    assert!(
+        diagnostic.contains("match.synthetic_extension"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.to_ascii_lowercase().contains("depth"),
+        "{diagnostic}"
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+
+    body["match"]["synthetic_extension"] = json!(format!(
+        "{}1 # assistant_response_matches_any",
+        "-".repeat(6000)
+    ));
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&reply, 201, "last depth reaches analysis");
+    assert_eq!(reply.body["rule"]["warnings"], json!([]));
+    let after = stored(&fixture).await?;
+    assert_eq!(after["rules"][0]["definition_json"]["match"], body["match"]);
+    let revision = before["revision"].as_i64().context("initial revision")? + 1;
+    assert_eq!(after["revision"], revision);
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("rules:{revision}")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn authored_resource_failures_refuse_without_publication() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
+    let yaml = fixture
+        .home()
+        .join("workflows/rules")
+        .join(format!("{PROBE}.yaml"));
+    for (field, path, source, reason) in [
+        (
+            "/when",
+            "when",
+            "assistant_response_matches_any(['a'], regex=True)",
+            "resource",
+        ),
+        (
+            "/effects/0/reason",
+            "effects.0.reason",
+            r"{{ 'aa' | regex_search('(a)\\1') }}",
+            "pattern search exceeded the backtracking limit",
+        ),
+    ] {
+        // The isolated harness selects the dependency outcome for this case before admission.
+        let mut body = definition("synthetic-group");
+        *body.pointer_mut(field).context("case field")? = json!(source);
+        let reply = fixture
+            .send(
+                Method::POST,
+                RULES,
+                &json!({"name": PROBE, "definition": body}),
+                None,
+            )
+            .await?;
+        status(&reply, 400, reason);
+        let diagnostic = reply.body["detail"]
+            .as_str()
+            .context("resource diagnostic")?;
+        assert!(diagnostic.contains(path), "{diagnostic}");
+        assert!(
+            diagnostic.to_ascii_lowercase().contains(reason),
+            "{diagnostic}"
+        );
+        assert_eq!(stored(&fixture).await?, before);
+        assert!(revisions.through_fence().await?.is_empty());
+        assert!(fixture.frames().is_empty());
+        assert!(!yaml.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rule_authored_regex_accepts_a_compatible_fallback() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut body = definition("synthetic-group");
+    body["effects"][0]["reason"] = json!(r"{{ 'aa' | regex_search('(a)\\1') }}");
+    let mut revisions = fixture.watch_revisions().await?;
+    let before = stored(&fixture).await?;
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&reply, 201, "compatible fallback publishes");
+    assert_eq!(reply.body["rule"]["warnings"], json!([]));
+    let after = stored(&fixture).await?;
+    assert_eq!(
+        after["rules"][0]["definition_json"]["effects"],
+        body["effects"]
+    );
+    let revision = before["revision"].as_i64().context("initial revision")? + 1;
+    assert_eq!(after["revision"], revision);
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("rules:{revision}")]
+    );
+    Ok(())
+}
