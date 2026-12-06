@@ -308,3 +308,110 @@ async fn a_live_cli_run_matches_or_differs_on_the_rows_its_run_database_holds() 
          difference: {replayed:?}"
     );
 }
+
+const PROBE_FILE: &str = "live-cli-probe.txt";
+
+fn probe_effects(recorded: Value) -> Value {
+    json!([{
+        "channel": "cli_files_write",
+        "match": {"root": "cwd", "glob": PROBE_FILE},
+        "normalizers": {},
+        "recorded": recorded,
+    }])
+}
+
+#[tokio::test]
+async fn live_cli_captures_file_and_row_changes_from_one_child() {
+    let Some(database) = probe_database() else {
+        return;
+    };
+    // Resolve the actual client outside the sealed PATH, where psql is a recorder stub.
+    let psql = std::env::split_paths(&std::env::var_os("PATH").expect("test PATH"))
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("psql"))
+        .find(|path| path.is_file())
+        .expect("psql on test PATH");
+    let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let body = format!(
+        "set -e\nprintf 'fixture' > {PROBE_FILE}\n{} --no-psqlrc --quiet --dbname {} \
+         --command 'INSERT INTO live_probe (id, name) VALUES (2, $$fixture$$)'\n",
+        shell_quote(psql.to_str().expect("UTF-8 psql path")),
+        shell_quote(database.url()),
+    );
+    let case = |row: &str, file: &str| {
+        quiet_case(
+            json!([{
+                "table": "live_probe", "key": ["id"], "columns": ["id", "name"],
+                "normalizers": {}, "order": "set",
+                "recorded": {"added": [{"id": 2, "name": row}], "removed": [], "changed": []},
+            }]),
+            probe_effects(json!([{"change": "created", "path": file}])),
+        )
+    };
+    let fixture = case("fixture", PROBE_FILE);
+    let temp = tempfile::tempdir().expect("probe dir");
+    let mut transports = transports_for(probe(temp.path(), "gobby-live-probe", &body));
+    transports.cli_database_url = Some(database.url().to_owned());
+    let window = open_window();
+    let observed = observe(&fixture, temp.path(), &window, &transports)
+        .await
+        .expect("one sealed child ran");
+    assert_eq!(observed.response["exit"], 0);
+    assert_eq!(
+        observed.db_delta[0]["added"],
+        json!([{"id": 2, "name": "fixture"}])
+    );
+    assert_eq!(
+        observed.side_effects[0],
+        json!([{"change": "created", "path": PROBE_FILE}])
+    );
+    assert!(matches!(
+        classify(&fixture, &no_waivers(), &observed, &window),
+        Ok(Replay::Match)
+    ));
+    for (alternate, expected_pointer) in [
+        (case("ghost", PROBE_FILE), "db_delta"),
+        (case("fixture", "ghost.txt"), "side_effects"),
+    ] {
+        assert!(matches!(
+            classify(&alternate, &no_waivers(), &observed, &window),
+            Ok(Replay::Diff {pointer}) if pointer.contains(expected_pointer)
+        ));
+    }
+}
+
+#[test]
+fn live_file_capture_requires_an_observed_slot() {
+    let case = quiet_case(json!([]), probe_effects(json!([])));
+    let result = super::live::side_effects(&case, &[], &open_window());
+    assert!(
+        matches!(result, Err(DriverError::Shape(ref detail)) if detail.contains("cli_files_write"))
+    );
+}
+
+#[test]
+fn the_existing_live_observer_refuses_every_operator_port() {
+    let temp = tempfile::tempdir().expect("launch marker directory");
+    let binary = probe(temp.path(), "launch-probe", ": > \"${0}.started\"\n");
+    let marker = binary.with_extension("started");
+    let mut transports = transports_for(binary);
+    let case = quiet_case(json!([]), json!([]));
+    let window = open_window();
+    let mut failed = Vec::new();
+    for port in [60887, 60888, 60889] {
+        transports.cli_daemon_url = Some(format!("http://127.0.0.1:{port}"));
+        let result = super::observe_cli(&case, &window, &transports);
+        let refused = matches!(result, Err(DriverError::Shape(ref detail)) if detail.contains("operator daemon"));
+        let started = marker.exists();
+        if started {
+            std::fs::remove_file(&marker).expect("reset launch marker");
+        }
+        if !refused || started {
+            failed.push((port, refused, started));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "operator port refusal failed: {failed:?}"
+    );
+}
