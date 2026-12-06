@@ -14,7 +14,12 @@ pub const BLOCKED_CHILD: &str = "20000000-0000-0000-0000-000000000004";
 pub const BLOCKER: &str = "20000000-0000-0000-0000-000000000005";
 pub const FOREIGN: &str = "20000000-0000-0000-0000-000000000006";
 
+#[allow(dead_code)] // Integration targets compile this module independently.
 pub fn with_database(test: impl AsyncFnOnce(Client) -> Result<()>) -> Result<()> {
+    with_database_url(async move |client, _url| test(client).await)
+}
+
+pub fn with_database_url(test: impl AsyncFnOnce(Client, String) -> Result<()>) -> Result<()> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => {
@@ -42,7 +47,7 @@ pub fn with_database(test: impl AsyncFnOnce(Client) -> Result<()>) -> Result<()>
             let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
             let connection = tokio::spawn(connection);
             seed(&client).await?;
-            let result = test(client).await;
+            let result = test(client, database.url().to_owned()).await;
             connection.await??;
             result
         });
