@@ -246,19 +246,73 @@ async fn ports_extension_missing_in_rust_mode_answers_typed_503() {
     assert_typed_503(state, RESTART_PATH).await;
 }
 
-#[tokio::test]
-async fn signed_restart_without_ports_answers_typed_503() {
-    let target = stub_target().await;
-    let context = context(Path::new(""), RunnerMode::Rust, None);
-    let mut state = state(target, context);
-    state.admission = Some(admission(AdmissionState::Open));
+/// Serves a complete signed restart whose proof is never checked and returns its status,
+/// headers and body.
+async fn closed_answer(state: &FrontDoorState) -> (StatusCode, Vec<(String, String)>, Value) {
     let request = request(RESTART_PATH)
         .header("x-gobby-signed-payload", "payload")
         .header("x-gobby-signed-nonce", "nonce")
         .header("x-gobby-signed-mac", "mac")
         .body(Body::empty())
         .unwrap();
-    assert_request_typed_503(state, request).await;
+    let response = AdminLifecycleFamily
+        .serve_claim(state, peer(), request)
+        .await
+        .expect_err("the claim answers");
+    let status = response.status();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+        .collect();
+    let body =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    (status, headers, body)
+}
+
+/// While a signed request's identity is unresolved, missing ports, a running stop and a
+/// closed worker all give it one generic closed answer, with no managed call and no change to
+/// the stop.
+#[tokio::test]
+async fn a_complete_unverified_signed_claim_gets_one_generic_closed_answer() {
+    let target = stub_target().await;
+    let mut answers = Vec::new();
+
+    let mut no_ports = state(target, context(Path::new(""), RunnerMode::Rust, None));
+    no_ports.admission = Some(admission(AdmissionState::Open));
+    answers.push(closed_answer(&no_ports).await);
+
+    for running_stop in [true, false] {
+        let (stop, mut requests) = StopControl::new();
+        let script = Arc::new(Script::default());
+        let ports = ports(script.clone(), stop.clone());
+        let mut door = state(
+            target,
+            context(Path::new(""), RunnerMode::Rust, Some(ports)),
+        );
+        let _reservation = running_stop.then(|| stop.begin(Instant::now()).unwrap());
+        let readiness = if running_stop {
+            AdmissionState::Open
+        } else {
+            AdmissionState::Pending
+        };
+        door.admission = Some(admission(readiness));
+        answers.push(closed_answer(&door).await);
+        assert!(script.managed_requests.lock().unwrap().is_empty());
+        assert_eq!(stop.in_progress(), running_stop);
+        assert!(requests.try_recv().is_none(), "no stop is committed");
+    }
+
+    let (status, _, body) = &answers[0];
+    assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        *body,
+        json!({"error": "Service unavailable", "code": "service_unavailable"})
+    );
+    assert!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "{answers:?}"
+    );
 }
 
 #[tokio::test]

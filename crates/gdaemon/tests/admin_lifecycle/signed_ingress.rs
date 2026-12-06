@@ -291,11 +291,17 @@ async fn signed_restart_meets_the_shutdown_gate_after_its_shape_check() {
     assert_eq!(ingress.send(first).await.0, StatusCode::OK);
     assert!(ingress.requests.try_recv().is_some());
     assert!(ingress.stop.in_progress());
-    // A well-formed signed set meets the shutdown gate.
+    // A well-formed signed set is still unverified at the shutdown gate, so it gets the
+    // generic closed answer and learns nothing of the running stop.
     let complete = signed(request(RESTART_PATH)).body(Body::empty()).unwrap();
     let (status, body) = ingress.send(complete).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "shutdown_in_progress");
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Service unavailable", "code": "service_unavailable"})
+        )
+    );
     // An incomplete set, or one whose query repeats a restart flag, is refused as signed
     // first: the shape is the signed verifier's own first check.
     for request in [
