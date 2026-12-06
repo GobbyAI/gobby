@@ -395,7 +395,8 @@ fn generation_accessors_apply_profile_defaults() {
 
     let overrides = snapshot(json!({
         "ai.generation.profile_defaults.feature_low": [
-            {"candidate": "CODEX/gpt-fixture", "reasoning_effort": " XHIGH "},
+            {"candidate": "claude/Claude-Haiku-fixture", "reasoning_effort": " XHIGH "},
+            "CODEX/gpt-fixture",
             "claude/haiku",
             "codex/gpt-fixture",
         ],
@@ -406,11 +407,13 @@ fn generation_accessors_apply_profile_defaults() {
     assert_eq!(overrides["feature_mid"], defaults["feature_mid"]);
     assert!(overrides["feature_high"].is_empty());
     let low = &overrides["feature_low"];
-    assert_eq!(low.len(), 2);
-    assert_eq!(low[0].candidate, "codex/gpt-fixture");
+    assert_eq!(low.len(), 3);
+    assert_eq!(low[0].candidate, "claude/haiku");
     assert_eq!(low[0].reasoning_effort.as_deref(), Some("xhigh"));
-    assert_eq!(low[1].candidate, "claude/haiku");
+    assert_eq!(low[1].candidate, "CODEX/gpt-fixture");
     assert_eq!(low[1].reasoning_effort, None);
+    assert_eq!(low[2].candidate, "codex/gpt-fixture");
+    assert_eq!(low[2].reasoning_effort, None);
 }
 
 #[test]
