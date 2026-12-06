@@ -23,6 +23,7 @@ from gobby.storage.hub.read_scope import SESSION_VARIABLES_TABLES, scoped_read
 from gobby.storage.sessions._constants import LIVE_SESSION_STATUS_ORDER
 from gobby.storage.sessions._contested_expiry import PROJECT_SESSION_VARIABLES_SQL
 from gobby.utils.daemon_git import GitFailed, GitOk, GitResult, daemon_git, parse_porcelain_v1_z
+from gobby.utils.uuid_validation import parse_uuid_reference
 from gobby.workflows.commit_guard_conflicts import (
     ForeignPathOwner as ForeignPathOwner,
 )
@@ -609,11 +610,14 @@ def _live_path_owners(
             (key_scope, list(LIVE_SESSION_STATUS_ORDER), machine_id),
         ),
     )
+    # Exclude by UUID value, as the session column compares; an unparsable id excludes nothing.
+    excluded = parse_uuid_reference(exclude_session_id)
+    excluded_id = None if excluded is None else str(excluded)
     variable_manager = SessionVariableManager(db)
     live_sessions: list[tuple[Any, str, dict[str, Any], AbstractSet[str]]] = []
     for row in rows:
         owner_session_id = str(row["session_id"])
-        if owner_session_id == exclude_session_id:
+        if owner_session_id == excluded_id:
             continue
         variables = variable_manager.layer_variable_subset(row, key_scope)
         held: AbstractSet[str] = session_dirty_file_set_for_checkout(variables, checkout_root)
