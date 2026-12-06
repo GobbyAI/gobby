@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import shutil
 import subprocess
 import tarfile
@@ -821,7 +822,7 @@ def test_verify_falkordb_restore_retries_readiness_with_a_fresh_container(
     _install(monkeypatch, fake)
     fake.falkor_ready_on_container = 2 if recover_on_retry else 3
     password = "synthetic-redis-password"
-    monkeypatch.setattr(_verify.secrets, "token_urlsafe", lambda _length: password)
+    monkeypatch.setattr(secrets, "token_urlsafe", lambda _length: password)
     fake.falkor_log_tail = (
         f"FalkorDB still loading {password}\nlast readiness diagnostic\n".encode()
     )

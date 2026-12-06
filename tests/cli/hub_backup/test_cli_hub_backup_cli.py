@@ -23,8 +23,10 @@ from typing import Any, NamedTuple, cast
 from unittest.mock import Mock
 
 import click
+import psycopg
 import pytest
 from click.testing import CliRunner, Result
+from qdrant_client import QdrantClient
 
 from gobby.cli import cli as root_cli
 from gobby.cli import daemon_preflight
@@ -605,7 +607,7 @@ class TestRestore:
             assert connect_timeout > 0
             yield SimpleNamespace(execute=execute_registry_query)
 
-        qdrant = Mock(spec=hub_stores.QdrantClient)
+        qdrant = Mock(spec=QdrantClient)
         qdrant.get_collections.return_value = SimpleNamespace(
             collections=[SimpleNamespace(name=name) for name in (*sorted(retained), overlay)]
         )
@@ -616,7 +618,7 @@ class TestRestore:
         def download(*, destination: Path, **_kwargs: object) -> None:
             destination.write_bytes(b"snapshot")
 
-        monkeypatch.setattr(hub_stores.psycopg, "connect", connect)
+        monkeypatch.setattr(psycopg, "connect", connect)
         monkeypatch.setattr(hub_stores, "QdrantClient", lambda **_kwargs: qdrant)
         monkeypatch.setattr(hub_stores, "_download_qdrant_snapshot", download)
         monkeypatch.setattr(hub_cli, "snapshot_qdrant", hub_stores.snapshot_qdrant)
