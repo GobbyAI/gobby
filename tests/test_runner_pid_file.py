@@ -507,6 +507,241 @@ def _s11_assert_unrelated_presenter(pid_file: Path, paths: tuple[Path, ...]) -> 
         assert holder.returncode == 0, (output, errors)
 
 
+def _s11_assert_maintenance_refused(pid_file: Path, label: str, *, lock_held: bool) -> None:
+    lock_path = _s11_lock_path(pid_file)
+    paths = (pid_file, lock_path, service_nonce_path(pid_file))
+    before = _s11_snapshot(paths)
+    attempt = _s11_peer(pid_file, "maintenance")
+    output, errors = attempt.communicate(timeout=_S11_DEADLINE)
+    assert _s11_snapshot(paths) == before
+    if lock_held:
+        _s11_assert_busy(lock_path)
+    assert attempt.returncode != 0, (output, errors)
+    assert output == b"", "a refused operation reached its effect"
+    assert errors == f"Error: {label}\n".encode()
+
+
+@_S11_UNIX
+@pytest.mark.parametrize("incumbent", ["daemon", "maintenance", "reservation"])
+def test_s11_maintenance_refuses_held_before_effects(tmp_path: Path, incumbent: str) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    if incumbent == "reservation":
+        reserve_service_start(pid_file, backend="launchd")
+        try:
+            _s11_assert_maintenance_refused(pid_file, "unverified", lock_held=False)
+        finally:
+            cancel_service_reservation(pid_file)
+        return
+
+    holder = _s11_peer(pid_file, incumbent)
+    try:
+        _s11_ready(holder)
+        label = "verified_daemon" if incumbent == "daemon" else "unverified"
+        _s11_assert_maintenance_refused(pid_file, label, lock_held=True)
+    finally:
+        output, errors = holder.communicate(timeout=_S11_DEADLINE)
+        assert holder.returncode == 0, (output, errors)
+
+
+@_S11_UNIX
+@pytest.mark.parametrize(
+    "record_kind", ["verified", "mismatched-pid", "unreadable", "transitioning"]
+)
+def test_s11_maintenance_distinguishes_verified_daemon_from_unknown(
+    tmp_path: Path, record_kind: str
+) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    holder = _s11_peer(pid_file)
+    try:
+        _s11_ready(holder)
+        if record_kind == "unreadable":
+            lock_path.write_bytes(b"\xff")
+        elif record_kind != "verified":
+            record = decode_record(lock_path.read_bytes())
+            assert record is not None
+            if record_kind == "transitioning":
+                record["role"] = record["state"] = "transitioning"
+            else:
+                record["pid"] = os.getpid()
+            lock_path.write_bytes(encode_record(record))
+        label = "verified_daemon" if record_kind == "verified" else "unverified"
+        _s11_assert_maintenance_refused(pid_file, label, lock_held=True)
+    finally:
+        output, errors = holder.communicate(timeout=_S11_DEADLINE)
+        assert holder.returncode == 0, (output, errors)
+
+
+@_S11_UNIX
+@pytest.mark.parametrize("effect", ["success", "error", "expired-reservation"])
+def test_s11_maintenance_holds_until_effect_returns(tmp_path: Path, effect: str) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    expected_generation = 1
+    if effect == "expired-reservation":
+        reserve_service_start(pid_file, backend="launchd")
+        reserved = decode_record(lock_path.read_bytes())
+        assert reserved is not None
+        payload = reserved["reservation"]
+        assert isinstance(payload, dict)
+        expected_generation = reserved["generation"] + 1
+        reserved["reservation"] = {**payload, "issued_at": 0.0}
+        lock_path.write_bytes(encode_record(reserved))
+        assert service_nonce_path(pid_file).is_file()
+
+    mode = "maintenance-fail" if effect == "error" else "maintenance"
+    holder = _s11_peer(pid_file, mode)
+    try:
+        _s11_ready(holder)
+        assert not pid_file.exists()
+        assert not service_nonce_path(pid_file).exists()
+        raw = lock_path.read_bytes()
+        acquired = decode_record(raw)
+        assert acquired is not None
+        assert acquired["role"] == acquired["state"] == "maintenance"
+        assert acquired["pid"] == holder.pid
+        assert acquired["generation"] == expected_generation
+        assert acquired["reservation"] is None
+
+        contender = _s11_peer(pid_file, "maintenance")
+        output, errors = contender.communicate(timeout=_S11_DEADLINE)
+        assert contender.returncode != 0, (output, errors)
+        assert output == b""
+        assert lock_path.read_bytes() == raw
+        assert not pid_file.exists()
+        _s11_assert_busy(lock_path)
+    finally:
+        output, errors = holder.communicate(timeout=_S11_DEADLINE)
+    if effect == "error":
+        assert holder.returncode != 0
+        assert (output, errors) == (b"", b"Error: fixture effect failed\n")
+    else:
+        assert holder.returncode == 0, (output, errors)
+
+    replacement = claim_pid_file(pid_file, role="maintenance")
+    assert replacement is not None
+    replacement.release()
+    assert not pid_file.exists()
+
+
+@_S11_UNIX
+@pytest.mark.parametrize("mode", ["daemon", "reserve-service"])
+@pytest.mark.parametrize("prior", ["zombie", "live", "unverified"])
+def test_s11_daemon_and_reservation_admit_zombie_prior_pid(
+    tmp_path: Path, mode: str, prior: str
+) -> None:
+    prior_home = tmp_path / "prior"
+    prior_home.mkdir()
+    prior_pid_file = prior_home / "gobby.pid"
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    original = _s11_peer(prior_pid_file)
+    try:
+        _s11_ready(original)
+        process = psutil.Process(original.pid)
+        if prior == "zombie":
+            assert original.stdin is not None
+            original.stdin.write(b"release\n")
+            original.stdin.flush()
+            assert _s11_line(original) == b"", "original fixture did not exit cleanly"
+            exited = os.waitid(os.P_PID, original.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None
+            assert exited.si_status == 0
+            assert process.status() == psutil.STATUS_ZOMBIE
+        else:
+            assert process.is_running()
+            assert process.status() != psutil.STATUS_ZOMBIE
+
+        pid_file.write_bytes(prior_pid_file.read_bytes())
+        lock_path.touch(mode=0o600)
+        if prior != "unverified":
+            lock_path.write_bytes(_s11_lock_path(prior_pid_file).read_bytes())
+        paths = (pid_file, lock_path, service_nonce_path(pid_file))
+        before = _s11_snapshot(paths)
+        # A zombie must remain unreaped until after the successor tests that PID.
+        attempt = _s11_peer(pid_file, mode)
+        output, errors = attempt.communicate(timeout=_S11_DEADLINE)
+        if prior != "zombie":
+            assert attempt.returncode != 0, (output, errors)
+            assert output == b""
+            assert _s11_snapshot(paths) == before
+        else:
+            assert attempt.returncode == 0, (output, errors)
+            record = decode_record(lock_path.read_bytes())
+            assert record is not None
+            if mode == "reserve-service":
+                assert output == b"reserved\n"
+                assert record["state"] == "reservation"
+                assert probe_daemon_lock(pid_file).state is ProbeState.LIVE_RESERVATION
+                cancel_service_reservation(pid_file)
+            else:
+                assert output.startswith(b"ready ")
+                assert record["state"] == "daemon"
+                assert record["pid"] == attempt.pid
+                assert int(pid_file.read_bytes()) == attempt.pid
+    finally:
+        output, errors = original.communicate(timeout=_S11_DEADLINE)
+        assert original.returncode == 0, (output, errors)
+
+
+def _s11_open_lock_fds(pid: int, lock_path: Path) -> set[int]:
+    target = str(lock_path.resolve())
+    return {entry.fd for entry in psutil.Process(pid).open_files() if entry.path == target}
+
+
+@_S11_UNIX
+@pytest.mark.parametrize(
+    ("role", "relationship", "label"),
+    [
+        ("daemon", "same-path", b"held_by_this_process"),
+        ("maintenance", "same-path", b"held_by_this_process"),
+        ("daemon", "released", b"acquired"),
+        ("maintenance", "other-path", b"acquired"),
+    ],
+)
+def test_s11_maintenance_reuses_only_live_same_path_claim(
+    tmp_path: Path, role: str, relationship: str, label: bytes
+) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    held_path = pid_file
+    if relationship == "other-path":
+        other = tmp_path / "other"
+        other.mkdir()
+        held_path = other / "gobby.pid"
+    held_lock = _s11_lock_path(held_path)
+
+    child = _s11_peer(pid_file, "same-process", str(held_path), role, relationship)
+    try:
+        guard = _s11_line(child).split()
+        assert len(guard) == 4 and guard[:2] == [b"guard", b"ready"]
+        assert int(guard[2]) == child.pid
+        initial_fds = _s11_open_lock_fds(child.pid, held_lock)
+        assert initial_fds == (set() if relationship == "released" else {int(guard[3])})
+        initial_pid = _s11_snapshot((pid_file,))
+        initial_hold = _s11_snapshot((held_path, held_lock))
+        assert child.stdin is not None
+        child.stdin.write(b"admit\n")
+        child.stdin.flush()
+        ready = _s11_ready(child).split()
+        assert ready[3:] == [label]
+        assert _s11_snapshot((pid_file,)) == initial_pid
+        assert _s11_open_lock_fds(child.pid, lock_path) == {int(ready[2])}
+        if relationship != "released":
+            assert _s11_snapshot((held_path, held_lock)) == initial_hold
+            assert _s11_open_lock_fds(child.pid, held_lock) == initial_fds
+            _s11_assert_busy(held_lock)
+        if label == b"acquired":
+            record = decode_record(lock_path.read_bytes())
+            assert record is not None
+            assert record["role"] == "maintenance"
+            assert record["generation"] == (2 if relationship == "released" else 1)
+            _s11_assert_busy(lock_path)
+    finally:
+        output, errors = child.communicate(timeout=_S11_DEADLINE)
+    assert child.returncode == 0, (output, errors)
+
+
 @pytest.mark.parametrize(
     ("error", "expected"),
     [(psutil.NoSuchProcess(12345), False), (psutil.AccessDenied(12345), True)],

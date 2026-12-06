@@ -2,7 +2,7 @@
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use gobby_daemon::lifecycle::pid_file::{
-        Role, claim_from_environment, claim_pid_file, decode_record,
+        Role, claim_from_environment, claim_pid_file, decode_record, reserve_service_start,
     };
     use std::io::{BufRead, Write};
     let mut args = std::env::args_os().skip(1);
@@ -11,14 +11,23 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("PID path required"))?,
     );
     let mode = args.next();
+    let mode = mode.as_deref().and_then(std::ffi::OsStr::to_str);
     if path.as_os_str() == "--wait-pipe" {
         std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
         return Ok(());
     }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("produce")) {
+    if mode == Some("produce") {
         return produce(&path);
     }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("read-record")) {
+    if mode == Some("reserve-service") {
+        reserve_service_start(&path, "launchd")?;
+        println!("reserved");
+        return Ok(());
+    }
+    if mode == Some("same-process") {
+        return same_process(&path, args);
+    }
+    if mode == Some("read-record") {
         let record = decode_record(&std::fs::read(&path)?)
             .ok_or_else(|| anyhow::anyhow!("invalid PID record"))?;
         let pid: u32 = serde_json::from_str(
@@ -33,7 +42,7 @@ fn main() -> anyhow::Result<()> {
         println!("pid {pid} generation {}", generation.get());
         return Ok(());
     }
-    let maintenance = mode.as_deref() == Some(std::ffi::OsStr::new("maintenance"));
+    let maintenance = matches!(mode, Some("maintenance" | "maintenance-fail"));
     let mut claim = if maintenance {
         claim_pid_file(&path, Role::Maintenance)?
     } else {
@@ -45,7 +54,7 @@ fn main() -> anyhow::Result<()> {
         std::process::id(),
         claim.fileno().expect("held claim")
     );
-    let with_descendant = mode.as_deref() == Some(std::ffi::OsStr::new("descendant"));
+    let with_descendant = mode == Some("descendant");
     if with_descendant {
         let reader = args
             .next()
@@ -62,6 +71,7 @@ fn main() -> anyhow::Result<()> {
         // a leaked copy in the still-running descendant.
         std::process::exit(0);
     }
+    anyhow::ensure!(mode != Some("maintenance-fail"), "fixture effect failed");
     claim.release();
     Ok(())
 }
@@ -149,8 +159,101 @@ fn produce(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn same_process(
+    path: &std::path::Path,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> anyhow::Result<()> {
+    use gobby_daemon::lifecycle::pid_file::{Role, claim_pid_file};
+    use std::ffi::OsStr;
+    use std::io::{BufRead, Write};
+
+    let held_path = std::path::PathBuf::from(
+        args.next()
+            .ok_or_else(|| anyhow::anyhow!("held PID path required"))?,
+    );
+    let role = match args.next().as_deref().and_then(OsStr::to_str) {
+        Some("daemon") => Role::Daemon,
+        Some("maintenance") => Role::Maintenance,
+        _ => anyhow::bail!("held role required"),
+    };
+    let released = args.next().as_deref() == Some(OsStr::new("released"));
+    let mut held = claim_pid_file(&held_path, role)?
+        .ok_or_else(|| anyhow::anyhow!("initial claim refused"))?;
+    let fd = held
+        .fileno()
+        .ok_or_else(|| anyhow::anyhow!("initial claim lacks descriptor"))?;
+    if released {
+        held.release();
+    }
+
+    println!("guard ready {} {fd}", std::process::id());
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    let mut stdin = std::io::stdin().lock();
+    if stdin.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+
+    let mut acquired =
+        claim_pid_file(path, Role::Maintenance)?.ok_or_else(|| anyhow::anyhow!("claim refused"))?;
+    println!(
+        "ready {} {}",
+        std::process::id(),
+        acquired
+            .fileno()
+            .ok_or_else(|| anyhow::anyhow!("maintenance claim lacks descriptor"))?
+    );
+    std::io::stdout().flush()?;
+    stdin.read_line(&mut line)?;
+    acquired.release();
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn main() {
     eprintln!("Unix flock required");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    enum Observation {
+        Gone,
+        Exited,
+        Live,
+        Indeterminate,
+    }
+
+    fn windows_blocks_claim(observation: Observation) -> bool {
+        // Model the current policy: only a definitively absent PID admits.
+        !matches!(observation, Observation::Gone)
+    }
+
+    fn windows_boot_identity(native_boot_identity: &str) -> &str {
+        // The current policy has no Windows selector when given a boot identity.
+        native_boot_identity
+    }
+
+    #[test]
+    fn s11_windows_classifies_process_observations() {
+        let observations = [
+            Observation::Gone,
+            Observation::Exited,
+            Observation::Live,
+            Observation::Indeterminate,
+        ];
+        assert_eq!(
+            observations.map(windows_blocks_claim),
+            [false, false, true, true]
+        );
+    }
+
+    #[test]
+    fn s11_windows_boot_identity_is_unknown() {
+        assert_eq!(
+            windows_boot_identity("synthetic-native-boot"),
+            "boot:unknown"
+        );
+    }
 }
