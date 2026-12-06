@@ -8,6 +8,8 @@ import logging
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -383,3 +385,23 @@ async def test_evaluation_timeout_inside_the_deadline_reaches_the_caller(
         )
 
     assert raised.value.execution_duration_seconds is not None
+
+
+@pytest.mark.asyncio
+async def test_exhausted_budget_times_out_before_a_bridged_worker_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The worker has already finished; wrap_future bridges its result onto the loop on
+    # the next callback pass, after the zero budget has been spent.
+    worker: Future[dict[str, Any]] = Future()
+    worker.set_result({"continue": True})
+    monkeypatch.setattr(
+        adapter_execution, "_HOOK_ADAPTER_EXECUTOR", SimpleNamespace(submit=lambda _fn: worker)
+    )
+    payload = _payload("exhausted-budget", "env-exhausted")
+    del payload["_platform_session_id"]
+
+    with pytest.raises(AdapterHookTimeout) as raised:
+        await run_adapter_hook(MagicMock(), payload, MagicMock(), timeout_seconds=0.0)
+
+    assert raised.value.executor_future is worker
