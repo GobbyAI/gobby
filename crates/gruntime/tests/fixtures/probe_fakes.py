@@ -22,6 +22,14 @@ certificate:
 - ``second_index/<subject hash>.1``, the CA with no ``.0`` before it;
 - ``bad_first/<subject hash>.0``, BAD, before ``bad_first/<subject hash>.1``, the CA.
 
+More certificates carry the CA's subject and key, so they verify the server's certificate
+and share its subject hash, but each lacks what strict OpenSSL wants of an issuer:
+``not_ca`` says ``CA:FALSE``, ``no_constraints`` has no basic constraints,
+``constraints_not_critical`` says ``CA:TRUE`` without marking it critical,
+``no_key_usage`` has no key usage and ``no_cert_sign`` a key usage without
+``keyCertSign``. Each is ``<case dir>/<name>.pem`` and
+``<case dir>/<name>/<subject hash>.0``.
+
 They are written before the port.
 
 ``<case dir>/scenario.json`` scripts both. The n-th ``codex`` process takes entry n of
@@ -403,6 +411,35 @@ def _tls_context(case: Path) -> ssl.SSLContext:
     )
     signing = ("-CA", ca, "-CAkey", ca_key, "-set_serial", "2", "-days", "1", "-sha256")
     _openssl("x509", "-req", "-in", request, *signing, "-extfile", extensions, "-out", leaf)
+    # The CA's subject and key under extensions strict OpenSSL refuses in an issuer;
+    # `-extfile` sets them all.
+    ca_request = case / "ca.csr"
+    _openssl("req", "-new", "-key", ca_key, "-subj", "/CN=gobby-probe-ca", "-out", ca_request)
+    critical_ca = "basicConstraints=critical,CA:TRUE\n"
+    cert_sign = "keyUsage=critical,keyCertSign\n"
+    not_issuers = (
+        ("not_ca", "basicConstraints=critical,CA:FALSE\n" + cert_sign),
+        ("no_constraints", cert_sign),
+        ("constraints_not_critical", "basicConstraints=CA:TRUE\n" + cert_sign),
+        ("no_key_usage", critical_ca),
+        ("no_cert_sign", critical_ca + "keyUsage=critical,digitalSignature\n"),
+    )
+    for name, issuer_extensions in not_issuers:
+        (case / f"{name}.ext").write_text(
+            issuer_extensions + "subjectKeyIdentifier=hash\n", encoding="utf-8"
+        )
+        self_signing = ("-signkey", ca_key, "-days", "1", "-sha256")
+        _openssl(
+            "x509",
+            "-req",
+            "-in",
+            ca_request,
+            *self_signing,
+            "-extfile",
+            case / f"{name}.ext",
+            "-out",
+            case / f"{name}.pem",
+        )
     subject_hash = _openssl("x509", "-hash", "-noout", "-in", ca).strip()
     other = f"{int(subject_hash, 16) ^ 0xFFFFFFFF:08x}"
     placed = (
@@ -414,6 +451,7 @@ def _tls_context(case: Path) -> ssl.SSLContext:
         ("second_index", f"{subject_hash}.1", ca),
         ("bad_first", f"{subject_hash}.0", None),
         ("bad_first", f"{subject_hash}.1", ca),
+        *((name, f"{subject_hash}.0", case / f"{name}.pem") for name, _ in not_issuers),
     )
     (case / "empty").mkdir()
     for directory, name, source in placed:

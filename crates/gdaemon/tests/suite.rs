@@ -154,6 +154,10 @@ mod mcp_compare_tools;
 #[path = "mcp_completion.rs"]
 mod mcp_completion;
 
+#[path = "mcp_confined_lists.rs"]
+#[cfg(unix)]
+mod mcp_confined_lists;
+
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
 mod mcp_discovery;

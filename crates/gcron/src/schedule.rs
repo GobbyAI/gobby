@@ -231,3 +231,55 @@ fn adjust_across_dst(now: DateTime<Tz>, instant: DateTime<Utc>) -> Option<DateTi
         Some(instant)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ScheduleSpec, ScheduleType, compute_next_run, valid_cron_expression};
+    use chrono::{DateTime, Utc};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct DayOfWeekCorpus {
+        now: DateTime<Utc>,
+        cases: Vec<DayOfWeekCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct DayOfWeekCase {
+        expression: String,
+        valid: bool,
+        next: Option<DateTime<Utc>>,
+    }
+
+    #[test]
+    fn day_of_week_grammar_matches_croniter() -> anyhow::Result<()> {
+        let corpus: DayOfWeekCorpus = serde_json::from_str(include_str!(
+            "../../../tests/contracts/catalog/catalog_cron/day_of_week.json"
+        ))?;
+        assert!(!corpus.cases.is_empty());
+        let mut mismatches = Vec::new();
+        for case in corpus.cases {
+            let spec = ScheduleSpec {
+                kind: ScheduleType::Cron,
+                expression: Some(&case.expression),
+                interval_seconds: None,
+                run_at: None,
+                timezone: "UTC",
+                enabled: true,
+            };
+            let actual = (
+                valid_cron_expression(&case.expression),
+                compute_next_run(&spec, corpus.now),
+            );
+            let expected = (case.valid, case.next);
+            if actual != expected {
+                mismatches.push(format!(
+                    "{}: {actual:?}, expected {expected:?}",
+                    case.expression
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
+        Ok(())
+    }
+}
