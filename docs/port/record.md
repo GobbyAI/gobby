@@ -7283,6 +7283,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### PROJ-2
 
 <!-- gport:kept found:PROJ-2 -->
+- `crates/gdaemon/src/front_door/routes.rs`: under the no-worker start form, a request on a Proxy row answered 503 even when it presented a credential that admission refuses. An unclaimed path answered the 401 refusal Python's middleware gives before routing. `dispatch` now sends a matched Proxy row through `unclaimed` with `matched`. The worker form still forwards it. The no-worker form refuses a presented bad credential through `presented_refusal`, as an unclaimed path does, and otherwise keeps the forward's 503. CORS preflight is unchanged. Red 5afcf5e7a2 pins three Projects prefixes and a synthetic Proxy family (`http_contracts::proxy_admission::`).
 <!-- gport:end found:PROJ-2 -->
 
 ### AUTH
