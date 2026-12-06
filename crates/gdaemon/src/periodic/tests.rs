@@ -406,6 +406,7 @@ impl NativeStep for ProbeNative {
             NativeOutcome {
                 ok: probe.ok,
                 error: (!probe.ok).then(|| format!("{} failed", probe.step)),
+                next_delay: None,
             }
         })
     }

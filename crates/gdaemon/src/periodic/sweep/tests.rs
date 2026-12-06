@@ -216,6 +216,7 @@ impl NativeStep for Idle {
             NativeOutcome {
                 ok: true,
                 error: None,
+                next_delay: None,
             }
         })
     }

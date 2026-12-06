@@ -109,6 +109,7 @@ pub trait WorkerPort: Send + Sync {
             NativeOutcome {
                 ok: false,
                 error: Some("worker port does not support scoped reclassification".to_owned()),
+                next_delay: None,
             }
         })
     }

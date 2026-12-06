@@ -37,6 +37,7 @@ impl NativeStep for RotationStep {
             NativeOutcome {
                 ok: true,
                 error: None,
+                next_delay: None,
             }
         })
     }

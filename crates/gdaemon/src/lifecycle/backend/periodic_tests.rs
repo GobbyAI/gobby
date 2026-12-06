@@ -205,6 +205,7 @@ impl NativeStep for ProbeNative {
                 NativeOutcome {
                     ok: true,
                     error: None,
+                    next_delay: None,
                 }
             })
         }

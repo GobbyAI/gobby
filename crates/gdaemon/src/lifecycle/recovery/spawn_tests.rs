@@ -1100,6 +1100,7 @@ impl NativeStep for ParksOnStop {
             NativeOutcome {
                 ok: true,
                 error: None,
+                next_delay: None,
             }
         })
     }

@@ -429,3 +429,101 @@ async fn stale_schedule_cannot_displace_the_active_generation() {
     assert_eq!(fresh.starts("incoming").len(), 1);
     assert_eq!(generation, Some(GENERATION + 1));
 }
+
+/// A step that implements only `run` and reports an explicit next delay from its first run.
+struct ReportedDelay {
+    probe: ProbeNative,
+    delay: Duration,
+}
+
+impl NativeStep for ReportedDelay {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        let next_delay = (self.probe.run_count() == 0).then_some(self.delay);
+        let run = self.probe.run(stop);
+        Box::pin(async move {
+            NativeOutcome {
+                next_delay,
+                ..run.await
+            }
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_delay_anchors_at_finish() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let probe = ProbeNative::new("anchored-step", SECOND);
+    let registry = Arc::new(Registry::new(vec![native_group(
+        "anchored",
+        "anchored-step",
+        10 * SECOND,
+    )]));
+    let step = ReportedDelay {
+        probe: probe.clone(),
+        delay: 3 * SECOND,
+    };
+    registry
+        .bind_native("anchored-step", Arc::new(step))
+        .expect("bind the native step");
+    let origin = Instant::now();
+    let handle = driver(&registry);
+    sleep(17 * SECOND).await;
+    handle.drain().await;
+
+    let starts: Vec<_> = probe.began().iter().map(|at| *at - origin).collect();
+    assert_eq!(
+        starts,
+        [Duration::ZERO, 4 * SECOND, 15 * SECOND],
+        "the reported delay counts from the first run's finish; the cadence resumes after"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_native_explicit_delay_keeps_worker_order() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let probe = ProbeNative::new("a2", SECOND);
+    let registry = Arc::new(Registry::new(vec![group(
+        "alpha",
+        vec![python("a1"), native("a2", false)],
+    )]));
+    let step = ReportedDelay {
+        probe: probe.clone(),
+        delay: 3 * SECOND,
+    };
+    registry
+        .bind_native("a2", Arc::new(step))
+        .expect("bind the native step");
+    let worker = FakeWorker::scheduling(&[("alpha", 0, &["python", "native:a2"])]);
+    worker.script(
+        "alpha",
+        0,
+        SegScript {
+            elapsed: 2 * SECOND,
+            next_delay: 7 * SECOND,
+            ..SegScript::default()
+        },
+    );
+    let handle = driver(&registry);
+    let origin = Instant::now();
+    attach(&handle, GENERATION, &worker);
+    sleep(30 * SECOND).await;
+    handle.drain().await;
+
+    let python_starts = offsets(&worker.starts("alpha"), origin);
+    let native_began = probe.began().first().map(|at| *at - origin);
+    let native_ended = probe.ended().first().map(|at| *at - origin);
+    assert!(
+        python_starts
+            .first()
+            .zip(native_began)
+            .is_some_and(|(python, native)| native >= *python + 2 * SECOND),
+        "the native segment runs after the worker segment ends: python {python_starts:?}, \
+         native {native_began:?}"
+    );
+    assert_eq!(
+        python_starts.get(1).copied(),
+        native_ended.map(|ended| ended + 3 * SECOND),
+        "the native segment's delay, the last explicit one, sets the next start: python \
+         {python_starts:?}, native ended {native_ended:?}"
+    );
+}
