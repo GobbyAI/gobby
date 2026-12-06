@@ -113,6 +113,19 @@ async fn history_json_optional_keys() -> Result<()> {
         return Ok(());
     };
     db.client.batch_execute(HISTORY_SQL).await?;
+    db.client
+        .batch_execute(
+            r#"
+            INSERT INTO chat_messages (
+                id, conversation_id, role, seq, tool_calls_json, content_blocks_json, metadata_json
+            ) VALUES
+                (gen_random_uuid(), 'json-falsy', 'user', 1, 'null', 'false', '0'),
+                (gen_random_uuid(), 'json-falsy', 'agent', 2, '""', 'null', 'false'),
+                (gen_random_uuid(), 'json-falsy', 'agent', 3, '0', '""', 'null'),
+                (gen_random_uuid(), 'json-falsy', 'agent', 4, 'false', '0', '""')
+            "#,
+        )
+        .await?;
     let store = FixtureStore::new(&db)?;
     let body = store.history(CONVERSATION, 0, 500).await?;
     let first = &body["messages"][0];
@@ -123,6 +136,17 @@ async fn history_json_optional_keys() -> Result<()> {
             body["messages"][1].get(key).is_some(),
             "present {key} was lost"
         );
+    }
+    let body = store.history("json-falsy", 0, 500).await?;
+    let messages = body["messages"].as_array();
+    assert_eq!(messages.map(Vec::len), Some(4));
+    for message in messages.into_iter().flatten() {
+        for key in ["tool_calls", "content_blocks", "metadata"] {
+            assert!(
+                message.get(key).is_none(),
+                "falsy JSONB scalar must omit {key}"
+            );
+        }
     }
     assert_eq!(
         decode_optional_fields(Some(""), Some(""), Some("")),
@@ -150,21 +174,62 @@ async fn history_json_valid_values_preserve_shape() -> Result<()> {
             INSERT INTO chat_messages (
                 id, conversation_id, role, seq, tool_calls_json, content_blocks_json, metadata_json
             ) VALUES
-                (gen_random_uuid(), 'json-shapes', 'user', 1, 'null', 'false', '[1, null]'),
-                (gen_random_uuid(), 'json-shapes', 'agent', 2, '"text"', '{"nested": []}', '7')
+                (gen_random_uuid(), 'json-shapes', 'user', 1, '[]', '{"nested": []}', '{}'),
+                (gen_random_uuid(), 'json-shapes', 'agent', 2, '"[1]"', '"text"', '"null"'),
+                (gen_random_uuid(), 'json-shapes', 'agent', 3, '"text"', '"true"', '"text"'),
+                (gen_random_uuid(), 'json-shapes', 'agent', 4, '{"nested": []}', '{}', '[]'),
+                (gen_random_uuid(), 'json-shapes', 'agent', 5, '{}', '[]', '{"nested": []}')
             "#,
         )
         .await?;
     let store = FixtureStore::new(&db)?;
     let body = store.history("json-shapes", 0, 500).await?;
     let messages = &body["messages"];
-    assert_eq!(messages.as_array().map(Vec::len), Some(2));
-    assert_eq!(messages[0].get("tool_calls"), Some(&Value::Null));
-    assert_eq!(messages[0]["content_blocks"], false);
-    assert_eq!(messages[0]["metadata"], json!([1, null]));
-    assert_eq!(messages[1]["tool_calls"], "text");
-    assert_eq!(messages[1]["content_blocks"], json!({"nested": []}));
-    assert_eq!(messages[1]["metadata"], 7);
+    assert_eq!(messages.as_array().map(Vec::len), Some(5));
+    assert_eq!(messages[0]["tool_calls"], json!([]));
+    assert_eq!(messages[0]["content_blocks"], json!({"nested": []}));
+    assert_eq!(messages[0]["metadata"], json!({}));
+    assert_eq!(messages[1]["tool_calls"], json!([1]));
+    assert_eq!(messages[1]["content_blocks"], json!([]));
+    assert_eq!(messages[1].get("metadata"), Some(&Value::Null));
+    assert_eq!(messages[2]["tool_calls"], json!([]));
+    assert_eq!(messages[2]["content_blocks"], true);
+    assert_eq!(messages[2]["metadata"], json!({}));
+    assert_eq!(messages[3]["tool_calls"], json!({"nested": []}));
+    assert_eq!(messages[3]["content_blocks"], json!({}));
+    assert_eq!(messages[3]["metadata"], json!([]));
+    assert_eq!(messages[4]["tool_calls"], json!({}));
+    assert_eq!(messages[4]["content_blocks"], json!([]));
+    assert_eq!(messages[4]["metadata"], json!({"nested": []}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_json_nonstring_scalar_falls_back() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client
+        .batch_execute(
+            "
+            INSERT INTO chat_messages (
+                id, conversation_id, role, seq, tool_calls_json, content_blocks_json, metadata_json
+            ) VALUES
+                (gen_random_uuid(), 'json-scalar', 'user', 1, 'true', '7', '-2'),
+                (gen_random_uuid(), 'json-scalar', 'agent', 2, '-2', 'true', '7'),
+                (gen_random_uuid(), 'json-scalar', 'agent', 3, '7', '-2', 'true')
+            ",
+        )
+        .await?;
+    let store = FixtureStore::new(&db)?;
+    let body = store.history("json-scalar", 0, 500).await?;
+    let messages = body["messages"].as_array();
+    assert_eq!(messages.map(Vec::len), Some(3));
+    for message in messages.into_iter().flatten() {
+        assert_eq!(message["tool_calls"], json!([]));
+        assert_eq!(message["content_blocks"], json!([]));
+        assert_eq!(message["metadata"], json!({}));
+    }
     Ok(())
 }
 
