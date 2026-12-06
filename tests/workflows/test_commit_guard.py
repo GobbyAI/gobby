@@ -29,6 +29,7 @@ from gobby.storage.definitions.agents import AgentDefinitionManager
 from gobby.storage.definitions.rules import RuleDefinitionManager
 from gobby.storage.definitions.variables import SessionVariableDefaultManager
 from gobby.storage.hub.protocol import HubDatabase, Row
+from gobby.storage.hub.read_scope import hub_read_scope
 from gobby.storage.machines import LocalMachineManager
 from gobby.storage.projects import Project
 from gobby.storage.session_models import Session
@@ -4692,3 +4693,25 @@ async def test_live_owner_scan_reads_fleet_variables_once_as_live_sessions_grow(
         assert "task_edited_checkout_hashes" in ledger
         assert not any("FROM (SELECT 1) AS one" in sql for sql in statements)
     assert len(many_reads) == len(few_reads)
+
+
+def test_live_owner_scans_in_one_hook_event_share_one_fleet_snapshot(
+    guard_harness: GuardHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = guard_harness
+    root = str(h.repo)
+    reads = _record_database_reads(h.db, monkeypatch)
+
+    def scan() -> dict[str, Any]:
+        return _owner_facts(
+            _live_path_owners(h.db, checkout_root=root, exclude_session_id=h.current_session.id)
+        )
+
+    with hub_read_scope():
+        first = scan()
+        # The commit check's later unclaimed-path scan reads the same snapshot.
+        second = scan()
+    fleet_reads = [sql for sql in reads if "sessions.status = ANY" in sql]
+    assert second == first
+    assert set(first) == {"foreign.txt"}
+    assert len(fleet_reads) == 1
