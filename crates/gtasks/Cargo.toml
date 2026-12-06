@@ -33,6 +33,7 @@ uuid = "1"
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
+tower-service = "0.3"
 
 [[test]]
 name = "refs"
@@ -53,3 +54,7 @@ path = "tests/mcp.rs"
 [[test]]
 name = "write_core"
 path = "tests/write_core.rs"
+
+[[test]]
+name = "write_relations"
+path = "tests/write_relations.rs"
