@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gobby_core::mcp::{
     RegistryError, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
 };
+use gobby_core::presence::Presence;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const SERVER: &str = "presence-specimen";
@@ -18,29 +19,31 @@ fn fixture() -> serde_json::Result<Value> {
     serde_json::from_str(include_str!("fixtures/presence/python_schema.json"))
 }
 
-fn field_state<T>(value: Option<T>) -> (&'static str, Option<T>) {
+fn field_state<T>(value: Presence<T>) -> (&'static str, Option<T>) {
     match value {
-        None => ("absent", None),
-        Some(value) => ("value", Some(value)),
+        Presence::Absent => ("absent", None),
+        Presence::Null => ("null", None),
+        Presence::Value(value) => ("value", Some(value)),
     }
 }
 
 #[derive(Deserialize, Serialize)]
 struct RestPatch {
-    #[serde(default)]
-    x: Option<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    x: Presence<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct OptionalNodeRequest {
-    #[serde(default)]
-    x: Option<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    x: Presence<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RequiredNodeRequest {
+    #[serde(deserialize_with = "Option::deserialize")]
     x: Option<i64>,
 }
 
@@ -107,18 +110,9 @@ fn node_required_nullable_refuses_missing() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[derive(Debug)]
-struct OptionDecode(Option<i64>);
-
-impl<'de> Deserialize<'de> for OptionDecode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Option::deserialize(deserializer).map(Self)
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct DefaultlessRequest {
-    x: OptionDecode,
+    x: Presence<i64>,
 }
 
 #[test]
@@ -136,10 +130,7 @@ fn presence_field_without_default_refuses_missing_key() -> Result<(), Box<dyn Er
 }
 
 fn defaultless_state(request: DefaultlessRequest) -> (&'static str, Option<i64>) {
-    match request.x.0 {
-        None => ("null", None),
-        Some(value) => ("value", Some(value)),
-    }
+    field_state(request.x)
 }
 
 struct Specimen<F>(F);
@@ -172,20 +163,20 @@ where
 
 #[derive(Deserialize, JsonSchema)]
 struct StringRequest {
-    #[serde(default)]
-    x: Option<String>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    x: Presence<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct IntegerRequest {
-    #[serde(default)]
-    x: Option<i64>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    x: Presence<i64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct ListRequest {
-    #[serde(default)]
-    x: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Presence::is_absent")]
+    x: Presence<Vec<String>>,
 }
 
 #[tokio::test]
@@ -278,7 +269,7 @@ async fn mcp_nullable_field_is_not_coerced() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn isolated_absent_is_a_serialize_error() {
-    let serialized = serde_json::to_string(&Option::<String>::None);
+    let serialized = serde_json::to_string(&Presence::<String>::Absent);
     assert!(serialized.is_err(), "{serialized:?}");
 }
 
