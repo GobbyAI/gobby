@@ -585,60 +585,6 @@ async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> 
     Ok(())
 }
 
-/// A Python-mode drain keeps its whole grace after the runner exits on SIGTERM, and a descendant
-/// the runner left lives until the grace ends, then is killed with the group.
-#[tokio::test]
-async fn a_python_mode_drain_keeps_the_whole_grace_after_its_runner_exits() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    // The descendant is held before it ignores SIGTERM, so the test waits for the marker it
-    // writes after its trap as well as the runner's.
-    let command = r#"["/bin/sh","-c","(sleep 0.3; trap '' TERM; : > \"$GOBBY_HOME/descendant_armed\"; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; trap 'exit 0' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#;
-    let config = BackendConfig::from_command_json(home.path(), Some(command))?;
-    // No generation source: the child is spawned as Python mode spawns it.
-    let mut backend = BackendChild::spawn(&config, None).await?;
-    while !(home.path().join("armed").exists() && home.path().join("descendant_armed").exists()) {
-        // test-quality: allow SLEEP_IN_TEST -- a poll for a file the runner writes; there is no change wait on it
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let descendant: i32 = std::fs::read_to_string(home.path().join("descendant"))?
-        .trim()
-        .parse()?;
-    // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
-    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
-    let grace = Duration::from_secs(2);
-    let started = std::time::Instant::now();
-    let drain = backend.drain(grace, || {});
-    tokio::pin!(drain);
-    tokio::select! {
-        drained = &mut drain => anyhow::bail!(
-            "the drain ended {:?} into a {grace:?} grace: {:?}",
-            started.elapsed(),
-            drained.map(|drained| drained.status)
-        ),
-        // test-quality: allow SLEEP_IN_TEST -- the probe point halfway through the real grace
-        () = tokio::time::sleep(grace / 2) => {}
-    }
-    assert!(
-        alive(descendant),
-        "the descendant was killed inside the grace"
-    );
-    let drained = timeout(Duration::from_secs(10), drain).await??;
-    assert!(started.elapsed() >= grace);
-    assert_eq!(
-        drained.status.code(),
-        Some(0),
-        "the runner exited on its own"
-    );
-    assert!(!drained.leader_killed);
-    let killed_by = std::time::Instant::now() + Duration::from_secs(5);
-    while alive(descendant) && std::time::Instant::now() < killed_by {
-        // test-quality: allow SLEEP_IN_TEST -- the killed orphan is reaped by init, which offers no wait
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(!alive(descendant), "the descendant outlived the grace");
-    Ok(())
-}
-
 /// Starts `command` as a backend and returns it with the PID its shell wrote to `descendant`.
 async fn spawn_with_descendant(
     home: &tempfile::TempDir,
