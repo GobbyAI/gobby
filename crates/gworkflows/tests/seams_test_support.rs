@@ -15,6 +15,7 @@ const CWD: &str = "/hub/project";
 fn injected_prefix_reads_keep_admission_deadline_and_limit() {
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let release_rx = Mutex::new(release_rx);
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let reader_seen = Arc::clone(&seen);
     let local = LocalCheckout::with_prefix_reader(
@@ -23,6 +24,7 @@ fn injected_prefix_reads_keep_admission_deadline_and_limit() {
             if let Ok(mut seen) = reader_seen.lock() {
                 seen.push((word.to_owned(), base.map(Path::to_path_buf), limit));
             }
+            let _ = entered_tx.send(());
             if word == "slow.sh" {
                 if let Ok(release) = release_rx.lock() {
                     let _ = release.recv();
@@ -43,7 +45,12 @@ fn injected_prefix_reads_keep_admission_deadline_and_limit() {
     // without reaching the reader.
     assert_eq!(reads.read_prefix("slow.sh", Some(base), 4), Ok(None));
     assert_eq!(reads.read_prefix("slow.sh", Some(base), 4), Ok(None));
+    // Count only once both workers have entered the reader, however late they were scheduled.
+    for _ in 0..2 {
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
     assert_eq!(reads.read_prefix("run.sh", Some(base), 8), Ok(None));
+    assert_eq!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     assert_eq!(seen.lock().map(|seen| seen.len()).ok(), Some(2));
 
     // Released, the parked workers free their slots and the next read is served with the
