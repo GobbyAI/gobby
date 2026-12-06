@@ -140,7 +140,7 @@ impl WebhookTransport<'_> {
                 None => builder,
             }
         };
-        deliver(&clients, build, &request, deadline).await
+        deliver(&clients, build, &request, deadline, SystemTime::now).await
     }
 }
 
@@ -174,6 +174,7 @@ async fn deliver(
     build: impl Fn(&Client) -> RequestBuilder,
     request: &WebhookRequest<'_>,
     deadline: Instant,
+    _wall_now: impl Fn() -> SystemTime,
 ) -> Result<WebhookResponse, WebhookError> {
     let mut retry_after = None;
     for attempt in 1..=request.max_attempts {
@@ -307,12 +308,14 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use reqwest::Client;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+    use tokio::time::Instant;
 
     use super::{
         MAX_RETRY_DELAY, Resolution, Resolver, WebhookError, WebhookRequest, WebhookTransport,
-        backoff, parse_retry_after,
+        backoff, deliver, parse_retry_after,
     };
 
     struct Answer(Vec<IpAddr>);
@@ -372,6 +375,89 @@ mod tests {
         second.set_nonblocking(true)?;
         assert!(matches!(second.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
         Ok(())
+    }
+
+    async fn retry_after_exchange(retry_after: &str, retry_now: SystemTime) -> u16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind retry fixture");
+        let url = format!(
+            "http://{}/hook",
+            listener.local_addr().expect("local address")
+        );
+        let unavailable = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: {retry_after}\r\n\
+             Content-Length: 4\r\nConnection: close\r\n\r\nbusy"
+        );
+        let server = tokio::spawn(async move {
+            for response in [
+                unavailable.as_bytes(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ] {
+                let (stream, _) = listener.accept().await?;
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                stream.get_mut().write_all(response).await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let clients = [Client::builder()
+            .no_proxy()
+            .build()
+            .expect("fixture client")];
+        let request = WebhookRequest {
+            url: &url,
+            method: "GET",
+            headers: &[],
+            body: None,
+            allow_private_addresses: true,
+            max_response_bytes: 64,
+            max_attempts: 2,
+            attempt_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(5),
+            retry_delay: Duration::from_secs(10),
+        };
+        let result = deliver(
+            &clients,
+            |client| client.get(&url),
+            &request,
+            Instant::now() + request.total_timeout,
+            || retry_now,
+        )
+        .await;
+        if result.is_err() {
+            server.abort();
+            let _ = server.await;
+        } else {
+            server
+                .await
+                .expect("retry fixture task")
+                .expect("retry fixture I/O");
+        }
+        result.expect("retry fits inside the total timeout").status
+    }
+
+    #[tokio::test]
+    async fn absolute_retry_after_uses_the_wall_clock_at_retry_time() {
+        // Keep header receipt far from the retry date, then model the time after the body
+        // was read by setting the retry clock one second before the advertised date.
+        let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(3600));
+        let retry_now =
+            httpdate::parse_http_date(&date).expect("fixture date") - Duration::from_secs(1);
+        let start = Instant::now();
+        assert_eq!(retry_after_exchange(&date, retry_now).await, 200);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn numeric_retry_after_overrides_backoff() {
+        assert_eq!(retry_after_exchange("0", UNIX_EPOCH).await, 200);
     }
 
     #[test]

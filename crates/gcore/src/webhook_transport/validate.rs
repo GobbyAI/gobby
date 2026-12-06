@@ -215,4 +215,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn backslash_in_spelled_authority_is_rejected() {
+        for url in [
+            r"https://hooks.example.test\callback",
+            r"https://first.example.test\@second.example.test/callback",
+        ] {
+            assert!(
+                matches!(target(url), Err(WebhookError::InvalidRequest)),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_authority_with_userinfo_keeps_the_host() {
+        let parsed = target("https://user@hooks.example.test/callback").expect("valid target");
+        assert_eq!(parsed.host, "hooks.example.test");
+        assert_eq!(parsed.url.path(), "/callback");
+    }
 }
