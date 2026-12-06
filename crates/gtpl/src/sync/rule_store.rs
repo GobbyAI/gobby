@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use gobby_core::postgres_pool::{Transaction as PoolTransaction, TransactionError};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio_postgres::{Client, Error, Transaction};
+use tokio_postgres::{Client, Error, Row, Transaction};
 
 use super::BUNDLED_TAG;
 use super::revisions::{database_error, touch_revision};
@@ -14,10 +15,17 @@ use crate::agent_model::python::{integer_text, lax_int, repr};
 const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
 const REGEX_CAP_KEY: &str = "workflow.definition_regex_max_length";
 const DEFAULT_REGEX_CAP: usize = 2048;
+// An unchanged locked JSONB body need not be revalidated against a lowered cap.
+const SELECT_REGEX_CAP: &str = "SELECT (SELECT value FROM config_store WHERE key = $1)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM rule_definitions
+        WHERE id = $2::text::uuid AND definition_json IS NOT DISTINCT FROM $3::text::jsonb
+    )";
 // The Python config reader uses json.loads and Pydantic's integer conversion.
 const PYTHON_MAX_INTEGER_DIGITS: usize = 4300;
 
-pub(super) struct RuleWrite<'a> {
+/// A rule publication and its ownership metadata.
+pub struct RuleWrite<'a> {
     pub name: &'a str,
     pub definition: PreparedRule,
     pub project_id: Option<&'a str>,
@@ -26,7 +34,8 @@ pub(super) struct RuleWrite<'a> {
     pub override_bundled: bool,
 }
 
-pub(super) struct PreparedRule {
+/// A normalized rule body and the fields projected into its registry row.
+pub struct PreparedRule {
     pub body: Value,
     pub description: Option<String>,
     pub enabled: bool,
@@ -40,8 +49,11 @@ pub(super) enum Publication {
     Skipped,
 }
 
-pub(super) enum PublishError {
+/// A database failure or a rejected regex cap during rule publication.
+#[derive(Debug)]
+pub enum PublishError {
     Database(Error),
+    Pool(TransactionError),
     RegexCap(String),
 }
 
@@ -51,11 +63,29 @@ impl From<Error> for PublishError {
     }
 }
 
+impl From<TransactionError> for PublishError {
+    fn from(error: TransactionError) -> Self {
+        Self::Pool(error)
+    }
+}
+
 impl fmt::Display for PublishError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(error) => f.write_str(&database_error(error)),
+            Self::Pool(TransactionError::Server(error)) => f.write_str(&database_error(error)),
+            Self::Pool(error) => error.fmt(f),
             Self::RegexCap(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Pool(error) => Some(error),
+            Self::RegexCap(_) => None,
         }
     }
 }
@@ -226,25 +256,41 @@ async fn validate_regex_cap(
     body: &str,
     existing_id: Option<&str>,
 ) -> Result<(), PublishError> {
+    validate_regex_cap_with(rule, async || {
+        Ok(txn
+            .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &existing_id, &body])
+            .await?)
+    })
+    .await
+}
+
+/// Enforce the plain-field regex cap before publishing a rule in a pool transaction.
+/// When updating an existing row, lock it in this transaction before calling.
+pub async fn validate_regex_cap_in_pool(
+    txn: &PoolTransaction<'_>,
+    rule: &RuleWrite<'_>,
+    body: &str,
+    existing_id: Option<&str>,
+) -> Result<(), PublishError> {
+    validate_regex_cap_with(rule, async || {
+        Ok(txn
+            .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &existing_id, &body])
+            .await?)
+    })
+    .await
+}
+
+async fn validate_regex_cap_with(
+    rule: &RuleWrite<'_>,
+    load_cap: impl AsyncFnOnce() -> Result<Option<Row>, PublishError>,
+) -> Result<(), PublishError> {
     let mut patterns = Vec::new();
     collect_regex_fields(&rule.definition.body, "", &mut patterns);
     if patterns.is_empty() {
         return Ok(());
     }
 
-    // The existing row is locked. Metadata-only updates of the same JSONB
-    // body do not revalidate against a newly lowered cap.
-    let value = txn
-        .query_opt(
-            "SELECT (SELECT value FROM config_store WHERE key = $1)
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM rule_definitions
-                 WHERE id = $2::text::uuid AND definition_json IS NOT DISTINCT FROM $3::text::jsonb
-             )",
-            &[&REGEX_CAP_KEY, &existing_id, &body],
-        )
-        .await?;
-    let Some(row) = value else {
+    let Some(row) = load_cap().await? else {
         return Ok(());
     };
     let raw: Option<String> = row.get(0);
@@ -310,7 +356,12 @@ fn positive_decimal_cap(text: &str) -> Option<usize> {
     Some(digits.parse().unwrap_or(usize::MAX))
 }
 
-fn collect_regex_fields<'a>(value: &'a Value, path: &str, patterns: &mut Vec<(String, &'a str)>) {
+/// Collect plain regex fields and their paths from a normalized definition body.
+pub fn collect_regex_fields<'a>(
+    value: &'a Value,
+    path: &str,
+    patterns: &mut Vec<(String, &'a str)>,
+) {
     match value {
         Value::Object(entries) => {
             for (key, value) in entries {

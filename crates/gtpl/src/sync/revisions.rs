@@ -1,5 +1,6 @@
 //! Transactional revision and notification shared by definition publishers.
 
+use gobby_core::postgres_pool::{Transaction as PoolTransaction, TransactionError};
 use tokio_postgres::{Error, Transaction};
 
 pub(crate) const TOUCH_REVISION: &str = "WITH bumped AS (
@@ -11,6 +12,15 @@ pub(crate) const TOUCH_REVISION: &str = "WITH bumped AS (
 SELECT pg_notify('gobby_definition_revisions', domain || ':' || revision::text) FROM bumped";
 
 pub(crate) async fn touch_revision(txn: &Transaction<'_>, domain: &str) -> Result<(), Error> {
+    txn.execute(TOUCH_REVISION, &[&domain]).await?;
+    Ok(())
+}
+
+/// Bump and notify a definition revision in the caller's pool transaction.
+pub async fn touch_revision_in_pool(
+    txn: &PoolTransaction<'_>,
+    domain: &str,
+) -> Result<(), TransactionError> {
     txn.execute(TOUCH_REVISION, &[&domain]).await?;
     Ok(())
 }

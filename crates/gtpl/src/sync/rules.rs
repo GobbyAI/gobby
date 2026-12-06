@@ -16,8 +16,13 @@ use crate::yaml;
 
 use super::BUNDLED_TAG;
 use super::revisions::database_error;
-use super::rule_store::{self, PreparedRule, Publication, RuleWrite};
+use super::rule_store::{self, Publication};
 use super::rule_sweep;
+
+pub use super::revisions::touch_revision_in_pool;
+pub use super::rule_store::{
+    PreparedRule, PublishError, RuleWrite, collect_regex_fields, validate_regex_cap_in_pool,
+};
 
 const RULES_ROOT: &str = "workflows/rules";
 
