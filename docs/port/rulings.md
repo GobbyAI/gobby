@@ -809,3 +809,12 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       source changed since the last one (ruling 29): gcode, gdaemon, ghook, gclient and gmcp.
       Port seats are unspawned, so a timeout after the cutover runs the tool with a warning
       and the cutover waits on no timeout count.
+45. The fancy-regex crate is a permanent dependency for patterns the regex crate refuses
+    (Josh, 2026-12-02 about 1:00 PM Central, over Telegram). Josh: "7 sittings , yes on Regex engine change"
+    The regex crate stays first. D33 records the fallback and the refusal of patterns that
+    neither engine accepts.
+46. The 24 checkpoint stops are grouped into seven sittings with the operator
+    (Josh, 2026-12-02 about 1:00 PM Central, over Telegram). Josh: "7 sittings , yes on Regex engine change"
+    The grouping in map-v2 is runner, gateway, template, waves 1–3, waves 4–5,
+    pre-delete with final, and node with post-clean. Each checkpoint retains its review,
+    evidence and approval.

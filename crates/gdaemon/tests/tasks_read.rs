@@ -1118,8 +1118,9 @@ impl Harness {
         let context = match mount {
             GatewayMount::Proxy => handles.context(ContextExtensions::new()),
             GatewayMount::Native => {
-                let registry = production_registry(&ServeDeps {
+                let registry = production_registry(&mut ServeDeps {
                     pool: Arc::clone(&tool_pool),
+                    services: &mut ContextExtensions::new(),
                 })
                 .expect("the production registry composes");
                 let per_tool = selection.is_some();
@@ -2912,8 +2913,9 @@ fn tasks_default_routing_stays_proxy() {
         }
 
         let door = harness.door(None, GatewayMount::Proxy).await;
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
             pool: Arc::clone(&door.pool),
+            services: &mut ContextExtensions::new(),
         })
         .expect("the production registry composes");
         let compiled = BackendTable::compiled_default(&registry);

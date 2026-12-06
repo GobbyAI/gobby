@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use gobby_core::family::Extensions;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 
@@ -15,7 +16,10 @@ fn write_tools_join_the_production_tasks_registry() -> Result<()> {
             acquire_timeout: Duration::from_secs(1),
         },
     )?);
-    let registry = production_registry(&ServeDeps { pool })?;
+    let registry = production_registry(&mut ServeDeps {
+        pool,
+        services: &mut Extensions::new(),
+    })?;
     let present = registry
         .tools("gobby-tasks")
         .map(|tool| tool.name())

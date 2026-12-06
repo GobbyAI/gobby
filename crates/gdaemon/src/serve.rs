@@ -373,8 +373,9 @@ where
             form,
         );
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
-        let registry = mcp::registry_hook::production_registry(&mcp::registry_hook::ServeDeps {
+        let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
+            services: &mut extensions,
         })?;
         let compiled = BackendTable::compiled_default(&registry);
         let table = BackendTable::new(
