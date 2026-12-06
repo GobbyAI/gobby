@@ -245,6 +245,9 @@ impl Runtime for NodeRuntime {
                     kind,
                     data: step.payload.clone(),
                     submit: step.submit,
+                    // A tool write answers no attention prompt.
+                    attention_id: None,
+                    fingerprint: None,
                 },
             });
             let reply = internal_api::dispatch(

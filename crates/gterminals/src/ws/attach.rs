@@ -40,8 +40,12 @@ async fn bound_user(
                 .map_err(|_| "machine_ownership_unavailable")?,
             Err(_) => None,
         },
-        // Neither comes from a socket.
-        Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
+        // None of these comes from a terminal socket: a renewal is produced only on the
+        // runtime handshake, and the terminal family binds no runtime grant.
+        Caller::Internal { .. }
+        | Caller::DaemonOwned { .. }
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_) => None,
     };
     user.filter(|user| !user.is_nil())
         .map(Some)
