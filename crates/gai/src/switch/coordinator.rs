@@ -1,0 +1,307 @@
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use chrono::Utc;
+use gobby_core::{
+    embedding_generation::{EmbeddingGenerationSnapshot, SwitchJournal, SwitchPhase},
+    postgres_pool::Pool,
+};
+use gobby_runtime::{
+    embedding_switch::{EmbeddingSwitchError, EmbeddingSwitchJournal},
+    secrets::SecretStore,
+};
+use tokio::sync::{Mutex, watch};
+
+const ABORT_WAIT: Duration = Duration::from_secs(30);
+const JOURNAL_KEY: &str = "ai.embeddings.switch_run";
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct SwitchOperationStatus {
+    pub run_id: Option<String>,
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CoordinatorError {
+    Unavailable,
+    Active(String),
+}
+
+struct ControlState {
+    flipping: bool,
+    abort_requested: bool,
+}
+
+#[derive(Clone)]
+pub struct SwitchControl(watch::Sender<ControlState>);
+
+impl SwitchControl {
+    fn new(flipping: bool) -> Self {
+        Self(
+            watch::channel(ControlState {
+                flipping,
+                abort_requested: false,
+            })
+            .0,
+        )
+    }
+
+    pub fn mark_flipping_started(&self) {
+        self.0.send_modify(|state| state.flipping = true);
+    }
+
+    pub async fn abort_requested(&self) {
+        let mut receiver = self.0.subscribe();
+        drop(
+            receiver
+                .wait_for(|state| state.abort_requested)
+                .await
+                .expect("the control retains a sender"),
+        );
+    }
+
+    fn request_abort(&self) -> bool {
+        let mut allowed = false;
+        self.0.send_modify(|state| {
+            if !state.flipping {
+                state.abort_requested = true;
+                allowed = true;
+            }
+        });
+        allowed
+    }
+}
+
+pub type SwitchRun<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+pub trait SwitchRunner: Send + Sync {
+    fn run(&self, journal: SwitchJournal, control: SwitchControl) -> SwitchRun<'_>;
+}
+
+struct ActiveSwitch {
+    run_id: String,
+    control: SwitchControl,
+    outcome: watch::Receiver<Option<Result<(), String>>>,
+}
+
+impl ActiveSwitch {
+    fn is_running(&self) -> bool {
+        self.outcome.borrow().is_none() && self.outcome.has_changed().is_ok()
+    }
+}
+
+pub struct EmbeddingSwitchCoordinator {
+    pool: Arc<Pool>,
+    secrets: Arc<SecretStore>,
+    runner: Arc<dyn SwitchRunner>,
+    active: Mutex<Option<ActiveSwitch>>,
+}
+
+impl EmbeddingSwitchCoordinator {
+    pub fn new(pool: Arc<Pool>, secrets: Arc<SecretStore>, runner: Arc<dyn SwitchRunner>) -> Self {
+        Self {
+            pool,
+            secrets,
+            runner,
+            active: Mutex::new(None),
+        }
+    }
+
+    pub async fn start(
+        &self,
+        journal: SwitchJournal,
+    ) -> Result<SwitchOperationStatus, CoordinatorError> {
+        let mut active = self.active.lock().await;
+        reject_running(active.as_ref())?;
+        if journal.phase != SwitchPhase::Staging {
+            return Err(CoordinatorError::Unavailable);
+        }
+        let (revision, previous) = self.read_journal().await?;
+        let result = match previous {
+            Some(previous) if matches!(previous.phase, SwitchPhase::Aborted | SwitchPhase::Gc) => {
+                self.writer()
+                    .replace_terminal_switch_journal(revision, &previous.run_id, &journal)
+                    .await
+            }
+            Some(previous) => return Err(CoordinatorError::Active(previous.run_id)),
+            None => {
+                self.writer()
+                    .compare_and_set_switch_journal(revision, None, Some(&journal))
+                    .await
+            }
+        };
+        if let Err(error) = result {
+            if matches!(error, EmbeddingSwitchError::SwitchJournalConflict)
+                && let (_, Some(winner)) = self.read_journal().await?
+            {
+                return Err(CoordinatorError::Active(winner.run_id));
+            }
+            return Err(CoordinatorError::Unavailable);
+        }
+        let reply = reply(Some(&journal.run_id), "started", "Embedding switch started");
+        *active = Some(self.launch(journal));
+        Ok(reply)
+    }
+
+    pub async fn resume(&self) -> Result<SwitchOperationStatus, CoordinatorError> {
+        let mut active = self.active.lock().await;
+        reject_running(active.as_ref())?;
+        let (_, Some(journal)) = self.read_journal().await? else {
+            return Ok(reply(None, "not_found", "No embedding switch to resume"));
+        };
+        let reply = reply(Some(&journal.run_id), "resumed", "Embedding switch resumed");
+        *active = Some(self.launch(journal));
+        Ok(reply)
+    }
+
+    pub async fn abort(&self) -> Result<SwitchOperationStatus, CoordinatorError> {
+        let (run_id, mut outcome) = {
+            let mut active = self.active.lock().await;
+            if !active.as_ref().is_some_and(ActiveSwitch::is_running) {
+                let (revision, Some(mut journal)) = self.read_journal().await? else {
+                    return Ok(reply(None, "not_found", "No active embedding switch"));
+                };
+                match journal.phase {
+                    SwitchPhase::Staging | SwitchPhase::Building => {
+                        journal.phase = SwitchPhase::Aborted;
+                        journal.updated_at = Utc::now().to_rfc3339();
+                        journal.error = None;
+                        self.writer()
+                            .compare_and_set_switch_journal(
+                                revision,
+                                Some(&journal.run_id),
+                                Some(&journal),
+                            )
+                            .await
+                            .map_err(|_| CoordinatorError::Unavailable)?;
+                    }
+                    SwitchPhase::Aborted => {}
+                    _ => return Ok(reply(None, "not_found", "No active embedding switch")),
+                }
+                *active = Some(self.launch(journal));
+            }
+            let task = active.as_ref().expect("abort selected an active task");
+            if !task.control.request_abort() {
+                return Ok(reply(
+                    Some(&task.run_id),
+                    "too_late",
+                    "Embedding switch is already flipping and will complete forward",
+                ));
+            }
+            (task.run_id.clone(), task.outcome.clone())
+        };
+        let run_id = Some(run_id.as_str());
+        let status = match tokio::time::timeout(ABORT_WAIT, outcome.wait_for(Option::is_some)).await
+        {
+            Ok(Ok(result)) => match result.as_ref().expect("the outcome is set") {
+                Ok(()) => reply(run_id, "aborted", "Embedding switch aborted safely"),
+                Err(error) => reply(run_id, "failed", error.as_str()),
+            },
+            Ok(Err(_)) => reply(
+                run_id,
+                "failed",
+                "Embedding switch task ended without a result",
+            ),
+            Err(_) => {
+                tracing::warn!(?run_id, "timed out waiting for embedding switch abort");
+                reply(
+                    run_id,
+                    "timeout",
+                    "Embedding switch cleanup is still running",
+                )
+            }
+        };
+        Ok(status)
+    }
+
+    pub async fn status(&self) -> Result<SwitchOperationStatus, CoordinatorError> {
+        let active = self.active.lock().await;
+        if let Some(task) = active.as_ref().filter(|task| task.is_running()) {
+            return Ok(reply(
+                Some(&task.run_id),
+                "running",
+                "Embedding switch is running",
+            ));
+        }
+        let (_, Some(journal)) = self.read_journal().await? else {
+            return Ok(reply(None, "not_found", "No embedding switch exists"));
+        };
+        let phase = match journal.phase {
+            SwitchPhase::Staging => "staging",
+            SwitchPhase::Building => "building",
+            SwitchPhase::Flipping => "flipping",
+            SwitchPhase::Active => "active",
+            SwitchPhase::Gc => "gc",
+            SwitchPhase::Aborted => "aborted",
+        };
+        let mut message = "Embedding switch is persisted and idle".to_owned();
+        if let Some(error) = journal.error.as_deref().filter(|error| !error.is_empty()) {
+            message.push_str("; last error: ");
+            message.push_str(error);
+        }
+        Ok(reply(Some(&journal.run_id), phase, message))
+    }
+
+    fn writer(&self) -> EmbeddingSwitchJournal<'_> {
+        EmbeddingSwitchJournal::new(&self.pool, &self.secrets)
+    }
+
+    async fn read_journal(&self) -> Result<(i64, Option<SwitchJournal>), CoordinatorError> {
+        let snapshot = EmbeddingGenerationSnapshot::read(&self.pool)
+            .await
+            .map_err(|_| CoordinatorError::Unavailable)?;
+        let journal = snapshot
+            .rows
+            .into_iter()
+            .find(|row| row.key == JOURNAL_KEY && !row.value.is_null())
+            .map(|row| serde_json::from_value::<SwitchJournal>(row.value))
+            .transpose()
+            .map_err(|_| CoordinatorError::Unavailable)?;
+        if let Some(journal) = &journal {
+            journal
+                .validate()
+                .map_err(|_| CoordinatorError::Unavailable)?;
+        }
+        Ok((snapshot.revision, journal))
+    }
+
+    fn launch(&self, journal: SwitchJournal) -> ActiveSwitch {
+        let control = SwitchControl::new(matches!(
+            journal.phase,
+            SwitchPhase::Flipping | SwitchPhase::Active | SwitchPhase::Gc
+        ));
+        let run_id = journal.run_id.clone();
+        let runner = Arc::clone(&self.runner);
+        let runner_control = control.clone();
+        let (result, outcome) = watch::channel(None);
+        // The coordinator observes the outcome independently of any individual abort waiter.
+        tokio::spawn(async move {
+            let run_id = journal.run_id.clone();
+            let outcome = runner.run(journal, runner_control).await;
+            if outcome.is_err() {
+                tracing::error!(%run_id, "embedding switch runner stopped with an error");
+            }
+            result.send_replace(Some(outcome));
+        });
+        ActiveSwitch {
+            run_id,
+            control,
+            outcome,
+        }
+    }
+}
+
+fn reject_running(active: Option<&ActiveSwitch>) -> Result<(), CoordinatorError> {
+    if let Some(task) = active.filter(|task| task.is_running()) {
+        return Err(CoordinatorError::Active(task.run_id.clone()));
+    }
+    Ok(())
+}
+
+fn reply(run_id: Option<&str>, status: &str, message: impl Into<String>) -> SwitchOperationStatus {
+    SwitchOperationStatus {
+        run_id: run_id.map(str::to_owned),
+        status: status.to_owned(),
+        message: message.into(),
+    }
+}

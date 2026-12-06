@@ -7,7 +7,7 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Vendored upstream sources and synthetic test vectors; no real credentials"
 paths = [
   '''^crates/gterminal/vendor/(?:libghostty-vt|portable-pty|patches)/''',
@@ -15,4 +15,17 @@ paths = [
   '''^crates/gruntime/tests/fixtures/secret_seal_vector\.json$''',
   # SHA-256 digests of the frozen v2 contract corpus files, keyed by file name.
   '''^tests/contracts/http/v2_digests\.json$''',
+]
+
+[[allowlists]]
+description = "Public embedding model IDs in the generated catalog contract"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^crates/gai/contracts/embedding_catalog\.v1\.json$''']
+regexes = [
+  '''^nomic-v1\.5-f16$''',
+  '''^nomic-v1\.5-q4$''',
+  '''^nomic-v1\.5-q8$''',
+  '''^qwen3-0\.6b-f16$''',
 ]

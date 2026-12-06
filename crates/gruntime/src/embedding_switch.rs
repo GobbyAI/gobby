@@ -43,6 +43,46 @@ impl<'a> EmbeddingSwitchJournal<'a> {
         Self { pool, secrets }
     }
 
+    /// Replace an aborted or GC journal with a different run at the observed revision.
+    pub async fn replace_terminal_switch_journal(
+        &self,
+        expected_revision: i64,
+        expected_run_id: &str,
+        journal: &SwitchJournal,
+    ) -> Result<i64, EmbeddingSwitchError> {
+        journal.validate()?;
+        if journal.run_id == expected_run_id || journal.phase != SwitchPhase::Staging {
+            return Err(EmbeddingSwitchError::SwitchJournalConflict);
+        }
+
+        self.pool
+            .transaction(None, async |tx| {
+                let previous = self
+                    .locked_journal(tx, expected_revision, Some(expected_run_id))
+                    .await?;
+                if !previous.is_some_and(|value| {
+                    matches!(value.phase, SwitchPhase::Aborted | SwitchPhase::Gc)
+                }) {
+                    return Err(EmbeddingSwitchError::SwitchJournalConflict);
+                }
+                let patch = ConfigPatch {
+                    values: vec![(JOURNAL.to_owned(), encode(journal)?)],
+                    unset: Default::default(),
+                    secrets: Vec::new(),
+                };
+                let committed = config_write::commit_switch_in(
+                    tx,
+                    self.secrets,
+                    expected_run_id,
+                    &patch,
+                    expected_revision,
+                )
+                .await?;
+                Ok(committed.revision)
+            })
+            .await
+    }
+
     /// Replace or remove a journal when both the configuration revision and owner match.
     pub async fn compare_and_set_switch_journal(
         &self,
