@@ -5,6 +5,7 @@ use anyhow::Result;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
@@ -122,7 +123,16 @@ async fn http(
         .method(method)
         .uri(path)
         .header("content-type", "application/json")
+        .extension(Admission::Admitted(Caller::ApiKey {
+            user_id: "tasks-http-write-user".into(),
+            machine_id: "tasks-http-write-machine".into(),
+            key_id: "tasks-http-write-key".into(),
+        }))
         .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))?;
+    http_response(router, request).await
+}
+
+async fn http_response(router: &mut Router, request: Request<Body>) -> Result<(StatusCode, Value)> {
     std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(router, cx)).await?;
     let response = router.call(request).await?;
     let status = response.status();
@@ -179,8 +189,21 @@ fn native_http_writes_complete_with_one_free_connection() -> Result<()> {
 }
 
 #[test]
-fn native_http_create_reports_closed_parent_and_priority_overflow() -> Result<()> {
+fn native_http_create_refuses_missing_admission_closed_parent_and_priority_overflow() -> Result<()>
+{
     with_one_free_connection(async |mut router, pool| {
+        let unchecked = Request::post("/api/tasks")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"title": "unchecked create", "project_id": PROJECT}).to_string(),
+            ))?;
+        let (status, refused) = http_response(&mut router, unchecked).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+        assert_eq!(
+            refused,
+            json!({"error": "Request rejected", "code": "admission_unavailable"})
+        );
+
         let (status, closed) = http(
             &mut router,
             Method::POST,
