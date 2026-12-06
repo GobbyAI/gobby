@@ -294,6 +294,11 @@ pub trait RouteFamily<S>: Send + Sync {
     ) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// A family whose claims are a fallback yields them to any route table entry for the path.
+    fn claims_yield_to_route_table(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

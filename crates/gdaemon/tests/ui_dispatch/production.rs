@@ -1,9 +1,13 @@
 use std::fs;
 use std::sync::atomic::Ordering;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use axum::routing::get;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::startup::StartForm;
 
 use super::fixture::{Site, door, send};
@@ -25,6 +29,39 @@ fn request(method: Method, path: &str) -> Request<Body> {
         .uri(path)
         .body(Body::empty())
         .expect("UI request")
+}
+
+const TABLE_ENTRY: &str = "/fixture-spa/registered";
+
+struct RegisteredUiPath;
+
+impl RouteFamily<FrontDoorState> for RegisteredUiPath {
+    fn name(&self) -> &'static str {
+        "ui-path-fixture"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[TABLE_ENTRY]
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new().route(TABLE_ENTRY, get(|| async { "native entry" }))
+    }
+}
+
+#[tokio::test]
+async fn native_table_entry_keeps_its_ui_path_with_worker_off() {
+    let site = production_site();
+    let (state, calls) = site.state("production", StartForm::NoWorker).await;
+    let app = door(state, &[&RegisteredUiPath], RouteBackend::Native).await;
+    let answer = send(&app, request(Method::GET, TABLE_ENTRY)).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body.as_ref(), b"native entry");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

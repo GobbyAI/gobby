@@ -270,6 +270,8 @@ mod recovery_serve;
 #[path = "release_workflow.rs"]
 mod release_workflow;
 
+mod route_fallback;
+
 #[path = "run_modes.rs"]
 mod run_modes;
 
