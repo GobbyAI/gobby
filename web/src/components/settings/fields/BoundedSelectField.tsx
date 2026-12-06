@@ -27,7 +27,7 @@ export function BoundedSelectField({
     value === "" || options.some((option) => option.value === value);
   const effectiveOptions: FieldOption[] = known
     ? options
-    : [{ value, label: `${value} (unsupported)` }, ...options];
+    : [{ value, label: `${value} (unsupported)`, disabled: true }, ...options];
 
   return <SelectField value={value} options={effectiveOptions} {...rest} />;
 }

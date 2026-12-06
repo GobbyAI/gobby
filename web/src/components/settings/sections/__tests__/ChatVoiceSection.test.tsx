@@ -55,7 +55,7 @@ const SCHEMA: Record<string, unknown> = {
   },
 };
 
-function makeConfigValues(): Record<string, unknown> {
+function makeConfigValues(ttsProvider = "crane"): Record<string, unknown> {
   return {
     chat: {
       profile: "feature_high",
@@ -70,7 +70,7 @@ function makeConfigValues(): Record<string, unknown> {
     voice: {
       enabled: true,
       tts_enabled: true,
-      tts_provider: "crane",
+      tts_provider: ttsProvider,
       tts_reference_audio: "~/.gobby/voice/reference.wav",
       tts_reference_text: null,
       tts_clause_max_chars: 180,
@@ -227,6 +227,28 @@ describe("ChatVoiceSection", () => {
     expect(
       screen.getByRole("switch", { name: "Transcription enabled (whisperx)" }),
     ).toBeChecked();
+  });
+
+  it("shows an unsupported stored TTS provider without offering it as a choice", () => {
+    const ctx = makeContext({
+      configValues: makeConfigValues("retired-provider"),
+    });
+    renderSection(ctx);
+
+    const provider = screen.getByRole("combobox", { name: "TTS provider" });
+    const options = within(provider);
+    expect(provider).toHaveValue("retired-provider");
+    expect(
+      options.getByRole("option", { name: "retired-provider (unsupported)" }),
+    ).toBeDisabled();
+    expect(options.getByRole("option", { name: "Crane" })).toBeEnabled();
+    expect(ctx.saveConfig).not.toHaveBeenCalled();
+
+    fireEvent.change(provider, { target: { value: "crane" } });
+    expect(provider).toHaveValue("crane");
+    expect(options.getAllByRole("option")).toEqual([
+      options.getByRole("option", { name: "Crane" }),
+    ]);
   });
 
   it("persists an edited config row through the section draft Save", async () => {
