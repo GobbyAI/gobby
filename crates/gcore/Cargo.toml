@@ -137,5 +137,16 @@ name = "child_channel"
 path = "tests/child_channel.rs"
 required-features = ["acp-client"]
 
+[[test]]
+name = "child_tree"
+path = "tests/child_tree.rs"
+required-features = ["child-process"]
+
+[[test]]
+name = "child_tree_fixture"
+path = "tests/child_tree/fixture.rs"
+harness = false
+required-features = ["child-process"]
+
 # Native platform integrations keep their unsafe boundaries local.
 [lints]
