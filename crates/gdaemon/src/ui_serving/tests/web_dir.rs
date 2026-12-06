@@ -2,11 +2,68 @@
 //! the same files. Python returns a relative `ui.web_dir` as it is, where the native search
 //! returns the folder it names.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
 use gobby_core::vite_process::Environment;
 
+use crate::startup::StartForm;
+use crate::ui_serving::Surroundings;
+use crate::ui_serving::config::UiSettings;
+use crate::ui_serving::dispatch::Mount;
 use crate::ui_serving::web_dir::WebDirSearch;
+
+fn production_mount(configured: Option<&str>, cwd: PathBuf, package: &Path) -> Option<Mount> {
+    let surroundings = Surroundings {
+        environment: Environment::from([("GOBBY_PACKAGE_WEB_DIR".into(), package.into())]),
+        cwd: Some(cwd),
+    };
+    let settings = serde_json::json!({"ui.mode": "production", "ui.web_dir": configured});
+    let settings = UiSettings::from_values(settings.as_object().expect("UI settings"));
+    Mount::resolve(&settings, &surroundings, StartForm::NoWorker, 5173)
+}
+
+#[tokio::test]
+async fn production_prefers_configured_then_checkout_then_packaged_dist() {
+    let disk = Disk::new();
+    disk.file("configured/dist/index.html", "configured");
+    disk.file("checkout/web/dist/index.html", "checkout");
+    disk.file("wheel/ui/web/dist/index.html", "wheel");
+    let package = disk.path().join("wheel/ui/web");
+
+    for (configured, cwd, expected) in [
+        (None, "elsewhere", "wheel"),
+        (None, "checkout", "checkout"),
+        (Some("configured"), "checkout", "configured"),
+    ] {
+        let cwd = disk.path().join(cwd);
+        let configured = configured.map(|path| disk.path().join(path));
+        let mount = production_mount(configured.as_deref().and_then(Path::to_str), cwd, &package)
+            .expect("production mount");
+        let response = mount
+            .serve(Request::new(Body::empty()))
+            .await
+            .expect_err("serve SPA through the mounted claim");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64).await.expect("SPA body");
+        assert_eq!(body.as_ref(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn production_ignores_invalid_packaged_web_paths() {
+    let disk = Disk::new();
+    disk.file("elsewhere/relative/dist/index.html", "relative");
+    disk.folder("incomplete/dist");
+    for value in [
+        Path::new(""),
+        Path::new("relative"),
+        &disk.path().join("incomplete"),
+    ] {
+        assert!(production_mount(None, disk.path().join("elsewhere"), value).is_none());
+    }
+}
 
 const GOBBY: &str = "[project]\nname = \"gobby\"\n";
 

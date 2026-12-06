@@ -1,12 +1,15 @@
 """Tests for OS-level service installation."""
 
 import os
+import plistlib
+import shlex
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import gobby
 from gobby.cli.installers.service import (
     LAUNCHD_LABEL,
     LAUNCHD_PLIST_NAME,
@@ -209,6 +212,10 @@ class TestTemplateRendering:
         assert "<string>1</string>" in content
         assert "<key>GOBBY_SERVICE_NONCE</key>" in content
         assert "<string>/custom/gobby/home/gobby.pid.service-nonce</string>" in content
+        environment = plistlib.loads(content.encode())["EnvironmentVariables"]
+        assert environment["GOBBY_PACKAGE_WEB_DIR"] == str(
+            Path(gobby.__file__).parent / "ui" / "web"
+        )
 
     def test_systemd_template_passes_service_launch_marker(self) -> None:
         content = _render_template(
@@ -227,6 +234,13 @@ class TestTemplateRendering:
         assert 'Environment="GOBBY_SERVICE_NONCE=/custom/gobby/home/gobby.pid.service-nonce"' in (
             content
         )
+        environment = {
+            assignment
+            for line in content.splitlines()
+            if line.startswith("Environment=")
+            for assignment in shlex.split(line.removeprefix("Environment="))
+        }
+        assert f"GOBBY_PACKAGE_WEB_DIR={Path(gobby.__file__).parent / 'ui' / 'web'}" in environment
         assert service_unit_has_launch_env(content)
 
 
