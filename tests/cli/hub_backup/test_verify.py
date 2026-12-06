@@ -56,6 +56,7 @@ class _DockerFake:
         self.stdin_payloads: dict[str, bytes] = {}
         self.pg_ready_after: int = 1
         self.falkor_ready_after: int = 1
+        self.falkor_ready_on_container: int = 1
         self.role_rows: list[tuple[str, bool, bool]] = []
         self.table_counts: dict[str, int] = {}
         self.schema_object_counts: dict[str, int] = {}
@@ -66,11 +67,14 @@ class _DockerFake:
         self.pg_restore_returncode: int = 0
         self.pg_restore_stderr: bytes = b""
         self.container_id = "c0ffee1234567890"
+        self.started_containers: dict[str, str] = {}
+        self.falkor_log_tail: bytes = b""
         self.inspect_id: str | None = None
         self.inspect_drop_labels: set[str] = set()
         self.inspect_extra_labels: dict[str, str] = {}
         self.run_labels: dict[str, str] = {}
         self.mount_source: Path | None = None
+        self.mount_sources: list[Path] = []
         self.mounted_rdb: bytes | None = None
         self._pg_ready_seen = 0
         self._falkor_ready_seen = 0
@@ -87,6 +91,8 @@ class _DockerFake:
             return self._handle_inspect(args)
         if args[1:3] == ["rm", "-f"]:
             return self._done(args)
+        if args[1] == "logs":
+            return self._done(args, stderr=self.falkor_log_tail)
         if args[1] == "exec":
             rest = args[2:]
             piped = rest[0] == "-i"
@@ -98,6 +104,10 @@ class _DockerFake:
         raise AssertionError(f"unexpected command: {args}")
 
     def _handle_run(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+        if self.started_containers:
+            self.container_id = f"{len(self.started_containers):016x}"
+        name = args[args.index("--name") + 1]
+        self.started_containers[self.container_id] = name
         for index, arg in enumerate(args):
             if arg == "--label":
                 key, value = args[index + 1].split("=", 1)
@@ -105,6 +115,7 @@ class _DockerFake:
         if "-v" in args:
             source = Path(args[args.index("-v") + 1].split(":", 1)[0])
             self.mount_source = source
+            self.mount_sources.append(source)
             rdb = source / "dump.rdb"
             self.mounted_rdb = rdb.read_bytes() if rdb.is_file() else None
         return self._done(args, stdout=f"{self.container_id}\n".encode())
@@ -119,7 +130,7 @@ class _DockerFake:
         payload = [
             {
                 "Id": self.inspect_id or self.container_id,
-                "Name": f"/{self.container}",
+                "Name": f"/{self.started_containers[self.container_id]}",
                 "Config": {"Labels": labels},
             }
         ]
@@ -192,7 +203,10 @@ class _DockerFake:
         assert '"$GOBBY_FALKORDB_PASSWORD"' in command, "password must resolve inside the container"
         if command.endswith("PING"):
             self._falkor_ready_seen += 1
-            ready = self._falkor_ready_seen >= self.falkor_ready_after
+            ready = (
+                len(self.started_containers) >= self.falkor_ready_on_container
+                and self._falkor_ready_seen >= self.falkor_ready_after
+            )
             return self._done(args, stdout=b"PONG\n" if ready else b"")
         if "GRAPH.LIST" in command:
             return self._done(args, stdout=("\n".join(self.graphs) + "\n").encode())
@@ -797,20 +811,50 @@ def test_verify_falkordb_restore_raises_on_graph_set_mismatch_and_cleans_up(
     assert not fake.mount_source.exists()
 
 
-def test_verify_falkordb_restore_raises_when_container_never_answers_ping(
+@pytest.mark.parametrize("recover_on_retry", [False, True], ids=["exhausted", "recovered"])
+def test_verify_falkordb_restore_retries_readiness_with_a_fresh_container(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    recover_on_retry: bool,
 ) -> None:
     fake = _DockerFake()
-    fake.falkor_ready_after = 10_000
     _install(monkeypatch, fake)
+    fake.falkor_ready_on_container = 2 if recover_on_retry else 3
+    password = "synthetic-redis-password"
+    monkeypatch.setattr(_verify.secrets, "token_urlsafe", lambda _length: password)
+    fake.falkor_log_tail = (
+        f"FalkorDB still loading {password}\nlast readiness diagnostic\n".encode()
+    )
+    fake.graphs = ["memory"]
+    fake.graph_counts = {"memory": {"nodes": 1, "edges": 0}}
     rdb_path = _falkor_rdb(tmp_path)
 
-    with pytest.raises(click.ClickException) as excinfo:
-        _verify.verify_falkordb_restore(rdb_path, {"memory": {"nodes": 1, "edges": 0}})
+    if recover_on_retry:
+        state, details = _verify.verify_falkordb_restore(rdb_path, fake.graph_counts)
+        assert state.verified
+        assert details["graphs_verified"] == 1
+    else:
+        with pytest.raises(click.ClickException) as excinfo:
+            _verify.verify_falkordb_restore(rdb_path, fake.graph_counts)
+        assert "ready" in str(excinfo.value).lower()
+        assert "last readiness diagnostic" in str(excinfo.value)
+        assert password not in str(excinfo.value)
 
-    assert "ready" in str(excinfo.value).lower()
-    assert fake.argv_starting("docker", "rm", "-f", "-v", fake.container_id)
+    assert len(fake.started_containers) == 2
+    assert len(set(fake.started_containers.values())) == 2
+    assert len(set(fake.mount_sources)) == 2
+    assert not any(path.exists() for path in fake.mount_sources)
+    assert [call[-1] for call in fake.argv_starting("docker", "rm", "-f")] == list(
+        fake.started_containers
+    )
+    actions = [call[1] for call in fake.calls if call[1] in {"run", "logs", "rm"}]
+    if recover_on_retry:
+        assert actions == ["run", "rm", "run", "rm"]
+    else:
+        assert actions == ["run", "rm", "run", "logs", "rm"]
+        [logs] = fake.argv_starting("docker", "logs", "--tail")
+        assert 0 < int(logs[-2]) <= 50
+        assert logs[-1] == fake.container_id
 
 
 def test_verify_falkordb_restore_raises_when_rdb_missing(tmp_path: Path) -> None:
