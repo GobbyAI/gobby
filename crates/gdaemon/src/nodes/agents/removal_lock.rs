@@ -127,3 +127,29 @@ fn same_file(current: &fs::Metadata, file: &File) -> Result<bool> {
 fn same_file(_current: &fs::Metadata, _file: &File) -> Result<bool> {
     Ok(true)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::RemovalLock;
+    use crate::nodes::mid_spawn::MidSpawnChild;
+
+    /// Dropping a removal lock frees it even while a child still holds a copy of its
+    /// description, so the next remover is never refused because this process was starting a
+    /// child. The tree still exists, so the drop keeps the lock's name.
+    #[test]
+    fn dropping_a_removal_lock_frees_it_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let tree = directory.path().join("tree");
+        std::fs::create_dir(&tree)?;
+        let held = RemovalLock::acquire(&tree)?.expect("first remover owns the lock");
+        let child = MidSpawnChild::start()?;
+        drop(held);
+        let again = RemovalLock::acquire(&tree)?.is_some();
+        child.finish()?;
+        assert!(
+            again,
+            "the dropped removal lock stayed held through the child's copy"
+        );
+        Ok(())
+    }
+}
