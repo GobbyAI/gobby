@@ -2,10 +2,17 @@
 //! reconciliation succeeded, then the cron startup reconcile, whose held runs the driver keeps
 //! for the periodic groups' statuses.
 
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
+
+use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use gobby_core::recovery_step::{RecoverySlot, StepOutput};
+use gobby_cron::family::ManualService;
+use gobby_cron::protection::ProtectedService;
 use serde_json::json;
 
 use super::{OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
+use crate::admin_lifecycle::bindings::RUNS_WAIT;
+use crate::cron_runtime::CronLease;
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::cron::{
     CRON_RECONCILE_MALFORMED, CRON_RECONCILE_OP, HeldRun, decode_cron_output,
@@ -14,6 +21,82 @@ use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
 use crate::lifecycle::worker_phases::WorkerStartError;
 
 impl RecoveryDriver {
+    /// Build the in-process query for the native protected GET and R6 stop guard.
+    pub fn cron_protected_service(owner: Arc<OnceLock<Weak<Self>>>) -> ProtectedService {
+        ProtectedService(Arc::new(move || {
+            let owner = Arc::clone(&owner);
+            Box::pin(async move {
+                let unavailable =
+                    || DomainError::new(Class::Unavailable, "Cron scheduler is not available");
+                let driver = owner
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .ok_or_else(unavailable)?;
+                let lease = driver.cron_lease().ok_or_else(unavailable)?;
+                let runs = tokio::time::timeout(RUNS_WAIT, lease.protected_runs())
+                    .await
+                    .map_err(|_| unavailable())??;
+                if !driver
+                    .cron_lease()
+                    .is_some_and(|current| Arc::ptr_eq(&lease, &current))
+                {
+                    return Err(unavailable());
+                }
+                Ok(runs)
+            })
+        }))
+    }
+
+    pub(crate) fn cron_manual_service(owner: Arc<OnceLock<Weak<Self>>>) -> ManualService {
+        ManualService(Arc::new(move |project, job| {
+            let owner = Arc::clone(&owner);
+            Box::pin(async move {
+                let lease = owner
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .and_then(|driver| driver.cron_lease())
+                    .ok_or_else(|| {
+                        DomainError::new(Class::Unavailable, "Cron scheduler is not available")
+                    })?;
+                lease.manual(project, job).await
+            })
+        }))
+    }
+
+    pub(crate) fn set_cron_lease(&self, lease: Option<Arc<CronLease>>) {
+        *self
+            .cron_lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = lease;
+    }
+
+    fn cron_lease(&self) -> Option<Arc<CronLease>> {
+        self.cron_lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_cron_held(
+        &self,
+        order: &OrderState,
+        slot: RecoverySlot,
+        holds: impl IntoIterator<Item = HeldRun>,
+    ) {
+        let lines = holds
+            .into_iter()
+            .map(|held| {
+                tracing::warn!(
+                    target: "gobby.lifecycle",
+                    "cron run {} held: {} (candidates {:?})",
+                    held.cron_run_id, held.reason, held.candidates
+                );
+                held.status_line()
+            })
+            .collect();
+        self.record_held(order.n, slot, lines);
+    }
+
     /// Why the cron slot is withheld in this order: an incomplete barrier, or an agent run
     /// reconciliation that did not succeed in this spawn. `None` when the op may run.
     fn cron_withheld(&self, order: &OrderState) -> Option<&'static str> {
@@ -49,6 +132,28 @@ impl RecoveryDriver {
             self.progress.publish(order.n, slot);
             return Ok(());
         }
+        if let Some(lease) = self.cron_lease() {
+            match lease.recover().await {
+                Ok(report) => {
+                    self.record_cron_held(
+                        order,
+                        slot,
+                        report.held.into_iter().map(|held| HeldRun {
+                            cron_run_id: held.run_id.to_string(),
+                            reason: held.reason,
+                            candidates: held
+                                .candidates
+                                .into_iter()
+                                .map(|id| id.to_string())
+                                .collect(),
+                        }),
+                    );
+                    self.progress.succeed(order.n, slot);
+                }
+                Err(error) => self.fail(order, slot, &error.to_string()),
+            }
+            return Ok(());
+        }
         let entry = SlotSpec {
             python_op: Some(CRON_RECONCILE_OP),
             ..*entry
@@ -60,17 +165,7 @@ impl RecoveryDriver {
             Ran::Native(StepOutput::Done) => self.progress.succeed(order.n, slot),
             Ran::Python(value) => match decode_cron_output(&value) {
                 Ok(output) => {
-                    for held in &output.held {
-                        tracing::warn!(
-                            target: "gobby.lifecycle",
-                            "cron run {} held: {} (candidates {:?})",
-                            held.cron_run_id,
-                            held.reason,
-                            held.candidates
-                        );
-                    }
-                    let lines = output.held.iter().map(HeldRun::status_line).collect();
-                    self.record_held(order.n, slot, lines);
+                    self.record_cron_held(order, slot, output.held);
                     self.progress.succeed(order.n, slot);
                 }
                 Err(violation) => {

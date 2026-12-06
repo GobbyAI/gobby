@@ -12,8 +12,9 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_cron::family::CRON;
 use gobby_projects::PROJECTS;
-use gobby_runtime::RuntimeFamily;
+use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_tasks::family::TASKS;
 
 #[cfg(unix)]
@@ -30,8 +31,10 @@ use crate::startup::family::StartupProgressFamily;
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AdminLifecycleFamily,
+    &CRON,
     &HealthFamily,
     &PROJECTS,
+    &RUNTIME_SIGNED,
     &StartupProgressFamily,
     &TASKS,
     &TerminalFamily,

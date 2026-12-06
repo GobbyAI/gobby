@@ -18,6 +18,7 @@ from gobby.cli.utils_process import (
 )
 from gobby.cli.utils_ui import _find_gobby_ui_port_holder
 from gobby.config.app import DaemonConfig
+from gobby.config.bootstrap import BootstrapConfig
 from gobby.runner_pid_file import ProbeState, SingletonProbe
 from gobby.utils.status import RichStatusProbe
 
@@ -48,6 +49,9 @@ class _SandboxedProcess:
 
     def net_connections(self, kind: str = "inet") -> list[object]:
         raise RuntimeError("proc_pidinfo(PROC_PIDLISTFDS) 2/2 syscall failed")
+
+    def environ(self) -> dict[str, str]:
+        raise psutil.AccessDenied(self.pid)
 
 
 class _ListeningProcess(_SandboxedProcess):
@@ -106,7 +110,7 @@ def test_kill_all_skips_a_process_whose_sockets_the_os_refuses(
 ) -> None:
     monkeypatch.setattr("gobby.cli.utils_process.is_test_protect_enabled", lambda: False)
     monkeypatch.setattr(
-        "gobby.cli.utils_process.load_bootstrap", MagicMock(side_effect=OSError("isolated"))
+        "gobby.cli.utils_process.load_bootstrap", MagicMock(return_value=BootstrapConfig())
     )
     monkeypatch.setattr("gobby.runner_maintenance.write_shutdown_source", MagicMock())
     daemon_looking = _SandboxedProcess(cmdline=["python", "-m", "gobby.runner"])

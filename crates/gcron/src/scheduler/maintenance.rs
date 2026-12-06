@@ -1,0 +1,318 @@
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::files_home::DirectoryScan;
+use tokio_postgres::Client;
+use uuid::Uuid;
+
+use crate::admission::locked_transaction;
+use crate::executor::{ActionResult, ShellResult};
+use crate::jobs::{lock_job, storage_error};
+use crate::model::RunStatus;
+use crate::output_files::{OutputFiles, collect_receipts, remove_receipts};
+
+use super::RunOutcome;
+
+pub(super) async fn cleanup(
+    db: &mut Client,
+    files: Option<&OutputFiles>,
+    days: i64,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    let cutoff = TimeDelta::try_days(days)
+        .filter(|age| *age > TimeDelta::zero())
+        .and_then(|age| now.checked_sub_signed(age))
+        .ok_or_else(|| DomainError::new(DomainErrorClass::Validation, "invalid cron retention"))?;
+    if let Some(files) = files {
+        let tx = db.transaction().await.map_err(storage_error)?;
+        let ids: Vec<Uuid> = tx.query(
+            "SELECT id FROM cron_runs WHERE created_at < $1 AND status NOT IN ('pending', 'running') FOR UPDATE",
+            &[&cutoff],
+        ).await.map_err(storage_error)?.into_iter()
+            .map(|row| row.try_get(0).map_err(storage_error)).collect::<Result<_, _>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let receipts = collect_receipts(files, ids.clone()).await?;
+        tx.execute("DELETE FROM cron_runs WHERE id = ANY($1::uuid[])", &[&ids])
+            .await
+            .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        remove_receipts(files, receipts).await;
+    } else {
+        db.execute(
+            "DELETE FROM cron_runs WHERE created_at < $1 AND status NOT IN ('pending', 'running')",
+            &[&cutoff],
+        )
+        .await
+        .map_err(storage_error)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn retry_orphans(
+    db: &Client,
+    files: &OutputFiles,
+    cursor: &mut Option<DirectoryScan>,
+) -> Result<(), DomainError> {
+    let reader = files.clone();
+    let mut current = cursor.take();
+    let (continuation, page) = tokio::task::spawn_blocking(move || {
+        let page = reader.orphan_candidates(&mut current);
+        (current, page)
+    })
+    .await
+    .map_err(DomainError::internal)?;
+    *cursor = continuation;
+    let ids = match page {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(%error, "could not scan orphaned cron output");
+            return Ok(());
+        }
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let existing: std::collections::HashSet<Uuid> = db
+        .query(
+            "SELECT id FROM cron_runs WHERE id = ANY($1::uuid[])",
+            &[&ids],
+        )
+        .await
+        .map_err(storage_error)?
+        .into_iter()
+        .map(|row| row.try_get(0).map_err(storage_error))
+        .collect::<Result<_, _>>()?;
+    let orphaned = ids
+        .into_iter()
+        .filter(|id| !existing.contains(id))
+        .collect();
+    let receipts = collect_receipts(files, orphaned).await?;
+    remove_receipts(files, receipts).await;
+    Ok(())
+}
+
+pub(super) async fn sweep(
+    db: &mut Client,
+    machine_id: Uuid,
+    owner_id: Uuid,
+    timeout_seconds: i64,
+    live: &[Uuid],
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    let cutoff = TimeDelta::try_seconds(timeout_seconds)
+        .filter(|timeout| *timeout > TimeDelta::zero())
+        .and_then(|timeout| now.checked_sub_signed(timeout))
+        .ok_or_else(|| {
+            DomainError::new(DomainErrorClass::Validation, "invalid cron running timeout")
+        })?;
+    let tx = locked_transaction(db).await?;
+    let owned_children = tx
+        .query(
+            "SELECT r.id FROM cron_runs r JOIN cron_jobs j ON j.id = r.cron_job_id
+              WHERE r.machine_id = $1 AND r.scheduler_owner = $2
+                AND r.status IN ('pending', 'running') AND NOT (r.id = ANY($3::uuid[]))
+                AND j.action_type IN ('agent_spawn', 'pipeline')
+              ORDER BY j.id, r.id FOR UPDATE OF j, r",
+            &[&machine_id, &owner_id.to_string(), &live],
+        )
+        .await
+        .map_err(storage_error)?
+        .iter()
+        .map(|row| row.try_get::<_, Uuid>(0).map_err(storage_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !owned_children.is_empty() {
+        super::recovery::reconcile_children(&tx, machine_id, now, Some(&owned_children)).await?;
+    }
+    tx.execute(
+        "UPDATE cron_runs SET status = 'failed', completed_at = $2, error = $3
+         WHERE machine_id = $1 AND status = 'running' AND NOT (id = ANY($5::uuid[]))
+           AND COALESCE(started_at, triggered_at, created_at) < $4",
+        &[
+            &machine_id,
+            &now,
+            &format!("Cron run exceeded running timeout ({timeout_seconds}s)"),
+            &cutoff,
+            &live,
+        ],
+    )
+    .await
+    .map_err(storage_error)?;
+    tx.execute(
+        "UPDATE cron_runs SET status = 'failed', completed_at = $3, error = $4
+         WHERE machine_id = $1 AND scheduler_owner = $2 AND status IN ('pending', 'running')
+           AND NOT (id = ANY($5::uuid[]))",
+        &[
+            &machine_id,
+            &owner_id.to_string(),
+            &now,
+            &"Orphaned cron run had no live scheduler task at dispatch time",
+            &live,
+        ],
+    )
+    .await
+    .map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
+    Ok(())
+}
+
+pub(super) async fn reap_finished_parents(
+    db: &Client,
+    machine_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    db.execute(
+        "UPDATE sessions s SET status = 'deleted', updated_at = $2
+         FROM cron_runs r JOIN cron_jobs j ON j.id = r.cron_job_id
+         LEFT JOIN pipeline_executions p ON p.id = r.pipeline_execution_id
+         LEFT JOIN agent_runs a ON a.id = r.agent_run_id
+         WHERE r.machine_id = $1 AND s.machine_id = r.machine_id AND s.project_id = j.project_id
+           AND s.source = 'cron' AND s.status NOT IN ('deleted', 'expired')
+           AND starts_with(s.external_id, 'cron-' || j.id::text || '-' || r.id::text || '-')
+           AND r.status IN ('dispatched', 'completed', 'failed', 'skipped')
+           AND NOT (r.status = 'failed' AND r.agent_run_id IS NULL
+                    AND starts_with(COALESCE(r.error, ''), 'cron_spawn_identity_held:')
+                    AND EXISTS (SELECT 1 FROM agent_runs held WHERE held.parent_session_id = s.id
+                                 AND held.status IN ('queued', 'pending', 'running')))
+           AND CASE WHEN r.pipeline_execution_id IS NOT NULL THEN p.status IN ('completed', 'failed', 'cancelled')
+                    WHEN r.agent_run_id IS NOT NULL THEN a.status IN ('success', 'error', 'timeout', 'cancelled')
+                    ELSE r.status IN ('completed', 'failed', 'skipped') END",
+        &[&machine_id, &now],
+    ).await.map_err(storage_error)?;
+    Ok(())
+}
+
+pub(super) async fn finish(
+    db: &mut Client,
+    machine_id: Uuid,
+    owner_id: Uuid,
+    run_id: Uuid,
+    outcome: RunOutcome,
+    now: DateTime<Utc>,
+) -> Result<bool, DomainError> {
+    let (status, output, error, capture) = match outcome {
+        RunOutcome::Completed => (RunStatus::Completed, None, None, None),
+        RunOutcome::Failed(error) => (RunStatus::Failed, None, Some(error), None),
+        RunOutcome::Skipped => (RunStatus::Skipped, None, None, None),
+        RunOutcome::Action(ActionResult {
+            status,
+            output,
+            error,
+        }) => (status, output, error, None),
+        RunOutcome::Shell(ShellResult { action, capture }) => {
+            if capture.run_id != run_id
+                || (capture.input_error.is_some() && action.status != RunStatus::Failed)
+            {
+                return Err(DomainError::new(
+                    DomainErrorClass::Validation,
+                    "cron completion does not match its capture",
+                ));
+            }
+            (action.status, action.output, action.error, Some(capture))
+        }
+    };
+    let status = match status {
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Skipped => "skipped",
+        RunStatus::Dispatched if capture.is_none() => "dispatched",
+        _ => {
+            return Err(DomainError::new(
+                DomainErrorClass::Validation,
+                "invalid cron action outcome status",
+            ));
+        }
+    };
+    let output = output.map(postgres_text);
+    let error = error.map(postgres_text);
+    let owner = owner_id.to_string();
+    let tx = locked_transaction(db).await?;
+    let Some(row) = tx
+        .query_opt(
+            "SELECT cron_job_id FROM cron_runs
+             WHERE id = $1 AND machine_id = $2 AND scheduler_owner = $3
+               AND status IN ('pending', 'running')",
+            &[&run_id, &machine_id, &owner],
+        )
+        .await
+        .map_err(storage_error)?
+    else {
+        return Ok(false);
+    };
+    let job_id: Uuid = row.try_get(0).map_err(storage_error)?;
+    let Some(job) = lock_job(&tx, None, job_id).await? else {
+        return Ok(false);
+    };
+    let changed = if let Some(capture) = capture {
+        let bytes_seen = i64::try_from(capture.bytes_seen).map_err(DomainError::internal)?;
+        tx.execute(
+            "UPDATE cron_runs SET status = $4, completed_at = $5, error = $6, output = $7,
+                 output_bytes_seen = $8, output_truncated = $9, output_raw_ref = $10
+             WHERE id = $1 AND machine_id = $2 AND scheduler_owner = $3
+               AND status IN ('pending', 'running')",
+            &[
+                &run_id,
+                &machine_id,
+                &owner,
+                &status,
+                &now,
+                &error,
+                &output,
+                &bytes_seen,
+                &capture.truncated,
+                &capture.reference,
+            ],
+        )
+        .await
+    } else {
+        tx.execute(
+            "UPDATE cron_runs r SET status = $4, completed_at = $5, error = $6,
+                 output = COALESCE($7, r.output)
+             FROM cron_jobs j
+             WHERE r.id = $1 AND r.machine_id = $2 AND r.scheduler_owner = $3
+               AND r.status IN ('pending', 'running') AND j.id = r.cron_job_id
+               AND ($4 <> 'dispatched' OR (
+                    j.action_type = 'pipeline' AND r.agent_run_id IS NULL AND EXISTS (
+                        SELECT 1 FROM pipeline_executions p
+                        WHERE p.id = r.pipeline_execution_id AND p.project_id = j.project_id
+                    )
+               ) OR (
+                    j.action_type = 'agent_spawn' AND r.pipeline_execution_id IS NULL AND EXISTS (
+                        SELECT 1 FROM agent_runs a JOIN sessions s ON s.id = a.parent_session_id
+                        WHERE a.id = r.agent_run_id AND s.project_id = j.project_id
+                          AND s.machine_id = r.machine_id AND s.source = 'cron'
+                          AND s.external_id = 'cron-' || j.id::text || '-' || r.id::text || '-agent-spawn'
+                    )
+               ))",
+            &[&run_id, &machine_id, &owner, &status, &now, &error, &output],
+        )
+        .await
+    }
+    .map_err(storage_error)?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let failures = if status == "failed" {
+        i32::try_from(job.consecutive_failures + 1).unwrap_or(i32::MAX)
+    } else {
+        0
+    };
+    tx.execute(
+        "UPDATE cron_jobs SET last_run_at = $2, last_status = $3, updated_at = $2,
+             consecutive_failures = $4
+         WHERE id = $1",
+        &[&job_id, &now, &status, &failures],
+    )
+    .await
+    .map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
+    Ok(true)
+}
+
+fn postgres_text(text: String) -> String {
+    if text.contains('\0') {
+        text.replace('\0', "\u{fffd}")
+    } else {
+        text
+    }
+}
