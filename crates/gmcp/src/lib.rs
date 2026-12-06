@@ -1,5 +1,6 @@
 //! Native MCP wrapper transport for the Gobby daemon.
 
+pub mod arguments;
 pub mod call_tool;
 pub mod canonical;
 pub mod contract;

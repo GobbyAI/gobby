@@ -470,6 +470,7 @@ async fn start_with_an_unreadable_configuration(logs: std::path::PathBuf) {
         settings: crate::logging::LogSettings::defaults(logs.clone()),
         backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
+        diagnostics: Default::default(),
         config: started.ctx.subscribe_config(),
     };
     let (applier, first_read) = routed
@@ -609,6 +610,7 @@ async fn start_at_an_error_floor(logs: std::path::PathBuf, readable_at_start: bo
         settings: crate::logging::LogSettings::defaults(logs),
         backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
+        diagnostics: Default::default(),
         config: started.ctx.subscribe_config(),
     };
     let (applier, first_read) = routed
@@ -739,6 +741,7 @@ async fn start_with_an_unusable_default_directory(dir: std::path::PathBuf) {
         settings: crate::logging::LogSettings::defaults(blocked.join("logs")),
         backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
+        diagnostics: Default::default(),
         config: started.ctx.subscribe_config(),
     };
     match routed.start(started.config_read).await {
@@ -935,3 +938,7 @@ async fn signal_task_leaves_a_held_reservation_and_python_mode_alone() {
     signal_stop(std::future::ready(()), None).await;
     assert!(requests.try_recv().is_none() && !control.in_progress());
 }
+
+/// The shutdown order of the owner and the doors.
+#[cfg(unix)]
+mod shutdown_order;

@@ -22,6 +22,7 @@ use crate::node_commands::{
     CONTRACT_VERSION, CancelCommand, CancelPayload, CancelSignal, ExitReason, SpawnCommand,
     SpawnPayload, Stage, WriteCommand, WriteKind, WritePayload,
 };
+use crate::pane_detection::pane_fingerprint;
 use gobby_terminals::control::{
     ControlError, KillSignal, WriteKind as TerminalWriteKind, WriteRequest,
 };
@@ -43,6 +44,10 @@ const CANCEL_GRACE_MS: u64 = 1_000;
 const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 /// Providers a spawn may name. Each maps to a command in `provider_command`.
 const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "droid", "agy"];
+/// The pane window a guarded attention answer is fingerprinted over, as Python's respond
+/// captures it: 15 lines within the host's default byte bound.
+const PROMPT_PANE_LINES: usize = 15;
+const PROMPT_PANE_BYTES: usize = 262_144;
 
 /// One admitted command. A reply decided at admission still waits for its run's earlier turns
 /// when it names a run; a cancel or write waits for them before it acts.
@@ -628,6 +633,14 @@ async fn stop_launched(
 /// Admits a terminal write to its run's lane. Writes to one run run in arrival order; a failed
 /// write is never replayed.
 async fn write(agents: &Arc<NodeAgents>, request_id: String, payload: WritePayload) -> Admitted {
+    if let Err(message) = check_prompt_identity(&payload) {
+        return answered(reply_err(
+            &request_id,
+            "invalid_payload",
+            message,
+            Stage::None,
+        ));
+    }
     let owner = agents
         .state
         .lock()
@@ -668,6 +681,21 @@ async fn write_turn(
         let message = "run has no host terminal yet";
         return reply_err(request_id, "command_failed", message, Stage::None);
     };
+    if let Some(expected) = payload.fingerprint.as_deref() {
+        // Capture, compare and write share this run's turn, so no answer lands on a prompt
+        // that moved after its capture.
+        match capture_prompt_pane(agents, &host_terminal_id).await {
+            Err(error) => {
+                let message = format!("pane capture failed: {error}");
+                return reply_err(request_id, "command_failed", message, Stage::None);
+            }
+            Ok(pane) if pane_fingerprint(&pane) != expected => {
+                let message = "the live prompt changed since the attention item was raised";
+                return reply_err(request_id, "prompt_changed", message, Stage::None);
+            }
+            Ok(_) => {}
+        }
+    }
     let request = WriteRequest {
         host_terminal_id,
         kind: terminal_kind(payload.kind),
@@ -689,6 +717,56 @@ async fn write_turn(
             Stage::Partial,
         ),
     }
+}
+
+/// A remote attention answer names its prompt with a nonempty `attention_id` and the prompt's
+/// lowercase 64-hex pane fingerprint. Both are sent or neither is.
+fn check_prompt_identity(payload: &WritePayload) -> Result<(), &'static str> {
+    match (
+        payload.attention_id.as_deref(),
+        payload.fingerprint.as_deref(),
+    ) {
+        (None, None) => Ok(()),
+        (Some(attention_id), Some(fingerprint))
+            if !attention_id.is_empty()
+                && fingerprint.len() == 64
+                && fingerprint
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Ok(())
+        }
+        _ => Err(
+            "attention_id and fingerprint go together: a nonempty attention_id \
+                  and a lowercase 64-hex fingerprint",
+        ),
+    }
+}
+
+/// The pane text a guarded answer is checked against, captured with the window Python's
+/// attention respond uses (`src/gobby/servers/routes/attention.py:813`, `:838`).
+async fn capture_prompt_pane(
+    agents: &NodeAgents,
+    host_terminal_id: &str,
+) -> Result<String, ControlError> {
+    let host_terminal_id = host_terminal_id.to_owned();
+    agents
+        .host
+        .call(move |client| {
+            let host_terminal_id = host_terminal_id.clone();
+            Box::pin(async move {
+                client
+                    .snapshot(
+                        &host_terminal_id,
+                        "text",
+                        PROMPT_PANE_BYTES,
+                        PROMPT_PANE_LINES,
+                    )
+                    .await
+                    .map(|snapshot| snapshot.text)
+            })
+        })
+        .await
 }
 
 fn terminal_kind(kind: WriteKind) -> TerminalWriteKind {

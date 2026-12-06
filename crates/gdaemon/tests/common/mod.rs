@@ -520,4 +520,9 @@ pub fn head_has(head: &str, line: &str) -> bool {
 #[cfg(unix)]
 pub mod channel;
 
+pub(crate) mod fixture_args;
 pub mod fixture_isolation;
+pub mod gw2_harness;
+
+#[cfg(unix)]
+pub(crate) mod rest_fixture;

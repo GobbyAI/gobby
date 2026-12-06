@@ -813,6 +813,7 @@
       "config_values_patch",
       "mcp_http_gobby_list_tools",
       "mcp_stdio_gobby_list_tools",
+      "mcp_stdio_gobby_list_tools_bound",
       "voice_mcp_add_vocab",
       "voice_mcp_clear_vocab",
       "voice_mcp_list_vocab",

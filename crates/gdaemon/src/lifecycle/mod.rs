@@ -1,5 +1,7 @@
 //! Native runtime ownership and backend lifecycle capabilities.
 
+pub mod cron_guard;
+
 #[cfg(unix)]
 pub mod pid_file;
 

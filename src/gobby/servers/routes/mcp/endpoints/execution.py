@@ -8,6 +8,7 @@ These endpoints handle tool listing, schema retrieval, and tool execution.
 import json
 import logging
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import Depends, HTTPException, Request
@@ -90,6 +91,35 @@ def _success_response_payload(result: Any) -> dict[str, Any]:
             "result": result,
         }
     )
+
+
+@dataclass(frozen=True)
+class RouteServerCheck:
+    """The call route's verdict on the caller's server at the caller's scope."""
+
+    known: bool
+    """False when no config resolves and the server is not internal."""
+    name: str | None
+    """The resolved config's name, when one resolves."""
+
+
+def route_server_check(
+    server: "HTTPServer", server_name: Any, server_id: Any, project_id: str
+) -> RouteServerCheck:
+    """Check the caller's server as the call route does before any dispatch."""
+    resolved = resolve_server(
+        server.mcp_manager,
+        str(server_name) if server_name else None,
+        server_id=str(server_id) if isinstance(server_id, str) else None,
+        project_id=project_id,
+    )
+    if resolved is None and not (
+        server._internal_manager
+        and isinstance(server_name, str)
+        and server._internal_manager.is_internal(server_name)
+    ):
+        return RouteServerCheck(known=False, name=None)
+    return RouteServerCheck(known=True, name=resolved.name if resolved is not None else None)
 
 
 def _http_request_scope(request: Request, server: "HTTPServer", ctx_token: Any, body: Any) -> str:
@@ -628,23 +658,14 @@ async def call_mcp_tool(
             timeout = _mcp_call_timeout(server)
             scope_project = _http_request_scope(request, server, ctx_token, body)
             if server.mcp_manager is not None:
-                resolved = resolve_server(
-                    server.mcp_manager,
-                    str(server_name) if server_name else None,
-                    server_id=str(server_id) if isinstance(server_id, str) else None,
-                    project_id=scope_project,
-                )
-                if resolved is None and not (
-                    server._internal_manager
-                    and isinstance(server_name, str)
-                    and server._internal_manager.is_internal(server_name)
-                ):
+                checked = route_server_check(server, server_name, server_id, scope_project)
+                if not checked.known:
                     return {
                         "success": False,
                         "error": f"Unknown MCP server: '{server_id or server_name}'",
                     }
-                if resolved is not None:
-                    server_name = resolved.name
+                if checked.name is not None:
+                    server_name = checked.name
             # Route through ToolProxyService for consistent error enrichment
             if server.tool_proxy:
                 result = await server.tool_proxy.call_tool(

@@ -39,7 +39,7 @@ const GATED_EVENT_TYPES: [&str; 19] = [
 
 const WILDCARD: &str = "*";
 
-const INVALID_JSON: &str =
+pub(super) const INVALID_JSON: &str =
     r#"{"type": "error", "code": "ERROR", "message": "Invalid JSON format"}"#;
 const NOT_OBJECT: &str =
     r#"{"type": "error", "code": "ERROR", "message": "Message must be a JSON object"}"#;
@@ -200,20 +200,30 @@ pub(super) fn parse_control(text: &str) -> Result<Option<(Control, Vec<String>)>
             INVALID_JSON
         }
     })?;
-    let kind: String = fields
-        .get("type")
-        .and_then(|raw| serde_json::from_str(raw.get()).ok())
-        .ok_or(TYPE_NOT_STRING)?;
-    let control = match kind.as_str() {
-        "subscribe" => Control::Subscribe,
-        "unsubscribe" => Control::Unsubscribe,
-        _ => return Ok(None),
+    let Some(control) = control_kind(&fields)? else {
+        return Ok(None);
     };
     let events = match fields.get("events") {
         None => Vec::new(),
         Some(raw) => serde_json::from_str(raw.get()).map_err(|_| EVENTS_NOT_STRINGS)?,
     };
     Ok(Some((control, events)))
+}
+
+pub(super) fn is_subscription_control(text: &str) -> bool {
+    serde_json::from_str(text).is_ok_and(|fields| matches!(control_kind(&fields), Ok(Some(_))))
+}
+
+fn control_kind(fields: &BTreeMap<String, &RawValue>) -> Result<Option<Control>, &'static str> {
+    let kind: String = fields
+        .get("type")
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+        .ok_or(TYPE_NOT_STRING)?;
+    Ok(match kind.as_str() {
+        "subscribe" => Some(Control::Subscribe),
+        "unsubscribe" => Some(Control::Unsubscribe),
+        _ => None,
+    })
 }
 
 fn ack_frame(kind: &str, events: &BTreeSet<String>) -> String {

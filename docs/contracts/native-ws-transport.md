@@ -1,9 +1,9 @@
 # Native WebSocket transport
 
-This contract covers how gdaemon serves the browser and direct WebSocket entries
-natively, how a public connection reaches the Python application handlers through
-a private leg, and how the Python publisher binds and fans out frames. It is the
-reference for B3 of `.gobby/plans/native-ws-transport.md` (#24622).
+This contract covers gdaemon's browser and direct WebSocket entries, the private
+leg to Python, the worker-independent transport, and the family handler and
+publish interfaces. It extends the transport in B3 of
+`.gobby/plans/native-ws-transport.md` (#24622).
 
 Code is the source of truth. Where this document names a symbol, the file and
 symbol are given so a reader can confirm it.
@@ -22,9 +22,18 @@ its entry mode; every other upgrade keeps the HMR splice.
 | HTTP listener | Any other upgrade (for example `/__vite_hmr`) | `ws::splice` to the HMR backend, unchanged |
 | Either | Path under `/_gobby/` | Private handler; see [Private endpoints](#private-endpoints) |
 
-Both public listeners target backend HTTP, and both share one `NativeWs` built in
-`crates/gdaemon/src/serve.rs`. `is_browser_ws` (`front_door/mod.rs`) defines the
-browser claim as exactly `/ws` or a path beginning with `/ws/`.
+Both public listeners share one `NativeWs` built in `crates/gdaemon/src/serve.rs`.
+`is_browser_ws` (`front_door/mod.rs`) defines the browser claim as exactly `/ws`
+or a path beginning with `/ws/`.
+
+The compiled default is bridged. Each accepted socket uses a private leg and
+joins the broker under the current binding generation. For the worker-independent
+form, `NativeWs::with_leg_free(Some(settings))` takes the frame limit and
+keepalive settings at construction and serves sockets with no binding or worker
+dial. Those sockets survive worker retirement. `with_leg_free(None)` disables
+the transport and preserves direct 503 or browser upgrade followed by 1013.
+The handshake and earlier front-door refusal take precedence in either form.
+CP-WAVE5-CUT supplies the configuration and switches the compiled default.
 
 ```mermaid
 flowchart TD
@@ -32,7 +41,7 @@ flowchart TD
     B -- yes --> P[publish::handle: bind or publish, else 404]
     B -- no --> C{native lease admin or backend refusal?}
     C -- yes --> R[Lease admin or 503 refusal]
-    C -- no --> D[authenticate: 401 on refusal]
+    C -- no --> D[Authenticate and carry admission]
     D --> E{upgrade?}
     E -- no --> F{direct listener?}
     F -- yes --> G[426]
@@ -46,22 +55,63 @@ flowchart TD
 
 ## Credential owners
 
-Every public upgrade passes the front door's `authenticate` before dispatch
-(`front_door/mod.rs`, before the upgrade branch). On refusal it returns its own
-response: 401 for missing credentials, and 503 when the key resolver is unavailable (`front_door/auth.rs`). On success it overwrites
-`x-gobby-user-id`, `x-gobby-machine-id`, `x-gobby-key-id` and `x-gobby-front-door`
-with the resolved identity, so a client-supplied copy never reaches a leg.
+The front door authenticates and attaches `Admission` and any `ResolvedKey`
+before native dispatch (`front_door/claims.rs`, `serve_phase`). An earlier
+refusal such as resolver failure returns immediately. Forwarded identity headers
+are stamped from the verified identity, and family callbacks receive the typed
+`Caller` captured at upgrade. A confined browser's testing cookie requires
+exact `/ws`, a loopback peer and Host, and a live signed scope. An ordinary
+bootstrap API key admits without session authority even if it carries
+`X-Gobby-Session-Id`.
 
-The entry-mode owner then decides admission on the private leg
-(`src/gobby/servers/websocket/native_bridge.py`, `_admit`):
-
-| Entry | Owner | Refusal the public client sees |
+| Entry | Bridged owner | Worker-independent refusal |
 | --- | --- | --- |
-| Direct | `WebSocketServer._authenticate` | The owner's HTTP status and body, forwarded as the response |
-| Browser | `server.auth_service.authenticate` | 101, then close 4401 `Authentication required` |
+| Direct | `WebSocketServer._authenticate` on the leg | Raw HTTP 401 for missing or non-Bearer authorization, or 403 for an invalid token that reaches the WebSocket owner |
+| Browser | `server.auth_service.authenticate` on the leg | 101, then close 4401 `Authentication required` |
 
-A browser admission carries its decision, which binds the caller's user to the
-connection. A direct admission has no separate decision object.
+The bridged form forwards the Python owner's refusal. The worker-independent
+form uses the already verified front-door identity and applies these entry
+outcomes in `websocket/admission.rs`. See the SEAM-WS port record for the
+direct testing-cookie and resolver-failure differences in the transport replay.
+
+## Family handlers and lifecycle
+
+`RouteTable` builds the WebSocket registry from the `WsFamilyPorts` declared by
+Native families. A selected `WsClaim` runs with the connection ID, verified
+caller and `WsSender`. A family can retain the sender for addressed text or
+binary frames, await a write receipt, and close the connection. On a bridged
+socket, an unclaimed frame keeps its opcode and bytes when forwarded to Python.
+On a worker-independent socket, the broker handles subscription controls and
+Rust answers application ping and unknown types.
+
+A confined browser can send only allow-listed application types whose project
+and session selectors agree with its signed scope at every depth. A refused
+claim reaches neither a family handler nor the private leg. The uniform error
+message is `Browser message refused`. Invalid JSON and non-object input keep the
+broker's validation errors.
+
+Browser broadcasts become eligible after the welcome enters the writer queue.
+While a verified bridge awaits the private welcome, it observes public Close
+and EOF. It holds early application frames within the existing socket queue
+limits and replays them in order after the welcome write and connect hooks.
+Connect hooks run after the welcome frame's write receipt. An admitted connection
+runs disconnect hooks once, including after a failed welcome write. A refused
+upgrade never enters that lifecycle. On-loop handlers finish before the next
+application read. Off-loop handlers retain ordering for the same key, with
+different keys able to run concurrently. Retirement cancels non-durable work
+before attachment and then session cleanup. Daemon shutdown deactivates the
+families, closes both forms with 1001, runs the disconnect hooks and then gives
+durable work the existing bounded drain. The terminal host and retention stop
+after that.
+
+## In-process publisher
+
+`FamilyContext::publisher` exposes `FramePublisher` in `gcore`. It uses the same
+broker for filtered text/binary fanout and for server-side subscription on a
+single connection. This shares the browser confinement and recipient eligibility
+checks with Python publish. A targeted `WsSender` uses the same connection's
+writer and retirement path. The private bind and publish endpoints remain
+available to Python while the hybrid daemon runs.
 
 ## Private endpoints
 
@@ -104,8 +154,11 @@ generation's legs with 1012 `Service restart`.
 
 Body: `{"generation": "<hex>", "ops": [...]}`, with no unknown fields. Each op is
 either a publish (`filter` object plus `frames` array of strings) or a subscribe
-(`leg` number plus `events` array of strings). Ops apply in order, and nothing
-applies unless the proof passes and the generation is current. Success returns 204.
+(`leg` number plus `events` array of strings). Nothing applies unless the proof
+passes and the generation is current. Ops then apply in order. A subscribe
+changes only a private leg of that generation. One that names any other
+connection, such as a leg that has since closed, is skipped and the rest of the
+batch applies. Filtered publishes may reach either transport. Success returns 204.
 
 ## Status codes and limits
 
@@ -119,16 +172,17 @@ applies unless the proof passes and the generation is current. Success returns 2
 | Private | Publish generation is not current | 409 |
 | Private | Bind while shutting down | 503 |
 | Public | Malformed or unsupported upgrade handshake | 400 or 426, from the handshake check |
-| Public, direct | No binding, or leg not ready in time | 503 (`BackendState::Down`) |
+| Public, direct | No ready bridged leg, or worker-independent mode disabled | 503 (`BackendState::Down`) |
 | Public, direct | Owner refusal with a 4xx or 5xx status | That status, with the owner's body |
-| Public, browser | No binding, or leg not ready in time | 101, then close 1013 |
+| Public, browser | No ready bridged leg, or worker-independent mode disabled | 101, then close 1013 |
 | Public, browser | Owner refusal | 101, then the owner's close code |
 
 Limits, with their sources:
 
 - Bind body: 4 KiB (`BIND_LIMIT`, `publish.rs`).
 - Publish body: 16 MiB (`PUBLISH_LIMIT`, `publish.rs`).
-- Public frame: the bind's `max_message_size`, per generation (`frame_limit`).
+- Public frame: the bind's `max_message_size` per bridged generation, or the
+  worker-independent constructor's `max_message_size`.
 - Connect, handshake and first private frame share 2 s (`READY_TIMEOUT`).
 - Private send and close deadlines: 2 s and 1 s (`transport_support.rs`).
 - Broker queue per connection: 16 batches and 64 MiB (`broker.rs`).
@@ -181,13 +235,13 @@ else, a missing frame, or a late frame fails closed as unavailable.
 
 | Code | Reason | When |
 | --- | --- | --- |
-| 1001 | `Server shutting down` | `NativeWs::shutdown` closes every leg |
+| 1001 | `Server shutting down` | `NativeWs::shutdown` closes both public forms and bridged legs. Once shutdown has begun, also a private leg that ends without a close frame or whose token stops authorizing |
 | 1009 | `Message too big` | A public frame exceeds the bound |
 | 1011 | `keepalive ping timeout` | Pong missed |
-| 1011 | `Bridge unavailable` | The private leg ends |
+| 1011 | `Bridge unavailable` | The private leg ends without a close frame before shutdown has begun |
 | 1011 | `Broadcast queue overflow`, `Broadcast send timed out` | Broker limits |
 | 1012 | `Service restart` | A new generation replaces the binding, or the backend status stops authorizing the token |
-| 1013 | `WebSocket server unavailable` | Browser entry with no ready binding |
+| 1013 | `WebSocket server unavailable` | Browser entry without a ready bridged leg or with the worker-independent form disabled |
 | 4401 | `Authentication required` | Browser owner refusal |
 
 Closing a public socket waits at most 1 s (`CLOSE_TIMEOUT`, `transport_support.rs`),
@@ -200,11 +254,24 @@ leg wait at most 2 s (`PRIVATE_SEND_TIMEOUT`).
   the new binding starts with no legs.
 - `retire_on_backend_change` re-checks the binding's token each time the backend
   status changes. A binding whose token no longer authorizes is removed, and its
-  legs close with 1012. Each check runs under the binding lock, so a delayed change
-  never retires a replacement that proved its own token.
-- Shutdown sets `shutting_down`, which refuses later binds with 503, and closes
-  every leg with 1001. `serve_with_runtime` (`crates/gdaemon/src/serve.rs`) awaits
-  `NativeWs::shutdown` after `serve_doors` returns.
+  legs close with 1012, or with 1001 once shutdown has begun. Each check runs under
+  the binding lock, so a delayed change never retires a replacement that proved its
+  own token.
+- `NativeWs::begin_shutdown` refuses later binds with 503 and admits no new socket.
+  Open sockets keep relaying until `NativeWs::shutdown` closes both public forms
+  with 1001.
+- The runtime owner calls `NativeWs::shutdown` once the families have deactivated,
+  before the terminal host and retention stop and the write fence is revoked
+  (`end_services`, `crates/gdaemon/src/state_services.rs`). It does so only when the
+  process is ending. A standby, a lost lease and a restart of the terminals keep the
+  sockets open.
+- Under a committed stop, that step is cut `T4_SERVICES` before the stop's end, so the
+  terminal host and retention keep their allocation. A cut during the durable drain
+  aborts the work left, as the drain's own 2 s bound does. `serve_owned`
+  (`crates/gdaemon/src/serve/owned.rs`) calls `NativeWs::shutdown` again after the owner
+  ends, using the same cut. Once the cut has passed, the fallback can still retire
+  sockets and returns without waiting for unfinished hooks or starting another drain.
+  It is the only shutdown call when the owner never started a lifetime.
 - A publish whose generation is no longer current is refused with 409, and nothing
   in it applies.
 
@@ -284,19 +351,18 @@ Python-only mode (no publisher) is unchanged.
 
 ## Retired and remaining paths
 
-No application proxy fallback remains for `/ws` or `/ws/...`. The HMR splice is not
-an application path: it serves `/__vite_hmr` only. The Python endpoints
-(`src/gobby/servers/_app_ui.py`) and the Python subscribe and unsubscribe handlers
-remain for Python-only mode and are not reached in native mode. The native path has
-no verifier of its own: the front door's `authenticate` runs before dispatch, and
-admission belongs to the entry owners in [Credential owners](#credential-owners).
+Native application claims route `/ws` and `/ws/...` to the selected transport.
+Other HTTP-listener upgrades, including `/__vite_hmr`, retain the existing
+splice. The Python endpoints (`src/gobby/servers/_app_ui.py`) and Python
+subscription handlers still serve Python-only mode. S3-FREEZE proves the
+worker-independent path. S3-DELETE removes the private-leg form.
 
 ## Cutover proof
 
 gdaemon is promoted only through `promote_workspace_binary_set`
 (`src/gobby/install/bin_set_coherence.py`), which signs each staged binary and
-writes the identity stamp. The Orchestrator runs the cutover. A cutover proves the
+writes the identity stamp. The port coordinator runs the cutover and proves the
 candidate with `gdaemon schema plan` before promotion. Read the installed sha256
-from `~/.gobby/bin/`, not from `target/`.
+from `~/.gobby/bin/`.
 
-_Last verified: 2026-10-18_
+_Last verified: 2026-12-02_

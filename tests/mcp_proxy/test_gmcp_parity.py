@@ -288,7 +288,8 @@ async def _connected_client(mcp: MCPServer[None]) -> AsyncIterator[ClientSession
 
 
 def _dump(model: BaseModel) -> dict[str, Any]:
-    return model.model_dump(mode="json", by_alias=True, exclude_none=True)
+    # Only what the wrapper sent: the client's models fill in defaults it never put on the wire.
+    return model.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True)
 
 
 def _normalized(requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -402,8 +403,10 @@ async def test_shaping_fixture_matches_python_wrapper() -> None:
 
 
 def _write_fixtures() -> None:
-    captured = asyncio.run(_capture())
-    shaping = asyncio.run(_capture_shaping())
+    # Outside pytest no session credential is bound, so the capture speaks as a managed run.
+    with patch.dict(os.environ, {"GOBBY_AGENT_RUN_ID": "fixture"}):
+        captured = asyncio.run(_capture())
+        shaping = asyncio.run(_capture_shaping())
     CONTRACTS_DIR.mkdir(parents=True, exist_ok=True)
     for path, payload in (
         (TOOLS_LIST_FIXTURE, captured["tools_list"]),

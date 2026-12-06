@@ -212,7 +212,7 @@ pub(super) fn value_policy(key: &str) -> Option<ValuePolicy> {
 
 /// The config model's declared default of an exact key. A pattern's `default` is the
 /// whole map, so a single pattern entry has none.
-pub(super) fn declared_default(key: &str) -> Option<&'static Value> {
+pub fn exact_key_default(key: &str) -> Option<&'static Value> {
     match resolve(key)? {
         Resolved::Exact(spec) => spec.meta.default.as_ref(),
         Resolved::Pattern(_) => None,

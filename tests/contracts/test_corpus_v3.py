@@ -19,7 +19,7 @@ from tests.contracts.http_corpus import CorpusError, classify_replay
 from tests.contracts.recorder_admin import admin_daemon_environment
 from tests.contracts.recorder_daemon_v3 import own_run_daemon
 
-V2_CASE_COUNT = 20
+V2_CASE_COUNT = 22
 # The schema 3 case files in manifest order, from the pin package. Adding or dropping a case
 # changes a pin in the same change, as V2_CASE_COUNT does for schema 2.
 V3_CASE_FILES = v3_pins.ALL
@@ -224,7 +224,7 @@ LEDGER_DIGESTS: dict[str, str] = {
         "716c9fe16d38221003dbeb0c04fb6cc78e70742762dd472c7b461f1cf697558c"
     ),
     "docs/contracts/parity-ledger.md": (
-        "e4dd7b7d84a431b0c34d5297ea3da52ef4516902769dba38db9e7f7050211aad"
+        "d779844cb1371fc77eaf091792e0afdd648c53c777a2fe3ea306580e3f72eadd"
     ),
 }
 

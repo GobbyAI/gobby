@@ -42,7 +42,7 @@ pub(crate) struct Admission {
 
 /// The first slot `spec` needs that is missing from `succeeded`. `None` when the group
 /// passes its gates; `Some(None)` when the group is not part of this daemon's lease.
-fn missing_slot(
+pub(crate) fn missing_slot(
     spec: &GroupSpec,
     succeeded: &BTreeSet<RecoverySlot>,
     deps: AdmissionDeps,
@@ -69,11 +69,7 @@ pub(crate) async fn admit_generation(
     succeeded: &BTreeSet<RecoverySlot>,
     registry: &Registry,
     deps: AdmissionDeps,
-    gate: Option<(crate::front_door::worker_admission::AdmissionHandle, u64)>,
 ) -> Option<Admission> {
-    if let Some((admission, round)) = gate {
-        admission.wait_open(round).await.ok()?;
-    }
     let mut gated = Vec::new();
     for (index, spec) in registry.groups().iter().enumerate() {
         if spec.is_native_only() {

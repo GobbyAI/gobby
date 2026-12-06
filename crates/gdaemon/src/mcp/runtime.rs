@@ -21,13 +21,25 @@ use std::sync::Arc;
 
 use gobby_core::admission::InternalCall;
 use gobby_core::family::FamilyContext;
+#[cfg(unix)]
+use gobby_core::postgres_pool::Pool;
+#[cfg(unix)]
+use gobby_core::route_family::BoxFut;
+#[cfg(unix)]
+use gobby_core::session_variables::append_unlocked_tool;
 use gobby_core::tailscale;
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
+#[cfg(unix)]
+use uuid::Uuid;
+
+use crate::startup::diagnostics::StartupDiagnostics;
 
 use super::cancel::Registry;
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::intercept::NativeTools;
+#[cfg(unix)]
+use super::leases::{LeaseError, LeaseStore, Leases};
 use super::session::{EffectBarrier, SessionTable};
 use super::surface::GatewayMount;
 
@@ -39,6 +51,44 @@ pub type NodeNameRead = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// `shutil.which("tailscale")` finds it, under the five-second deadline.
 pub fn tailscale_node_name() -> NodeNameRead {
     Arc::new(|| tailscale::node_name(Path::new("tailscale"), tailscale::READ_TIMEOUT))
+}
+
+/// The listener uses the process's serve pool for lease writes.
+#[cfg(unix)]
+pub(crate) fn shared_hub_leases(pool: Arc<Pool>) -> Arc<Leases> {
+    Arc::new(Leases::new(Arc::new(SharedHubLeases(pool))))
+}
+
+#[cfg(unix)]
+struct SharedHubLeases(Arc<Pool>);
+
+#[cfg(unix)]
+impl LeaseStore for SharedHubLeases {
+    fn append<'a>(
+        &'a self,
+        session_id: &'a str,
+        entry: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            let session = Uuid::parse_str(session_id).map_err(|_| LeaseError::NotASession)?;
+            append_unlocked_tool(&self.0, session, entry)
+                .await
+                .map_err(LeaseError::Write)
+        })
+    }
+
+    fn observe_server<'a>(
+        &'a self,
+        session_id: &'a str,
+        server: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            let session = Uuid::parse_str(session_id).map_err(|_| LeaseError::NotASession)?;
+            super::listed_servers::append(&self.0, session, server)
+                .await
+                .map_err(LeaseError::Write)
+        })
+    }
 }
 
 /// The gateway state one listener built at start.
@@ -122,7 +172,8 @@ async fn start_with_epoch(
         };
     }
     let epoch = read_epoch();
-    let name = read_node_name(&epoch.active_values, node_name).await;
+    let diagnostics = ctx.extension::<StartupDiagnostics>();
+    let name = read_node_name(&epoch.active_values, node_name, diagnostics.as_deref()).await;
     let host_policy = listener_hosts(mount, &epoch.active_values, &mut || name.clone())
         .and_then(|admitted| HostPolicy::for_bind(bind_host, &admitted));
     let sessions = ctx.subscribe_backend().and_then(|backend| {
@@ -151,12 +202,23 @@ async fn start_with_epoch(
 
 /// Reads the node name once on a blocking thread while `values` expose `/mcp`, and never
 /// otherwise. A read that cannot finish admits no name, as a failed read does.
-async fn read_node_name(values: &Map<String, Value>, node_name: NodeNameRead) -> Option<String> {
+async fn read_node_name(
+    values: &Map<String, Value>,
+    node_name: NodeNameRead,
+    diagnostics: Option<&StartupDiagnostics>,
+) -> Option<String> {
     if Exposure::from_values(values).mode == ExposureMode::Off {
         return None;
     }
     match tokio::task::spawn_blocking(move || node_name()).await {
-        Ok(name) => name,
+        Ok(name) => {
+            if name.is_none()
+                && let Some(diagnostics) = diagnostics
+            {
+                diagnostics.tailscale_node_name_unavailable();
+            }
+            name
+        }
         Err(error) => {
             tracing::warn!(
                 "/mcp exposure host not admitted; Tailscale node name read failed: {error}"

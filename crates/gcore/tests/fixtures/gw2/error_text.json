@@ -1,0 +1,405 @@
+{
+  "generator": "tests/contracts/gw2/test_gw2_vectors.py",
+  "sanitize_record_text": [
+    {
+      "input": "plain failure text",
+      "output": "plain failure text"
+    },
+    {
+      "input": "  padded on both sides  ",
+      "output": "padded on both sides"
+    },
+    {
+      "input": "line one\nline two\r\nline three\tcolumn",
+      "output": "line one line two line three column"
+    },
+    {
+      "input": "nul\u0000and\u0001units\u001fend",
+      "output": "nul and units end"
+    },
+    {
+      "input": "del\u007fand c1\u009fend",
+      "output": "del and c1 end"
+    },
+    {
+      "input": "\u0085next line at the start",
+      "output": "next line at the start"
+    },
+    {
+      "input": "\u00a0no-break spaces at the edges\u00a0",
+      "output": "no-break spaces at the edges"
+    },
+    {
+      "input": "\u2028line and paragraph separators\u2029",
+      "output": "line and paragraph separators"
+    },
+    {
+      "input": "\u3000ideographic spaces\u3000",
+      "output": "ideographic spaces"
+    },
+    {
+      "input": "\u200bzero width is not whitespace\u200b",
+      "output": "\u200bzero width is not whitespace\u200b"
+    },
+    {
+      "input": "control run \u0001\u0002\u0003 next to spaces",
+      "output": "control run   next to spaces"
+    },
+    {
+      "input": "\u001b[31mansi colored\u001b[0m",
+      "output": "[31mansi colored [0m"
+    },
+    {
+      "input": "# heading",
+      "output": "\\# heading"
+    },
+    {
+      "input": "### three hashes",
+      "output": "\\#\\#\\# three hashes"
+    },
+    {
+      "input": "#",
+      "output": "\\#"
+    },
+    {
+      "input": "##",
+      "output": "\\#\\#"
+    },
+    {
+      "input": "  \n# hash after stripping",
+      "output": "\\# hash after stripping"
+    },
+    {
+      "input": "\u0001```fence after a control",
+      "output": "\\```fence after a control"
+    },
+    {
+      "input": "```code fence",
+      "output": "\\```code fence"
+    },
+    {
+      "input": "~~~tilde fence",
+      "output": "\\~~~tilde fence"
+    },
+    {
+      "input": "``two backticks",
+      "output": "``two backticks"
+    },
+    {
+      "input": "~~two tildes",
+      "output": "~~two tildes"
+    },
+    {
+      "input": "text with # inside",
+      "output": "text with # inside"
+    },
+    {
+      "input": "trailing hash #",
+      "output": "trailing hash #"
+    },
+    {
+      "input": "e\u0301 combining, \u00e9 precomposed, \ud83d\ude80 rocket",
+      "output": "e\u0301 combining, \u00e9 precomposed, \ud83d\ude80 rocket"
+    },
+    {
+      "input": "postgresql://synthetic_user:synthetic-secret@db.invalid:5432/app connection refused",
+      "output": "postgresql://synthetic_user:synthetic-secret@db.invalid:5432/app connection refused"
+    },
+    {
+      "input": "",
+      "output": ""
+    },
+    {
+      "input": "\n\t\r",
+      "output": ""
+    },
+    {
+      "input": "\u001c\u001d\u001e\u001f",
+      "output": ""
+    }
+  ],
+  "render_bounded_identity": [
+    {
+      "input": "",
+      "output": ""
+    },
+    {
+      "input": "synthetic-server",
+      "output": "synthetic-server"
+    },
+    {
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\u2026#b1790cfd"
+    },
+    {
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\u2026#b1790cfd",
+      "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\u2026#b1790cfd"
+    },
+    {
+      "input": "\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80",
+      "output": "\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80"
+    },
+    {
+      "input": "\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80",
+      "output": "\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\u2026#808a72b2"
+    },
+    {
+      "input": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+      "output": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u2026#df20b2aa"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u2026#69206a47"
+    },
+    {
+      "input": "prefix \u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9 suffix",
+      "output": "prefix \u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u2026#2c60482b"
+    }
+  ],
+  "bounded_identity": [
+    {
+      "input": "synthetic-server/synthetic-tool",
+      "output": "synthetic-server/synthetic-tool"
+    },
+    {
+      "input": "  synthetic-server  ",
+      "output": "synthetic-server"
+    },
+    {
+      "input": "# synthetic-server/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "output": "\\# synthetic-server/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\u2026#29874e4a"
+    },
+    {
+      "input": "a\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nba\nb",
+      "output": "a ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba ba b\u2026#c3b89347"
+    },
+    {
+      "input": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+      "output": ""
+    },
+    {
+      "input": "\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80",
+      "output": "\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\ud83d\ude80\u2026#808a72b2"
+    }
+  ],
+  "canonical_json": [
+    {
+      "input_json": "{\"b\": 1, \"a\": [true, false, null], \"c\": {\"z\": \"\\u00e9\", \"y\": 1.5}}",
+      "output": "{\"a\":[true,false,null],\"b\":1,\"c\":{\"y\":1.5,\"z\":\"\u00e9\"}}"
+    },
+    {
+      "input_json": "12345678901234567890123",
+      "output": "12345678901234567890123"
+    },
+    {
+      "input_json": "-98765432109876543210",
+      "output": "-98765432109876543210"
+    },
+    {
+      "input_json": "[0.1, 1e+100, -0.0, 1.0, 1e-07, 123456789.123, 2.5e-300, 1e+16, 1000000000000000.0]",
+      "output": "[0.1,1e+100,-0.0,1.0,1e-07,123456789.123,2.5e-300,1e+16,1000000000000000.0]"
+    },
+    {
+      "input_json": "\"string with \\u00e9 and \\ud83d\\ude80\"",
+      "output": "\"string with \u00e9 and \ud83d\ude80\""
+    },
+    {
+      "input_json": "{\"ctl\": \"\\u0001\\u001f\\u2028\\u007f\", \"quote\": \"\\\"\\\\\"}",
+      "output": "{\"ctl\":\"\\u0001\\u001f\u2028\u007f\",\"quote\":\"\\\"\\\\\"}"
+    },
+    {
+      "input_json": "{\"10\": 1, \"9\": 2, \"a b\": 3, \"A\": 4, \"\\u00e9\": 5, \"_\": 6}",
+      "output": "{\"10\":1,\"9\":2,\"A\":4,\"_\":6,\"a b\":3,\"\u00e9\":5}"
+    },
+    {
+      "input_json": "[]",
+      "output": "[]"
+    },
+    {
+      "input_json": "{}",
+      "output": "{}"
+    },
+    {
+      "input_json": "null",
+      "output": "null"
+    },
+    {
+      "input_json": "true",
+      "output": "true"
+    },
+    {
+      "input_json": "[[[[[[[[[[[[[[[[1, \"s\", null, true, 1.5, {}, []]]]]]]]]]]]]]]]]",
+      "output": "[[[[[[[[[[[[[[[[{\"__type__\":\"builtins.int\"},{\"__type__\":\"builtins.str\"},{\"__type__\":\"builtins.NoneType\"},{\"__type__\":\"builtins.bool\"},{\"__type__\":\"builtins.float\"},{\"__type__\":\"builtins.dict\"},{\"__type__\":\"builtins.list\"}]]]]]]]]]]]]]]]]"
+    },
+    {
+      "input_json": "[[[[[[[[[[[[[[[[[[[[\"deep\"]]]]]]]]]]]]]]]]]]]]",
+      "output": "[[[[[[[[[[[[[[[[{\"__type__\":\"builtins.list\"}]]]]]]]]]]]]]]]]"
+    },
+    {
+      "input_json": "{\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": \"deep\"}}}}}}}}}}}}}}}}}}}}",
+      "output": "{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"__type__\":\"builtins.dict\"}}}}}}}}}}}}}}}}}"
+    },
+    {
+      "input_json": "{\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"k\": {\"leaf\": [0]}}}}}}}}}}}}}}}}",
+      "output": "{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"k\":{\"leaf\":{\"__type__\":\"builtins.list\"}}}}}}}}}}}}}}}}}"
+    }
+  ],
+  "extract_error_snippet": [
+    {
+      "input_json": "\"plain string failure\"",
+      "output": "plain string failure"
+    },
+    {
+      "input_json": "\"\"",
+      "output": "{\"error\":\"unknown tool failure\"}"
+    },
+    {
+      "input_json": "\"   \"",
+      "output": "{\"error\":\"unknown tool failure\"}"
+    },
+    {
+      "input_json": "\"multi\\nline string\"",
+      "output": "multi line string"
+    },
+    {
+      "input_json": "{\"error\": \"synthetic failure\"}",
+      "output": "synthetic failure"
+    },
+    {
+      "input_json": "{\"error\": \"\"}",
+      "output": "{\"error\":\"\"}"
+    },
+    {
+      "input_json": "{\"error\": {\"message\": \"nested message\"}}",
+      "output": "nested message"
+    },
+    {
+      "input_json": "{\"error\": {\"error\": {\"message\": \"deeper message\"}}}",
+      "output": "deeper message"
+    },
+    {
+      "input_json": "{\"error\": {\"code\": 1}}",
+      "output": "{\"error\":{\"code\":1}}"
+    },
+    {
+      "input_json": "{\"error\": {\"message\": \"\"}, \"errors\": \"second key\"}",
+      "output": "second key"
+    },
+    {
+      "input_json": "{\"errors\": \"errors as a string\"}",
+      "output": "errors as a string"
+    },
+    {
+      "input_json": "{\"errors\": [\"a\", \"b\"]}",
+      "output": "{\"errors\":[\"a\",\"b\"]}"
+    },
+    {
+      "input_json": "{\"isError\": true, \"content\": [{\"type\": \"text\", \"text\": \"first\"}, {\"type\": \"image\"}, {\"type\": \"text\", \"text\": \"second\"}]}",
+      "output": "first second"
+    },
+    {
+      "input_json": "{\"is_error\": true, \"content\": [{\"text\": \"snake case flag\"}]}",
+      "output": "snake case flag"
+    },
+    {
+      "input_json": "{\"isError\": true, \"content\": []}",
+      "output": "{\"content\":[],\"isError\":true}"
+    },
+    {
+      "input_json": "{\"isError\": \"true\", \"content\": [{\"text\": \"flag is not boolean\"}]}",
+      "output": "{\"content\":[{\"text\":\"flag is not boolean\"}],\"isError\":\"true\"}"
+    },
+    {
+      "input_json": "{\"isError\": true, \"content\": \"content is a string\"}",
+      "output": "{\"content\":\"content is a string\",\"isError\":true}"
+    },
+    {
+      "input_json": "{\"isError\": true, \"content\": [{\"text\": 5}]}",
+      "output": "{\"content\":[{\"text\":5}],\"isError\":true}"
+    },
+    {
+      "input_json": "{\"isError\": false, \"content\": [{\"text\": \"not an error\"}]}",
+      "output": "{\"content\":[{\"text\":\"not an error\"}],\"isError\":false}"
+    },
+    {
+      "input_json": "{\"tool_output\": {\"error\": \"from tool output\"}}",
+      "output": "from tool output"
+    },
+    {
+      "input_json": "{\"tool_response\": \"raw tool response text\"}",
+      "output": "raw tool response text"
+    },
+    {
+      "input_json": "{\"tool_result\": {\"isError\": true, \"content\": [{\"text\": \"from tool result\"}]}}",
+      "output": "from tool result"
+    },
+    {
+      "input_json": "{\"structuredContent\": {\"errors\": {\"message\": \"from structured content\"}}}",
+      "output": "from structured content"
+    },
+    {
+      "input_json": "{\"tool_output\": \"\", \"tool_response\": \"second wrapper\"}",
+      "output": "second wrapper"
+    },
+    {
+      "input_json": "{\"result\": {\"error\": \"not a scanned key\"}}",
+      "output": "{\"result\":{\"error\":\"not a scanned key\"}}"
+    },
+    {
+      "input_json": "{\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"error\": \"ten levels down\"}}}}}}}}}}}",
+      "output": "ten levels down"
+    },
+    {
+      "input_json": "{\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"tool_output\": {\"error\": \"past the depth cap\"}}}}}}}}}}}}}}}}}}}}}",
+      "output": "{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"tool_output\":{\"__type__\":\"builtins.dict\"}}}}}}}}}}}}}}}}}"
+    },
+    {
+      "input_json": "{\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": {\"error\": \"deep string\"}}}}}}}}}}}}}}}}}}}}",
+      "output": "{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"error\":{\"__type__\":\"builtins.dict\"}}}}}}}}}}}}}}}}}"
+    },
+    {
+      "input_json": "[\"list\", \"source\"]",
+      "output": "[\"list\",\"source\"]"
+    },
+    {
+      "input_json": "42",
+      "output": "42"
+    },
+    {
+      "input_json": "1.5",
+      "output": "1.5"
+    },
+    {
+      "input_json": "null",
+      "output": "null"
+    },
+    {
+      "input_json": "true",
+      "output": "true"
+    },
+    {
+      "input_json": "{\"error\": \"# heading failure\"}",
+      "output": "\\# heading failure"
+    },
+    {
+      "input_json": "{\"error\": \"multi\\nline\\tfailure\"}",
+      "output": "multi line failure"
+    },
+    {
+      "input_json": "{\"error\": \"postgresql://synthetic_user:synthetic-secret@db.invalid:5432/app connection refused\"}",
+      "output": "postgresql://synthetic_user:synthetic-secret@db.invalid:5432/app connection refused"
+    },
+    {
+      "input_json": "{\"b\": 2, \"a\": {\"z\": [1, 2], \"y\": null}}",
+      "output": "{\"a\":{\"y\":null,\"z\":[1,2]},\"b\":2}"
+    }
+  ]
+}

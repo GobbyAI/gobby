@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, pid_alive, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, test_hub_url_or_skip,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -571,8 +571,14 @@ impl Drain {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut samples = Vec::new();
         loop {
-            // Liveness is read before the state, so a dead sample's state was read after the reap.
-            let worker_alive = pid_alive(worker);
+            // The worker counts as gone once it is reaped: signal 0 still reaches an exited,
+            // unreaped process. Liveness is read before the state, so a gone worker's state was
+            // read after the reap.
+            let worker_alive = i32::try_from(worker).is_ok_and(|pid| {
+                // SAFETY: signal 0 only probes whether the pid names a process.
+                let probed = unsafe { libc::kill(pid, 0) };
+                probed == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            });
             if let Some(health) = self.health() {
                 samples.push(Sample {
                     state: health["gdaemon"]["admission"]["state"]

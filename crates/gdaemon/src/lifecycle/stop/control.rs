@@ -306,6 +306,15 @@ impl StopControl {
         self.0.exit_intent.subscribe()
     }
 
+    /// When a committed stop's WebSocket shutdown is cut: [`budget::T4_SERVICES`] before its
+    /// teardown end, so the services after it keep their whole allocation. None without one.
+    pub(crate) fn socket_cut(&self) -> Option<Instant> {
+        self.0
+            .exit_intent
+            .borrow()
+            .map(|budget| budget.teardown - budget::T4_SERVICES)
+    }
+
     /// Logs one teardown phase at its end. Without a committed stop it logs nothing.
     pub(crate) fn teardown_phase(&self, name: &str) {
         if self.0.exit_intent.borrow().is_some() {

@@ -3,14 +3,23 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::Write;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
+use axum::http::response::Parts as ResponseParts;
+use bytes::Bytes;
+use futures_util::FutureExt;
+use gobby_core::route_family::{ReadPoint, RouteFamily};
 use serde::{Deserialize, Serialize};
 
+use crate::front_door::FrontDoorState;
 use crate::front_door::waivers::{
     CaseSurface, WaiverManifest, is_native_extension, surface_matches, surface_matches_case,
 };
@@ -30,6 +39,97 @@ pub enum Outcome {
     Skipped,
     Waived,
     NativeExtension,
+    /// The read point moved, or could not be read, between the paired legs: the replies
+    /// prove neither parity nor a difference.
+    Unstable,
+}
+
+/// One collected leg: response head and body.
+pub(crate) type Leg = (ResponseParts, Bytes);
+
+/// Why the native leg produced no comparable response.
+pub(crate) enum NativeFailure {
+    /// The body failed to collect after the handler answered `StatusCode`.
+    Body(StatusCode),
+    /// The handler panicked.
+    Panic,
+}
+
+/// What a paired GET or HEAD records beside the proxied status.
+pub(crate) struct Paired {
+    pub outcome: Outcome,
+    pub native_status: Option<StatusCode>,
+    pub detail: Option<String>,
+}
+
+/// One read-point sample.
+enum Sample {
+    /// The route has no probe.
+    Off,
+    /// The probe failed, panicked or returned no point.
+    Failed,
+    Point(ReadPoint),
+}
+
+/// Calls the family's probe and polls it; a panic in either step is a failed sample.
+async fn sample(family: &dyn RouteFamily<FrontDoorState>, parts: &Parts) -> Sample {
+    let Ok(probe) = std::panic::catch_unwind(AssertUnwindSafe(|| family.read_point(parts))) else {
+        return Sample::Failed;
+    };
+    let Some(probe) = probe else {
+        return Sample::Off;
+    };
+    match AssertUnwindSafe(probe).catch_unwind().await {
+        Ok(Ok(point)) => Sample::Point(point),
+        Ok(Err(_)) | Err(_) => Sample::Failed,
+    }
+}
+
+/// Runs one GET or HEAD pair. With `probe` (an admitted caller with no scope refusal)
+/// the first read point is taken before `legs` is polled and the second after both legs
+/// answer; a moved, failed or missing point records `unstable`. A missing proxied answer
+/// returns its error, and a native failure records `native_error`, before any point is
+/// considered. `differ` names the first difference between the two replies.
+pub(crate) async fn paired<E>(
+    probe: Option<(&dyn RouteFamily<FrontDoorState>, &Parts)>,
+    legs: impl Future<Output = (Result<Leg, NativeFailure>, Result<Leg, E>)>,
+    differ: impl FnOnce(&ResponseParts, &[u8], &ResponseParts, &[u8]) -> Option<String>,
+) -> Result<(Paired, Leg), E> {
+    let first = match probe {
+        Some((family, parts)) => sample(family, parts).await,
+        None => Sample::Off,
+    };
+    let (native, proxied) = legs.await;
+    let (proxied_parts, proxied_body) = proxied?;
+    let stable = match (first, probe) {
+        (Sample::Off, _) | (_, None) => true,
+        (Sample::Failed, _) => false,
+        (Sample::Point(before), Some((family, parts))) => {
+            matches!(sample(family, parts).await, Sample::Point(after) if after == before)
+        }
+    };
+    let (outcome, native_status, detail) = match native {
+        Err(NativeFailure::Body(status)) => {
+            (Outcome::NativeError, Some(status), Some("body".to_owned()))
+        }
+        Err(NativeFailure::Panic) => (Outcome::NativeError, None, Some("panic".to_owned())),
+        Ok((native_parts, _)) if !stable => (Outcome::Unstable, Some(native_parts.status), None),
+        Ok((native_parts, native_body)) => {
+            let detail = differ(&native_parts, &native_body, &proxied_parts, &proxied_body);
+            let outcome = if detail.is_some() {
+                Outcome::Diff
+            } else {
+                Outcome::Match
+            };
+            (outcome, Some(native_parts.status), detail)
+        }
+    };
+    let paired = Paired {
+        outcome,
+        native_status,
+        detail,
+    };
+    Ok((paired, (proxied_parts, proxied_body)))
 }
 
 /// The parity waiver a changed behaviour reports under: its exact manifest id and
@@ -76,6 +176,14 @@ impl CompareLog {
             file: Mutex::new(file),
             write_failed: AtomicBool::new(false),
         })
+    }
+
+    /// [`Self::append`] on the blocking pool, for a caller on an async worker. It returns once
+    /// the line is written, so a reader after the request sees it.
+    pub async fn write(self: &Arc<Self>, record: Record) {
+        let log = Arc::clone(self);
+        // append reports its own failure and never panics, so the join error carries nothing.
+        let _ = tokio::task::spawn_blocking(move || log.append(&record)).await;
     }
 
     /// Writes one line with a single `write_all` on the append-mode file, so lines
@@ -132,7 +240,8 @@ impl Report {
         for outcome in self.families.values().flat_map(BTreeMap::keys) {
             match outcome {
                 Outcome::Match | Outcome::Verified => passed = true,
-                Outcome::Waived | Outcome::NativeExtension => {}
+                // Unstable is neither readiness evidence nor a failure.
+                Outcome::Waived | Outcome::NativeExtension | Outcome::Unstable => {}
                 Outcome::Diff | Outcome::NativeError | Outcome::Mismatch | Outcome::Skipped => {
                     return false;
                 }
@@ -236,3 +345,6 @@ fn check_waiver(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

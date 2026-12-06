@@ -45,8 +45,8 @@ use super::body_placeholders::{contract_body_placeholders, expand_body_placehold
 use super::compare::{first_difference, normalized_document};
 use super::corpus::{Case, Kind};
 use super::corpus_pilot::{MULTIPART_KEY, multipart_body};
-use super::mcp_session;
 use super::normalize::{NormalizeError, Window};
+use super::{Replay, classify, mcp_session, mcp_stdio, no_waivers};
 
 /// The longest a leg may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -218,7 +218,22 @@ pub async fn run_differential(
             kind: case.kind,
         });
     }
-    let verdict = if native_family(families, &case.family).is_err() {
+    let verdict = if mcp_stdio::admits(case) {
+        let observation = mcp_stdio::observe(case, window, Some(target))
+            .await
+            .map_err(|error| shape(error.to_string()))?;
+        match classify(case, &no_waivers(), &observation, window)
+            .map_err(|error| shape(error.to_string()))?
+        {
+            Replay::Match => Verdict::Match,
+            Replay::Diff { pointer } => Verdict::Diff { pointer },
+            verdict => {
+                return Err(shape(format!(
+                    "unexpected stdio replay verdict {verdict:?}"
+                )));
+            }
+        }
+    } else if native_family(families, &case.family).is_err() {
         Verdict::NoNativeBackend
     } else {
         let proxied = run_leg(case, families, RouteBackend::Proxy, target, home, proxy).await?;
