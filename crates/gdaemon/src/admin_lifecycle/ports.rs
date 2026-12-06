@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -31,13 +32,22 @@ pub trait CookiePort: Send + Sync {
     fn session_live(&self, cookie: &str) -> BoxFuture<'_, Result<bool, PortUnavailable>>;
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// The signed restart's three headers. Its `Debug` renders none of them.
+#[derive(PartialEq, Eq)]
 pub struct SignedHeaders {
     pub payload: String,
     pub nonce: String,
     pub mac: String,
 }
 
+impl fmt::Debug for SignedHeaders {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SignedHeaders(..)")
+    }
+}
+
+/// A request the worker's managed activation decides. Its `Debug` names the method and the
+/// route and renders no credential, query or body.
 #[derive(PartialEq, Eq)]
 pub struct ManagedRequest {
     pub method: Method,
@@ -49,17 +59,17 @@ pub struct ManagedRequest {
     pub identity: HeaderMap,
 }
 
-impl std::fmt::Debug for ManagedRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ManagedRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ManagedRequest")
             .field("method", &self.method)
             .field("raw_path", &self.raw_path)
-            .field("raw_query", &self.raw_query)
-            .field("body", &self.body)
-            .field("signed", &self.signed)
-            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
-            .field("identity", &self.identity)
+            .field("raw_query_len", &self.raw_query.len())
+            .field("body_len", &self.body.len())
+            .field("signed", &self.signed.is_some())
+            .field("bearer", &self.bearer.is_some())
+            .field("identity", &self.identity.keys().collect::<Vec<_>>())
             .finish()
     }
 }

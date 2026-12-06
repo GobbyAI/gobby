@@ -44,6 +44,7 @@ __all__ = [
     "SessionVariableManager",
     "StartupClaimState",
     "StartupContextClaim",
+    "variable_key_scope",
 ]
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,11 @@ def _sanitize_variables_payload(value: Any) -> Any:
 
 def _encode_variables_payload(variables: Any) -> str:
     return json.dumps(_sanitize_variables_payload(variables))
+
+
+def variable_key_scope(keys: Iterable[str]) -> list[str]:
+    """Return the sorted, sanitized key scope a projected variables read selects."""
+    return sorted(set(_sanitize_variables_payload(list(keys))))
 
 
 def _normalize_string_list(value: Any) -> list[str]:
@@ -513,8 +519,13 @@ class SessionVariableManager(SessionEditLedger, WorktreeShellCallRegistry, GitOp
 
     def get_variable_subset(self, session_id: str, keys: Iterable[str]) -> dict[str, Any]:
         """Read selected layered values without materializing the session blob."""
-        scope = sorted(set(_sanitize_variables_payload(list(keys))))
-        row = read_session_variables_row(self.db, session_id, keys=scope)
+        scope = variable_key_scope(keys)
+        return self.layer_variable_subset(
+            read_session_variables_row(self.db, session_id, keys=scope), scope
+        )
+
+    def layer_variable_subset(self, row: Mapping[str, Any], scope: list[str]) -> dict[str, Any]:
+        """Layer a row's projected ``stored``/``variables`` over its project's defaults."""
         stored = _decode_variables_payload(row["variables"]) if row["stored"] else {}
         project_id = row["project_id"]
         defaults = self._get_variable_defaults(

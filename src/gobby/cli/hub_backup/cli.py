@@ -16,6 +16,8 @@ import os
 import shutil
 import subprocess  # nosec B404 # fixed docker inspect argv, never shell=True
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -140,6 +142,22 @@ class HubBackupTarget:
     rehearsal: RehearsalProfile | None = None
 
 
+class _VerificationFailure(click.ClickException):
+    def __init__(self, check: str, error: Exception, manifest: HubBackupManifest) -> None:
+        self.check = check
+        self.manifest = manifest
+        detail = error.format_message() if isinstance(error, click.ClickException) else str(error)
+        super().__init__(f"{check} verification failed: {detail}")
+
+
+@contextmanager
+def _verification_check(check: str, manifest: HubBackupManifest) -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        raise _VerificationFailure(check, exc, manifest) from exc
+
+
 def _configured_files_home(gobby_home: Path) -> Path | None:
     bootstrap = gobby_home / "bootstrap.yaml"
     if not bootstrap.is_file():
@@ -258,6 +276,7 @@ def hub_backup(
         _require_stop_admitted(get_cli_runtime(ctx), force=force, wait=wait)
     staging_root = create_staging_directory(backup_root)
     manifest_path = backup_root / MANIFEST_NAME
+    keep_staging = False
     try:
         if target.rehearsal is None:
             stop_daemon(
@@ -281,19 +300,45 @@ def hub_backup(
                 target=target,
                 files_home=files_home,
             )
-            verify_artifacts(staging_root, manifest.artifacts)
+            with _verification_check("artifacts", manifest):
+                verify_artifacts(staging_root, manifest.artifacts)
             write_manifest(manifest, staging_root / MANIFEST_NAME)
             publish_staged_backup(staging_root, backup_root)
+    except _VerificationFailure as exc:
+        keep_staging = True
+        retained = _retain_unverified_backup(staging_root, backup_root, exc)
+        click.echo(f"Unverified backup retained at {retained}", err=True)
+        raise
     except FilesHomeArchiveError as exc:
         raise click.ClickException(str(exc)) from exc
     finally:
         try:
-            remove_staging_directory(staging_root)
+            if not keep_staging:
+                remove_staging_directory(staging_root)
         finally:
             if restart_daemon:
                 _start_daemon()
 
     _emit_result(manifest, manifest_path, json_output=json_output)
+
+
+def _retain_unverified_backup(
+    staging_root: Path, backup_root: Path, failure: _VerificationFailure
+) -> Path:
+    try:
+        write_manifest(failure.manifest, staging_root / "manifest.unverified.json")
+    except (OSError, ValueError, click.ClickException) as exc:
+        click.echo(f"Could not write the unverified backup manifest: {exc}", err=True)
+
+    suffix = staging_root.name.removeprefix(f".{backup_root.name}.").removesuffix(".tmp")
+    retained = staging_root.with_name(f"{backup_root.name}.unverified-{failure.check}-{suffix}")
+    try:
+        publish_staged_backup(staging_root, retained)
+    except (OSError, click.ClickException) as exc:
+        click.echo(f"Could not durably rename the unverified backup: {exc}", err=True)
+        if staging_root.exists():
+            return staging_root
+    return retained
 
 
 @hub_backup.command("restore")
@@ -477,7 +522,9 @@ def _run_backup(
     postgres_artifacts, postgres_details = dump_postgres(database_url, backup_root)
     postgres_details["schema_object_counts"] = schema_objects
     artifacts.extend(postgres_artifacts)
-    qdrant_artifacts, qdrant_details = snapshot_qdrant(qdrant_url, qdrant_api_key, backup_root)
+    qdrant_artifacts, qdrant_details = snapshot_qdrant(
+        qdrant_url, qdrant_api_key, backup_root, database_url=database_url
+    )
     artifacts.extend(qdrant_artifacts)
     falkordb_artifacts, falkordb_details = dump_falkordb(
         backup_root,
@@ -498,28 +545,30 @@ def _run_backup(
     if identity_artifact is not None:
         artifacts.append(identity_artifact)
 
-    stores = _verify_stores(
-        backup_root=backup_root,
-        qdrant_url=qdrant_url,
-        qdrant_api_key=qdrant_api_key,
-        probes=probes,
-        schema_objects=schema_objects,
-        roles=roles,
-        postgres_details=postgres_details,
-        qdrant_details=qdrant_details,
-        falkordb_details=falkordb_details,
-        volume_details=volume_details,
-        files_details=files_details,
-    )
-    return HubBackupManifest(
+    manifest = HubBackupManifest(
         created_at=datetime.now(UTC).isoformat(),
         gobby_version=get_version(),
         source_identity=identity,
         backup_starting_head=starting_head,
         row_count_probes=probes,
         artifacts=artifacts,
-        stores=stores,
+        stores={
+            "postgres": _store_record(POSTGRES_ARCHIVE_METHOD, postgres_details),
+            "qdrant": _store_record(QDRANT_ARCHIVE_METHOD, qdrant_details),
+            "falkordb": _store_record(FALKORDB_ARCHIVE_METHOD, falkordb_details),
+            "volumes": _store_record(VOLUMES_ARCHIVE_METHOD, volume_details),
+            "files": _store_record(FILES_ARCHIVE_METHOD, files_details),
+        },
     )
+    _verify_stores(
+        manifest,
+        backup_root=backup_root,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=qdrant_api_key,
+        schema_objects=schema_objects,
+        roles=roles,
+    )
+    return manifest
 
 
 def _archive_machine_identity(gobby_home: Path, backup_root: Path) -> ArtifactRecord | None:
@@ -592,70 +641,61 @@ def _archive_volumes(
 
 
 def _verify_stores(
+    manifest: HubBackupManifest,
     *,
     backup_root: Path,
     qdrant_url: str | None,
     qdrant_api_key: str | None,
-    probes: dict[str, int],
     schema_objects: dict[str, int],
     roles: list[dict[str, object]],
-    postgres_details: dict[str, object],
-    qdrant_details: dict[str, object],
-    falkordb_details: dict[str, object],
-    volume_details: dict[str, object],
-    files_details: dict[str, object],
-) -> dict[str, StoreRecord]:
+) -> None:
     """Prove each store restores and fold the proof into its manifest record."""
-    postgres_state, postgres_proof = verify_postgres_restore(
-        backup_root / POSTGRES_DUMP_RELPATH,
-        backup_root / GLOBALS_DUMP_RELPATH,
-        expected_probes=probes,
-        expected_roles=_role_expectations(roles),
-        expected_schema_objects=schema_objects,
-    )
-    snapshots, expected_points, expected_digests = _qdrant_expectations(qdrant_details, backup_root)
-    qdrant_state, qdrant_proof = verify_qdrant_restore(
-        qdrant_url,
-        qdrant_api_key,
-        snapshots,
-        expected_points,
-        expected_digests,
-    )
-    falkordb_state, falkordb_proof = verify_falkordb_restore(
-        backup_root / FALKORDB_DUMP_RELPATH,
-        _expected_graph_inventory(falkordb_details),
-    )
-    volumes_state, volumes_proof = verify_volume_archives(
-        _volume_archives(backup_root, volume_details),
-        _expected_volume_inventories(volume_details),
-    )
-    files_state, files_proof = verify_files_home_archive(backup_root / FILES_ARCHIVE_RELPATH)
+    with _verification_check("postgres", manifest):
+        store = manifest.stores["postgres"]
+        store.restore_verified, proof = verify_postgres_restore(
+            backup_root / POSTGRES_DUMP_RELPATH,
+            backup_root / GLOBALS_DUMP_RELPATH,
+            expected_probes=manifest.row_count_probes,
+            expected_roles=_role_expectations(roles),
+            expected_schema_objects=schema_objects,
+        )
+        store.details.update(proof)
+    with _verification_check("qdrant", manifest):
+        store = manifest.stores["qdrant"]
+        snapshots, expected_points, expected_digests = _qdrant_expectations(
+            store.details, backup_root
+        )
+        store.restore_verified, proof = verify_qdrant_restore(
+            qdrant_url, qdrant_api_key, snapshots, expected_points, expected_digests
+        )
+        store.details.update(proof)
+    with _verification_check("falkordb", manifest):
+        store = manifest.stores["falkordb"]
+        store.restore_verified, proof = verify_falkordb_restore(
+            backup_root / FALKORDB_DUMP_RELPATH,
+            _expected_graph_inventory(store.details),
+        )
+        store.details.update(proof)
+    with _verification_check("volumes", manifest):
+        store = manifest.stores["volumes"]
+        store.restore_verified, proof = verify_volume_archives(
+            _volume_archives(backup_root, store.details),
+            _expected_volume_inventories(store.details),
+        )
+        store.details.update(proof)
+    with _verification_check("files", manifest):
+        store = manifest.stores["files"]
+        store.restore_verified, proof = verify_files_home_archive(
+            backup_root / FILES_ARCHIVE_RELPATH
+        )
+        store.details.update(proof)
 
-    return {
-        "postgres": _store_record(
-            POSTGRES_ARCHIVE_METHOD, postgres_state, postgres_details, postgres_proof
-        ),
-        "qdrant": _store_record(QDRANT_ARCHIVE_METHOD, qdrant_state, qdrant_details, qdrant_proof),
-        "falkordb": _store_record(
-            FALKORDB_ARCHIVE_METHOD, falkordb_state, falkordb_details, falkordb_proof
-        ),
-        "volumes": _store_record(
-            VOLUMES_ARCHIVE_METHOD, volumes_state, volume_details, volumes_proof
-        ),
-        "files": _store_record(FILES_ARCHIVE_METHOD, files_state, files_details, files_proof),
-    }
 
-
-def _store_record(
-    archive_method: str,
-    restore_verified: VerificationState,
-    driver_details: dict[str, object],
-    restore_details: dict[str, object],
-) -> StoreRecord:
+def _store_record(archive_method: str, details: dict[str, object]) -> StoreRecord:
     return StoreRecord(
         archive_verified=_archive_verified(archive_method),
-        restore_verified=restore_verified,
-        details={**driver_details, **restore_details},
+        restore_verified=VerificationState(verified=False, method=None, timestamp=None),
+        details=details,
     )
 
 

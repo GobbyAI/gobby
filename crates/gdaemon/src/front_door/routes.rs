@@ -36,7 +36,7 @@ use crate::websocket::registry::WsRegistry;
 
 use super::FrontDoorState;
 use super::browser_testing::{self, Step};
-use super::compare::{Outcome, Record};
+use super::compare::{self, NativeFailure, Outcome, Record};
 use super::internal_call::VerifiedCredential;
 use super::proxy::{self, ForwardError};
 use super::registry::surfaces;
@@ -393,7 +393,8 @@ async fn call(router: &Router, request: Request) -> Response<Body> {
 ///
 /// The admission reaches the native leg only. A GET or HEAD whose admission was refused
 /// runs no native leg: its observed native answer is the rendered `refusal`. A write is
-/// proxied once whatever its admission.
+/// proxied once whatever its admission. Only an admitted GET or HEAD with no refusal
+/// reaches the family's read-point probe (`compare::paired`).
 async fn compare(
     entry: &Entry,
     state: &FrontDoorState,
@@ -425,38 +426,29 @@ async fn compare(
         if let Some(operation) = parts.extensions.get::<SignedOperation>() {
             native_request.extensions_mut().insert(*operation);
         }
-        let (native, proxied) = tokio::join!(
-            native_leg(&entry.router, native_request, refusal),
-            proxied_leg(state, proxied_request)
-        );
-        let (proxied_parts, proxied_body) = match proxied {
-            Ok(proxied) => proxied,
-            Err(error) => return unanswered(entry, state, &parts, error).await,
+        // Only an admitted caller with no scope refusal reaches the read-point probe.
+        let admitted = matches!(gobby_core::admission::of(&parts), Admission::Admitted(_));
+        let probe = (admitted && refusal.is_none()).then_some((entry.family, &parts));
+        let legs = async {
+            tokio::join!(
+                native_leg(&entry.router, native_request, refusal),
+                proxied_leg(state, proxied_request)
+            )
         };
-        let (outcome, native_status, detail) = match native {
-            Ok((native_parts, native_body)) => {
-                let detail = difference(&native_parts, &native_body, &proxied_parts, &proxied_body);
-                let outcome = if detail.is_some() {
-                    Outcome::Diff
-                } else {
-                    Outcome::Match
-                };
-                (outcome, Some(native_parts.status), detail)
-            }
-            Err(NativeFailure::Body(status)) => {
-                (Outcome::NativeError, Some(status), Some("body".to_owned()))
-            }
-            Err(NativeFailure::Panic) => (Outcome::NativeError, None, Some("panic".to_owned())),
-        };
+        let (pair, (proxied_parts, proxied_body)) =
+            match compare::paired(probe, legs, difference).await {
+                Ok(paired) => paired,
+                Err(error) => return unanswered(entry, state, &parts, error).await,
+            };
         let proxied_status = Some(proxied_parts.status);
         record(
             entry,
             state,
             &parts,
-            outcome,
-            native_status,
+            pair.outcome,
+            pair.native_status,
             proxied_status,
-            detail,
+            pair.detail,
         )
         .await;
         return Response::from_parts(proxied_parts, Body::from(proxied_body));
@@ -490,14 +482,6 @@ fn copy_request(parts: &Parts, body: Bytes) -> Request {
     *request.version_mut() = parts.version;
     *request.headers_mut() = parts.headers.clone();
     request
-}
-
-/// Why the native leg produced no comparable response.
-enum NativeFailure {
-    /// The body failed to collect after the handler answered `StatusCode`.
-    Body(StatusCode),
-    /// The handler panicked.
-    Panic,
 }
 
 /// Runs the native leg to a collected body, or renders `refusal` in its place. A panic

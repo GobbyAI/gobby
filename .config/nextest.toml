@@ -114,6 +114,11 @@ filter = 'package(gobby-daemon) & binary(suite) & (test(/^a1_native_replay::(nat
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
+# The A1 native replay legs seed runs whose handshakes and tool seats create hub roles.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^a1_native_replay::native_leg_/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
 # Fresh Cargo/Zig builds must not starve host tests sharing this run's machine:
 # upgrade tests exercise the product's fixed 15s budget, including rollback.
 # Include every host-prefixed module: they reuse the built executable and must
@@ -140,6 +145,12 @@ test-group = 'gterm-pty'
 [[profile.default.overrides]]
 filter = 'package(gobby-client) & binary(suite) & test(/^loop_liveness::/) & test(keystroke_latency)'
 # These acceptance measurements require isolation from sibling test workloads.
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# Each runs the Python proof generator for longer than the leak-timeout period, so a
+# test spawned beside it can read as leaky (see the leak-timeout note above).
+filter = 'package(gobby-workflows) & binary(prepared_regex) & (test(=every_rule_pattern_compiles) | test(=changed_patterns_preserve_consumer_observables))'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
@@ -191,6 +202,31 @@ test-group = 'serial-db'
 # workers, so they take the same one slot rather than starve each other's imports.
 filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::/)'
 test-group = 'harness-full-daemon'
+
+[[profile.default.overrides]]
+# These periodic tests drive real worker children and under load run past the leak-timeout
+# period (each named test has taken 50 s or more, most stop tests 10 s or more). A test
+# spawned beside one can inherit a capture pipe and read as leaky (see the leak-timeout
+# note above), so each runs alone. The test group set above still applies.
+filter = '''package(gobby-daemon) & (
+    test(/^lifecycle::backend::periodic::tests::stop_tests::/) |
+    test(=lifecycle::backend::periodic::tests::a_drain_that_raised_attaches_nothing_while_the_native_group_runs) |
+    test(=lifecycle::backend::periodic::tests::a_failed_agent_lifecycle_monitor_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_failed_core_services_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_failed_cron_scheduler_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_failed_system_automation_start_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_lookup_failure_attaches_nothing_while_the_native_group_runs) |
+    test(=lifecycle::backend::periodic::tests::a_second_retire_for_a_replaced_generation_through_the_public_sender_is_ignored) |
+    test(=lifecycle::backend::periodic::tests::a_stop_drain_sends_the_signalled_worker_no_periodic_frame) |
+    test(=lifecycle::backend::periodic::tests::an_announced_stop_sends_the_worker_no_further_periodic_frame) |
+    test(=lifecycle::backend::periodic::tests::python_mode_starts_neither_driver_binds_no_native_and_sends_no_periodic_frame) |
+    test(=lifecycle::backend::periodic::tests::ready_arm_creates_an_exchange_driver_and_attaches_it) |
+    test(=lifecycle::backend::periodic::tests::retire_arm_ignores_a_stale_generation_and_the_current_worker_keeps_serving) |
+    test(=lifecycle::backend::periodic::tests::retire_arm_marks_recovery_pending_before_backoff_and_respawns) |
+    test(=lifecycle::backend::periodic::tests::retire_revokes_published_readiness_before_backoff) |
+    test(=lifecycle::backend::periodic::tests::the_worker_ops_handle_follows_each_generation_with_a_fresh_stop_flag)
+)'''
+threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 # The support crate's database tests create and drop per-run databases on the shared test hub,

@@ -51,3 +51,22 @@ fn socket_dir_override_wins_over_both_rules() {
     assert_eq!(socket_directory(Path::new(LONG_HOME), &env), expected);
     assert_eq!(socket_directory(Path::new(SHORT_HOME), &env), expected);
 }
+
+/// Dropping the directory lock frees it even while a child still holds a copy of its
+/// description, so the next writer is never kept out because this process was starting a child.
+#[test]
+fn dropping_the_directory_lock_frees_it_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+    use crate::nodes::mid_spawn::{MidSpawnChild, lock_is_free};
+
+    let directory = tempfile::tempdir()?;
+    let lock = super::lock_directory(directory.path())?;
+    let child = MidSpawnChild::start()?;
+    drop(lock);
+    let free = lock_is_free(&directory.path().join(super::LOCK_NAME))?;
+    child.finish()?;
+    assert!(
+        free,
+        "the dropped directory lock stayed held through the child's copy"
+    );
+    Ok(())
+}
