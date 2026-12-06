@@ -490,9 +490,13 @@ fn admit(admission: &Admission) -> Result<Confined, Refusal> {
         Admission::Admitted(caller) => match caller {
             Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass => Ok(None),
             Caller::BrowserConfined(confinement) => Ok(Some(confinement.project_id.clone())),
-            Caller::Agent(_) | Caller::Internal { .. } | Caller::DaemonOwned { .. } => {
-                refused("route_not_permitted")
-            }
+            // A renewal bearer and a runtime grant are admitted only on the runtime handshake
+            // and the grant routes.
+            Caller::Agent(_)
+            | Caller::AgentRenewal(_)
+            | Caller::RuntimeGrant(_)
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. } => refused("route_not_permitted"),
         },
     }
 }

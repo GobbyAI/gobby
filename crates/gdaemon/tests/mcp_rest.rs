@@ -24,10 +24,12 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderName, HeaderValue, Method, Request, Response};
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::json::Json;
 use gobby_core::json::{COMPACT, dumps};
+use gobby_core::mcp::ToolCaller;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
@@ -41,7 +43,8 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::mcp::compat_client::{CallReq, DecidedPair, PreparedTicket};
 use gobby_daemon::mcp::rest::CALL_PATH;
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::surface::{GatewayMount, GatewaySurface};
+use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
@@ -53,6 +56,7 @@ pub(crate) use crate::common::rest_fixture::{
     AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home,
 };
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION};
+use crate::mcp_mount::CLASS_A_USER;
 
 /// Python's proxy namespace, which names no real server.
 const NAMESPACE: &str = "gobby";
@@ -184,6 +188,10 @@ async fn send(door: &FrontDoor, request: &Req) -> Reply {
     )
     .await
     .expect("the door answers within a minute");
+    read_reply(response).await
+}
+
+async fn read_reply(response: Response<Body>) -> Reply {
     let status = response.status().as_u16();
     let bytes = response
         .into_body()
@@ -543,6 +551,57 @@ fn list_routes_break_glass_and_python_only_bodies_relay_whole() {
             (0, 0)
         );
         assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+    });
+}
+
+#[test]
+fn gateway_wrapper_requires_verified_caller() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let wrapped = || {
+            Req::call(NATIVE, "native_tool", json!({"a": 1}))
+                .wrapped()
+                .without("authorization")
+        };
+        let missing = fixture.send(&wrapped()).await;
+        assert_eq!(missing.status, 401, "{missing:?}");
+        assert!(fixture.log.relays().is_empty());
+
+        let by_break_glass = wrapped().set("x-gobby-break-glass", BREAK_GLASS);
+        let python = relayed(&by_break_glass.method, &by_break_glass.target);
+        assert_eq!(fixture.send(&by_break_glass).await, python);
+
+        let agent = Admission::Admitted(Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: AGENT_SESSION.into(),
+            project_id: CALLER_PROJECT.into(),
+            machine_id: AGENT_MACHINE.into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 1_700_000_000,
+            exp: 4_000_000_000,
+        }));
+        // Drive the claim directly to exercise admissions the public door cannot deliver
+        // to this route without a verified credential.
+        for admission in [Admission::Unauthenticated, agent] {
+            let mut request = wrapped().build();
+            request.extensions_mut().insert(admission);
+            let result = GatewaySurface
+                .serve_claim(&fixture.state, PEER.parse().expect("fixture peer"), request)
+                .await;
+            let Err(response) = result else {
+                panic!("gateway claim did not answer the wrapped request");
+            };
+            assert_eq!(read_reply(response).await, python);
+        }
+        assert_eq!(fixture.log.relays().len(), 3);
+        assert!(fixture.log.handed().is_empty());
+        assert!(fixture.log.callers().is_empty());
+        assert!(fixture.log.contexts().is_empty());
+        assert!(fixture.log.ops().is_empty());
+        assert!(fixture.log.sends().is_empty());
+        assert_eq!(fixture.log.leases.load(Ordering::SeqCst), 0);
     });
 }
 
@@ -1167,6 +1226,79 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
                 json!({"a": 1})
             )]
         );
+        assert_eq!(
+            fixture.log.callers(),
+            [Some(ToolCaller::Session {
+                session_id: AGENT_SESSION.into(),
+                user_id: None,
+                project_id: CALLER_PROJECT.into(),
+            })],
+        );
+    });
+}
+
+#[test]
+fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
+    const RUN: &str = "4b000000-0000-4000-8000-000000000001";
+    const EXECUTION: &str = "4b000000-0000-4000-8000-000000000002";
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        for (kind, agent_run_id, managed_execution_id, header, owner) in [
+            ("agent_run", Some(RUN), None, "x-gobby-agent-run-id", RUN),
+            (
+                "tool_chat",
+                None,
+                Some(EXECUTION),
+                "x-gobby-managed-execution-id",
+                EXECUTION,
+            ),
+        ] {
+            let token = mint_agent_token(
+                &SIGNING_KEY,
+                &AgentTokenClaims {
+                    session_id: AGENT_SESSION,
+                    project_id: CALLER_PROJECT,
+                    machine_id: AGENT_MACHINE,
+                    iat: 1_700_000_000,
+                    exp: 4_000_000_000,
+                    agent_run_id,
+                    managed_execution_id,
+                    kind: Some(kind),
+                },
+            );
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let arguments = json!({"a": 1});
+            let mut decided = allow(NATIVE, "native_tool", arguments.clone(), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            let request = Req::per_tool(NATIVE, "native_tool", arguments.clone())
+                .agent()
+                .set("authorization", &format!("Bearer {token}"))
+                .set(header, owner);
+            assert_eq!(
+                fixture.send(&request).await,
+                ok(json!({"success": true, "echo": arguments})),
+                "{kind}",
+            );
+        }
+        assert_eq!(
+            fixture.log.callers(),
+            [
+                Some(ToolCaller::Agent {
+                    session_id: AGENT_SESSION.into(),
+                    user_id: None,
+                    agent_run_id: Some(RUN.into()),
+                    project_id: CALLER_PROJECT.into(),
+                }),
+                Some(ToolCaller::Agent {
+                    session_id: AGENT_SESSION.into(),
+                    user_id: None,
+                    agent_run_id: None,
+                    project_id: CALLER_PROJECT.into(),
+                }),
+            ],
+        );
     });
 }
 
@@ -1182,8 +1314,28 @@ fn a_rest_config_write_runs_for_an_api_key_and_a_class_a_cookie_as_the_operator(
     hub.class_a_session(&token);
     hub.runtime.block_on(async {
         let fixture = Fixture::configuring(&hub).await;
+        let unverified = json!({
+            "user_id": CLASS_A_USER,
+            "class": "agent",
+            "machine_id": AGENT_MACHINE,
+        });
         let by_key = fixture
-            .send(&Req::call(NATIVE, CONFIG_WRITE, json!({})))
+            .send(
+                &Req::post(
+                    "/api/mcp/tools/call",
+                    &json!({
+                        "server_name": NATIVE,
+                        "tool_name": CONFIG_WRITE,
+                        "user_id": unverified["user_id"],
+                        "class": unverified["class"],
+                        "machine_id": unverified["machine_id"],
+                        "arguments": unverified,
+                    }),
+                )
+                .set("x-gobby-user-id", CLASS_A_USER)
+                .set("x-gobby-caller-class", "agent")
+                .set("x-gobby-machine-id", AGENT_MACHINE),
+            )
             .await;
         let by_cookie = fixture
             .send(
@@ -1197,6 +1349,17 @@ fn a_rest_config_write_runs_for_an_api_key_and_a_class_a_cookie_as_the_operator(
         assert_eq!(
             fixture.log.principals(),
             [Some("operator".to_owned()), Some("operator".to_owned())]
+        );
+        assert_eq!(
+            fixture.log.callers(),
+            [
+                Some(ToolCaller::ApiKey {
+                    user_id: "user-1".into(),
+                }),
+                Some(ToolCaller::Browser {
+                    user_id: CLASS_A_USER.into(),
+                }),
+            ],
         );
     });
 }
@@ -1517,7 +1680,9 @@ fn a_native_schema_answers_natively_and_leases_only_under_enforcement() {
         let schema = ok(json!({
             "success": true,
             "name": "native_tool",
-            "inputSchema": {},
+            "inputSchema": {"type": "object", "properties": {
+                "a": {}, "class": {}, "machine_id": {}, "user_id": {},
+            }},
             "server": NATIVE,
             "description": "A REST fixture tool",
         }));

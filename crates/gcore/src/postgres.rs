@@ -18,6 +18,10 @@ use std::time::Duration;
 
 pub use crate::libpq::{InvalidDatabaseUrl, TlsConnectorUnavailable};
 
+mod sslmode;
+pub use sslmode::has_unrecognized_ssl_mode;
+pub(crate) use sslmode::normalize_sslmode_for_parser;
+
 const GOBBY_APPLICATION_NAME: &str = "gobby-cli";
 const MANAGED_APPLICATION_NAME_PREFIX: &str = "gobby-agent-";
 /// Bound for one whole connect attempt when the URL sets no `connect_timeout`.
@@ -206,10 +210,18 @@ fn connect(database_url: &str) -> anyhow::Result<Client> {
 }
 
 fn connect_once(database_url: &str) -> anyhow::Result<Client> {
+    connect_readwrite_without_grant_reporting_tls_fallback(database_url, |_| {})
+}
+
+/// Connect without grant recovery and report any TLS fallback from the bounded connect thread.
+pub fn connect_readwrite_without_grant_reporting_tls_fallback(
+    database_url: &str,
+    on_tls_fallback: impl FnOnce(TlsFallback) + Send + 'static,
+) -> anyhow::Result<Client> {
     let requested_ssl_mode = requested_ssl_mode(database_url);
     let config = connection_config(database_url)?;
     let mode = requested_ssl_mode.unwrap_or_else(|| requested_ssl_mode_from_config(&config));
-    connect_bounded(config, mode)
+    connect_bounded(config, mode, on_tls_fallback)
 }
 
 /// Run one connect attempt under a bound that covers the whole handshake.
@@ -239,7 +251,11 @@ fn connect_once(database_url: &str) -> anyhow::Result<Client> {
 /// parked on one socket for the life of the process. Every caller of this
 /// module is a short-lived CLI process, so the parked thread dies with the
 /// process instead of accumulating; long-running services use the async pool.
-fn connect_bounded(config: postgres::Config, mode: RequestedSslMode) -> anyhow::Result<Client> {
+fn connect_bounded(
+    config: postgres::Config,
+    mode: RequestedSslMode,
+    on_tls_fallback: impl FnOnce(TlsFallback) + Send + 'static,
+) -> anyhow::Result<Client> {
     let bound = config
         .get_connect_timeout()
         .copied()
@@ -250,7 +266,7 @@ fn connect_bounded(config: postgres::Config, mode: RequestedSslMode) -> anyhow::
     std::thread::Builder::new()
         .name("gobby-postgres-connect".to_string())
         .spawn(move || {
-            let _ = sender.send(connect_for_mode(&config, mode));
+            let _ = sender.send(connect_for_mode(&config, mode, on_tls_fallback));
         })
         .context("failed to start the bounded PostgreSQL hub connect")?;
 
@@ -385,7 +401,31 @@ pub(crate) fn endpoint_label(config: &postgres::Config) -> String {
     format!("{host}:{port}")
 }
 
-fn connect_for_mode(config: &postgres::Config, mode: RequestedSslMode) -> anyhow::Result<Client> {
+/// Credential-free reason a synchronous connection is retrying without TLS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsFallback {
+    ConnectorUnavailable,
+    ConnectionFailed,
+}
+
+impl std::fmt::Display for TlsFallback {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectorUnavailable => {
+                std::fmt::Display::fmt(&TlsConnectorUnavailable, formatter)
+            }
+            Self::ConnectionFailed => {
+                formatter.write_str("failed to connect to the Gobby PostgreSQL hub")
+            }
+        }
+    }
+}
+
+fn connect_for_mode(
+    config: &postgres::Config,
+    mode: RequestedSslMode,
+    on_tls_fallback: impl FnOnce(TlsFallback),
+) -> anyhow::Result<Client> {
     match mode {
         RequestedSslMode::Disable => config
             .connect(NoTls)
@@ -396,6 +436,11 @@ fn connect_for_mode(config: &postgres::Config, mode: RequestedSslMode) -> anyhow
                 log::debug!(
                     "PostgreSQL sslmode=prefer TLS attempt failed; retrying without TLS: {error}"
                 );
+                on_tls_fallback(if error.is::<TlsConnectorUnavailable>() {
+                    TlsFallback::ConnectorUnavailable
+                } else {
+                    TlsFallback::ConnectionFailed
+                });
                 config
                     .connect(NoTls)
                     .context("failed to connect to the Gobby PostgreSQL hub")
@@ -429,73 +474,11 @@ pub(crate) fn requested_ssl_mode_from_config(config: &postgres::Config) -> Reque
 }
 
 pub(crate) fn requested_ssl_mode(database_url: &str) -> Option<RequestedSslMode> {
-    let value = sslmode_value(database_url)?;
-    match value.as_str() {
-        "disable" => Some(RequestedSslMode::Disable),
-        "prefer" => Some(RequestedSslMode::Prefer),
-        "require" => Some(RequestedSslMode::Require),
-        "verify-ca" => Some(RequestedSslMode::VerifyCa),
-        "verify-full" => Some(RequestedSslMode::VerifyFull),
-        _ => {
-            log::debug!("unrecognized PostgreSQL sslmode value `{value}`; using parser default");
-            None
-        }
+    let (_, mode) = sslmode::explicit_ssl_mode(database_url)?;
+    if mode.is_none() {
+        log::debug!("unrecognized PostgreSQL sslmode value `<redacted>`; using parser default");
     }
-}
-
-fn sslmode_value(database_url: &str) -> Option<String> {
-    if let Some((_, query)) = database_url.split_once('?') {
-        return query.split('&').find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key == "sslmode").then(|| normalize_sslmode_token(value))
-        });
-    }
-
-    crate::libpq::split_keyword_dsn_tokens(database_url)
-        .into_iter()
-        .find_map(|part| {
-            let (key, value) = part.split_once('=')?;
-            (key == "sslmode").then(|| normalize_sslmode_token(value))
-        })
-}
-
-pub(crate) fn normalize_sslmode_for_parser(database_url: &str) -> String {
-    if let Some((base, query)) = database_url.split_once('?') {
-        let query = query
-            .split('&')
-            .map(normalize_sslmode_pair)
-            .collect::<Vec<_>>()
-            .join("&");
-        return format!("{base}?{query}");
-    }
-
-    crate::libpq::split_keyword_dsn_tokens(database_url)
-        .into_iter()
-        .map(normalize_sslmode_pair)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn normalize_sslmode_pair(pair: &str) -> String {
-    let Some((key, value)) = pair.split_once('=') else {
-        return pair.to_string();
-    };
-    if key != "sslmode" {
-        return pair.to_string();
-    }
-    let token = normalize_sslmode_token(value);
-    if matches!(token.as_str(), "verify-ca" | "verify-full") {
-        "sslmode=require".to_string()
-    } else {
-        format!("sslmode={token}")
-    }
-}
-
-fn normalize_sslmode_token(value: &str) -> String {
-    value
-        .trim_matches('\'')
-        .trim_matches('"')
-        .to_ascii_lowercase()
+    mode
 }
 
 fn connect_with_tls_unverified(config: &postgres::Config) -> anyhow::Result<Client> {
@@ -780,6 +763,21 @@ mod tests {
     }
 
     #[test]
+    fn sslmode_debug_redacts_mis_split_userinfo() {
+        let (_, records) = crate::test_log::capture(|| {
+            requested_ssl_mode("postgresql://user:?sslmode=fixture-password@localhost/db")
+        });
+
+        assert_eq!(
+            records
+                .iter()
+                .map(crate::test_log::Captured::line)
+                .collect::<Vec<_>>(),
+            ["DEBUG: unrecognized PostgreSQL sslmode value `<redacted>`; using parser default"]
+        );
+    }
+
+    #[test]
     fn quoted_verify_sslmodes_normalize_for_postgres_parser() {
         assert_eq!(
             requested_ssl_mode("postgresql://localhost/db?sslmode='verify-full'"),
@@ -973,21 +971,16 @@ mod tests {
 
     #[test]
     fn tcp_probe_budget_covers_a_stalled_resolver() {
-        // Stands in for a DNS lookup that never answers: the probe body blocks well
-        // past the budget, and the caller must still return within it.
-        let started = std::time::Instant::now();
-        let probe = probe_within(TCP_PROBE_TIMEOUT, || {
-            std::thread::sleep(Duration::from_secs(30));
+        // Stand in for a DNS lookup that cannot finish until its caller returns.
+        let (release, blocked) = mpsc::channel::<()>();
+        let probe = probe_within(TCP_PROBE_TIMEOUT, move || {
+            let _ = blocked.recv();
             TcpProbe::Reachable
         });
-        let elapsed = started.elapsed();
+        drop(release);
         assert_eq!(
             probe,
             TcpProbe::Unknown("probe did not finish within 1.0s".to_string())
-        );
-        assert!(
-            elapsed < TCP_PROBE_TIMEOUT + Duration::from_millis(500),
-            "a stalled probe must not hold the caller past its budget: {elapsed:?}"
         );
     }
 }

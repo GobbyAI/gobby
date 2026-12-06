@@ -333,7 +333,7 @@ Targets:
 - `tests/contracts/http/cron-browser.json`
 - `tests/contracts/http/manifest.json::*` — scope-reason: register the Cron corpus with Python origin
 - `tests/contracts/test_cron_oracle.py`
-- `docs/contracts/parity-waivers.json`
+- `docs/contracts/parity-waivers.json::waivers`
 
 **Research context:** Existing oracles are
 `src/gobby/storage/cron_schedule.py::compute_next_run`,
@@ -547,9 +547,9 @@ Targets:
 - `Cargo.lock`
 - `crates/gcron/Cargo.toml`
 - `crates/gcron/src/lib.rs`
-- `crates/gcron/src/model.rs`
-- `crates/gcron/src/schedule.rs`
-- `crates/gcron/tests/schedule.rs`
+- `crates/gcron/src/model.rs::*` — scope-reason: define the portable job, run, schedule and action model and wire conversions
+- `crates/gcron/src/schedule.rs::*` — scope-reason: implement and validate next-instant calculation for every schedule variant
+- `crates/gcron/tests/schedule.rs::*` — scope-reason: cover the schedule oracle, recurring and one-shot rules, time zones and DST
 - `crates/gdaemon/Cargo.toml`
 - `crates/gcode/Cargo.toml`
 - `crates/ghook/Cargo.toml`
@@ -591,10 +591,10 @@ required release carriers. One pure schedule/value contract remains the outcome.
 `kind: deliverable`
 
 Targets:
-- `crates/gcron/src/jobs.rs`
+- `crates/gcron/src/jobs.rs::*` — scope-reason: implement the complete job repository and system-row mutation contract
 - `crates/gcron/src/lib.rs`
 - `crates/gcron/src/system_jobs.rs`
-- `crates/gcron/tests/jobs.rs`
+- `crates/gcron/tests/jobs.rs::*` — scope-reason: exercise the job repository, system protection, parking and project cleanup
 - `crates/gdaemon/Cargo.toml`
 - `Cargo.lock`
 - `src/gobby/install/version_pins.py::*` — scope-reason: release pin for the gcron dependency change
@@ -649,10 +649,10 @@ Planned: isolated `cargo test -p gobby-cron --test jobs` and release-pin pytest.
 `kind: deliverable`
 
 Targets:
-- `crates/gcron/src/runs.rs`
+- `crates/gcron/src/runs.rs::*` — scope-reason: implement run history, child hydration and owner-scoped run queries for admission
 - `crates/gcron/src/lib.rs`
-- `crates/gcron/src/admission.rs`
-- `crates/gcron/tests/admission.rs`
+- `crates/gcron/src/admission.rs::*` — scope-reason: implement scheduled and manual admission and their shared transaction and lock protocol
+- `crates/gcron/tests/admission.rs::*` — scope-reason: exercise both admission paths, their row-order races and run history
 - `crates/gdaemon/Cargo.toml`
 - `Cargo.lock`
 - `src/gobby/install/version_pins.py::*` — scope-reason: release pin for native admission
@@ -692,13 +692,14 @@ including competing native/native and native/Python transactions.
 `kind: deliverable`
 
 Targets:
-- `crates/gcron/src/scheduler.rs`
+- `crates/gcron/src/scheduler.rs::*` — scope-reason: implement the tick, reconciliation and shutdown state machine and its owner fencing
 - `crates/gcron/src/lib.rs`
 - `crates/gcron/src/recovery.rs`
-- `crates/gcron/src/output_files.rs`
-- `crates/gcron/src/runs.rs` — edit the file created by 2.1 to couple all run deletion to owned-output cleanup
-- `crates/gcron/src/jobs.rs` — edit the file created by 1.3 to retain output cleanup on job deletion/cascade
-- `crates/gcron/tests/scheduler.rs`
+- `crates/gcron/src/output_files.rs::*` — scope-reason: establish output ownership, lifecycle and identity-gated cleanup
+- `crates/gcron/src/runs.rs::*` — scope-reason: couple all run deletion entry points and their helpers to owned-output cleanup
+- `crates/gcron/src/jobs.rs::*` — scope-reason: couple ordinary, project, obsolete and system job deletion and their cascades to owned-output cleanup
+- `crates/gcron/src/jobs/deletion.rs::*` — scope-reason: job deletion and post-commit capture cleanup
+- `crates/gcron/tests/scheduler.rs::*` — scope-reason: exercise tick, reconciliation, shutdown and every scheduler-owned cleanup path
 - `crates/gdaemon/Cargo.toml`
 - `Cargo.lock`
 - `src/gobby/install/version_pins.py::*` — scope-reason: release pin for the scheduler state machine
@@ -739,10 +740,12 @@ unpublished reference, prevents orphan deletion. Never unlink another object's
 replacement or rely on a removed DB reference to rediscover its path. Bound
 each namespace scan to 500 entries with continuation in the existing lease-
 owned cleanup loop; this is deletion recovery, not an independent TTL/queue.
-At crash recovery preserve any partial raw bytes for the failed owned run,
-finish safe publication where provable, and record capture failure explicitly
-otherwise. Stop writers before lease transfer. Test DB commit/unlink failures,
-process loss between commit and unlink, and active/foreign locator protection.
+At crash recovery preserve admitted raw bytes. Report the identity of a
+receipted stage for an interrupted run and keep the stage until run deletion.
+Leave unreceipted temporary bytes on disk and report capture as unproven for an
+interrupted shell that started. Stop writers before lease transfer. Test DB
+commit/unlink failures, process loss between commit and unlink, and
+active/foreign locator protection.
 Planned: `cargo test -p gobby-cron --test scheduler`, with frozen time,
 two-machine fixtures, injected transaction/callback failures and crash restart.
 
@@ -762,12 +765,12 @@ is #24968. Additional targets attach deletion paths and release carriers.
 `kind: deliverable`
 
 Targets:
-- `crates/gcron/src/executor.rs`
+- `crates/gcron/src/executor.rs::*` — scope-reason: implement action execution, result normalization and timeout selection
 - `crates/gcron/src/lib.rs`
-- `crates/gcron/src/shell.rs`
-- `crates/gcron/src/output_files.rs` — edit the file created by 2.2 to stream raw shell bytes through the shared capability
-- `crates/gcron/src/runs.rs` — edit the file created by 2.1 to persist inline output and all capture metadata in one completion update
-- `crates/gcron/tests/executor.rs`
+- `crates/gcron/src/shell.rs::*` — scope-reason: implement the shell action boundary, timeout and owned process cleanup
+- `crates/gcron/src/output_files.rs::*` — scope-reason: connect raw persistence, inline projection and capture verification to shared descriptor operations
+- `crates/gcron/src/runs.rs::*` — scope-reason: persist inline output and all capture metadata in one run completion update
+- `crates/gcron/tests/executor.rs::*` — scope-reason: exercise handler and shell output, failure, timeout and cancellation behavior
 - `crates/gdaemon/Cargo.toml`
 - `Cargo.lock`
 - `src/gobby/install/version_pins.py::*` — scope-reason: release pin for native inline actions
@@ -807,8 +810,9 @@ The four D7 read/history surface waivers from 1.1 cover changed output and new
 metadata; ordinary output text remains exact.
 
 D6 deliberately strengthens Python's timeout terminate-without-wait behavior.
-Timeout/cancellation kills and awaits the owned process, escalating to a force
-kill if TERM is ignored, then drains the bounded pipe before terminalization.
+Timeout sends TERM followed by group KILL without a timed grace. Cancellation
+sends group KILL immediately. Await the owned leader, then drain the pipe's
+buffered bytes without waiting for any surviving writer before terminalization.
 Use the existing runtime process/cancellation facility; do not leave an owned
 child alive when a terminal run is reported. Cite `cron.run-job.timeout-reap`,
 `cron.mcp-run-job.timeout-reap` and `cron.cli-run.timeout-reap`; preserve the
@@ -970,11 +974,11 @@ service constructors and isolated databases; fake business effects, not Python.
 `kind: deliverable`
 
 Targets:
-- `crates/gdaemon/src/cron_runtime.rs`
+- `crates/gdaemon/src/cron_runtime.rs::*` — scope-reason: wire the complete passive Cron runtime and its activation and event seams
 - `crates/gdaemon/src/lib.rs`
 - `crates/gdaemon/src/state.rs::*` — scope-reason: construct and cancel the single Cron owner with the hub lease
 - `crates/gdaemon/src/state_services.rs::*` — scope-reason: publish the Cron service handle alongside native services
-- `crates/gdaemon/tests/cron_runtime.rs`
+- `crates/gdaemon/tests/cron_runtime.rs::*` — scope-reason: exercise role and lease admission, recovery ordering and committed events
 - `crates/gdaemon/Cargo.toml`
 - `Cargo.lock`
 - `src/gobby/install/version_pins.py::*` — scope-reason: release pin for hub runtime wiring
@@ -1084,7 +1088,7 @@ for the inventory threshold.
 
 Targets:
 - `crates/gcron/src/http_output.rs`
-- `crates/gcron/src/output_files.rs` — edit the file created by 2.2 to read the admitted run's raw bytes through shared held descriptors
+- `crates/gcron/src/output_files.rs::*` — scope-reason: add admitted raw range reads and validate locators with the existing held-descriptor helpers
 - `crates/gcron/src/family.rs` — edit the file created by 3.1 to claim the additional output-read route
 - `crates/gcron/src/lib.rs`
 - `crates/gcron/tests/http_output.rs`
@@ -1199,7 +1203,7 @@ Targets:
 - `crates/gdaemon/src/lease/admin_api.rs::*` — scope-reason: expose a bounded native all-active count for local cooperative handoff
 - `crates/gdaemon/src/lifecycle/mod.rs`
 - `crates/gdaemon/src/main.rs::*` — scope-reason: enforce the shared Cron guard from native lifecycle command entry points
-- `crates/gdaemon/src/cron_runtime.rs` — edit the file created by 2.8 to expose owner-local protection and forced cancellation to lifecycle commands
+- `crates/gdaemon/src/cron_runtime.rs::*` — scope-reason: expose owner-local protection and forced cancellation to lifecycle commands through runtime admission and cancellation state
 - `crates/gdaemon/tests/cron_protection.rs`
 - `crates/gdaemon/Cargo.toml`
 - `Cargo.lock`
@@ -1403,7 +1407,7 @@ the single outcome is trustworthy compare evidence for this family.
 
 Targets:
 - `crates/gcron/src/family.rs` — edit the file created by 3.1 to make Native the family default after parity
-- `crates/gdaemon/src/cron_runtime.rs` — edit the file created by 2.8 to coordinate scheduler admission with the takeover boundary
+- `crates/gdaemon/src/cron_runtime.rs::*` — scope-reason: coordinate scheduled and manual admission, activation and lifecycle with the takeover boundary
 - `src/gobby/runner_init/orchestration.py::*` — scope-reason: replace Python cron construction with the bounded transition binding
 - `src/gobby/runner_init/orchestration_services.py`
 - `src/gobby/runner_cron_client.py`
@@ -1476,9 +1480,9 @@ admission-owner transfer. More than six files are wiring, tests and releases.
 Targets:
 - `crates/gcron/src/mailbox_retention.rs`
 - `crates/gcron/src/lib.rs`
-- `crates/gcron/src/scheduler.rs`
+- `crates/gcron/src/scheduler.rs::*` — scope-reason: bind mailbox retention to the existing cleanup cadence and scheduler lease
 - `crates/gcron/tests/mailbox_retention.rs`
-- `crates/gdaemon/src/cron_runtime.rs`
+- `crates/gdaemon/src/cron_runtime.rs::*` — scope-reason: install the mailbox retention binding through the existing runtime cleanup group and lifecycle
 - `src/gobby/runner_maintenance/messaging.py::*` — scope-reason: delete only the mailbox adapter branch from communications cleanup
 - `tests/communications/test_cleanup.py::*` — scope-reason: preserve communications and attachment cleanup after mailbox extraction
 - `tests/communications/test_communications_maintenance.py::*` — scope-reason: stop expecting the removed mailbox adapter call
@@ -1661,8 +1665,8 @@ Targets:
 - `src/gobby/runner.py::*` — scope-reason: remove Python scheduler/nightly fields and their type imports
 - `src/gobby/runner_cron_client.py`
 - `src/gobby/runner_init/servers.py::*` — scope-reason: route retained Python callers through the native service client and drop executor/event wiring
-- `src/gobby/runner_lifecycle_subsystems.py::*` — operation: delete-lines — base-blob: e37cc910330a11e0df8f3bf9c606fa5113bb54ba — lines: 52, 338-339, 746 — scope-reason: remove only the Python Cron startup phase and function
-- `src/gobby/runner_lifecycle_shutdown.py::*` — operation: delete-lines — base-blob: b2aca3939c682863c87789d2f67d9a6f84d17afd — lines: 355-364 — scope-reason: remove only the Python Cron shutdown block
+- `src/gobby/runner_lifecycle_subsystems.py::*` — operation: delete-lines — base-blob: 96ec8fb38576e6897fdf84b5722ae2b2a704f7da — lines: 57, 343-344, 751 — scope-reason: remove only the Python Cron startup phase and function
+- `src/gobby/runner_lifecycle_shutdown.py::*` — operation: delete-lines — base-blob: d933e2c7b6de5ed719a7f0824f96a639c2038bac — lines: 372-381 — scope-reason: remove only the Python Cron shutdown block
 - `src/gobby/runner_broadcasting.py::*` — scope-reason: remove only Cron completion wiring now emitted by the native broker
 - `src/gobby/servers/_app_routes.py::*` — scope-reason: remove the deleted Cron router import/registration
 - `src/gobby/servers/routes/admin/_lifecycle.py::*` — scope-reason: native protected-run query and guard replace Python Cron references

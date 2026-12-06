@@ -44,7 +44,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Request, Response};
 use futures_util::FutureExt;
 use gobby_core::admission::Admission;
-use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_results::envelope::ResultForm;
@@ -429,6 +429,7 @@ impl Call<'_> {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
                         principal: handler_principal(&context),
+                        caller: handler_caller(&context),
                         intent: read.intent.clone(),
                         ..ToolContext::default()
                     };
@@ -648,15 +649,25 @@ pub(super) fn handler_pair(context: &CallContext) -> (Option<String>, Option<Str
     }
 }
 
-/// The principal a Native handler is given, on `/mcp`, REST and in process alike, from the
-/// authority of the authorized scope when the policy authorized one, else the caller
-/// context's (see [`authority_principal`]); none when the call carries no authority.
+/// The authority a Native handler runs under, on `/mcp`, REST and in process alike: the
+/// authorized scope's when the policy authorized one, else the caller context's; none when
+/// the call carries no authority.
+fn handler_authority(context: &CallContext) -> Option<&EffectAuthority> {
+    match context.authorized_scope.get() {
+        Some(scope) => Some(scope.authority()),
+        None => context.effect_authority.as_ref(),
+    }
+}
+
+/// The principal a Native handler is given, from its [`handler_authority`] (see
+/// [`authority_principal`]).
 pub(super) fn handler_principal(context: &CallContext) -> Option<String> {
-    let authority = match context.authorized_scope.get() {
-        Some(scope) => scope.authority(),
-        None => context.effect_authority.as_ref()?,
-    };
-    authority_principal(authority)
+    authority_principal(handler_authority(context)?)
+}
+
+/// The verified caller a Native handler is given, from its [`handler_authority`].
+pub(super) fn handler_caller(context: &CallContext) -> Option<ToolCaller> {
+    handler_authority(context).map(EffectAuthority::tool_caller)
 }
 
 /// The principal a Native handler running under `authority` is given: the operator for an
@@ -734,9 +745,7 @@ pub(super) async fn invoke(
     mut arguments: Value,
     metrics_pool: Option<&Pool>,
 ) -> Invoked {
-    if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments)
-        && argument_check::applies(registered.input_schema())
-    {
+    if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments) {
         let schema = registered.input_schema();
         argument_check::inject(
             map,

@@ -7,8 +7,9 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::family::Extensions;
 use gobby_core::json::{Json, RAW_CANONICAL, dumps};
-use gobby_core::mcp::ToolContext;
+use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::cors::CorsPolicy;
@@ -31,6 +32,14 @@ const TERMINAL: &str = "/api/sessions/find_by_terminal_context";
 const ORIGIN: &str = "http://localhost:5173";
 const MCP_SERVER: &str = "gobby-sessions";
 const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3/");
+
+fn test_registry(pool: Arc<Pool>) -> ToolRegistry {
+    production_registry(&mut ServeDeps {
+        pool,
+        services: &mut Extensions::new(),
+    })
+    .expect("production MCP registry")
+}
 
 fn recording(name: &str) -> Value {
     let bytes = std::fs::read(format!("{RECORDINGS}{name}.json")).expect("Sessions recording");
@@ -327,7 +336,7 @@ fn agent_token_keeps_python_mcp_admission() {
             &current(Some(PROJECT), "lookup-twin"),
         )
         .await;
-        let registry = production_registry(&ServeDeps { pool }).expect("production MCP registry");
+        let registry = test_registry(pool);
         let expected = recording("sessions_mcp_get_current_session");
         let mut args = expected["invocation"]["arguments"].clone();
         args["external_id"] = json!("lookup-twin");
@@ -358,7 +367,7 @@ fn agent_token_keeps_python_mcp_admission() {
 #[test]
 fn api_key_keeps_python_unconfined_project_lookup() {
     fixture(false, async |pool| {
-        let registry = production_registry(&ServeDeps { pool }).expect("production MCP registry");
+        let registry = test_registry(pool);
         let expected = recording("sessions_mcp_get_session");
         let reply = registry
             .call(
@@ -395,7 +404,7 @@ fn get_session_lists_task_refs_by_role() {
             ))
             .await
             .expect("seed created tasks");
-        let registry = production_registry(&ServeDeps { pool }).expect("production MCP registry");
+        let registry = test_registry(pool);
         let reply = registry
             .call(
                 MCP_SERVER,
@@ -414,7 +423,7 @@ fn get_session_lists_task_refs_by_role() {
 #[test]
 fn get_session_reads_python_digits_in_bare_and_hashed_sequences() {
     fixture(false, async |pool| {
-        let registry = production_registry(&ServeDeps { pool }).expect("production MCP registry");
+        let registry = test_registry(pool);
         let get = async |reference: &str| {
             registry
                 .call(
@@ -458,10 +467,7 @@ async fn native_schemas_match_the_recorded_hashes() {
         },
     )
     .expect("lazy pool");
-    let registry = production_registry(&ServeDeps {
-        pool: Arc::new(pool),
-    })
-    .expect("production MCP registry");
+    let registry = test_registry(Arc::new(pool));
     let recorded: Value = serde_json::from_slice(
         &std::fs::read(format!("{RECORDINGS}../sessions_mcp_schema_hashes.json"))
             .expect("recorded schema hashes"),
@@ -649,8 +655,7 @@ mod gateway {
                 0,
                 "no native read was dispatched"
             );
-            let registry =
-                production_registry(&ServeDeps { pool }).expect("production MCP registry");
+            let registry = test_registry(pool);
             assert!(
                 registry.tool(MCP_SERVER, TOOL).is_some(),
                 "production Sessions candidate is registered"

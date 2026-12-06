@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -224,6 +225,99 @@ impl Read for FailingSource {
 /// Every byte value, repeated to `len` bytes.
 fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
+}
+
+#[test]
+fn directory_scan_pages_are_bounded_and_exact() {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let home = FilesHome::hold(&root).expect("trusted root");
+    let subtree = rel("cron");
+    home.ensure_dir(&subtree).expect("create cron directory");
+    #[cfg(target_os = "linux")]
+    let raw_name = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"raw-\xff");
+    #[cfg(not(target_os = "linux"))]
+    let raw_name = OsStr::new("raw-雪");
+    let expected = [
+        OsStr::new("first"),
+        OsStr::new("fourth"),
+        raw_name,
+        OsStr::new("second"),
+        OsStr::new("third"),
+    ];
+    for name in expected {
+        fs::create_dir(root.join("cron").join(name)).expect("fixture directory");
+    }
+    let mut scan = home.scan_directory(&subtree).expect("hold scan");
+    let limit = std::num::NonZeroUsize::new(2).expect("nonzero page limit");
+    let first = home
+        .next_directory_page(&mut scan, limit)
+        .expect("first page");
+    assert_eq!(first.names.len(), 2);
+    assert!(!first.complete);
+    let second = home
+        .next_directory_page(&mut scan, limit)
+        .expect("second page");
+    assert_eq!(second.names.len(), 2);
+    assert!(!second.complete);
+    let last = home
+        .next_directory_page(&mut scan, limit)
+        .expect("last page");
+    assert_eq!(last.names.len(), 1);
+    assert!(last.complete);
+    let mut names = [first.names, second.names, last.names].concat();
+    names.sort();
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn directory_scan_refuses_a_subtree_moved_between_pages() {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let home = FilesHome::hold(&root).expect("trusted root");
+    let subtree = rel("cron/active");
+    home.ensure_dir(&subtree).expect("create scan directory");
+    fs::create_dir(root.join("cron/active/run")).expect("fixture directory");
+    let mut scan = home.scan_directory(&subtree).expect("hold scan");
+    let limit = std::num::NonZeroUsize::MIN;
+    let first = home
+        .next_directory_page(&mut scan, limit)
+        .expect("first page");
+    assert_eq!(first.names, ["run"]);
+    assert!(!first.complete);
+    fs::rename(root.join("cron"), root.join("moved")).expect("move ancestor");
+    assert!(matches!(
+        home.next_directory_page(&mut scan, limit),
+        Err(FilesHomeError::IdentityChanged)
+    ));
+    assert!(root.join("moved/active/run").is_dir());
+}
+
+#[test]
+fn directory_scan_refuses_replaced_anchors() {
+    for replace_root in [false, true] {
+        let (_scratch, base) = scratch();
+        let root = private_root(&base);
+        let home = FilesHome::hold(&root).expect("trusted root");
+        let subtree = rel("cron");
+        home.ensure_dir(&subtree).expect("create cron directory");
+        let mut scan = home.scan_directory(&subtree).expect("hold scan");
+        let directory = if replace_root {
+            root.clone()
+        } else {
+            root.join("cron")
+        };
+        fs::rename(&directory, directory.with_extension("original")).expect("move original");
+        dir_with_mode(&directory, 0o700);
+        if replace_root {
+            dir_with_mode(&root.join("cron"), 0o700);
+        }
+        let limit = std::num::NonZeroUsize::new(1).expect("nonzero page limit");
+        assert!(matches!(
+            home.next_directory_page(&mut scan, limit),
+            Err(FilesHomeError::IdentityChanged)
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -670,6 +764,87 @@ fn a_name_replaced_after_the_rename_reports_replaced() {
         matches!(outcome, Ok(Err(FilesHomeError::Replaced))),
         "a name replaced after the rename reports Replaced: {outcome:?}"
     );
+}
+
+#[test]
+fn publication_interrupted_at_rename_has_a_durable_identity_receipt() -> Result<(), FilesHomeError>
+{
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let raw = rel("output.raw");
+    let receipt = rel("output.identity");
+    let writer = FilesHome::hold(&root)?;
+    let interrupted = FilesHome::hold_hooked(
+        &root,
+        once_at(Point::AfterRename, || {
+            std::panic::resume_unwind(Box::new(()))
+        }),
+    )?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        interrupted.write_stream_before_publish(
+            &raw,
+            NEW_BYTES,
+            LIMIT,
+            &Cancel::new(),
+            |identity| {
+                let record = format!("{}:{}", identity.dev, identity.ino);
+                let published =
+                    writer.write_stream(&receipt, record.as_bytes(), LIMIT, &Cancel::new())?;
+                assert_eq!(published.durability, Durability::Complete);
+                Ok(())
+            },
+        )
+    }));
+    assert!(result.is_err(), "fixture must stop after the raw rename");
+
+    let recovered = FilesHome::hold(&root)?;
+    let raw_file = recovered.open_read(&raw)?;
+    let recorded = recovered.open_read(&receipt);
+    assert!(
+        recorded.is_ok(),
+        "renamed raw file must already have its receipt: {recorded:?}"
+    );
+    let mut text = String::new();
+    recorded?.get().read_to_string(&mut text)?;
+    let identity = raw_file.identity();
+    assert_eq!(text, format!("{}:{}", identity.dev, identity.ino));
+    assert_eq!(recovered.unlink_if(&raw, identity)?, Unlinked::Removed);
+    Ok(())
+}
+
+#[test]
+fn prepublication_callback_error_preserves_old_file_and_cleans_stage() -> Result<(), FilesHomeError>
+{
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let raw = rel("output.raw");
+    let home = FilesHome::hold(&root)?;
+    home.write_stream(&raw, OLD_BYTES, LIMIT, &Cancel::new())?;
+
+    let rejected = home.write_stream_before_publish(&raw, NEW_BYTES, LIMIT, &Cancel::new(), |id| {
+        assert_eq!(
+            bytes_at(&root.join(raw.as_str())).as_deref(),
+            Some(OLD_BYTES)
+        );
+        let staged = names(&root)
+            .into_iter()
+            .map(|name| root.join(name))
+            .find(|path| identity_of(path) == id)
+            .expect("staged file must exist when the callback runs");
+        assert_eq!(bytes_at(&staged).as_deref(), Some(NEW_BYTES));
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "receipt refused").into())
+    });
+    assert!(
+        matches!(rejected, Err(FilesHomeError::Io(ref error))
+            if error.kind() == io::ErrorKind::PermissionDenied && error.to_string() == "receipt refused"),
+        "callback error must propagate: {rejected:?}"
+    );
+    assert_eq!(
+        bytes_at(&root.join(raw.as_str())).as_deref(),
+        Some(OLD_BYTES)
+    );
+    assert_eq!(names(&root), [raw.as_str()]);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
