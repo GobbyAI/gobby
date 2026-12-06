@@ -4,16 +4,24 @@ use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres::connect_readwrite_without_grant;
 
 use crate::db::id_param;
-use crate::index::indexer::invalidate_machine_selection;
-use crate::index_lock::{self, IndexLockPolicy, IndexLockResult, LockDiagnostics};
+use crate::index_lock::project_lock_key;
 use crate::schema;
 
-/// Delete the hub selector and its dependent state under the CLI's project lock.
-pub fn invalidate(
+/// The hub selector an invalidation deletes, with the advisory key of the CLI's
+/// project lock, which the delete must hold.
+pub struct Selection {
+    pub machine_id: uuid::Uuid,
+    pub project_id: uuid::Uuid,
+    pub lock_key: i64,
+}
+
+/// The machine's selector for the project, or `None` when the project is not
+/// indexed on this machine.
+pub fn selection(
     database_url: &str,
     machine_id: &str,
     project_id: &str,
-) -> Result<u64, DomainError> {
+) -> Result<Option<Selection>, DomainError> {
     let machine_id = id_param(machine_id).map_err(hub_error)?;
     let project_id = id_param(project_id).map_err(hub_error)?;
     let mut conn = connect_readwrite_without_grant(database_url)
@@ -27,24 +35,11 @@ pub fn invalidate(
         )
         .map_err(|error| hub_error(error.into()))?
         .is_some();
-    if !indexed {
-        return Ok(0);
-    }
-
-    let IndexLockResult::Acquired(_lock) = index_lock::lock_project_by_id(
-        database_url,
-        &project_id.to_string(),
-        IndexLockPolicy::maintenance_try(),
-        LockDiagnostics::Silent,
-    )
-    .map_err(hub_error)?
-    else {
-        return Err(DomainError::new(
-            DomainErrorClass::Internal,
-            "project index is busy",
-        ));
-    };
-    invalidate_machine_selection(&mut conn, machine_id, project_id).map_err(hub_error)
+    Ok(indexed.then(|| Selection {
+        machine_id,
+        project_id,
+        lock_key: project_lock_key(&project_id.to_string()),
+    }))
 }
 
 fn hub_error(error: anyhow::Error) -> DomainError {

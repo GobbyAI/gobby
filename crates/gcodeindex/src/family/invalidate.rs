@@ -1,18 +1,26 @@
+use std::time::{Duration, Instant};
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use gobby_code::node::hub::family_invalidate;
+use gobby_code::index::indexer::MACHINE_SELECTOR_DELETES;
+use gobby_code::node::hub::family_invalidate::{self, Selection};
 use gobby_core::admission::{self, json_media_type, json_text};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
 use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
-use gobby_core::postgres_pool::PoolError;
+use gobby_core::postgres_pool::{PoolError, Transaction, TransactionError};
 use serde_json::{Value, json};
 
 use super::search::{active_flag, read_hub_identity};
 use super::{detail, grant_project};
+
+/// How long the delete waits for gcode's project lock, polling every
+/// [`LOCK_POLL`]; the CLI's maintenance policy waits the same.
+const LOCK_WAIT: Duration = Duration::from_millis(150);
+const LOCK_POLL: Duration = Duration::from_millis(25);
 
 pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response {
     match run(context, request).await {
@@ -45,11 +53,11 @@ async fn run(context: &FamilyContext, request: Request) -> Result<Value, Box<Res
         .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "project_id is required"))?;
 
     let home = context.home().to_path_buf();
-    let (project_id, deleted) = tokio::task::spawn_blocking(move || {
+    let (project_id, selection) = tokio::task::spawn_blocking(move || {
         let (machine_id, database_url) = read_hub_identity(&home)
             .map_err(|operation| DomainError::new(DomainErrorClass::Internal, operation))?;
-        let deleted = family_invalidate::invalidate(&database_url, &machine_id, &project_id)?;
-        Ok::<_, DomainError>((project_id, deleted))
+        let selection = family_invalidate::selection(&database_url, &machine_id, &project_id)?;
+        Ok::<_, DomainError>((project_id, selection))
     })
     .await
     .map_err(|_| internal("join invalidate worker"))?
@@ -58,6 +66,15 @@ async fn run(context: &FamilyContext, request: Request) -> Result<Value, Box<Res
         _ => internal(error.message()),
     })?;
 
+    // The delete runs on the serve pool, so the request's write fence guards it.
+    let deleted = match selection {
+        Some(selection) => pool
+            .transaction(None, async |tx| delete_selection(tx, &selection).await)
+            .await
+            .map_err(transaction_failure)?
+            .ok_or_else(|| internal("project index is busy"))?,
+        None => 0,
+    };
     if deleted == 0 {
         return Ok(json!({"status": "ok", "project_id": project_id, "note": "not indexed"}));
     }
@@ -73,6 +90,49 @@ async fn run(context: &FamilyContext, request: Request) -> Result<Value, Box<Res
         },
         "failed_stores": [],
     }))
+}
+
+/// Delete the selector while holding the CLI's project lock, or `None` while
+/// another holder keeps it past [`LOCK_WAIT`].
+async fn delete_selection(
+    tx: &Transaction<'_>,
+    selection: &Selection,
+) -> Result<Option<u64>, TransactionError> {
+    let started = Instant::now();
+    while !tx
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock($1)",
+            &[&selection.lock_key],
+        )
+        .await?
+        .try_get::<_, bool>(0)?
+    {
+        if started.elapsed() >= LOCK_WAIT {
+            return Ok(None);
+        }
+        tokio::time::sleep(LOCK_POLL).await;
+    }
+    let mut deleted = 0;
+    for statement in MACHINE_SELECTOR_DELETES {
+        deleted = tx
+            .execute(statement, &[&selection.machine_id, &selection.project_id])
+            .await?;
+    }
+    Ok(Some(deleted))
+}
+
+/// A lost write fence, like any other failure, is a 500; only an unreachable
+/// hub is a 503.
+fn transaction_failure(error: TransactionError) -> Box<Response> {
+    match &error {
+        TransactionError::Pool(_) => hub_unavailable(),
+        TransactionError::Server(cause) | TransactionError::IndeterminateCommit(cause)
+            if cause.is_closed() =>
+        {
+            hub_unavailable()
+        }
+        _ => internal("invalidate hub code index"),
+    }
 }
 
 pub(super) async fn request_body(request: Request) -> Result<Value, Box<Response>> {

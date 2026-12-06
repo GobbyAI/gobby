@@ -50,32 +50,24 @@ pub fn invalidate(conn: &mut Client, machine_id: &str, project_id: &str) -> anyh
     Ok(deleted)
 }
 
-/// Clear HTTP-visible state without removing the checkout's overlay pins or gaps.
-pub(crate) fn invalidate_machine_selection(
-    conn: &mut Client,
-    machine_id: uuid::Uuid,
-    project_id: uuid::Uuid,
-) -> anyhow::Result<u64> {
-    let mut tx = conn.transaction()?;
-    let deleted = delete_machine_selectors(&mut tx, machine_id, project_id)?;
-    tx.commit()?;
-    Ok(deleted)
-}
+/// The deletes that clear a machine's project selector, in order, each bound to
+/// `(machine_id, project_id)`. File selectors cascade with the last, whose row
+/// count is the number of selectors deleted.
+pub const MACHINE_SELECTOR_DELETES: [&str; 2] = [
+    "DELETE FROM code_communities WHERE machine_id = $1 AND project_id = $2",
+    "DELETE FROM code_indexed_project_states WHERE machine_id = $1 AND project_id = $2",
+];
 
 fn delete_machine_selectors(
     tx: &mut Transaction<'_>,
     machine_id: uuid::Uuid,
     project_id: uuid::Uuid,
 ) -> anyhow::Result<u64> {
-    tx.execute(
-        "DELETE FROM code_communities WHERE machine_id = $1 AND project_id = $2",
-        &[&machine_id, &project_id],
-    )?;
-    // File selectors cascade with the machine's project selector.
-    Ok(tx.execute(
-        "DELETE FROM code_indexed_project_states WHERE machine_id = $1 AND project_id = $2",
-        &[&machine_id, &project_id],
-    )?)
+    let mut deleted = 0;
+    for statement in MACHINE_SELECTOR_DELETES {
+        deleted = tx.execute(statement, &[&machine_id, &project_id])?;
+    }
+    Ok(deleted)
 }
 
 pub(crate) fn refresh_communities(conn: &mut Client, ctx: &Context, outcome: &mut IndexOutcome) {

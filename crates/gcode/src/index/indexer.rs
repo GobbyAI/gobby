@@ -19,10 +19,9 @@ mod types;
 mod util;
 
 pub use freshness_probe::{explicit_file_changed, project_changed_since, stale_paths};
-pub use lifecycle::invalidate;
-pub(crate) use lifecycle::invalidate_machine_selection;
 #[cfg(all(test, gcode_postgres_tests))]
 pub(crate) use lifecycle::refresh_communities;
+pub use lifecycle::{MACHINE_SELECTOR_DELETES, invalidate};
 pub(crate) use local_imports::{
     LocalImportRepair, resolve_project_local_import_calls, resolve_project_local_import_inheritance,
 };
