@@ -13,6 +13,7 @@ use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
+use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_workflows::RULES;
@@ -33,6 +34,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AdminLifecycleFamily,
     &CRON,
     &HealthFamily,
+    &OBS,
     &PROJECTS,
     &RULES,
     &RUNTIME_SIGNED,

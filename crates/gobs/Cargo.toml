@@ -1,0 +1,20 @@
+[package]
+name = "gobby-obs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon observability route family"
+
+[lib]
+name = "gobby_obs"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["route-family"] }

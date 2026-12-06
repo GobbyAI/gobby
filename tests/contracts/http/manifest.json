@@ -41,6 +41,10 @@
       "parity": "native",
       "origin": "python"
     },
+    "obs": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "terminal_ws": {
       "parity": "native",
       "origin": "python"

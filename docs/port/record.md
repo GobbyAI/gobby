@@ -7337,6 +7337,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### OBS
 
 <!-- gport:kept found:OBS -->
+- OBS (registration): `crates/gdaemon/src/front_door/registry.rs` gains the `gobby_obs::OBS` import and one `FAMILIES` entry. The family defaults to Proxy with empty prefixes and no claim rows. All other frozen files are unchanged.
 <!-- gport:end found:OBS -->
 
 ### PROJ-2
