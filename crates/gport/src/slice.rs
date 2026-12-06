@@ -528,17 +528,18 @@ fn resolve(
         return Ok(Err(format!("{token:?} is not a commit SHA")));
     }
     let object_ids = git::text(root, &["rev-parse", &format!("--disambiguate={token}")])?;
-    let mut hits = object_ids.lines().filter(|sha| sha.starts_with(token));
-    if let Some(sha) = hits.next() {
-        if hits.next().is_some() {
+    let mut candidate = None;
+    for sha in object_ids.lines().filter(|sha| sha.starts_with(token)) {
+        if git::text(root, &["cat-file", "-t", sha])? != "commit" {
+            continue;
+        }
+        if candidate.replace(sha).is_some() {
             return Ok(Err(format!("{token} matches more than one commit")));
         }
+    }
+    if let Some(sha) = candidate {
         let in_range = commits.iter().any(|commit| commit.sha == sha);
-        // Ancestry alone would also accept an annotated tag peeled to a commit.
-        if in_range
-            || (git::succeeds(root, &["merge-base", "--is-ancestor", sha, base])?
-                && git::text(root, &["cat-file", "-t", sha])? == "commit")
-        {
+        if in_range || git::succeeds(root, &["merge-base", "--is-ancestor", sha, base])? {
             return Ok(Ok(sha.to_owned()));
         }
     }
