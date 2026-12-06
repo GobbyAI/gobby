@@ -11,10 +11,12 @@ pub mod hub;
 pub mod mcp;
 pub mod model;
 mod ordering;
+mod policy;
 pub mod query;
 pub mod refs;
 pub mod search;
 pub mod suggest;
+pub mod write;
 
 pub use graph::{DependencyDirection, dependency_cycles, dependency_tree};
 pub use hub::list_cross_project_tasks;

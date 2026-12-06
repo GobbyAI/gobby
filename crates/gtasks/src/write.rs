@@ -1,0 +1,74 @@
+//! Native task writes: create, update, delete and the dependency graph.
+//!
+//! Every entry point runs inside the shared fenced transaction
+//! (`Pool::transaction`), so a write under a revoked lease refuses before any
+//! statement runs. The routes and tools that reach these entry points stay
+//! proxied to Python until their shared contracts land (plan sections 2 and 8).
+
+use std::fmt;
+
+use gobby_core::postgres_pool::TransactionError;
+
+pub mod crud;
+pub mod dependencies;
+
+pub use crate::policy::{ProtectionRefusal, protection_refusal};
+
+/// Why a native task write refused or failed. Nothing is committed on any
+/// variant.
+#[derive(Debug)]
+pub enum WriteError {
+    /// The entry point exists but its implementation has not landed.
+    NotImplemented(&'static str),
+    /// The named task does not exist.
+    NotFound(String),
+    /// `add_dependency` with the same task on both ends.
+    SelfDependency,
+    /// A `blocks` edge would close a cycle.
+    Cycle { task_id: String, depends_on: String },
+    /// Delete without cascade found children.
+    HasChildren(String),
+    /// Delete without cascade or unlink found blocking dependents.
+    HasDependents(String),
+    /// The project protection policy refused the mutation.
+    Protection(ProtectionRefusal),
+    /// The protection policy could not be read for a project with a checkout.
+    PolicyUnavailable(String),
+    /// The transaction itself failed, including a stale write fence.
+    Transaction(TransactionError),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotImplemented(entry) => {
+                write!(f, "native task write {entry} is not implemented")
+            }
+            Self::NotFound(task_id) => write!(f, "Task {task_id} not found"),
+            // src/gobby/storage/task_dependencies.py:60
+            Self::SelfDependency => f.write_str("Task cannot depend on itself"),
+            // src/gobby/storage/task_dependencies.py:71-73
+            Self::Cycle {
+                task_id,
+                depends_on,
+            } => write!(
+                f,
+                "Adding dependency {task_id} blocks {depends_on} would create a cycle"
+            ),
+            Self::HasChildren(message) | Self::HasDependents(message) => f.write_str(message),
+            Self::Protection(refusal) => write!(f, "Task mutation refused: {refusal}."),
+            Self::PolicyUnavailable(cause) => {
+                write!(f, "Task protection policy unavailable: {cause}")
+            }
+            Self::Transaction(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+impl From<TransactionError> for WriteError {
+    fn from(error: TransactionError) -> Self {
+        Self::Transaction(error)
+    }
+}
