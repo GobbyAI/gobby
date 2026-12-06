@@ -1,0 +1,631 @@
+mod support;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use gobby_core::admission::{Admission, Caller};
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
+    PublishRefused, config_channel,
+};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
+use gobby_tasks::family::TasksFamily;
+use gobby_tasks::files::get_artifacts;
+use gobby_tasks::write::WriteError;
+use gobby_tasks::write::annotations::{
+    IsolationFamily, append_description_section, clear_isolation_pair, replace_declared_files,
+    set_artifacts_atomic,
+};
+use serde_json::{Map, Value, json};
+use tokio_postgres::Client;
+use tower_service::Service;
+
+use support::{CHILD, ROOT, with_database_url};
+
+const FENCE: &str = "task-relations-test";
+const OTHER_COMMENT: &str = "52000000-0000-4000-8000-000000000001";
+const PROTECTED_COMMENT: &str = "52000000-0000-4000-8000-000000000002";
+const WORKTREE: &str = "52000000-0000-4000-8000-000000000003";
+const BASE: &str = "370f771a3f7ab6bab858639c83ba753c408b9a05";
+
+macro_rules! recording {
+    ($name:literal) => {
+        serde_json::from_str::<Value>(include_str!(concat!(
+            "../../../tests/contracts/v3/",
+            $name,
+            ".json"
+        )))?
+    };
+}
+
+fn with_relations(test: impl AsyncFnOnce(Client, Pool, String) -> Result<()>) -> Result<()> {
+    with_database_url(async move |client, url| {
+        client
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&FENCE],
+            )
+            .await?;
+        let pool = Pool::build(
+            &url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-task-relations-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new(FENCE, 1));
+        test(client, pool, url).await
+    })
+}
+
+struct Publication {
+    event: Value,
+    frames: Vec<Value>,
+    committed: bool,
+}
+
+struct CommentPublisher {
+    database_url: String,
+    publications: Mutex<Vec<Publication>>,
+}
+
+impl CommentPublisher {
+    fn new(database_url: String) -> Self {
+        Self {
+            database_url,
+            publications: Mutex::default(),
+        }
+    }
+}
+
+impl FramePublisher for CommentPublisher {
+    fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
+        let id = filter["task"]["id"].as_str().ok_or(PublishRefused)?;
+        // Query on a separate thread because the synchronous publisher runs inside Tokio.
+        // Read before returning from publication so a later commit cannot satisfy the check.
+        let committed = std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<bool> {
+                    let mut reader = connect_readwrite_without_grant(&self.database_url)?;
+                    Ok(reader
+                        .query_one(
+                            "SELECT EXISTS(SELECT 1 FROM task_comments WHERE id = $1::text::uuid)",
+                            &[&id],
+                        )?
+                        .get(0))
+                })
+                .join()
+        })
+        .map_err(|_| PublishRefused)?
+        .map_err(|_| PublishRefused)?;
+        let frames = frames
+            .iter()
+            .map(|frame| serde_json::from_str(frame))
+            .collect::<serde_json::Result<_>>()
+            .map_err(|_| PublishRefused)?;
+        self.publications
+            .lock()
+            .map_err(|_| PublishRefused)?
+            .push(Publication {
+                event: filter.clone(),
+                frames,
+                committed,
+            });
+        Ok(())
+    }
+}
+
+async fn comments_router(pool: Pool, publisher: Arc<CommentPublisher>) -> Result<Router> {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = FamilyContext::new(ContextParts {
+        publisher,
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::new(pool)),
+        config,
+        home: Default::default(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions: Extensions::new(),
+    });
+    let family = TasksFamily::new();
+    RouteFamily::<()>::start(&family, &context)
+        .await
+        .map_err(|error| anyhow::anyhow!("starting Tasks test family: {error:?}"))?;
+    Ok(family.router())
+}
+
+async fn comment_request(
+    router: &mut Router,
+    method: Method,
+    comment_id: Option<&str>,
+    body: Value,
+) -> Result<(StatusCode, Value)> {
+    let path = match comment_id {
+        Some(id) => format!("/api/tasks/{ROOT}/comments/{id}"),
+        None => format!("/api/tasks/{ROOT}/comments"),
+    };
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .extension(Admission::Admitted(Caller::ApiKey {
+            user_id: "relations-user".into(),
+            machine_id: "relations-machine".into(),
+            key_id: "relations-key".into(),
+        }))
+        .body(Body::from(body.to_string()))?;
+    std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(router, cx)).await?;
+    let response = router.call(request).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+    let body =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
+    Ok((status, body))
+}
+
+async fn comment_rows(client: &Client) -> Result<Value> {
+    Ok(client.query_one(
+        "SELECT coalesce(jsonb_agg(jsonb_build_array(id, task_id, parent_comment_id, author_type, body)
+                                  ORDER BY id), '[]'::jsonb)
+         FROM task_comments",
+        &[],
+    ).await?.get(0))
+}
+
+fn python_http_response(case: &Value, actual: (StatusCode, Value)) -> Result<()> {
+    ensure!(
+        case["response"]["status"] == actual.0.as_u16() && case["response"]["body"] == actual.1,
+        "{} returned {} {}, expected {}",
+        case["name"],
+        actual.0,
+        actual.1,
+        case["response"],
+    );
+    Ok(())
+}
+
+#[test]
+fn comments_keep_thread_and_evidence_integrity() -> Result<()> {
+    with_relations(async |client, pool, url| {
+        client
+            .execute(
+                "INSERT INTO task_comments (id, task_id, author, author_type, body)
+             VALUES ($1::text::uuid, $2::text::uuid, 'tester', 'session', 'other task'),
+                    ($3::text::uuid, $4::text::uuid, 'tester', 'task_attestation', 'protected')",
+                &[&OTHER_COMMENT, &CHILD, &PROTECTED_COMMENT, &ROOT],
+            )
+            .await?;
+        let publisher = Arc::new(CommentPublisher::new(url));
+        let mut router = comments_router(pool, Arc::clone(&publisher)).await?;
+
+        for (create, delete) in [
+            (
+                recording!("tasks_http_comment_create_protected_task_attestation"),
+                recording!("tasks_http_comment_delete_protected_task_attestation"),
+            ),
+            (
+                recording!("tasks_http_comment_create_protected_task_step"),
+                recording!("tasks_http_comment_delete_protected_task_step"),
+            ),
+            (
+                recording!("tasks_http_comment_create_protected_task_claim_flow"),
+                recording!("tasks_http_comment_delete_protected_task_claim_flow"),
+            ),
+            (
+                recording!("tasks_http_comment_create_protected_close_receipt"),
+                recording!("tasks_http_comment_delete_protected_close_receipt"),
+            ),
+            (
+                recording!("tasks_http_comment_create_protected_system_migration"),
+                recording!("tasks_http_comment_delete_protected_system_migration"),
+            ),
+        ] {
+            let body = &create["request"]["body"];
+            let kind = body["author_type"]
+                .as_str()
+                .context("recorded protected kind")?;
+            client
+                .execute(
+                    "UPDATE task_comments SET author_type = $1 WHERE id = $2::text::uuid",
+                    &[&kind, &PROTECTED_COMMENT],
+                )
+                .await?;
+            let before = comment_rows(&client).await?;
+            python_http_response(
+                &create,
+                comment_request(&mut router, Method::POST, None, body.clone()).await?,
+            )?;
+            ensure!(
+                comment_rows(&client).await? == before,
+                "protected create changed comments"
+            );
+            python_http_response(
+                &delete,
+                comment_request(
+                    &mut router,
+                    Method::DELETE,
+                    Some(PROTECTED_COMMENT),
+                    Value::Null,
+                )
+                .await?,
+            )?;
+            ensure!(
+                comment_rows(&client).await? == before,
+                "protected delete changed comments"
+            );
+        }
+        let cross_task = recording!("tasks_http_comment_create_cross_task_parent_400");
+        let other_delete = recording!("tasks_http_comment_delete_other_task");
+        let mut cross_body = cross_task["request"]["body"].clone();
+        cross_body["parent_comment_id"] = json!(OTHER_COMMENT);
+        let before = comment_rows(&client).await?;
+        for (case, method, id, body) in [
+            (&cross_task, Method::POST, None, cross_body),
+            (
+                &other_delete,
+                Method::DELETE,
+                Some(OTHER_COMMENT),
+                Value::Null,
+            ),
+        ] {
+            python_http_response(case, comment_request(&mut router, method, id, body).await?)?;
+            ensure!(
+                comment_rows(&client).await? == before,
+                "{} changed comment rows",
+                case["name"]
+            );
+        }
+        ensure!(
+            publisher.publications.lock().unwrap().is_empty(),
+            "a refused comment published"
+        );
+
+        let reply = recording!("tasks_http_comment_create_reply");
+        let mut body = reply["request"]["body"].clone();
+        body["parent_comment_id"] = json!(PROTECTED_COMMENT);
+        let (status, inserted) =
+            comment_request(&mut router, Method::POST, None, body.clone()).await?;
+        ensure!(
+            status == StatusCode::OK,
+            "comment creation returned {status} {inserted}"
+        );
+        let id = inserted["id"].as_str().context("created comment id")?;
+        ensure!(inserted["task_id"] == ROOT && inserted["parent_comment_id"] == PROTECTED_COMMENT);
+        ensure!(inserted["author_type"] == "session" && inserted["body"] == body["body"]);
+        let after = comment_rows(&client).await?;
+        ensure!(after.as_array().is_some_and(|rows| rows.len() == 3
+            && rows.contains(&json!([
+                id,
+                ROOT,
+                PROTECTED_COMMENT,
+                "session",
+                body["body"]
+            ]))));
+        let deleted = recording!("tasks_http_comment_delete_ok");
+        python_http_response(
+            &deleted,
+            comment_request(&mut router, Method::DELETE, Some(id), Value::Null).await?,
+        )?;
+        ensure!(
+            comment_rows(&client).await? == before,
+            "deleting the reply changed other comments"
+        );
+        let observed = publisher.publications.lock().unwrap();
+        ensure!(
+            observed.len() == 1,
+            "expected publication only for comment creation"
+        );
+        ensure!(observed[0].event["task"]["id"] == id);
+        Ok(())
+    })
+}
+
+async fn artifact_batch(client: &Client, pool: &Pool) -> Result<()> {
+    let fields = Map::from_iter([
+        ("plan_file_path".into(), json!("plans/relation.md")),
+        ("worktree_path".into(), json!("worktrees/relation")),
+        ("worktree_id".into(), json!(WORKTREE)),
+        ("base_commit_sha".into(), json!(BASE)),
+    ]);
+    let artifacts = set_artifacts_atomic(pool, ROOT, &fields)
+        .await
+        .context("valid atomic artifact batch")?;
+    for (key, value) in fields {
+        ensure!(
+            artifacts.get(&key) == Some(&value),
+            "artifact {key} differs"
+        );
+    }
+    ensure!(
+        artifacts["expansion_attempts"] == 0 && artifacts["plan_enhancement_converged"] == false
+    );
+    ensure!(get_artifacts(client, ROOT).await? == Value::Object(artifacts.clone()));
+
+    let unknown = Map::from_iter([
+        ("plan_file_path".into(), json!("plans/invalid.md")),
+        ("unknown_field".into(), json!("bad")),
+    ]);
+    let refused = set_artifacts_atomic(pool, ROOT, &unknown).await;
+    ensure!(
+        matches!(&refused, Err(WriteError::Invalid(message)) if message.contains("unknown_field")),
+        "{refused:?}"
+    );
+    let broken_pair = Map::from_iter([
+        ("plan_file_path".into(), json!("plans/invalid.md")),
+        ("worktree_id".into(), Value::Null),
+    ]);
+    let refused = set_artifacts_atomic(pool, ROOT, &broken_pair).await;
+    ensure!(
+        matches!(&refused, Err(WriteError::ArtifactConstraint { predicate, message })
+        if predicate == "worktree_pair" && message == "worktree_path and worktree_id must be set or cleared together"),
+        "{refused:?}"
+    );
+    ensure!(
+        get_artifacts(client, ROOT).await? == Value::Object(artifacts),
+        "refused batch changed stored artifacts"
+    );
+    Ok(())
+}
+
+async fn isolation_pair(client: &Client, pool: &Pool) -> Result<()> {
+    client.execute(
+        "INSERT INTO task_artifacts (task_id, worktree_path, worktree_id, base_commit_sha, plan_file_path)
+         VALUES ($1::text::uuid, 'worktrees/relation', $2::text::uuid, $3, 'plans/keep.md')",
+        &[&CHILD, &WORKTREE, &BASE],
+    ).await?;
+    let cleared = clear_isolation_pair(pool, CHILD, IsolationFamily::Worktree)
+        .await
+        .context("clear isolation pair")?;
+    for key in ["worktree_path", "worktree_id", "base_commit_sha"] {
+        ensure!(
+            cleared.get(key) == Some(&Value::Null),
+            "{key} was not cleared"
+        );
+    }
+    ensure!(cleared["plan_file_path"] == "plans/keep.md");
+    ensure!(get_artifacts(client, CHILD).await? == Value::Object(cleared));
+    Ok(())
+}
+
+async fn description_sections(client: &Client, pool: &Pool) -> Result<()> {
+    client
+        .execute(
+            "UPDATE tasks SET description = 'Existing' WHERE id = $1::text::uuid",
+            &[&ROOT],
+        )
+        .await?;
+    let (first, second) = tokio::join!(
+        append_description_section(pool, ROOT, "First", "First body"),
+        append_description_section(pool, ROOT, "Second", "Second body"),
+    );
+    ensure!(first.context("append first description section")?);
+    ensure!(second.context("append concurrent description section")?);
+    ensure!(!append_description_section(pool, ROOT, "First", "duplicate").await?);
+    let refused = append_description_section(pool, ROOT, "  ", "blank heading").await;
+    ensure!(
+        matches!(&refused, Err(WriteError::Invalid(message)) if message == "heading must not be blank"),
+        "{refused:?}"
+    );
+    let description: String = client
+        .query_one(
+            "SELECT description FROM tasks WHERE id = $1::text::uuid",
+            &[&ROOT],
+        )
+        .await?
+        .get(0);
+    ensure!(
+        matches!(
+            description.as_str(),
+            "Existing\n\n## First\nFirst body\n\n## Second\nSecond body\n"
+                | "Existing\n\n## Second\nSecond body\n\n## First\nFirst body\n"
+        ),
+        "{description:?}"
+    );
+    Ok(())
+}
+
+async fn declared_rows(client: &Client) -> Result<Value> {
+    Ok(client
+        .query_one(
+            "SELECT jsonb_object_agg(file_path, annotation_source) FROM task_affected_files
+         WHERE task_id = $1::text::uuid",
+            &[&ROOT],
+        )
+        .await?
+        .get(0))
+}
+
+async fn declared_files(client: &Client, pool: &Pool) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+         VALUES ($1::text::uuid, 'drop.rs', 'hypothesis'), ($1::text::uuid, 'keep.rs', 'observed'),
+                ($1::text::uuid, 'overlap.rs', 'observed')",
+            &[&ROOT],
+        )
+        .await?;
+    let requested = ["overlap.rs".into(), "add.rs".into(), "overlap.rs".into()];
+    let stored = replace_declared_files(pool, ROOT, &requested)
+        .await
+        .context("replace declared files")?;
+    ensure!(
+        stored == ["overlap.rs", "add.rs"],
+        "stored order: {stored:?}"
+    );
+    ensure!(
+        declared_rows(client).await?
+            == json!({"overlap.rs":"manual", "add.rs":"manual", "keep.rs":"observed"})
+    );
+    ensure!(replace_declared_files(pool, ROOT, &[]).await?.is_empty());
+    ensure!(declared_rows(client).await? == json!({"keep.rs":"observed"}));
+    Ok(())
+}
+
+#[test]
+fn annotations_and_artifacts_keep_atomic_rows() -> Result<()> {
+    // S1 gates native caller-facing annotations. S8 also gates observed files. The Python
+    // TestUpdateObservedFiles exercises no linked commits and Git failure without replacement.
+    let observed = recording!("tasks_mcp_update_observed_files_ok");
+    assert_eq!(observed["response"]["result"]["commits_processed"], 1);
+    assert_eq!(
+        observed["response"]["result"]["files"],
+        json!(["synthetic/change.txt"])
+    );
+    assert_eq!(
+        observed["db_delta"][0]["recorded"]["added"][0]["annotation_source"],
+        "observed"
+    );
+    let denied = recording!("tasks_ops_set_artifacts_atomic_claim_authority_required");
+    assert_eq!(denied["response"]["success"], false);
+    assert_eq!(denied["response"]["error_code"], "TASK_CLAIM_CONFLICT");
+
+    with_relations(async |client, pool, _| {
+        let failures = [
+            artifact_batch(&client, &pool).await,
+            isolation_pair(&client, &pool).await,
+            description_sections(&client, &pool).await,
+            declared_files(&client, &pool).await,
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| format!("{error:#}"))
+        .collect::<Vec<_>>();
+        ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    })
+}
+
+#[test]
+fn security_review_label_has_one_authority_gate() -> Result<()> {
+    // Dormant native cases wait on S1, and replacement through HTTP PATCH also waits on S10.
+    // Python test_security_labels and test_live_session_label cover operator, wildcard,
+    // and unauthorized replacement. These recordings pin the same-project MCP boundary.
+    let allowed = recording!("tasks_mcp_authority_label_remover_label_remove");
+    assert_eq!(allowed["response"]["success"], true);
+    let changed = &allowed["db_delta"][0]["recorded"]["changed"][0];
+    assert_eq!(changed["column"], "labels");
+    assert_eq!(changed["before"], json!(["security-review"]));
+    assert_eq!(changed["after"], json!([]));
+    let refused = recording!("tasks_mcp_authority_label_non_holder_label_remove");
+    assert_eq!(
+        refused["response"],
+        json!({
+            "success": false,
+            "error": "Removing security-review requires the operator or authorized policy owner.",
+        })
+    );
+    assert_eq!(
+        refused["db_delta"][0]["recorded"],
+        json!({"added": [], "removed": [], "changed": []})
+    );
+    let ordinary = recording!("tasks_mcp_remove_label_ok");
+    assert_eq!(ordinary["response"]["success"], true);
+    assert_eq!(
+        ordinary["db_delta"][0]["recorded"]["changed"][0]["before"],
+        json!(["synthetic-label"])
+    );
+    assert_eq!(
+        ordinary["db_delta"][0]["recorded"]["changed"][0]["after"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn events_follow_commit_only() -> Result<()> {
+    // Python's task manager registers in-process listeners through after_commit. The WebSocket
+    // recording below is the HTTP oracle. A cross-runtime invalidation test waits on S12.
+    let oracle = recording!("tasks_http_comment_create_ok");
+    let expected = &oracle["side_effects"][0]["recorded"][0];
+    assert_eq!(oracle["side_effects"][0]["channel"], "ws_publish");
+
+    with_relations(async |client, pool, url| {
+        client
+            .batch_execute(
+                "CREATE FUNCTION forbid_fixture_comment() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.body = 'force commit failure' THEN
+                     RAISE EXCEPTION 'test rejects comment at commit';
+                 END IF;
+                 RETURN NULL;
+             END; $$;
+             CREATE CONSTRAINT TRIGGER fixture_comment_rollback AFTER INSERT ON task_comments
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION forbid_fixture_comment();",
+            )
+            .await?;
+        let publisher = Arc::new(CommentPublisher::new(url));
+        let mut router = comments_router(pool, Arc::clone(&publisher)).await?;
+        let mut ids = Vec::new();
+        for body in ["first committed comment", "second committed comment"] {
+            let (status, inserted) = comment_request(
+                &mut router,
+                Method::POST,
+                None,
+                json!({"body":body,"author":"tester"}),
+            )
+            .await?;
+            ensure!(
+                status == StatusCode::OK,
+                "comment creation returned {status} {inserted}"
+            );
+            ids.push(
+                inserted["id"]
+                    .as_str()
+                    .context("created comment id")?
+                    .to_owned(),
+            );
+        }
+        let before_rollback = comment_rows(&client).await?;
+        let (status, body) = comment_request(
+            &mut router,
+            Method::POST,
+            None,
+            json!({"body":"force commit failure","author":"tester"}),
+        )
+        .await?;
+        ensure!(
+            status == StatusCode::INTERNAL_SERVER_ERROR,
+            "rollback returned {status} {body}"
+        );
+        ensure!(
+            comment_rows(&client).await? == before_rollback,
+            "rollback committed comment changes"
+        );
+        let observed = publisher.publications.lock().unwrap();
+        ensure!(
+            observed.len() == ids.len(),
+            "expected one publication per committed insert and none on rollback"
+        );
+        for (publication, id) in observed.iter().zip(ids) {
+            ensure!(
+                publication.committed,
+                "comment {id} was not committed during publication"
+            );
+            ensure!(
+                publication.event["type"] == expected["type"]
+                    && publication.event["event"] == expected["event"]
+            );
+            ensure!(publication.event["task_id"] == id && publication.event["task"]["id"] == id);
+            ensure!(publication.event["task"]["task_id"] == ROOT);
+            ensure!(
+                publication
+                    .frames
+                    .iter()
+                    .any(|frame| frame["event"] == expected["event"] && frame["task_id"] == id)
+            );
+        }
+        Ok(())
+    })
+}
