@@ -7,19 +7,23 @@
 
 use std::fmt;
 
-use gobby_core::postgres_pool::TransactionError;
+use gobby_core::postgres_pool::{RowError, TransactionError};
+use tokio_postgres::Row;
+use tokio_postgres::types::FromSql;
 
 pub mod crud;
 pub mod dependencies;
 
+pub(crate) use crate::model::isoformat;
 pub use crate::policy::{ProtectionRefusal, protection_refusal};
 
 /// Why a native task write refused or failed. Nothing is committed on any
 /// variant.
 #[derive(Debug)]
 pub enum WriteError {
-    /// The entry point exists but its implementation has not landed.
-    NotImplemented(&'static str),
+    /// A request Python refuses with `ValueError` (HTTP 400); the text is
+    /// Python's message.
+    Invalid(String),
     /// The named task does not exist.
     NotFound(String),
     /// `add_dependency` with the same task on both ends.
@@ -41,9 +45,7 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotImplemented(entry) => {
-                write!(f, "native task write {entry} is not implemented")
-            }
+            Self::Invalid(message) => f.write_str(message),
             Self::NotFound(task_id) => write!(f, "Task {task_id} not found"),
             // src/gobby/storage/task_dependencies.py:60
             Self::SelfDependency => f.write_str("Task cannot depend on itself"),
@@ -71,4 +73,10 @@ impl From<TransactionError> for WriteError {
     fn from(error: TransactionError) -> Self {
         Self::Transaction(error)
     }
+}
+
+/// Read one column; a decode failure is the pool's row-mapping error.
+pub(crate) fn column<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T, WriteError> {
+    row.try_get(idx)
+        .map_err(|error| WriteError::Transaction(RowError::from(error).into()))
 }

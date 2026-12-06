@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use tokio_postgres::{Client, Error};
 
 /// `CHECKOUT_FREE_PROJECT_IDS` (`storage/projects.py:20-31`).
-const CHECKOUT_FREE_PROJECT_IDS: [&str; 4] = [
+pub(crate) const CHECKOUT_FREE_PROJECT_IDS: [&str; 4] = [
     "00000000-0000-0000-0000-000000000000",
     "00000000-0000-0000-0000-000000000001",
     "00000000-0000-0000-0000-000000000002",
