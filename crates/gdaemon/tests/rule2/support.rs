@@ -236,6 +236,10 @@ impl Fixture {
         self.backend_attempts.load(Ordering::Relaxed)
     }
 
+    pub fn database_url(&self) -> &str {
+        self._run.url()
+    }
+
     pub fn home(&self) -> &std::path::Path {
         self._home.path()
     }
