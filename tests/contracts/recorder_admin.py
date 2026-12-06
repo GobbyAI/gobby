@@ -19,7 +19,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -590,6 +590,29 @@ def case_marker_captures(
             priming.digest = marker_digest(home)
         before = priming.digest
     return marker_captures(home, before, expected=expected)
+
+
+def final_marker_reads(
+    context: AdminContext | None,
+    home: Path,
+    effects: Sequence[Mapping[str, Any]],
+    markers_before: Mapping[int, str | None],
+    drained: dict[int, list[Any]],
+) -> None:
+    """Read each shutdown-marker effect's empty capture again once the case has ended.
+
+    gdaemon writes the marker just after it answers, so a marker can land after the first read
+    whether or not the recording holds one. A case whose recording holds one waits for it, and
+    a primed case waits for its seed's; any other case reads once without waiting.
+    """
+    primed = context is not None and context.priming is not None
+    for index, digest in markers_before.items():
+        if drained[index]:
+            continue
+        recorded = bool(effects[index].get("recorded"))
+        drained[index] = case_marker_captures(
+            context, home, digest, expected=recorded, final=recorded or primed
+        )
 
 
 def activation_probe_wait(case: Mapping[str, Any]) -> float | None:
