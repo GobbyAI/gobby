@@ -330,7 +330,7 @@ fn python_str(value: &Value) -> String {
 }
 
 /// Python's truthiness of a JSON value.
-fn truthy(value: Option<&Value>) -> bool {
+pub(super) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,

@@ -6,12 +6,13 @@
 //! bootstrap `front_door.routes` map picks a [`RouteBackend`] per family, read once at
 //! start, and a family absent from it takes its `default_backend`. Paths no family
 //! claims, requests a family's `claims` declines, and every upgrade stay on the hyper
-//! proxy.
+//! proxy in the worker form; the no-worker form answers them Python's 404.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -30,6 +31,8 @@ use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower_service::Service;
+
+use crate::websocket::registry::WsRegistry;
 
 use super::FrontDoorState;
 use super::browser_testing::{self, Step};
@@ -107,11 +110,12 @@ impl Entry {
     }
 }
 
-/// Exact rows beat segment rows, which beat raw prefixes, which beat rows that match
-/// every path.
+/// Exact rows beat template rows, which beat segment rows, which beat raw prefixes, which
+/// beat rows that match every path.
 fn specificity(path: PathMatch) -> u8 {
     match path {
-        PathMatch::Exact(_) => 3,
+        PathMatch::Exact(_) => 4,
+        PathMatch::Template(_) => 3,
         PathMatch::Segment(_) => 2,
         PathMatch::RawPrefix(_) => 1,
         PathMatch::Any => 0,
@@ -121,9 +125,15 @@ fn specificity(path: PathMatch) -> u8 {
 /// The routing table for one listener.
 pub struct RouteTable {
     entries: Vec<Entry>,
+    websocket: Arc<WsRegistry>,
 }
 
 impl RouteTable {
+    /// WebSocket ports for the selected family entries.
+    pub fn websocket(&self) -> &Arc<WsRegistry> {
+        &self.websocket
+    }
+
     pub fn new(
         families: &[&'static dyn RouteFamily<FrontDoorState>],
         routes: &BTreeMap<String, RouteBackend>,
@@ -140,9 +150,14 @@ impl RouteTable {
         let native_surfaces = surfaces()
             .into_iter()
             .map(|family| Entry::new(family, RouteBackend::Native, state));
-        Self {
-            entries: selected.chain(native_surfaces).collect(),
-        }
+        let entries: Vec<_> = selected.chain(native_surfaces).collect();
+        let websocket = Arc::new(WsRegistry::new(
+            entries
+                .iter()
+                .filter(|entry| entry.backend == RouteBackend::Native)
+                .map(|entry| (entry.family.name(), entry.family.websocket(state))),
+        ));
+        Self { entries, websocket }
     }
 
     /// Serve one non-upgrade request.
@@ -161,12 +176,15 @@ impl RouteTable {
         // Under the Python owner the step declines every candidate, which is forwarded.
         let request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
-            Step::Decline(request) => return proxy::forward(state, request).await,
+            Step::Decline(request) => return unclaimed(state, request).await,
             Step::Answer(response) => return response,
         };
-        let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
-            return proxy::forward(state, request).await;
+        let Some(entry) = entry else {
+            return unclaimed(state, request).await;
         };
+        if entry.backend == RouteBackend::Proxy {
+            return proxy::forward(state, request).await;
+        }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
         // unchanged, since the proxy forwards no extension. The family and its router see
@@ -190,7 +208,7 @@ impl RouteTable {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
             (RouteBackend::Native, true, None) => call(&entry.router, request).await,
             (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
-            _ => proxy::forward(state, request).await,
+            _ => unclaimed(state, request).await,
         }
     }
 
@@ -344,7 +362,20 @@ fn claims(prefix: &str, path: &str) -> bool {
 }
 
 async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
-    proxy::forward(&state, request).await
+    unclaimed(&state, request).await
+}
+
+/// A request no route claims: the worker form proxies it, and the no-worker form, which has
+/// no backend to dial, answers Python's 404, after refusing a credential the request
+/// presents that admission refuses, as Python's middleware refuses it before routing.
+async fn unclaimed(state: &FrontDoorState, mut request: Request) -> Response<Body> {
+    if state.client.forwards() {
+        proxy::forward(state, request).await
+    } else if let Some(refusal) = admission::presented_refusal(state, &mut request).await {
+        refusal.into_response()
+    } else {
+        super::health::not_found(&request)
+    }
 }
 
 async fn call(router: &Router, request: Request) -> Response<Body> {
@@ -397,7 +428,7 @@ async fn compare(
         );
         let (proxied_parts, proxied_body) = match proxied {
             Ok(proxied) => proxied,
-            Err(error) => return unanswered(entry, state, &parts, error),
+            Err(error) => return unanswered(entry, state, &parts, error).await,
         };
         let (outcome, native_status, detail) = match native {
             Ok((native_parts, native_body)) => {
@@ -423,7 +454,8 @@ async fn compare(
             native_status,
             proxied_status,
             detail,
-        );
+        )
+        .await;
         return Response::from_parts(proxied_parts, Body::from(proxied_body));
     }
 
@@ -431,7 +463,7 @@ async fn compare(
     // answer against the request bytes.
     let (proxied_parts, proxied_body) = match proxied_leg(state, proxied_request).await {
         Ok(proxied) => proxied,
-        Err(error) => return unanswered(entry, state, &parts, error),
+        Err(error) => return unanswered(entry, state, &parts, error).await,
     };
     let check = entry
         .family
@@ -443,7 +475,7 @@ async fn compare(
         ProxiedCheck::Mismatch(detail) => (Outcome::Mismatch, Some(detail)),
     };
     let proxied_status = Some(proxied_parts.status);
-    record(entry, state, &parts, outcome, None, proxied_status, detail);
+    record(entry, state, &parts, outcome, None, proxied_status, detail).await;
     Response::from_parts(proxied_parts, Body::from(proxied_body))
 }
 
@@ -504,7 +536,7 @@ async fn proxied_leg(
 
 /// Python gave no answer to compare: record `skipped` and return the response
 /// `proxy::forward` builds for the same failure.
-fn unanswered(
+async fn unanswered(
     entry: &Entry,
     state: &FrontDoorState,
     parts: &Parts,
@@ -522,7 +554,8 @@ fn unanswered(
         None,
         None,
         Some(detail.to_owned()),
-    );
+    )
+    .await;
     error.into_response(state)
 }
 
@@ -593,8 +626,9 @@ fn first_difference(native: &Value, proxied: &Value, pointer: String) -> Option<
     }
 }
 
-/// Appends one compare record; the path drops its query and no body value is kept.
-fn record(
+/// Appends one compare record on the blocking pool; the path drops its query and no body
+/// value is kept.
+async fn record(
     entry: &Entry,
     state: &FrontDoorState,
     parts: &Parts,
@@ -611,7 +645,7 @@ fn record(
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
         });
-    log.append(&Record {
+    log.write(Record {
         ts,
         family: entry.family.name().to_owned(),
         method: parts.method.to_string(),
@@ -622,7 +656,8 @@ fn record(
         detail,
         waiver: None,
         ledger_key: None,
-    });
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -901,14 +936,14 @@ mod tests {
         assert_eq!(body_text(proxied).await, PYTHON_HEALTH);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Every shipped family stays proxied until bootstrap opts it in.
+        // The two rows that follow the Rust runner default are native. Every other shipped
+        // family stays proxied until bootstrap opts it in.
         for family in FAMILIES {
-            assert_eq!(
-                family.default_backend(),
-                RouteBackend::Proxy,
-                "{}",
-                family.name()
-            );
+            let expected = match family.name() {
+                "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                _ => RouteBackend::Proxy,
+            };
+            assert_eq!(family.default_backend(), expected, "{}", family.name());
         }
     }
 }

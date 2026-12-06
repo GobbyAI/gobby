@@ -16,9 +16,10 @@ from scripts.parity_waivers import DIFF, PASSED, WAIVED, Waiver
 from tests.contracts import corpus_v3, http_corpus, pilot_replay, recorder_v3, v3_pins
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
+from tests.contracts.recorder_admin import admin_daemon_environment
 from tests.contracts.recorder_daemon_v3 import own_run_daemon
 
-V2_CASE_COUNT = 17
+V2_CASE_COUNT = 22
 # The schema 3 case files in manifest order, from the pin package. Adding or dropping a case
 # changes a pin in the same change, as V2_CASE_COUNT does for schema 2.
 V3_CASE_FILES = v3_pins.ALL
@@ -220,10 +221,10 @@ def test_v2_corpus_bytes_match_the_digests_taken_at_head() -> None:
 # Each digest is the SHA-256 of that file at the worktree HEAD when this guard was written.
 LEDGER_DIGESTS: dict[str, str] = {
     "docs/contracts/parity-waivers.json": (
-        "1a53dacac2848b1e0f8989f876d8f7b27c1afc641c6fb7fc2348f15d24551c6a"
+        "716c9fe16d38221003dbeb0c04fb6cc78e70742762dd472c7b461f1cf697558c"
     ),
     "docs/contracts/parity-ledger.md": (
-        "aa1a2077de0c48983fac1924a5b7c398edba80c5701886f7066e9a1b26743184"
+        "d779844cb1371fc77eaf091792e0afdd648c53c777a2fe3ea306580e3f72eadd"
     ),
 }
 
@@ -822,7 +823,10 @@ def test_v3_proxy_self_replay(case: dict[str, Any], v3_replay_edge: tuple[FakeEd
         case["family"],
         corpus_v3.load_manifest(corpus_v3.V3_DIR),
     )
-    with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
+    with (
+        admin_daemon_environment(case["family"]),
+        own_run_daemon(startup=startup, edge=edge) as (run, daemon),
+    ):
         outcome = recorder_v3.replay_case(
             run,
             daemon,
@@ -1105,6 +1109,52 @@ def test_mcp_jsonrpc_transports_still_require_an_envelope(tmp_path: Path) -> Non
     bare = {**_mcp(), "response": []}
     with pytest.raises(CorpusError, match="wrong shape"):
         corpus_v3.load_cases(_write_corpus(tmp_path / "bare", version=3, cases=[bare]))
+
+
+# The admin lifecycle credential recipes (R6). Each is materialized by the recorder alone, at
+# send time, and never persisted; a case names only the recipe.
+ADMIN_LIFECYCLE_RECIPES = (
+    "api_key",
+    "break_glass",
+    "break_glass_wrong",
+    "cookie_live",
+    "cookie_expired",
+    "browser_cookie_live",
+    "agent_bearer",
+    "signed_restart",
+    "signed_restart_bad_mac",
+    "holder_bearer",
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ADMIN_LIFECYCLE_RECIPES)
+def test_loader_accepts_each_admin_lifecycle_credential_recipe(tmp_path: Path, recipe: str) -> None:
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(credential=recipe)])
+    assert _refusal(root) is None, f"the loader refuses the {recipe} recipe"
+
+
+@pytest.mark.unit
+def test_loader_still_refuses_an_unknown_credential_recipe(tmp_path: Path) -> None:
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(credential="bogus_recipe")])
+    with pytest.raises(CorpusError, match=r"credential 'bogus_recipe' is unknown"):
+        corpus_v3.load_cases(root)
+
+
+@pytest.mark.unit
+def test_loader_accepts_a_recorder_fixture_seed_step(tmp_path: Path) -> None:
+    """A seed step may name a recorder fixture, which the recorder applies before the snapshot."""
+    case = _v3_http(seed=[{"fixture": "probe_fixture"}])
+    root = _write_corpus(tmp_path, version=3, cases=[case])
+    assert _refusal(root) is None, "the loader refuses a fixture seed step"
+
+
+@pytest.mark.unit
+def test_loader_accepts_a_shutdown_marker_side_effect(tmp_path: Path) -> None:
+    """The shutdown marker a request writes is a side effect with its own channel."""
+    effect = {"channel": "shutdown_marker", "match": {"file": "shutdown_source.json"}}
+    root = _write_corpus(tmp_path, version=3, cases=[_v3_http(side_effects=[effect])])
+    assert _refusal(root) is None, "the loader refuses a shutdown_marker side effect"
 
 
 def _with_config(value: Any) -> dict[str, Any]:

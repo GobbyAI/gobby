@@ -41,8 +41,14 @@ fn source_alone_selects_the_adapter() {
 }
 
 #[test]
-fn capabilities_match_python() {
-    let fixture = support::fixture();
+fn capabilities_match_python_with_ruling_44_retirements() {
+    let mut fixture = support::fixture();
+    let codex_events = fixture["capabilities"]["codex"]["hook_events"]
+        .as_object_mut()
+        .expect("recorded Codex hook events");
+    for retired in ["PreModelRequest", "PostModelRequest"] {
+        assert!(codex_events.remove(retired).is_some(), "{retired}");
+    }
     let profiles = fixture["capabilities"]
         .as_object()
         .expect("provider profiles");
@@ -66,7 +72,10 @@ fn capabilities_match_python() {
 
 #[test]
 fn typed_payload_families_match_python() {
-    assert_payload_variant("required");
+    assert!(
+        check_payload_variant("required") > 0,
+        "no required payload cases"
+    );
     let payload = json!({"additionalContext": "wire", "additional_context": "extra"});
     assert_eq!(
         project_payload("output", HookType::SessionStart.as_str(), &payload),
@@ -77,15 +86,21 @@ fn typed_payload_families_match_python() {
 
 #[test]
 fn populated_optional_payload_fields_match_python() {
-    assert_payload_variant("populated");
+    assert!(
+        check_payload_variant("populated") > 0,
+        "no populated payload cases"
+    );
 }
 
 #[test]
 fn hook_integer_coercion_matches_python_with_signed_bounds() {
-    assert_payload_variant("integer_coercion");
+    assert!(
+        check_payload_variant("integer_coercion") > 0,
+        "no integer coercion payload cases"
+    );
 }
 
-fn assert_payload_variant(variant: &str) {
+fn check_payload_variant(variant: &str) -> usize {
     let fixture = support::fixture();
     let cases = fixture["models"].as_array().expect("typed payloads");
     let mut checked = 0;
@@ -103,7 +118,7 @@ fn assert_payload_variant(variant: &str) {
             case["payload"],
         );
     }
-    assert!(checked > 0, "no {variant} payload cases");
+    checked
 }
 
 #[test]

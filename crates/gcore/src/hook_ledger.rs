@@ -485,10 +485,10 @@ impl Ledger {
     ) -> io::Result<()> {
         self.run(move |directory| {
             fs::create_dir_all(&directory)?;
-            replace(
-                &epoch_path(&directory, machine),
-                format!("{}\n", iso(reference(now))?).as_bytes(),
-            )
+            let path = epoch_path(&directory, machine);
+            // Serialize scoped publication with the prune age check and unlink.
+            let _lock = machine.map(|_| marker_lock(&path)).transpose()?;
+            replace(&path, format!("{}\n", iso(reference(now))?).as_bytes())
         })
         .await
     }

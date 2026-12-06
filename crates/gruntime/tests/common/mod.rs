@@ -256,6 +256,80 @@ impl TestDb {
         Ok(())
     }
 
+    /// The admin connection, for reading the auth schema's rows and the cluster's roles.
+    pub fn admin(&self) -> &Client {
+        &self.admin
+    }
+
+    /// A managed owner as Python's authorization fixture seeds it
+    /// (tests/storage/test_postgres_agent_authorization.py:172-193): the session, its agent
+    /// run on the same machine, and the session pointing back at the run.
+    pub async fn seed_managed_owner(
+        &self,
+        machine: Uuid,
+        project: Uuid,
+        session: Uuid,
+        run: Uuid,
+    ) -> Result<()> {
+        self.admin
+            .execute(
+                &format!(
+                    "INSERT INTO \"{}\".sessions (id, external_id, machine_id, source, project_id) \
+                     VALUES ($1, $2, $3, 'managed-credential-test', $4)",
+                    self.schema
+                ),
+                &[&session, &format!("managed-{session}"), &machine, &project],
+            )
+            .await?;
+        self.admin
+            .execute(
+                &format!(
+                    "INSERT INTO \"{}\".agent_runs (id, parent_session_id, machine_id, provider, prompt) \
+                     VALUES ($1, $2, $3, 'managed-credential-test', 'managed credential test')",
+                    self.schema
+                ),
+                &[&run, &session, &machine],
+            )
+            .await?;
+        self.admin
+            .execute(
+                &format!(
+                    "UPDATE \"{}\".sessions SET agent_run_id = $1 WHERE id = $2",
+                    self.schema
+                ),
+                &[&run, &session],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// How many principal bindings the issuer has written.
+    pub async fn binding_count(&self) -> Result<i64> {
+        let row = self
+            .admin
+            .query_one(
+                &format!("SELECT count(*) FROM \"{}\".principal_bindings", self.auth),
+                &[],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
+    /// Whether a daemon heartbeat for `machine` is committed in the daemon registry.
+    pub async fn daemon_registered(&self, machine: Uuid) -> Result<bool> {
+        let row = self
+            .admin
+            .query_one(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM \"{}\".daemon_registry WHERE machine_id = $1)",
+                    self.auth
+                ),
+                &[&machine],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
     /// Removes the writer for fresh credential material, so issuance fails outside the
     /// overlay SQLSTATEs and the handshake reports credential issuance failure.
     pub async fn drop_credential_writer(&self) -> Result<()> {
@@ -380,4 +454,26 @@ pub fn unix_now() -> i64 {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+/// The instant Python's `datetime.isoformat()` names for a whole-second UTC datetime
+/// (`YYYY-MM-DDTHH:MM:SS+00:00`); `None` for any other form.
+pub fn parse_iso_utc(text: &str) -> Option<SystemTime> {
+    let (date, time) = text.strip_suffix("+00:00")?.split_once('T')?;
+    let numbers = |part: &str, separator: char| -> Option<Vec<i64>> {
+        part.split(separator)
+            .map(|field| field.parse::<i64>().ok())
+            .collect()
+    };
+    let [year, month, day] = <[i64; 3]>::try_from(numbers(date, '-')?).ok()?;
+    let [hour, minute, second] = <[i64; 3]>::try_from(numbers(time, ':')?).ok()?;
+    // Days from the civil date (H. Hinnant's `days_from_civil`).
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).ok()?))
 }

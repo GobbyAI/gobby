@@ -8,8 +8,9 @@
 //! reach it.
 //!
 //! The order is Python's (auth_service.py `authenticate` and `_legacy_rejection`): the
-//! class B decision, then the session-selector refusal, then the grant-route refusal, then
-//! a resolved API key, break-glass, a bearer and the class A `gobby_session` cookie.
+//! class B decision, then the session-selector refusal, then a bound grant route's grant
+//! branch ([`grant`]) or another grant route's refusal, then a resolved API key,
+//! break-glass, a bearer and the class A `gobby_session` cookie.
 //! Python's `AuthMiddleware` never authenticates its public paths,
 //! so they read as `Unauthenticated` with no lookup. A request with no credential on a
 //! protected prefix is refused with 401 `missing_auth`; anywhere else a missing or refused
@@ -19,6 +20,7 @@ pub mod agent;
 pub mod browser;
 pub mod confine;
 pub mod cookie;
+pub mod grant;
 pub mod grant_route;
 pub mod local;
 pub mod matrix;
@@ -56,6 +58,26 @@ const PUBLIC_PATHS: [&str; 7] = [
 
 /// Python's `_PUBLIC_PREFIXES`, matched on a segment boundary.
 const PUBLIC_PREFIXES: [&str; 3] = ["/api/auth", "/api/comms/webhooks", "/assets"];
+
+/// Python's signed-request headers (`SIGNED_PAYLOAD_HEADER`, `SIGNED_NONCE_HEADER`,
+/// `SIGNED_MAC_HEADER`).
+pub const SIGNED_HEADERS: [&str; 3] = [
+    "x-gobby-signed-payload",
+    "x-gobby-signed-nonce",
+    "x-gobby-signed-mac",
+];
+
+/// Whether Python admits the request as a signed restart: `POST /api/admin/restart`
+/// presenting any one of [`SIGNED_HEADERS`] (signed_request.py `signed_route_operation`
+/// and `has_signed_headers`). Python's other signed route, protected-runs, has no native
+/// verifier, so it never reads as signed here. The class B cookie check is the caller's.
+pub fn is_signed_restart(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    *method == Method::POST
+        && path == crate::admin_lifecycle::RESTART_PATH
+        && SIGNED_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
+}
 
 /// Whether `path` is under one of Python's protected prefixes.
 pub(crate) fn is_protected(path: &str) -> bool {
@@ -144,34 +166,68 @@ struct AdmissionRequest<'a> {
     extensions: &'a Extensions,
 }
 
+/// The refusal of a credential the request presents, or `None` when it presents none or
+/// admission does not refuse it. The no-worker form answers a request no route claims
+/// with this refusal before its 404, so a refused credential is refused there as Python
+/// would refuse it, while a request with no credential still meets the 404. It reads the
+/// request only, and takes it as `&mut`, as [`attach`] does, so that a request whose body
+/// is not `Sync` can be held across the lookup's awaits.
+pub async fn presented_refusal<B>(
+    state: &FrontDoorState,
+    request: &mut Request<B>,
+) -> Option<Refusal> {
+    let path = request_path::of(request);
+    let request = AdmissionRequest {
+        method: request.method(),
+        path: &path,
+        headers: request.headers(),
+        extensions: request.extensions(),
+    };
+    match presented(state, &request).await {
+        Some(Admission::Rejected(refusal)) => Some(refusal),
+        _ => None,
+    }
+}
+
 async fn admission(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Admission {
+    match presented(state, request).await {
+        Some(decision) => decision,
+        None if is_protected(request.path) => {
+            Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
+        }
+        None => Admission::Unauthenticated,
+    }
+}
+
+/// The admission of the credential the request presents, or `None` when it presents none.
+async fn presented(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Option<Admission> {
     let AdmissionRequest {
+        method,
         path,
         headers,
         extensions,
-        ..
     } = *request;
     if let Some(decided) = decided_confinement(extensions) {
-        return match decided {
+        return Some(match decided {
             Some(confinement) => Admission::Admitted(Caller::BrowserConfined(confinement.clone())),
             None => Admission::Unauthenticated,
-        };
+        });
     }
     let candidate = class_b_candidate(headers, path);
     if !candidate && is_public(path) {
-        return Admission::Unauthenticated;
+        return Some(Admission::Unauthenticated);
     }
-    let Some(decision) = credential(state, request, candidate).await else {
-        return if is_protected(path) {
-            Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
-        } else {
-            Admission::Unauthenticated
-        };
-    };
-    match decision {
+    // Python admits a signed restart with `admit_signed_request` in place of `authenticate`
+    // (middleware/auth.py:106-115). The claim verifies it and refuses it when it does not
+    // verify, so admission defers it unread.
+    if !candidate && is_signed_restart(method, path, headers) {
+        return Some(Admission::Unauthenticated);
+    }
+    let decision = credential(state, request, candidate).await?;
+    Some(match decision {
         Admission::Rejected(_) if !is_protected(path) => Admission::Unauthenticated,
         decision => decision,
-    }
+    })
 }
 
 /// The decision for the credential the request presents, or `None` when it presents none.
@@ -189,7 +245,7 @@ async fn credential(
         )));
     }
     let key = request.extensions.get::<ResolvedKey>();
-    let break_glass = presents_break_glass(state, request);
+    let break_glass = presents_break_glass(state, request).await;
     // Neither a key, break-glass nor the machine key presented as a bearer that
     // authentication did not resolve names a session, so a session selector beside any of
     // them is refused before any other credential is read. The bootstrap file is read
@@ -200,6 +256,11 @@ async fn credential(
             || presents_machine_bearer(&state.auth.bootstrap_path, request.headers).await)
     {
         return Some(Admission::Rejected(session_requires_bound_credential()));
+    }
+    // A grant route a family binds runs Python's grant branch (`grant`); any other grant
+    // route keeps the legacy refusal below.
+    if let Some(row) = grant::bound_row(state, request.method, request.path) {
+        return Some(grant::admit(state, request, key, break_glass, row).await);
     }
     let legacy = legacy(state, request, key, break_glass).await;
     if match_grant_route(request.method, request.path).is_some() {
@@ -224,23 +285,38 @@ fn grant_refusal(legacy: Option<Admission>) -> Refusal {
 }
 
 /// Whether the request is break-glass: the credential home is set, and the decision
-/// reads the socket peer the front door observed, never a forwarding header.
-fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> bool {
-    let Some(home) = state.credential_home.as_deref() else {
+/// reads the socket peer the front door observed, never a forwarding header. Only a request
+/// that presents the header from a loopback peer, outside a WebSocket upgrade, reads the
+/// credential file, and that read runs on the blocking pool, so a slow file never holds an
+/// async worker, and an ineligible request is refused without waiting on that pool.
+async fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> bool {
+    let Some(home) = state.credential_home.clone() else {
         return false;
     };
+    if !request.headers.contains_key(local::BREAK_GLASS_HEADER) {
+        return false;
+    }
     let peer = request
         .extensions
         .get::<ObservedPeer>()
         .map(|ObservedPeer(peer)| peer.ip());
-    break_glass_admits(
-        home,
-        &BreakGlassRequest {
-            peer,
-            websocket: ws::is_upgrade(request.headers),
-            headers: request.headers,
-        },
-    )
+    let websocket = ws::is_upgrade(request.headers);
+    if !local::break_glass_eligible(peer, websocket) {
+        return false;
+    }
+    let headers = request.headers.clone();
+    tokio::task::spawn_blocking(move || {
+        break_glass_admits(
+            &home,
+            &BreakGlassRequest {
+                peer,
+                websocket,
+                headers: &headers,
+            },
+        )
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Python's legacy precedence: a resolved API key names the caller, then break-glass,
@@ -306,3 +382,7 @@ fn unix_now() -> i64 {
         .unwrap_or_default();
     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
 }
+
+// The fixtures write an owner-only credential file, which needs unix mode bits.
+#[cfg(all(test, unix))]
+mod tests;

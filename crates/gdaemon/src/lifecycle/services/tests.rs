@@ -460,6 +460,7 @@ async fn an_op_failure_before_bind_ends_the_start_without_the_recovery_order() {
             &LIFESPAN,
             Some(&driver),
             &QuietRow,
+            &|| {},
         )
         .await;
         assert_eq!(before_bind_entry(&result), Some(entry), "{result:?}");
@@ -485,6 +486,7 @@ async fn an_unbound_list_ends_the_start_without_the_recovery_order() {
         &LIFESPAN,
         Some(&driver),
         &QuietRow,
+        &|| {},
     )
     .await;
     assert_eq!(before_bind_entry(&result), Some("http_serve"), "{result:?}");
@@ -501,6 +503,7 @@ async fn an_unbound_list_ends_the_start_without_the_recovery_order() {
         &LIFESPAN,
         Some(&driver),
         &QuietRow,
+        &|| {},
     )
     .await;
     assert_eq!(before_bind_entry(&result), Some("http_serve"), "{result:?}");
@@ -527,6 +530,7 @@ async fn an_op_failure_after_bind_ends_the_list_and_the_recovery_order_runs() {
         &LIFESPAN,
         Some(&driver),
         &QuietRow,
+        &|| {},
     )
     .await;
     let mut expected = first_ops(failing + 1);
@@ -586,9 +590,10 @@ async fn a_first_spawn_drains_from_the_start_bind_instant() {
         &LIFESPAN,
         Some(&driver),
         &QuietRow,
+        &|| {},
     )
     .await;
-    let mut expected = first_ops(17);
+    let mut expected = first_ops(16);
     expected.extend([DRAIN.to_owned(), CLASSIFY.to_owned()]);
     assert_eq!(ops(&channel), expected);
     assert_eq!(drained_horizon(&channel), Some(json!(BIND_MS)));
@@ -616,9 +621,10 @@ async fn a_respawn_drains_from_the_listener_bound_instant() {
         &LIFESPAN,
         Some(&driver),
         &QuietRow,
+        &|| {},
     )
     .await;
-    let mut expected = first_ops(17);
+    let mut expected = first_ops(16);
     expected.extend([DRAIN.to_owned(), CLASSIFY.to_owned()]);
     assert_eq!(ops(&channel), expected);
     let outcome = result.expect("a healthy respawn returns Ok");

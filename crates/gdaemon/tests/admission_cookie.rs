@@ -18,19 +18,21 @@ mod class_b_door;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::fixture_database::migrated_database;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use gobby_core::admission::{Admission, Caller, Refusal};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
+use gobby_daemon::admin_lifecycle::bindings::SessionCookies;
+use gobby_daemon::admin_lifecycle::ports::{CookiePort, PortUnavailable};
 use gobby_daemon::front_door::admission::cookie::{
     BROWSER_COOKIE_PREFIX, SessionCookieVerifier, class_a_candidate, session_cookie, token_hash,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use sha2::{Digest, Sha256};
 
-const USER: &str = "41000000-0000-4000-8000-000000000001";
+pub(super) const USER: &str = "41000000-0000-4000-8000-000000000001";
 const LIVE_TOKEN: &str = "5f1c2a7e9b3d4c6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f";
 const EXPIRED_TOKEN: &str = "0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d";
 const AGENT_BEARER: &str = "Bearer gobby-agent-v1.eyJraW5kIjoic2Vzc2lvbiJ9.c2ln";
@@ -242,12 +244,8 @@ pub(super) fn run_database() -> Option<(RunDatabase, postgres::Client)> {
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     client
         .execute(
             "INSERT INTO users (id, email, name, password_hash) \
@@ -259,7 +257,7 @@ pub(super) fn run_database() -> Option<(RunDatabase, postgres::Client)> {
 }
 
 /// Insert a session row for `token` that expires `offset` from now, as Python stores it.
-fn insert_session(client: &mut postgres::Client, token: &str, offset: &str) {
+pub(super) fn insert_session(client: &mut postgres::Client, token: &str, offset: &str) {
     client
         .execute(
             "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \
@@ -279,23 +277,31 @@ fn session_rows(client: &mut postgres::Client, token: &str) -> i64 {
         .get(0)
 }
 
-/// Run each token through a verifier on the run database's pool, in order.
-fn verify_all(run: &RunDatabase, tokens: &[&str]) -> Vec<Admission> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("a tokio runtime");
-    runtime.block_on(async {
-        let pool = Pool::build(
-            run.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-admission-cookie-test".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )
-        .expect("a run database pool");
-        let verifier = SessionCookieVerifier::new(Arc::new(pool));
+        .expect("a tokio runtime")
+}
+
+/// A verifier on the run database's pool. Built inside a runtime.
+fn run_verifier(run: &RunDatabase) -> SessionCookieVerifier {
+    let pool = Pool::build(
+        run.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-admission-cookie-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("a run database pool");
+    SessionCookieVerifier::new(Arc::new(pool))
+}
+
+/// Run each token through a verifier on the run database's pool, in order.
+fn verify_all(run: &RunDatabase, tokens: &[&str]) -> Vec<Admission> {
+    runtime().block_on(async {
+        let verifier = run_verifier(run);
         let mut admissions = Vec::new();
         for token in tokens {
             admissions.push(verifier.verify(token).await);
@@ -379,4 +385,71 @@ fn unknown_and_malformed_tokens_are_session_invalid() {
         ]
     );
     assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
+}
+
+/// The admin lifecycle cookie port reads the front door's own verifier: a live row is
+/// admitted, and an unknown, expired or malformed one is not.
+#[test]
+fn admin_cookie_binding_answers_the_front_door_verifier() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    insert_session(&mut client, EXPIRED_TOKEN, "-1 hour");
+    let answers = runtime().block_on(async {
+        let port = SessionCookies::new(Some(Arc::new(run_verifier(&run))));
+        let mut answers = Vec::new();
+        for cookie in [LIVE_TOKEN, "wrong-session", EXPIRED_TOKEN, ""] {
+            answers.push(port.session_live(cookie).await);
+        }
+        answers
+    });
+    assert_eq!(answers, [Ok(true), Ok(false), Ok(false), Ok(false)]);
+    assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
+}
+
+/// The lookup fails once its table is gone, although the same verifier admitted the cookie.
+#[test]
+fn admin_cookie_binding_is_unavailable_after_a_failed_lookup() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    let runtime = runtime();
+    let port = runtime.block_on(async { SessionCookies::new(Some(Arc::new(run_verifier(&run)))) });
+    let live = runtime.block_on(port.session_live(LIVE_TOKEN));
+    client
+        .execute(
+            "ALTER TABLE auth_sessions RENAME TO auth_sessions_gone",
+            &[],
+        )
+        .expect("hide the sessions table");
+    let failed = runtime.block_on(port.session_live(LIVE_TOKEN));
+    assert_eq!((live, failed), (Ok(true), Err(PortUnavailable)));
+}
+
+/// With no verifier, or a hub that cannot be reached, the port is unavailable for a cookie a
+/// verifier admits.
+#[test]
+fn admin_cookie_binding_is_unavailable_without_a_verifier_or_a_hub() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    let answers = runtime().block_on(async {
+        let unreachable = SessionCookieVerifier::new(lazy_unreachable_pool());
+        [
+            SessionCookies::new(Some(Arc::new(run_verifier(&run))))
+                .session_live(LIVE_TOKEN)
+                .await,
+            SessionCookies::new(None).session_live(LIVE_TOKEN).await,
+            SessionCookies::new(Some(Arc::new(unreachable)))
+                .session_live(LIVE_TOKEN)
+                .await,
+        ]
+    });
+    assert_eq!(
+        answers,
+        [Ok(true), Err(PortUnavailable), Err(PortUnavailable)]
+    );
 }

@@ -1,12 +1,28 @@
 //! The `runtime` route family: `/api/runtime/*` and `/api/config/*`, served by
 //! gdaemon from Python's published state, with Python as the proxy target.
 
+pub mod active_credentials;
 pub mod capabilities;
+mod challenge;
 pub mod config;
+pub mod config_write;
+mod conninfo;
 mod grant;
 mod handshake;
+pub mod json;
+pub mod managed;
+pub mod notice;
+mod presentation;
+pub mod pystr;
+pub mod secret_write;
 pub mod secrets;
+pub mod signed;
+mod signed_family;
+pub mod validation;
 mod verify;
+pub mod yaml;
+
+pub use signed_family::{RUNTIME_SIGNED, RuntimeSignedFamily};
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -14,10 +30,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
-use axum::routing::{MethodFilter, MethodRouter, on};
-use gobby_core::admission::{self, CallerClass};
+use axum::routing::{MethodFilter, MethodRouter, on, post};
+use gobby_core::admission::{self, Admission, CallerClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 
@@ -40,21 +57,53 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     },
     NativeRoute {
         method: Method::GET,
-        path: "/api/runtime/config",
-        callers: &[CallerClass::ApiKey],
-        gate: Some(grant::interactive_gate),
+        path: CONFIG_PATH,
+        callers: &[CallerClass::ApiKey, CallerClass::Agent],
+        gate: None,
     },
     NativeRoute {
         method: Method::POST,
-        path: "/api/runtime/handshake",
-        callers: &[CallerClass::ApiKey],
+        path: HANDSHAKE_PATH,
+        callers: &[
+            CallerClass::ApiKey,
+            CallerClass::Agent,
+            CallerClass::AgentRenewal,
+        ],
         gate: None,
     },
 ];
 
-/// State shared by every native handler of the family.
+pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+const CONFIG_PATH: &str = "/api/runtime/config";
+
+/// R25's refusal arm: a refused admission on the handshake or on `GET /api/runtime/config` is the
+/// family's, so the door answers the refusal and never proxies it. Only an attached admission is
+/// read; a request the door never admitted is not claimed.
+fn claims_refusal(parts: &Parts) -> bool {
+    let route = (&parts.method, parts.uri.path());
+    (route == (&Method::POST, HANDSHAKE_PATH) || route == (&Method::GET, CONFIG_PATH))
+        && matches!(
+            parts.extensions.get::<Admission>(),
+            Some(Admission::Rejected(_))
+        )
+}
+
+/// The family's one public row (R29): a managed challenge, claimed only for an
+/// unauthenticated request that carries no Authorization header. The front door's
+/// challenge surface answers interactive proofs and unknown kinds before this row is reached.
+const MANAGED_CHALLENGE_PATH: &str = "/api/runtime/handshake/challenge";
+
+fn claims_managed_challenge(parts: &Parts) -> bool {
+    parts.method == Method::POST
+        && parts.uri.path() == MANAGED_CHALLENGE_PATH
+        && matches!(admission::of(parts), Admission::Unauthenticated)
+        && !parts.headers.contains_key(AUTHORIZATION)
+}
+
+/// State shared by every native handler of the family. No pool is Python's server without the
+/// services the hub backs; each route answers that as Python's does.
 pub(crate) struct RuntimeState {
-    pool: Arc<Pool>,
+    pool: Option<Arc<Pool>>,
     home: PathBuf,
 }
 
@@ -66,7 +115,19 @@ pub struct RuntimeFamily {
 impl RuntimeFamily {
     pub fn new(pool: Arc<Pool>, home: PathBuf) -> Self {
         Self {
-            state: Arc::new(RuntimeState { pool, home }),
+            state: Arc::new(RuntimeState {
+                pool: Some(pool),
+                home,
+            }),
+        }
+    }
+
+    /// The family with no hub pool, Python's handshake without a service
+    /// (runtime_handshake.py:188-190, R31): the handshake answers 503
+    /// `{"detail":"handshake service unavailable"}`.
+    pub fn without_service(home: PathBuf) -> Self {
+        Self {
+            state: Arc::new(RuntimeState { pool: None, home }),
         }
     }
 }
@@ -76,8 +137,8 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         .expect("native routes use standard HTTP methods");
     match row.path {
         "/api/config/effective" => on(filter, config::effective),
-        "/api/runtime/config" => on(filter, grant::runtime_config),
-        "/api/runtime/handshake" => on(filter, handshake::handshake),
+        CONFIG_PATH => on(filter, grant::runtime_config),
+        HANDSHAKE_PATH => on(filter, handshake::handshake),
         other => panic!("native route {other} has no handler"),
     }
 }
@@ -112,12 +173,16 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         &["/api/runtime", "/api/config"]
     }
     fn router(&self) -> Router<S> {
-        let routes = NATIVE_ROUTES.iter().fold(Router::new(), |routes, row| {
-            routes.route(row.path, handler(row))
-        });
+        let routes = NATIVE_ROUTES.iter().fold(
+            Router::new().route(MANAGED_CHALLENGE_PATH, post(challenge::answer_managed)),
+            |routes, row| routes.route(row.path, handler(row)),
+        );
         routes.with_state(self.state.clone())
     }
     fn claims(&self, parts: &Parts) -> bool {
+        if claims_managed_challenge(parts) || claims_refusal(parts) {
+            return true;
+        }
         let Some(caller) = admission::of(parts).class() else {
             return false;
         };

@@ -261,11 +261,36 @@ pub trait HubConnector: Send + Sync + 'static {
 /// The production connector, on gobby-core's read-write client.
 pub struct PgHubConnector {
     database_url: String,
+    diagnostics: Option<super::diagnostics::StartupDiagnostics>,
 }
 
 impl PgHubConnector {
     pub fn new(database_url: String) -> Self {
-        Self { database_url }
+        Self {
+            database_url,
+            diagnostics: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_startup_diagnostics(
+        mut self,
+        diagnostics: super::diagnostics::StartupDiagnostics,
+    ) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
+    }
+
+    pub(super) fn connect(&self) -> anyhow::Result<postgres::Client> {
+        match &self.diagnostics {
+            Some(diagnostics) => diagnostics.connect_postgres(&self.database_url),
+            None => connect_readwrite_without_grant(&self.database_url),
+        }
+    }
+
+    /// The bootstrap database URL this connector logs in with.
+    pub fn database_url(&self) -> &str {
+        &self.database_url
     }
 }
 
@@ -274,8 +299,7 @@ impl HubConnector for PgHubConnector {
 
     fn connect_and_apply(&self) -> Result<Self::Client, ConnectError> {
         // Python's plain login uses the bootstrap URL's credentials and nothing else.
-        let mut client =
-            connect_readwrite_without_grant(&self.database_url).map_err(connect_failure)?;
+        let mut client = self.connect().map_err(connect_failure)?;
         let schema = client
             .query_one("SELECT current_schema()", &[])
             .map_err(|error| apply_failure(SchemaError::Postgres(error)))?

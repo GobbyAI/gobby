@@ -8,11 +8,19 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod admin_lifecycle;
+mod fixture_database;
+
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
 
 #[path = "node_support/mod.rs"]
 mod node_support;
+
+#[path = "a1_native_replay.rs"]
+#[cfg(unix)]
+mod a1_native_replay;
 
 #[path = "admission_agent.rs"]
 #[cfg(unix)]
@@ -24,6 +32,10 @@ mod admission_cookie;
 #[path = "admission_cors.rs"]
 mod admission_cors;
 
+#[path = "admission_grant.rs"]
+#[cfg(unix)]
+mod admission_grant;
+
 #[path = "admission_internal.rs"]
 mod admission_internal;
 
@@ -33,6 +45,18 @@ mod admission_isolation;
 #[path = "admission_local.rs"]
 #[cfg(unix)]
 mod admission_local;
+
+#[path = "admission_renewal.rs"]
+#[cfg(unix)]
+mod admission_renewal;
+
+#[path = "admission_runtime_public.rs"]
+#[cfg(unix)]
+mod admission_runtime_public;
+
+#[path = "admission_signed.rs"]
+#[cfg(unix)]
+mod admission_signed;
 
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
@@ -45,6 +69,26 @@ mod cli_contract;
 
 #[path = "compare.rs"]
 mod compare;
+
+#[path = "cron_browser.rs"]
+mod cron_browser;
+
+#[allow(dead_code)]
+#[path = "../../gcron/tests/support/mod.rs"]
+mod cron_fixture;
+
+#[cfg(unix)]
+#[path = "cron_front_door.rs"]
+mod cron_front_door;
+
+#[path = "cron_protection.rs"]
+mod cron_protection;
+
+#[path = "cron_runtime.rs"]
+mod cron_runtime;
+
+#[path = "cron_system_jobs.rs"]
+mod cron_system_jobs;
 
 #[path = "decoded_path.rs"]
 mod decoded_path;
@@ -88,11 +132,24 @@ mod logging;
 #[path = "loopback_network.rs"]
 mod loopback_network;
 
+#[path = "mcp_caller_equivalence.rs"]
+mod mcp_caller_equivalence;
+
 #[path = "mcp_caller_sessions.rs"]
 mod mcp_caller_sessions;
 
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
+
+#[path = "mcp_compat_client.rs"]
+mod mcp_compat_client;
+
+#[cfg(unix)]
+#[path = "mcp_compare_tools.rs"]
+mod mcp_compare_tools;
+
+#[path = "mcp_completion.rs"]
+mod mcp_completion;
 
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
@@ -104,6 +161,18 @@ mod mcp_gateway;
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
+#[path = "mcp_gw2_agent.rs"]
+mod mcp_gw2_agent;
+
+#[path = "mcp_gw2_harness.rs"]
+mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_replay.rs"]
+mod mcp_gw2_replay;
+
+#[path = "mcp_gw2_stdio.rs"]
+mod mcp_gw2_stdio;
+
 #[path = "mcp_hosts.rs"]
 mod mcp_hosts;
 
@@ -114,6 +183,28 @@ mod mcp_intercept;
 #[path = "mcp_mount.rs"]
 #[cfg(unix)]
 mod mcp_mount;
+
+#[cfg(unix)]
+#[path = "mcp_policy_bind.rs"]
+mod mcp_policy_bind;
+
+#[path = "mcp_preflight.rs"]
+mod mcp_preflight;
+
+#[cfg(unix)]
+#[path = "mcp_proxy_compat.rs"]
+mod mcp_proxy_compat;
+
+#[path = "mcp_registry_hook.rs"]
+mod mcp_registry_hook;
+
+#[cfg(unix)]
+#[path = "mcp_rest.rs"]
+mod mcp_rest;
+
+#[cfg(unix)]
+#[path = "mcp_rest_cancel.rs"]
+mod mcp_rest_cancel;
 
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
@@ -216,8 +307,14 @@ mod waivers;
 #[path = "ws_broker.rs"]
 mod ws_broker;
 
+#[path = "seam_ws.rs"]
+mod seam_ws;
+
 #[path = "ws_envelope_golden.rs"]
 mod ws_envelope_golden;
 
 #[path = "ws_golden_proxy.rs"]
 mod ws_golden_proxy;
+
+#[path = "write_fence_scan.rs"]
+mod write_fence_scan;

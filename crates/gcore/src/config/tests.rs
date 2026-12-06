@@ -162,6 +162,7 @@ impl ConfigSource for LayeredTestSource {
 
 mod ai;
 mod daemon_source;
+mod effective_value;
 mod embedding_guard;
 mod indexing;
 mod resolution;

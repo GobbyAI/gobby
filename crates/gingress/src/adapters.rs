@@ -259,6 +259,9 @@ fn iso_date(value: &str) -> Option<(NaiveDate, &str)> {
             8,
         )
     };
+    if !(1..=9999).contains(&date.year()) {
+        return None;
+    }
     Some((date, &value[length..]))
 }
 

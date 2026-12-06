@@ -40,6 +40,7 @@ gterm-pty = { max-threads = 1 }
 gdaemon-lease = { max-threads = 1 }
 gdaemon-native-ws = { max-threads = 1 }
 harness-full-daemon = { max-threads = 1 }
+recovery-crash-points = { max-threads = 4 }
 falkor-store = { max-threads = 1 }
 
 [[profile.default.overrides]]
@@ -73,7 +74,7 @@ test-group = 'gdaemon-native-ws'
 [[profile.default.overrides]]
 # Applying the schema writes the shared hub roles (pg_authid), which the catalog
 # lock test takes NOWAIT, so every schema-applying test runs in this group.
-filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract))'
+filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract) | (binary(suite) & test(/^tool_results_store::/)))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -83,6 +84,12 @@ test-group = 'serial-db'
 # The startup modules apply the schema to run databases, and the verify-loss
 # cases create a scratch schema on the hub; in parallel they time out on its locks.
 filter = 'package(gobby-daemon) & (test(retention::tests::database) | test(/^startup::hub::tests::verify_loss::/) | (binary(suite) & (test(/^schema_cli::/) | test(/^cli_contract::/) | test(/^nodes::/) | test(/^node_internal_route::/) | test(/^startup_hub::/) | test(/^startup_identity::/) | test(/^startup_no_worker::/) | test(/^startup_readiness_config::/) | test(/^startup_sequence::/))))'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
+# The startup gate's hub cases terminate backends under their own case's prefix and hold the
+# database-wide lease, so they run one at a time beside the other database groups' cases.
+filter = 'package(gobby-daemon) & (test(/^startup::gate::tests::on_hub::/) | test(/^lifecycle::backend::tests::gate::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -97,7 +104,13 @@ test-group = 'falkor-store'
 [[profile.default.overrides]]
 # These fixtures create hub roles under one advisory lock; run in parallel they
 # deadlock against each other's role writes.
-filter = 'package(gobby-runtime) & binary(suite) & (test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^secrets::/) | test(/^verify::/))'
+filter = 'package(gobby-runtime) & binary(suite) & (test(/^active_credentials::/) | test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^handshake_maintenance::/) | test(/^handshake_managed::/) | test(/^managed_credential::/) | test(/^managed_rotation::/) | test(/^renewal::/) | test(/^secrets::/) | test(=vectors_a1::capability_expiry_notice_row_byte_equal) | test(/^verify::/))'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
+# The A1 native replay legs, the O59 renewal and the handshake Compare tests seed runs whose
+# handshakes and tool and maintenance seats create hub roles.
+filter = 'package(gobby-daemon) & binary(suite) & (test(/^a1_native_replay::(native_leg_|maintenance_renewal_follows_o59)/) | test(=admission_runtime_public::managed_handshake_compare_rejects_wrong_refusal_or_generation) | test(=admission_runtime_public::interactive_compare_unchanged))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -130,6 +143,12 @@ filter = 'package(gobby-client) & binary(suite) & test(/^loop_liveness::/) & tes
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
+# Each runs the Python proof generator for longer than the leak-timeout period, so a
+# test spawned beside it can read as leaky (see the leak-timeout note above).
+filter = 'package(gobby-workflows) & binary(prepared_regex) & (test(=every_rule_pattern_compiles) | test(=changed_patterns_preserve_consumer_observables))'
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 filter = 'package(gobby-client) & binary(suite) & test(/^teardown::/)'
 test-group = 'gterm-pty'
 
@@ -137,6 +156,16 @@ test-group = 'gterm-pty'
 filter = 'package(gobby-client) & binary(suite) & test(/^frame_source_live::/)'
 test-group = 'gterm-pty'
 slow-timeout = { period = "120s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+# Each case of the crash-point replay starts a daemon on its own database and ports. This
+# precedes the full-daemon override, because a test takes the group of the first override that
+# names one. Four slots, because every daemon's Python worker imports under the fixed 60 s
+# handshake bound and each database takes room on the test hub's 3 GB tmpfs. All 112 tests of the
+# module passed at four in 2,381 s, with the tmpfs at 958 MB at most; the three tests these cases
+# replace took 7,945 s in one slot. No higher count has been measured.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^recovery_crash_points::(python|rust)_leg_/)'
+test-group = 'recovery-crash-points'
 
 [[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their
@@ -152,11 +181,36 @@ filter = 'package(gobby-daemon) & test(/^lifecycle::recovery::spawn_tests::/)'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
+# The periodic cut's detach tests hold a real lease on the shared hub (J13c), so they join the
+# serial database group ahead of the stop tests' slot below.
+filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::cut::detach::/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
+# The guard tests hold an advisory-lock transaction and exercise Python staging on the
+# shared hub, so they join the serial database group ahead of the stop tests' slot.
+filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::admin_lifecycle::supervisor_races::guard_hub::/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
+# The stop driver's tests time SIGTERM and the worker's exit against real Python fixture
+# workers, so they take the same one slot rather than starve each other's imports.
+filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::/)'
+test-group = 'harness-full-daemon'
+
+[[profile.default.overrides]]
 # The support crate's database tests create and drop per-run databases on the shared test hub,
 # so they join the serial database group with the other DB-backed suites.
 filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
+[[profile.default.overrides]]
+filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/))'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
+filter = 'package(gobby-templates) & test(/^database::/)'
+test-group = 'serial-db'
 # The daemon suites run gterm and the gdaemon fixture examples. Build them before
 # any test's timeout starts. Two cargo invocations, because one build of both
 # packages would unify their features and rebuild each against the other's set.
@@ -164,13 +218,36 @@ test-group = 'serial-db'
 command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", "--bin", "gterm"]
 
 [scripts.setup.gdaemon-test-prereqs]
-command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture"]
+command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "python_runner_serve_fixture", "--example", "rust_runner_serve_fixture"]
 
 [[profile.default.scripts]]
 filter = '''package(gobby-daemon) & binary(suite) & (
     test(/^full_daemon::/) |
     test(/^loopback_network::/) |
     test(/^startup_no_worker::/) |
-    test(/^lifecycle::/)
+    test(/^lifecycle::/) |
+    test(/^recovery_crash_points::/) |
+    test(/^recovery_serve::/) |
+    test(/^service_drain::/) |
+    test(/^service_lifecycle::/)
 )'''
 setup = ['gdaemon-test-gterm', 'gdaemon-test-prereqs']
+
+# Build gmcp before the stdio tests start their timeout or take the target lock.
+[scripts.setup.gdaemon-test-gmcp]
+command = ["cargo", "build", "--locked", "-p", "gobby-mcp", "--bin", "gmcp"]
+
+[[profile.default.scripts]]
+filter = '''package(gobby-daemon) & binary(suite) & (
+    test(/^mcp_gw2_stdio::/) |
+    test(=http_replay::mcp_session_tests::a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http) |
+    test(=http_replay::v3_cases_proxy_self_replay) |
+    test(=http_replay::mcp_session_tests::bound_stdio_discovery_replays_and_reports_a_response_mismatch) |
+    test(=http_replay::mcp_session_tests::an_unbound_stdio_mcp_case_replays_without_daemon_discovery) |
+    test(=http_replay::mcp_session_tests::run_differential_admits_the_http_and_stdio_mcp_transports)
+)'''
+setup = 'gdaemon-test-gmcp'
+
+[[profile.default.scripts]]
+filter = 'package(gobby-client) & binary(suite) & test(/^mcp_server::/)'
+setup = 'gdaemon-test-gmcp'

@@ -15,6 +15,8 @@ use gobby_core::qdrant::{StatusCode, display_url, healthz};
 use gobby_runtime::secrets::SecretStore;
 use tokio::time::Instant;
 
+/// The daemon's log target: the start's stderr prints no record outside the `gobby` namespace.
+const TARGET: &str = "gobby.daemon";
 /// How long readiness keeps retrying before the last attempt's error ends the start.
 pub const DEADLINE: Duration = Duration::from_secs(30);
 /// The pause between two attempts.
@@ -105,8 +107,24 @@ impl ReadinessConfig {
     pub fn from_values(
         revision: i64,
         test_mode: bool,
+        values: BTreeMap<String, String>,
+        falkor_password: Option<RedactedSecret>,
+    ) -> Self {
+        Self::from_values_with_source(
+            revision,
+            test_mode,
+            values,
+            falkor_password,
+            DaemonServedConfig::new,
+        )
+    }
+
+    pub(super) fn from_values_with_source<S: gobby_core::config::ConfigSource>(
+        revision: i64,
+        test_mode: bool,
         mut values: BTreeMap<String, String>,
         falkor_password: Option<RedactedSecret>,
+        source: impl FnOnce(i64, BTreeMap<String, String>) -> S,
     ) -> Self {
         values.remove(FALKOR_PASSWORD_KEY);
         values.remove(TEST_MODE_KEY);
@@ -117,7 +135,7 @@ impl ReadinessConfig {
             values.insert(FALKOR_HOST_KEY.to_owned(), DEFAULT_FALKOR_HOST.to_owned());
         }
         let graph = values.get(FALKOR_GRAPH_KEY).cloned();
-        let mut source = DaemonServedConfig::new(revision, values);
+        let mut source = source(revision, values);
         let qdrant_url = resolve_qdrant_config(&mut source).and_then(|qdrant| qdrant.url);
         // With a usable host the resolver always answers; port 0 would only fail the probe.
         let (falkor_host, falkor_port) = resolve_falkordb_config(&mut source).map_or_else(
@@ -170,7 +188,10 @@ pub fn check_present_values(values: &BTreeMap<String, Option<String>>) -> Result
             _ => continue,
         };
         if !usable(key, value.as_deref()) {
-            tracing::error!("readiness: the configured value of {key} cannot be used");
+            tracing::error!(
+                target: TARGET,
+                "readiness: the configured value of {key} cannot be used"
+            );
             return Err(refusal);
         }
     }
@@ -228,11 +249,25 @@ pub trait ReadinessConfigReader {
 pub struct StoredConfigReader {
     pool: Arc<Pool>,
     secrets: SecretStore,
+    diagnostics: Option<super::diagnostics::StartupDiagnostics>,
 }
 
 impl StoredConfigReader {
     pub fn new(pool: Arc<Pool>, secrets: SecretStore) -> Self {
-        Self { pool, secrets }
+        Self {
+            pool,
+            secrets,
+            diagnostics: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_startup_diagnostics(
+        mut self,
+        diagnostics: super::diagnostics::StartupDiagnostics,
+    ) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
     }
 
     /// The revision and the [`KEYS`] rows in one read-only snapshot, released before it returns.
@@ -280,6 +315,7 @@ impl StoredConfigReader {
             .map(|plaintext| plaintext.map(RedactedSecret::new))
             .map_err(|error| {
                 tracing::error!(
+                    target: TARGET,
                     "readiness: FalkorDB password reference could not be opened ({error})"
                 );
                 anyhow!("FalkorDB credentials could not be opened; run `gobby install`")
@@ -291,7 +327,7 @@ impl ReadinessConfigReader for StoredConfigReader {
     async fn read(&self) -> anyhow::Result<ReadinessConfig> {
         let (revision, mut rows) = self.stored_rows().await.map_err(|error| {
             let class = postgres_error_class(&error);
-            tracing::error!("readiness: configuration read failed ({class})");
+            tracing::error!(target: TARGET, "readiness: configuration read failed ({class})");
             let schema = class.starts_with("SQLSTATE 42");
             anyhow!(if schema { SCHEMA_MISSING } else { READ_FAILED })
         })?;
@@ -317,8 +353,12 @@ impl ReadinessConfigReader for StoredConfigReader {
             .into_iter()
             .filter_map(|(key, value)| value.map(|value| (key, value)))
             .collect();
-        let config = ReadinessConfig::from_values(revision, test_mode, values, password);
-        Ok(config)
+        Ok(match &self.diagnostics {
+            Some(diagnostics) => {
+                diagnostics.readiness_config(revision, test_mode, values, password)
+            }
+            None => ReadinessConfig::from_values(revision, test_mode, values, password),
+        })
     }
 }
 

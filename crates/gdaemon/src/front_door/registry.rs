@@ -12,25 +12,30 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_cron::family::CRON;
 use gobby_projects::PROJECTS;
-use gobby_runtime::RuntimeFamily;
+use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
+use gobby_workflows::RULES;
 
-use super::FrontDoorState;
-use super::health::HealthFamily;
-use super::routes::TerminalFamily;
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
 use super::surfaces::{
     MachinesFamily, NodeChannelFamily, NodeInternalFamily, RuntimeChallengeFamily, WsBridgeFamily,
     WsNativeFamily,
 };
+use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
+use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::startup::family::StartupProgressFamily;
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
+    &AdminLifecycleFamily,
+    &CRON,
     &HealthFamily,
     &PROJECTS,
+    &RULES,
+    &RUNTIME_SIGNED,
     &StartupProgressFamily,
     &TerminalFamily,
 ];

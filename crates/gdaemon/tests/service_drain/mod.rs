@@ -2,16 +2,19 @@
 //! and during a start op, and a shutdown marker written after the stop's SIGTERM.
 //!
 //! The Rust leg serves `examples/rust_runner_serve_fixture` (Rust mode) with the real Python
-//! worker; the Python leg is the real gdaemon at its default. Both run the recovery park
-//! bootstrap, whose `drain` directive records the worker's signal, shutdown entry, clean exit and
-//! channel frames, and parks one drain point. Rows are seeded and read back through
-//! `tests/e2e/recovery_seed.py`. Tests print the skip line and return when `DATABASE_URL` is
-//! unset.
+//! worker; the Python leg serves `examples/python_runner_serve_fixture` (Python mode). Both run
+//! the recovery park bootstrap, whose `drain` directive records the worker's signal, shutdown
+//! entry, clean exit and channel frames, and parks one drain point. Rows are seeded and read back
+//! through `tests/e2e/recovery_seed.py`. Tests print the skip line and return when `DATABASE_URL`
+//! is unset.
 
 mod before_ready;
 mod late_marker;
 mod python_mode;
+mod sighup;
 mod start_op;
+mod stop_entry;
+mod stop_phases;
 mod stop_restart;
 mod streaming;
 
@@ -21,11 +24,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, pid_alive, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, test_hub_url_or_skip,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
+use super::common::{python_serve, rust_serve};
 use super::full_daemon::python_seed;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
@@ -72,19 +76,6 @@ impl Leg {
 
 fn test_hub() -> Option<String> {
     test_hub_url_or_skip(&|name| std::env::var(name).ok())
-}
-
-fn rust_serve() -> PathBuf {
-    let example = Path::new(GDAEMON)
-        .parent()
-        .expect("the target directory")
-        .join("examples/rust_runner_serve_fixture");
-    assert!(
-        example.is_file(),
-        "build the examples first: {} is missing",
-        example.display()
-    );
-    example
 }
 
 /// One drain case: a name, the seeded sessions, the snapshot tables and the drain directive.
@@ -180,12 +171,12 @@ fn run_seed(command: &str, database_url: &str, home: &Path, leg: Leg) -> Result<
 /// (`stamp_bytes(probe_identity(gdaemon))`, which `promote_workspace_binary_set` writes too). The
 /// restart's start proof checks the installed set against that stamp, so nothing depends on a
 /// stamp in the shared build directory. The directory is removed when the drain ends.
-struct NativeBin {
+pub(crate) struct NativeBin {
     dir: PathBuf,
 }
 
 impl NativeBin {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| format!("the clock: {error}"))?
@@ -231,7 +222,7 @@ impl NativeBin {
         Ok(bin)
     }
 
-    fn gdaemon(&self) -> PathBuf {
+    pub(crate) fn gdaemon(&self) -> PathBuf {
         self.dir.join("gdaemon")
     }
 }
@@ -250,9 +241,14 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
     let written = case.clone();
     let bin = NativeBin::create()?;
     let gdaemon = bin.gdaemon();
-    let mut builder = FullDaemon::builder(&gdaemon, Path::new(REPO_ROOT))
+    let serve = match leg {
+        Leg::Python => python_serve(),
+        Leg::Rust => rust_serve(),
+    };
+    let daemon = FullDaemon::builder(&gdaemon, Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
+        .serve_binary(&serve)
         .seed(move |context: &SeedContext<'_>| {
             let key = python_seed(context)?;
             std::fs::write(context.home.join(CASE_FILE), written.to_string())
@@ -264,11 +260,7 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
             seeded.external_ids = output["external_ids"].clone();
             seeded.machine_id = output["machine_id"].clone();
             Ok(key)
-        });
-    if leg == Leg::Rust {
-        builder = builder.serve_binary(&rust_serve());
-    }
-    let daemon = builder
+        })
         .start()
         .map_err(|error| format!("the daemon starts: {error}"))?;
     let home = daemon.home().join("home");
@@ -501,7 +493,7 @@ fn gobby_cli(home: &Path, bin_dir: &Path, args: &[&str]) -> Result<Output, Strin
 }
 
 /// The directory holding the host's `node`, found on the test's own PATH, or `None`.
-fn node_dir() -> Option<PathBuf> {
+pub(crate) fn node_dir() -> Option<PathBuf> {
     let output = Command::new("/usr/bin/which").arg("node").output().ok()?;
     if !output.status.success() {
         return None;
@@ -579,12 +571,20 @@ impl Drain {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut samples = Vec::new();
         loop {
+            // The worker counts as gone once it is reaped: signal 0 still reaches an exited,
+            // unreaped process. Liveness is read before the state, so a gone worker's state was
+            // read after the reap.
+            let worker_alive = i32::try_from(worker).is_ok_and(|pid| {
+                // SAFETY: signal 0 only probes whether the pid names a process.
+                let probed = unsafe { libc::kill(pid, 0) };
+                probed == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            });
             if let Some(health) = self.health() {
                 samples.push(Sample {
                     state: health["gdaemon"]["admission"]["state"]
                         .as_str()
                         .map(str::to_owned),
-                    worker_alive: pid_alive(worker),
+                    worker_alive,
                 });
             }
             match self.daemon.wait_exit(POLL) {

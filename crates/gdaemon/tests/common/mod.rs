@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,6 +22,30 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The example that serves in Rust mode with passing readiness probes.
+pub fn rust_serve() -> PathBuf {
+    serve_example("rust_runner_serve_fixture")
+}
+
+/// The example that serves in Python mode, which the gdaemon binary no longer does.
+pub fn python_serve() -> PathBuf {
+    serve_example("python_runner_serve_fixture")
+}
+
+fn serve_example(name: &str) -> PathBuf {
+    let example = Path::new(env!("CARGO_BIN_EXE_gdaemon"))
+        .parent()
+        .expect("the target directory")
+        .join("examples")
+        .join(name);
+    assert!(
+        example.is_file(),
+        "build the examples first: {} is missing",
+        example.display()
+    );
+    example
+}
 
 // Loopback socket hygiene. The side of a TCP connection that closes first holds its TIME_WAIT,
 // and on macOS that keeps the port out of the ephemeral range for twice the MSL (30 s). Every
@@ -496,4 +520,9 @@ pub fn head_has(head: &str, line: &str) -> bool {
 #[cfg(unix)]
 pub mod channel;
 
+pub(crate) mod fixture_args;
 pub mod fixture_isolation;
+pub mod gw2_harness;
+
+#[cfg(unix)]
+pub(crate) mod rest_fixture;

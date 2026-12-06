@@ -1,0 +1,399 @@
+{
+  "loader": "gobby.utils.strict_yaml.load_strict_yaml",
+  "rows": [
+    {
+      "label": "secondary_unknown_scalar",
+      "text": "value: !!synthetic 1\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag 'tag:yaml.org,2002:synthetic'"
+    },
+    {
+      "label": "secondary_unknown_sequence",
+      "text": "value: !!synthetic [1, 2]\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag 'tag:yaml.org,2002:synthetic'"
+    },
+    {
+      "label": "secondary_unknown_mapping",
+      "text": "value: !!synthetic {a: 1}\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag 'tag:yaml.org,2002:synthetic'"
+    },
+    {
+      "label": "secondary_python_tuple",
+      "text": "value: !!python/tuple [1, 2]\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag 'tag:yaml.org,2002:python/tuple'"
+    },
+    {
+      "label": "verbatim_unknown_scalar",
+      "text": "value: !<tag:example.com,2000:synthetic> 1\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag 'tag:example.com,2000:synthetic'"
+    },
+    {
+      "label": "verbatim_unknown_mapping",
+      "text": "value: !<tag:example.com,2000:synthetic> {a: 1}\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag 'tag:example.com,2000:synthetic'"
+    },
+    {
+      "label": "local_scalar",
+      "text": "value: !synthetic 1\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag '!synthetic'"
+    },
+    {
+      "label": "tag_directive_unknown",
+      "text": "%TAG !e! tag:example.com,2000:\n---\nvalue: !e!synthetic 1\n",
+      "error": "ConstructorError",
+      "detail": "could not determine a constructor for the tag 'tag:example.com,2000:synthetic'"
+    },
+    {
+      "label": "secondary_str",
+      "text": "value: !!str 5\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            "5"
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_int",
+      "text": "value: !!int \"7\"\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "7"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_float",
+      "text": "value: !!float 1\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "float": "1.0"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_bool",
+      "text": "value: !!bool \"true\"\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_null",
+      "text": "value: !!null \"\"\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_seq",
+      "text": "value: !!seq [1]\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            [
+              {
+                "int": "1"
+              }
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_map",
+      "text": "value: !!map {a: 1}\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "dict": [
+                [
+                  "a",
+                  {
+                    "int": "1"
+                  }
+                ]
+              ]
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "verbatim_str",
+      "text": "value: !<tag:yaml.org,2002:str> 5\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            "5"
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_binary",
+      "text": "value: !!binary aGk=\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "python": "bytes",
+              "repr": "b'hi'"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_timestamp",
+      "text": "value: !!timestamp 2001-12-14\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "python": "date",
+              "repr": "datetime.date(2001, 12, 14)"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_set",
+      "text": "value: !!set {a: null}\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "python": "set",
+              "repr": "{'a'}"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_omap",
+      "text": "value: !!omap [{a: 1}]\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            [
+              {
+                "python": "tuple",
+                "repr": "('a', 1)"
+              }
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "label": "secondary_pairs",
+      "text": "value: !!pairs [{a: 1}]\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            [
+              {
+                "python": "tuple",
+                "repr": "('a', 1)"
+              }
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "label": "non_specific_tag",
+      "text": "value: ! 5\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "5"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "u64_max",
+      "text": "value: 18446744073709551615\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "18446744073709551615"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "two_to_64",
+      "text": "value: 18446744073709551616\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "18446744073709551616"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "u128_max",
+      "text": "value: 340282366920938463463374607431768211455\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "340282366920938463463374607431768211455"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "two_to_128",
+      "text": "value: 340282366920938463463374607431768211456\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "340282366920938463463374607431768211456"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "i64_min",
+      "text": "value: -9223372036854775808\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "-9223372036854775808"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "i64_min_minus_one",
+      "text": "value: -9223372036854775809\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "-9223372036854775809"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "i128_min_minus_one",
+      "text": "value: -170141183460469231731687303715884105729\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "int": "-170141183460469231731687303715884105729"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "float_two_to_64_dotted",
+      "text": "value: 18446744073709551616.0\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "float": "1.8446744073709552e+19"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "float_two_to_64_exponent",
+      "text": "value: 1.8446744073709552e+19\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "float": "1.8446744073709552e+19"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "label": "float_two_to_128_dotted",
+      "text": "value: 340282366920938463463374607431768211456.0\n",
+      "ok": {
+        "dict": [
+          [
+            "value",
+            {
+              "float": "3.402823669209385e+38"
+            }
+          ]
+        ]
+      }
+    }
+  ]
+}

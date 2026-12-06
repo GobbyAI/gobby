@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use crate::fixture_database::{empty_database, ready_database as run_database};
 use anyhow::Result;
 use axum::Router;
 use axum::body::Body;
@@ -21,7 +22,7 @@ use gobby_core::family::{
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::{BoxFut, RouteFamily};
-use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
+use gobby_core::schema::SchemaIdentityContract;
 use gobby_daemon::family_start::{ConfigEpochSource, PrepareInputs};
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
@@ -42,8 +43,7 @@ use gobby_daemon::startup::sequence::{
     BeforeBind, NativeContentSteps, PgHubStep, StartOutcome, before_bind,
 };
 use gobby_daemon::state::RuntimeState;
-use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::database::RunDatabase;
 use http_body_util::BodyExt;
 use hyper::{Request, StatusCode};
 use serde_json::{Value, json};
@@ -72,34 +72,12 @@ const SENTINELS: [&str; 6] = [
     "sentinel-query-3d",
 ];
 
-/// A fresh run database on the test hub, or `None` after printing a skip line.
-fn run_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
-        .expect("DATABASE_URL names the isolated test hub");
-    Some(start_run_database(&guard).expect("start a run database"))
-}
-
 fn id(text: &str) -> Uuid {
     Uuid::parse_str(text).expect("a fixture id parses")
 }
 
-fn client(run: &RunDatabase) -> Result<postgres::Client> {
+fn database_client(run: &RunDatabase) -> Result<postgres::Client> {
     connect_readwrite_without_grant(run.url())
-}
-
-/// The run database applied to the embedded head.
-fn applied(run: &RunDatabase) -> Result<postgres::Client> {
-    let mut client = client(run)?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
-    Ok(client)
 }
 
 fn insert_user(client: &mut postgres::Client) -> Result<()> {
@@ -410,7 +388,7 @@ impl Drop for ReadOnly {
 
 #[test]
 fn no_sole_user_refuses_with_pythons_message() {
-    let Some(run) = run_database() else {
+    let Some(run) = empty_database() else {
         return;
     };
     let home = Home::new();
@@ -425,7 +403,7 @@ fn system_session_mismatch_exits() -> Result<()> {
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     client.execute(
         "INSERT INTO machines (id, owner_user_id, ref) VALUES ($1, $2, 1)",
@@ -458,7 +436,7 @@ fn api_key_adoption_failure_logs_and_continues() -> Result<()> {
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     let home = Home::with_bootstrap_dir();
     let _locked = ReadOnly::new(&home.bootstrap_dir);
@@ -487,7 +465,7 @@ fn legacy_bootstrap_adoption_skip_warns_once_through_the_startup_logger() -> Res
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     let home = Home::with_legacy_config();
     let legacy = home.bootstrap_path();
@@ -557,7 +535,7 @@ fn bootstrap_readback_failure_after_publish_warns_once_through_the_startup_logge
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     let home = Home::new();
     let bootstrap = home.bootstrap_path();
@@ -638,7 +616,7 @@ fn system_session_creation_and_recreation_log_through_the_startup_logger() -> Re
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     let home = Home::new();
     let session = system_session_id(id(MACHINE));
@@ -720,7 +698,7 @@ fn corrupt_personal_marker_is_warned_through_the_startup_logger() -> Result<()> 
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     let home = Home::new();
     let marker = corrupt_personal_marker(&home)?;
@@ -751,7 +729,7 @@ fn corrupt_personal_marker_warnings_survive_a_failed_publish() -> Result<()> {
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     let home = Home::new();
     let marker = corrupt_personal_marker(&home)?;
@@ -780,7 +758,7 @@ fn hub_without_the_runtime_role_writes_no_identity() -> Result<()> {
     let Some(run) = run_database() else {
         return Ok(());
     };
-    let mut client = applied(&run)?;
+    let mut client = database_client(&run)?;
     insert_user(&mut client)?;
     let personal_before: String = client
         .query_one(
@@ -928,12 +906,12 @@ fn has_absolute_path(text: &str) -> bool {
 
 #[test]
 fn refusal_bodies_carry_only_public_text() -> Result<()> {
-    let Some(empty) = run_database() else {
+    let Some(empty) = empty_database() else {
         return Ok(());
     };
     let head = SchemaIdentityContract::embedded().latest_version;
     let ahead = run_database().expect("a second run database");
-    let mut client = applied(&ahead)?;
+    let mut client = database_client(&ahead)?;
     client.execute(
         "INSERT INTO schema_migrations(version, filename, checksum, applied_at) \
          VALUES ($1, $2, 'fixture', NOW())",
@@ -943,7 +921,7 @@ fn refusal_bodies_carry_only_public_text() -> Result<()> {
         ],
     )?;
     let drifted = run_database().expect("a third run database");
-    let mut client = applied(&drifted)?;
+    let mut client = database_client(&drifted)?;
     let index: String = client
         .query_one(
             "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' \
@@ -953,7 +931,7 @@ fn refusal_bodies_carry_only_public_text() -> Result<()> {
         .get(0);
     client.batch_execute(&format!("DROP INDEX public.\"{index}\""))?;
     let sole = run_database().expect("a fourth run database");
-    let mut client = applied(&sole)?;
+    let mut client = database_client(&sole)?;
     insert_user(&mut client)?;
     let home = Home::new();
     let step = |run: &RunDatabase| home.hub_step(run, PgHubStep::RUNTIME_ROLE);
