@@ -68,16 +68,12 @@ pub async fn admit(
 ) -> Result<Caller, Response<Body>> {
     let headers = &parts.headers;
     let path = parts.uri.path();
-    let cookie = session_cookie(headers);
-    let browser_cookie = cookie
-        .as_deref()
-        .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
     let bearer = agent_bearer(headers);
     let bearer = bearer.as_deref();
     // Signed first, as Python's middleware selects it: without a browser-testing cookie, any
     // signed header on the signed restart route hands the whole credential decision to the
     // signed verifier. No bearer-presence, selector or ordinary credential rule answers first.
-    if !browser_cookie && has_signed_restart_headers(parts) {
+    if signed_selected(parts) {
         let caller = if bearer.is_some() {
             Caller::Managed
         } else {
@@ -85,6 +81,10 @@ pub async fn admit(
         };
         return admit_managed(state, ports, parts, body, bearer, caller).await;
     }
+    let cookie = session_cookie(headers);
+    let browser_cookie = cookie
+        .as_deref()
+        .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
     let principal = principal(parts).map_err(|refusal| *refusal)?;
     let break_glass = match principal {
         Some(Principal::BreakGlass) => headers
@@ -261,6 +261,33 @@ fn has_signed_restart_headers(parts: &Parts) -> bool {
     is_signed_restart(&parts.method, parts.uri.path(), &parts.headers)
 }
 
+/// Whether the signed verifier owns the request's credential decision: a signed header on the
+/// signed restart route, with no browser-testing cookie.
+fn signed_selected(parts: &Parts) -> bool {
+    let browser_cookie = session_cookie(&parts.headers)
+        .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
+    !browser_cookie && has_signed_restart_headers(parts)
+}
+
+/// Refuses a request the signed verifier owns whose signed set is malformed. The shape is the
+/// verifier's first check and reads only the request head, so it answers ahead of the
+/// shutdown gate and the worker readiness check.
+pub(crate) fn refuse_malformed_signed(parts: &Parts) -> Result<(), Box<Response<Body>>> {
+    if signed_selected(parts) && signed_shape(parts).is_none() {
+        return Err(Box::new(signed_rejected()));
+    }
+    Ok(())
+}
+
+/// The signed set's shape: all three headers present and nonempty, and no restart flag
+/// repeated. The MAC binds the sorted query pairs, not the last occurrence the handler reads,
+/// so a repeated restart flag is refused before the proof is checked or its nonce spent.
+/// Python's signer never repeats one. `None` is refused as `signed_rejected`.
+fn signed_shape(parts: &Parts) -> Option<SignedHeaders> {
+    let signed = signed_headers(&parts.headers)?;
+    (!repeats_any(parts, &RESTART_FLAGS)).then_some(signed)
+}
+
 fn signed_headers(headers: &HeaderMap) -> Option<SignedHeaders> {
     let get = |name| {
         let value = headers.get(name)?.to_str().ok()?;
@@ -283,15 +310,7 @@ async fn admit_managed(
     caller: Caller,
 ) -> Result<Caller, Response<Body>> {
     let (signed, body) = if has_signed_restart_headers(parts) {
-        // The MAC binds the sorted query pairs, not the last occurrence the handler reads, so
-        // a repeated restart flag is refused before the proof is checked or its nonce spent.
-        // Python's signer never repeats one.
-        let Some(signed) = signed_headers(&parts.headers) else {
-            return Err(signed_rejected());
-        };
-        if repeats_any(parts, &RESTART_FLAGS) {
-            return Err(signed_rejected());
-        }
+        let signed = signed_shape(parts).ok_or_else(signed_rejected)?;
         let body = to_bytes(body, MAX_MANAGED_BODY)
             .await
             .map_err(|_| signed_rejected())?;

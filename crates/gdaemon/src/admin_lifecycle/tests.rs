@@ -100,6 +100,43 @@ async fn worker_not_serving_answers_typed_503() {
     }
 }
 
+/// The signed set's shape is the signed verifier's first check, so an incomplete set or a
+/// repeated restart flag is refused as signed while the worker is not serving, with no port
+/// call.
+#[tokio::test]
+async fn a_malformed_signed_set_is_rejected_before_the_worker_readiness_check() {
+    let target = stub_target().await;
+    for uri in [RESTART_PATH, "/api/admin/restart?force=true&force=false"] {
+        let (stop, _requests) = StopControl::new();
+        let script = Arc::new(Script::default());
+        let context = context(
+            Path::new(""),
+            RunnerMode::Rust,
+            Some(ports(script.clone(), stop)),
+        );
+        let mut state = state(target, context);
+        state.admission = Some(admission(AdmissionState::Pending));
+        let mut builder = request(uri).header("x-gobby-signed-payload", "payload");
+        if uri != RESTART_PATH {
+            builder = builder
+                .header("x-gobby-signed-nonce", "nonce")
+                .header("x-gobby-signed-mac", "mac");
+        }
+        let response = AdminLifecycleFamily
+            .serve_claim(&state, peer(), builder.body(Body::empty()).unwrap())
+            .await
+            .expect_err("the claim answers");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"error": "Request rejected", "code": "signed_request_rejected"})
+        );
+        assert!(script.managed_requests.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn admission_absent_in_rust_mode_answers_typed_503() {
     let target = stub_target().await;

@@ -81,6 +81,10 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            // The signed verifier's shape check reads only the request head, so a malformed
+            // signed set is refused as signed ahead of every availability answer.
+            admission::refuse_malformed_signed(&parts).map_err(|refusal| *refusal)?;
             let Some(ports) = state.context.extension::<ports::AdminLifecyclePorts>() else {
                 return Err(bodies::unavailable(state));
             };
@@ -98,7 +102,6 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             {
                 return Err(bodies::unavailable(state));
             }
-            let (parts, body) = request.into_parts();
             let caller = admission::admit(state, &ports, &parts, body).await?;
             let result = match parts.uri.path() {
                 RESTART_PATH => handlers::restart(state, &ports, &parts, &caller, admitted).await,
