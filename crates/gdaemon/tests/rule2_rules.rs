@@ -6,10 +6,7 @@ use gobby_core::mcp::{ToolCaller, ToolContext};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[path = "rule2/support.rs"]
-mod support;
-
-use support::{Fixture, Reply};
+use super::rule2_support::{Fixture, Reply};
 
 const RULES: &str = "/api/rules";
 const PROBE: &str = "synthetic-registry-probe";

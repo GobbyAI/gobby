@@ -34,8 +34,10 @@ def test_rules_index_references_recorded_ledger_rows() -> None:
 
 
 @pytest.mark.integration
-def test_rules_python_recording(tmp_path: Path) -> None:
-    rows = [row for row in load_rows("rules") if "derived_from" not in row]
+@pytest.mark.parametrize("group", ["rules", "variables"])
+def test_python_definition_recording(tmp_path: Path, group: str) -> None:
+    rows = [row for row in load_rows(group) if "derived_from" not in row]
+    assert len({row["row"] for row in rows}) == {"rules": 15, "variables": 12}[group]
     groups = pilot_replay.ReplayGroups(["catalog_tpl"], scratch=tmp_path)
     try:
         for row in rows:
@@ -275,3 +277,219 @@ def test_python_confined_rule_reads(tmp_path: Path) -> None:
             )
             assert mismatch.status_code == 403, mismatch.json()
             assert mismatch.json() == {"error": "Browser project mismatch"}
+
+
+@pytest.mark.integration
+def test_python_variable_export_roots_and_update_presence(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    import yaml
+
+    from gobby.mcp_proxy.tools.workflows._variables import update_variable
+    from gobby.storage.definitions.variables import SessionVariableDefaultManager
+    from gobby.storage.hub.postgres import PostgresHubDatabase
+    from tests.contracts.recorder_daemon_v3 import own_run_daemon
+
+    name = "synthetic_rule2_export"
+    route = "/api/mcp/gobby-workflows/tools"
+    project = tmp_path / "project"
+    dev = tmp_path / "dev"
+    (dev / "src" / "gobby" / "install" / "shared").mkdir(parents=True)
+    (dev / "pyproject.toml").write_text('[project]\nname = "gobby"\n', encoding="utf-8")
+    project.mkdir()
+    project_yaml = project / ".gobby" / "workflows" / "variables" / f"{name}.yaml"
+    with pilot_replay.provider_edge(tmp_path) as edge, own_run_daemon(edge=edge) as (run, daemon):
+        global_dir = daemon.home / "workflows" / "variables"
+        global_yaml = global_dir / f"{name}.yaml"
+        with httpx.Client(
+            base_url=daemon.http_url, headers=daemon.operator_headers(), trust_env=False
+        ) as client:
+            created = client.post(
+                f"{route}/create_variable",
+                json={"name": name, "value": "3", "project_path": str(project)},
+            )
+            assert created.status_code == 200, created.json()
+            assert created.json()["success"] is True, created.json()
+            assert yaml.safe_load(project_yaml.read_text(encoding="utf-8"))["value"] == "3"
+            assert not global_yaml.exists()
+            updated = client.post(f"{route}/update_variable", json={"name": name})
+            assert updated.status_code == 200, updated.json()
+            assert updated.json()["result"]["variable"]["value"] == "3"
+            null_update = client.post(
+                f"{route}/update_variable", json={"name": name, "value": None}
+            )
+            assert null_update.json()["error_code"] == "INVALID_ARGUMENTS", null_update.json()
+            with closing(PostgresHubDatabase(run.url)) as database:
+                manager = SessionVariableDefaultManager(database)
+                handler_result = update_variable(manager, name, value=None)
+                assert handler_result["variable"]["value"] == "3"
+            assert not global_yaml.exists()
+            updated = client.post(
+                f"{route}/update_variable",
+                json={"name": name, "value": "9", "make_template": True},
+            )
+            assert updated.status_code == 200, updated.json()
+            assert updated.json()["result"]["variable"]["value"] == "9"
+            assert yaml.safe_load(global_yaml.read_text(encoding="utf-8"))["value"] == "9"
+            assert yaml.safe_load(project_yaml.read_text(encoding="utf-8"))["value"] == "3"
+            removed = client.post(f"{route}/delete_variable", json={"name": name})
+            assert removed.json()["success"] is True
+            assert not global_yaml.exists()
+            assert project_yaml.exists()
+
+            response = client.post(
+                f"{route}/create_variable",
+                json={"name": f"{name}_dev", "value": "1", "project_path": str(dev)},
+            )
+            assert response.json()["success"] is True
+            assert not (dev / ".gobby" / "workflows" / "variables").exists()
+
+            blocked = f"{name}_failed_file"
+            (global_dir / f"{blocked}.yaml").mkdir()
+            response = client.post(
+                f"{route}/create_variable",
+                json={"name": blocked, "value": "4", "make_template": True},
+            )
+            assert response.json()["success"] is True
+            assert (global_dir / f"{blocked}.yaml").is_dir()
+            with run.connect() as database:
+                row = database.execute(
+                    "SELECT default_value FROM session_variable_defaults "
+                    "WHERE name = %s AND deleted_at IS NULL",
+                    (blocked,),
+                ).fetchone()
+                assert row == ("4",)
+
+            bundled = f"{name}_bundled"
+            with run.connect() as database:
+                database.execute(
+                    "INSERT INTO session_variable_defaults (id, name, default_value, source, tags) "
+                    "VALUES (gen_random_uuid(), %s, '2', 'installed', '[\"gobby\"]')",
+                    (bundled,),
+                )
+            response = client.post(f"{route}/create_variable", json={"name": bundled, "value": "8"})
+            assert response.json()["success"] is False
+            assert "conflicts with a bundled" in response.json()["error"]
+            response = client.post(
+                f"{route}/update_variable",
+                json={"name": bundled, "description": "Changed.", "make_template": True},
+            )
+            assert response.json()["success"] is True
+            assert not (global_dir / f"{bundled}.yaml").exists()
+            protected = client.post(f"{route}/delete_variable", json={"name": bundled})
+            assert protected.json()["success"] is False
+            forced = client.post(f"{route}/delete_variable", json={"name": bundled, "force": True})
+            assert forced.json()["success"] is True
+
+
+@pytest.mark.integration
+def test_python_variable_known_bad_mutations(tmp_path: Path) -> None:
+    from tests.contracts.recorder_daemon_v3 import own_run_daemon
+
+    name = "synthetic_rule2_tombstone"
+    with pilot_replay.provider_edge(tmp_path) as edge, own_run_daemon(edge=edge) as (run, daemon):
+        with run.connect() as database:
+            database.execute(
+                "INSERT INTO session_variable_defaults (id, name, default_value, deleted_at) "
+                "VALUES (gen_random_uuid(), %s, '5', now())",
+                (name,),
+            )
+            database.execute(
+                "CREATE FUNCTION reject_rule2_variable_insert() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN IF NEW.name = 'synthetic_rule2_tombstone' "
+                "AND NEW.default_value = to_jsonb('7'::text) THEN "
+                "RAISE EXCEPTION 'fixture insert failure'; "
+                "END IF; RETURN NEW; END $$"
+            )
+            database.execute(
+                "CREATE TRIGGER reject_rule2_variable_insert "
+                "BEFORE INSERT ON session_variable_defaults "
+                "FOR EACH ROW EXECUTE FUNCTION reject_rule2_variable_insert()"
+            )
+        with httpx.Client(
+            base_url=daemon.http_url, headers=daemon.operator_headers(), trust_env=False
+        ) as client:
+            for reserved in ("_agent_type", "enforce_example"):
+                created = client.post("/api/variables", json={"name": reserved, "value": 1})
+                assert created.status_code == 200, created.json()
+                row_id = created.json()["variable"]["id"]
+                updated = client.put(f"/api/variables/{row_id}", json={"value": None})
+                assert updated.status_code == 200, updated.json()
+                assert updated.json()["variable"]["value"] is None
+            response = client.post(
+                "/api/mcp/gobby-workflows/tools/create_variable", json={"name": name, "value": "7"}
+            )
+            assert response.is_error or response.json()["success"] is False
+            assert response.json().get("error_code") != "INVALID_ARGUMENTS", response.json()
+        with run.connect() as database:
+            row = database.execute(
+                "SELECT id FROM session_variable_defaults WHERE name = %s", (name,)
+            ).fetchone()
+            assert row is None
+
+
+@pytest.mark.integration
+def test_python_variable_confined_list_leaks_without_selector(tmp_path: Path) -> None:
+    from psycopg.types.json import Jsonb
+
+    from tests.contracts.recorder_daemon_v3 import own_run_daemon
+    from tests.contracts.recorder_v3_case import prepare_case
+    from tests.contracts.recorder_v3_credentials import credential_headers
+    from tests.contracts.recorder_v3_redact import SecretRegistry
+
+    route = "/api/variables"
+    credential = "browser:caller"
+    foreign = "2a400000-0000-4000-8000-000000000102"
+    case = {
+        "name": "synthetic_rule2_variable_browser",
+        "kind": "http",
+        "credential": credential,
+        "request": {"method": "GET", "path": route, "query": {}, "headers": {}},
+        "seed": [
+            {"project": {}},
+            {"principal": {"kind": "session", "label": "caller", "agent": "synthetic-browser"}},
+        ],
+    }
+    with pilot_replay.provider_edge(tmp_path) as edge, own_run_daemon(edge=edge) as (run, daemon):
+        with httpx.Client(base_url=daemon.http_url, trust_env=False) as client:
+            prepared = prepare_case(
+                run,
+                daemon,
+                case,
+                client=client,
+                registry=SecretRegistry(),
+                operator=daemon.operator_headers(),
+            )
+            assert prepared.context is not None
+            claim = prepared.context.project_id
+            headers = credential_headers(credential, context=prepared.context)
+            with run.connect() as database:
+                database.execute(
+                    "INSERT INTO projects (id, name) VALUES (%s, %s)", (foreign, "foreign-project")
+                )
+                for suffix, project, source in (
+                    ("global", None, "installed"),
+                    ("project", claim, "project"),
+                    ("foreign", foreign, "project"),
+                ):
+                    database.execute(
+                        "INSERT INTO session_variable_defaults "
+                        "(id, name, project_id, default_value, source) "
+                        "VALUES (gen_random_uuid(), %s, %s, %s, %s)",
+                        (f"synthetic_rule2_{suffix}", project, Jsonb('{"legacy": 1}'), source),
+                    )
+            for params, expected in (
+                ({}, {"global", "project", "foreign"}),
+                ({"project_id": claim}, {"global", "project"}),
+            ):
+                response = client.get(route, params=params, headers=headers)
+                assert response.status_code == 200, response.json()
+                rows = response.json()["variables"]
+                assert response.json()["count"] == len(rows)
+                assert {row["name"] for row in rows} == {
+                    f"synthetic_rule2_{suffix}" for suffix in expected
+                }
+                assert all(row["value"] == {"legacy": 1} for row in rows)
+            response = client.get(route, params={"project_id": foreign}, headers=headers)
+            assert response.status_code == 403, response.json()
+            assert response.json() == {"error": "Browser project mismatch"}

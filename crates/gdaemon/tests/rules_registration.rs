@@ -17,33 +17,40 @@ use super::{
 };
 
 const FAMILY: &str = "rules";
-const PREFIX: &str = "/api/rules";
+const PREFIXES: [&str; 2] = ["/api/rules", "/api/variables"];
 
 #[tokio::test]
 async fn rules_family_proxy_override_relays() {
-    assert_eq!(
-        relay_for(None, RouteBackend::Proxy).await,
-        ["backend", "backend"]
-    );
+    for prefix in PREFIXES {
+        assert_eq!(
+            relay_for(prefix, None, RouteBackend::Proxy).await,
+            ["backend", "backend"]
+        );
+    }
 }
 
 #[tokio::test]
 async fn rules_family_native_override_relays() {
-    assert_eq!(
-        relay_for(Some(RouteBackend::Native), RouteBackend::Native).await,
-        ["backend", "backend"]
-    );
+    for prefix in PREFIXES {
+        assert_eq!(
+            relay_for(prefix, Some(RouteBackend::Native), RouteBackend::Native).await,
+            ["backend", "backend"]
+        );
+    }
 }
 
 #[tokio::test]
 async fn rules_family_compare_override_relays() {
-    assert_eq!(
-        relay_for(Some(RouteBackend::Compare), RouteBackend::Compare).await,
-        ["backend", "backend"]
-    );
+    for prefix in PREFIXES {
+        assert_eq!(
+            relay_for(prefix, Some(RouteBackend::Compare), RouteBackend::Compare).await,
+            ["backend", "backend"]
+        );
+    }
 }
 
 async fn relay_for(
+    prefix: &str,
     override_backend: Option<RouteBackend>,
     expected_backend: RouteBackend,
 ) -> [String; 2] {
@@ -60,10 +67,10 @@ async fn relay_for(
         .collect();
     assert_eq!(installed.len(), 1, "install exactly one rules route family");
     let entry = installed[0];
-    assert_eq!(entry.family.prefixes(), [PREFIX]);
+    assert_eq!(entry.family.prefixes(), PREFIXES);
     assert_eq!(entry.backend, expected_backend);
     assert!(entry.family.route_claims().is_empty());
-    assert!(!entry.family.preflight_owned(&Method::POST, PREFIX));
+    assert!(!entry.family.preflight_owned(&Method::POST, prefix));
 
     let (backend, seen) = recording_backend().await;
     let registry = native_registry();
@@ -86,8 +93,8 @@ async fn relay_for(
     let confined = claims();
     let token = registry.mint(USER, &confined);
     let cookie = format!("gobby_session={token}");
-    let plain_uri = format!("{PREFIX}?view=all");
-    let confined_uri = format!("{PREFIX}?project_id={}", confined.project_id);
+    let plain_uri = format!("{prefix}?view=all");
+    let confined_uri = format!("{prefix}?project_id={}", confined.project_id);
     let payload = Bytes::from_static(br#"{"name":"synthetic-rule"}"#);
     let mut plain_request = request(
         Method::POST,
@@ -110,7 +117,7 @@ async fn relay_for(
         [
             Relayed {
                 forwarded: Forwarded {
-                    path: PREFIX.to_owned(),
+                    path: prefix.to_owned(),
                     cookie: None,
                     authorization: Some(bearer),
                     identity: authenticated_headers().collect(),
@@ -121,7 +128,7 @@ async fn relay_for(
             },
             Relayed {
                 forwarded: Forwarded {
-                    path: PREFIX.to_owned(),
+                    path: prefix.to_owned(),
                     cookie: Some(cookie),
                     authorization: None,
                     identity: Vec::new(),

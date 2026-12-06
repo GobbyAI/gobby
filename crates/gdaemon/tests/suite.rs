@@ -266,6 +266,11 @@ mod recovery_serve;
 
 mod rule2_rules;
 
+#[path = "rule2/support.rs"]
+mod rule2_support;
+
+mod rule2_variables;
+
 #[path = "release_workflow.rs"]
 mod release_workflow;
 

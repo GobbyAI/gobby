@@ -1,0 +1,528 @@
+//! Variable default contracts over the existing rules family and workflow tools.
+
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use axum::http::Method;
+use gobby_core::mcp::{ToolCaller, ToolContext};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::rule2_support::{Fixture, Reply};
+
+const VARIABLES: &str = "/api/variables";
+const TOOLS: &str = "/api/mcp/gobby-workflows/tools";
+const SERVER: &str = "gobby-workflows";
+const NAME: &str = "synthetic_rule2_variable";
+const CLAIM: Uuid = Uuid::from_u128(0x2a400000000040008000000000000101);
+const FOREIGN: Uuid = Uuid::from_u128(0x2a400000000040008000000000000102);
+const RESERVED: [&str; 2] = ["_agent_type", "enforce_example"];
+
+async fn seed(
+    fixture: &Fixture,
+    name: &str,
+    project: Option<Uuid>,
+    value: &Value,
+    source: &str,
+    deleted: bool,
+) -> Result<Uuid> {
+    let connection = fixture.pool.get().await?;
+    if let Some(project) = project {
+        connection
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+                &[&project, &project.to_string()],
+            )
+            .await?;
+    }
+    let row = connection
+        .query_one(
+            "INSERT INTO session_variable_defaults \
+             (id, name, project_id, default_value, description, tags, source, deleted_at) \
+             VALUES (gen_random_uuid(), $1, $2, $3, 'Synthetic default.', $4, $5, \
+                     CASE WHEN $6 THEN now() ELSE NULL END) RETURNING id",
+            &[
+                &name,
+                &project,
+                &value,
+                &json!(["synthetic"]),
+                &source,
+                &deleted,
+            ],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn stored(fixture: &Fixture) -> Result<Value> {
+    let connection = fixture.pool.get().await?;
+    let row = connection
+        .query_one(
+            "SELECT jsonb_build_object( \
+                'revision', (SELECT revision FROM definition_revisions WHERE domain = 'variables'), \
+                'rows', coalesce((SELECT jsonb_agg(to_jsonb(v) ORDER BY v.name, v.id) \
+                    FROM session_variable_defaults v), '[]'::jsonb))",
+            &[],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+fn assert_status(reply: &Reply, expected: u16, operation: &str) {
+    assert_eq!(reply.status, expected, "{operation}: {}", reply.body);
+}
+
+fn operator() -> ToolContext {
+    ToolContext {
+        caller: Some(ToolCaller::ApiKey {
+            user_id: "2a400000-0000-4000-8000-000000000001".into(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+// Only the entry switches to the isolated native update in green 4. The S10
+// front-door control below continues to relay.
+async fn update_in_isolation(fixture: &Fixture, selector: &str, body: &Value) -> Result<Reply> {
+    fixture
+        .send(Method::PUT, &format!("{VARIABLES}/{selector}"), body, None)
+        .await
+}
+
+// Only the entry switches to the isolated store in green 4. The S16 tool route
+// continues to relay, including when their file exports are requested.
+async fn create_in_isolation(fixture: &Fixture, name: &str, value: &Value) -> Result<Reply> {
+    fixture
+        .send(
+            Method::POST,
+            &format!("{TOOLS}/create_variable"),
+            &json!({"name": name, "value": value}),
+            None,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn variable_definition_matrix_preserves_presence_and_provenance() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let before = stored(&fixture).await?["revision"].as_i64();
+    let mut revisions = fixture.watch_revisions().await?;
+    let payload = json!({"name": NAME, "value": {"flag": true}, "tags": ["user"]});
+    let created = fixture
+        .send(Method::POST, VARIABLES, &payload, None)
+        .await?;
+    assert_status(&created, 200, "HTTP create variable");
+    let row = &created.body["variable"];
+    let id = row["id"].as_str().context("created variable id")?;
+    assert_eq!(row["name"], NAME);
+    assert_eq!(row["variable"], NAME);
+    assert_eq!(row["kind"], "variable");
+    assert_eq!(row["source"], "custom");
+    assert_eq!(row["tags"], json!(["user"]));
+    assert_eq!(row["value"], payload["value"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(row["definition_json"].as_str().context("body JSON")?)?["value"],
+        payload["value"]
+    );
+    let state = stored(&fixture).await?;
+    assert_eq!(state["rows"][0]["id"], id);
+    assert_eq!(state["rows"][0]["default_value"], payload["value"]);
+    let revision = state["revision"].as_i64().context("variables revision")?;
+    assert_eq!(revision, before.unwrap_or_default() + 1);
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("variables:{revision}")]
+    );
+
+    let duplicate = fixture
+        .send(Method::POST, VARIABLES, &payload, None)
+        .await?;
+    assert_status(&duplicate, 409, "HTTP create conflict");
+    assert_eq!(stored(&fixture).await?, state);
+
+    let omitted = update_in_isolation(&fixture, id, &json!({"description": "Updated."})).await?;
+    assert_status(&omitted, 200, "HTTP update by id with omitted value");
+    assert_eq!(omitted.body["variable"]["value"], payload["value"]);
+    assert_eq!(omitted.body["variable"]["description"], "Updated.");
+    let explicit_null = update_in_isolation(&fixture, NAME, &json!({"value": null})).await?;
+    assert_status(
+        &explicit_null,
+        200,
+        "HTTP update by name with explicit null",
+    );
+    assert_eq!(explicit_null.body["variable"]["value"], Value::Null);
+    assert_eq!(
+        stored(&fixture).await?["rows"][0]["default_value"],
+        Value::Null
+    );
+    let empty = update_in_isolation(&fixture, NAME, &json!({})).await?;
+    assert_status(&empty, 400, "HTTP update with no fields");
+    assert_eq!(empty.body, json!({"detail": "No fields to update"}));
+
+    let toggled = fixture
+        .send(
+            Method::PUT,
+            &format!("{VARIABLES}/{id}/toggle"),
+            &Value::Null,
+            None,
+        )
+        .await?;
+    assert_status(&toggled, 200, "HTTP toggle variable");
+    assert_eq!(toggled.body["variable"]["enabled"], false);
+    assert_eq!(stored(&fixture).await?["rows"][0]["enabled_pinned"], true);
+    let listed = fixture
+        .send(
+            Method::GET,
+            &format!("{VARIABLES}?enabled=false"),
+            &Value::Null,
+            None,
+        )
+        .await?;
+    assert_status(&listed, 200, "HTTP list disabled variables");
+    assert_eq!(listed.body["count"], 1);
+    assert_eq!(listed.body["variables"][0]["name"], NAME);
+
+    let restore = fixture
+        .send(
+            Method::POST,
+            &format!("{VARIABLES}/{NAME}/restore-from-template"),
+            &Value::Null,
+            None,
+        )
+        .await?;
+    assert_status(&restore, 404, "HTTP restore without a matching template");
+    assert_eq!(
+        restore.body,
+        json!({"detail": format!("No bundled template found for '{NAME}'")})
+    );
+    let answer = fixture
+        .registry
+        .call(SERVER, "list_variables", operator(), json!({}))
+        .await?;
+    assert_eq!(answer["count"], 1);
+    assert_eq!(answer["variables"][0]["name"], NAME);
+    let answer = fixture
+        .registry
+        .call(
+            SERVER,
+            "get_variable_definition",
+            operator(),
+            json!({"name": NAME}),
+        )
+        .await?;
+    assert_eq!(answer["variable"]["value"], Value::Null);
+    assert_eq!(answer["variable"]["source"], "custom");
+
+    let deleted = fixture
+        .send(
+            Method::DELETE,
+            &format!("{VARIABLES}/{id}"),
+            &Value::Null,
+            None,
+        )
+        .await?;
+    assert_status(&deleted, 200, "HTTP delete variable");
+    assert_eq!(deleted.body, json!({"status": "success", "deleted": true}));
+    assert!(stored(&fixture).await?["rows"][0]["deleted_at"].is_string());
+    let live = fixture
+        .send(Method::GET, VARIABLES, &Value::Null, None)
+        .await?;
+    assert_status(&live, 200, "HTTP list excludes tombstones");
+    assert_eq!(live.body["count"], 0);
+    let all = fixture
+        .send(
+            Method::GET,
+            &format!("{VARIABLES}?include_deleted=true"),
+            &Value::Null,
+            None,
+        )
+        .await?;
+    assert_status(&all, 200, "HTTP list includes requested tombstones");
+    assert_eq!(all.body["variables"][0]["id"], id);
+    Ok(())
+}
+
+fn file_probe(fixture: &Fixture) -> Result<PathBuf> {
+    let root = fixture.home().join("workflows").join("variables");
+    fs::create_dir_all(&root)?;
+    let path = root.join(format!("{NAME}.yaml"));
+    fs::write(&path, b"existing fixture\n")?;
+    Ok(path)
+}
+
+#[tokio::test]
+async fn variable_file_effects_stay_under_verified_root() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture, NAME, None, &json!(true), "custom", false).await?;
+    let path = file_probe(&fixture)?;
+    let before = stored(&fixture).await?;
+    let answer = fixture
+        .registry
+        .call(SERVER, "export_variable", operator(), json!({"name": NAME}))
+        .await;
+    let expected = format!(
+        "name: {NAME}\ntype: variable\nvariable: {NAME}\nvalue: true\ndescription: Synthetic default.\n"
+    );
+    assert_eq!(
+        answer
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("yaml_content")),
+        Some(&json!(expected)),
+        "native read-only export: {answer:?}"
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert_eq!(fs::read(&path)?, b"existing fixture\n");
+    assert_eq!(
+        fs::read_dir(path.parent().context("fixture parent")?)?.count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn variable_s10_update_and_s16_mutations_relay() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let path = file_probe(&fixture)?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    for (method, uri, args) in [
+        (
+            Method::PUT,
+            format!("{VARIABLES}/{NAME}"),
+            json!({"value": null}),
+        ),
+        (
+            Method::POST,
+            format!("{TOOLS}/create_variable"),
+            json!({"name": NAME, "value": true}),
+        ),
+        (
+            Method::POST,
+            format!("{TOOLS}/update_variable"),
+            json!({"name": NAME, "value": null}),
+        ),
+        (
+            Method::POST,
+            format!("{TOOLS}/delete_variable"),
+            json!({"name": NAME}),
+        ),
+    ] {
+        let reply = fixture.send(method, &uri, &args, None).await?;
+        assert_eq!(reply.body, json!({"backend": "proxy"}), "{uri}");
+    }
+    assert_eq!(fixture.relays(), 4);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert_eq!(fs::read(&path)?, b"existing fixture\n");
+    Ok(())
+}
+
+fn assert_reserved(reply: &Reply, name: &str) {
+    assert_status(reply, 400, &format!("reserved variable {name}"));
+    assert_eq!(
+        reply.body,
+        json!({"detail": format!(
+            "Variable '{name}' is a reserved runtime name and cannot be authored as a definition. Choose a different name."
+        )})
+    );
+}
+
+#[tokio::test]
+async fn http_variable_create_refuses_reserved_default() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let path = file_probe(&fixture)?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    for name in RESERVED {
+        let reply = fixture
+            .send(
+                Method::POST,
+                VARIABLES,
+                &json!({"name": name, "value": 7}),
+                None,
+            )
+            .await?;
+        assert_reserved(&reply, name);
+        assert_eq!(stored(&fixture).await?, before);
+    }
+    assert!(revisions.through_fence().await?.is_empty());
+    assert_eq!(fs::read(&path)?, b"existing fixture\n");
+    let control = fixture
+        .send(
+            Method::POST,
+            VARIABLES,
+            &json!({"name": NAME, "value": 7}),
+            None,
+        )
+        .await?;
+    assert_status(&control, 200, "unreserved HTTP create control");
+    assert_eq!(control.body["variable"]["value"], 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_variable_update_refuses_reserved_default() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let path = file_probe(&fixture)?;
+    let exact = seed(&fixture, RESERVED[0], None, &json!(1), "custom", false).await?;
+    seed(&fixture, RESERVED[1], None, &json!(2), "custom", false).await?;
+    seed(&fixture, NAME, None, &json!(3), "custom", false).await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    for (selector, name) in [
+        (exact.to_string(), RESERVED[0]),
+        (RESERVED[1].to_owned(), RESERVED[1]),
+    ] {
+        let reply = update_in_isolation(&fixture, &selector, &json!({"value": null})).await?;
+        assert_reserved(&reply, name);
+        assert_eq!(stored(&fixture).await?, before);
+    }
+    assert!(revisions.through_fence().await?.is_empty());
+    assert_eq!(fs::read(&path)?, b"existing fixture\n");
+    let control = update_in_isolation(&fixture, NAME, &json!({"value": 7})).await?;
+    assert_status(&control, 200, "unreserved HTTP update control");
+    assert_eq!(control.body["variable"]["value"], 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn variable_insert_failure_keeps_tombstone() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let id = seed(&fixture, NAME, None, &json!(5), "custom", true).await?;
+    fixture
+        .install_failure_fixture(
+            "CREATE FUNCTION reject_rule2_variable_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+           BEGIN IF NEW.name = 'synthetic_rule2_variable' AND NEW.default_value = '7'::jsonb THEN \
+             RAISE EXCEPTION 'fixture variable insert failure'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER reject_rule2_variable_insert BEFORE INSERT ON session_variable_defaults \
+           FOR EACH ROW EXECUTE FUNCTION reject_rule2_variable_insert();",
+        )
+        .await?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let rejected = create_in_isolation(&fixture, NAME, &json!(7)).await?;
+    assert_status(
+        &rejected,
+        500,
+        "isolated variable insert failure after cleanup",
+    );
+    assert!(
+        !rejected
+            .body
+            .to_string()
+            .contains("fixture variable insert failure")
+    );
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    let control = create_in_isolation(&fixture, NAME, &json!(8)).await?;
+    assert_status(&control, 200, "isolated variable replacement control");
+    let after = stored(&fixture).await?;
+    assert_eq!(
+        after["rows"].as_array().context("stored defaults")?.len(),
+        1
+    );
+    assert_ne!(after["rows"][0]["id"], id.to_string());
+    assert_eq!(after["rows"][0]["default_value"], 8);
+    assert_eq!(after["rows"][0]["deleted_at"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn variable_browser_list_filters_and_writes_refuse_at_door() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    for (name, project, source) in [
+        ("synthetic_rule2_global", None, "installed"),
+        ("synthetic_rule2_project", Some(CLAIM), "project"),
+        ("synthetic_rule2_foreign", Some(FOREIGN), "project"),
+    ] {
+        seed(
+            &fixture,
+            name,
+            project,
+            &json!("{\"legacy\": 1}"),
+            source,
+            false,
+        )
+        .await?;
+    }
+    let cookie = fixture.confined_cookie(&CLAIM.to_string());
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    for uri in [
+        VARIABLES.to_owned(),
+        format!("{VARIABLES}?project_id={CLAIM}"),
+    ] {
+        let reply = fixture
+            .send(Method::GET, &uri, &Value::Null, Some(&cookie))
+            .await?;
+        assert_status(&reply, 200, &uri);
+        let variables = reply.body["variables"]
+            .as_array()
+            .context("variables array")?;
+        assert_eq!(reply.body["count"], variables.len());
+        let names: Vec<_> = variables
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        assert_eq!(names, ["synthetic_rule2_global", "synthetic_rule2_project"]);
+        assert_eq!(variables[0]["source"], "installed");
+        assert_eq!(variables[1]["source"], "project");
+        assert!(
+            variables
+                .iter()
+                .all(|row| row["value"] == json!({"legacy": 1}))
+        );
+    }
+    let foreign = fixture
+        .send(
+            Method::GET,
+            &format!("{VARIABLES}?project_id={FOREIGN}"),
+            &Value::Null,
+            Some(&cookie),
+        )
+        .await?;
+    assert_status(&foreign, 403, "foreign project selector");
+    assert_eq!(foreign.body, json!({"error": "Browser project mismatch"}));
+
+    for (method, uri) in [
+        (Method::POST, VARIABLES.to_owned()),
+        (Method::PUT, format!("{VARIABLES}/{NAME}")),
+        (Method::PUT, format!("{VARIABLES}/{NAME}/toggle")),
+        (Method::DELETE, format!("{VARIABLES}/{NAME}")),
+        (
+            Method::POST,
+            format!("{VARIABLES}/{NAME}/restore-from-template"),
+        ),
+    ] {
+        let reply = fixture
+            .send(method, &uri, &json!({}), Some(&cookie))
+            .await?;
+        assert_status(&reply, 403, &uri);
+        assert!(reply.body.to_string().contains("browser_authority_refused"));
+    }
+    for tool in [
+        "list_variables",
+        "get_variable_definition",
+        "create_variable",
+        "update_variable",
+        "delete_variable",
+        "export_variable",
+    ] {
+        let reply = fixture
+            .send(
+                Method::POST,
+                &format!("{TOOLS}/{tool}"),
+                &json!({}),
+                Some(&cookie),
+            )
+            .await?;
+        assert_status(&reply, 403, tool);
+        assert!(reply.body.to_string().contains("browser_authority_refused"));
+    }
+    assert_eq!(fixture.relays(), 0);
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    Ok(())
+}

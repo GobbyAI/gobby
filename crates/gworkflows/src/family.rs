@@ -1,4 +1,4 @@
-//! The Rules route family: `/api/rules`.
+//! The Rules route family: `/api/rules` and `/api/variables`.
 
 use axum::Router;
 use axum::http::request::Parts;
@@ -18,7 +18,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RulesFamily {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &["/api/rules"]
+        &["/api/rules", "/api/variables"]
     }
 
     fn router(&self) -> Router<S> {

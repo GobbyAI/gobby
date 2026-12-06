@@ -231,6 +231,10 @@ impl Fixture {
         self.backend_attempts.load(Ordering::Relaxed)
     }
 
+    pub fn home(&self) -> &std::path::Path {
+        self._home.path()
+    }
+
     pub fn frames(&self) -> Vec<Value> {
         self.frames.0.lock().expect("frame capture").clone()
     }
