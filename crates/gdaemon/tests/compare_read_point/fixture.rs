@@ -12,7 +12,9 @@ use bytes::Bytes;
 use gobby_core::admission::{self, Admission, AgentClaims, BrowserScope, Caller, ObjectScope};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::route_family::{BoxFut, ProxiedCheck, RouteFamily};
+use gobby_core::route_family::{
+    BoxFut, ProxiedCheck, ReadPoint, ReadPointUnavailable, RouteFamily,
+};
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -298,10 +300,8 @@ fn parse_selector(parts: &Parts) -> Selector {
 struct Family(Weak<Fixture>);
 
 impl Family {
-    // Dormant until the production trait exposes the hook. Green attaches this
-    // same probe to the trait without changing any test assertion.
-    #[allow(dead_code)]
-    fn read_point(&self, parts: &Parts) -> Option<BoxFut<'_, Result<i64, &'static str>>> {
+    /// The family's read-point probe, attached as the `RouteFamily::read_point` override.
+    fn probe(&self, parts: &Parts) -> Option<BoxFut<'_, Result<ReadPoint, ReadPointUnavailable>>> {
         let fixture = self.0.upgrade().expect("live fixture");
         let calls = {
             let mut events = fixture.events.lock().expect("fixture events");
@@ -327,7 +327,7 @@ impl Family {
         );
         Some(Box::pin(async move {
             match fixture.options.probe {
-                ProbeMode::Error => return Err(ERROR),
+                ProbeMode::Error => return Err(ReadPointUnavailable),
                 ProbeMode::PanicInFuture => panic!("{ERROR}"),
                 _ => {}
             }
@@ -338,7 +338,7 @@ impl Family {
                 verified_cookie,
                 revision,
             });
-            Ok(revision)
+            Ok(ReadPoint::new(vec![revision]))
         }))
     }
 }
@@ -354,6 +354,13 @@ impl BrowserScope for Family {
 impl RouteFamily<FrontDoorState> for Family {
     fn name(&self) -> &'static str {
         FAMILY
+    }
+
+    fn read_point(
+        &self,
+        parts: &Parts,
+    ) -> Option<BoxFut<'_, Result<ReadPoint, ReadPointUnavailable>>> {
+        self.probe(parts)
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
