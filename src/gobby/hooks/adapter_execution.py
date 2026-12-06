@@ -414,12 +414,14 @@ async def run_adapter_hook(
         if timeout_seconds is None:
             return await pending
         remaining = max(0.0, timeout_seconds - (submitted_at - arrived_at))
-        try:
-            done, _ = await asyncio.wait((pending,), timeout=remaining)
-        except asyncio.CancelledError:
-            pending.add_done_callback(_retrieve_late_outcome)
-            raise
-        if not done:
+        # A spent budget times out without yielding, so no result bridged later is taken.
+        if remaining > 0:
+            try:
+                await asyncio.wait((pending,), timeout=remaining)
+            except asyncio.CancelledError:
+                pending.add_done_callback(_retrieve_late_outcome)
+                raise
+        if not pending.done():
             pending.add_done_callback(_retrieve_late_outcome)
             raise TimeoutError
         return pending.result()
