@@ -32,7 +32,8 @@ use crate::front_door::pre_proof::PRE_PROOF_DEADLINE;
 /// deadline cuts returns `None` and leaves the bytes already read and then the unread
 /// remainder, so a request forwarded afterwards still carries every byte.
 pub(crate) async fn read_bounded(body: &mut Body, limit: usize) -> Option<Bytes> {
-    let mut expiry = pin!(sleep_until(Instant::now() + PRE_PROOF_DEADLINE));
+    let deadline = Instant::now() + PRE_PROOF_DEADLINE;
+    let mut expiry = pin!(sleep_until(deadline));
     let mut original = std::mem::take(body);
     let mut buffer: Vec<u8> = Vec::new();
     let mut trailers: Option<HeaderMap> = None;
@@ -41,7 +42,7 @@ pub(crate) async fn read_bounded(body: &mut Body, limit: usize) -> Option<Bytes>
         // it. Polling a frame takes nothing from the body until it yields, so a cut read drops
         // no byte.
         let next = poll_fn(|cx| {
-            if expiry.as_mut().poll(cx).is_ready() {
+            if expiry.as_mut().poll(cx).is_ready() || Instant::now() >= deadline {
                 return Poll::Ready(None);
             }
             Pin::new(&mut original).poll_frame(cx).map(Some)
