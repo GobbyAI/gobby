@@ -13,20 +13,12 @@ static FAILED_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\AScript failed\nWall time \d+(?:\.\d+)? seconds\nOutput:\n\z")
         .expect("valid failed header pattern")
 });
-#[allow(
-    dead_code,
-    reason = "the native failure reader lands before the hook adapter"
-)]
 static SIMPLE_CELL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A[\s\x1c-\x1f]*text\([\s\x1c-\x1f]*await[\s\x1c-\x1f]+tools\.exec_command\([\s\x1c-\x1f]*\{[^{}()]*\}[\s\x1c-\x1f]*\)[\s\x1c-\x1f]*\)[\s\x1c-\x1f]*;?[\s\x1c-\x1f]*\z")
         .expect("valid simple cell pattern")
 });
 
-#[allow(
-    dead_code,
-    reason = "the native failure reader lands before the hook adapter"
-)]
-pub(crate) fn is_simple_native_exec_cell(arguments: &Value) -> bool {
+pub fn is_simple_native_exec_cell(arguments: &Value) -> bool {
     arguments
         .as_str()
         .and_then(static_code)

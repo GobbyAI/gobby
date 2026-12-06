@@ -34,7 +34,7 @@ pub fn literal_shell_calls(arguments: &Value) -> Option<Vec<Map<String, Value>>>
     Some(calls)
 }
 
-pub(super) fn literal_exec_calls(source: &str) -> Option<Vec<Map<String, Value>>> {
+pub fn literal_exec_calls(source: &str) -> Option<Vec<Map<String, Value>>> {
     if may_reach_shell(&Value::from(
         CALL.replace_all(source, "tools.literal_shell(").as_ref(),
     )) {

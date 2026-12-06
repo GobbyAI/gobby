@@ -191,7 +191,8 @@ pub(crate) fn parse_decimal(number: &str) -> Option<i64> {
     ascii.parse().ok()
 }
 
-pub(super) fn reasoning_effort(raw: &Map<String, Value>) -> Option<String> {
+/// The observed reasoning effort (Python `sessions/reasoning_effort.py:28`).
+pub fn observed_reasoning_effort(raw: &Map<String, Value>) -> Option<String> {
     let mut sources = vec![raw];
     sources.extend(
         [

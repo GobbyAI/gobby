@@ -8,7 +8,9 @@ use regex::{Match, Regex};
 use serde_json::{Map, Value};
 
 use super::cell_shell_reach::static_code;
-use super::literal_shell_calls::{literal_exec_calls, py_word, repeated_spans};
+use super::literal_shell_calls::{
+    literal_exec_calls, literal_shell_calls, py_word, repeated_spans,
+};
 
 macro_rules! pattern {
     ($name:ident, $pattern:literal) => {
@@ -90,6 +92,86 @@ pub(super) fn functions_workdir(arguments: &Value) -> Option<String> {
         return None;
     };
     workdir(call)
+}
+
+/// Explains why a `functions.exec` wrapper cannot supply literal shell provenance
+/// (Python `execution_chain.py:181-206`). The text is the hook's block reason.
+pub fn validate_functions_exec_wrapper(arguments: &Value) -> Option<String> {
+    let mut arguments = arguments;
+    while let Some(inner) = arguments
+        .as_object()
+        .and_then(|input| input.get("arguments"))
+    {
+        arguments = inner;
+    }
+    let source = arguments.as_str()?;
+    // Ambiguous syntax counts every raw occurrence, so a hidden call still refuses.
+    let code = static_code(source);
+    let call_count = EXEC_CALL
+        .find_iter(code.as_deref().unwrap_or(source))
+        .count();
+    if call_count == 0 {
+        return None;
+    }
+    if call_count > 1 {
+        return literal_shell_calls(arguments).is_none().then(|| {
+            "functions.exec shell wrappers may contain exactly one static exec_command call; \
+             run batched validations as separate native commands"
+                .to_owned()
+        });
+    }
+    if functions_command(arguments).is_none() {
+        return Some(
+            "functions.exec shell wrapper command must be one statically attributable literal \
+             exec_command call"
+                .to_owned(),
+        );
+    }
+    let literal_object = single_literal_call(arguments).filter(|fields| {
+        fields
+            .get("workdir")
+            .is_none_or(|value| literal_workdir(value).is_some())
+    });
+    literal_object.is_none().then(|| {
+        "functions.exec shell wrapper arguments must be one statically attributable literal object"
+            .to_owned()
+    })
+}
+
+/// Normalizes one proven literal shell call for native and managed before hooks
+/// (Python `execution_chain.py:243-256`).
+pub fn functions_exec_shell_input(arguments: &Value) -> Option<Map<String, Value>> {
+    let arguments = match arguments.as_object() {
+        Some(input) => input.get("arguments")?,
+        None => arguments,
+    };
+    if validate_functions_exec_wrapper(arguments).is_some() {
+        return None;
+    }
+    let command = functions_command(arguments)?;
+    let workdir = match arguments.as_object() {
+        Some(fields) => fields.get("workdir").and_then(literal_workdir),
+        None => single_literal_call(arguments)
+            .and_then(|fields| fields.get("workdir").and_then(literal_workdir)),
+    };
+    let mut input = Map::new();
+    input.insert("command".to_owned(), command.into());
+    if let Some(workdir) = workdir {
+        input.insert("workdir".to_owned(), workdir.into());
+    }
+    Some(input)
+}
+
+fn single_literal_call(arguments: &Value) -> Option<Map<String, Value>> {
+    let mut calls = literal_shell_calls(arguments)?;
+    (calls.len() == 1).then(|| calls.remove(0))
+}
+
+fn literal_workdir(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|path| !py_strip(path).is_empty())
+        .map(str::to_owned)
 }
 
 pub(super) fn command(input: &Map<String, Value>) -> Option<&str> {

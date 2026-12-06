@@ -13,6 +13,7 @@ use super::shell_call_evidence::{
     functions_workdir, object_arguments, prints_whole_tool_results, session_id, typed, workdir,
 };
 use super::typed_latch::{TypedLatch, failed_typed_write};
+use super::{DIRECT_EXEC_NAMES, FUNCTIONS_EXEC_NAMES};
 
 pub(crate) use super::exec_results::explicit_result_command;
 
@@ -64,29 +65,31 @@ impl ExecutionChainCorrelator {
         if call_id.is_empty() {
             return false;
         }
-        let execution = match name {
-            "exec_command" | "functions.exec_command" => {
-                object_arguments(arguments).and_then(|input| {
-                    let mut execution = PendingExecution::new(call_id);
-                    execution.literal_command = Some(command(&input)?.into());
-                    execution.workdir = workdir(&input);
-                    execution.direct = true;
-                    Some(execution)
-                })
+        let functions_exec = FUNCTIONS_EXEC_NAMES.contains(&name);
+        let execution = if DIRECT_EXEC_NAMES.contains(&name) {
+            object_arguments(arguments).and_then(|input| {
+                let mut execution = PendingExecution::new(call_id);
+                execution.literal_command = Some(command(&input)?.into());
+                execution.workdir = workdir(&input);
+                execution.direct = true;
+                Some(execution)
+            })
+        } else if functions_exec {
+            self.register_cell(call_id, arguments, allow_unattributed)
+        } else {
+            match name {
+                "write_stdin" | "functions.write_stdin" => self.register_stdin(call_id, arguments),
+                "wait" | "functions.wait" => object_arguments(arguments).and_then(|input| {
+                    let cell = session_id(input.get("cell_id")?)?;
+                    get(&self.cells, &cell).cloned()
+                }),
+                _ => None,
             }
-            "exec" | "functions.exec" => self.register_cell(call_id, arguments, allow_unattributed),
-            "write_stdin" | "functions.write_stdin" => self.register_stdin(call_id, arguments),
-            "wait" | "functions.wait" => object_arguments(arguments).and_then(|input| {
-                let cell = session_id(input.get("cell_id")?)?;
-                get(&self.cells, &cell).cloned()
-            }),
-            _ => None,
         };
         let Some(mut execution) = execution else {
             return false;
         };
-        execution.code_mode_call =
-            matches!(name, "exec" | "functions.exec" | "wait" | "functions.wait");
+        execution.code_mode_call = functions_exec || matches!(name, "wait" | "functions.wait");
         if bounded_insert(&mut self.calls, call_id, execution).is_some() {
             self.overflowed = true;
             self.pending_overflowed = true;

@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::parser::{
-    ParserContext, byte_lines, dump_json, message, parse_decimal, read_tail, reasoning_effort,
-    text, truthy, unknown_content,
+    ParserContext, byte_lines, dump_json, message, observed_reasoning_effort, parse_decimal,
+    read_tail, text, truthy, unknown_content,
 };
 use super::protocol::{ParseEvent, ParsedAdjustment, TokenUsage, TranscriptRecord};
 
@@ -156,7 +156,7 @@ impl Parser {
                 .as_ref()
                 .and_then(|sidecar| text(sidecar, "model"))
                 .map(str::to_owned);
-            self.effort = sidecar.as_ref().and_then(reasoning_effort);
+            self.effort = sidecar.as_ref().and_then(observed_reasoning_effort);
         }
     }
 

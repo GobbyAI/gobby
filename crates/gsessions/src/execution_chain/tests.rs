@@ -9,7 +9,9 @@ use super::{
 };
 
 // Python execution_chain.py:24–25,181–206,243–256, captured with uv run --no-sync.
-// Receipt SHA-256: 2590b19d331dfdf3562f387ab074527272ded6fbc2367b305cbf52253d84fc1b.
+// Receipt SHA-256: af379650e75103c0a843fb4ba67d2678958f34fd89449716a5ca4110597cb1fd
+// (oracle eaa48964a77a8679733105e7da4b5dc5ba98a73f01581d809831188290eb4baf); green 4b
+// appended two relative-workdir cases to the red 4a receipt 2590b19d.
 static RECEIPT: LazyLock<Receipt> = LazyLock::new(|| {
     serde_json::from_str(include_str!("hook_adapter_receipt.json")).expect("Python receipt")
 });

@@ -142,6 +142,31 @@
       "arguments": 42,
       "wrapper_error": null,
       "shell_input": null
+    },
+    {
+      "name": "wrapped_literal_relative_workdir",
+      "arguments": {
+        "arguments": "text(await tools.exec_command({cmd: \"echo one\", workdir: \"fixture/sub\"}))"
+      },
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one",
+        "workdir": "fixture/sub"
+      }
+    },
+    {
+      "name": "wrapped_map_relative_workdir",
+      "arguments": {
+        "arguments": {
+          "cmd": "echo one",
+          "workdir": "fixture/sub"
+        }
+      },
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one",
+        "workdir": "fixture/sub"
+      }
     }
   ]
 }
