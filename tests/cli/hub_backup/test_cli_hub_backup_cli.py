@@ -1025,6 +1025,39 @@ class TestOutputDirectory:
 
 
 class TestCleanup:
+    def test_late_verifier_failure_preserves_stores_and_allows_a_clean_retry(
+        self, harness: _Harness, runtime: CliRuntime, tmp_path: Path
+    ) -> None:
+        harness.fail_at = "verify_falkordb_restore"
+        backup_root = tmp_path / "backup"
+
+        result = _invoke(runtime, "--output", str(backup_root))
+
+        assert result.exit_code == 1
+        assert "injected failure at verify_falkordb_restore" in result.output
+        assert harness.calls[-1] == "start_daemon"
+        assert not backup_root.exists()
+        retained = list(tmp_path.glob("backup.unverified-falkordb-*/"))
+        assert len(retained) == 1
+        unverified = retained[0]
+        assert str(unverified) in result.output
+        assert not _staging_dirs(tmp_path, backup_root)
+        assert not (unverified / MANIFEST_NAME).exists()
+        assert (unverified / POSTGRES_DUMP_RELPATH).read_bytes() == b"artifact:postgres-dump\n"
+        assert (unverified / QDRANT_SNAPSHOT_RELPATH).is_file()
+        assert (unverified / FALKORDB_DUMP_RELPATH).is_file()
+        assert (unverified / FILES_ARCHIVE_RELPATH).is_file()
+        report = load_manifest(unverified / "manifest.unverified.json")
+        assert report.stores["postgres"].restore_verified.verified
+        assert report.stores["qdrant"].restore_verified.verified
+        assert not report.stores["falkordb"].restore_verified.verified
+
+        harness.fail_at = None
+        _run_ok(runtime, backup_root)
+        manifest = load_manifest(backup_root / MANIFEST_NAME)
+        assert manifest.stores["falkordb"].restore_verified.verified
+        assert (unverified / POSTGRES_DUMP_RELPATH).is_file()
+
     def test_daemon_is_stopped_before_any_dump_and_restarted_after_a_failure(
         self, harness: _Harness, runtime: CliRuntime, tmp_path: Path
     ) -> None:
