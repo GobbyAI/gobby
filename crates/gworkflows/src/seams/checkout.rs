@@ -169,17 +169,9 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
             Checkout::Local(local) => return Ok(local.read_prefix(word, base, limit)),
             Checkout::Remote(node) => node,
         };
-        // `resolve_tool_path` for a node delivery: the node expands `~` and resolves links.
-        if py_strip(word).is_empty() || (base.is_none() && !word.starts_with(['/', '~'])) {
+        let Some(resolved) = node_resolve(node, word, base)? else {
             return Ok(None);
-        }
-        let base = match base.map(Path::to_str) {
-            None => None,
-            Some(Some(base)) => Some(base),
-            Some(None) => return Ok(None),
         };
-        let facts = node.path_facts(base, &[word.to_owned()], None)?;
-        let resolved = first_fact(node, facts)?.resolved;
         let facts = node.path_facts(None, std::slice::from_ref(&resolved), Some(limit))?;
         let fact = first_fact(node, facts)?;
         Ok(match (fact.kind, fact.data) {
@@ -192,16 +184,22 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     /// never rewrites the path; a hub-local delivery expands `~` and resolves here.
     pub fn resolve_tool_path(
         &mut self,
-        _path: &str,
-        _cwd: Option<&Path>,
+        path: &str,
+        cwd: Option<&Path>,
     ) -> Result<Option<PathBuf>, CheckoutReadError> {
-        Ok(None)
+        match &mut self.checkout {
+            Checkout::Local(local) => Ok(local.resolve_tool_path(path, cwd)),
+            Checkout::Remote(node) => Ok(node_resolve(node, path, cwd)?.map(PathBuf::from)),
+        }
     }
 
     /// Whether `path` is a directory (`_normalization_operands.py:284-288`): the node's
     /// `kind == dir`, or the hub's own disk, following links.
-    pub fn is_dir(&mut self, _path: &Path) -> Result<bool, CheckoutReadError> {
-        Ok(false)
+    pub fn is_dir(&mut self, path: &Path) -> Result<bool, CheckoutReadError> {
+        match &mut self.checkout {
+            Checkout::Local(local) => Ok(local.is_dir(path)),
+            Checkout::Remote(node) => Ok(node_fact(node, path)?.kind == PathKind::Dir),
+        }
     }
 
     /// The nearest enclosing checkout (`_path_scope.checkout_root`).
@@ -235,6 +233,25 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
             Checkout::Remote(_) => LocalProof::Unproven,
         }
     }
+}
+
+/// `resolve_tool_path` for a node delivery: the node expands `~` and resolves links.
+/// A relative word with no base, or a base that is not UTF-8, resolves to nothing.
+fn node_resolve<B: NodeCheckoutBackend>(
+    node: &mut LatchedReads<'_, B>,
+    word: &str,
+    base: Option<&Path>,
+) -> Result<Option<String>, CheckoutReadError> {
+    if py_strip(word).is_empty() || (base.is_none() && !word.starts_with(['/', '~'])) {
+        return Ok(None);
+    }
+    let base = match base.map(Path::to_str) {
+        None => None,
+        Some(Some(base)) => Some(base),
+        Some(None) => return Ok(None),
+    };
+    let facts = node.path_facts(base, &[word.to_owned()], None)?;
+    Ok(Some(first_fact(node, facts)?.resolved))
 }
 
 /// A node path travels as text; a path that is not UTF-8 cannot name a node file.

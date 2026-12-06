@@ -557,6 +557,16 @@ fn python_verdicts_come_from_the_interpreter_source() {
     assert_eq!(write.write_paths, ["/repo/sub/out.txt"]);
     assert_eq!(write.paths, write.write_paths);
     assert!(write.repo_mutation && write.unverified_write_scope);
+    // A proven write whose targets are unknown names no path, so it never reads as
+    // scoped (Python: `write () () True False`).
+    let evidence = PythonMutationEvidence {
+        targets: None,
+        unverified: false,
+    };
+    let unscoped = classify((PythonExecution::Mutation, Some(evidence)));
+    assert_eq!(unscoped.kind, SegmentKind::Write);
+    assert!(unscoped.paths.is_empty() && unscoped.write_paths.is_empty());
+    assert!(unscoped.repo_mutation && !unscoped.unverified_write_scope);
 }
 
 #[test]

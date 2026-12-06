@@ -12,9 +12,9 @@ use crate::normalize::commands::{
     CommandInputs, classify_base_command, classify_for_loop_header, execution_context_is_read_only,
     formatter_mutates, literal_assignment_bindings, literal_assignment_values,
     loop_binding_variable_is_stable, loop_header_words_are_literal, plain_loop_binding_reference,
-    raw_shell_word_is_literal, shell_command_name, shell_loop_binding_disqualifications,
-    shell_option_setup, shell_segment_preserves_loop_binding, unresolved_execution_metadata,
-    unwrap_execution_command, xargs_reader,
+    raw_shell_word_is_literal, shell_loop_binding_disqualifications, shell_option_setup,
+    shell_segment_preserves_loop_binding, unresolved_execution_metadata, unwrap_execution_command,
+    xargs_reader,
 };
 use crate::normalize::compound::{
     SpannedToken, case_arm_tokens, case_pattern_process_bodies, command_substitution_bodies,
@@ -309,8 +309,9 @@ fn read_error(error: CheckoutReadError) -> String {
 
 // ---- replay trait inputs ----
 
-/// The navigation the corpus rows saw: none of the replayed rows carries navigation
-/// output, so every map is empty. Paths rebase as plain shell paths.
+/// Navigation for replay: every answer is empty. Some replayed rows do carry navigation
+/// keys, three echo rows among them, but those keys arrive in the rows' own input
+/// metadata, so no row needs an answer from here. Paths rebase as plain shell paths.
 #[derive(Default)]
 pub(super) struct ReplayNavigation;
 
@@ -343,29 +344,14 @@ impl Navigation for ReplayNavigation {
     }
 }
 
-/// The interpreter source the corpus rows saw: Python's `uv run` interpreter selection,
-/// and no program proof.
+/// Interpreter source for replay: argv passes through unchanged and nothing is proven.
+/// No replayed row needs interpreter selection, which RULE-N2 owns.
 #[derive(Default)]
 pub(super) struct ReplayInterpreters;
 
 impl InterpreterSource for ReplayInterpreters {
     fn inline_interpreter_parts(&mut self, parts: &[String]) -> Vec<String> {
-        let Some(first) = parts.first() else {
-            return Vec::new();
-        };
-        if shell_command_name(first) != "uv" || parts.get(1).is_none_or(|word| word != "run") {
-            return parts.to_vec();
-        }
-        parts
-            .iter()
-            .skip(2)
-            .position(|part| {
-                matches!(
-                    shell_command_name(part),
-                    "python" | "python3" | "node" | "ruby"
-                )
-            })
-            .map_or_else(Vec::new, |offset| parts[offset + 2..].to_vec())
+        parts.to_vec()
     }
     fn python_pipeline_evidence(
         &mut self,
@@ -602,11 +588,6 @@ fn pair6_entry(entry_name: &str, call: &Call) -> Outcome {
                 Value::Null
             } else {
                 json!(case_depth)
-            };
-            let arm = if new_arm.is_none() && !arm {
-                json!(false)
-            } else {
-                json!(arm)
             };
             json!([
                 tokens_json(&kept.into_iter().map(|item| item.token).collect::<Vec<_>>()),

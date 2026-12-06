@@ -4,6 +4,7 @@
 //! Classifying interpreter source belongs to code navigation's owner; its verdict enters
 //! here as typed evidence.
 
+use super::paths::rebase_shell_paths;
 use super::segments::{SegmentKind, ShellSegmentMetadata};
 
 /// Proof that a script mutates (`_PythonMutationEvidence`).
@@ -51,8 +52,17 @@ pub(crate) trait InterpreterSource {
 
 /// A proven interpreter write carrying its literal targets, rebased onto `cwd`.
 pub(crate) fn python_write_segment(
-    _mutation: Option<&PythonMutationEvidence>,
-    _cwd: Option<&str>,
+    mutation: Option<&PythonMutationEvidence>,
+    cwd: Option<&str>,
 ) -> ShellSegmentMetadata {
-    ShellSegmentMetadata::new(SegmentKind::Execute)
+    let targets = mutation
+        .and_then(|mutation| mutation.targets.as_deref())
+        .map(|targets| rebase_shell_paths(targets, cwd))
+        .unwrap_or_default();
+    let mut metadata = ShellSegmentMetadata::new(SegmentKind::Write);
+    metadata.paths = targets.clone();
+    metadata.write_paths = targets;
+    metadata.repo_mutation = true;
+    metadata.unverified_write_scope = mutation.is_some_and(|mutation| mutation.unverified);
+    metadata
 }

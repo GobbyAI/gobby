@@ -18,6 +18,7 @@ dormant_modules!(
     commands,
     compound,
     env,
+    execution,
     interpreter_segments,
     metadata,
     navigation,

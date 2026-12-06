@@ -112,6 +112,7 @@ fn node_is_dir_requires_a_directory_fact() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn local_tool_path_and_is_dir_read_the_hub_disk() -> std::io::Result<()> {
     let temp = tempfile::tempdir()?;

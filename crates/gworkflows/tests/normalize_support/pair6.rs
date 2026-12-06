@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::{Component, Path};
 
 const PREFIX: &str = "gobby.hooks.";
 
@@ -516,6 +517,41 @@ const OPERAND_MODULES: [&str; 4] = [
     "_normalization_sed",
 ];
 
+/// The corpus modules pair 6 owns. Pinned by hand, so a module that loses every route
+/// still has its rows checked against the route table.
+const PAIR6_MODULES: [&str; 15] = [
+    "_normalization_archives",
+    "_normalization_base_commands",
+    "_normalization_bindings",
+    "_normalization_compound",
+    "_normalization_env",
+    "_normalization_file_commands",
+    "_normalization_interpreter_segments",
+    "_normalization_metadata",
+    "_normalization_operands",
+    "_normalization_patch",
+    "_normalization_paths",
+    "_normalization_pipeline",
+    "_normalization_redirects",
+    "_normalization_sed",
+    "_normalization_segments",
+];
+
+/// The other `_normalization_*` corpus modules, owned by other pairs. A new corpus
+/// module is in neither list and fails the inventory until someone routes it.
+const OTHER_NORMALIZATION_MODULES: [&str; 10] = [
+    "_normalization_apply_rewrite",
+    "_normalization_canonical",
+    "_normalization_git",
+    "_normalization_git_apply",
+    "_normalization_mcp",
+    "_normalization_notifications",
+    "_normalization_shell",
+    "_normalization_shell_stdin",
+    "_normalization_tool_input",
+    "_normalization_tools",
+];
+
 fn module(name: &str) -> Option<&str> {
     name.split_once('.').map(|(module, _)| module)
 }
@@ -540,10 +576,48 @@ pub fn replayed_by_pair6(vector: &Vector) -> bool {
 }
 
 pub fn verify_pair6_inventory(corpus: &Corpus) {
-    let modules: BTreeSet<_> = PAIR6_ROUTES
+    let modules = BTreeSet::from(PAIR6_MODULES);
+    let corpus_modules: BTreeSet<_> = corpus
+        .vectors
         .iter()
-        .filter_map(|&(entry, _, _)| module(entry))
+        .filter_map(|vector| module(vector.entry.strip_prefix(PREFIX)?))
+        .filter(|module| module.starts_with("_normalization_"))
         .collect();
+    let known: BTreeSet<_> = PAIR6_MODULES
+        .into_iter()
+        .chain(OTHER_NORMALIZATION_MODULES)
+        .collect();
+    assert_eq!(
+        corpus_modules, known,
+        "corpus normalization modules changed"
+    );
+    let mut entries = BTreeSet::new();
+    for &(entry, _, _) in PAIR6_ROUTES {
+        assert!(entries.insert(entry), "{entry}: duplicate pair 6 route");
+        assert!(
+            module(entry).is_some_and(|module| modules.contains(module)),
+            "{entry}: route outside the pinned pair 6 modules"
+        );
+    }
+    let mut ids = BTreeSet::new();
+    for &(id, owner) in PAIR6_ID_ROUTES {
+        assert!(ids.insert(id), "{id}: duplicate id route");
+        let base = corpus
+            .vectors
+            .iter()
+            .find(|vector| vector.id == id)
+            .and_then(|vector| vector.entry.strip_prefix(PREFIX))
+            .and_then(|name| {
+                PAIR6_ROUTES
+                    .iter()
+                    .find_map(|&(entry, owner, _)| (entry == name).then_some(owner))
+            });
+        assert!(
+            base.is_some_and(|base| base != owner),
+            "{id}: an id route must change the owner of a routed pair 6 row"
+        );
+    }
+    let mut seen = BTreeSet::new();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut owners: BTreeMap<Pair6Route, usize> = BTreeMap::new();
     let mut overridden: BTreeMap<&str, usize> = BTreeMap::new();
@@ -564,6 +638,11 @@ pub fn verify_pair6_inventory(corpus: &Corpus) {
         assert!(
             in_pair6,
             "{}: pair 6 module entry is in neither table",
+            vector.id
+        );
+        assert!(
+            seen.insert(vector.id.as_str()),
+            "{}: duplicate pair 6 corpus id",
             vector.id
         );
         *counts.entry(name).or_insert(0) += 1;
@@ -632,7 +711,15 @@ fn checkout(vector: &Vector) -> Result<Checkout, String> {
             }
             _ => return Err(format!("unsupported setup file {name}")),
         };
-        let path = root.join(name);
+        let relative = Path::new(name);
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(format!("setup file {name} must stay under the checkout"));
+        }
+        let path = root.join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
@@ -649,12 +736,29 @@ fn checkout(vector: &Vector) -> Result<Checkout, String> {
 }
 
 /// Replace `{repo}` in every string, keys included.
+/// Absolute directories that rows with a checkout name outside it. Each is rebased under
+/// the temporary root, in input and expectation alike, so no replay probes the host disk.
+const HOST_DIRECTORIES: [&str; 1] = ["/worktree"];
+
+fn rebase_host(text: &str, root: &str) -> String {
+    for directory in HOST_DIRECTORIES {
+        if text == directory
+            || text
+                .strip_prefix(directory)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return format!("{root}{text}");
+        }
+    }
+    text.replace("{repo}", root)
+}
+
 fn substitute(value: &Value, root: Option<&str>) -> Value {
     let Some(root) = root else {
         return value.clone();
     };
     match value {
-        Value::String(text) => Value::String(text.replace("{repo}", root)),
+        Value::String(text) => Value::String(rebase_host(text, root)),
         Value::Array(items) => Value::Array(
             items
                 .iter()

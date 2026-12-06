@@ -88,6 +88,14 @@ impl LocalCheckout {
         self.prefix_reads.read_with(timeout, read)
     }
 
+    pub(super) fn resolve_tool_path(&self, path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+        probes::resolve_tool_path(path, cwd)
+    }
+
+    pub(super) fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
     pub(super) fn checkout_root(&self, path: &Path) -> Option<PathBuf> {
         probes::checkout_root(path)
     }

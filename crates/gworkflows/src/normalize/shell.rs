@@ -118,7 +118,7 @@ fn output_operator(word: &str) -> bool {
     )
 }
 
-fn control_word(word: &str) -> bool {
+pub(super) fn control_word(word: &str) -> bool {
     matches!(word, "&&" | "||" | ";" | "|" | "&" | "\n")
         || input_operator(word)
         || output_operator(word)
@@ -153,21 +153,36 @@ pub(super) fn has_shell_input_redirection(tokens: &[ShellToken]) -> bool {
 }
 
 pub(super) fn strip_redirections(tokens: &[ShellToken], output: bool) -> Vec<ShellToken> {
+    kept_after_redirections(tokens, output)
+        .into_iter()
+        .map(|index| tokens[index].clone())
+        .collect()
+}
+
+/// Indices of the tokens `strip_redirections` keeps, for callers that need token identity.
+pub(super) fn kept_after_redirections(tokens: &[ShellToken], output: bool) -> Vec<usize> {
     let is_redirect = if output {
         is_shell_output_redirection_token
     } else {
         is_shell_input_redirection_token
     };
     let mut kept = Vec::new();
-    let mut tokens = tokens.iter().peekable();
-    while let Some(token) = tokens.next() {
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        index += 1;
         if output && is_fd_duplication_token(token) {
             continue;
         }
         if is_redirect(token) {
-            tokens.next_if(|next| !is_unquoted_shell_control_token(next));
+            if tokens
+                .get(index)
+                .is_some_and(|next| !is_unquoted_shell_control_token(next))
+            {
+                index += 1;
+            }
         } else {
-            kept.push(token.clone());
+            kept.push(index - 1);
         }
     }
     kept
