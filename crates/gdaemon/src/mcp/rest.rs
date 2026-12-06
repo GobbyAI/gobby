@@ -41,6 +41,7 @@ use super::compare;
 use super::compat_client::{
     CallReq, CompatClient, CompatError, ContextReply, ContextReq, REQUEST_MAX_BYTES,
 };
+use super::confined_lists;
 use super::dispatch::{CallContext, CanonicalCall};
 use super::intercept::NativeTools;
 use super::preflight::{self, Served};
@@ -181,6 +182,11 @@ enum Outcome {
 /// every other route only by `POST`. Every request relays whole when the native runtime
 /// cannot serve it.
 pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
+    // A confined caller reaches only the lists (the surface's browser scope), and no
+    // Python serves it, so its list is answered natively and never relayed.
+    if request.method() == Method::GET && confined_lists::is_confined(&request) {
+        return confined_lists::serve(state, request).await;
+    }
     let runtime = state.context.extension::<NativeRuntime>();
     let Some(ready) = runtime.as_deref().and_then(Ready::of) else {
         return proxy::forward(state, request).await;

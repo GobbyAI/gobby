@@ -4,12 +4,14 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, RETRY_AFTER};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use gobby_core::admission::{Admission, AgentClaims, Caller as Admitted, Refusal};
 use gobby_core::{break_glass, session_credential};
 use gobby_daemon::admin_lifecycle::admission::{Caller, admit, session_cookie};
 use gobby_daemon::admin_lifecycle::bodies::{LOGIN_GUIDANCE, MANAGED_ACTIVATION_REFUSED};
 use gobby_daemon::admin_lifecycle::ports::{AdminLifecyclePorts, ManagedVerdict, SignedHeaders};
 use gobby_daemon::admin_lifecycle::{LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::admission::cookie::bearer_token;
 use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use serde_json::{Value, json};
@@ -19,8 +21,10 @@ mod admission_fixes;
 mod admitted_identity;
 mod blockers;
 mod marker_oracle;
+mod redaction;
 mod restart;
 pub(crate) mod seat;
+mod shared_principal;
 mod shutdown;
 mod signed_ingress;
 mod start_proof;
@@ -64,6 +68,8 @@ impl Case {
         }
     }
 
+    /// The claim's answer for `request` from `from`, under the verdict shared admission
+    /// reaches for it in Python's legacy precedence.
     async fn admit(
         &self,
         request: Request<Body>,
@@ -71,8 +77,64 @@ impl Case {
     ) -> Result<Caller, Response<Body>> {
         let mut request = request;
         self.state.auth.authenticate(&mut request).await.unwrap();
-        let (parts, body) = request.into_parts();
-        admit(&self.state, &self.ports, &parts, from, body).await
+        let verdict = self.legacy_verdict(request.headers(), from);
+        self.claim(request, verdict).await
+    }
+
+    /// [`Case::admit`] with `verdict` as the shared admission's decision for the request.
+    async fn admit_with(
+        &self,
+        request: Request<Body>,
+        verdict: Admission,
+    ) -> Result<Caller, Response<Body>> {
+        let mut request = request;
+        self.state.auth.authenticate(&mut request).await.unwrap();
+        self.claim(request, verdict).await
+    }
+
+    async fn claim(
+        &self,
+        request: Request<Body>,
+        verdict: Admission,
+    ) -> Result<Caller, Response<Body>> {
+        let (mut parts, body) = request.into_parts();
+        parts.extensions.insert(verdict);
+        admit(&self.state, &self.ports, &parts, body).await
+    }
+
+    /// A stand-in for shared admission's verdict: a stamped API key, then a loopback
+    /// break-glass header matching this home's credential, then an agent bearer in the first
+    /// `Authorization` value, then a session cookie. Any other request is unauthenticated.
+    fn legacy_verdict(&self, headers: &HeaderMap, from: SocketAddr) -> Admission {
+        if headers.contains_key("x-gobby-key-id") {
+            return Admission::Admitted(Admitted::ApiKey {
+                user_id: "user-1".into(),
+                machine_id: "machine-1".into(),
+                key_id: "key-1".into(),
+            });
+        }
+        let break_glass = from.ip().is_loopback()
+            && headers
+                .get(break_glass::HEADER)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|credential| {
+                    break_glass::matches(&break_glass::path(self.home.path()), credential)
+                });
+        if break_glass {
+            return Admission::Admitted(Admitted::BreakGlass);
+        }
+        if bearer_token(headers)
+            .flatten()
+            .is_some_and(|token| token.starts_with("gobby-agent-v1."))
+        {
+            return Admission::Admitted(Admitted::Agent(agent_claims()));
+        }
+        if session_cookie(headers).is_some() {
+            return Admission::Admitted(Admitted::Browser {
+                user_id: "user-1".into(),
+            });
+        }
+        Admission::Unauthenticated
     }
 
     async fn refuse(&self, builder: axum::http::request::Builder, status: StatusCode) -> Value {
@@ -104,6 +166,20 @@ impl Case {
     fn assert_no_port_call(&self) {
         assert!(self.script.managed_requests.lock().unwrap().is_empty());
         assert!(self.script.cookies.lock().unwrap().is_empty());
+    }
+}
+
+/// The synthetic claims of a live agent run.
+fn agent_claims() -> AgentClaims {
+    AgentClaims {
+        kind: "agent_run".into(),
+        session_id: "sess-1".into(),
+        project_id: "proj-a".into(),
+        machine_id: "machine-1".into(),
+        agent_run_id: Some("run-1".into()),
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
     }
 }
 
@@ -692,4 +768,90 @@ print(json.dumps([client.get("/?" + query).json() is True for query in sys.argv[
             );
         }
     }
+}
+
+#[tokio::test]
+async fn admitted_break_glass_is_honoured_without_reading_the_credential_file() {
+    let case = Case::new(Script::default());
+    assert!(!break_glass::path(case.home.path()).exists());
+    let request = request(RESTART_PATH)
+        .header(break_glass::HEADER, "anything")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        case.admit_with(request, Admission::Admitted(Admitted::BreakGlass))
+            .await
+            .ok(),
+        Some(Caller::BreakGlass("anything".into()))
+    );
+    case.assert_no_port_call();
+}
+
+#[tokio::test]
+async fn a_valid_break_glass_header_under_a_browser_verdict_stays_the_cookie() {
+    let case = Case::new(Script::default());
+    let credential = read_break_glass(case.home.path());
+    let request = request(RESTART_PATH)
+        .header(break_glass::HEADER, credential)
+        .header(COOKIE, "gobby_session=test-token")
+        .body(Body::empty())
+        .unwrap();
+    let verdict = Admission::Admitted(Admitted::Browser {
+        user_id: "user-1".into(),
+    });
+    assert_eq!(
+        case.admit_with(request, verdict).await.ok(),
+        Some(Caller::Cookie("test-token".into()))
+    );
+    assert_eq!(*case.script.cookies.lock().unwrap(), ["test-token"]);
+}
+
+/// The claim's refusal of an agent bearer on restart under `verdict`, with no port call.
+async fn bearer_under_verdict_refusal(verdict: Admission) -> Value {
+    let case = Case::new(Script::default());
+    let request = bearer(RESTART_PATH, AGENT, "Bearer")
+        .body(Body::empty())
+        .unwrap();
+    let response = case.admit_with(request, verdict).await.unwrap_err();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    case.assert_no_port_call();
+    response_json(response).await
+}
+
+#[tokio::test]
+async fn an_unauthenticated_agent_bearer_on_restart_never_reaches_managed_admission() {
+    assert_eq!(
+        bearer_under_verdict_refusal(Admission::Unauthenticated).await,
+        json!({"error":LOGIN_GUIDANCE,"code":"missing_auth"})
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_agent_bearer_on_restart_never_reaches_managed_admission() {
+    let refusal = Refusal::new(StatusCode::UNAUTHORIZED, Some("invalid_token"));
+    assert_eq!(
+        bearer_under_verdict_refusal(Admission::Rejected(refusal)).await,
+        json!({"error":LOGIN_GUIDANCE,"code":"missing_auth"})
+    );
+}
+
+#[tokio::test]
+async fn an_agent_renewal_bearer_on_restart_is_not_permitted_without_managed_admission() {
+    assert_eq!(
+        bearer_under_verdict_refusal(Admission::Admitted(Admitted::AgentRenewal(agent_claims())))
+            .await,
+        json!({"error":"Request rejected","code":"route_not_permitted"})
+    );
+}
+
+#[tokio::test]
+async fn an_internal_caller_bearer_on_restart_is_not_permitted_without_managed_admission() {
+    let verdict = Admission::Admitted(Admitted::Internal {
+        family: "x",
+        on_behalf: None,
+    });
+    assert_eq!(
+        bearer_under_verdict_refusal(verdict).await,
+        json!({"error":"Request rejected","code":"route_not_permitted"})
+    );
 }

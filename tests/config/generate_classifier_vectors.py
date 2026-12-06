@@ -1009,7 +1009,9 @@ def build_document() -> dict[str, Any]:
 
 def render(document: dict[str, Any]) -> str:
     """Serialize the document deterministically."""
-    return json.dumps(document, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+    # One space of indent keeps the fixture readable and under the 512000-byte large-file
+    # check.
+    return json.dumps(document, ensure_ascii=True, indent=1, sort_keys=True) + "\n"
 
 
 def main() -> None:

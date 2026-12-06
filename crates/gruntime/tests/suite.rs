@@ -62,15 +62,15 @@ mod managed_launch;
 #[cfg(unix)]
 mod managed_rotation;
 
-#[path = "renewal.rs"]
-#[cfg(unix)]
-mod renewal;
-
 #[path = "preview.rs"]
 mod preview;
 
 #[path = "prompts.rs"]
 mod prompts;
+
+#[path = "renewal.rs"]
+#[cfg(unix)]
+mod renewal;
 
 #[path = "secret_routes.rs"]
 mod secret_routes;
