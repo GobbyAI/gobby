@@ -41,7 +41,7 @@ const SCHEMA: Record<string, unknown> = {
         enabled: { type: "boolean" },
         tts_enabled: { type: "boolean" },
         tts_provider: { type: "string" },
-        tts_temperature: { type: "number", minimum: 0.1, maximum: 1.0 },
+        tts_clause_max_chars: { type: "integer", minimum: 80, maximum: 400 },
         whisper_model_size: { type: "string" },
         whisper_vocabulary: { type: "array", items: { type: "string" } },
         openai_compatible_audio: { type: "array", items: { type: "object" } },
@@ -70,11 +70,9 @@ function makeConfigValues(): Record<string, unknown> {
     voice: {
       enabled: true,
       tts_enabled: true,
-      tts_provider: "chatterbox",
+      tts_provider: "crane",
       tts_reference_audio: "~/.gobby/voice/reference.wav",
       tts_reference_text: null,
-      tts_temperature: 0.55,
-      tts_chatterbox_max_generation_tokens: 1000,
       tts_clause_max_chars: 180,
       tts_device: "auto",
       stt_enabled: true,
@@ -204,8 +202,14 @@ describe("ChatVoiceSection", () => {
     expect(whisper).toHaveValue("base");
     expect(within(whisper).getAllByRole("option")).toHaveLength(4);
 
-    expect(screen.getByLabelText("TTS provider")).toHaveValue("chatterbox");
-    expect(screen.getByLabelText("TTS temperature")).toHaveValue(0.55);
+    const provider = screen.getByLabelText("TTS provider");
+    expect(provider).toHaveValue("crane");
+    expect(within(provider).getAllByRole("option")).toEqual([
+      within(provider).getByRole("option", { name: "Crane" }),
+    ]);
+    expect(screen.getByLabelText("TTS max characters per clause")).toHaveValue(
+      180,
+    );
     expect(screen.getByLabelText("Whisper vocabulary item 1")).toHaveValue(
       "Gobby",
     );
