@@ -98,15 +98,15 @@ pub fn effect_templates(effect: &RuleEffect) -> Vec<&str> {
                 templates.extend(arguments.values().filter_map(Value::as_str));
             }
         }
-        EffectType::RewriteInput => {
+        EffectType::RewriteInput | EffectType::SetPermissionResponse => {
             if let Some(updates) = &effect.input_updates {
                 for value in updates.values() {
                     nested_strings(value, &mut templates);
                 }
             }
-        }
-        EffectType::SetPermissionResponse => {
-            if let Some(permissions) = &effect.updated_permissions {
+            if effect.effect_type == EffectType::SetPermissionResponse
+                && let Some(permissions) = &effect.updated_permissions
+            {
                 for value in permissions.iter().flat_map(Map::values) {
                     nested_strings(value, &mut templates);
                 }

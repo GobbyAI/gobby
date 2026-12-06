@@ -179,6 +179,24 @@ fn literal_regex_inventory_uses_jinja_ast() {
 }
 
 #[test]
+fn permission_response_inventory_includes_nested_input_updates() {
+    let body = RuleDefinitionBody::parse(&json!({
+        "event": "permission_request",
+        "effects": [{
+            "type": "set_permission_response",
+            "input_updates": {"paths": ["literal", {"target": "{{ path }}"}]},
+            "updated_permissions": [{"scope": "{{ scope }}"}],
+        }],
+    }))
+    .expect("valid synthetic permission response rule");
+
+    assert_eq!(
+        effect_templates(&body.effects[0]),
+        ["{{ path }}", "{{ scope }}"]
+    );
+}
+
+#[test]
 fn every_bundled_template_compiles() {
     let Some(db) = migrated_database() else {
         return;
