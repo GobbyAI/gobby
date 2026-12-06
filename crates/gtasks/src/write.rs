@@ -1,4 +1,5 @@
-//! Native task writes: create, update, delete and the dependency graph.
+//! Native task writes: create, update, delete, the dependency graph and task
+//! annotations.
 //!
 //! Every entry point runs inside the shared fenced transaction
 //! (`Pool::transaction`), so a write under a revoked lease refuses before any
@@ -11,6 +12,7 @@ use gobby_core::postgres_pool::{RowError, TransactionError};
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
+pub mod annotations;
 pub mod create;
 pub mod crud;
 pub mod dependencies;
@@ -22,6 +24,12 @@ pub use crate::policy::{ProtectionRefusal, protection_refusal};
 /// variant.
 #[derive(Debug)]
 pub enum WriteError {
+    /// The entry point exists but its implementation has not landed.
+    NotImplemented(&'static str),
+    /// An artifact batch would leave the row violating one of Python's artifact
+    /// rules (`TaskArtifactConstraintError`); `predicate` names the rule and the
+    /// display is Python's message.
+    ArtifactConstraint { predicate: String, message: String },
     /// A request Python refuses with `ValueError` (HTTP 400); the text is
     /// Python's message.
     Invalid(String),
@@ -52,6 +60,10 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotImplemented(entry) => {
+                write!(f, "native task write {entry} is not implemented")
+            }
+            Self::ArtifactConstraint { message, .. } => f.write_str(message),
             Self::Invalid(message) => f.write_str(message),
             // src/gobby/storage/tasks/_models.py:179-182
             Self::ParentClosed { parent_ref, .. } => write!(
