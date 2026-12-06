@@ -200,6 +200,17 @@ fn break_glass_reads_an_owner_only_regular_credential_file_on_every_request() {
 }
 
 #[test]
+fn break_glass_refuses_a_credential_file_over_the_core_four_kib_bound() {
+    let at_bound = "a".repeat(4096);
+    let over_bound = "a".repeat(4097);
+    let observed = (
+        admits(&CredentialHome::new(&at_bound), &at_bound),
+        admits(&CredentialHome::new(&over_bound), &over_bound),
+    );
+    assert_eq!(observed, (true, false));
+}
+
+#[test]
 fn every_session_selector_header_counts_even_with_an_empty_value() {
     let cases = [
         ("x-gobby-session-id", "sess-1"),

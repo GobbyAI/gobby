@@ -44,6 +44,9 @@ pub mod machine;
 pub mod markdown;
 pub mod mcp;
 pub mod mermaid;
+#[cfg(all(test, unix))]
+pub(crate) mod mid_spawn;
+pub mod presence;
 pub mod progress;
 pub mod project_metadata;
 pub mod session_credential;

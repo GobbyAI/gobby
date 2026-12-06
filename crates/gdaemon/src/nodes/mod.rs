@@ -5,6 +5,8 @@ pub mod channel;
 pub mod hooks;
 pub mod internal_api;
 pub mod machines_api;
+#[cfg(all(test, unix))]
+pub(crate) mod mid_spawn;
 pub mod registry;
 
 use channel::ChannelTiming;
