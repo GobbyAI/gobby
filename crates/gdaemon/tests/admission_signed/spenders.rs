@@ -222,6 +222,14 @@ fn failing_body(prefix: &'static [u8]) -> Body {
     ])))
 }
 
+/// `request` declaring a body of `length` bytes.
+fn declaring(mut request: Request<Body>, length: usize) -> Request<Body> {
+    request
+        .headers_mut()
+        .insert("content-length", HeaderValue::from(length));
+    request
+}
+
 fn python() -> (u16, Value) {
     (200, Value::String("python".into()))
 }
@@ -322,9 +330,23 @@ impl Capability {
         self.protected_runs_carrying(nonce, mac, Bytes::new())
     }
 
-    /// The signed protected-runs request carrying `body`.
+    /// The signed protected-runs request carrying `body`, with the `content-length` a client
+    /// sends with a body. The proxy forwards a GET body only when its length is declared.
     fn protected_runs_carrying(&self, nonce: &str, mac: &str, body: Bytes) -> Request<Body> {
-        self.protected_runs_streaming(nonce, mac, Body::from(body))
+        let length = body.len();
+        let request = self.protected_runs_streaming(nonce, mac, Body::from(body));
+        if length == 0 {
+            request
+        } else {
+            declaring(request, length)
+        }
+    }
+
+    /// The signed protected-runs request whose body yields a prefix and then fails, declaring
+    /// a `content-length` longer than the prefix, as a client that goes away mid-body.
+    fn protected_runs_failing(&self, nonce: &str, mac: &str) -> Request<Body> {
+        let request = self.protected_runs_streaming(nonce, mac, failing_body(b"partial"));
+        declaring(request, 64)
     }
 
     /// The signed protected-runs request whose body is `body`.
@@ -545,7 +567,7 @@ async fn a_failed_signed_body_read_on_a_forwarded_route_is_never_forwarded_compl
     let capability = Capability::new();
     let nonce = capability.nonce(&routed.door).await;
     let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
-    let request = capability.protected_runs_streaming(&nonce, &mac, failing_body(b"partial"));
+    let request = capability.protected_runs_failing(&nonce, &mac);
     let (status, _) = answer(&routed.door, request).await;
     assert_ne!(status, 200, "the failed body is not answered as a success");
     let completed: Vec<_> = seen
@@ -594,7 +616,7 @@ async fn a_failed_signed_body_read_on_a_compare_route_answers_400_without_python
     let capability = Capability::new();
     let nonce = capability.nonce(&routed.door).await;
     let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
-    let request = capability.protected_runs_streaming(&nonce, &mac, failing_body(b"partial"));
+    let request = capability.protected_runs_failing(&nonce, &mac);
     let (status, _) = answer(&routed.door, request).await;
     assert_eq!(status, 400);
     assert_eq!(*seen.lock().unwrap(), vec![], "Python is never called");
@@ -609,7 +631,7 @@ async fn a_failed_signed_body_read_on_the_native_spender_is_refused_with_the_non
     let capability = Capability::new();
     let nonce = capability.nonce(&door).await;
     let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
-    let request = capability.protected_runs_streaming(&nonce, &mac, failing_body(b"partial"));
+    let request = capability.protected_runs_failing(&nonce, &mac);
     assert_eq!(answer(&door, request).await, rejected());
     assert_eq!(
         *served.lock().unwrap(),
