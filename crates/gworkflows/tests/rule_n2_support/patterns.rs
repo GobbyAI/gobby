@@ -144,3 +144,103 @@ fn recorded_pattern_differences_match_locked_engines() {
     }
     assert!(measured > 0, "missing recorded engine differences");
 }
+
+fn capture_fixtures() -> Value {
+    let rows: Value = serde_json::from_str(include_str!("../fixtures/rule_n2/captures.json"))
+        .expect("valid recorded capture fixtures");
+    assert_eq!(rows["cpython_version"], "3.14.3");
+    rows
+}
+
+fn capture_case<'a>(rows: &'a Value, section: &str, id: &str) -> &'a Value {
+    rows[section]
+        .as_array()
+        .expect("recorded capture section")
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap_or_else(|| panic!("missing capture case {id}"))
+}
+
+fn assert_recorded_capture(run: Handler, row: &Value) {
+    let groups = row["group_index"]
+        .as_object()
+        .expect("recorded group index");
+    let named_spans: serde_json::Map<String, Value> = groups
+        .iter()
+        .map(|(name, index)| {
+            let index = index.as_u64().expect("recorded index");
+            let index = usize::try_from(index).expect("index fits usize");
+            (name.clone(), row["group_spans"][index].clone())
+        })
+        .collect();
+    assert_eq!(
+        run(row),
+        json!({
+            "group_count": row["group_count"],
+            "group_index": row["group_index"],
+            "group_spans": row["group_spans"],
+            "named_spans": named_spans,
+        }),
+        "{}",
+        row["id"]
+    );
+}
+
+#[test]
+fn captures_at_matches_recorded_group_metadata() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "captures", "indexed-named-optional");
+    assert_recorded_capture(captures_at, row);
+}
+
+#[test]
+fn captures_at_preserves_context_and_uses_fallback() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    for id in [
+        "anchor-keeps-subject",
+        "lookbehind-keeps-prefix",
+        "backreference",
+    ] {
+        assert_recorded_capture(captures_at, capture_case(&rows, "captures", id));
+    }
+}
+
+#[test]
+fn captures_at_rejects_offset_inside_char() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    let row = &rows["invalid_offset"];
+    assert_eq!(row["python_error"], "UnicodeDecodeError");
+    assert_eq!(captures_at(row), json!({"err": "invalid_start"}));
+}
+
+#[test]
+fn captures_at_maps_injected_backtrack_limit() {
+    let capture_injected = require_handler("patterns.captures_injected_fallback_error");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "captures", "backreference");
+    assert_eq!(capture_injected(row), json!({"err": "backtrack_limit"}));
+}
+
+#[test]
+fn captures_iteration_matches_python_for_ordinary_patterns() {
+    let iterate = require_handler("patterns.captures_iterate");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "iterations", "captures-finditer");
+    assert_eq!(iterate(row)["spans"], row["python_spans"]);
+}
+
+#[test]
+fn captures_zero_width_progression_has_a_recorded_difference() {
+    let iterate = require_handler("patterns.captures_iterate");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "iterations", "captures-zero-width-empty-alternative");
+    assert_ne!(row["python_spans"], row["rust_spans"]);
+    assert_ne!(row["python_substitution"], row["rust_substitution"]);
+    assert_eq!(
+        iterate(row),
+        json!({"spans": row["rust_spans"], "substitution": row["rust_substitution"]})
+    );
+}
