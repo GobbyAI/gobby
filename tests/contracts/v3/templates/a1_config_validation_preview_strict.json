@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_validation_preview_strict",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/config/validation-detection/preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/validation-detection/preview",
+    "query": {},
+    "headers": {},
+    "body": {
+      "command": "echo synthetic",
+      "config": {
+        "enabled": "false"
+      }
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}
