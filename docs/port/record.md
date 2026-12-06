@@ -336,7 +336,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 ### D33: Bundled rule YAML has 76 lookaround or backreference matches in at least 10 files, and Rust's regex crate rejects them.
 
-**Default:** P0-DECISIONS audits each pattern. RULE-1A rewrites each into a linear-time form that both Python re and Rust regex accept, with a rule-17 PATCH bump per file, proven by the decision corpus on both engines. The rewrites and their pattern-compile test form RULE-1A's prepared commit, which the first checkpoint cut whose review packet is written after RULE-1A closes lists by SHA and lands in its step 6, at the latest CP-WAVE3-CUT (D39); the live daemon loads each rewritten file at that cut's promotion restart, so every rewrite is proven on Python's engine before it lands. Ruling 45 makes fancy-regex the permanent fallback for patterns the regex crate refuses. Refuse patterns that neither engine accepts and record any difference from Python. Each rewrite is a template edit that A17-TEMPLATES allows only because it preserves behavior on Python's engine; if Josh reads ruling 15 as no edits at all, A17-TEMPLATES' if_wrong applies. The audit and rewrite also cover the rule files this repository keeps outside the bundled tree (D77), which sync to the same rows on every restart (.gobby/workflows/rules/quiet-hours.yaml:23 has a lookbehind in the operator's block rule; src/gobby/runner_init/storage.py:82). The native engine compiles every stored row, so a row whose pattern both engines reject is skipped and counted as a parse failure, which fails open for a block rule: CP-WAVE4-REVIEW's packet lists every enabled stored row with such a pattern, read only from the live hub, and CP-WAVE4-CUT proceeds only with that list empty or each entry ruled on by Josh.
+**Default:** P0-DECISIONS audits each pattern. RULE-1A rewrites each into a linear-time form that both Python re and Rust regex accept, with a rule-17 PATCH bump per file, proven by the decision corpus on both engines. The rewrites and their pattern-compile test form RULE-1A's prepared commit, which the first checkpoint cut whose review packet is written after RULE-1A closes lists by SHA and lands in its step 6, at the latest CP-WAVE3-CUT (D39); the live daemon loads each rewritten file at that cut's promotion restart, so every rewrite is proven on Python's engine before it lands. Ruling 45 makes fancy-regex the permanent fallback for patterns the regex crate refuses. Refuse patterns that neither engine accepts and record any difference from Python. Each rewrite is a template edit that A17-TEMPLATES allows only because it preserves behavior on Python's engine; if Josh reads ruling 15 as no edits at all, A17-TEMPLATES' if_wrong applies. The audit and rewrite also cover the rule files this repository keeps outside the bundled tree (D77), which sync to the same rows on every restart (.gobby/workflows/rules/quiet-hours.yaml:23 has a lookbehind in the operator's block rule; src/gobby/runner_init/storage.py:82). The native engine compiles every stored row. A row with a pattern both Rust regex engines reject or a user-written pattern that carries the verbose flag is skipped and counted as a parse failure, with a clear reason, which fails open for that block rule while other rows continue. CP-WAVE4-REVIEW's packet lists every enabled stored row with either refusal, read only from the live hub, and CP-WAVE4-CUT proceeds only with that list empty or each entry ruled on by Josh.
 
 **Rationale:** The regex crate stays first. The fallback preserves supported lookarounds and backreferences, and RULE-1A is the first Rust code that compiles every bundled pattern.
 
@@ -4280,10 +4280,23 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 <!-- gport:end debt:RULE-1A -->
 
+### HOOK-ENV: HOOK-ENV: hook envelope and event normalization
+
+- kind: `engine`
+- depends on: `P0-DECISIONS`, `R3`
+- python edits: None.
+
+#### Owned rows
+
+#### Debt not to port
+
+<!-- gport:kept debt:HOOK-ENV -->
+<!-- gport:end debt:HOOK-ENV -->
+
 ### RULE-N1: RULE-N1: the checkout-read seam and command normalization (parsing, segments, operands)
 
 - kind: `engine`
-- depends on: `RULE-1A`
+- depends on: `RULE-1A`, `HOOK-ENV`
 - python edits: None.
 
 #### Owned rows
@@ -4322,7 +4335,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 ### RULE-1B: RULE-1B: the rule evaluation engine
 
 - kind: `engine`
-- depends on: `RULE-1H`, `B0-CLOSE`
+- depends on: `RULE-1H`, `B0-CLOSE`, `RULE-1A`, `RULE-N2`, `A1-SECRETS`, `TPL`
 - python edits: None.
 
 #### Owned rows
@@ -4378,19 +4391,6 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 <!-- gport:kept debt:RULE-2 -->
 <!-- gport:end debt:RULE-2 -->
 
-### HOOK-ENV: HOOK-ENV: hook envelope and event normalization
-
-- kind: `engine`
-- depends on: `P0-DECISIONS`, `R3`
-- python edits: None.
-
-#### Owned rows
-
-#### Debt not to port
-
-<!-- gport:kept debt:HOOK-ENV -->
-<!-- gport:end debt:HOOK-ENV -->
-
 ### HOOK-ADAPT-1: HOOK-ADAPT-1: Claude Code and Codex hook adapters
 
 - kind: `engine`
@@ -4407,7 +4407,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 ### HOOK-ADAPT-2: HOOK-ADAPT-2: Droid, Grok and AGY hook adapters and rtk
 
 - kind: `engine`
-- depends on: `HOOK-ENV`, `RULE-N2`, `SES-3A`
+- depends on: `HOOK-ENV`, `RULE-N2`, `SES-3A`, `HOOK-ADAPT-1`
 - python edits: None.
 
 #### Owned rows
@@ -7004,6 +7004,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### GW-2
 
 <!-- gport:kept found:GW-2 -->
+- S7 follow-up owned by the gateway seam: add the boolean `terminal_control` beside `read_only` in the frozen Rust `ToolDefinition` metadata (`crates/gcore/src/mcp.rs`) and Python `InternalTool` (`src/gobby/mcp_proxy/tools/internal.py`). Mark the two terminal control registrations. HOOK-1 and HOOK-3 build the pass's `ToolClassPolicy` from the registration field. RULE-1B consumes the typed policy.
 - `crates/gdaemon/src/family_start.rs` installs the native MCP runtime during family context construction, after the initial configuration read and before the family start hooks.
 - `crates/gdaemon/src/lifecycle/worker_exchange.rs` (R4's file) gains the read-only accessor `ExchangeClient::is_open`, so the preflight's effect fence admits a decision only while its exchange is published, open and of the stamped generation. This departs from GW-2 plan.md:738 ("GW-2 adds nothing to R4's lifecycle/worker_exchange.rs"), by coordinator grant 03c3b9da.
 - How to read the lines below. Where a line names a test, the test proves the statement. "Source reading" marks a statement that no test asserts. The production backend table holds no Native and no Compare entry and the production mount is Proxy, so everything below about Native and Compare tools is dormant until a chunk contributes tools and CP-MCP-CUT changes the mount. Chunk plan references (plan sections, rulings and lane names) are to the chunk's agents workspace, which is not in this repository.
@@ -7490,6 +7491,24 @@ Native errors keep the top-level `detail` key. The web create and update handler
 - The frozen `crates/gdaemon/src/front_door/registry.rs` imports `RULES` and adds it to the alphabetical `FAMILIES` list so the front door can discover the dormant `/api/rules` family. Default routing stays Proxy. The native router is empty and claims no requests. `rules_registration` covers Proxy, Native and Compare routing.
 <!-- gport:end found:RULE-1A -->
 
+### HOOK-ENV
+
+<!-- gport:kept found:HOOK-ENV -->
+- The native capability profile omits `PreModelRequest` and `PostModelRequest`, the Codex hooks retired by ruling 44. The four `codex-in-*ModelRequest` and `codex-out-*ModelRequest` adapter rows and the `codex-pre-model-request` and `codex-post-model-request` pipeline rows remain historical Python recordings. The native capability test projects the same two removals from its recorded Python profile. The offline envelope still accepts a nonempty hook type string.
+- To Fix in Rust, hook markers and diagnostics use the admitted `X-Gobby-Envelope-Id` alone. On keyed requests, Python assigns the admitted delivery ID directly to the inner `source_event_id` (`src/gobby/servers/routes/mcp/hooks.py:387–390`). The Rust projection makes the same assignment. On unkeyed requests, the Rust projection removes any inner `source_event_id`. A nested value no longer supplies an envelope ID to the abandoned-worker diagnostic (`src/gobby/hooks/adapter_execution.py:237,447`) or the ambiguous managed-terminal hook log (`src/gobby/hooks/hook_manager.py:471`). Grok pending-context delivery records and terminal marker lookups use the admitted key and skip keyed operations when it is absent (`src/gobby/hooks/grok_pending_context.py:90–92,180,296,425,541–542`). HOOK-ADAPT-2 re-pins the consumers when it adopts the projection.
+- The Rust context-limit resolver falls through to the next valid value when called directly with a provider or global override below the paging floor. The Python config rejects these values before its resolver runs (`src/gobby/config/hooks.py:12–23,61–80`, `src/gobby/hooks/context_limits.py:34–42`). A1-CONFIG owns that load-time refusal and calls the shared Rust minimum.
+- Fail-closed difference (D18), approved by the coordinator: Rust refuses a hook envelope whose `hook_type` is not a nonempty string. Python's route checks only truthiness (`src/gobby/servers/routes/mcp/hooks.py:377–378`), so `hook_type: 5` or an object reaches adapter dispatch there. The fixture keeps Python's outcome on known-bad rows and asserts the native `missing_hook_type` refusal.
+- Fail-closed difference (D18), approved by the coordinator: Rust bounds `estimated_tokens` and `index` to signed 64-bit integers (`src/gobby/hooks/hook_types/session.py:94,144`). Pydantic accepts any Python int, so a payload carrying `9223372036854775808` validates in Python and is refused in Rust. Underscore digit strings match pydantic.
+- Fail-closed difference (D18): the enqueue-time parser refuses malformed text that CPython's C `datetime.fromisoformat` tolerates, and falls back to the receive time as Python does for any refusal (`src/gobby/adapters/base.py:161–176`). The tolerated forms are one stray character between the time and its offset (`01:02:03 +05:00`, `01:02:03\tZ`, a bare `.` or a NUL), fraction digits with no decimal mark in basic format (`010203123`), and non-digits after more than six fraction digits before an offset. Valid ISO input matches Python, including the `T24:00` next-day rollover.
+- Fail-closed difference (D18), accepted by the coordinator: `EpochScope::admit` refuses a keyed hook with `hook_machine_mismatch` when the hub's own machine ID is missing or unreadable. Python compares a keyed envelope with the key's machine only and never reads the hub's ID on that path (`src/gobby/servers/routes/mcp/hooks.py:155–165`), and it creates a missing `machine_id` file instead of refusing (`src/gobby/utils/machine_id.py:30–61`).
+- Fail-closed difference (D18), accepted by the coordinator: `EpochScope::admit` refuses an admitted remote machine whose ID is not a UUID, because the ID names that machine's epoch file. Python admits any matching string (`src/gobby/servers/routes/mcp/hooks.py:164–165`). The hub's own ID matches as an exact string and needs no UUID form.
+- STOP replay epochs are scoped by machine in the shared hook ledger. Python keeps one epoch file for the whole hub, so a SessionStart on any machine drops every machine's earlier STOP blocks (`src/gobby/hooks/envelope_dedupe.py:354–391`). The hub's own machine keeps `.stop_replay_epoch`. Each other machine uses `.stop_replay_epoch.<uuid>`, and neither scope reads the other's file.
+- The hub's boot sweep (`release_previous_process_for_hub`) applies at startup the rule Python applies lazily in `clear_stale_envelope_processing_marker` (`src/gobby/hooks/envelope_dedupe.py:136–160`). It keeps a live owner's claim and an unexpired lease, and skips an unreadable marker. The node sweep keeps its earlier rule.
+- Inherited codec difference for marker files written by hand: the ledger lowercases hook and decision tokens where Python casefolds them, and it reads RFC 3339 timestamps plus the form without an offset. Python's `datetime.fromisoformat` also accepts other ISO forms, such as a time without seconds. Markers written by either implementation use neither.
+- Portability: the ledger came from the Unix-only node module. Its Windows leg takes a blocking `LockFileEx` on the byte Python's `msvcrt.locking` locks, and reads process creation times with `GetProcessTimes`. No Windows host has run it.
+- Fixed node bug, and a plan deviation the coordinator ruled: the node advanced its STOP epoch for `session_start` and `SessionStart` but not for `session-start`, the name Claude sends (`src/gobby/adapters/claude_contract.py:45`), so a STOP block from before a Claude session start could replay inside the 120-second grace. The plan keeps node caller files byte-identical. One line of `crates/gdaemon/src/nodes/hooks/ingress.rs` now calls the ledger's `is_session_start`, which the hub uses too. `crates/gdaemon/tests/node_hooks.rs::ingress_session_start_bumps_epoch` covers all three names.
+<!-- gport:end found:HOOK-ENV -->
+
 ### RULE-N1
 
 <!-- gport:kept found:RULE-N1 -->
@@ -7514,24 +7533,6 @@ Native errors keep the top-level `detail` key. The web create and update handler
 
 <!-- gport:kept found:RULE-2 -->
 <!-- gport:end found:RULE-2 -->
-
-### HOOK-ENV
-
-<!-- gport:kept found:HOOK-ENV -->
-- The native capability profile omits `PreModelRequest` and `PostModelRequest`, the Codex hooks retired by ruling 44. The four `codex-in-*ModelRequest` and `codex-out-*ModelRequest` adapter rows and the `codex-pre-model-request` and `codex-post-model-request` pipeline rows remain historical Python recordings. The native capability test projects the same two removals from its recorded Python profile. The offline envelope still accepts a nonempty hook type string.
-- To Fix in Rust, hook markers and diagnostics use the admitted `X-Gobby-Envelope-Id` alone. On keyed requests, Python assigns the admitted delivery ID directly to the inner `source_event_id` (`src/gobby/servers/routes/mcp/hooks.py:387–390`). The Rust projection makes the same assignment. On unkeyed requests, the Rust projection removes any inner `source_event_id`. A nested value no longer supplies an envelope ID to the abandoned-worker diagnostic (`src/gobby/hooks/adapter_execution.py:237,447`) or the ambiguous managed-terminal hook log (`src/gobby/hooks/hook_manager.py:471`). Grok pending-context delivery records and terminal marker lookups use the admitted key and skip keyed operations when it is absent (`src/gobby/hooks/grok_pending_context.py:90–92,180,296,425,541–542`). HOOK-ADAPT-2 re-pins the consumers when it adopts the projection.
-- The Rust context-limit resolver falls through to the next valid value when called directly with a provider or global override below the paging floor. The Python config rejects these values before its resolver runs (`src/gobby/config/hooks.py:12–23,61–80`, `src/gobby/hooks/context_limits.py:34–42`). A1-CONFIG owns that load-time refusal and calls the shared Rust minimum.
-- Fail-closed difference (D18), approved by the coordinator: Rust refuses a hook envelope whose `hook_type` is not a nonempty string. Python's route checks only truthiness (`src/gobby/servers/routes/mcp/hooks.py:377–378`), so `hook_type: 5` or an object reaches adapter dispatch there. The fixture keeps Python's outcome on known-bad rows and asserts the native `missing_hook_type` refusal.
-- Fail-closed difference (D18), approved by the coordinator: Rust bounds `estimated_tokens` and `index` to signed 64-bit integers (`src/gobby/hooks/hook_types/session.py:94,144`). Pydantic accepts any Python int, so a payload carrying `9223372036854775808` validates in Python and is refused in Rust. Underscore digit strings match pydantic.
-- Fail-closed difference (D18): the enqueue-time parser refuses malformed text that CPython's C `datetime.fromisoformat` tolerates, and falls back to the receive time as Python does for any refusal (`src/gobby/adapters/base.py:161–176`). The tolerated forms are one stray character between the time and its offset (`01:02:03 +05:00`, `01:02:03\tZ`, a bare `.` or a NUL), fraction digits with no decimal mark in basic format (`010203123`), and non-digits after more than six fraction digits before an offset. Valid ISO input matches Python, including the `T24:00` next-day rollover.
-- Fail-closed difference (D18), accepted by the coordinator: `EpochScope::admit` refuses a keyed hook with `hook_machine_mismatch` when the hub's own machine ID is missing or unreadable. Python compares a keyed envelope with the key's machine only and never reads the hub's ID on that path (`src/gobby/servers/routes/mcp/hooks.py:155–165`), and it creates a missing `machine_id` file instead of refusing (`src/gobby/utils/machine_id.py:30–61`).
-- Fail-closed difference (D18), accepted by the coordinator: `EpochScope::admit` refuses an admitted remote machine whose ID is not a UUID, because the ID names that machine's epoch file. Python admits any matching string (`src/gobby/servers/routes/mcp/hooks.py:164–165`). The hub's own ID matches as an exact string and needs no UUID form.
-- STOP replay epochs are scoped by machine in the shared hook ledger. Python keeps one epoch file for the whole hub, so a SessionStart on any machine drops every machine's earlier STOP blocks (`src/gobby/hooks/envelope_dedupe.py:354–391`). The hub's own machine keeps `.stop_replay_epoch`. Each other machine uses `.stop_replay_epoch.<uuid>`, and neither scope reads the other's file.
-- The hub's boot sweep (`release_previous_process_for_hub`) applies at startup the rule Python applies lazily in `clear_stale_envelope_processing_marker` (`src/gobby/hooks/envelope_dedupe.py:136–160`). It keeps a live owner's claim and an unexpired lease, and skips an unreadable marker. The node sweep keeps its earlier rule.
-- Inherited codec difference for marker files written by hand: the ledger lowercases hook and decision tokens where Python casefolds them, and it reads RFC 3339 timestamps plus the form without an offset. Python's `datetime.fromisoformat` also accepts other ISO forms, such as a time without seconds. Markers written by either implementation use neither.
-- Portability: the ledger came from the Unix-only node module. Its Windows leg takes a blocking `LockFileEx` on the byte Python's `msvcrt.locking` locks, and reads process creation times with `GetProcessTimes`. No Windows host has run it.
-- Fixed node bug, and a plan deviation the coordinator ruled: the node advanced its STOP epoch for `session_start` and `SessionStart` but not for `session-start`, the name Claude sends (`src/gobby/adapters/claude_contract.py:45`), so a STOP block from before a Claude session start could replay inside the 120-second grace. The plan keeps node caller files byte-identical. One line of `crates/gdaemon/src/nodes/hooks/ingress.rs` now calls the ledger's `is_session_start`, which the hub uses too. `crates/gdaemon/tests/node_hooks.rs::ingress_session_start_bumps_epoch` covers all three names.
-<!-- gport:end found:HOOK-ENV -->
 
 ### HOOK-ADAPT-1
 
