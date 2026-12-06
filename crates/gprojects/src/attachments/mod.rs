@@ -6,6 +6,7 @@
 pub(crate) mod content;
 mod delete;
 mod form;
+pub mod namespace;
 mod repository;
 mod upload;
 
