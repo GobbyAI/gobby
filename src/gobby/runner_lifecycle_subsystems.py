@@ -36,6 +36,7 @@ from gobby.utils.machine_id import require_machine_id
 
 if TYPE_CHECKING:
     from gobby.runner import GobbyRunner
+    from gobby.servers.websocket.native_publish import NativePublisher
 
 logger = logging.getLogger("gobby.runner_lifecycle")
 
@@ -518,9 +519,11 @@ async def _wake_interrupted_pipeline_subscribers(
 
 
 def _record_websocket_startup_result(
-    task: asyncio.Future[None], tracker: StartupTracker | None
+    task: asyncio.Future[None], runner: GobbyRunner, tracker: StartupTracker | None
 ) -> None:
     """Report background WebSocket startup failures as soon as they happen."""
+    from gobby.runner_init.services import mark_service_degraded
+
     if task.cancelled():
         return
 
@@ -528,12 +531,30 @@ def _record_websocket_startup_result(
     if error is None:
         return
 
+    # /api/health lists the failed bind in degraded_services, the gdaemon form included,
+    # until a scheduled native rebind binds a generation.
+    mark_service_degraded(runner, "websocket_server")
+    server = runner.websocket_server
+    publisher = server.native_publisher if server is not None else None
+    rebind = publisher.rebind_task if publisher is not None else None
+    if publisher is not None and rebind is not None:
+        rebind.add_done_callback(lambda done: _clear_websocket_degraded(done, runner, publisher))
     logger.error(
         "WebSocket server startup failed",
         exc_info=(type(error), error, error.__traceback__),
     )
     if tracker:
         tracker.error("WebSocket server", str(error))
+
+
+def _clear_websocket_degraded(
+    rebind: asyncio.Future[None], runner: GobbyRunner, publisher: NativePublisher
+) -> None:
+    """Clear the failed-bind mark once the rebind loop has bound a generation."""
+    # The loop also returns when the publisher stops, which leaves no generation bound.
+    if rebind.cancelled() or publisher.generation is None:
+        return
+    runner.degraded_services.discard("websocket_server")
 
 
 async def _resume_dead_handoff_dispatches(runner: GobbyRunner) -> None:
@@ -601,7 +622,7 @@ def _start_websocket_server(runner: GobbyRunner, tracker: StartupTracker | None)
             runner.websocket_server.start(), name="websocket-server"
         )
         runner._websocket_task.add_done_callback(
-            lambda task: _record_websocket_startup_result(task, tracker)
+            lambda task: _record_websocket_startup_result(task, runner, tracker)
         )
         if tracker:
             tracker.schedule("WebSocket server")

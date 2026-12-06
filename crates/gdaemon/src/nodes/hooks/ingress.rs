@@ -186,7 +186,7 @@ async fn forward(
             ledger
                 .finalize(envelope_id, &token, response_json, hook)
                 .await?;
-            if matches!(hook, Some("session_start" | "SessionStart")) {
+            if hook.is_some_and(super::ledger::is_session_start) {
                 ledger.bump_stop_epoch(None).await?;
             }
         } else if parts.status == StatusCode::CONFLICT
