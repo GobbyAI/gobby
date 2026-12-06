@@ -17,7 +17,7 @@ use gobby_core::vite_process::{
 use tokio::sync::watch;
 
 use super::config::{EffectiveUiMode, UiSettings, effective_ui_host};
-use super::web_dir::WebDirSearch;
+use super::web_dir::{WebDirSearch, package_from_env};
 use super::{Surroundings, string_env};
 
 pub(super) struct ViteLifecycle {
@@ -242,11 +242,12 @@ async fn run(
 ) {
     let Ok((surroundings, settings, web_dir, previous_web_dir)) =
         tokio::task::spawn_blocking(move || {
+            let package = package_from_env(&surroundings.environment);
             let search = WebDirSearch {
                 configured: settings.web_dir.as_deref(),
                 source_required: true,
                 cwd: surroundings.cwd.as_deref(),
-                package: None, // An installed wheel has built assets only.
+                package: package.as_deref(),
                 environment: &surroundings.environment,
             };
             let web_dir = search.find();

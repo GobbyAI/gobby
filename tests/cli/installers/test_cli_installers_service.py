@@ -251,9 +251,11 @@ class TestServiceUnitHasLaunchEnv:
             "Environment=GOBBY_SERVICE_NONCE=/tmp/gobby.pid.service-nonce\n"
             'Environment="GOBBY_BACKEND_COMMAND=[]"\n'
         )
+        package = 'Environment="GOBBY_PACKAGE_WEB_DIR=/opt/gobby ui/web"\n'
         quoted = (
             'Environment="GOBBY_SERVICE_LAUNCH=1" '
-            '"GOBBY_SERVICE_NONCE=/tmp/gobby.pid.service-nonce" "GOBBY_BACKEND_COMMAND=[]"\n'
+            '"GOBBY_SERVICE_NONCE=/tmp/gobby.pid.service-nonce" "GOBBY_BACKEND_COMMAND=[]" '
+            '"GOBBY_PACKAGE_WEB_DIR=/opt/gobby ui/web"\n'
         )
         comment_only = (
             "# Environment=GOBBY_SERVICE_LAUNCH=1\n# Environment=GOBBY_SERVICE_NONCE=/x\n"
@@ -261,10 +263,11 @@ class TestServiceUnitHasLaunchEnv:
         description = "Description=GOBBY_SERVICE_LAUNCH and GOBBY_SERVICE_NONCE helper\n"
         plist = (
             "<plist><key>GOBBY_SERVICE_LAUNCH</key><key>GOBBY_SERVICE_NONCE</key>"
-            "<key>GOBBY_BACKEND_COMMAND</key></plist>"
+            "<key>GOBBY_BACKEND_COMMAND</key><key>GOBBY_PACKAGE_WEB_DIR</key></plist>"
         )
 
-        assert service_unit_has_launch_env(assigned)
+        assert not service_unit_has_launch_env(assigned)
+        assert service_unit_has_launch_env(assigned + package)
         assert service_unit_has_launch_env(quoted)
         assert service_unit_has_launch_env(plist)
         assert not service_unit_has_launch_env(comment_only)

@@ -4,6 +4,12 @@ use std::path::{Path, PathBuf};
 
 use gobby_core::vite_process::Environment;
 
+pub(super) fn package_from_env(environment: &Environment) -> Option<PathBuf> {
+    super::string_env(environment, "GOBBY_PACKAGE_WEB_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 /// Where a search looks, and what counts as found.
 #[derive(Clone, Copy, Debug)]
 pub struct WebDirSearch<'a> {

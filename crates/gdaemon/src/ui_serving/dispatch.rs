@@ -9,7 +9,7 @@ use crate::front_door::{request_path, ws};
 use crate::startup::StartForm;
 
 use super::config::{EffectiveUiMode, UiMode, UiSettings};
-use super::web_dir::WebDirSearch;
+use super::web_dir::{WebDirSearch, package_from_env};
 use super::{Surroundings, dev_proxy, hmr, static_files};
 
 const ASSETS: &str = "/assets/";
@@ -50,11 +50,12 @@ impl Mount {
         form: StartForm,
         port: u16,
     ) -> Option<Self> {
+        let package = package_from_env(&surroundings.environment);
         let search = WebDirSearch {
             configured: settings.web_dir.as_deref(),
             source_required: true,
             cwd: surroundings.cwd.as_deref(),
-            package: None,
+            package: package.as_deref(),
             environment: &surroundings.environment,
         };
         let source = (settings.mode == UiMode::Auto)
