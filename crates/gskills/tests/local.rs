@@ -129,14 +129,18 @@ fn checkout_link_is_refused_and_write_replaces_whole_file() -> Result<()> {
     symlink(&checkout, &linked)?;
 
     let project = Uuid::new_v4();
-    let through_link = LocalRoot::open(project, project, EffectTarget::Standalone, &linked);
+    let through_link = [linked.clone(), linked.join(""), linked.join(".")]
+        .map(|path| LocalRoot::open(project, project, EffectTarget::Standalone, &path).err());
     let root = LocalRoot::open(project, project, EffectTarget::Standalone, &checkout)?;
     let selected = root.select_file(Path::new("entry.md"))?;
     root.write(&selected, b"after")?;
     let spent = root.read(&selected);
     let reselected = root.select_file(Path::new("entry.md"))?;
 
-    assert_eq!(through_link.err(), Some(LocalEffectError::UnsafePath));
+    assert_eq!(
+        through_link,
+        [const { Some(LocalEffectError::UnsafePath) }; 3]
+    );
     assert_eq!(root.read(&reselected)?, b"after");
     assert_eq!(spent.err(), Some(LocalEffectError::IdentityChanged));
     assert_eq!(fs::metadata(&entry)?.permissions().mode() & 0o7777, 0o640);

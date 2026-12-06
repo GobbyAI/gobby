@@ -168,17 +168,21 @@ impl LocalRoot {
     }
 
     /// Replace the selected file's content. The new content is staged in the file's
-    /// directory with the file's permissions, synced, then renamed over the selected name
-    /// only after every recorded identity is confirmed. On any failure the stage is removed
-    /// and the prior file is untouched.
+    /// directory with the file's permissions, synced, then exchanged atomically with the
+    /// selected name. The entry exchanged out must be the selected file; otherwise it is
+    /// exchanged back and the write is refused. On any failure the stage is removed and the
+    /// prior entry is left in place.
     pub fn write(&self, file: &SelectedFile, data: &[u8]) -> Result<(), LocalEffectError> {
         if data.len() > MAX_LOADED_FILE_BYTES {
             return Err(LocalEffectError::TooLarge);
         }
         let reached = self.reopen(file)?;
         let name = file.names.last().ok_or(LocalEffectError::UnsafePath)?;
-        sys::replace(&reached.parent, &reached.file, name, data)?;
-        Ok(())
+        if sys::replace(&reached.parent, &reached.file, name, data)? {
+            Ok(())
+        } else {
+            Err(LocalEffectError::IdentityChanged)
+        }
     }
 
     /// Any failure to reach the recorded entries again means the selection no longer holds.
@@ -230,7 +234,7 @@ mod sys {
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rustix::fs::{AtFlags, Mode, OFlags};
+    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
     use rustix::io::Errno;
 
     use super::Identity;
@@ -240,10 +244,25 @@ mod sys {
 
     pub(super) fn open_root(path: &Path) -> io::Result<File> {
         // The checkout path comes from the project record. Links above the checkout, such
-        // as /var on macOS, resolve once here; the checkout entry itself may not be a link,
-        // and the directory's identity is what is pinned.
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Ok(File::from(rustix::fs::open(path, flags, Mode::empty())?))
+        // as /var on macOS, resolve once here. The checkout entry itself is opened by name
+        // from its parent without following a link, so a trailing `/` or `/.` cannot
+        // resolve a linked checkout, and the directory's identity is what is pinned.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Errno::NOTDIR.into());
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let parent = rustix::fs::open(parent, flags, Mode::empty())?;
+        Ok(File::from(rustix::fs::openat(
+            &parent,
+            name,
+            flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?))
     }
 
     pub(super) fn open_at(directory: &File, name: &OsStr) -> io::Result<File> {
@@ -275,24 +294,41 @@ mod sys {
         })
     }
 
-    /// Stage `data` beside `name` in `directory` and rename it over `name`.
+    /// Stage `data` beside `name` in `directory` and exchange it with `name`. Returns false
+    /// when the exchanged-out entry is not `current`; that entry is then exchanged back.
     pub(super) fn replace(
         directory: &File,
         current: &File,
         name: &OsStr,
         data: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let (expected, _) = identity(current)?;
         let mode = current.metadata()?.mode() & 0o7777;
         let (stage, mut staged) = create_stage(directory, name)?;
-        let result = staged
+        let remove_stage = || {
+            let _ = rustix::fs::unlinkat(directory, &stage, AtFlags::empty());
+        };
+        let exchange =
+            || rustix::fs::renameat_with(directory, &stage, directory, name, RenameFlags::EXCHANGE);
+        let prepared = staged
             .set_permissions(Permissions::from_mode(mode))
             .and_then(|()| staged.write_all(data))
             .and_then(|()| staged.sync_all())
-            .and_then(|()| Ok(rustix::fs::renameat(directory, &stage, directory, name)?));
-        if result.is_err() {
-            let _ = rustix::fs::unlinkat(directory, &stage, AtFlags::empty());
+            .and_then(|()| Ok(exchange()?));
+        if let Err(error) = prepared {
+            remove_stage();
+            return Err(error);
         }
-        result
+        let displaced = open_at(directory, &stage).and_then(|entry| identity(&entry));
+        if matches!(displaced, Ok((found, false)) if found == expected) {
+            // The displaced entry is the prior file; the new content is in place.
+            remove_stage();
+            return Ok(true);
+        }
+        // Return the foreign entry to its name, then drop the staged content.
+        exchange()?;
+        remove_stage();
+        Ok(false)
     }
 
     fn create_stage(directory: &File, name: &OsStr) -> io::Result<(OsString, File)> {
@@ -354,7 +390,7 @@ mod sys {
         _current: &File,
         _name: &OsStr,
         _data: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         Err(unsupported())
     }
 }
