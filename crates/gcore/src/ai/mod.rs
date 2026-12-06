@@ -16,6 +16,7 @@ pub mod embeddings;
 pub mod generation;
 mod grant_gate;
 
+pub use daemon::{EMBEDDINGS_MAX_BODY_BYTES, embedding_request_body_len};
 pub use grant_gate::{require_modality, require_modality_ready};
 
 // Local reasoning models decode long, large-prompt generations at tens of
