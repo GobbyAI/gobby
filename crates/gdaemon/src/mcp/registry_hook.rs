@@ -6,23 +6,75 @@
 //! adds one line here, at the position its plan names, in its own commit. No second
 //! composer exists. Rename or reorder a line only together with its owner.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 
+use crate::front_door::sessions;
+use crate::mcp::intercept::NativeTools;
+
+/// The gateway's `NativeTools`, for a family composed before serve builds them.
+///
+/// `production_registry` puts one empty slot in `ServeDeps::services` before any family
+/// composes, so a family's routes and hooks read it with
+/// `FamilyContext::extension::<NativeToolsSlot>()`. Serve fills it once, before admission,
+/// from the `NativeTools` it inserts in the same bag (`fill_native_tools`). The slot holds
+/// them weakly, because `NativeTools` owns the registry that owns the families: `get` is
+/// `None` before the fill and after serve drops them, and a caller maps `None` to its own
+/// typed refusal.
+#[derive(Clone, Default)]
+pub struct NativeToolsSlot(Arc<OnceLock<Weak<NativeTools>>>);
+
+impl NativeToolsSlot {
+    /// The filled tools, while serve still holds them.
+    pub fn get(&self) -> Option<Arc<NativeTools>> {
+        self.0.get()?.upgrade()
+    }
+
+    /// Points the slot at `tools`. The first fill stays; a later one changes nothing.
+    pub fn fill(&self, tools: &Arc<NativeTools>) {
+        // A second fill is refused by design, so its returned value carries nothing.
+        let _ = self.0.set(Arc::downgrade(tools));
+    }
+}
+
+/// Fills the bag's `NativeToolsSlot` from the bag's `NativeTools`, so the slot reaches the
+/// very instance every route reads. Serve calls it on the start context, before admission.
+pub fn fill_native_tools(ctx: &FamilyContext) {
+    if let (Some(slot), Some(tools)) = (
+        ctx.extension::<NativeToolsSlot>(),
+        ctx.extension::<NativeTools>(),
+    ) {
+        slot.fill(&tools);
+    }
+}
+
 /// What the production composer hands its contributors. A contributor that needs more
 /// adds a field here in its own commit.
-pub struct ServeDeps {
+pub struct ServeDeps<'a> {
     pub pool: Arc<Pool>,
+    /// The bag that becomes every route family's `FamilyContext` extensions.
+    ///
+    /// A tool family that shares a service with its routes builds the service once, keeps an
+    /// `Arc` of it, and inserts the same `Arc` here inside a wrapper type the family owns; a
+    /// route reads it back with `FamilyContext::extension::<Wrapper>()`. The bag holds one
+    /// value per type, so a second insert of the same type replaces the first: always insert
+    /// a named wrapper, never a bare `Arc<Pool>` or other shared type. A service that can
+    /// only be built after the registry (one that needs the registry itself) goes in as a
+    /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
+    pub services: &'a mut Extensions,
 }
 
 /// The native tool families of the production gateway, in listing order.
-pub fn production_families(_deps: &ServeDeps) -> Vec<Box<dyn ToolFamily>> {
-    Vec::new()
+pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    vec![Box::new(sessions::tools(&deps.pool))]
 }
 
-/// The production registry: `production_families` compiled by `ToolRegistry::new`.
-pub fn production_registry(deps: &ServeDeps) -> Result<ToolRegistry, RegistryError> {
+/// The production registry: an empty `NativeToolsSlot` in the bag, then
+/// `production_families` compiled by `ToolRegistry::new`.
+pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, RegistryError> {
+    deps.services.insert(NativeToolsSlot::default());
     ToolRegistry::new(production_families(deps))
 }

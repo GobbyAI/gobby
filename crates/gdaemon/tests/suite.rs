@@ -18,6 +18,10 @@ mod host_process_fixture;
 #[path = "node_support/mod.rs"]
 mod node_support;
 
+#[path = "a1_native_replay.rs"]
+#[cfg(unix)]
+mod a1_native_replay;
+
 #[path = "admission_agent.rs"]
 #[cfg(unix)]
 mod admission_agent;
@@ -28,6 +32,10 @@ mod admission_cookie;
 #[path = "admission_cors.rs"]
 mod admission_cors;
 
+#[path = "admission_grant.rs"]
+#[cfg(unix)]
+mod admission_grant;
+
 #[path = "admission_internal.rs"]
 mod admission_internal;
 
@@ -37,6 +45,18 @@ mod admission_isolation;
 #[path = "admission_local.rs"]
 #[cfg(unix)]
 mod admission_local;
+
+#[path = "admission_renewal.rs"]
+#[cfg(unix)]
+mod admission_renewal;
+
+#[path = "admission_runtime_public.rs"]
+#[cfg(unix)]
+mod admission_runtime_public;
+
+#[path = "admission_signed.rs"]
+#[cfg(unix)]
+mod admission_signed;
 
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
@@ -96,6 +116,9 @@ mod heartbeat;
 
 #[path = "http_contracts.rs"]
 mod http_contracts;
+
+#[path = "sessions_lookup.rs"]
+mod sessions_lookup;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;

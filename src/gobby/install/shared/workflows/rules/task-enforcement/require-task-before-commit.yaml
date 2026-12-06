@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [task-enforcement, enforcement, tasks, git, default, guardrail]
 
 rules:
@@ -25,7 +25,7 @@ rules:
         # mask_quoted blanks quoted string data before matching so a commit
         # message or echo that mentions `git commit` is prose, not a commit.
         mask_quoted: true
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|-c\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--git-dir(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--work-tree(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--namespace(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--exec-path(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+commit\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|-c\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--git-dir(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--work-tree(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--namespace(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--exec-path(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+commit\\b"
         reason: |
           Use create_task(title, category, claim=True) or claim_task(task_id) to
           claim the task that authorizes this repository commit — then retry it.

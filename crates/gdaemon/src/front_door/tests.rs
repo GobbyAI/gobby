@@ -1,5 +1,27 @@
 use super::*;
 
+/// A one-thread runtime with a single blocking thread, so a test can hold that thread and
+/// see whether a call waits for the blocking pool or runs on the async worker.
+pub(super) fn one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("a one-thread runtime")
+}
+
+/// Holds the runtime's only blocking thread until the returned sender sends or drops.
+pub(super) async fn hold_blocking_thread() -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (busy, occupied) = tokio::sync::oneshot::channel();
+    drop(tokio::task::spawn_blocking(move || {
+        let _ = busy.send(());
+        let _ = held.recv();
+    }));
+    occupied.await.expect("the blocking thread is held");
+    release
+}
+
 #[test]
 fn observe_peer_replaces_a_spoofed_peer_port_with_the_accepted_socket() {
     let mut headers = HeaderMap::new();

@@ -44,6 +44,7 @@ pub mod machine;
 pub mod markdown;
 pub mod mcp;
 pub mod mermaid;
+pub mod presence;
 pub mod progress;
 pub mod project_metadata;
 pub mod session_credential;
@@ -73,11 +74,16 @@ pub mod ai;
 #[cfg(feature = "break-glass")]
 pub mod break_glass;
 
+#[cfg(feature = "hook-ledger")]
+pub mod hook_ledger;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod session_lineage;
 #[cfg(feature = "postgres-pool")]
 pub mod session_variables;
 

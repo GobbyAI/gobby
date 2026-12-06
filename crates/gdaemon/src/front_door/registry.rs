@@ -14,7 +14,9 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
 use gobby_projects::PROJECTS;
-use gobby_runtime::RuntimeFamily;
+use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
+use gobby_sessions::SESSIONS;
+use gobby_workflows::RULES;
 
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
@@ -33,6 +35,9 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &CRON,
     &HealthFamily,
     &PROJECTS,
+    &RULES,
+    &RUNTIME_SIGNED,
+    &SESSIONS,
     &StartupProgressFamily,
     &TerminalFamily,
 ];

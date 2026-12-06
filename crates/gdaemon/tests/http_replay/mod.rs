@@ -32,10 +32,10 @@ mod cli_observe;
 mod cli_replay_tests;
 mod cli_sandbox;
 mod cli_send_policy;
-mod compare;
+pub(crate) mod compare;
 pub(crate) mod corpus;
 mod corpus_pilot;
-mod db_delta;
+pub(crate) mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
@@ -57,10 +57,10 @@ mod platform_http;
 mod post_answer_wait;
 #[cfg(test)]
 mod post_answer_wait_tests;
-mod secret_places;
+pub(crate) mod secret_places;
 #[cfg(test)]
 mod secret_places_tests;
-mod side_effects;
+pub(crate) mod side_effects;
 mod signed_headers;
 #[cfg(test)]
 mod skill_reference_tests;
@@ -853,7 +853,7 @@ pub(crate) fn no_waivers() -> WaiverManifest {
 
 /// A manifest's cases as a proxied leg replays them. A waiver covers only the native answer, so a
 /// proxied leg must still answer the Python recording of a waived case.
-fn proxied_cases(manifest: &Path) -> Vec<Case> {
+pub(crate) fn proxied_cases(manifest: &Path) -> Vec<Case> {
     let mut cases = corpus::load_manifest(manifest).expect("manifest");
     for case in &mut cases {
         case.waiver = None;
@@ -872,7 +872,7 @@ fn v3_case(file: &str) -> (Value, Case) {
 async fn v2_down_cases_in_process() {
     let cases = proxied_cases(&v2_manifest());
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
-    assert_eq!(down.len(), 7, "the v2 corpus has seven backend-down cases");
+    assert_eq!(down.len(), 8, "the v2 corpus has eight backend-down cases");
     let home = tempfile::tempdir().expect("home");
     for case in down {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
@@ -887,7 +887,7 @@ async fn v2_down_cases_in_process() {
 async fn v2_proxy_driver_replay() {
     let cases = proxied_cases(&v2_manifest());
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 20, "the v2 corpus has twenty cases");
+    assert_eq!(cases.len(), 21, "the v2 corpus has twenty-one cases");
     let home = tempfile::tempdir().expect("home");
     for case in &cases {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())

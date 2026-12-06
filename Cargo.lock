@@ -2604,6 +2604,7 @@ dependencies = [
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
+ "icu_casemap",
  "ignore",
  "jsonschema",
  "libc",
@@ -2622,6 +2623,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-postgres",
  "ureq",
@@ -2679,8 +2681,10 @@ dependencies = [
  "gobby-cron",
  "gobby-projects",
  "gobby-runtime",
+ "gobby-sessions",
  "gobby-terminals",
  "gobby-test-support",
+ "gobby-workflows",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
@@ -2730,6 +2734,16 @@ dependencies = [
  "tempfile",
  "ureq",
  "uuid",
+]
+
+[[package]]
+name = "gobby-ingress"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "unicase",
 ]
 
 [[package]]
@@ -2794,11 +2808,13 @@ dependencies = [
  "icu_locale_core",
  "icu_normalizer",
  "icu_properties",
+ "log",
  "num-bigint",
  "openssl",
  "postgres",
  "rand 0.8.6",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2810,6 +2826,45 @@ dependencies = [
  "url",
  "uuid",
  "yaml_serde",
+]
+
+[[package]]
+name = "gobby-sessions"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "gobby-core",
+ "gobby-tasks",
+ "gobby-test-support",
+ "libc",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "unicode-properties",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-tasks"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]
@@ -2898,6 +2953,26 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "ureq",
+]
+
+[[package]]
+name = "gobby-workflows"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "fancy-regex",
+ "gobby-assets",
+ "gobby-core",
+ "gobby-templates",
+ "gobby-test-support",
+ "regex",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
