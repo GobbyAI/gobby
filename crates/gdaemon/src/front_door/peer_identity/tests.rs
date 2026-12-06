@@ -676,3 +676,89 @@ async fn the_socket_observation_runs_once_even_when_its_first_reader_is_cancelle
         );
     }
 }
+
+// The owner scan, one arm per test, each beside a positive control (coordinator ruling
+// d8045776). This daemon runs as 501. Pid 77 runs as 501, pid 900 as root (a set-user-id
+// `login` whose real user is 501 included), and every other pid's user is unknown.
+const OWN_UID: u32 = 501;
+const HOLDER: (u32, Holding) = (4242, Holding::Holds);
+const SECOND_HOLDER: (u32, Holding) = (4243, Holding::Holds);
+
+fn effective_uid(pid: u32) -> Option<u32> {
+    match pid {
+        77 => Some(OWN_UID),
+        900 => Some(0),
+        _ => None,
+    }
+}
+
+/// The peer fact the resolver proves when both socket reads see this scan.
+fn scan_fact(scan: &[(u32, Holding)]) -> Option<VerifiedSocketPeer> {
+    let owners = complete_owners(scan.iter().copied(), OWN_UID, effective_uid);
+    owners_fact(&[owners.as_deref(), owners.as_deref()])
+}
+
+fn owners_fact(reads: &[Option<&[u32]>]) -> Option<VerifiedSocketPeer> {
+    let table = Scripted::default()
+        .owners(reads)
+        .start(4242, &[Some(1_000)])
+        .start(4243, &[Some(2_000)]);
+    resolve(&table, tuple())
+}
+
+#[test]
+fn an_unread_process_of_this_user_proves_nothing() {
+    assert_eq!(scan_fact(&[HOLDER, (77, Holding::Unread)]), None);
+    assert!(scan_fact(&[HOLDER, (77, Holding::Clear)]).is_some());
+}
+
+#[test]
+fn an_unread_process_of_an_unknown_user_proves_nothing() {
+    assert_eq!(scan_fact(&[HOLDER, (78, Holding::Unread)]), None);
+    assert!(scan_fact(&[HOLDER, (78, Holding::Clear)]).is_some());
+}
+
+#[test]
+fn an_unreadable_listing_proves_nothing() {
+    // A failed listing call returns no entries and is no listing.
+    assert_eq!(whole_listing(-1, 64), None);
+    assert_eq!(whole_listing(0, 64), None);
+    assert_eq!(whole_listing(10, 64), Some(10));
+    // A scan with no listing, on either read, proves no peer.
+    assert_eq!(owners_fact(&[None, Some(&[4242])]), None);
+    assert_eq!(owners_fact(&[Some(&[4242]), None]), None);
+    assert!(owners_fact(&[Some(&[4242]), Some(&[4242])]).is_some());
+}
+
+#[test]
+fn a_listing_that_fills_its_buffer_proves_nothing() {
+    assert_eq!(
+        whole_listing(64, 64),
+        None,
+        "a full buffer may be cut short"
+    );
+    assert_eq!(whole_listing(65, 64), None);
+    assert_eq!(whole_listing(63, 64), Some(63));
+}
+
+#[test]
+fn another_users_unread_process_is_passed_over_and_one_readable_owner_is_still_needed() {
+    assert!(scan_fact(&[HOLDER, (900, Holding::Unread)]).is_some());
+    assert_eq!(
+        scan_fact(&[(900, Holding::Unread)]),
+        None,
+        "no readable owner"
+    );
+    assert_eq!(
+        scan_fact(&[HOLDER, SECOND_HOLDER, (900, Holding::Unread)]),
+        None,
+        "two readable owners"
+    );
+}
+
+#[test]
+fn zero_or_two_readable_owners_prove_nothing() {
+    assert_eq!(scan_fact(&[(55, Holding::Clear)]), None);
+    assert_eq!(scan_fact(&[HOLDER, SECOND_HOLDER]), None);
+    assert!(scan_fact(&[HOLDER, (55, Holding::Clear)]).is_some());
+}
