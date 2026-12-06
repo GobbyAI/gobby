@@ -115,6 +115,9 @@ pub mod recovery_step;
 #[cfg(feature = "route-family")]
 pub mod route_family;
 
+#[cfg(feature = "webhook-transport")]
+pub mod webhook_transport;
+
 #[cfg(test)]
 pub(crate) mod test_http;
 #[cfg(test)]
