@@ -564,6 +564,10 @@ pub mod hook {
         ExportAnchor,
         /// The export walk has fstat'd a suffix component below its anchor; once per component.
         ExportComponent,
+        /// Export publication, the staged file's `sync_all`, after its bytes are written.
+        FileSync,
+        /// Export publication, the sync of each directory link the walk created.
+        CreatedDirectorySync,
     }
 
     /// What the operation does at a point.

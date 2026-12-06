@@ -628,3 +628,8 @@ fn created_components_are_0755_under_umask_002() {
         .map(|component| fixture::mode_of(&checkout.join(component)));
     assert_eq!(modes, [Some(0o755); 3]);
 }
+
+/// Byte publication and checked unlink, kept in a sibling file.
+#[cfg(unix)]
+#[path = "publication_tests.rs"]
+mod publication;
