@@ -327,7 +327,7 @@ fn scripted_effects(case: &Case, seeded: &Seeded) -> Vec<Answer> {
     effects
 }
 
-fn replay_case(corpus: &Path, case: &Case) -> Result<Option<Value>> {
+fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Value>> {
     let Some(run) = open_database()? else {
         return Ok(None);
     };
@@ -373,8 +373,8 @@ fn replay_case(corpus: &Path, case: &Case) -> Result<Option<Value>> {
                 scope: None,
                 call_id: None,
                 context,
-                served: Served::RestPerTool,
-                pass_runs: pass_runs(Served::RestPerTool, false, caller),
+                served,
+                pass_runs: pass_runs(served, false, caller),
                 offload: true,
                 cli_internal: false,
                 intent: None,
@@ -443,7 +443,9 @@ fn recorded_terminal_tools_replay_through_native_registry() -> Result<()> {
             "unexpected tool in {}",
             case.name
         );
-        let Some(actual) = replay_case(&corpus, &case).with_context(|| case.name.clone())? else {
+        let Some(actual) =
+            replay_case(&corpus, &case, Served::RestPerTool).with_context(|| case.name.clone())?
+        else {
             return Ok(());
         };
         if actual != case.response {
@@ -454,5 +456,18 @@ fn recorded_terminal_tools_replay_through_native_registry() -> Result<()> {
         mismatches.is_empty(),
         "native replay differed: {mismatches:#?}"
     );
+    Ok(())
+}
+
+#[test]
+fn rest_call_wraps_the_normalized_terminal_success() -> Result<()> {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/v3");
+    let case: Case = serde_json::from_str(&std::fs::read_to_string(
+        corpus.join("terminal_gap_terminate_seeded_live.json"),
+    )?)?;
+    let Some(actual) = replay_case(&corpus, &case, Served::RestCall)? else {
+        return Ok(());
+    };
+    assert_eq!(actual, case.response);
     Ok(())
 }

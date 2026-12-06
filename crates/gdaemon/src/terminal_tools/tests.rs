@@ -678,6 +678,28 @@ fn terminate_terminal_refuses_an_autonomous_caller_session() -> Result<()> {
 }
 
 #[test]
+fn terminate_terminal_reports_an_unavailable_caller_session_read() -> Result<()> {
+    let Some(result) = invoke_with(
+        "terminate_terminal",
+        json!({"reference": TERMINAL}),
+        State::LiveTerminal,
+        [],
+        "ALTER TABLE sessions RENAME TO sessions_unreadable",
+        |_| {},
+    )?
+    else {
+        return Ok(());
+    };
+    assert_eq!(
+        result.response,
+        json!({"success": false, "error_code": "terminal_service_unavailable",
+            "error": "Daemon-tracked terminal service is unavailable"})
+    );
+    assert!(result.ops().is_empty());
+    Ok(())
+}
+
+#[test]
 fn terminate_terminal_runs_a_sessionless_daemon_call_as_the_operator() -> Result<()> {
     // _terminal_termination.py:48-64: a daemon-owned call has no principal, so no session
     // context makes it the operator.
