@@ -45,7 +45,7 @@ pub async fn admit(
     parts: &Parts,
     peer: SocketAddr,
     body: Body,
-) -> Result<Caller, Response<Body>> {
+) -> Result<Caller, Box<Response<Body>>> {
     let headers = &parts.headers;
     let path = parts.uri.path();
     let cookie = session_cookie(headers);
@@ -74,7 +74,7 @@ pub async fn admit(
                     .and_then(bool_value)
                     == Some(true));
         if !restart_intent || authorizations.iter().count() != 1 {
-            return Err(presence_refusal(path));
+            return Err(Box::new(presence_refusal(path)));
         }
     }
 
@@ -84,18 +84,18 @@ pub async fn admit(
             .iter()
             .any(|name| headers.contains_key(*name))
     {
-        return Err(refusal(
+        return Err(Box::new(refusal(
             StatusCode::FORBIDDEN,
             "Session selection requires a credential bound to that session",
             "session_requires_bound_credential",
-        ));
+        )));
     }
     if browser_cookie {
-        return Err(refusal(
+        return Err(Box::new(refusal(
             StatusCode::FORBIDDEN,
             "Request rejected",
             "browser_authority_refused",
-        ));
+        )));
     }
     if let Some(bearer) = bearer {
         if let Some(credential) = break_glass {
@@ -121,20 +121,20 @@ pub async fn admit(
             match ports.cookie.session_live(&cookie).await {
                 Ok(true) => return Ok(Caller::Cookie(cookie)),
                 Ok(false) => {}
-                Err(_) => return Err(unavailable(state)),
+                Err(_) => return Err(Box::new(unavailable(state))),
             }
         }
-        return Err(refusal(
+        return Err(Box::new(refusal(
             StatusCode::UNAUTHORIZED,
             LOGIN_GUIDANCE,
             "session_invalid",
-        ));
+        )));
     }
-    Err(refusal(
+    Err(Box::new(refusal(
         StatusCode::UNAUTHORIZED,
         LOGIN_GUIDANCE,
         "missing_auth",
-    ))
+    )))
 }
 
 fn presence_refusal(path: &str) -> Response<Body> {
@@ -206,16 +206,16 @@ async fn admit_managed(
     body: Body,
     bearer: Option<&str>,
     caller: Caller,
-) -> Result<Caller, Response<Body>> {
+) -> Result<Caller, Box<Response<Body>>> {
     let (signed, body) = if has_signed_restart_headers(parts) {
         // The MAC binds the sorted query pairs, not the last occurrence the handler reads, so
         // a repeated restart flag is refused before the proof is checked or its nonce spent.
         // Python's signer never repeats one.
         let Some(signed) = signed_headers(&parts.headers) else {
-            return Err(signed_rejected());
+            return Err(Box::new(signed_rejected()));
         };
         if repeats_any(parts, &RESTART_FLAGS) {
-            return Err(signed_rejected());
+            return Err(Box::new(signed_rejected()));
         }
         let body = to_bytes(body, MAX_MANAGED_BODY)
             .await
@@ -236,8 +236,8 @@ async fn admit_managed(
     };
     match ports.managed.admit(request).await {
         Ok(ManagedVerdict::Admitted) => Ok(caller),
-        Ok(ManagedVerdict::Refused { status, body }) => Err(response(status, body)),
-        Err(_) => Err(unavailable(state)),
+        Ok(ManagedVerdict::Refused { status, body }) => Err(Box::new(response(status, body))),
+        Err(_) => Err(Box::new(unavailable(state))),
     }
 }
 

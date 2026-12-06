@@ -12,6 +12,12 @@ pub(super) const HANDLERS: &[(&str, Handler)] = &[
         "patterns.search_injected_fallback_error",
         search_injected_fallback_error,
     ),
+    ("patterns.captures_at", captures_at),
+    (
+        "patterns.captures_injected_fallback_error",
+        captures_injected_fallback_error,
+    ),
+    ("patterns.captures_iterate", captures_iterate),
 ];
 
 fn compile(input: &Value) -> Value {
@@ -60,6 +66,96 @@ fn search_injected_fallback_error(input: &Value) -> Value {
         Err(PatternRuntimeError::BacktrackLimitExceeded) => json!({"err": "backtrack_limit"}),
         other => json!({"unexpected": format!("{other:?}")}),
     }
+}
+
+fn start_offset(input: &Value) -> usize {
+    let start = input["start"].as_u64().expect("byte start offset");
+    usize::try_from(start).expect("byte offset fits usize")
+}
+
+fn captures_at(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let subject = input["subject"].as_str().expect("subject input");
+    let compiled = compile_pattern(pattern).expect("capture pattern compiles");
+    let captures = match compiled.captures_at(subject, start_offset(input)) {
+        Ok(captures) => captures,
+        Err(PatternRuntimeError::InvalidStart) => return json!({"err": "invalid_start"}),
+        Err(error) => panic!("unexpected capture search error: {error}"),
+    };
+    let group_count = compiled.group_count();
+    let group_spans = captures.as_ref().map(|captures| {
+        (0..=group_count)
+            .map(|index| captures.span(index).map(|span| [span.start, span.end]))
+            .collect::<Vec<_>>()
+    });
+    let names = input["group_index"]
+        .as_object()
+        .expect("recorded group names");
+    let mut indices = serde_json::Map::new();
+    let mut named_spans = serde_json::Map::new();
+    for name in names.keys() {
+        let index = compiled.group_index(name).expect("recorded group exists");
+        let span = captures
+            .as_ref()
+            .and_then(|captures| captures.span(index))
+            .map(|span| [span.start, span.end]);
+        indices.insert(name.clone(), json!(index));
+        named_spans.insert(name.clone(), json!(span));
+    }
+    json!({
+        "group_count": group_count,
+        "group_index": indices,
+        "group_spans": group_spans,
+        "named_spans": named_spans,
+    })
+}
+
+fn captures_injected_fallback_error(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let subject = input["subject"].as_str().expect("subject input");
+    let compiled = compile_pattern(pattern).expect("fallback capture pattern compiles");
+    assert_eq!(compiled.engine(), PatternEngine::Fancy);
+    let injected =
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded);
+    match compiled.captures_at_with_injected_fallback_error(subject, start_offset(input), injected)
+    {
+        Err(PatternRuntimeError::BacktrackLimitExceeded) => json!({"err": "backtrack_limit"}),
+        other => json!({"unexpected": format!("{other:?}")}),
+    }
+}
+
+fn captures_iterate(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let subject = input["subject"].as_str().expect("subject input");
+    let compiled = compile_pattern(pattern).expect("capture iteration pattern compiles");
+    let mut from = 0;
+    let mut spans = Vec::new();
+    while let Some(captures) = compiled
+        .captures_at(subject, from)
+        .expect("capture iteration succeeds")
+    {
+        let span = captures.span(0).expect("match has group 0");
+        spans.push([span.start, span.end]);
+        from = span.end;
+        if span.is_empty() {
+            let Some(next) = subject[from..].chars().next() else {
+                break;
+            };
+            from += next.len_utf8();
+        }
+    }
+    let Some(replacement) = input["replacement"].as_str() else {
+        return json!({"spans": spans});
+    };
+    let mut substitution = String::new();
+    let mut last = 0;
+    for &[start, end] in &spans {
+        substitution.push_str(&subject[last..start]);
+        substitution.push_str(replacement);
+        last = end;
+    }
+    substitution.push_str(&subject[last..]);
+    json!({"spans": spans, "substitution": substitution})
 }
 
 fn fixture_rows() -> Vec<Value> {
@@ -143,4 +239,104 @@ fn recorded_pattern_differences_match_locked_engines() {
         }
     }
     assert!(measured > 0, "missing recorded engine differences");
+}
+
+fn capture_fixtures() -> Value {
+    let rows: Value = serde_json::from_str(include_str!("../fixtures/rule_n2/captures.json"))
+        .expect("valid recorded capture fixtures");
+    assert_eq!(rows["cpython_version"], "3.14.3");
+    rows
+}
+
+fn capture_case<'a>(rows: &'a Value, section: &str, id: &str) -> &'a Value {
+    rows[section]
+        .as_array()
+        .expect("recorded capture section")
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap_or_else(|| panic!("missing capture case {id}"))
+}
+
+fn assert_recorded_capture(run: Handler, row: &Value) {
+    let groups = row["group_index"]
+        .as_object()
+        .expect("recorded group index");
+    let named_spans: serde_json::Map<String, Value> = groups
+        .iter()
+        .map(|(name, index)| {
+            let index = index.as_u64().expect("recorded index");
+            let index = usize::try_from(index).expect("index fits usize");
+            (name.clone(), row["group_spans"][index].clone())
+        })
+        .collect();
+    assert_eq!(
+        run(row),
+        json!({
+            "group_count": row["group_count"],
+            "group_index": row["group_index"],
+            "group_spans": row["group_spans"],
+            "named_spans": named_spans,
+        }),
+        "{}",
+        row["id"]
+    );
+}
+
+#[test]
+fn captures_at_matches_recorded_group_metadata() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "captures", "indexed-named-optional");
+    assert_recorded_capture(captures_at, row);
+}
+
+#[test]
+fn captures_at_preserves_context_and_uses_fallback() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    for id in [
+        "anchor-keeps-subject",
+        "lookbehind-keeps-prefix",
+        "backreference",
+    ] {
+        assert_recorded_capture(captures_at, capture_case(&rows, "captures", id));
+    }
+}
+
+#[test]
+fn captures_at_rejects_offset_inside_char() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    let row = &rows["invalid_offset"];
+    assert_eq!(row["python_error"], "UnicodeDecodeError");
+    assert_eq!(captures_at(row), json!({"err": "invalid_start"}));
+}
+
+#[test]
+fn captures_at_maps_injected_backtrack_limit() {
+    let capture_injected = require_handler("patterns.captures_injected_fallback_error");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "captures", "backreference");
+    assert_eq!(capture_injected(row), json!({"err": "backtrack_limit"}));
+}
+
+#[test]
+fn captures_iteration_matches_python_for_ordinary_patterns() {
+    let iterate = require_handler("patterns.captures_iterate");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "iterations", "captures-finditer");
+    assert_eq!(iterate(row)["spans"], row["python_spans"]);
+}
+
+#[test]
+fn captures_zero_width_progression_has_a_recorded_difference() {
+    let iterate = require_handler("patterns.captures_iterate");
+    let rows = capture_fixtures();
+    let row = capture_case(&rows, "iterations", "captures-zero-width-empty-alternative");
+    assert_ne!(row["python_spans"], row["rust_spans"]);
+    assert_ne!(row["python_substitution"], row["rust_substitution"]);
+    assert_eq!(
+        iterate(row),
+        json!({"spans": row["rust_spans"], "substitution": row["rust_substitution"]})
+    );
 }

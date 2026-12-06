@@ -77,7 +77,7 @@ fn managed_ports(worker: &Rig) -> AdminLifecyclePorts {
 async fn admit_restart(
     ports: &AdminLifecyclePorts,
     headers: &[(&'static str, &str)],
-) -> Result<Caller, Response<Body>> {
+) -> Result<Caller, Box<Response<Body>>> {
     let state = state(peer(), context(Path::new(""), RunnerMode::Rust, None));
     let mut request = request(&format!("{RESTART_PATH}?reason=a%20b&x=%FF"));
     for (name, value) in headers {

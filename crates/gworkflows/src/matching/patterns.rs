@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::ops::Range;
 
 /// The engine selected when compiling a user pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,25 @@ impl fmt::Debug for CompiledPattern {
             .field("engine", &self.engine())
             .field("verbose", &self.verbose)
             .finish_non_exhaustive()
+    }
+}
+
+/// Byte spans for the indexed groups of a successful capture search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternCaptures {
+    spans: Vec<Option<Range<usize>>>,
+}
+
+impl PatternCaptures {
+    fn from_spans(count: usize, span: impl FnMut(usize) -> Option<Range<usize>>) -> Self {
+        Self {
+            spans: (0..count).map(span).collect(),
+        }
+    }
+
+    /// Group 0 is the whole match. Other groups can be absent from the match.
+    pub fn span(&self, index: usize) -> Option<Range<usize>> {
+        self.spans.get(index).cloned().flatten()
     }
 }
 
@@ -66,9 +86,10 @@ impl fmt::Display for PatternIncompatible {
 
 impl Error for PatternIncompatible {}
 
-/// A failure while searching with a compiled fallback pattern.
+/// A failure while searching with a compiled pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternRuntimeError {
+    InvalidStart,
     BacktrackLimitExceeded,
     StackOverflow,
     Other,
@@ -77,6 +98,7 @@ pub enum PatternRuntimeError {
 impl fmt::Display for PatternRuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::InvalidStart => "pattern search start is not a UTF-8 boundary",
             Self::BacktrackLimitExceeded => "pattern search exceeded the backtracking limit",
             Self::StackOverflow => "pattern search exhausted the backtracking stack",
             Self::Other => "fallback pattern search failed",
@@ -126,6 +148,27 @@ impl CompiledPattern {
         self.verbose
     }
 
+    /// Return the number of capture groups, excluding the whole match at index 0.
+    pub fn group_count(&self) -> usize {
+        let count = match &self.engine {
+            CompiledEngine::Linear(regex) => regex.captures_len(),
+            CompiledEngine::Fancy(regex) => regex.captures_len(),
+        };
+        count - 1
+    }
+
+    /// Return the index of a named capture group, if the pattern defines it.
+    pub fn group_index(&self, name: &str) -> Option<usize> {
+        match &self.engine {
+            CompiledEngine::Linear(regex) => regex
+                .capture_names()
+                .position(|candidate| candidate == Some(name)),
+            CompiledEngine::Fancy(regex) => regex
+                .capture_names()
+                .position(|candidate| candidate == Some(name)),
+        }
+    }
+
     /// Search the subject using the engine selected at compile time.
     pub fn search(&self, subject: &str) -> Result<bool, PatternRuntimeError> {
         self.search_with_fallback(subject, fancy_regex::Regex::is_match)
@@ -139,15 +182,7 @@ impl CompiledPattern {
         match &self.engine {
             CompiledEngine::Linear(regex) => Ok(regex.is_match(subject)),
             CompiledEngine::Fancy(regex) => {
-                fallback_search(regex, subject).map_err(|error| match error {
-                    fancy_regex::Error::RuntimeError(
-                        fancy_regex::RuntimeError::BacktrackLimitExceeded,
-                    ) => PatternRuntimeError::BacktrackLimitExceeded,
-                    fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::StackOverflow) => {
-                        PatternRuntimeError::StackOverflow
-                    }
-                    _ => PatternRuntimeError::Other,
-                })
+                fallback_search(regex, subject).map_err(fallback_runtime_error)
             }
         }
     }
@@ -160,6 +195,71 @@ impl CompiledPattern {
         error: fancy_regex::Error,
     ) -> Result<bool, PatternRuntimeError> {
         self.search_with_fallback(subject, |_, _| Err(error))
+    }
+
+    /// Search the full subject from a UTF-8 byte boundary and return its capture spans.
+    /// The portion before `start` remains visible to anchors and lookbehind.
+    pub fn captures_at(
+        &self,
+        subject: &str,
+        start: usize,
+    ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
+        self.captures_at_with_fallback(subject, start, |regex| {
+            regex.captures_from_pos(subject, start)
+        })
+    }
+
+    fn captures_at_with_fallback<'subject>(
+        &self,
+        subject: &'subject str,
+        start: usize,
+        fallback_captures: impl FnOnce(
+            &fancy_regex::Regex,
+        )
+            -> fancy_regex::Result<Option<fancy_regex::Captures<'subject>>>,
+    ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
+        if !subject.is_char_boundary(start) {
+            return Err(PatternRuntimeError::InvalidStart);
+        }
+        match &self.engine {
+            CompiledEngine::Linear(regex) => {
+                Ok(regex.captures_at(subject, start).map(|captures| {
+                    PatternCaptures::from_spans(captures.len(), |index| {
+                        captures.get(index).map(|found| found.range())
+                    })
+                }))
+            }
+            CompiledEngine::Fancy(regex) => Ok(fallback_captures(regex)
+                .map_err(fallback_runtime_error)?
+                .map(|captures| {
+                    PatternCaptures::from_spans(captures.len(), |index| {
+                        captures.get(index).map(|found| found.start()..found.end())
+                    })
+                })),
+        }
+    }
+
+    /// Exercise capture error mapping without changing search limits.
+    #[doc(hidden)]
+    pub fn captures_at_with_injected_fallback_error(
+        &self,
+        subject: &str,
+        start: usize,
+        error: fancy_regex::Error,
+    ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
+        self.captures_at_with_fallback(subject, start, |_| Err(error))
+    }
+}
+
+fn fallback_runtime_error(error: fancy_regex::Error) -> PatternRuntimeError {
+    match error {
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded) => {
+            PatternRuntimeError::BacktrackLimitExceeded
+        }
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::StackOverflow) => {
+            PatternRuntimeError::StackOverflow
+        }
+        _ => PatternRuntimeError::Other,
     }
 }
 
