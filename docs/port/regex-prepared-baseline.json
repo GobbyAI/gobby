@@ -1,0 +1,688 @@
+{
+  "base_sha": "c1e74efe1d42ec92717a1d93a08f1453e2a1e74f",
+  "original_base_sha": "5f596d34881b9b1593f82bb543e9867ce97cbaa3",
+  "provenance": "The in-repository P0 classifier classified the landed rule YAML at the original base. The two updated fallback rows use their landed YAML at base_sha.",
+  "verified_by": "tests/contracts/test_prepared_regex.py",
+  "lifetime": "Port scaffolding. Remove with the regex audit at the end of the port.",
+  "rows": [
+    {
+      "source": "src/gobby/install/shared/workflows/rules/brevity/detect-brevity-drift.yaml",
+      "location": "rules.detect-brevity-contrastive-drift.when",
+      "pattern": "\\bnot\\b\\s+[^.!?\\n,;:]{1,80}?,\\s*\\bnot\\b\\s+[^.!?\\n,;:]{1,80}?,\\s*\\bbut\\b\\s+[^.!?\\n]{1,120}",
+      "consumer": "SPAN-ALLOWLIST",
+      "disposition": "keep-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/brevity/detect-brevity-drift.yaml",
+      "location": "rules.detect-brevity-contrastive-drift.when",
+      "pattern": "\\bnot\\b\\s+[^.!?\\n,;:]{1,120}?,\\s*\\bbut\\b\\s+[^.!?\\n]{1,120}",
+      "consumer": "SPAN-ALLOWLIST",
+      "disposition": "keep-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/brevity/detect-brevity-drift.yaml",
+      "location": "rules.detect-brevity-contrastive-drift.when",
+      "pattern": "\\b(?!not\\b)[A-Z0-9][^.!?\\n,;:]{1,120}?,\\s*\\bnot\\b\\s+[^.!?\\n]{1,120}",
+      "consumer": "SPAN-ALLOWLIST",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/brevity/detect-brevity-drift.yaml",
+      "location": "rules.detect-brevity-contrastive-drift.effects[0].value",
+      "pattern": "\\bnot\\b\\s+[^.!?\\n,;:]{1,80}?,\\s*\\bnot\\b\\s+[^.!?\\n,;:]{1,80}?,\\s*\\bbut\\b\\s+[^.!?\\n]{1,120}",
+      "consumer": "SPAN-ALLOWLIST",
+      "disposition": "keep-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/brevity/detect-brevity-drift.yaml",
+      "location": "rules.detect-brevity-contrastive-drift.effects[0].value",
+      "pattern": "\\bnot\\b\\s+[^.!?\\n,;:]{1,120}?,\\s*\\bbut\\b\\s+[^.!?\\n]{1,120}",
+      "consumer": "SPAN-ALLOWLIST",
+      "disposition": "keep-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/brevity/detect-brevity-drift.yaml",
+      "location": "rules.detect-brevity-contrastive-drift.effects[0].value",
+      "pattern": "\\b(?!not\\b)[A-Z0-9][^.!?\\n,;:]{1,120}?,\\s*\\bnot\\b\\s+[^.!?\\n]{1,120}",
+      "consumer": "SPAN-ALLOWLIST",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/monolith-enforcement/require-same-session-decomposition.yaml",
+      "location": "rules.require-monolith-resolution-before-commit.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+commit\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/roles/seat-spawn-policy.yaml",
+      "location": "rules.seat-no-pipeline-cli.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?pipelines\\s+run\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/roles/seat-spawn-policy.yaml",
+      "location": "rules.seat-no-launch-cli.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?agents\\s+spawn\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/roles/seat-spawn-policy.yaml",
+      "location": "rules.seat-no-project-create.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?(?:init\\b|install\\b[^;&|\\n]*--no-interactive\\b)|^(?!\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:[^\\s;&|]*/)?(?:grep|rg|gcode)\\b).*/api/projects/init\\b",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/roles/seat-write-scope.yaml",
+      "location": "rules.digest-write-scope.when",
+      "pattern": "./\\.gobby/reports/gobby-digest-[0-9]{4}-[0-9]{2}-[0-9]{2}\\.md(?:\\.tmp\\.[0-9]{1,10}\\.[0-9a-f]{12})?",
+      "consumer": "FULLMATCH-PATH",
+      "disposition": "as-written"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/roles/spawned-session-policy.yaml",
+      "location": "rules.non-operator-no-project-create.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:--config(?:=|\\s+)\\S+\\s+)?(?:init\\b|install\\b[^;&|\\n]*--no-interactive\\b)|^(?!\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:[^\\s;&|]*/)?(?:grep|rg|gcode)\\b).*/api/projects/init\\b",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/skill-discovery/require-code-review-skill.yaml",
+      "location": "rules.require-code-review-skill.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|-c\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--git-dir(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--work-tree(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--namespace(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--exec-path(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+(?:commit|merge|rebase|cherry-pick|revert)(?![\\w-])(?!(?:\\s+-\\S+)*\\s+--(?:abort|quit)(?![\\w-]))",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/skill-discovery/require-code-review-skill.yaml",
+      "location": "rules.require-code-review-self-review.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|-c\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--git-dir(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--work-tree(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--namespace(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--exec-path(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+(?:commit|merge|rebase|cherry-pick|revert)(?![\\w-])(?!(?:\\s+-\\S+)*\\s+--(?:abort|quit)(?![\\w-]))",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/task-closure/coding.yaml",
+      "location": "rules.coding-landing-requires-candidate-evidence.attestation_shape.reference.value_pattern",
+      "pattern": "[0-9a-f]{40}",
+      "consumer": "FULLMATCH",
+      "disposition": "as-written"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/task-closure/landing.yaml",
+      "location": "rules.landing-requires-implementation.attestation_shape.reference.value_pattern",
+      "pattern": "[0-9a-f]{40}",
+      "consumer": "FULLMATCH",
+      "disposition": "as-written"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/task-enforcement/block-dirty-path-approval-cli.yaml",
+      "location": "rules.block-dirty-path-approval-cli.effects[0].command_pattern",
+      "pattern": "(?<![\\w.-])sessions(?![\\w-])(?:\\s+-[\\w-]+)*\\s+approve-dirty-paths(?![\\w-])|^(?!\\s*(?:uv\\s+run\\s+)?gobby\\s+sessions\\s+list(?![\\w-])(?:[^;&|\\n`$]|\\$(?!\\())*$)(?=[\\s\\S]*(?<![\\w./-])sessions(?![\\w-]))(?=[\\s\\S]*[$`])",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/task-enforcement/block-dirty-path-approval-cli.yaml",
+      "location": "rules.block-gobby-cli-expansion.effects[0].command_pattern",
+      "pattern": "(?:\\$\\(|`)[^;&|\\n]*?(?<![\\w./-])approve-dirty-paths(?![\\w-])|(?<![\\w./-])gobby(?![\\w-])[^;&|\\n'\"]*?(?<![\\w./-])['\"]?s['\"\\\\]*e['\"\\\\]*s['\"\\\\]*s['\"\\\\]*i['\"\\\\]*o['\"\\\\]*n['\"\\\\]*s['\"\\\\]*\\s+['\"]*[^\\s;&|]*[$`]",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/task-enforcement/block-gobby-tasks-cli.yaml",
+      "location": "rules.block-gobby-tasks-cli.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(uv\\s+run\\s+)?gobby\\s+(?:(?:-{1,2}[A-Za-z][\\w-]*(?:=(?:\"\\s*\"|'\\s*'|[^\\s\"'])(?:\"\\s*\"|'\\s*'|[^\\s\"'])*|\\s+(?:\"\\s*\"|'\\s*'|[^\\s\"'-])(?:\"\\s*\"|'\\s*'|[^\\s\"'])*)?|--)\\s+)*tasks\\s+(?:--\\s+)?(create|update|close|reopen|delete|de-escalate|claim|label|sync|compact|import|clean|restore|backup|reindex|dep\\s+(?:--\\s+)?(add|remove)|commit\\s+(?:--\\s+)?(link|unlink|auto)|expand\\s+(?:--\\s+)?(compile|apply|reset|resume))\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/task-enforcement/require-task-before-commit.yaml",
+      "location": "rules.require-task-before-commit.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|-c\\s+(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--git-dir(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--work-tree(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--namespace(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--exec-path(?:=|\\s+)(?:[^\\s\"']|\"[^\"]*\"|'[^']*')+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+commit\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/definition-mutation-authority.yaml",
+      "location": "rules.rule-mutation-http-authority.effects[0].command_pattern",
+      "pattern": "(?:^|[\\s;&|(`])(?:[^\\s;&|]*/)?(?:curl|wget|http|https|xh)\\b[^\\n;&|]*/api/rules\\b",
+      "consumer": "BOOL",
+      "disposition": "keep-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/direct-database-write-authority.yaml",
+      "location": "rules.direct-database-client-authority.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|exec\\s+|nohup\\s+|time\\s+|do\\s+|then\\s+|else\\s+|env\\s+(?:-\\S+\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)*(?:(?:[^\\s;&|]*/)?(?:caffeinate|arch|script)\\b[^;&|\\n]*\\s)?(?:[^\\s;&|]*/)?(?:psql|pgcli|pgbench|pg_restore|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|clusterdb)(?=\\s|$|[;&|)])",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/direct-database-write-authority.yaml",
+      "location": "rules.container-database-client-authority.effects[0].command_pattern",
+      "pattern": "(?:^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|exec\\s+|nohup\\s+|time\\s+|do\\s+|then\\s+|else\\s+|env\\s+(?:-\\S+\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)*(?:[^\\s;&|]*/)?(?:docker|podman)(?:-compose)?(?:\\s+-(?:\"[^\"]*\"|'[^']*'|[^\\s\"'|;&])+(?:\\s+(?!(?:exec|run|container|compose)\\b)(?!-[^\\s])(?:\"[^\"]*\"|'[^']*'|[^\\s\"'|;&])+)?)*\\s+(?:(?:container|compose)(?:\\s+-(?:\"[^\"]*\"|'[^']*'|[^\\s\"'|;&])+(?:\\s+(?!(?:exec|run)\\b)(?!-[^\\s])(?:\"[^\"]*\"|'[^']*'|[^\\s\"'|;&])+)?)*\\s+)?(?:exec|run)\\b[^|\\n]*?(?:[\\s='\"/])(?:psql|pgcli|pgbench|pg_restore|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|clusterdb)(?=[\\s'\";&|)]|$)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/direct-database-write-authority.yaml",
+      "location": "rules.inline-database-driver-authority.effects[0].command_pattern",
+      "pattern": "(?:^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|exec\\s+|nohup\\s+|time\\s+|do\\s+|then\\s+|else\\s+|env\\s+(?:-\\S+\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)*(?:(?:[^\\s;&|]*/)?uv\\s+run\\s+(?:-\\S+\\s+)*)?(?:[^\\s;&|]*/)?python(?:3(?:\\.\\d+)?)?(?=\\s|$)[^\\n]*?(?:\\s-[A-Za-z]*c(?=[\\s'\"]|$)|<<)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/direct-database-write-authority.yaml",
+      "location": "rules.inline-database-driver-authority.effects[0].command_not_pattern",
+      "pattern": "^(?![\\s\\S]*(?:\\bimport(?:[ \\t]|\\\\\\n)+(?:[\\w.]+(?:(?:[ \\t]|\\\\\\n)+as(?:[ \\t]|\\\\\\n)+\\w+)?(?:[ \\t]|\\\\\\n)*,(?:[ \\t]|\\\\\\n)*)*(?:psycopg|asyncpg)|\\bfrom(?:[ \\t]|\\\\\\n)+(?:psycopg|asyncpg)|\\b(?:__import__|import_module)\\s*\\([^)]*?['\"](?:psycopg|asyncpg)|['\"](?:[^'\"\\s]*/)?(?:psql|pgcli|pgbench|pg_restore|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|clusterdb)(?=[\\s'\"])))",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/mcp-server-management-authority.yaml",
+      "location": "rules.mcp-server-management-cli-authority.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+|sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+|(?:[^\\s;&|]*/)?env(?:\\s+(?:-u|--unset|-C|--chdir)\\s+\\S+|\\s+-[^\\s;&|]*|\\s+[A-Za-z_][A-Za-z0-9_]*=\\S*)*\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby\\s+(?:--config(?:=[^\\s;&|]*|\\s+[^\\s;&|]*)\\s+)*mcp-proxy\\s+(?:add-server|import-server|remove-server|auth)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/mcp-server-management-authority.yaml",
+      "location": "rules.mcp-server-management-http-authority.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+|sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+|(?:[^\\s;&|]*/)?env(?:\\s+(?:-u|--unset|-C|--chdir)\\s+\\S+|\\s+-[^\\s;&|]*|\\s+[A-Za-z_][A-Za-z0-9_]*=\\S*)*\\s+)*(?:[^\\s;&|]*/)?curl\\b(?=[^\\n;&|]*/api/mcp/servers)(?=[^\\n;&|]*(?:(?:\\s-[sSfLvkigN]*X|\\s--request)(?:\\s*|=)[\"']?(?!(?:GET|HEAD)\\b)[A-Za-z]|\\s-[sSfLvkigN]*[dFT]|\\s--data|\\s--json|\\s--form|\\s--upload-file))",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/no-comms-attach.yaml",
+      "location": "rules.no-comms-attach.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby(?:\\s+--config(?:=|\\s+)(?:'[^']*'|\"[^\"]*\"|[^\\s;&|]+))*(?:\\s+--)?\\s+comms(?:\\s+--)?\\s+attach(?=$|[\\s;&|<>()`])",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/require-pytest-guard-env.yaml",
+      "location": "rules.require-pytest-guard-env.effect.command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+|python3?\\s+-m\\s+)?pytest(?=$|[\\s;&|<>()`])",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/require-pytest-guard-env.yaml",
+      "location": "rules.require-pytest-guard-env.effect.command_not_pattern",
+      "pattern": "(?s)(?:(?=.*GOBBY_TEST_PROTECT=1)(?=.*DATABASE_URL=)|\\bpytest\\b[^\\n;&|]*\\s--(?:version|help)\\b)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/require-uv.yaml",
+      "location": "rules.require-uv.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|]))\\s*(?:sudo\\s+)?(?:pip3?\\b|python(?:\\d+(?:\\.\\d+)?)?\\s+-m\\s+pip\\b)",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/workflow-cli-authority.yaml",
+      "location": "rules.workflow-definition-cli-authority.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby\\s+(?:--config(?:=[^\\s;&|]*|\\s+[^\\s;&|]*)\\s+)*(?:(?:rules|pipelines)\\s+import\\b|sync\\b(?![^\\n;&|]*--verify-only(?=\\s|$|[;&|]))|install\\b)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/workflow-cli-authority.yaml",
+      "location": "rules.rule-enforcement-cli-authority.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby\\s+(?:--config(?:=[^\\s;&|]*|\\s+[^\\s;&|]*)\\s+)*rules\\s+(?:enable|disable)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/workflow-cli-authority.yaml",
+      "location": "rules.session-variable-cli-authority.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby\\s+(?:--config(?:=[^\\s;&|]*|\\s+[^\\s;&|]*)\\s+)*variables\\s+set\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/tool-hygiene/workflow-cli-authority.yaml",
+      "location": "rules.mcp-cli-operator-boundary.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby\\s+(?:--config(?:=[^\\s;&|]*|\\s+[^\\s;&|]*)\\s+)*(?:mcp-proxy\\s+call-tool|agents\\s+spawn)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/block-git-clone-interactive.yaml",
+      "location": "rules.block-git-clone-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+clone(?=\\s|$|&&|;|\\|)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/block-git-clone.yaml",
+      "location": "rules.block-git-clone.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+clone(?=\\s|$|&&|;|\\|)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/block-git-worktree-mutations-interactive.yaml",
+      "location": "rules.block-git-worktree-mutations-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+worktree\\s+(?:add|remove|move|prune|repair)(?=\\s|$|&&|;|\\|)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/block-git-worktree-mutations.yaml",
+      "location": "rules.block-git-worktree-mutations.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+worktree\\s+(?:add|remove|move|prune|repair)(?=\\s|$|&&|;|\\|)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-bash-sleep.yaml",
+      "location": "rules.no-bash-sleep.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?sleep\\s+",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-daemon-management.yaml",
+      "location": "rules.no-daemon-start-stop-or-force.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:(?:[^\\s;&|]*/)?env\\s+(?:-i\\s+|--ignore-environment\\s+|-u\\s*\\S+\\s+|--unset(?:=|\\s+)\\S+\\s+|-\\s+|--\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)?(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby\\s+(?:(?:start|stop)\\b|(?:restart|cutover)\\b[^;&|\\n]*\\s--(?:force|allow-dirty)\\b)",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-daemon-management.yaml",
+      "location": "rules.no-daemon-management.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:(?:[^\\s;&|]*/)?env\\s+(?:-i\\s+|--ignore-environment\\s+|-u\\s*\\S+\\s+|--unset(?:=|\\s+)\\S+\\s+|-\\s+|--\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)?(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?gobby\\s+(start|stop|restart|cutover)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-daemon-management.yaml",
+      "location": "rules.no-daemon-management-http.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:(?:[^\\s;&|]*/)?env\\s+(?:-i\\s+|--ignore-environment\\s+|-u\\s*\\S+\\s+|--unset(?:=|\\s+)\\S+\\s+|-\\s+|--\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)?(?:[^\\s;&|]*/)?curl\\b.*(/api/admin/restart|/api/admin/shutdown)",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-data-exfiltration.yaml",
+      "location": "rules.no-curl-upload.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?curl\\b[^|;&]*\\s(?:-[A-Za-z]*[dTF]\\b|--(?:data(?:-[a-z]+)?|form(?:-string)?|upload-file|json)\\b)",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-data-exfiltration.yaml",
+      "location": "rules.no-curl-upload.effects[0].command_not_pattern",
+      "pattern": "(?i)^(?!.*https?://(?!(?:localhost|127\\.0\\.0\\.1|\\[::1\\]|0\\.0\\.0\\.0)(?::\\d+)?(?:[/\\s'\"]|$))).*\\bhttps?://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]|0\\.0\\.0\\.0)(?::\\d+)?(?:[/\\s'\"]|$)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-data-exfiltration.yaml",
+      "location": "rules.no-wget-upload.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?wget\\b[^|;&]*\\s--(?:post-(?:data|file)|body-(?:data|file))\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-data-exfiltration.yaml",
+      "location": "rules.no-wget-upload.effects[0].command_not_pattern",
+      "pattern": "(?i)^(?!.*https?://(?!(?:localhost|127\\.0\\.0\\.1|\\[::1\\]|0\\.0\\.0\\.0)(?::\\d+)?(?:[/\\s'\"]|$))).*\\bhttps?://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]|0\\.0\\.0\\.0)(?::\\d+)?(?:[/\\s'\"]|$)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-data-exfiltration.yaml",
+      "location": "rules.no-remote-copy.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:scp|sftp)\\s",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-data-exfiltration.yaml",
+      "location": "rules.no-secret-read.effects[0].command_pattern",
+      "pattern": "\\.gobby/\\.?capability_signing_key(?:-[^/\\s]*)?|\\.ssh/|\\.aws/credentials|\\.netrc\\b|\\.config/gh/hosts\\.ya?ml|\\.npmrc\\b|\\.pypirc\\b",
+      "consumer": "BOOL",
+      "disposition": "keep-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-git-interactive.yaml",
+      "location": "rules.no-git-stash-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+stash(?!\\s+(?:list|show|--help|-h)(?=\\s|$|&&|;|\\|))(?=\\s|$|&&|;|\\|)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-git-interactive.yaml",
+      "location": "rules.no-destructive-git-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+(reset\\s+--hard|clean\\s+-[fdx]+|checkout\\s+(--\\s+)?\\.|restore\\s+\\.|branch\\s+-D|(?:revert|cherry-pick)\\s+--abort)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-git.yaml",
+      "location": "rules.no-git-stash.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+stash(?!\\s+(?:list|show|--help|-h)(?=\\s|$|&&|;|\\|))(?=\\s|$|&&|;|\\|)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-git.yaml",
+      "location": "rules.no-destructive-git.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+(reset\\s+--hard|clean\\s+-[fdx]+|checkout\\s+(--\\s+)?\\.|restore\\s+\\.|branch\\s+-D|(?:revert|cherry-pick)\\s+--abort)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-recursive-rm-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(\\x60\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?rm[ \\t]+(?:(?!--[ \\t]|'--'[ \\t]|\"--\"[ \\t])(?:[^\\s;&|()'\"\\\\]|'[^']*'|\"[^\"]*\")+[ \\t]+)*(?:-[A-Za-z]*[rR][A-Za-z]*|--(?:r|re|rec|recu|recur|recurs|recursi|recursiv|recursive))(?=\\s|$)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-secure-delete-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(shred|srm)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-truncate-interactive.effects[0].command_pattern",
+      "pattern": "(?:^|&&|;|\\|\\|)\\s*truncate\\b|(?:^|&&|;|\\|\\|)\\s*>\\s*['\"]?/(?!dev/null)",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-force-kill-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?kill\\s+(-\\w*9|-KILL)|(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?killall\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-recursive-permissions-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(\\x60\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:chmod|chown)[ \\t]+(?:(?!--[ \\t]|'--'[ \\t]|\"--\"[ \\t])(?:[^\\s;&|()'\"\\\\]|'[^']*'|\"[^\"]*\")+[ \\t]+)*(?:-[A-Za-z]*R[A-Za-z]*|--(?:rec|recu|recur|recurs|recursi|recursiv|recursive))(?=\\s|$)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-dd-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?dd\\s+",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-npm-publish-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*npm\\s+publish\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-twine-upload-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*twine\\s+upload\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-cargo-publish-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*cargo\\s+(?:\\+\\S+\\s+)?publish\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell-interactive.yaml",
+      "location": "rules.no-gem-push-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*gem\\s+push\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-recursive-rm.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?rm\\s+(-\\w*r|--recursive)",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-secure-delete.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(shred|srm)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-truncate.effects[0].command_pattern",
+      "pattern": "(?:^|&&|;|\\|\\|)\\s*truncate\\b|(?:^|&&|;|\\|\\|)\\s*>\\s*['\"]?/(?!dev/null)",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-force-kill.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?kill\\s+(-\\w*9|-KILL)|(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?killall\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-recursive-permissions.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(chmod|chown)\\s+.*-R\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-dd.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?dd\\s+",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-npm-publish.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*npm\\s+publish\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-twine-upload.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*twine\\s+upload\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-cargo-publish.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*cargo\\s+(?:\\+\\S+\\s+)?publish\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-destructive-shell.yaml",
+      "location": "rules.no-gem-push.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*gem\\s+push\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-external-github.yaml",
+      "location": "rules.no-external-github-issues.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?gh\\s+issue\\s+create\\b.*(?:--repo\\b|-R\\b)|(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?gh\\s+(?:--repo\\s+\\S+|-R\\s+\\S+)\\s+issue\\s+create\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-force-push-interactive.yaml",
+      "location": "rules.no-force-push-interactive.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+push\\s+.*(?:--force(?:-with-lease|-if-includes)?|-f)(?:\\s|$)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-force-push.yaml",
+      "location": "rules.no-force-push.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+push\\s+.*(?:--force(?:-with-lease|-if-includes)?|-f)(?:\\s|$)",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-full-test-suite.yaml",
+      "location": "rules.no-full-pytest-suite.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?(?:python3?\\s+-m\\s+)?pytest(?=$|[\\s;&|<>()`])",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-full-test-suite.yaml",
+      "location": "rules.no-full-pytest-suite.effects[0].command_not_pattern",
+      "pattern": "\\bpytest\\b[^\\n;&|]*[^\\S\\n](?:-k|--version\\b|--help\\b|[^\\s;&|-]\\S*\\.py\\b|['\"]?(?:[^\\s;&|'\"-][^\\s;&|]*/)?tests/[^\\s/;&|'\"]+)",
+      "consumer": "BOOL",
+      "disposition": "keep-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-full-test-suite.yaml",
+      "location": "rules.no-full-vitest-suite.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:npx\\s+|pnpm\\s+(?:exec\\s+)?|yarn\\s+|npm\\s+exec\\s+)?(vitest|jest)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-full-test-suite.yaml",
+      "location": "rules.no-full-vitest-suite.effects[0].command_not_pattern",
+      "pattern": "\\b(vitest|jest)\\b(?!\\s+related\\b)[^\\n;&|]*(?:__tests__/\\S+\\.(ts|js|tsx|jsx)|\\S+\\.(test|spec)\\.(ts|js|tsx|jsx))\\b|\\b(vitest|jest)\\b(?!\\s+related\\b)[^\\n;&|]*(-t|--testNamePattern|--testPathPattern)([^\\S\\n]+|=)|\\b(vitest|jest)\\b[^\\n;&|]*[^\\S\\n]--(?:version|help)\\b|\\bvitest[^\\S\\n]+related\\b(?:[^\\S\\n]+(?:--(?:run|no-coverage|silent|passWithNoTests)|--reporter(?:=[^\\s;&|]+|[^\\S\\n]+[^\\s;&|]+)))*[^\\S\\n]+(?![-)}])[^\\s;&|]+",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-full-test-suite.yaml",
+      "location": "rules.no-full-cargo-test.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?cargo\\s+(?:\\+\\S+\\s+)?test\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-full-test-suite.yaml",
+      "location": "rules.no-full-cargo-test.effects[0].command_not_pattern",
+      "pattern": "\\bcargo\\s+(?:\\+\\S+\\s+)?test\\b[^\\n;&|]*(?:[^\\S\\n](?:-p|--package|--test|--bin)[^\\S\\n]+\\S+|[^\\S\\n](?![-)}])[^\\s;&|]+)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-full-test-suite.yaml",
+      "location": "rules.no-full-go-test.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?go\\s+test\\b[^\\n;&|]*\\s\\./\\.\\.\\.(?=\\s|$|[;&|])",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-git-push.yaml",
+      "location": "rules.no-git-push.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+push\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-invalid-git-flags.yaml",
+      "location": "rules.no-invalid-git-flags.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+(show|log)\\s+.*--no-stat",
+      "consumer": "BOOL",
+      "disposition": "rewrite"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-package-install.yaml",
+      "location": "rules.no-npm-install.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?npm\\s+(install|i|add)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-package-install.yaml",
+      "location": "rules.no-yarn-add.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?yarn\\s+add\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-package-install.yaml",
+      "location": "rules.no-pip-install.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?pip3?\\s+install\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-package-install.yaml",
+      "location": "rules.no-uv-add.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?uv\\s+(add|pip\\s+install)\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-package-install.yaml",
+      "location": "rules.no-cargo-add.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?cargo\\s+add\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-package-install.yaml",
+      "location": "rules.no-gem-install.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?gem\\s+install\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-package-install.yaml",
+      "location": "rules.no-brew-install.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?brew\\s+install\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-process-environment-listing.yaml",
+      "location": "rules.no-process-environment-listing.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*|sudo|command|do|then|else|env|exec|nice|time|xargs|watch|rtk|timeout|gtimeout|caffeinate|stdbuf|ionice|setsid|nohup|-\\S+|\\d+(?:\\.\\d+)?[smhd]?)\\s+)*(?:(?:(?:[^\\s;&|]*/)?ps|\\$\\{?GOBBY_PS_SHIM\\}?)(?=[ \\t\\n)]|$)(?!(?=(?:[ \\t]+(?:-[AaxrwW]*o[ \\t]*(?:pid|ppid|pgid|uid|user|gid|group|etimes?|time|stat|state|tt|tty|lstart|start|pcpu|pmem|rss|vsz|nice|pri|ucomm)(?:=[A-Za-z0-9_]*)?(?:,(?:pid|ppid|pgid|uid|user|gid|group|etimes?|time|stat|state|tt|tty|lstart|start|pcpu|pmem|rss|vsz|nice|pri|ucomm)(?:=[A-Za-z0-9_]*)?)*(?=[ \\t\\n;&|)]|$)|-[AaxrwW]+|-[pqUGgt][ \\t]*[A-Za-z0-9_][A-Za-z0-9_.,:]*))*[ \\t]+-[AaxrwW]*o[ \\t]*(?:pid|ppid|pgid|uid|user|gid|group|etimes?|time|stat|state|tt|tty|lstart|start|pcpu|pmem|rss|vsz|nice|pri|ucomm)(?:=[A-Za-z0-9_]*)?(?:,(?:pid|ppid|pgid|uid|user|gid|group|etimes?|time|stat|state|tt|tty|lstart|start|pcpu|pmem|rss|vsz|nice|pri|ucomm)(?:=[A-Za-z0-9_]*)?)*(?=[ \\t\\n;&|)]|$)(?:[ \\t]+(?:-[AaxrwW]*o[ \\t]*(?:pid|ppid|pgid|uid|user|gid|group|etimes?|time|stat|state|tt|tty|lstart|start|pcpu|pmem|rss|vsz|nice|pri|ucomm)(?:=[A-Za-z0-9_]*)?(?:,(?:pid|ppid|pgid|uid|user|gid|group|etimes?|time|stat|state|tt|tty|lstart|start|pcpu|pmem|rss|vsz|nice|pri|ucomm)(?:=[A-Za-z0-9_]*)?)*(?=[ \\t\\n;&|)]|$)|-[AaxrwW]+|-[pqUGgt][ \\t]*[A-Za-z0-9_][A-Za-z0-9_.,:]*))*[ \\t]*(?:[;&|\\n)]|$)))|(?:[^\\s;&|]*/)?pgrep(?:(?=[^;&|\\n]*\\s(?:-[A-Za-z]*l|--list-name\\b))(?=[^;&|\\n]*\\s(?:-[A-Za-z]*f|--full\\b))\\s|\\s+(?:[^\\s;&|]+\\s+)*?(?:-[A-Za-z]*a|--list-full\\b))|[^;&|\\n]*/proc/[^\\s/]+/environ\\b)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-push.yaml",
+      "location": "rules.no-push.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?git(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|--namespace(?:=|\\s+)\\S+|--exec-path(?:=|\\s+)\\S+|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks))*\\s+push\\b",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-quoted-ps-shim.yaml",
+      "location": "rules.no-quoted-ps-shim.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*|sudo|command|do|then|else|env|exec|nice|time|xargs|watch|rtk|timeout|gtimeout|caffeinate|stdbuf|ionice|setsid|nohup|-\\S+|\\d+(?:\\.\\d+)?[smhd]?)\\s+)*(?:[\\x22\\x27]\\$\\{?GOBBY_PS_SHIM|\\$GOBBY_PS_SHIM(?!\\}?(?:[ \\t\\n;&|)]|$))|\\$\\{(?!GOBBY_PS_SHIM\\}(?:[ \\t\\n;&|)]|$))[^}]*GOBBY_PS_SHIM)",
+      "consumer": "BOOL",
+      "disposition": "fallback"
+    },
+    {
+      "source": "src/gobby/install/shared/workflows/rules/worker-safety/no-remote-exec.yaml",
+      "location": "rules.no-remote-exec.effects[0].command_pattern",
+      "pattern": "(?s).",
+      "consumer": "BOOL",
+      "disposition": "as-written"
+    },
+    {
+      "source": ".gobby/workflows/rules/quiet-hours.yaml",
+      "location": "rules.quiet-hours-daemon-management.effects[0].command_pattern",
+      "pattern": "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|exec\\s+|do\\s+|then\\s+|else\\s+|(?:[^\\s;&|]*/)?env\\s+(?:(?:-[^\\s;&|]+(?:\\s+[^\\s;&|=-][^\\s;&|=]*)?|[A-Za-z_][A-Za-z0-9_]*=[^\\s;&|]*)\\s+)*?|(?:[^\\s;&|]*/)?uv\\s+(?:-[^\\s;&|]+(?:\\s+[^\\s;&|-][^\\s;&|]*)?\\s+)*?run\\s+(?:-[^\\s;&|]+(?:\\s+[^\\s;&|-][^\\s;&|]*)?\\s+)*?)*(?:[^\\s;&|]*/)?(?:gobby\\s+(?:start|stop|restart|cutover)\\b|python[0-9.]*\\s+-m\\s+gobby\\.runner\\b|curl\\b.*/api/admin/(?:restart|shutdown))",
+      "consumer": "BOOL",
+      "disposition": "rewrite-unicode"
+    }
+  ]
+}
