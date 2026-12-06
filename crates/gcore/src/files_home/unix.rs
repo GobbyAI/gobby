@@ -10,6 +10,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use uuid::Uuid;
 
@@ -37,6 +38,12 @@ pub(super) struct Held {
     pub(super) root_anchor: Anchor,
     pub(super) ancestors: Vec<Anchor>,
     pub(super) capture: Option<OwnedFd>,
+    /// The export policy: a symlink or non-regular leaf is refused before staging and again
+    /// before the rename.
+    pub(super) regular_leaf: bool,
+    /// The parent of each directory link the hold created, synced once before the first
+    /// publication.
+    pub(super) created: Mutex<Vec<OwnedFd>>,
 }
 
 /// A descendant's parent directory, reached from the root, and the leaf name below it.
@@ -171,10 +178,7 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         identity: sys::identity(&status),
     };
 
-    let mut capture_name = b".".to_vec();
-    capture_name.extend_from_slice(name.as_bytes());
-    capture_name.extend_from_slice(b".gobby-capture");
-    let capture_name = sys::c_name(&capture_name)?;
+    let capture_name = capture_name(name.as_bytes())?;
     let capture = open_capture(
         &parent,
         &capture_name,
@@ -191,14 +195,24 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         root_anchor,
         ancestors,
         capture,
+        regular_leaf: false,
+        created: Mutex::new(Vec::new()),
     };
     Ok((held, parked))
+}
+
+/// The capture directory's name for a root named `root`: `.<root>.gobby-capture`, beside it.
+pub(super) fn capture_name(root: &[u8]) -> Result<CString, FilesHomeError> {
+    let mut name = b".".to_vec();
+    name.extend_from_slice(root);
+    name.extend_from_slice(b".gobby-capture");
+    Ok(sys::c_name(&name)?)
 }
 
 /// Creates the capture directory 0700 below `parent` when it is absent and opens it without
 /// following a symlink. It is usable only as a directory the effective uid owns, with no group
 /// or other bits, on the root's device; otherwise `None`, and `unlink_if` is unavailable.
-fn open_capture(
+pub(super) fn open_capture(
     parent: &OwnedFd,
     name: &CStr,
     root_dev: u64,
@@ -244,7 +258,7 @@ fn open_capture(
 }
 
 /// The entries an interrupted `unlink_if` left in the capture directory, each logged.
-fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
+pub(super) fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
     match sys::list_directory(capture) {
         Ok(names) => names
             .into_iter()
@@ -460,12 +474,14 @@ impl FilesHome {
     ) -> Result<Published, FilesHomeError> {
         self.revalidate()?;
         let parent = self.open_parent(rel)?;
+        self.refuse_special_leaf(&parent)?;
         let directory = parent.directory.as_raw_fd();
         let leaf = parent.leaf.to_string_lossy();
         let temp = sys::temp_name(&leaf)?;
         let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
         let staged = (|| {
-            stream_into(&mut file, src, limit, cancel)?;
+            stream_into(&mut file, src, limit, cancel, &self.hooks)?;
+            self.sync_created_links()?;
             if let Some(before_publish) = before_publish {
                 let identity = sys::identity(&sys::fstat(file.as_fd())?);
                 before_publish(identity)?;
@@ -514,8 +530,40 @@ impl FilesHome {
             return Err(FilesHomeError::IdentityChanged);
         }
         pause!(&self.hooks, AfterRevalidate);
+        self.refuse_special_leaf(parent)?;
         let directory = parent.directory.as_raw_fd();
         Ok(sys::rename_at(directory, temp, directory, &parent.leaf)?)
+    }
+
+    /// Under the export policy, refuses a symlink or non-regular leaf; a missing leaf passes.
+    /// Other holds publish over any leaf.
+    fn refuse_special_leaf(&self, parent: &Parent) -> Result<(), FilesHomeError> {
+        if self.held.regular_leaf {
+            regular_leaf(parent)?;
+        }
+        Ok(())
+    }
+
+    /// Syncs the parent of every directory link the hold created, once, so a published file
+    /// is not left below a directory whose own entry may not survive a crash.
+    fn sync_created_links(&self) -> Result<(), FilesHomeError> {
+        let mut created = self
+            .held
+            .created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for directory in created.iter() {
+            fault!(&self.hooks, CreatedDirectorySync)?;
+            sys::sync_directory(directory)?;
+        }
+        created.clear();
+        Ok(())
+    }
+
+    /// The regular file at `rel` and its identity, or `None` when nothing holds the name.
+    pub(super) fn observe_unix(&self, rel: &RelPath) -> Result<Option<Identity>, FilesHomeError> {
+        self.revalidate()?;
+        regular_leaf(&self.open_parent(rel)?)
     }
 
     pub(super) fn unlink_if_unix(
@@ -639,6 +687,7 @@ fn stream_into(
     mut src: impl Read,
     limit: u64,
     cancel: &Cancel,
+    hooks: &Hooks,
 ) -> Result<(), FilesHomeError> {
     let mut buffer = vec![0; CHUNK];
     let mut total: u64 = 0;
@@ -661,6 +710,21 @@ fn stream_into(
     if cancel.is_cancelled() {
         return Err(FilesHomeError::Cancelled);
     }
+    fault!(hooks, FileSync)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// The regular file at `parent`'s leaf, or `None` when nothing holds the name. A symlink,
+/// dangling or not, and any other non-regular entry are refused without being followed.
+fn regular_leaf(parent: &Parent) -> Result<Option<Identity>, FilesHomeError> {
+    match sys::stat_at(parent.directory.as_raw_fd(), &parent.leaf) {
+        Ok(status) => match status.st_mode & libc::S_IFMT {
+            libc::S_IFREG => Ok(Some(sys::identity(&status))),
+            libc::S_IFLNK => Err(FilesHomeError::Symlink),
+            _ => Err(FilesHomeError::NotRegular),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }

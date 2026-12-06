@@ -20,9 +20,12 @@ use std::io::ErrorKind;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use super::sys::{self, DIRECTORY_FLAGS};
-use super::unix::{Anchor, Held, effective_uid, refuse_component};
+use super::unix::{
+    Anchor, Held, capture_name, effective_uid, list_parked, open_capture, refuse_component,
+};
 use super::{FilesHomeError, Hooks, RelName, Untrusted};
 
 /// A group database entry, as `getgrgid_r` reports it.
@@ -129,11 +132,16 @@ pub(super) fn hold_export(
         Place::Above
     };
     let mut anchors = vec![anchor_of(&directory, &walked, euid, root_place, hooks)?];
+    let mut created_links = Vec::new();
+    let mut parent = None;
     let last = names.len();
     for (index, name) in names.iter().enumerate() {
         let is_anchor = index + 1 == last;
         let (next, created) = open_component(&directory, name, create_anchor)?;
-        directory = next;
+        if created {
+            created_links.push(directory.try_clone()?);
+        }
+        parent = Some(std::mem::replace(&mut directory, next));
         walked.push(name);
         let place = if is_anchor {
             Place::Anchor
@@ -148,19 +156,33 @@ pub(super) fn hold_export(
         }
     }
     for name in suffix {
-        let (next, _created) = open_component(&directory, OsStr::new(name), true)?;
-        directory = next;
+        let (next, created) = open_component(&directory, OsStr::new(name), true)?;
+        if created {
+            created_links.push(directory.try_clone()?);
+        }
+        parent = Some(std::mem::replace(&mut directory, next));
         walked.push(name);
         anchors.push(anchor_of(&directory, &walked, euid, Place::Suffix, hooks)?);
     }
     let root_anchor = anchors.pop().ok_or(FilesHomeError::InvalidPath)?;
+    let (capture, parked) = match (&parent, walked.file_name()) {
+        (Some(parent), Some(root)) => {
+            let name = capture_name(root.as_bytes())?;
+            let capture = open_capture(parent, &name, root_anchor.identity.dev, euid, hooks);
+            let parked = capture.as_ref().map(list_parked).unwrap_or_default();
+            (capture, parked)
+        }
+        _ => (None, Vec::new()),
+    };
     let held = Held {
         root: directory,
         root_anchor,
         ancestors: anchors,
-        capture: None,
+        capture,
+        regular_leaf: true,
+        created: Mutex::new(created_links),
     };
-    Ok((held, Vec::new()))
+    Ok((held, parked))
 }
 
 /// Opens `name` below `directory` without following a symlink; a missing name is created at

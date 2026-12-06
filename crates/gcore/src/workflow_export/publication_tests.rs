@@ -13,27 +13,6 @@ const AFTER: &[u8] = b"replacement\0\xfe";
 const COMPETITOR: &[u8] = b"competing entry";
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-// The red has no mutation methods yet. Remove this test-only trait when the inherent
-// operations arrive. Production code never sees these stand-ins.
-#[derive(Debug)]
-struct PendingObservation;
-
-trait PendingExportMutation {
-    fn replace(&self, _: &ExportName, _: &[u8]) -> Result<Published, ExportError> {
-        Err(FilesHomeError::Unsupported.into())
-    }
-
-    fn observe(&self, _: &ExportName) -> Result<Option<PendingObservation>, ExportError> {
-        Err(FilesHomeError::Unsupported.into())
-    }
-
-    fn unlink_checked(&self, _: PendingObservation) -> Result<Unlinked, ExportError> {
-        Err(FilesHomeError::Unsupported.into())
-    }
-}
-
-impl PendingExportMutation for ExportRoot {}
-
 fn workflow_path(checkout: &Path) -> PathBuf {
     checkout.join(".gobby/workflows/rules")
 }

@@ -455,6 +455,20 @@ impl FilesHome {
         }
     }
 
+    /// The identity of the regular file at `rel`, or `None` when nothing holds the name. A
+    /// symlink or other non-regular entry is refused and left in place.
+    pub(crate) fn observe(&self, rel: &RelPath) -> Result<Option<Identity>, FilesHomeError> {
+        #[cfg(unix)]
+        {
+            self.observe_unix(rel)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel;
+            Err(FilesHomeError::Unsupported)
+        }
+    }
+
     /// Opens or creates every directory of `rel` below the root, each created 0700.
     pub fn ensure_dir(&self, rel: &RelPath) -> Result<(), FilesHomeError> {
         #[cfg(unix)]

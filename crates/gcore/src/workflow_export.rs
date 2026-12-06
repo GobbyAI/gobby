@@ -10,7 +10,11 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::files_home::{FilesHome, FilesHomeError};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::files_home::{
+    Cancel, FilesHome, FilesHomeError, Identity, Published, RelPath, Unlinked,
+};
 
 #[path = "workflow_export/home.rs"]
 mod home;
@@ -58,6 +62,8 @@ pub enum ExportError {
     InvalidComponent,
     #[error("could not determine the home directory")]
     HomeUnresolved,
+    #[error("the observation was made through another export root")]
+    ForeignObservation,
     #[error(transparent)]
     Files(#[from] FilesHomeError),
 }
@@ -84,12 +90,21 @@ impl ExportName {
 /// A held export directory.
 #[derive(Debug)]
 pub struct ExportRoot {
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "publication and unlink read it from green 4")
-    )]
     home: FilesHome,
+    /// Distinguishes this hold from every other, so an observation is used only by its own.
+    id: u64,
 }
+
+/// A regular file [`ExportRoot::observe`] found: its name and identity, bound to that root.
+#[derive(Debug)]
+pub struct ObservedExport {
+    root: u64,
+    name: ExportName,
+    identity: Identity,
+}
+
+/// The next [`ExportRoot`] instance id.
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// The anchor of an export walk, whether the anchor may be created, and the suffix below it.
 type Destination<'a> = (PathBuf, bool, Vec<&'a str>);
@@ -131,10 +146,43 @@ impl ExportRoot {
         Self::walk_hooked(coverage_destination(checkout, project, root_task)?, hook)
     }
 
+    /// Publishes exactly `bytes` as `name`: a 0600 same-directory temp file is written and
+    /// synced, the directory links this hold created are synced, the root chain and a regular
+    /// or missing leaf are checked again, and the temp is renamed over the name through the
+    /// held descriptor, then the directory is synced. A symlink or non-regular leaf is refused
+    /// before staging and before the rename. A failure before the rename removes only the temp.
+    pub fn replace(&self, name: &ExportName, bytes: &[u8]) -> Result<Published, ExportError> {
+        let limit = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let rel = RelPath::new(name.as_str())?;
+        Ok(self.home.write_stream(&rel, bytes, limit, &Cancel::new())?)
+    }
+
+    /// The regular file named `name`, or `None` when nothing holds the name. A symlink,
+    /// dangling or not, and any other non-regular entry are refused and left in place.
+    pub fn observe(&self, name: &ExportName) -> Result<Option<ObservedExport>, ExportError> {
+        let rel = RelPath::new(name.as_str())?;
+        Ok(self.home.observe(&rel)?.map(|identity| ObservedExport {
+            root: self.id,
+            name: name.clone(),
+            identity,
+        }))
+    }
+
+    /// Removes the observed file only when its name still holds that object, through the
+    /// held root's capture: another object found there is restored (`Changed`), or parked
+    /// when a third took the name (`Conflict`). An observation from another root is refused.
+    pub fn unlink_checked(&self, observed: ObservedExport) -> Result<Unlinked, ExportError> {
+        if observed.root != self.id {
+            return Err(ExportError::ForeignObservation);
+        }
+        let rel = RelPath::new(observed.name.as_str())?;
+        Ok(self.home.unlink_if(&rel, observed.identity)?)
+    }
+
     fn walk(destination: Destination<'_>) -> Result<Self, ExportError> {
         let (anchor, create, suffix) = destination;
         let home = FilesHome::hold_export(&anchor, create, &suffix)?;
-        Ok(Self { home })
+        Ok(Self::held(home))
     }
 
     #[cfg(test)]
@@ -144,7 +192,12 @@ impl ExportRoot {
     ) -> Result<Self, ExportError> {
         let (anchor, create, suffix) = destination;
         let home = FilesHome::hold_export_hooked(&anchor, create, &suffix, hook)?;
-        Ok(Self { home })
+        Ok(Self::held(home))
+    }
+
+    fn held(home: FilesHome) -> Self {
+        let id = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+        Self { home, id }
     }
 }
 
