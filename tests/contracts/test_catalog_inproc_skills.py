@@ -21,11 +21,18 @@ import hashlib
 from collections.abc import Callable, Mapping
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Never, cast
 
 import pytest
 from clawcare.scanner.rules import resolve_rules
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 
+from gobby.servers.auth_service import AuthService
+from gobby.servers.grant_auth import AuthDecision
+from gobby.servers.middleware.auth import AuthMiddleware
+from gobby.utils.local_token import SESSION_TOKEN_KIND, AgentApiTokenClaims
 from tests.contracts import pilot_policy
 from tests.contracts.catalog import corpus
 from tests.contracts.catalog.catalog_skills import targets, zip_seeds
@@ -37,6 +44,9 @@ from tests.contracts.test_catalog_replay_skills import (
     MCP_ROWS,
     SCANNER_SCENARIOS,
 )
+
+if TYPE_CHECKING:
+    from gobby.servers.http import HTTPServer
 
 CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
 # The builders the cases name as targets, bound to the test hub database per test.
@@ -225,6 +235,63 @@ def test_every_inproc_case_is_named() -> None:
     assert CASES, "the catalog_skills family has no recorded in-process case"
     unnamed = sorted(set(CASES) - set(NAMED))
     assert not unnamed, f"in-process cases this target does not name: {unnamed}"
+
+
+def test_confined_browser_mcp_transport_refuses_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_database() -> Never:
+        raise AssertionError("the refused request reached the database")
+
+    async def run_db(
+        operation: Callable[[Request], AuthDecision], request: Request
+    ) -> AuthDecision:
+        return operation(request)
+
+    service = AuthService(no_database)
+    claims = AgentApiTokenClaims(
+        session_id="synthetic-session",
+        project_id="synthetic-project",
+        machine_id="synthetic-machine",
+        iat=0,
+        exp=3600,
+        kind=SESSION_TOKEN_KIND,
+    )
+    monkeypatch.setattr(service, "_session_is_live", lambda session: session == claims.session_id)
+    cookie = service.browser_sessions.create("synthetic-user", claims)
+
+    app = FastAPI()
+    server = SimpleNamespace(auth_service=service, run_db=run_db)
+    app.add_middleware(AuthMiddleware, server=cast("HTTPServer", server))
+    dispatches: list[str] = []
+
+    @app.post("/mcp")
+    async def dispatch() -> dict[str, bool]:
+        dispatches.append("tools/call")
+        return {"dispatched": True}
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        response = client.post(
+            "/mcp",
+            headers={"Cookie": f"gobby_session={cookie}"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "call_tool",
+                    "arguments": {
+                        "server_name": "gobby-skills",
+                        "tool_name": "list_skills",
+                        "arguments": {},
+                    },
+                },
+            },
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"error": "Request rejected", "code": "browser_authority_refused"}
+    assert dispatches == []
 
 
 @pytest.mark.parametrize("name", list(CASES) or [NO_CASE])

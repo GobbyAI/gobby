@@ -1,0 +1,109 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_list_browser_scope",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+  ],
+  "ledger_key": "HTTP GET /api/skills",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills",
+    "query": {
+      "project_id": "e187c0f8-77f2-504c-bc38-b1606b6e96cb",
+      "category": "synthetic-scope-list-match"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "e187c0f8-77f2-504c-bc38-b1606b6e96cb"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_list_browser_scope.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "skills": [
+        {
+          "id": "d03ea49b-01a8-5189-8a8f-54e7401c8421",
+          "name": "synscope-list-caller",
+          "description": "Synthetic scope skill",
+          "content": "# Synthetic scope skill",
+          "version": "1.0.0",
+          "license": null,
+          "compatibility": null,
+          "allowed_tools": null,
+          "metadata": {
+            "category": "synthetic-scope-list-match"
+          },
+          "source_path": null,
+          "source_type": "local",
+          "source_ref": null,
+          "hub_name": null,
+          "hub_slug": null,
+          "hub_version": null,
+          "enabled": true,
+          "always_apply": false,
+          "injection_format": "summary",
+          "project_id": "e187c0f8-77f2-504c-bc38-b1606b6e96cb",
+          "source": "project",
+          "deleted_at": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "200fd97c-d728-55cc-971e-9b539ca6bf63",
+          "name": "synscope-list-global",
+          "description": "Synthetic scope skill",
+          "content": "# Synthetic scope skill",
+          "version": "1.0.0",
+          "license": null,
+          "compatibility": null,
+          "allowed_tools": null,
+          "metadata": {
+            "category": "synthetic-scope-list-match"
+          },
+          "source_path": null,
+          "source_type": "local",
+          "source_ref": null,
+          "hub_name": null,
+          "hub_slug": null,
+          "hub_version": null,
+          "enabled": true,
+          "always_apply": false,
+          "injection_format": "summary",
+          "project_id": null,
+          "source": "installed",
+          "deleted_at": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}
