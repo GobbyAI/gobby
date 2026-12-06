@@ -14,12 +14,37 @@ use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 
 use crate::admission::BrowserScope;
+use crate::admission::grant::GrantRequirement;
 use crate::bootstrap::RouteBackend;
 use crate::family::FamilyContext;
 use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, StopMode};
 
 /// A boxed future that may borrow from the family or the request state for `'a`.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Compare's read point for one GET or HEAD: the ordered forward-only revision values the
+/// family read, compared for equality only. Each value is one the writing transaction
+/// advances under a row lock, so equal points mean no write to the rows the route reads
+/// committed between them. The values never appear in `Debug`, a log or a response.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReadPoint(Vec<i64>);
+
+impl ReadPoint {
+    /// The point for `revisions`, in the family's fixed order.
+    pub fn new(revisions: Vec<i64>) -> Self {
+        Self(revisions)
+    }
+}
+
+impl std::fmt::Debug for ReadPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadPoint(..)")
+    }
+}
+
+/// The family could not read its point; Compare records the pair `unstable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPointUnavailable;
 
 /// Where a claim runs relative to the front door's refusal gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +164,10 @@ pub trait RouteFamily<S>: Send + Sync {
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Proxy
     }
+    /// WebSocket ports installed when the effective family backend is Native.
+    fn websocket(&self, _state: &S) -> crate::family::websocket::WsFamilyPorts {
+        crate::family::websocket::WsFamilyPorts::default()
+    }
     /// False sends the request to the proxy unchanged, whatever the backend.
     fn claims(&self, _parts: &Parts) -> bool {
         true
@@ -155,6 +184,22 @@ pub trait RouteFamily<S>: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ProxiedCheck> + Send + 'a>> {
         Box::pin(async { ProxiedCheck::Skipped })
     }
+    /// Compare mode, claimed GET/HEAD from an admitted caller: a probe of the read point
+    /// for the rows this request reads, taken once before the paired legs and once after
+    /// both answer. `None`, the default, means the route has no probe.
+    ///
+    /// An override parses its selector with the same family function its read handler
+    /// calls, reads only the verified scope `Admission` carries in `parts`, and copies both
+    /// into owned values before returning, so the future borrows only the family.
+    /// A failure returns the unit error: the probe never formats a probe value or a
+    /// value-bearing error into panic text, because a caught panic's message still
+    /// reaches the runtime log through the default panic hook.
+    fn read_point(
+        &self,
+        _parts: &Parts,
+    ) -> Option<BoxFut<'_, Result<ReadPoint, ReadPointUnavailable>>> {
+        None
+    }
     /// Whether the front door answers a CORS preflight for `method` on `path` itself. A
     /// route-table family's `claims` may depend on the caller, which a preflight does not
     /// carry, so the family declares preflight ownership here without reference to any
@@ -170,6 +215,12 @@ pub trait RouteFamily<S>: Send + Sync {
     /// The rows of the family's claim table. A family with none is reached through its
     /// prefixes alone.
     fn route_claims(&self) -> &'static [RouteClaim] {
+        &[]
+    }
+    /// The runtime-grant routes the family binds. The front door admits a caller presenting a
+    /// grant on a bound route as `Caller::RuntimeGrant` while the family serves it natively;
+    /// a family with none leaves every grant route to the proxy.
+    fn grant_requirements(&self) -> &'static [GrantRequirement] {
         &[]
     }
     /// False leaves the family's claims unanswered, whatever their rows say.

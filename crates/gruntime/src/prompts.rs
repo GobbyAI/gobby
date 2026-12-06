@@ -374,7 +374,7 @@ async fn list_body(state: &RuntimeState, limit: i128, offset: i128) -> Result<Va
     let (limit_at, offset_at) = (filter.len() + 1, filter.len() + 2);
     let mut paged = filter.clone();
     paged.extend([&page_limit as &(dyn ToSql + Sync), &page_offset]);
-    let client = state.pool.get().await?;
+    let client = state.hub()?.get().await?;
     let rows = client
         .query(
             &format!(
@@ -450,7 +450,7 @@ pub(crate) async fn detail_route(
 
 /// The detail body as Starlette renders it, which refuses a non-finite float.
 async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<String>, Failure> {
-    let client = state.pool.get().await?;
+    let client = state.hub()?.get().await?;
     let Some(record) = effective_record(&**client, name, state.project.as_ref()).await? else {
         return Ok(None);
     };
@@ -718,7 +718,7 @@ async fn store(
     members: &SaveMembers,
 ) -> Result<(), Failure> {
     let project = state.project.as_ref();
-    let mut client = state.pool.get().await?;
+    let mut client = state.hub()?.get().await?;
     let transaction = client.transaction().await?;
     let existing = override_record(&*transaction, name, project).await?;
     let effective = match &existing {
@@ -810,7 +810,7 @@ pub(crate) async fn reset(State(state): State<Arc<RuntimeState>>, uri: Uri) -> R
 /// `delete_override`: finds the override, then deletes it by id. A row gone by then
 /// counts as no override.
 async fn remove_override(state: &RuntimeState, name: &str) -> Result<bool, Failure> {
-    let client = state.pool.get().await?;
+    let client = state.hub()?.get().await?;
     let Some(record) = override_record(&**client, name, state.project.as_ref()).await? else {
         return Ok(false);
     };

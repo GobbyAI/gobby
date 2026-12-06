@@ -467,7 +467,8 @@ fn read_kek_file(path: &Path) -> Result<Option<String>, SecretError> {
     }
     // Python only warns when the chmod fails; keep reading the same way.
     if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        log::warn!(
+        tracing::warn!(
+            target: "gobby.runtime",
             "could not restrict {} to mode 0600: {error}",
             path.display()
         );
@@ -532,12 +533,17 @@ fn publish_with(
             if !published {
                 return Err(error);
             }
-            log::warn!("could not remove temp file {}: {error}", temp.display());
+            tracing::warn!(
+                target: "gobby.runtime",
+                "could not remove temp file {}: {error}",
+                temp.display()
+            );
         }
         _ => {}
     }
     if published && let Err(error) = sync(directory) {
-        log::warn!(
+        tracing::warn!(
+            target: "gobby.runtime",
             "could not sync directory {} after publishing {}: {error}",
             directory.display(),
             path.display()

@@ -23,18 +23,18 @@
     },
     {
       "row": "MCP stdio gobby:call_tool",
-      "status": "partial",
-      "evidence": "red 0e19f5c50c232c0ac878a94e5279349f7be6734a green f07082bb13b03d3491a75559b217f4a024db2a0f test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_gw2_stdio::/)'; partial: gmcp over stdio still differs from Python by the divergences tracked in DIVERGENCES (crates/gdaemon/tests/mcp_gw2_stdio.rs): resultType \"complete\" in every result (all ten recorded stdio cases), the session_credential_unbound refusal text (mcp_stdio_gobby_list_tools and the three mux_stdio_*_unbound cases), and init_project with no arguments (projects_stdio_init_project); MCP-CRATE (#26015) owns them and moves this row to done"
+      "status": "done",
+      "evidence": "red 4959374b09474d07d8dcf5da7fcd55604c91f968 green 655f219454b6374e134b35bc2eda261dfd11c3e9 test Nextest 66105ff1-0c8c-423a-8893-74b9d1ecc5b1 on the isolated test hub: 15/15 passed, including live Python stdio parity for all three meta-tools and exact recorded stdio replies with the approved unbound text omission"
     },
     {
       "row": "MCP stdio gobby:get_tool_schema",
-      "status": "partial",
-      "evidence": "red 0e19f5c50c232c0ac878a94e5279349f7be6734a green f07082bb13b03d3491a75559b217f4a024db2a0f test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_gw2_stdio::/)'; partial: gmcp over stdio still differs from Python by the divergences tracked in DIVERGENCES (crates/gdaemon/tests/mcp_gw2_stdio.rs): resultType \"complete\" in every result (all ten recorded stdio cases), the session_credential_unbound refusal text (mcp_stdio_gobby_list_tools and the three mux_stdio_*_unbound cases), and init_project with no arguments (projects_stdio_init_project); MCP-CRATE (#26015) owns them and moves this row to done"
+      "status": "done",
+      "evidence": "red 4959374b09474d07d8dcf5da7fcd55604c91f968 green 655f219454b6374e134b35bc2eda261dfd11c3e9 test Nextest 66105ff1-0c8c-423a-8893-74b9d1ecc5b1 on the isolated test hub: 15/15 passed, including live Python stdio parity for all three meta-tools and exact recorded stdio replies with the approved unbound text omission"
     },
     {
       "row": "MCP stdio gobby:list_tools",
-      "status": "partial",
-      "evidence": "red 0e19f5c50c232c0ac878a94e5279349f7be6734a green f07082bb13b03d3491a75559b217f4a024db2a0f test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_gw2_stdio::/)'; partial: gmcp over stdio still differs from Python by the divergences tracked in DIVERGENCES (crates/gdaemon/tests/mcp_gw2_stdio.rs): resultType \"complete\" in every result (all ten recorded stdio cases), the session_credential_unbound refusal text (mcp_stdio_gobby_list_tools and the three mux_stdio_*_unbound cases), and init_project with no arguments (projects_stdio_init_project); MCP-CRATE (#26015) owns them and moves this row to done"
+      "status": "done",
+      "evidence": "red 4959374b09474d07d8dcf5da7fcd55604c91f968 green 655f219454b6374e134b35bc2eda261dfd11c3e9 test Nextest 66105ff1-0c8c-423a-8893-74b9d1ecc5b1 on the isolated test hub: 15/15 passed, including live Python stdio parity for all three meta-tools and exact recorded stdio replies with the approved unbound text omission"
     }
   ]
 }

@@ -29,10 +29,10 @@ use super::cookie::{bearer_token, latin1, py_strip};
 const MACHINE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The credential file's name in the Gobby home (`utils/break_glass.py`).
-const BREAK_GLASS_FILENAME: &str = "break_glass";
+pub(super) const BREAK_GLASS_FILENAME: &str = "break_glass";
 
 /// The header that presents the credential.
-const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
+pub(super) const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
 
 /// Python's code and message for a session selector beside an unbound credential.
 const SESSION_REQUIRES_BOUND_CREDENTIAL: &str = "session_requires_bound_credential";
@@ -51,14 +51,7 @@ pub struct BreakGlassRequest<'a> {
 
 /// Whether `request` is break-glass against the credential in `gobby_home`.
 pub fn break_glass_admits(gobby_home: &Path, request: &BreakGlassRequest<'_>) -> bool {
-    if request.websocket {
-        return false;
-    }
-    // Python's `is_loopback_host` on the peer: an IPv4-mapped loopback address counts.
-    if !request
-        .peer
-        .is_some_and(|peer| peer.to_canonical().is_loopback())
-    {
+    if !break_glass_eligible(request.peer, request.websocket) {
         return false;
     }
     // Starlette's `headers.get` reads the first value, decoded as latin-1.
@@ -69,6 +62,13 @@ pub fn break_glass_admits(gobby_home: &Path, request: &BreakGlassRequest<'_>) ->
         return false;
     };
     !credential.is_empty() && constant_time_eq(credential.as_bytes(), presented.as_bytes())
+}
+
+/// Whether a request could be break-glass before its credential is read: a loopback
+/// socket peer, and never a WebSocket upgrade.
+pub(super) fn break_glass_eligible(peer: Option<IpAddr>, websocket: bool) -> bool {
+    // Python's `is_loopback_host` on the peer: an IPv4-mapped loopback address counts.
+    !websocket && peer.is_some_and(|peer| peer.to_canonical().is_loopback())
 }
 
 /// The stripped credential, read from the same inode that was checked: an owner-only

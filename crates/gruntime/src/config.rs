@@ -158,7 +158,11 @@ fn is_unresolved(value: &str) -> bool {
 
 pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
     let token = deployment_token(&state.home);
-    match active_state(&state.pool, &token).await {
+    let active = match &state.pool {
+        Some(pool) => active_state(pool, &token).await,
+        None => Ok(None),
+    };
+    match active {
         Ok(Some(active)) => {
             let body = json!({"revision": active.revision, "config": machine_values(&active)});
             let mut response = json_response(StatusCode::OK, body);

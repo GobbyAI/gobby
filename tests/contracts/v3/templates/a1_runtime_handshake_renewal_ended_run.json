@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_handshake_renewal_ended_run",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "agent_run_expired:seat",
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "91bb9ac2-bf32-5b9c-a880-f7bef7dfd61b"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "set"
+    },
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "message_type"
+      ],
+      "columns": [
+        "message_type",
+        "from_session",
+        "to_session",
+        "priority"
+      ],
+      "order": "set",
+      "normalizers": {
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

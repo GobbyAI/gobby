@@ -13,8 +13,10 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_cron::family::CRON;
 use gobby_projects::PROJECTS;
-use gobby_runtime::RuntimeFamily;
+use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
+use gobby_workflows::RULES;
 
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
@@ -32,9 +34,12 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AI,
     &AI_EMBEDDING_SWITCH,
     &AdminLifecycleFamily,
+    &CRON,
     &HealthFamily,
     &PROJECTS,
     &PROVIDERS,
+    &RULES,
+    &RUNTIME_SIGNED,
     &StartupProgressFamily,
     &TerminalFamily,
 ];

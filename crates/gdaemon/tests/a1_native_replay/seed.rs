@@ -28,12 +28,12 @@ pub(super) const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
 /// The project the recorder's `grant` recipe mints for (`recorder_v3_support.E2E_PROJECT_ID`).
 pub(super) const E2E_PROJECT: &str = "00000000-0000-0000-0000-000000000e2e";
 /// The machine owner (`tests/fixtures/postgres.py` `TEST_USER_ID`).
-const TEST_USER: &str = "20000000-0000-4000-8000-000000000001";
+pub(super) const TEST_USER: &str = "20000000-0000-4000-8000-000000000001";
 /// The head of every seeded agent-run id: the recorder takes it from its run database's name, so
 /// any eight hex digits stand for it.
 const RUN_TOKEN: &str = "a1a1a1a1";
 /// The deployment's fencing epoch and config revision, as a fresh recorder daemon publishes them.
-const FENCING_EPOCH: i64 = 1;
+pub(super) const FENCING_EPOCH: i64 = 1;
 const CONFIG_REVISION: i64 = 1;
 /// The recorder's managed execution lifetime (`recorder_v3_seeds.EXECUTION_LIFETIME`).
 const EXECUTION_LIFETIME_SECONDS: i64 = 3600;
@@ -277,8 +277,8 @@ pub(super) async fn seed_case(
 }
 
 /// One `principal` step (`recorder_v3_seeds._seed_principal`): the session and its variables,
-/// the agent run started with its reverse link, a tool execution issued with its bootstrap file,
-/// and the run or session status the step names.
+/// the agent run started with its reverse link, a tool or maintenance execution issued with its
+/// bootstrap file, and the run or session status the step names.
 async fn seed_principal(
     db: &Client,
     home: &Path,
@@ -289,7 +289,10 @@ async fn seed_principal(
 ) -> Result<Principal, String> {
     let kind = body["kind"].as_str().unwrap_or_default().to_owned();
     let label = body["label"].as_str().unwrap_or_default();
-    if !matches!(kind.as_str(), "session" | "agent_run" | "tool") {
+    if !matches!(
+        kind.as_str(),
+        "session" | "agent_run" | "tool" | "maintenance"
+    ) {
         return Err(format!("{name}: the {kind} principal has no native seed"));
     }
     if body.get("fixed_session").is_some() || body.get("project").is_some() {
@@ -346,9 +349,16 @@ async fn seed_principal(
         run_id = Some(id);
     }
     let mut execution_id = None;
-    if kind == "tool" {
+    let issuer = match kind.as_str() {
+        "tool" => Some(Issuer::ToolChat {
+            session_id: &session_id,
+        }),
+        "maintenance" => Some(Issuer::Maintenance { project_id }),
+        _ => None,
+    };
+    if let Some(issuer) = issuer {
         let execution = agent_run_id(name, &format!("{label}/execution"))?;
-        issue_tool_execution(db, home, run_url, &execution, &session_id).await?;
+        issue_execution(db, home, run_url, &execution, issuer).await?;
         execution_id = Some(execution);
     }
     match (body["status"].as_str(), &run_id) {
@@ -380,14 +390,23 @@ async fn seed_principal(
     })
 }
 
-/// A tool-chat execution of the session (`ManagedCredentialManager.issue` with `tool_chat`): the
-/// daemon heartbeat, the principal issued with a fresh password, and its bootstrap file.
-async fn issue_tool_execution(
+/// Whose execution a managed principal is.
+#[derive(Clone, Copy)]
+enum Issuer<'a> {
+    /// The tool-chat principal of a session (`ManagedCredentialManager.issue` with `tool_chat`).
+    ToolChat { session_id: &'a str },
+    /// The project's maintenance principal (`ManagedCredentialManager.issue_maintenance`).
+    Maintenance { project_id: &'a str },
+}
+
+/// A managed execution: the daemon heartbeat, the principal issued with a fresh password, and its
+/// bootstrap file.
+async fn issue_execution(
     db: &Client,
     home: &Path,
     run_url: &str,
     execution: &str,
-    session_id: &str,
+    issuer: Issuer<'_>,
 ) -> Result<(), String> {
     db.execute(
         "SELECT gobby_agent_auth.heartbeat_daemon($1::text::uuid, $2::text::interval)",
@@ -399,15 +418,21 @@ async fn issue_tool_execution(
         OffsetDateTime::now_utc() + time::Duration::seconds(EXECUTION_LIFETIME_SECONDS);
     let expires_text = python_isoformat(expires_at)?;
     let password = token_urlsafe();
+    let (function, owner) = match issuer {
+        Issuer::ToolChat { session_id } => ("issue_tool_principal", session_id),
+        Issuer::Maintenance { project_id } => ("issue_maintenance_principal", project_id),
+    };
     let row = db
         .query_one(
-            "SELECT role_name::text, credential_generation FROM \
-             gobby_agent_auth.issue_tool_principal($1::text::uuid, $2::text::uuid, \
-             $3::text::uuid, $4::text::timestamptz, $5, NULL)",
-            &[&execution, &session_id, &MACHINE, &expires_text, &password],
+            &format!(
+                "SELECT role_name::text, credential_generation FROM \
+                 gobby_agent_auth.{function}($1::text::uuid, $2::text::uuid, \
+                 $3::text::uuid, $4::text::timestamptz, $5, NULL)"
+            ),
+            &[&execution, &owner, &MACHINE, &expires_text, &password],
         )
         .await
-        .map_err(sql_error("issue the tool principal"))?;
+        .map_err(sql_error("issue the managed principal"))?;
     let role_name: String = row.get(0);
     let generation: i32 = row.get(1);
     let payload = json!({
@@ -540,14 +565,57 @@ pub(super) async fn role_names(db: &Client) -> Result<Vec<String>, String> {
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
+/// A Python vector with each `@redacted:<name>@` placeholder written back as the value its
+/// `placeholder_values_hex` records (`generate_a1_vectors.substituted`).
+fn substituted(mut vector: Value) -> Value {
+    fn restore(node: &mut Value, values: &[(String, String)]) {
+        match node {
+            Value::String(text) => {
+                for (placeholder, value) in values {
+                    *text = text.replace(placeholder, value);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| restore(item, values)),
+            Value::Object(object) => object.values_mut().for_each(|item| restore(item, values)),
+            _ => {}
+        }
+    }
+    let recorded = vector
+        .as_object_mut()
+        .and_then(|object| object.remove("placeholder_values_hex"))
+        .expect("the vector records its placeholder values");
+    let values: Vec<(String, String)> = recorded
+        .as_object()
+        .expect("placeholder values are an object")
+        .iter()
+        .map(|(name, hex)| {
+            let bytes = hex
+                .as_str()
+                .expect("a hex value")
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| {
+                    u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                        .expect("a hex byte")
+                })
+                .collect();
+            let value = String::from_utf8(bytes).expect("a UTF-8 value");
+            (format!("@redacted:{name}@"), value)
+        })
+        .collect();
+    restore(&mut vector, &values);
+    vector
+}
+
 #[test]
 fn the_tool_bootstrap_matches_the_python_vector() {
     // tests/runtime_grants/vectors/bootstrap_json.json: the scoped DSN and bootstrap bytes
     // Python's manager writes for each hub conninfo form, rebuilt here from the same inputs.
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/runtime_grants/vectors/bootstrap_json.json");
-    let vector: Value =
-        serde_json::from_str(&std::fs::read_to_string(path).expect("the vector")).expect("json");
+    let vector = substituted(
+        serde_json::from_str(&std::fs::read_to_string(path).expect("the vector")).expect("json"),
+    );
     let case = &vector["cases"][0];
     let text = |field: &str| case[field].as_str().expect(field).to_owned();
     let dsn = scoped_dsn(

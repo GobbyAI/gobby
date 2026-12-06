@@ -10,6 +10,7 @@
 //! through the routing table.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::body::Body;
 #[cfg(unix)]
@@ -168,7 +169,13 @@ async fn serve_phase(
         request
     };
     // The handler reads the decoded path; a request it passes on gets its raw target back.
-    let request = request_path::for_native(request);
+    let mut request = request_path::for_native(request);
+    if upgrade {
+        // The WebSocket transport dispatches the selected Native claims from this copy.
+        request
+            .extensions_mut()
+            .insert(Arc::clone(table.websocket()));
+    }
     let (mut parts, body) = family.serve_claim(state, peer, request).await?.into_parts();
     request_path::restore(&mut parts.uri, &mut parts.extensions);
     Ok(Request::from_parts(parts, body))

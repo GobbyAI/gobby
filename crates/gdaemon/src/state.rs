@@ -9,10 +9,10 @@ use crate::{
     lifecycle::{
         backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit},
         pid_file::{PidFileClaim, claim_from_environment},
-        stop::budget::T4_SERVICES,
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
     startup::gate::PgStartGate,
+    websocket::transport::NativeWs,
 };
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
@@ -221,6 +221,9 @@ impl RuntimeState {
         Ok(Some((state, supervisor)))
     }
 
+    /// Runs lease lifetimes until shutdown or an exit that ends the process. The last one's
+    /// families deactivate before `native_ws` shuts down, and its other services stop after.
+    #[allow(clippy::too_many_arguments, reason = "the owner's whole start")]
     pub async fn run(
         &self,
         mut supervisor: BackendSupervisor,
@@ -229,6 +232,7 @@ impl RuntimeState {
         terminals: gobby_terminals::family::RouteLatch,
         home: std::path::PathBuf,
         families: crate::family_start::ProcessFamilies,
+        native_ws: Option<NativeWs>,
     ) -> Result<()> {
         // The lifetime the next acquisition ends. A guard dropped any other way is abandoned
         // and keeps every other acquisition refused for the rest of the process.
@@ -305,17 +309,19 @@ impl RuntimeState {
                 .terminal_route
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = None;
-            let stopped = match services {
-                Some(services) => {
-                    let end = supervisor.teardown_end(T4_SERVICES);
-                    let stopped = services.stop(drain, end).await;
-                    if stopped.is_ok() {
-                        supervisor.teardown_phase("services_stopped");
-                    }
-                    stopped
-                }
-                None => Ok(()),
-            };
+            // Only a lifetime that ends the process ends the sockets; any other keeps them open.
+            let ending = *shutdown.borrow()
+                || matches!(
+                    outcome,
+                    Err(_) | Ok(SupervisorExit::Stopped | SupervisorExit::StopTerminals)
+                );
+            let native_ws = native_ws.as_ref().filter(|_| ending);
+            let started = services.is_some();
+            let stopped =
+                crate::state_services::end_services(services, &supervisor, drain, native_ws).await;
+            if started && stopped.is_ok() {
+                supervisor.teardown_phase("services_stopped");
+            }
             // Until the old epoch rotates, a write still bound to it would pass its check, so
             // the revoke precedes a failed stop's error too.
             if let Some(pool) = &serve_pool {

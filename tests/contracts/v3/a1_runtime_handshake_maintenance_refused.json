@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_handshake_maintenance_refused",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "maintenance:mnt",
+  "tags": [
+    "head:b98b2de9dbdad6308e5039081d56cf2eb9e464ce"
+  ],
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "e8a3d1a7-ee2f-55c5-824a-532d2d19b648"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "maintenance",
+        "label": "mnt",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "identity_mismatch"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

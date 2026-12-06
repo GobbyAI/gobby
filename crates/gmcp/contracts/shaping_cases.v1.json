@@ -99,8 +99,7 @@
           ],
           "extra": "kept"
         },
-        "isError": false,
-        "resultType": "complete"
+        "isError": false
       }
     },
     {
@@ -171,8 +170,7 @@
             }
           ]
         },
-        "isError": false,
-        "resultType": "complete"
+        "isError": false
       }
     },
     {
@@ -288,8 +286,7 @@
             }
           ]
         },
-        "isError": false,
-        "resultType": "complete"
+        "isError": false
       }
     },
     {
@@ -356,8 +353,7 @@
             }
           }
         },
-        "isError": false,
-        "resultType": "complete"
+        "isError": false
       }
     },
     {
@@ -405,8 +401,7 @@
           "success": false,
           "error": "tool not found"
         },
-        "isError": false,
-        "resultType": "complete"
+        "isError": false
       }
     }
   ]

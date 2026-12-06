@@ -630,16 +630,20 @@ class TestKillAllGobbyDaemons:
                     assert result == 0
                     assert isinstance(result, int)
 
-    def test_finds_and_kills_daemon(self) -> None:
-        """Test finding and killing a gobby daemon."""
+    def test_finds_and_kills_daemon(self, tmp_path: Path) -> None:
+        """Test finding and killing a gobby daemon of this home."""
         mock_proc = MagicMock()
         mock_proc.pid = 12345
         mock_proc.cmdline.return_value = ["python", "-m", "gobby.runner"]
+        mock_proc.environ.return_value = {"GOBBY_HOME": str(tmp_path)}
         mock_proc.connections.return_value = []
         mock_proc.wait.return_value = None
 
         with patch.dict(os.environ, {"GOBBY_TEST_PROTECT": ""}):
-            with patch("psutil.process_iter", return_value=[mock_proc]):
+            with (
+                patch("psutil.process_iter", return_value=[mock_proc]),
+                patch("gobby.cli.utils.get_gobby_home", return_value=tmp_path),
+            ):
                 with patch("gobby.cli.utils_process.load_bootstrap") as mock_config:
                     mock_config.return_value = MagicMock(daemon_port=60887)
                     mock_config.return_value.websocket_port = 60888

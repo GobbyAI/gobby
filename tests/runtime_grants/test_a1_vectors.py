@@ -13,20 +13,29 @@ from typing import Any
 
 import pytest
 
+from tests.contracts import pilot_scan
 from tests.runtime_grants import generate_a1_vectors as vectors
 
 pytestmark = pytest.mark.integration
 
 
 def _committed(name: str) -> dict[str, Any]:
+    """The committed document with its placeholders written back as their values."""
     document: dict[str, Any] = json.loads((vectors.VECTORS_DIR / name).read_text(encoding="utf-8"))
+    if vectors.PLACEHOLDER_VALUES_KEY in document:
+        return vectors.substituted(document)
     return document
 
 
 def test_regenerated_vectors_equal_the_committed_files(postgres_database_url: str) -> None:
     documents = vectors.build_documents(postgres_database_url)
     assert sorted(documents) == sorted(
-        [vectors.BOOTSTRAP_FILE, vectors.GRANT_REWRITE_FILE, vectors.NOTICE_FILE]
+        [
+            vectors.BOOTSTRAP_FILE,
+            vectors.GRANT_REWRITE_FILE,
+            vectors.NOTICE_FILE,
+            vectors.SIGNED_REQUEST_FILE,
+        ]
     )
     for name, document in documents.items():
         committed = (vectors.VECTORS_DIR / name).read_text(encoding="utf-8")
@@ -108,10 +117,28 @@ def test_notice_row_is_written_once_under_its_dedupe_id() -> None:
     assert str(document["claims_exp"]) in row["content"]
 
 
-def test_every_vector_password_is_a_synthetic_generator_value() -> None:
+def test_every_vector_password_is_a_placeholder_for_a_synthetic_value() -> None:
     for name in (vectors.BOOTSTRAP_FILE, vectors.GRANT_REWRITE_FILE):
         text = (vectors.VECTORS_DIR / name).read_text(encoding="utf-8")
         values = text.split("password=")[1:]
         assert values, f"{name} carries a scoped DSN"
         for value in values:
-            assert value.startswith("a1-vector-"), f"{name} carries a non-synthetic password"
+            assert value.startswith("@redacted:"), f"{name} carries a written password"
+        restored = json.dumps(_committed(name))
+        restored_values = restored.split("password=")[1:]
+        assert len(restored_values) == len(values)
+        for value in restored_values:
+            assert value.startswith("a1-vector-"), f"{name} restores a non-synthetic password"
+
+
+def test_placeholders_restore_the_transport_tokens_the_grants_carried() -> None:
+    document = _committed(vectors.GRANT_REWRITE_FILE)
+    launch = json.loads(document["cases"][0]["launch_bytes"])
+    rewritten = json.loads(document["cases"][0]["rewritten_bytes"])
+    assert launch["managed_api_token"].startswith("gobby-agent-v1.")
+    assert rewritten["managed_api_token"].startswith("gobby-agent-v1.")
+    assert launch["managed_api_token"] != rewritten["managed_api_token"]
+
+
+def test_the_pilot_leak_scan_finds_nothing_in_the_vectors() -> None:
+    assert pilot_scan.scan_dirs([vectors.VECTORS_DIR]) == []

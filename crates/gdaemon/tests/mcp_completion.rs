@@ -29,7 +29,8 @@ use axum::http::Request;
 use axum::http::request::Parts;
 use gobby_core::admission::Caller;
 use gobby_core::mcp::{
-    ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
+    LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry,
+    ToolServer,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -91,6 +92,7 @@ struct Script {
     handed: Mutex<Vec<(Option<String>, Option<String>)>>,
     /// The principal each handler call was given.
     principals: Mutex<Vec<Option<String>>>,
+    callers: Mutex<Vec<Option<ToolCaller>>>,
 }
 
 impl Script {
@@ -120,6 +122,10 @@ impl Script {
 
     fn principals(&self) -> Vec<Option<String>> {
         self.principals.lock().expect("the principals").clone()
+    }
+
+    fn callers(&self) -> Vec<Option<ToolCaller>> {
+        self.callers.lock().expect("the callers").clone()
     }
 }
 
@@ -221,6 +227,11 @@ impl FixtureFamily {
             .lock()
             .expect("the principals")
             .push(ctx.principal.clone());
+        script
+            .callers
+            .lock()
+            .expect("the callers")
+            .push(ctx.caller.clone());
     }
 }
 
@@ -494,9 +505,13 @@ impl Gateway {
     }
 
     async fn in_process(&self, tool: &str) -> Json {
+        self.in_process_as(tool, in_process_authority()).await
+    }
+
+    async fn in_process_as(&self, tool: &str, authority: DaemonOwnedAuthority) -> Json {
         self.entry
             .call_in_process(InProcessCall {
-                authority: in_process_authority(),
+                authority,
                 session_id: Some(SESSION),
                 project_id: Some(PROJECT),
                 call: Self::call_of(tool),
@@ -784,17 +799,47 @@ fn an_in_process_call_carries_a_daemon_owned_scope_takes_no_op_and_never_offload
 }
 
 /// An in-process call is daemon-owned work, so its handler is given no principal, even when
-/// an API key launched the step.
+/// an API key launched the step. The typed caller retains the launcher scope.
 #[test]
-fn an_in_process_call_gives_its_handler_no_principal() {
+fn an_in_process_call_gives_its_handler_the_launcher_scope() {
     let hub = Hub::start();
-    let principals = hub.runtime.block_on(async {
+    let (principals, callers) = hub.runtime.block_on(async {
         let worker = Worker::new([]);
         let gateway = Gateway::new(&worker, &hub.pool, None);
-        gateway.in_process("large_tool").await;
-        gateway.script.principals()
+        assert_eq!(gateway.in_process("large_tool").await, large_success());
+        for launcher in [
+            LauncherScope::Unbound,
+            LauncherScope::Bound { user_id: None },
+        ] {
+            let authority = DaemonOwnedAuthority::from_caller(&Caller::DaemonOwned {
+                pipeline_execution_id: Some("pipeline-in-process".into()),
+                launcher,
+            })
+            .expect("daemon-owned authority");
+            assert_eq!(
+                gateway.in_process_as("large_tool", authority).await,
+                large_success(),
+            );
+        }
+        (gateway.script.principals(), gateway.script.callers())
     });
-    assert_eq!(principals, [None]);
+    assert_eq!(principals, [None, None, None]);
+    assert_eq!(
+        callers,
+        [
+            Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Bound {
+                    user_id: Some("4e000000-0000-4000-8000-000000000001".into()),
+                },
+            }),
+            Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Unbound,
+            }),
+            Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Bound { user_id: None },
+            }),
+        ],
+    );
 }
 
 /// An in-process call whose handler reports another session answers

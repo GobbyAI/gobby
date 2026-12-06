@@ -8,6 +8,7 @@ LANDED: tuple[str, ...] = (
     "config_values_patch.json",
     "mcp_http_gobby_list_tools.json",
     "mcp_stdio_gobby_list_tools.json",
+    "mcp_stdio_gobby_list_tools_bound.json",
     "ws_terminal_list.json",
     "cli_schema_help.json",
     "comms_channels_list.json",

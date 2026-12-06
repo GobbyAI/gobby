@@ -100,7 +100,10 @@ fn supplied(config: &PyJson) -> Result<ValidationDetectionConfig, Box<Response<B
 /// The published active configuration. Python publishes every key of it, each under its
 /// dotted name.
 async fn active(state: &RuntimeState) -> Result<ValidationDetectionConfig, Box<Response<Body>>> {
-    let published = active_state(&state.pool, &deployment_token(&state.home))
+    let pool = state
+        .hub()
+        .map_err(|error| Box::new(internal(ACTION, &error.into())))?;
+    let published = active_state(pool, &deployment_token(&state.home))
         .await
         .map_err(|error| internal(ACTION, &error))?
         .ok_or_else(runtime_starting)?;

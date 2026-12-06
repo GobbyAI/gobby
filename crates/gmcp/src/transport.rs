@@ -1,31 +1,27 @@
-//! Restores `resultType: "complete"` on the list and call results that go out over stdio.
-//!
-//! rmcp strips `resultType` from results for peers on protocol versions that predate the
-//! field, and the wrapper's clients expect it on every list and call envelope.
+//! Reports when the client closes stdin, so `gmcp` can exit without waiting for open calls.
 
 use std::future::Future;
 use std::sync::Arc;
 
 use rmcp::RoleServer;
-use rmcp::model::{JsonRpcMessage, ResultType, ServerResult};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use tokio::sync::Notify;
 
-/// Wraps a server transport, marks its list and call results complete, and reports end of input.
-pub struct CompleteResults<T> {
+/// Wraps a server transport and reports end of input. Messages pass through unchanged.
+pub struct NotifyEnd<T> {
     inner: T,
     ended: Arc<Notify>,
 }
 
-impl<T> CompleteResults<T> {
+impl<T> NotifyEnd<T> {
     /// `ended` is notified once the inbound stream closes.
     pub fn new(inner: T, ended: Arc<Notify>) -> Self {
         Self { inner, ended }
     }
 }
 
-impl<T> Transport<RoleServer> for CompleteResults<T>
+impl<T> Transport<RoleServer> for NotifyEnd<T>
 where
     T: Transport<RoleServer>,
 {
@@ -33,9 +29,8 @@ where
 
     fn send(
         &mut self,
-        mut item: TxJsonRpcMessage<RoleServer>,
+        item: TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        mark_complete(&mut item);
         self.inner.send(item)
     }
 
@@ -54,16 +49,4 @@ where
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         self.inner.close()
     }
-}
-
-fn mark_complete(message: &mut TxJsonRpcMessage<RoleServer>) {
-    let JsonRpcMessage::Response(response) = message else {
-        return;
-    };
-    let result_type = match &mut response.result {
-        ServerResult::ListToolsResult(result) => &mut result.result_type,
-        ServerResult::CallToolResult(result) => &mut result.result_type,
-        _ => return,
-    };
-    *result_type = Some(ResultType::COMPLETE);
 }

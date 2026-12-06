@@ -20,7 +20,9 @@ use axum::http::{Method, Request};
 use bytes::Bytes;
 use gobby_core::admission::AgentClaims;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::mcp::{
+    ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
@@ -55,6 +57,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use crate::common::fixture_args::fixture_args;
 use crate::fixture_database::migrated_database;
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION, FixedKey, auth};
 use crate::mcp_mount::CLASS_A_USER;
@@ -99,6 +102,7 @@ pub(crate) struct Log {
     intents: Mutex<Vec<Option<String>>>,
     /// The principal each Native handler was given.
     principals: Mutex<Vec<Option<String>>>,
+    callers: Mutex<Vec<Option<ToolCaller>>>,
     /// Each server a native list observed, with the session it was observed for.
     listed: Mutex<Vec<(String, String)>>,
     pub(crate) leases: AtomicUsize,
@@ -145,6 +149,10 @@ impl Log {
     /// The principal each Native dispatch's tool context carried.
     pub(crate) fn principals(&self) -> Vec<Option<String>> {
         self.principals.lock().expect("the principal log").clone()
+    }
+
+    pub(crate) fn callers(&self) -> Vec<Option<ToolCaller>> {
+        self.callers.lock().expect("the caller log").clone()
     }
 
     pub(crate) fn phases(&self) -> Vec<String> {
@@ -410,6 +418,8 @@ struct Family(Arc<Log>, bool);
 /// The synthetic configuration write a configuring fixture adds to the Native server.
 pub(crate) const CONFIG_WRITE: &str = "config_write";
 
+fixture_args!(FixtureArgs { "a", "class", "machine_id", "user_id" });
+
 impl Family {
     fn tool(
         log: &Arc<Log>,
@@ -420,7 +430,7 @@ impl Family {
         ToolDefinition::new(
             name,
             "A REST fixture tool",
-            move |context: ToolContext, arguments: Value| {
+            move |context: ToolContext, FixtureArgs(arguments)| {
                 log.note(format!("native {name}"));
                 log.handed.lock().expect("the handed log").push((
                     context.session_id.clone(),
@@ -435,6 +445,10 @@ impl Family {
                     .lock()
                     .expect("the principal log")
                     .push(context.principal.clone());
+                log.callers
+                    .lock()
+                    .expect("the caller log")
+                    .push(context.caller);
                 let result = answer(&arguments, context.principal.as_deref());
                 async move { Ok(result) }
             },
@@ -692,6 +706,15 @@ pub(crate) fn door_over(
     home: &tempfile::TempDir,
     cookies: Option<Arc<SessionCookieVerifier>>,
 ) -> FrontDoor {
+    door_with_state(state_over(python, context, home, cookies), mount)
+}
+
+fn state_over(
+    python: SocketAddr,
+    context: Option<gobby_core::family::FamilyContext>,
+    home: &tempfile::TempDir,
+    cookies: Option<Arc<SessionCookieVerifier>>,
+) -> FrontDoorState {
     let base = FrontDoorState::new(python, BackendState::Down, auth(Arc::new(FixedKey(KEY))));
     let mut state = match context {
         Some(context) => FrontDoorState {
@@ -705,6 +728,10 @@ pub(crate) fn door_over(
     if let Some(cookies) = cookies {
         state = state.with_session_cookies(cookies);
     }
+    state
+}
+
+fn door_with_state(state: FrontDoorState, mount: Option<GatewayMount>) -> FrontDoor {
     let families = match mount {
         Some(mount) => mount.families(FAMILIES),
         None => FAMILIES.to_vec(),
@@ -715,6 +742,7 @@ pub(crate) fn door_over(
 
 pub(crate) struct Fixture {
     pub(crate) door: FrontDoor,
+    pub(crate) state: FrontDoorState,
     /// The stand-in for Python the door relays to.
     pub(crate) python: SocketAddr,
     pub(crate) log: Arc<Log>,
@@ -809,14 +837,15 @@ impl Fixture {
         handles.serve_pool = Some(Arc::clone(&hub.pool));
         let context = handles.install(extensions, mount, no_node_name()).await;
         let home = credential_home();
+        let state = state_over(
+            address,
+            Some(context),
+            &home,
+            config_write.then(|| Arc::new(SessionCookieVerifier::new(Arc::clone(&hub.pool)))),
+        );
         Self {
-            door: door_over(
-                address,
-                Some(context),
-                Some(mount),
-                &home,
-                config_write.then(|| Arc::new(SessionCookieVerifier::new(Arc::clone(&hub.pool)))),
-            ),
+            door: door_with_state(state.clone(), Some(mount)),
+            state,
             python: address,
             log,
             worker,

@@ -711,6 +711,7 @@ impl CallEntry {
                 session_id: session_id.clone(),
                 project_id: project_id.clone(),
                 principal: intercept::handler_principal(&context),
+                caller: intercept::handler_caller(&context),
                 intent: leg.intent.clone(),
                 ..ToolContext::default()
             };

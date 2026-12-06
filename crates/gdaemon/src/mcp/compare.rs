@@ -329,6 +329,7 @@ impl CompareBackend {
             session_id: scope.session_id().map(str::to_owned),
             project_id: scope.dispatch_project_id().map(str::to_owned),
             principal: intercept::authority_principal(scope.authority()),
+            caller: Some(scope.authority().tool_caller()),
             intent: intent.map(str::to_owned),
             ..ToolContext::default()
         };
@@ -358,10 +359,11 @@ impl CompareBackend {
             } else {
                 None
             };
-            let result = native.as_ref().map(|invoked| match invoked {
+            let result = native.map(|invoked| match invoked {
                 Invoked::Dispatched(value) | Invoked::Refused(value) => value,
             });
-            compare.record(ledger, result, Some(&python));
+            // The record ends in a write to the ledger file, so it runs on the blocking pool.
+            compare.detach(move |compare| compare.record(ledger, result.as_ref(), Some(&python)));
         }));
     }
 

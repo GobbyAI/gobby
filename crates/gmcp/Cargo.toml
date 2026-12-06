@@ -27,6 +27,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["io-std", "macros", "process", "rt", "sync", "time"] }
 tempfile = "3"
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 ureq = { version = "2", features = ["json"] }
 unicode_names2 = "=2.0.0"
 

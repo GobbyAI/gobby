@@ -32,6 +32,10 @@ mod admission_cookie;
 #[path = "admission_cors.rs"]
 mod admission_cors;
 
+#[path = "admission_grant.rs"]
+#[cfg(unix)]
+mod admission_grant;
+
 #[path = "admission_internal.rs"]
 mod admission_internal;
 
@@ -41,6 +45,18 @@ mod admission_isolation;
 #[path = "admission_local.rs"]
 #[cfg(unix)]
 mod admission_local;
+
+#[path = "admission_renewal.rs"]
+#[cfg(unix)]
+mod admission_renewal;
+
+#[path = "admission_runtime_public.rs"]
+#[cfg(unix)]
+mod admission_runtime_public;
+
+#[path = "admission_signed.rs"]
+#[cfg(unix)]
+mod admission_signed;
 
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
@@ -56,6 +72,26 @@ mod cli_contract;
 
 #[path = "compare.rs"]
 mod compare;
+
+#[path = "cron_browser.rs"]
+mod cron_browser;
+
+#[allow(dead_code)]
+#[path = "../../gcron/tests/support/mod.rs"]
+mod cron_fixture;
+
+#[cfg(unix)]
+#[path = "cron_front_door.rs"]
+mod cron_front_door;
+
+#[path = "cron_protection.rs"]
+mod cron_protection;
+
+#[path = "cron_runtime.rs"]
+mod cron_runtime;
+
+#[path = "cron_system_jobs.rs"]
+mod cron_system_jobs;
 
 #[path = "decoded_path.rs"]
 mod decoded_path;
@@ -273,6 +309,9 @@ mod waivers;
 
 #[path = "ws_broker.rs"]
 mod ws_broker;
+
+#[path = "seam_ws.rs"]
+mod seam_ws;
 
 #[path = "ws_envelope_golden.rs"]
 mod ws_envelope_golden;

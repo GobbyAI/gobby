@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [worker-safety, enforcement, gobby, default]
 
 rules:
@@ -15,7 +15,7 @@ rules:
         # The exemption still reads the unmasked text, keeping a quoted target
         # such as `pytest 'tests/x.py'` exempt.
         mask_quoted: true
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?(?:python3?\\s+-m\\s+)?pytest(?=$|[\\s;&|<>()`])"
+        command_pattern: "(?:^|[;&|(`\\n])[\\s\\x1c-\\x1f]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\\s\\x1c-\\x1f]*[\\s\\x1c-\\x1f]+)*(?:sudo[\\s\\x1c-\\x1f]+|command[\\s\\x1c-\\x1f]+|do[\\s\\x1c-\\x1f]+|then[\\s\\x1c-\\x1f]+|else[\\s\\x1c-\\x1f]+)*(?:[^\\s\\x1c-\\x1f;\\&|]*/)?(?:uv[\\s\\x1c-\\x1f]+run[\\s\\x1c-\\x1f]+)?(?:python3?[\\s\\x1c-\\x1f]+-m[\\s\\x1c-\\x1f]+)?pytest(?:(?:\\n?$)|[\\s\\x1c-\\x1f;\\&|<>()`])"
         # `--version` / `--help` answer a question and run no suite.
         command_not_pattern: "\\bpytest\\b[^\\n;&|]*[^\\S\\n](?:-k|--version\\b|--help\\b|[^\\s;&|-]\\S*\\.py\\b|['\"]?(?:[^\\s;&|'\"-][^\\s;&|]*/)?tests/[^\\s/;&|'\"]+)"
         reason: >-
@@ -33,7 +33,7 @@ rules:
         tools: [Bash]
         # Same quoted-data reading as no-full-pytest-suite above.
         mask_quoted: true
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:npx\\s+|pnpm\\s+(?:exec\\s+)?|yarn\\s+|npm\\s+exec\\s+)?(vitest|jest)\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:npx\\s+|pnpm\\s+(?:exec\\s+)?|yarn\\s+|npm\\s+exec\\s+)?(vitest|jest)\\b"
         # Third alternative: `--version` / `--help` answer a question. Fourth:
         # `vitest related <path>` runs only the tests importing that path; consume
         # reporter values so neither a bare word nor a test-shaped value is a target.
@@ -52,7 +52,7 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?cargo\\s+(?:\\+\\S+\\s+)?test\\b"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?(?:uv\\s+run\\s+)?cargo\\s+(?:\\+\\S+\\s+)?test\\b"
         # Same single-line exemption as no-full-vitest-suite.
         command_not_pattern: "\\bcargo\\s+(?:\\+\\S+\\s+)?test\\b[^\\n;&|]*(?:[^\\S\\n](?:-p|--package|--test|--bin)[^\\S\\n]+\\S+|[^\\S\\n](?![-)}])[^\\s;&|]+)"
         reason: >-
@@ -66,6 +66,6 @@ rules:
     effects:
       - type: block
         tools: [Bash]
-        command_pattern: "(^|(?<=[;&|(`\\n]))\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?go\\s+test\\b[^\\n;&|]*\\s\\./\\.\\.\\.(?=\\s|$|[;&|])"
+        command_pattern: "(?:^|[;&|(`\\n])\\s*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:sudo\\s+|command\\s+|do\\s+|then\\s+|else\\s+)*(?:[^\\s;&|]*/)?go\\s+test\\b[^\\n;&|]*\\s\\./\\.\\.\\.(?:\\s|(?:\\n?$)|[;&|])"
         reason: >-
           Run targeted tests: `go test ./pkg/...`.
