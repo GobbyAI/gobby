@@ -6,11 +6,12 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::get;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::break_glass;
 use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::startup::StartForm;
 
-use super::fixture::{Site, door, send};
+use super::fixture::{Answer, Site, door, send};
 
 const INDEX: &str = "<main>SPA fixture</main>";
 const NO_ENTRY: &str = "/api/fixture-missing";
@@ -32,6 +33,7 @@ fn request(method: Method, path: &str) -> Request<Body> {
 }
 
 const TABLE_ENTRY: &str = "/fixture-spa/registered";
+const OWNED_TABLE_ENTRY: &str = "/api/fixture-registered";
 
 struct RegisteredUiPath;
 
@@ -41,7 +43,7 @@ impl RouteFamily<FrontDoorState> for RegisteredUiPath {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &[TABLE_ENTRY]
+        &[TABLE_ENTRY, OWNED_TABLE_ENTRY]
     }
 
     fn default_backend(&self) -> RouteBackend {
@@ -49,19 +51,49 @@ impl RouteFamily<FrontDoorState> for RegisteredUiPath {
     }
 
     fn router(&self) -> Router<FrontDoorState> {
-        Router::new().route(TABLE_ENTRY, get(|| async { "native entry" }))
+        let native_entry = get(|| async { "native entry" });
+        Router::new()
+            .route(TABLE_ENTRY, native_entry.clone())
+            .route(OWNED_TABLE_ENTRY, native_entry)
     }
 }
 
 #[tokio::test]
 async fn native_table_entry_keeps_its_ui_path_with_worker_off() {
-    let site = production_site();
-    let (state, calls) = site.state("production", StartForm::NoWorker).await;
-    let app = door(state, &[&RegisteredUiPath], RouteBackend::Native).await;
-    let answer = send(&app, request(Method::GET, TABLE_ENTRY)).await;
+    let (answer, dials) = native_entry_with_worker_off(TABLE_ENTRY).await;
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.body.as_ref(), b"native entry");
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(dials, 0);
+}
+
+#[tokio::test]
+async fn native_table_entry_keeps_its_owned_path_with_worker_off() {
+    let (answer, dials) = native_entry_with_worker_off(OWNED_TABLE_ENTRY).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.body.as_ref(), b"native entry");
+    assert_eq!(dials, 0);
+}
+
+async fn native_entry_with_worker_off(path: &str) -> (Answer, usize) {
+    let site = production_site();
+    let (state, calls) = site.state("production", StartForm::NoWorker).await;
+    let mut request = request(Method::GET, path);
+    let credential_home = tempfile::tempdir().expect("fixture credential home");
+    let state = if path == OWNED_TABLE_ENTRY {
+        break_glass::ensure_credential(credential_home.path()).expect("create fixture credential");
+        let credential = break_glass::credential(&break_glass::path(credential_home.path()))
+            .expect("read fixture credential");
+        request.headers_mut().insert(
+            break_glass::HEADER,
+            credential.parse().expect("fixture credential header"),
+        );
+        state.with_credential_home(credential_home.path().to_owned())
+    } else {
+        state
+    };
+    let app = door(state, &[&RegisteredUiPath], RouteBackend::Native).await;
+    let answer = send(&app, request).await;
+    (answer, calls.load(Ordering::SeqCst))
 }
 
 #[tokio::test]

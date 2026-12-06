@@ -213,17 +213,20 @@ impl RouteTable {
     }
 
     /// The family whose claim row answers this request, if any. Only Native entries are
-    /// consulted. The most specific matching row wins; at equal specificity the family
-    /// with the lower `start_rank` wins, and an equal rank keeps the earlier entry.
+    /// consulted, and fallback families yield to a route-table entry. The most specific
+    /// matching row wins, then the lower `start_rank`, then the earlier entry.
     pub fn claim_owner(&self, method: &Method, path: &str, upgrade: bool) -> Option<&'static str> {
-        self.best_claim(|_, claim| claim.matches(method, path, upgrade))
-            .map(|(family, _)| family.name())
+        self.best_claim(self.lookup(path).is_some(), |_, claim| {
+            claim.matches(method, path, upgrade)
+        })
+        .map(|(family, _)| family.name())
     }
 
     /// The family and row that answer this request in one claim phase, if any. A row
     /// qualifies when its gate and credential are the phase's, it matches the request,
-    /// and its family's `claim_enabled` holds for `state`. Only Native entries are
-    /// consulted, and the most specific qualifying row wins, with ties in start order.
+    /// and its family's `claim_enabled` holds for `state`. Among Native families, a
+    /// fallback family yields to any route-table entry for the path. The most specific
+    /// qualifying row wins, with ties in start order.
     pub fn claimant(
         &self,
         state: &FrontDoorState,
@@ -233,7 +236,26 @@ impl RouteTable {
         gate: Gate,
         credential: Credential,
     ) -> Option<ClaimRow> {
-        self.best_claim(|family, claim| {
+        self.claimant_for_phase(
+            state,
+            method,
+            path,
+            upgrade,
+            (gate, credential),
+            self.lookup(path).is_some(),
+        )
+    }
+
+    fn claimant_for_phase(
+        &self,
+        state: &FrontDoorState,
+        method: &Method,
+        path: &str,
+        upgrade: bool,
+        (gate, credential): (Gate, Credential),
+        has_entry: bool,
+    ) -> Option<ClaimRow> {
+        self.best_claim(has_entry, |family, claim| {
             claim.gate == gate
                 && claim.credential == credential
                 && claim.matches(method, path, upgrade)
@@ -242,12 +264,12 @@ impl RouteTable {
     }
 
     /// Whether the front door answers a CORS preflight for `method` on `path` itself: a
-    /// claim would serve that method in one of the four claim phases, or the path's
-    /// Native or Compare route-table family declares the preflight its own.
+    /// winning claim family owns the preflight in a claim phase, or the path's Native or
+    /// Compare route-table family owns it. A fallback family yields to any route-table
+    /// entry for the path.
     ///
-    /// `None` is a requested method that is no HTTP method. Only a row that answers every
-    /// method could serve it, so such a row owns the preflight; no route-table family can
-    /// be asked about it, so Python answers the rest.
+    /// With an unparseable requested method (`None`), only a row that matches every method
+    /// can win. If its family declines or no row wins, Python answers the preflight.
     pub fn preflight_owned(
         &self,
         state: &FrontDoorState,
@@ -255,27 +277,30 @@ impl RouteTable {
         path: &str,
         upgrade: bool,
     ) -> bool {
+        let entry = self.lookup(path);
+        let has_entry = entry.is_some();
         let Some(method) = method else {
             // The row names no method, so the method `matches` is given is never compared.
             return self
-                .best_claim(|family, claim| {
+                .best_claim(has_entry, |family, claim| {
                     claim.method.is_none()
                         && claim.matches(&Method::OPTIONS, path, upgrade)
                         && family.claim_enabled(state)
                 })
                 .is_some_and(|(family, _)| family.claim_preflight(state, None, path));
         };
-        claims::PHASES.into_iter().any(|(gate, credential)| {
-            self.claimant(state, method, path, upgrade, gate, credential)
+        claims::PHASES.into_iter().any(|phase| {
+            self.claimant_for_phase(state, method, path, upgrade, phase, has_entry)
                 .is_some_and(|(family, _)| family.claim_preflight(state, Some(method), path))
-        }) || self.lookup(path).is_some_and(|entry| {
+        }) || entry.is_some_and(|entry| {
             entry.backend != RouteBackend::Proxy && entry.family.preflight_owned(method, path)
         })
     }
 
     /// Whether a native serving point would take this request: a claim row of any phase
-    /// that names a path, or a Native route-table entry. A path that does not decode
-    /// unambiguously is refused there rather than served on a guess.
+    /// that names a path and does not yield to a route-table entry, or a Native entry.
+    /// A path that does not decode unambiguously is refused there rather than served
+    /// on a guess.
     pub fn native_path(
         &self,
         state: &FrontDoorState,
@@ -283,15 +308,14 @@ impl RouteTable {
         path: &str,
         upgrade: bool,
     ) -> bool {
-        self.best_claim(|family, claim| {
+        let entry = self.lookup(path);
+        self.best_claim(entry.is_some(), |family, claim| {
             !matches!(claim.path, PathMatch::Any)
                 && claim.matches(method, path, upgrade)
                 && family.claim_enabled(state)
         })
         .is_some()
-            || self
-                .lookup(path)
-                .is_some_and(|entry| entry.backend == RouteBackend::Native)
+            || entry.is_some_and(|entry| entry.backend == RouteBackend::Native)
     }
 
     /// The most specific row that `accepts`, among Native entries. At equal specificity
@@ -299,6 +323,7 @@ impl RouteTable {
     /// to start order.
     fn best_claim(
         &self,
+        has_entry: bool,
         accepts: impl Fn(&'static dyn RouteFamily<FrontDoorState>, &RouteClaim) -> bool,
     ) -> Option<ClaimRow> {
         let mut best: Option<((u8, Reverse<u8>), ClaimRow)> = None;
@@ -308,6 +333,9 @@ impl RouteTable {
             .filter(|entry| entry.backend == RouteBackend::Native)
         {
             let family = entry.family;
+            if has_entry && family.claims_yield_to_route_table() {
+                continue;
+            }
             for claim in family.route_claims() {
                 if !accepts(family, claim) {
                     continue;

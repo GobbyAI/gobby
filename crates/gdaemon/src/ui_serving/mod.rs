@@ -72,6 +72,10 @@ impl RouteFamily<FrontDoorState> for UiFamily {
         &[]
     }
 
+    fn claims_yield_to_route_table(&self) -> bool {
+        true
+    }
+
     fn router(&self) -> Router<FrontDoorState> {
         Router::new()
     }
