@@ -61,8 +61,11 @@ fn metadata(row: &Row) -> Result<Value, TransactionError> {
 }
 
 pub(crate) async fn list(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
-    let listed = state
-        .pool
+    let pool = match state.hub() {
+        Ok(pool) => pool,
+        Err(error) => return internal("list secrets", &error.into()),
+    };
+    let listed = pool
         .transaction(None, async |tx| {
             tx.query(&format!("{SELECT_GLOBAL} ORDER BY name"), &[])
                 .await?
@@ -151,12 +154,15 @@ pub(crate) async fn save(
             return detail(StatusCode::BAD_REQUEST, "Secret text must be valid Unicode");
         }
     };
-    let store = SecretStore::new(state.pool.clone(), state.home.clone());
+    let pool = match state.hub() {
+        Ok(pool) => pool,
+        Err(error) => return internal("save secret", &error.into()),
+    };
+    let store = SecretStore::new(pool.clone(), state.home.clone());
     // Loaded now to keep a slow key derivation out of the locks. The save tries again and
     // reports the failure.
     let _ = store.preload().await;
-    let saved = state
-        .pool
+    let saved = pool
         .transaction(None, async |tx| set_named(tx, &store, &request).await)
         .await;
     match saved {
@@ -276,8 +282,11 @@ enum Deletion {
 
 pub(crate) async fn delete(State(state): State<Arc<RuntimeState>>, uri: Uri) -> Response<Body> {
     let name = addressed(&uri);
-    let deletion = state
-        .pool
+    let pool = match state.hub() {
+        Ok(pool) => pool,
+        Err(error) => return internal("delete secret", &error.into()),
+    };
+    let deletion = pool
         .transaction(None, async |tx| delete_named(tx, &name).await)
         .await;
     match deletion {
