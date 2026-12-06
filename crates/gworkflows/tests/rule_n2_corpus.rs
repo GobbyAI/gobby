@@ -18,3 +18,7 @@ mod tools;
 
 const NORMALIZE_VECTORS: &str =
     include_str!("../../../tests/contracts/rules/normalize_vectors.json");
+
+fn normalization_oracle() -> serde_json::Value {
+    serde_json::from_str(NORMALIZE_VECTORS).expect("Python normalization oracle")
+}

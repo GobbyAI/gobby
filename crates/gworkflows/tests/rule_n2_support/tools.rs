@@ -19,12 +19,94 @@ fn require_tool_handler(entry: &str) -> Handler {
 }
 
 #[test]
+fn routed_normalization_rows_replay_equal() {
+    const ENTRIES: [&str; 6] = [
+        "gobby.hooks._normalization_metadata._merge_shell_segment_metadata",
+        "gobby.hooks._normalization_metadata._build_canonical_tool_metadata",
+        "gobby.hooks._normalization_metadata._gate_rewritable_scripts",
+        "gobby.hooks._normalization_metadata._without_code_index_navigation",
+        "gobby.hooks._normalization_segments._bound_pipeline_reads",
+        "gobby.hooks._normalization_segments._pipeline_filter_output_line_bound",
+    ];
+    const PATH_PREFIX: &str = "gobby.hooks._normalization_paths.";
+    const RULE_N1_ENTRIES: [&str; 2] = [
+        "gobby.hooks._normalization_paths._append_unique_path",
+        "gobby.hooks._normalization_paths._parse_apply_patch_paths",
+    ];
+    const IDS: [&str; 33] = [
+        "contrast-_normalization_metadata._build_canonical_tool_metadata",
+        "contrast-_normalization_metadata._without_code_index_navigation",
+        "contrast-_normalization_paths._compact_tool_name",
+        "contrast-_normalization_paths._extract_apply_patch_text",
+        "contrast-_normalization_paths._extract_tool_input_paths",
+        "contrast-_normalization_paths._is_structured_file_mutation",
+        "contrast-_normalization_paths._normalize_apply_patch_input",
+        "contrast-_normalization_paths._setdefault_tool_input_paths",
+        "contrast-_normalization_paths.extract_structured_mutation_paths",
+        "contrast-_normalization_segments._pipeline_filter_output_line_bound",
+        "hand-_normalization_metadata._gate_rewritable_scripts",
+        "hand-_normalization_metadata._merge_shell_segment_metadata",
+        "hand-_normalization_paths._extract_change_path",
+        "hand-_normalization_paths._normalize_file_change_input",
+        "hand-_normalization_paths._structured_write_paths",
+        "realistic-hooks._normalization_segments._pipeline_filter_output_line_bound",
+        "required-gobby.hooks._normalization_metadata._build_canonical_tool_metadata",
+        "required-gobby.hooks._normalization_metadata._gate_rewritable_scripts",
+        "required-gobby.hooks._normalization_metadata._merge_shell_segment_metadata",
+        "required-gobby.hooks._normalization_metadata._without_code_index_navigation",
+        "required-gobby.hooks._normalization_paths._compact_tool_name",
+        "required-gobby.hooks._normalization_paths._extract_apply_patch_text",
+        "required-gobby.hooks._normalization_paths._extract_change_path",
+        "required-gobby.hooks._normalization_paths._extract_tool_input_paths",
+        "required-gobby.hooks._normalization_paths._is_structured_file_mutation",
+        "required-gobby.hooks._normalization_paths._normalize_apply_patch_input",
+        "required-gobby.hooks._normalization_paths._normalize_file_change_input",
+        "required-gobby.hooks._normalization_paths._setdefault_tool_input_paths",
+        "required-gobby.hooks._normalization_paths._structured_write_paths",
+        "required-gobby.hooks._normalization_paths.extract_structured_mutation_paths",
+        "required-gobby.hooks._normalization_segments._bound_pipeline_reads",
+        "required-gobby.hooks._normalization_segments._bound_pipeline_reads-unbounded",
+        "required-gobby.hooks._normalization_segments._pipeline_filter_output_line_bound",
+    ];
+
+    let run = require_tool_handler("routed_normalization_rows");
+    let oracle = crate::normalization_oracle();
+    let rows = oracle["vectors"].as_array().expect("normalization vectors");
+    let mut selected = Vec::new();
+    let mut excluded = std::collections::BTreeSet::new();
+    for row in rows {
+        let entry = row["entry"].as_str().expect("oracle entry");
+        if RULE_N1_ENTRIES.contains(&entry) {
+            excluded.insert(entry);
+        } else if entry.starts_with(PATH_PREFIX) || ENTRIES.contains(&entry) {
+            let id = row["id"].as_str().expect("oracle row ID");
+            selected.push((id, row));
+        }
+    }
+    assert_eq!(excluded, RULE_N1_ENTRIES.into_iter().collect());
+    selected.sort_unstable_by_key(|&(id, _)| id);
+    let actual_ids: Vec<_> = selected.iter().map(|&(id, _)| id).collect();
+    assert_eq!(actual_ids, IDS, "RULE-N2 routed normalization row IDs");
+
+    for (id, row) in selected {
+        let actual = run(&json!({
+            "entry": row["entry"],
+            "input": row["input"],
+            "construct": row["construct"],
+            "setup": row["setup"],
+        }));
+        assert_eq!(
+            &actual,
+            row.get("expect").expect("recorded return value"),
+            "{id}"
+        );
+    }
+}
+
+#[test]
 fn tool_fields_and_outcomes_replay_equal() {
     let run = require_tool_handler("tool_fields_and_outcomes");
-    let oracle: Value = serde_json::from_str(include_str!(
-        "../../../../tests/contracts/rules/normalize_vectors.json"
-    ))
-    .expect("Python normalization oracle");
+    let oracle = crate::normalization_oracle();
     let rows = oracle["vectors"].as_array().expect("vector array");
     for id in [
         "entry-normalize_tool_fields",
