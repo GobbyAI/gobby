@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_admission_get_source_control_branches_branch_name_path_commits_none",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/source-control/branches/{branch_name:path}/commits",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches/trunk/commits",
+    "query": {
+      "project_id": "ed92a653-f270-5a92-acb0-3e75e1074d1e"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

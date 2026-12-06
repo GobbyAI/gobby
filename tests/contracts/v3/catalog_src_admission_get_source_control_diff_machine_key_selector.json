@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_admission_get_source_control_diff_machine_key_selector",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4732d5209eee8bce13e076c3b15b3f724d0f64fc"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/diff",
+    "query": {
+      "project_id": "31414c6d-007d-52e7-84e8-5f8b98b57831",
+      "base": "trunk",
+      "head": "synthetic-side"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "042265a0-008b-59d6-8bb6-fcdd2c03c37e"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_confined_commits_enclosing_git_repo",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:4732d5209eee8bce13e076c3b15b3f724d0f64fc"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/branches/{branch_name:path}/commits",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches/main/commits",
+    "query": {
+      "project_id": "69556c83-c48e-53b3-93ae-e2bfb4bdd8bf"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "commits": [
+        {
+          "sha": "ca0731c0c51d0b2cc55f403d8a41730aa725351f",
+          "short_sha": "ca0731c",
+          "message": "Initial commit",
+          "author": "Test User",
+          "date": "2023-11-14T22:13:20Z"
+        }
+      ]
+    }
+  },
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

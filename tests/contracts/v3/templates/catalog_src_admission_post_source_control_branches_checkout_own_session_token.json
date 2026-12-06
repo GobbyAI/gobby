@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_admission_post_source_control_branches_checkout_own_session_token",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP POST /api/source-control/branches/checkout",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/branches/checkout",
+    "query": {
+      "project_id": "2a95bbba-be06-5047-a420-369564b6d391"
+    },
+    "headers": {},
+    "body": {
+      "branch_name": "synthetic-side"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "notes/trunk.txt",
+          "synthetic/change.txt"
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}
