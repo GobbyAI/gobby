@@ -18,6 +18,16 @@ pub enum HelperCase {
     LaunchAuthority,
     DeliveryTool,
     PendingMessages,
+    SyncDescription(DescriptionSite),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptionSite {
+    Input,
+    Normalized,
+    Restore,
+    Update,
+    Create,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +42,7 @@ pub enum Failure {
     Matcher,
     VerboseFlag,
     LaunchDepth,
+    UnexpectedEvaluation,
 }
 
 #[derive(Debug, PartialEq)]
@@ -49,9 +60,10 @@ pub enum Invocation {
 
 pub type Outcome = Result<Value, Failure>;
 pub type Seam<'a> = &'a mut dyn FnMut(Invocation) -> Outcome;
+pub type Evaluator<'a> = &'a mut dyn FnMut(&str) -> Outcome;
 
 // Green binds each case to its production entry point. Scripted seam replies
 // are inputs to that implementation, and never serve as driver outputs.
-pub fn run(_case: HelperCase, _input: Value, _seam: Seam<'_>) -> Outcome {
+pub fn run(_case: HelperCase, _input: Value, _seam: Seam<'_>, _evaluate: Evaluator<'_>) -> Outcome {
     Err(Failure::Unavailable)
 }

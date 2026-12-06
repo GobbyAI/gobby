@@ -3,7 +3,7 @@ mod helpers;
 
 use std::collections::VecDeque;
 
-use helpers::{Failure, HelperCase, Invocation, Outcome, run};
+use helpers::{DescriptionSite, Failure, HelperCase, Invocation, Outcome, run};
 use serde_json::{Value, json};
 
 const SESSION: &str = "11111111-1111-4111-8111-111111111111";
@@ -28,8 +28,17 @@ fn check(
             Err(Failure::Unavailable)
         }
     };
-    let result = run(case, input.clone(), &mut seam);
+    let mut evaluated = Vec::new();
+    let mut evaluate = |source: &str| {
+        evaluated.push(source.to_owned());
+        Err(Failure::UnexpectedEvaluation)
+    };
+    let result = run(case, input.clone(), &mut seam, &mut evaluate);
     assert_eq!(result, expected, "{case:?} {input}");
+    assert!(
+        evaluated.is_empty(),
+        "{case:?}: unexpected evaluation of {evaluated:?}"
+    );
     assert!(
         unexpected.is_empty(),
         "{case:?}: unexpected seam calls {unexpected:?}"
@@ -668,10 +677,12 @@ fn regex_traversal_distinguishes_pattern_keys_and_jinja_filters() {
             "type": "set_variable",
             "variable": "synthetic",
             "value": "{{ text | regex_replace(pattern='[a-z]+', replacement='z') }}",
-            "line_regex": ["[a-z]+$"],
+            // Valid regex with a literal opening parenthesis and a helper-name
+            // trigger. Sending this raw carrier through Python would refuse it.
+            "line_regex": ["write_paths_match[(]"],
         }]
     });
-    let raw = json!({"field": "effects[0].line_regex[0]", "pattern": "[a-z]+$", "mode": "search", "ignore_case": false});
+    let raw = json!({"field": "effects[0].line_regex[0]", "pattern": "write_paths_match[(]", "mode": "search", "ignore_case": false});
     let template = json!({"field": "effects[0].value", "pattern": "[a-z]+", "mode": "search", "ignore_case": false});
     check(
         HelperCase::AdmitRegexes,
@@ -684,41 +695,92 @@ fn regex_traversal_distinguishes_pattern_keys_and_jinja_filters() {
     );
 }
 
-fn description_is_inert(site: &str) {
-    check(
-        HelperCase::AdmitRegexes,
-        json!({"sync_site": site, "description": "Example write_paths_match( and {{ text | regex_search("}),
-        [],
-        Ok(json!([])),
-    );
+fn description_is_inert(site: DescriptionSite, input: Value) {
+    check(HelperCase::SyncDescription(site), input, [], Ok(json!([])));
 }
 
 #[test]
 fn regex_traversal_keeps_inert_prose_skip() {
-    description_is_inert("normalized_metadata");
+    description_is_inert(
+        DescriptionSite::Normalized,
+        json!({
+            "body": {"when": "True"},
+            "metadata": {"description": "Example write_paths_match( and {{ text | regex_search("}
+        }),
+    );
 }
 
 #[test]
 fn sync_rule_input_description_is_never_evaluated() {
-    description_is_inert("sync_rules.py:364");
+    // sync_rules.py:364 copies description from the flat YAML input.
+    description_is_inert(
+        DescriptionSite::Input,
+        json!({"rule_data": {
+            "when": "True",
+            "description": "write_paths_match(event.data, tool_input, '/synthetic/input/.+')"
+        }}),
+    );
 }
 
 #[test]
 fn sync_rule_normalized_description_is_never_evaluated() {
-    description_is_inert("sync_rules.py:397");
+    // sync_rules.py:397 reads description from extracted metadata.
+    description_is_inert(
+        DescriptionSite::Normalized,
+        json!({
+            "body": {"when": "False"},
+            "metadata": {"description": "Normalized example {{ term | regex_search('token') }}"}
+        }),
+    );
 }
 
 #[test]
 fn sync_rule_restore_description_is_never_evaluated() {
-    description_is_inert("sync_rules.py:417");
+    // sync_rules.py:417 passes description through the soft-delete restore.
+    description_is_inert(
+        DescriptionSite::Restore,
+        json!({
+            "existing": {
+                "deleted_at": "2026-01-01T00:00:00Z",
+                "definition_json": {"when": "False"},
+                "description": "Old description"
+            },
+            "update_fields": {
+                "definition_json": {"when": "True"},
+                "description": "assistant_response_matches_any(['restore'], regex=True)"
+            }
+        }),
+    );
 }
 
 #[test]
 fn sync_rule_update_description_is_never_evaluated() {
-    description_is_inert("sync_rules.py:440");
+    // sync_rules.py:440 refreshes an existing row. Only description changes.
+    description_is_inert(
+        DescriptionSite::Update,
+        json!({
+            "existing": {
+                "deleted_at": null,
+                "definition_json": {"when": "True"},
+                "description": "Current description"
+            },
+            "update_fields": {"description": "Documentation: write_paths_match("}
+        }),
+    );
 }
 
 #[test]
 fn sync_rule_create_description_is_never_evaluated() {
-    description_is_inert("sync_rules.py:460");
+    // sync_rules.py:460 supplies a separate description on a new row.
+    description_is_inert(
+        DescriptionSite::Create,
+        json!({
+            "existing": null,
+            "create_fields": {
+                "name": "synthetic-rule-1h-description",
+                "definition_json": {"when": "True"},
+                "description": "Create example {{ text | regex_replace('old', 'new') }}"
+            }
+        }),
+    );
 }
