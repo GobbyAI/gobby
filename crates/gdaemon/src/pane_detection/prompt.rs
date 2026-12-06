@@ -306,7 +306,7 @@ fn parse_decimal(digits: &str) -> Option<u32> {
 
 /// The `_pane_fingerprint` digest: the last twelve non-blank lines, lowercased, with runs of
 /// whitespace collapsed to one space.
-pub(super) fn pane_fingerprint(pane: &str) -> String {
+pub(crate) fn pane_fingerprint(pane: &str) -> String {
     let lines: Vec<&str> = py_splitlines(pane)
         .into_iter()
         .map(py_strip)

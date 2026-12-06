@@ -3,6 +3,7 @@
   "cases": [
     "health_ok.json",
     "health_backend_down.json",
+    "cron_list_missing_auth.json",
     "terminal_backend_down.json",
     "config_schema.json",
     "config_values.json",
@@ -20,9 +21,14 @@
     "startup_progress_backend_down.json",
     "admin_restart_backend_down.json",
     "admin_shutdown_backend_down.json",
-    "admin_lease_handoff_backend_down.json"
+    "admin_lease_handoff_backend_down.json",
+    "runtime_signed_backend_down.json"
   ],
   "families": {
+    "cron": {
+      "parity": "native",
+      "origin": "python"
+    },
     "admin_lifecycle": {
       "parity": "native",
       "origin": "python"
@@ -54,6 +60,10 @@
     "runtime_challenge": {
       "parity": "native",
       "origin": "gdaemon"
+    },
+    "runtime_signed": {
+      "parity": "native",
+      "origin": "python"
     },
     "auth": {
       "parity": "proxy",

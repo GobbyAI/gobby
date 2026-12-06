@@ -218,13 +218,14 @@ async fn driver_writes_the_marker_once_and_never_unlinks() {
     );
     assert!(run.respawned, "the committed restart respawned the worker");
     assert_eq!(publish.calls(), 1, "W1 wrote the marker exactly once");
+    // W5 keeps both files; generation 2's bind then removes only the active one.
     assert_eq!(
         run.after
             .iter()
             .map(|file| json_of(file.as_ref())["source"].clone())
             .collect::<Vec<_>>(),
-        [json!("http_restart"), json!("http_restart")],
-        "both restart marker files are still on disk after W5"
+        [Value::Null, json!("http_restart")],
+        "after generation 2 is admitted, only the source record of the restart is on disk"
     );
 }
 

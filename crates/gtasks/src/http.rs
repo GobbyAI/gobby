@@ -130,11 +130,29 @@ async fn connect(pool: &Reads) -> Result<deadpool_postgres::Client, Failure> {
 }
 
 /// The project a confined caller is held to, `None` for any other admitted caller. A caller
-/// that was not admitted is refused.
+/// that was not admitted, a renewal or a runtime grant is refused.
 fn confined(parts: &Parts) -> Result<Option<&str>, Failure> {
     match admission::of(parts) {
         Admission::Admitted(Caller::BrowserConfined(claim)) => Ok(Some(&claim.project_id)),
-        Admission::Admitted(_) => Ok(None),
+        Admission::Admitted(
+            Caller::ApiKey { .. }
+            | Caller::BreakGlass
+            | Caller::Browser { .. }
+            | Caller::Agent(_)
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. },
+        ) => Ok(None),
+        // An expired bearer renews only on the runtime handshake; anywhere else it is the
+        // expired token it is.
+        Admission::Admitted(Caller::AgentRenewal(_)) => Err(Failure::Refused(Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("capability_expired"),
+        ))),
+        // The task family binds no runtime-grant route.
+        Admission::Admitted(Caller::RuntimeGrant(_)) => Err(Failure::Refused(Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("route_not_permitted"),
+        ))),
         Admission::Rejected(refusal) => Err(Failure::Refused(refusal.clone())),
         Admission::Unauthenticated => Err(Failure::Refused(Refusal::new(
             StatusCode::UNAUTHORIZED,
@@ -429,9 +447,11 @@ async fn admitted_task(
     let slot = &mut failure;
     let admitted = scoped_get(parts, move || async move {
         match find_task(client, parts, confined, reference).await {
+            // A task is never global, so it always names its project: one without a
+            // project names none a confined caller holds.
             Ok(Ok(task)) => {
                 let project = task["project_id"].as_str().unwrap_or_default().to_owned();
-                Ok(Some((task, project)))
+                Ok(Some((task, Some(project))))
             }
             Ok(Err(message)) => {
                 *slot = Some(Failure::value_error(missing, message));
