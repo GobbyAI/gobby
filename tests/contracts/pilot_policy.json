@@ -1624,6 +1624,7 @@
         "a1_config_secret_delete_ok",
         "a1_config_secret_delete_referenced",
         "a1_config_prompt_put_ok",
+        "a1_config_prompt_put_inherits",
         "a1_config_prompt_delete_ok",
         "a1_config_generation_activate_ok",
         "a1_config_yaml11_bool",
