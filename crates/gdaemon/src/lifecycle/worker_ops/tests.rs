@@ -14,7 +14,7 @@ use tokio::task::{JoinHandle, yield_now};
 use tokio::time::Instant;
 
 use super::*;
-use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH};
+use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH, UNADMITTED_BOUND};
 use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, WorkerSession};
 
 const GENERATION: u64 = 7;
@@ -37,6 +37,8 @@ pub(crate) enum Answer {
     Held(Value),
     /// The frame is read and never answered.
     Wedged,
+    /// The frame is answered with bytes that are no reply envelope.
+    Malformed,
 }
 
 #[derive(Default)]
@@ -113,6 +115,7 @@ impl WorkerChannel for FakeWorker {
                 payload
             }
             Answer::Wedged => return std::future::pending().await,
+            Answer::Malformed => return Ok(b"not json".to_vec()),
             Answer::Error(code, message) => {
                 return Ok(envelope(
                     generation,
@@ -499,5 +502,80 @@ async fn fenced_invoke_lend_writes_at_most_its_admitted_frame() {
         worker.ops(),
         vec!["probe.admitted"],
         "the admitted lend wrote exactly one frame and the fenced one wrote none"
+    );
+}
+
+/// An unadmitted call whose reply is held past its caller's deadline answers Deadline without
+/// asking for the worker's replacement, and the same generation serves the next request.
+#[tokio::test(start_paused = true)]
+async fn an_unadmitted_call_past_its_deadline_keeps_the_generation_serving() {
+    let mut rig = rig([
+        Answer::Held(json!({"late": true})),
+        Answer::Reply(json!({"next": true})),
+    ]);
+    let reply = rig
+        .ops
+        .invoke_unadmitted(PROBE_OP, json!({}), Instant::now() + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    assert_eq!(rig.worker.ops(), vec![PROBE_OP], "the call was written");
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "an unadmitted call's missed deadline retires nothing"
+    );
+    rig.worker.release();
+    let next = rig
+        .ops
+        .invoke(PROBE_OP, json!({"n": 2}), Instant::now() + FAR)
+        .await;
+    assert_eq!(
+        next,
+        Ok(json!({"next": true})),
+        "the same generation answers the next request"
+    );
+    assert_eq!(rig.worker.ops().len(), 2);
+    assert!(rig.retires.try_recv().is_err());
+}
+
+/// Supervision stays: an unadmitted frame the worker never answers is cut at
+/// [`UNADMITTED_BOUND`] from its write, and its generation retired then.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_unadmitted_frame_is_cut_and_retired_at_its_bound() {
+    let mut rig = rig([Answer::Wedged]);
+    let written = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_unadmitted(PROBE_OP, json!({}), written + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "nothing retires at the caller's deadline"
+    );
+    assert_eq!(
+        rig.retires.recv().await,
+        Some(Retire {
+            generation: GENERATION
+        }),
+        "the exchange cuts the frame and retires the generation"
+    );
+    assert_eq!(written.elapsed(), UNADMITTED_BOUND);
+}
+
+/// Supervision stays: a malformed reply to an unadmitted frame retires its generation.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_unadmitted_reply_retires_the_generation() {
+    let mut rig = rig([Answer::Malformed]);
+    let reply = rig
+        .ops
+        .invoke_unadmitted(PROBE_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert!(reply.is_err(), "{reply:?}");
+    settle().await;
+    assert_eq!(
+        rig.retires.try_recv(),
+        Ok(Retire {
+            generation: GENERATION
+        })
     );
 }
