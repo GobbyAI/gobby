@@ -25,11 +25,13 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_test_support::credentials::write_capability_signing_key;
 use gobby_test_support::database::RunDatabase;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
+use crate::common::rest_fixture::{EveryAgentLive, SIGNING_KEY, agent_bearer};
 use crate::fixture_database;
 
 const NOW: i64 = 1_800_000_000;
@@ -135,6 +137,7 @@ impl Fixture {
             "RULE-2 requires a disposable database"
         );
         let home = tempfile::tempdir()?;
+        write_capability_signing_key(home.path(), &SIGNING_KEY)?;
         let pool = Arc::new(Pool::build(
             run.url(),
             PoolSettings {
@@ -165,6 +168,8 @@ impl Fixture {
             Default::default(),
         )?);
         let state = FrontDoorState::new(backend_addr, BackendState::Down, auth)
+            .with_credential_home(home.path().to_owned())
+            .with_agent_authority(Arc::new(EveryAgentLive))
             .with_browser_testing(
                 BrowserTestingOwner::Native,
                 browser.clone(),
@@ -294,18 +299,40 @@ impl Fixture {
         body: &Value,
         cookie: Option<&str>,
     ) -> Result<Reply> {
-        let mut request = Request::builder()
+        match cookie {
+            Some(cookie) => {
+                self.send_with_header(method, uri, body, "cookie", cookie)
+                    .await
+            }
+            None => {
+                let authorization =
+                    format!("Bearer {}", gobby_core::api_key_format::encode(&[7; 32]));
+                self.send_with_header(method, uri, body, "authorization", &authorization)
+                    .await
+            }
+        }
+    }
+
+    pub async fn send_agent(&self, method: Method, uri: &str, body: &Value) -> Result<Reply> {
+        let authorization = agent_bearer(&SIGNING_KEY);
+        self.send_with_header(method, uri, body, "authorization", &authorization)
+            .await
+    }
+
+    async fn send_with_header(
+        &self,
+        method: Method,
+        uri: &str,
+        body: &Value,
+        header: &str,
+        value: &str,
+    ) -> Result<Reply> {
+        let request = Request::builder()
             .method(method)
             .uri(uri)
             .header("host", "127.0.0.1:60887")
-            .header("content-type", "application/json");
-        request = match cookie {
-            Some(cookie) => request.header("cookie", cookie),
-            None => request.header(
-                "authorization",
-                format!("Bearer {}", gobby_core::api_key_format::encode(&[7; 32])),
-            ),
-        };
+            .header("content-type", "application/json")
+            .header(header, value);
         let payload = if body.is_null() {
             Body::empty()
         } else {

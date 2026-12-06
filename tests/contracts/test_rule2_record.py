@@ -163,6 +163,8 @@ def test_python_rule_admission_order_and_disable_exemption(tmp_path: Path) -> No
 
 @pytest.mark.integration
 def test_python_rule_mcp_template_round_trip(tmp_path: Path) -> None:
+    import yaml
+
     from tests.contracts.recorder_daemon_v3 import own_run_daemon
 
     name = "synthetic-rule2-export"
@@ -183,17 +185,55 @@ def test_python_rule_mcp_template_round_trip(tmp_path: Path) -> None:
             )
             assert created.status_code == 200, created.json()
             assert created.json()["success"] is True
-            assert "task_close" in path.read_text(encoding="utf-8")
+            rule = created.json()["result"]["rule"]
+            assert rule["name"] == name
+            exported = yaml.safe_load(path.read_text(encoding="utf-8"))["rules"][name]
+            assert exported["event"] == "task_close"
+            assert exported["effects"] == definition["effects"]
             with run.connect() as database:
                 row = database.execute(
-                    "SELECT source FROM rule_definitions WHERE name = %s AND deleted_at IS NULL",
+                    "SELECT id::text, source, definition_json -> 'effects' "
+                    "FROM rule_definitions WHERE name = %s AND deleted_at IS NULL",
                     (name,),
                 ).fetchone()
-                assert row == ("custom",)
+                assert row == (rule["id"], "custom", definition["effects"])
+
+            effects = [{"type": "block", "reason": "synthetic updated"}]
+            updated = client.post(
+                f"{route}/update_rule",
+                json={
+                    "name": name,
+                    "definition": {**definition, "effects": effects},
+                    "make_template": True,
+                },
+            )
+            assert updated.status_code == 200, updated.json()
+            assert updated.json()["success"] is True
+            updated_rule = updated.json()["result"]["rule"]
+            assert updated_rule["id"] == rule["id"]
+            assert updated_rule["effects"] == effects
+            exported = yaml.safe_load(path.read_text(encoding="utf-8"))["rules"][name]
+            assert exported["effects"] == effects
+            with run.connect() as database:
+                row = database.execute(
+                    "SELECT id::text, definition_json -> 'effects' "
+                    "FROM rule_definitions WHERE name = %s AND deleted_at IS NULL",
+                    (name,),
+                ).fetchone()
+                assert row == (rule["id"], effects)
+
             removed = client.post(f"{route}/delete_rule", json={"name": name})
             assert removed.status_code == 200, removed.json()
             assert removed.json()["success"] is True
+            assert removed.json()["result"] == {"deleted": {"id": rule["id"], "name": name}}
             assert not path.exists()
+            with run.connect() as database:
+                row = database.execute(
+                    "SELECT id::text, deleted_at IS NOT NULL "
+                    "FROM rule_definitions WHERE name = %s",
+                    (name,),
+                ).fetchone()
+                assert row == (rule["id"], True)
 
 
 @pytest.mark.integration
