@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 
+pub(crate) mod env;
 mod watchdog;
 
 #[cfg(unix)]
@@ -21,6 +22,10 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
+pub use env::{
+    BASE_ENV_ALLOW, EnvPolicy, KeyCase, LookupMode, compose_env, compose_env_with,
+    is_drive_relative, resolve_executable,
+};
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};
 
 #[cfg(any(unix, windows))]

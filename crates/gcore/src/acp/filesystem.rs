@@ -18,6 +18,8 @@ use std::os::unix::ffi::OsStrExt;
 
 use serde_json::Value;
 
+use crate::child::env::lexical_normalize;
+
 use super::content::py_splitlines_keepends;
 #[cfg(unix)]
 use crate::files_home::sys;
@@ -75,21 +77,6 @@ pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
             _ => return lexical_normalize(&absolute),
         }
     }
-}
-
-/// Drop `.` components and apply `..` without touching the filesystem.
-pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other),
-        }
-    }
-    normalized
 }
 
 fn percent_decode(text: &str) -> String {
