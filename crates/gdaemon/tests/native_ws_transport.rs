@@ -69,7 +69,7 @@ const UNREGISTERED_LEG: u64 = 4_000_000_000;
 const SUBSCRIBE_SESSION: &str = r#"{"type": "subscribe", "events": ["session_event"]}"#;
 const UNSUBSCRIBE_SESSION: &str = r#"{"type": "unsubscribe", "events": ["session_event"]}"#;
 
-async fn within<T>(context: &str, future: impl Future<Output = T>) -> T {
+pub(super) async fn within<T>(context: &str, future: impl Future<Output = T>) -> T {
     match timeout(STEP, future).await {
         Ok(value) => value,
         Err(_) => panic!("{context}: no progress within {STEP:?}"),
@@ -77,7 +77,7 @@ async fn within<T>(context: &str, future: impl Future<Output = T>) -> T {
 }
 
 /// One private leg as the stub bridge accepted it.
-struct Leg {
+pub(super) struct Leg {
     path: String,
     headers: HeaderMap,
     ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
@@ -92,7 +92,7 @@ impl Leg {
             .collect()
     }
 
-    fn single(&self, name: &str) -> String {
+    pub(super) fn single(&self, name: &str) -> String {
         let values = self.header(name);
         assert_eq!(
             values.len(),
@@ -108,13 +108,19 @@ impl Leg {
             .expect("decimal leg ID")
     }
 
-    async fn send(&mut self, message: Message) {
+    pub(super) async fn send(&mut self, message: Message) {
         within("bridge send", self.ws.send(message))
             .await
             .expect("bridge send");
     }
 
-    async fn next(&mut self, context: &str) -> Message {
+    async fn welcome(&mut self, public: &mut Public) {
+        let welcome = Message::text(r#"{"type": "connection_established"}"#);
+        self.send(welcome.clone()).await;
+        assert_eq!(public.next("bridge welcome").await, welcome);
+    }
+
+    pub(super) async fn next(&mut self, context: &str) -> Message {
         loop {
             match within(context, self.ws.next()).await {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
@@ -126,25 +132,32 @@ impl Leg {
 }
 
 /// The public client after a 101.
-struct Public {
+pub(super) struct Public {
     ws: WebSocketStream<TcpStream>,
     head: String,
 }
 
 impl Public {
-    async fn upgraded(stream: TcpStream, head: String, rest: Vec<u8>) -> Self {
+    pub(super) fn reset(self) {
+        self.ws
+            .get_ref()
+            .set_zero_linger()
+            .expect("reset the public TCP socket on drop");
+    }
+
+    pub(super) async fn upgraded(stream: TcpStream, head: String, rest: Vec<u8>) -> Self {
         assert_eq!(status(&head), 101, "expected an upgrade: {head}");
         let ws = WebSocketStream::from_partially_read(stream, rest, Role::Client, None).await;
         Self { ws, head }
     }
 
-    async fn send(&mut self, message: Message) {
+    pub(super) async fn send(&mut self, message: Message) {
         within("public send", self.ws.send(message))
             .await
             .expect("public send");
     }
 
-    async fn next(&mut self, context: &str) -> Message {
+    pub(super) async fn next(&mut self, context: &str) -> Message {
         loop {
             match within(context, self.ws.next()).await {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
@@ -154,7 +167,7 @@ impl Public {
         }
     }
 
-    async fn text(&mut self, context: &str) -> String {
+    pub(super) async fn text(&mut self, context: &str) -> String {
         match self.next(context).await {
             Message::Text(text) => text.as_str().to_owned(),
             other => panic!("{context}: expected a text frame, got {other:?}"),
@@ -304,7 +317,7 @@ async fn serve_public(native: NativeWs) -> SocketAddr {
     addr
 }
 
-fn upgrade_request(path: &str, extra: &[(&str, &str)]) -> String {
+pub(super) fn upgrade_request(path: &str, extra: &[(&str, &str)]) -> String {
     let mut request = format!(
         "GET {path} HTTP/1.1\r\nhost: gobby.test\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\
          sec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\n"
@@ -316,7 +329,7 @@ fn upgrade_request(path: &str, extra: &[(&str, &str)]) -> String {
     request
 }
 
-async fn handshake(addr: SocketAddr, request: String) -> (TcpStream, String, Vec<u8>) {
+pub(super) async fn handshake(addr: SocketAddr, request: String) -> (TcpStream, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.expect("connect public");
     stream
         .write_all(request.as_bytes())
@@ -326,7 +339,7 @@ async fn handshake(addr: SocketAddr, request: String) -> (TcpStream, String, Vec
     (stream, head, rest)
 }
 
-fn status(head: &str) -> u16 {
+pub(super) fn status(head: &str) -> u16 {
     head.split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
@@ -342,7 +355,7 @@ fn header_value(head: &str, name: &str) -> Option<String> {
     })
 }
 
-async fn body_after(stream: &mut TcpStream, head: &str, mut rest: Vec<u8>) -> Vec<u8> {
+pub(super) async fn body_after(stream: &mut TcpStream, head: &str, mut rest: Vec<u8>) -> Vec<u8> {
     let length: usize = header_value(head, "content-length")
         .expect("refusal carries a content-length")
         .parse()
@@ -562,8 +575,10 @@ impl Harness {
     /// A public connection the stub bridge admits under the current generation.
     async fn admit(&mut self, path: &str, extra: &[(&str, &str)]) -> (Public, Leg) {
         let first = Message::text(ready_frame(&self.generation));
-        let (stream, head, rest, leg) = self.open(path, extra, Some(first)).await;
-        (Public::upgraded(stream, head, rest).await, leg)
+        let (stream, head, rest, mut leg) = self.open(path, extra, Some(first)).await;
+        let mut public = Public::upgraded(stream, head, rest).await;
+        leg.welcome(&mut public).await;
+        (public, leg)
     }
 
     /// The public response when no private leg is involved.
@@ -676,7 +691,8 @@ async fn native_leg_relays_frames_and_consumes_controls() {
 
     // The private upgrade carries only allowlisted headers. Synthesized ones
     // appear exactly once whatever the public request repeated; allowlisted
-    // public ones keep their first value.
+    // public ones keep their first value, except every Cookie header, which
+    // joins into one so the leg reads the cookies the front door read.
     assert_eq!(leg.path, "/_gobby/ws/bridge");
     let expected = [
         ("x-gobby-front-door", SECRET.to_owned()),
@@ -689,7 +705,7 @@ async fn native_leg_relays_frames_and_consumes_controls() {
         ("x-gobby-machine-id", "machine-1".to_owned()),
         ("x-gobby-key-id", "key-1".to_owned()),
         ("authorization", "Bearer key-1".to_owned()),
-        ("cookie", "session=first".to_owned()),
+        ("cookie", "session=first; session=second".to_owned()),
         ("x-gobby-break-glass", "glass".to_owned()),
         ("origin", "http://gobby.test".to_owned()),
         ("user-agent", "native-test".to_owned()),
@@ -770,6 +786,47 @@ async fn native_leg_relays_frames_and_consumes_controls() {
         Message::text(after),
         "no control reached the bridge"
     );
+}
+
+async fn raw_welcome_frames(path: &str) -> [Message; 3] {
+    let mut h = Harness::start().await;
+    let generation = h.bind().await;
+    let ready = Message::text(ready_frame(&generation));
+    let (stream, head, rest, mut leg) = h.open(path, &[], Some(ready)).await;
+    let mut public = Public::upgraded(stream, head, rest).await;
+
+    public.send(Message::text(SUBSCRIBE_SESSION)).await;
+    // The pong confirms the bridge has read the preceding subscription.
+    public.send(Message::Ping("before welcome".into())).await;
+    let frame = within("pong before bridge welcome", public.ws.next())
+        .await
+        .expect("public frame")
+        .expect("read public frame");
+    leg.send(Message::text(r#"{"type": "connection_established"}"#))
+        .await;
+    [
+        frame,
+        public.next("first frame after private welcome").await,
+        public.next("second frame after private welcome").await,
+    ]
+}
+
+fn expected_welcome_frames() -> [Message; 3] {
+    [
+        Message::Pong("before welcome".into()),
+        Message::text(r#"{"type": "connection_established"}"#),
+        Message::text(r#"{"type": "subscribe_success", "events": ["session_event"]}"#),
+    ]
+}
+
+#[tokio::test]
+async fn raw_browser_bridge_writes_welcome_before_subscription_reply() {
+    assert_eq!(raw_welcome_frames(BROWSER).await, expected_welcome_frames());
+}
+
+#[tokio::test]
+async fn raw_direct_bridge_writes_welcome_before_subscription_reply() {
+    assert_eq!(raw_welcome_frames(DIRECT).await, expected_welcome_frames());
 }
 
 #[tokio::test]
@@ -881,14 +938,14 @@ async fn bridge_ready_confines_browser_and_defaults_to_operator() {
         .open(BROWSER, &[], Some(Message::text(ready.to_string())))
         .await;
     let mut browser = Public::upgraded(stream, head, rest).await;
+    browser_leg.welcome(&mut browser).await;
     // ready_frame omits confined: legacy/operator admission defaults to false.
     let (mut operator, mut operator_leg) = h.admit(BROWSER, &[]).await;
     wait_connections(&h.broker, 2).await;
     let subscribe = json!({"type": "subscribe", "events": ["*"]}).to_string();
     browser.send(Message::text(subscribe.clone())).await;
-    let refusal: Value = serde_json::from_str(&browser.text("browser refusal").await).unwrap();
-    assert_eq!(refusal["type"], "error");
-    assert_eq!(refusal["message"], "Browser message refused");
+    let refusal = browser.text("browser refusal").await;
+    assert_eq!(refusal, super::seam_ws::confined_refusal_frame());
     operator.send(Message::text(subscribe)).await;
     let ack: Value = serde_json::from_str(&operator.text("operator subscribe").await).unwrap();
     assert_eq!(ack["type"], "subscribe_success");
@@ -1168,11 +1225,16 @@ async fn bind_and_publish_admit_only_the_current_pair() {
 
 #[tokio::test]
 async fn terminal_and_envelope_corpora_replay_native() {
+    let (terminal_frames, envelope_cases) = replay_default_bridge_corpora().await;
+    assert!(terminal_frames > 0, "terminal manifest lists no fixtures");
+    assert!(envelope_cases > 0, "envelope corpus lists no cases");
+}
+
+pub(super) async fn replay_default_bridge_corpora() -> (usize, usize) {
     let mut h = Harness::start().await;
     h.bind().await;
 
     let corpus = terminal_corpus();
-    assert!(!corpus.is_empty(), "terminal manifest lists no fixtures");
     let (mut public, mut leg) = h.admit(DIRECT, &[]).await;
     wait_connections(&h.broker, 1).await;
     for (name, text) in &corpus {
@@ -1193,7 +1255,6 @@ async fn terminal_and_envelope_corpora_replay_native() {
     wait_connections(&h.broker, 0).await;
 
     let cases = envelope_cases();
-    assert!(!cases.is_empty(), "envelope corpus lists no cases");
     for case in &cases {
         let name = case["name"].as_str().expect("case name");
         let mut clients: BTreeMap<String, (Public, Leg)> = BTreeMap::new();
@@ -1308,6 +1369,7 @@ async fn terminal_and_envelope_corpora_replay_native() {
         drop(clients);
         wait_connections(&h.broker, 0).await;
     }
+    (corpus.len(), cases.len())
 }
 
 #[tokio::test]
@@ -1413,6 +1475,85 @@ async fn failures_are_bounded_and_leave_no_residue() {
     assert_eq!(status(&head), 503, "after shutdown: {head}");
 }
 
+/// A bridged socket with no agreed typed caller runs no hooks, yet shutdown returns only once
+/// its public 1001 is written and its private leg is told to close. The daemon's runtime ends
+/// as soon as shutdown returns, as the process does, so a close left to a later poll is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_returns_after_a_raw_bridged_socket_closes_both_sides() {
+    let (bridge, mut legs) = stub_bridge().await;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<(SocketAddr, String)>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("daemon runtime");
+        runtime.block_on(async move {
+            let mut h = Harness::serve(bridge, mpsc::unbounded_channel().1).await;
+            let generation = h.bind().await;
+            let _ = ready_tx.send((h.public, generation));
+            let _ = stop_rx.await;
+            h.native.shutdown().await;
+        });
+        // The runtime drops here, with every socket task that shutdown did not wait for.
+    });
+    let (public, generation) = within("the daemon serves", ready_rx)
+        .await
+        .expect("the daemon thread runs");
+    let connecting = tokio::spawn(handshake(public, upgrade_request(DIRECT, &[])));
+    let mut leg = within("private leg opens", legs.recv())
+        .await
+        .expect("stub bridge is listening");
+    leg.send(Message::text(ready_frame(&generation))).await;
+    let (stream, head, rest) = within("public response", connecting)
+        .await
+        .expect("handshake task");
+    let mut public = Public::upgraded(stream, head, rest).await;
+    leg.welcome(&mut public).await;
+
+    stop_tx.send(()).expect("the daemon waits for its stop");
+    within(
+        "the daemon ends",
+        tokio::task::spawn_blocking(move || daemon.join()),
+    )
+    .await
+    .expect("join task")
+    .expect("the daemon thread ends cleanly");
+    assert_eq!(
+        public.close("the public close").await,
+        (1001, "Server shutting down".to_owned())
+    );
+    let closed = leg.next("the private close").await;
+    assert_eq!(close_code_of(&closed, "the private close"), 1001);
+}
+
+/// Once shutdown has begun, a socket stays open and relays until its worker connection ends. It
+/// then closes as a shutdown closes it, however that connection ended.
+#[tokio::test]
+async fn a_leg_lost_during_shutdown_closes_the_socket_as_shutdown() {
+    let shutdown = (1001, "Server shutting down".to_owned());
+
+    let mut socket = OpenSocket::start().await;
+    socket.native().begin_shutdown();
+    socket.relays().await;
+    let (_stream, head, _rest) = socket.h.refused(upgrade_request(DIRECT, &[])).await;
+    assert_eq!(status(&head), 503, "a new socket during shutdown: {head}");
+    drop(socket.leg);
+    assert_eq!(socket.public.close("the leg dropped").await, shutdown);
+
+    // The worker's exit retires its token.
+    let mut socket = OpenSocket::start().await;
+    let (status, watched) = watch::channel(BackendStatus::Starting { pid: 1 });
+    let native = socket.native();
+    let watcher = tokio::spawn(async move { native.retire_on_backend_change(watched).await });
+    socket.native().begin_shutdown();
+    socket.h.leases.clear();
+    status.send_replace(BackendStatus::Stopped);
+    assert_eq!(socket.closed().await, shutdown);
+    drop(status);
+    within("the watcher ends", watcher).await.expect("watcher");
+}
+
 #[tokio::test]
 async fn server_subscriptions_reach_only_the_named_leg() {
     let mut h = Harness::start().await;
@@ -1421,6 +1562,14 @@ async fn server_subscriptions_reach_only_the_named_leg() {
     let (mut browser, mut browser_leg) = h.admit(BROWSER, &[]).await;
     let (mut direct_other, mut direct_other_leg) = h.admit(DIRECT, &[]).await;
     let (mut browser_other, mut browser_other_leg) = h.admit(BROWSER, &[]).await;
+    let (mut departed, mut departed_leg) = h.admit(DIRECT, &[]).await;
+    let departed_id = departed_leg.id();
+    wait_connections(&h.broker, 5).await;
+    departed.send(Message::Close(None)).await;
+    assert!(matches!(
+        departed_leg.next("close retired leg").await,
+        Message::Close(_)
+    ));
     wait_connections(&h.broker, 4).await;
 
     // gclient's own subscribe. The broker acknowledges it and consumes it, so
@@ -1458,14 +1607,15 @@ async fn server_subscriptions_reach_only_the_named_leg() {
 
     // Published before the backend selects anything: never delivered.
     h.publish(json!([publish_op(&early)])).await;
-    // An unregistered leg is a no-op.
+    // A batch can contain queued subscriptions for connections that have since left.
     h.publish(json!([
+        subscribe_op(departed_id, &[selector]),
         subscribe_op(direct_leg.id(), &[selector]),
         subscribe_op(UNREGISTERED_LEG, &[selector]),
+        publish_op(&other),
+        publish_op(&event),
     ]))
     .await;
-    h.publish(json!([publish_op(&other), publish_op(&event)]))
-        .await;
 
     assert_eq!(
         frames_before_marker(&mut direct, &mut direct_leg, "direct after publish").await,
@@ -1483,8 +1633,6 @@ async fn server_subscriptions_reach_only_the_named_leg() {
         frames_before_marker(&mut browser_other, &mut browser_other_leg, "other browser").await,
         Vec::<Message>::new()
     );
-    h.publish(json!([subscribe_op(UNREGISTERED_LEG, &["*"])]))
-        .await;
     assert_eq!(h.broker.connection_count(), 4);
 }
 
@@ -1711,33 +1859,38 @@ async fn serve_front_doors(native: NativeWs, backend: SocketAddr) -> [SocketAddr
         state.native_ws = native.clone();
         state.ws_listener = ws_listener;
         let table = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
-        let door = Arc::new(FrontDoor::new(state, table));
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("front door listener");
-        *address = listener.local_addr().expect("front door address");
-        tokio::spawn(async move {
-            while let Ok((stream, peer)) = listener.accept().await {
-                let door = door.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-                        let door = door.clone();
-                        async move {
-                            let request = request.map(Body::new);
-                            Ok::<_, std::convert::Infallible>(
-                                door.handle(request, peer, false).await,
-                            )
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .with_upgrades()
-                        .await;
-                });
-            }
-        });
+        *address = serve_front_door(FrontDoor::new(state, table)).await;
     }
     addresses
+}
+
+async fn serve_front_door(door: FrontDoor) -> SocketAddr {
+    serve_front_door_on(door, ([127, 0, 0, 1], 0).into()).await
+}
+
+pub(super) async fn serve_front_door_on(door: FrontDoor, bind: SocketAddr) -> SocketAddr {
+    let door = Arc::new(door);
+    let listener = TcpListener::bind(bind).await.expect("front door listener");
+    let address = listener.local_addr().expect("front door address");
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let door = door.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                    let door = door.clone();
+                    async move {
+                        let request = request.map(Body::new);
+                        Ok::<_, std::convert::Infallible>(door.handle(request, peer, false).await)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    address
 }
 
 /// Admits one upgrade on a front-door listener and returns its public socket
@@ -1750,7 +1903,9 @@ async fn admit_at(h: &mut Harness, address: SocketAddr, path: &str) -> (Public, 
         .await
         .expect("handshake task");
     assert_eq!(status(&head), 101, "{head}");
-    (Public::upgraded(stream, head, rest).await, leg)
+    let mut public = Public::upgraded(stream, head, rest).await;
+    leg.welcome(&mut public).await;
+    (public, leg)
 }
 
 /// A plain (non-upgrade) request on a front-door listener, answered in full.
@@ -1987,4 +2142,90 @@ async fn bind_answers_within_the_publisher_deadline_during_a_max_publish() {
         StatusCode::NO_CONTENT,
         "publish at max batch"
     );
+}
+
+/// One open public socket and its scripted private leg.
+pub(super) struct OpenSocket {
+    h: Harness,
+    public: Public,
+    leg: Leg,
+}
+
+impl OpenSocket {
+    pub(super) async fn start() -> Self {
+        let mut h = Harness::start().await;
+        h.bind().await;
+        let (public, leg) = h.admit(DIRECT, &[]).await;
+        wait_connections(&h.broker, 1).await;
+        Self { h, public, leg }
+    }
+
+    pub(super) fn native(&self) -> NativeWs {
+        self.h.native.clone()
+    }
+
+    /// Passes one application frame each way.
+    pub(super) async fn relays(&mut self) {
+        let asked = Message::text(r#"{"type": "fixture_request"}"#);
+        self.public.send(asked.clone()).await;
+        assert_eq!(self.leg.next("the relayed request").await, asked);
+        let answered = Message::text(r#"{"type": "fixture_reply"}"#);
+        self.leg.send(answered.clone()).await;
+        assert_eq!(self.public.next("the relayed reply").await, answered);
+    }
+
+    /// The public close, with the private leg still open.
+    pub(super) async fn closed(&mut self) -> (u16, String) {
+        self.public.close("the socket closes").await
+    }
+}
+
+/// Reuse the scripted Python leg while allowing a test-specific front-door table.
+pub(super) struct SeamBridge {
+    h: Harness,
+    address: SocketAddr,
+}
+
+impl SeamBridge {
+    pub(super) async fn publish(&self, filter: &Value) {
+        wait_connections(&self.h.broker, 1).await;
+        self.h.publish(json!([publish_op(filter)])).await;
+    }
+
+    pub(super) async fn shutdown(&self, connections: usize) {
+        wait_connections(&self.h.broker, connections).await;
+        within("WebSocket runtime stops", self.h.native.shutdown()).await;
+    }
+
+    pub(super) async fn start(door: impl FnOnce(NativeWs, SocketAddr) -> FrontDoor) -> Self {
+        let (backend, legs) = stub_bridge().await;
+        let mut h = Harness::serve(backend, legs).await;
+        h.bind().await;
+        let address = serve_front_door(door(h.native.clone(), backend)).await;
+        Self { h, address }
+    }
+
+    pub(super) async fn open(
+        &mut self,
+        headers: &[(&str, &str)],
+        confined: bool,
+        welcome: Option<&str>,
+    ) -> (Public, Leg) {
+        let request = upgrade_request(BROWSER, headers)
+            .replace("host: gobby.test\r\n", "host: 127.0.0.1\r\n");
+        let connecting = tokio::spawn(handshake(self.address, request));
+        let mut leg = self.h.next_leg().await;
+        let mut ready: Value = serde_json::from_str(&ready_frame(&self.h.generation)).unwrap();
+        ready["confined"] = json!(confined);
+        leg.send(Message::text(ready.to_string())).await;
+        let (stream, head, rest) = within("public response", connecting)
+            .await
+            .expect("handshake task");
+        assert_eq!(status(&head), 101, "{head}");
+        let public = Public::upgraded(stream, head, rest).await;
+        if let Some(welcome) = welcome {
+            leg.send(Message::text(welcome)).await;
+        }
+        (public, leg)
+    }
 }

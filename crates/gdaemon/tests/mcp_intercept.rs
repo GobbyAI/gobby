@@ -65,6 +65,7 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
+use crate::common::fixture_args::fixture_args;
 use crate::mcp_mount::{CLASS_A_USER, class_a_database};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -162,6 +163,10 @@ fn echo_result() -> Value {
     json!({"success": true, "text": "caf\u{e9}", "seconds": 300.0, "n": 2})
 }
 
+fixture_args!(FixtureArgs {
+    "a", "b", "c", "n", "error", "hint", "message", "panic", "stall", "timeout", "timeout_seconds",
+});
+
 impl FixtureFamily {
     fn tool<F>(&self, name: &'static str, answer: F) -> ToolDefinition
     where
@@ -173,7 +178,7 @@ impl FixtureFamily {
         ToolDefinition::new(
             name,
             "Fixture tool",
-            move |ctx: ToolContext, arguments: Value| {
+            move |ctx: ToolContext, FixtureArgs(arguments)| {
                 dispatched.lock().expect("dispatches").push(Dispatched {
                     tool: name.to_owned(),
                     arguments: arguments.clone(),
