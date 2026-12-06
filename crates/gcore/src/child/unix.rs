@@ -355,6 +355,10 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
         )
         .current_dir(OsStr::from_bytes(&request.cwd))
         .process_group(0);
+    // The owner may have died while the command was built.
+    if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, owner) {
+        return 0;
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {

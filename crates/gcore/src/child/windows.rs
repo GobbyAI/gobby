@@ -462,6 +462,10 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
                 .map(|(key, value)| (OsString::from_wide(key), OsString::from_wide(value))),
         )
         .current_dir(OsString::from_wide(&request.cwd));
+    // The owner may have died while the job and the command were built.
+    if !alive(&owner) {
+        return 0;
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return failed(&mut channel, error.to_string()),
