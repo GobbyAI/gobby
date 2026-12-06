@@ -38,7 +38,7 @@ pub struct SignedHeaders {
     pub mac: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct ManagedRequest {
     pub method: Method,
     pub raw_path: String,
@@ -47,6 +47,21 @@ pub struct ManagedRequest {
     pub signed: Option<SignedHeaders>,
     pub bearer: Option<String>,
     pub identity: HeaderMap,
+}
+
+impl std::fmt::Debug for ManagedRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ManagedRequest")
+            .field("method", &self.method)
+            .field("raw_path", &self.raw_path)
+            .field("raw_query", &self.raw_query)
+            .field("body", &self.body)
+            .field("signed", &self.signed)
+            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
+            .field("identity", &self.identity)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

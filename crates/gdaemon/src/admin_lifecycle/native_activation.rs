@@ -85,7 +85,7 @@ impl<W: ManagedActivationPort> ManagedActivationPort for NativeManagedActivation
 }
 
 impl<W: ManagedActivationPort> NativeManagedActivation<W> {
-    /// Proof first: the MAC verifies, the capability is live and the nonce is spent once. Only
+    /// Proof first: the MAC verifies, the nonce is spent once and the capability is live. Only
     /// then is the capability decided, and an unbound or unreachable port refuses.
     async fn admit_signed(
         &self,

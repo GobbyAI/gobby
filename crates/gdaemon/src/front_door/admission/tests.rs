@@ -64,7 +64,7 @@ fn a_presented_break_glass_credential_is_read_on_the_blocking_pool() {
             query: None,
             headers: &headers,
             extensions: &extensions,
-            prove_signed: false,
+            signed_body: None,
         };
 
         let release = hold_blocking_thread().await;
@@ -100,7 +100,7 @@ fn an_ineligible_break_glass_request_is_refused_without_the_blocking_pool() {
                 query: None,
                 headers,
                 extensions,
-                prove_signed: false,
+                signed_body: None,
             };
             assert_eq!(
                 presents_break_glass(&state, &request).now_or_never(),

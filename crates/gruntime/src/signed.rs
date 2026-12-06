@@ -143,9 +143,11 @@ impl SignedRequests {
         })
     }
 
-    /// `admit_signed_request`, in Python's order. The MAC is checked before the nonce is spent, so
-    /// a forged request cannot burn a seat's nonce. `live` is the front door's capability
-    /// liveness, which reads a failed lookup as not live.
+    /// `admit_signed_request` in the order of Python's D68 branch (ruling d6443351): the payload
+    /// verifies, the MAC matches, the nonce is spent, and only then is liveness read. A forged
+    /// request cannot burn a seat's nonce or learn whether its run is live; a genuine proof for an
+    /// inactive run spends its nonce and answers `RunInactive`. `live` is the front door's
+    /// capability liveness, which reads a failed lookup as not live.
     pub async fn admit<F, Fut>(
         &self,
         request: &SignedRequest<'_>,
@@ -173,9 +175,6 @@ impl SignedRequests {
         let Ok(claims) = classify_agent_token(&token, Some(key), request.now) else {
             return Ok(SignedVerdict::Rejected);
         };
-        if !live(claims.clone()).await {
-            return Ok(SignedVerdict::RunInactive);
-        }
         let expected = request_mac(
             &request_key(&signature),
             &MacFields {
@@ -190,10 +189,13 @@ impl SignedRequests {
         )?;
         let matches = expected.len() == presented.len()
             && openssl::memcmp::eq(expected.as_bytes(), presented.as_bytes());
-        Ok(if matches && self.consume(&nonce, &payload) {
+        if !matches || !self.consume(&nonce, &payload) {
+            return Ok(SignedVerdict::Rejected);
+        }
+        Ok(if live(claims.clone()).await {
             SignedVerdict::Admitted(claims)
         } else {
-            SignedVerdict::Rejected
+            SignedVerdict::RunInactive
         })
     }
 }

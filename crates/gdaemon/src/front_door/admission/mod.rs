@@ -26,6 +26,7 @@ pub mod local;
 pub mod matrix;
 pub mod session_ref;
 
+use axum::body::{Body, to_bytes};
 use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
 use gobby_core::admission::{
     Admission, BrowserScope, Caller, ObjectScope, Refusal, SignedOperation,
@@ -38,6 +39,7 @@ use super::auth::ResolvedKey;
 use super::browser_testing::{ObservedPeer, decided_confinement};
 use super::internal_call::VerifiedCredential;
 use super::{request_path, ws};
+use crate::admin_lifecycle::admission::MAX_MANAGED_BODY;
 use browser::class_b_candidate;
 use cookie::{bearer_token, class_a_candidate, verify_cookie};
 use grant_route::match_grant_route;
@@ -128,7 +130,22 @@ fn is_public(path: &str) -> bool {
 /// credential it verified when it admitted a caller, and never otherwise. Returns the
 /// refusal when the admission is `Rejected`, for the serving point to answer if the
 /// request is claimed.
-pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Option<Refusal> {
+///
+/// A signed protected-runs request the front door proves has its body read first, up to
+/// [`MAX_MANAGED_BODY`], so the MAC binds it as Python's does, and the body is put back
+/// for the handler. A body over the bound, or one that cannot be read, is refused 401
+/// `signed_request_rejected` before the proof, so its nonce is unspent.
+pub async fn attach(state: &FrontDoorState, request: &mut Request<Body>) -> Option<Refusal> {
+    let signed_body = if signed_proof_due(request) {
+        let Ok(body) = to_bytes(std::mem::take(request.body_mut()), MAX_MANAGED_BODY).await else {
+            let refusal = Refusal::new(StatusCode::UNAUTHORIZED, Some("signed_request_rejected"));
+            return record(request, Admission::Rejected(refusal), None);
+        };
+        *request.body_mut() = Body::from(body.clone());
+        Some(body)
+    } else {
+        None
+    };
     let (admission, operation) = {
         let path = request_path::of(request);
         let admission_request = AdmissionRequest {
@@ -137,7 +154,7 @@ pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Opti
             query: request.uri().query(),
             headers: request.headers(),
             extensions: request.extensions(),
-            prove_signed: true,
+            signed_body: signed_body.as_deref(),
         };
         let admission = admission(state, &admission_request).await;
         // Only the signed proof admits an agent on a signed protected-runs request: the
@@ -147,6 +164,26 @@ pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Opti
         .then_some(SignedOperation(PROTECTED_RUNS_OPERATION));
         (admission, operation)
     };
+    record(request, admission, operation)
+}
+
+/// Whether admission proves the request as a signed protected-runs read: the branch of
+/// [`presented`] that calls [`prove_signed`], reached with no decided confinement and no
+/// class B cookie.
+fn signed_proof_due(request: &Request<Body>) -> bool {
+    let path = request_path::of(request);
+    decided_confinement(request.extensions()).is_none()
+        && !class_b_candidate(request.headers(), &path)
+        && is_signed_protected_runs(request.method(), &path, request.headers())
+}
+
+/// Attaches `admission`, its signed operation and the credential it verified to the
+/// request's extensions, clearing any it does not carry, and returns its refusal.
+fn record(
+    request: &mut Request<Body>,
+    admission: Admission,
+    operation: Option<SignedOperation>,
+) -> Option<Refusal> {
     let (refusal, credential) = match &admission {
         Admission::Rejected(refusal) => (Some(refusal.clone()), None),
         Admission::Admitted(caller) => (
@@ -203,9 +240,10 @@ struct AdmissionRequest<'a> {
     query: Option<&'a str>,
     headers: &'a HeaderMap,
     extensions: &'a Extensions,
-    /// Whether a signed protected-runs request is proved, spending its nonce. Only the
-    /// serving point proves; a refusal read for an unclaimed request leaves it unread.
-    prove_signed: bool,
+    /// The body a signed protected-runs request is proved over, spending its nonce, or
+    /// `None` when it is not proved. Only the serving point proves; a refusal read for an
+    /// unclaimed request leaves it unread.
+    signed_body: Option<&'a [u8]>,
 }
 
 /// The refusal of a credential the request presents, or `None` when it presents none or
@@ -225,7 +263,7 @@ pub async fn presented_refusal<B>(
         query: request.uri().query(),
         headers: request.headers(),
         extensions: request.extensions(),
-        prove_signed: false,
+        signed_body: None,
     };
     match presented(state, &request).await {
         Some(Admission::Rejected(refusal)) => Some(refusal),
@@ -268,14 +306,13 @@ async fn presented(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Op
     if !candidate && is_signed_restart(method, path, headers) {
         return Some(Admission::Unauthenticated);
     }
-    // A signed protected-runs read is admitted the same way, proved here: the MAC first,
-    // then the capability's liveness, then its nonce spent once. It never falls through to
-    // another credential.
+    // A signed protected-runs read is admitted the same way, proved here over its body: the
+    // MAC first, then its nonce spent once, then the capability's liveness. It never falls
+    // through to another credential.
     if !candidate && is_signed_protected_runs(method, path, headers) {
-        return Some(if request.prove_signed {
-            prove_signed(state, request).await
-        } else {
-            Admission::Unauthenticated
+        return Some(match request.signed_body {
+            Some(body) => prove_signed(state, request, body).await,
+            None => Admission::Unauthenticated,
         });
     }
     let decision = credential(state, request, candidate).await?;
@@ -400,10 +437,14 @@ async fn legacy(
 }
 
 /// Python's `admit_signed_request` on the signed-request store the runtime-signed family's
-/// nonce route issues from. A request that does not verify, or whose capability is not live,
-/// is refused 401 with its code; a store that cannot compute the proof refuses 503
-/// `lookup_unavailable`.
-async fn prove_signed(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Admission {
+/// nonce route issues from, with the MAC binding `body`. A request that does not verify, or
+/// whose capability is not live, is refused 401 with its code; a store that cannot compute
+/// the proof refuses 503 `lookup_unavailable`.
+async fn prove_signed(
+    state: &FrontDoorState,
+    request: &AdmissionRequest<'_>,
+    body: &[u8],
+) -> Admission {
     let refused = |code| Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some(code)));
     // The key file is read on the blocking pool, so a slow file never holds an async worker.
     let key = match state.credential_home.clone() {
@@ -421,7 +462,7 @@ async fn prove_signed(state: &FrontDoorState, request: &AdmissionRequest<'_>) ->
                 path: request.path,
                 query: request.query,
                 headers: request.headers,
-                body: b"",
+                body,
                 now: unix_now(),
             },
             key.as_ref(),
