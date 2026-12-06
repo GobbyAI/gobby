@@ -15,14 +15,17 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+import tarfile
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import IO, Any, NamedTuple, cast
 from unittest.mock import Mock
 
 import click
+import httpx
 import psycopg
 import pytest
 from click.testing import CliRunner, Result
@@ -33,7 +36,9 @@ from gobby.cli import daemon_preflight
 from gobby.cli._daemon_protected_runs import clear_protected_runs as real_clear_protected_runs
 from gobby.cli._daemon_services import ServiceStartResult
 from gobby.cli.hub_backup import _stores as hub_stores
+from gobby.cli.hub_backup import _verify as hub_verify
 from gobby.cli.hub_backup import cli as hub_cli
+from gobby.cli.hub_backup._content import archive_inventory
 from gobby.cli.hub_backup._manifest import (
     MANIFEST_FORMAT,
     MANIFEST_NAME,
@@ -594,6 +599,10 @@ class TestRestore:
         overlay = f"code_symbols_{code_index_id_for_root(worktree)}"
         unknown = "code_symbols_20000000-0000-4000-8000-000000000002"
         retained = {main, unknown, "memories"}
+        source_points = {
+            name: [{"id": 1, "payload": {"collection": name}, "vector": [1.0]}]
+            for name in sorted(retained | {overlay})
+        }
 
         def execute_registry_query(sql: str) -> SimpleNamespace:
             if "FROM public.worktrees" in sql:
@@ -609,19 +618,46 @@ class TestRestore:
 
         qdrant = Mock(spec=QdrantClient)
         qdrant.get_collections.return_value = SimpleNamespace(
-            collections=[SimpleNamespace(name=name) for name in (*sorted(retained), overlay)]
+            collections=[SimpleNamespace(name=name) for name in source_points]
         )
-        qdrant.count.return_value = SimpleNamespace(count=0)
-        qdrant.scroll.return_value = ([], None)
+        qdrant.count.return_value = SimpleNamespace(count=1)
+        qdrant.scroll.side_effect = lambda name, **_kwargs: (source_points[name], None)
         qdrant.create_snapshot.return_value = SimpleNamespace(name="server.snapshot")
 
-        def download(*, destination: Path, **_kwargs: object) -> None:
-            destination.write_bytes(b"snapshot")
+        @contextmanager
+        def snapshot_response(
+            _method: str, url: str, **_kwargs: object
+        ) -> Iterator[SimpleNamespace]:
+            name = url.rsplit("/", 3)[1]
+            payload = json.dumps(source_points[name]).encode()
+            yield SimpleNamespace(raise_for_status=lambda: None, iter_bytes=lambda: iter([payload]))
+
+        def tar_cold_volumes(
+            backup_root: Path, volumes: Sequence[str]
+        ) -> tuple[list[ArtifactRecord], dict[str, object]]:
+            artifacts: list[ArtifactRecord] = []
+            inventories: dict[str, object] = {}
+            (backup_root / VOLUME_ARCHIVE_DIR).mkdir()
+            for volume in volumes:
+                relpath = f"{VOLUME_ARCHIVE_DIR}/{volume}.tar.gz"
+                path = backup_root / relpath
+                data = json.dumps(source_points) if "qdrant" in volume else volume
+                content = BytesIO(data.encode())
+                member = tarfile.TarInfo("store.json")
+                member.size = content.getbuffer().nbytes
+                with tarfile.open(path, "w:gz") as archive:
+                    archive.addfile(member, content)
+                artifacts.append(
+                    hub_stores._artifact_record(f"volume-{volume}", backup_root, relpath)
+                )
+                inventories[volume] = archive_inventory(path, label=volume).to_dict()
+            return artifacts, {"volumes": list(volumes), "source_inventories": inventories}
 
         monkeypatch.setattr(psycopg, "connect", connect)
         monkeypatch.setattr(hub_stores, "QdrantClient", lambda **_kwargs: qdrant)
-        monkeypatch.setattr(hub_stores, "_download_qdrant_snapshot", download)
+        monkeypatch.setattr(httpx, "stream", snapshot_response)
         monkeypatch.setattr(hub_cli, "snapshot_qdrant", hub_stores.snapshot_qdrant)
+        monkeypatch.setattr(hub_cli, "tar_volumes", tar_cold_volumes)
         _run_ok(runtime, backup_root)
 
         assert {
@@ -634,6 +670,45 @@ class TestRestore:
         assert details["skipped_collections"] == {overlay: "registered worktree code index"}
         assert details["unresolved_code_collections"] == [unknown]
         assert not (backup_root / "qdrant" / f"{overlay}.snapshot").exists()
+
+        recovered_points: dict[str, list[dict[str, object]]] = {}
+        uploaded: set[str] = set()
+
+        def recover_snapshot(*, collection_name: str, snapshot: IO[bytes], wait: bool) -> None:
+            assert wait
+            recovered_points[collection_name] = json.load(snapshot)
+            uploaded.add(Path(snapshot.name).stem)
+
+        scratch_qdrant = Mock(spec=QdrantClient)
+        scratch_qdrant.http = SimpleNamespace(
+            snapshots_api=SimpleNamespace(recover_from_uploaded_snapshot=recover_snapshot)
+        )
+        scratch_qdrant.count.side_effect = lambda name, **_kw: SimpleNamespace(
+            count=len(recovered_points[name])
+        )
+        scratch_qdrant.scroll.side_effect = lambda name, **_kw: (recovered_points[name], None)
+        scratch_qdrant.list_snapshots.return_value = []
+        scratch_qdrant.delete_collection.side_effect = recovered_points.pop
+        monkeypatch.setattr(hub_verify, "QdrantClient", lambda **_kwargs: scratch_qdrant)
+
+        snapshots, counts, digests = hub_cli._qdrant_expectations(details, backup_root)
+        qdrant_state, proof = hub_verify.verify_qdrant_restore(
+            QDRANT_URL, QDRANT_API_KEY, snapshots, counts, digests
+        )
+        assert uploaded == retained
+        assert qdrant_state.verified
+        assert proof["points_verified"] == dict.fromkeys(retained, 1)
+        assert proof["content_digests_verified"] == digests
+        assert recovered_points == {}
+
+        volume_details = manifest.stores["volumes"].details
+        volume_state, volume_proof = hub_verify.verify_volume_archives(
+            hub_cli._volume_archives(backup_root, volume_details),
+            hub_cli._expected_volume_inventories(volume_details),
+        )
+        assert volume_state.verified
+        assert volume_proof["archives"] == dict.fromkeys(HUB_VOLUMES, 1)
+        assert volume_proof["source_inventories_verified"] == volume_details["source_inventories"]
 
         calls: list[tuple[Path, dict[str, object]]] = []
         restore_steps: list[str] = []
