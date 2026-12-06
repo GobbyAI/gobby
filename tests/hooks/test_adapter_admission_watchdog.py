@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import threading
 import time
@@ -15,12 +16,14 @@ import pytest
 from gobby.adapters.claude_code import ClaudeCodeAdapter
 from gobby.hooks import adapter_execution
 from gobby.hooks.adapter_execution import (
+    AdapterHookCancelled,
     AdapterHookTimeout,
     abandon_wedged_admissions,
     run_adapter_hook,
 )
 from gobby.hooks.event_enrichment import EventEnricher
 from gobby.hooks.events import HookEvent, HookResponse
+from gobby.workflows.evaluation_runtime import WorkflowEvaluationTimeout
 
 pytestmark = pytest.mark.unit
 
@@ -269,3 +272,114 @@ def test_watchdog_thread_starts_once(monkeypatch: pytest.MonkeyPatch) -> None:
     _ensure_admission_watchdog()
 
     assert started == ["gobby-hook-admission-watchdog"]
+
+
+def _evaluation_timeout_adapter(
+    gates: dict[str, threading.Event], started: threading.Event
+) -> MagicMock:
+    """A gated envelope ends in the workflow evaluation's own timeout; others answer."""
+    adapter = MagicMock()
+
+    def handle_native(payload: dict[str, Any], _hook_manager: object) -> dict[str, Any]:
+        envelope_id = payload["input_data"]["source_event_id"]
+        gate = gates.get(envelope_id)
+        if gate is None:
+            return {"continue": True, "envelope_id": envelope_id}
+        started.set()
+        gate.wait(timeout=30)
+        raise WorkflowEvaluationTimeout(
+            event_type="pre-tool-use",
+            session_id=payload["_platform_session_id"],
+            timeout_seconds=_TIMEOUT,
+        )
+
+    adapter.handle_native.side_effect = handle_native
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("departure", "timeout_seconds", "expected"),
+    [("timeout", _TIMEOUT, AdapterHookTimeout), ("cancel", 30.0, AdapterHookCancelled)],
+    ids=["timeout", "cancel"],
+)
+async def test_late_worker_outcome_stays_owned_after_the_request_departs(
+    gates: dict[str, threading.Event],
+    finished: dict[str, threading.Event],
+    departure: str,
+    timeout_seconds: float,
+    expected: type[BaseException],
+) -> None:
+    loop = asyncio.get_running_loop()
+    handled: list[dict[str, Any]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: handled.append(context))
+    try:
+        session_id = f"late-outcome-{departure}"
+        started = threading.Event()
+        gates["env-late"] = threading.Event()
+        finished["env-late"] = threading.Event()
+        adapter = _evaluation_timeout_adapter(gates, started)
+
+        async def depart() -> AdapterHookTimeout | AdapterHookCancelled:
+            try:
+                await run_adapter_hook(
+                    adapter,
+                    _payload(session_id, "env-late"),
+                    MagicMock(),
+                    timeout_seconds=timeout_seconds,
+                )
+            except (AdapterHookTimeout, AdapterHookCancelled) as exc:
+                return exc
+            raise AssertionError("the request answered before its worker finished")
+
+        request = asyncio.create_task(depart())
+        assert await asyncio.to_thread(started.wait, 5)
+        if departure == "cancel":
+            request.cancel()
+        departed = await request
+
+        # The hook answer is unchanged, and the departing request hands over a live worker.
+        assert type(departed) is expected
+        worker = departed.executor_future
+        assert worker is not None
+        assert not worker.done()
+
+        # Added after the adapter's own callbacks, so it runs after they have.
+        barrier: asyncio.Future[None] = loop.create_future()
+        worker.add_done_callback(lambda _w: loop.call_soon_threadsafe(barrier.set_result, None))
+        gates["env-late"].set()
+        await asyncio.wait_for(barrier, 5)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        gc.collect()
+        await asyncio.sleep(0)
+
+        assert handled == []
+        assert type(worker.exception()) is WorkflowEvaluationTimeout
+        assert finished["env-late"].is_set()
+        assert await _run(adapter, finished, session_id, "env-next") == {
+            "continue": True,
+            "envelope_id": "env-next",
+        }
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_evaluation_timeout_inside_the_deadline_reaches_the_caller(
+    gates: dict[str, threading.Event],
+    finished: dict[str, threading.Event],
+) -> None:
+    started = threading.Event()
+    gates["env-early"] = threading.Event()
+    gates["env-early"].set()
+    finished["env-early"] = threading.Event()
+    adapter = _evaluation_timeout_adapter(gates, started)
+
+    with pytest.raises(WorkflowEvaluationTimeout) as raised:
+        await run_adapter_hook(
+            adapter, _payload("early-outcome", "env-early"), MagicMock(), timeout_seconds=30.0
+        )
+
+    assert raised.value.execution_duration_seconds is not None
