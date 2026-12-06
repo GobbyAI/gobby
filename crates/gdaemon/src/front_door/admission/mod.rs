@@ -26,6 +26,8 @@ pub mod local;
 pub mod matrix;
 pub mod session_ref;
 
+use std::sync::Arc;
+
 use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
 use gobby_core::admission::{Admission, BrowserScope, Caller, ObjectScope, Refusal};
 
@@ -128,6 +130,12 @@ pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Opti
         Some(credential) => extensions.insert(credential),
         None => extensions.remove::<VerifiedCredential>(),
     };
+    super::peer_identity::attach_facts(
+        Arc::new(super::peer_identity::SystemTable),
+        state.context.serve_pool(),
+        request,
+    )
+    .await;
     refusal
 }
 
