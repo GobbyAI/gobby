@@ -128,5 +128,10 @@ path = "tests/acp_clients_wire/supervisor_fixture.rs"
 harness = false
 required-features = ["acp-client"]
 
+[[test]]
+name = "child_channel"
+path = "tests/child_channel.rs"
+required-features = ["acp-client"]
+
 # Native platform integrations keep their unsafe boundaries local.
 [lints]

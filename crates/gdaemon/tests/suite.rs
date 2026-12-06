@@ -64,6 +64,10 @@ mod admission_wiring;
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
+#[cfg(unix)]
+#[path = "child_watchdog.rs"]
+mod child_watchdog;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
