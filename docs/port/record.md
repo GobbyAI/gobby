@@ -7008,6 +7008,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### GW-2
 
 <!-- gport:kept found:GW-2 -->
+- For S17 #26173, #26167 wired the shared services extension (`GW2_SERVICES_SHA`), and #26193 (`3a944adbd2`) inserted the weak `NativeToolsSlot` before family composition and filled it after `NativeTools` construction. Under coordinator ruling 8a133479, the Python oracle commit follows red 6, changing the order in plan §4 because the recorder needed a separate schema-helper prebuild and another isolated run.
 - S7 follow-up owned by the gateway seam (task #26189): add the boolean `terminal_control` beside `read_only` in the frozen Rust `ToolDefinition` metadata (`crates/gcore/src/mcp.rs`) and Python `InternalTool` (`src/gobby/mcp_proxy/tools/internal.py`). Mark the two terminal control registrations. HOOK-1 and HOOK-3 build the pass's `ToolClassPolicy` from the registration field. RULE-1B consumes the typed policy.
 - `crates/gdaemon/src/family_start.rs` installs the native MCP runtime during family context construction, after the initial configuration read and before the family start hooks.
 - `crates/gdaemon/src/lifecycle/worker_exchange.rs` (R4's file) gains the read-only accessor `ExchangeClient::is_open`, so the preflight's effect fence admits a decision only while its exchange is published, open and of the stamped generation. This departs from GW-2 plan.md:738 ("GW-2 adds nothing to R4's lifecycle/worker_exchange.rs"), by coordinator grant 03c3b9da.
