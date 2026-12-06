@@ -191,6 +191,9 @@ pub trait RouteFamily<S>: Send + Sync {
     /// An override parses its selector with the same family function its read handler
     /// calls, reads only the verified scope `Admission` carries in `parts`, and copies both
     /// into owned values before returning, so the future borrows only the family.
+    /// A failure returns the unit error: the probe never formats a probe value or a
+    /// value-bearing error into panic text, because a caught panic's message still
+    /// reaches the runtime log through the default panic hook.
     fn read_point(
         &self,
         _parts: &Parts,
