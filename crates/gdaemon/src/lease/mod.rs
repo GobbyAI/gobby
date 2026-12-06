@@ -25,6 +25,8 @@ use uuid::Uuid;
 pub(crate) const NAMESPACE: &str = "gobby-single-active-daemon-v1";
 pub(crate) const APPLICATION_PREFIX: &str = "gobby-lease-v1:";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// A heartbeat answered later than this is logged: still held, but the lease's session is slow.
+const SLOW_HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// Why every other acquisition is refused while a lease lifetime is open.
 pub(crate) const LIFETIME_OPEN: &str = "this daemon's lease lifetime has not ended";
@@ -325,7 +327,17 @@ impl ActiveDaemonLease {
             bail!("active-daemon lease is not held");
         };
         let mut loss = LossOnDrop(Some(self.loss()));
+        let started = std::time::Instant::now();
         timeout(OPERATION_TIMEOUT, owner.client.simple_query("SELECT 1")).await??;
+        let took = started.elapsed();
+        if took > SLOW_HEARTBEAT {
+            tracing::warn!(
+                target: "gobby.lease",
+                "lease heartbeat answered after {} ms, over the {} ms bound",
+                took.as_millis(),
+                SLOW_HEARTBEAT.as_millis()
+            );
+        }
         self.authority = Some(owner);
         loss.0 = None;
         Ok(())
