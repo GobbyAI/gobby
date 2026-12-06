@@ -4415,6 +4415,16 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:HOOK-ADAPT-2 -->
+- RTK probes the selected file with literal `--version` and `rewrite --help` arguments. Compatibility requires both probes to succeed and the help output to carry the rewrite marker. The positive cache uses the candidate path, file index, size and nanosecond modification time.
+- `rtk-named-tilde`: Rust skips `~name/…` and keeps its literal candidate key. Python expands existing user names, and an unknown user can raise during resolution.
+- `rtk_unix_path_execute_bit_limitation`: Rust selects a regular PATH entry with any execute bit. Python skips entries inaccessible to the current user and continues searching PATH. If the selected entry fails its probe, Rust reports RTK unavailable for that call.
+- `rtk-ascii-fullwidth-digit`: Rust refuses version components with fullwidth digits.
+- `rtk-ascii-nbsp-separator`: Rust refuses a nonbreaking-space separator or a U+001C through U+001F separator.
+- `rtk-ascii-u64-overflow`: Rust refuses version components above `u64::MAX`.
+- `rtk-ascii-kelvin-sign`: Rust refuses a Kelvin sign in the case-insensitive `rtk` prefix.
+- `rtk-ascii-suffix-char`: Rust refuses a non-ASCII or control character in the version suffix.
+- `rtk-ascii-c0-wrap`: Rust refuses a version line wrapped in U+001C through U+001F.
+- The six ASCII version limits treat the candidate as unsupported with `executable identity probe failed`.
 <!-- gport:end debt:HOOK-ADAPT-2 -->
 
 ### CP-WAVE3-REVIEW: Checkpoint review: Stage 2 wave 3 and the engine lanes, with the mid-port calibration

@@ -164,7 +164,10 @@ fn rtk_explicit_managed_path_precedence_and_dedup() {
     let tilde = Path::new("~").join(".gobby").join("bin").join(EXE_NAME);
     let mut env = rtk_env(&tilde, &[]);
     env.insert("HOME".into(), home.as_os_str().to_owned());
-    assert_eq!(rtk_candidates(&env, &process_home), [tilde.clone()]);
+    assert_eq!(
+        rtk_candidates(&env, &process_home).as_slice(),
+        std::slice::from_ref(&tilde)
+    );
     assert_eq!(rtk_candidates(&env, &home), [tilde, managed]);
 
     let fixture_name = fixture.0.file_name().unwrap();
