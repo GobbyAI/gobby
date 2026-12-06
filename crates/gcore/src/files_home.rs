@@ -329,6 +329,40 @@ impl FilesHome {
         })
     }
 
+    /// Holds the export directory `anchor/suffix…` through the export walk
+    /// (`files_home::export_unix`), creating the anchor and its missing ancestors only when
+    /// `create_anchor`. The held instance has no capture directory.
+    pub(crate) fn hold_export(
+        anchor: &Path,
+        create_anchor: bool,
+        suffix: &[&str],
+    ) -> Result<Self, FilesHomeError> {
+        #[cfg(unix)]
+        {
+            Self::hold_export_with(anchor, create_anchor, suffix, Hooks::default())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (anchor, create_anchor, suffix);
+            Err(FilesHomeError::Unsupported)
+        }
+    }
+
+    #[cfg(unix)]
+    fn hold_export_with(
+        anchor: &Path,
+        create_anchor: bool,
+        suffix: &[&str],
+        hooks: Hooks,
+    ) -> Result<Self, FilesHomeError> {
+        let (held, parked) = export_unix::hold_export(anchor, create_anchor, suffix, &hooks)?;
+        Ok(Self {
+            held,
+            parked,
+            hooks,
+        })
+    }
+
     /// Entries left in the capture directory by an interrupted `unlink_if`, as `hold` found them.
     pub fn parked(&self) -> &[RelName] {
         &self.parked
@@ -585,6 +619,30 @@ pub mod hook {
             {
                 let _ = hook;
                 Self::hold(path)
+            }
+        }
+
+        /// `hold_export` with `hook` firing during the export walk and on every later
+        /// operation.
+        pub(crate) fn hold_export_hooked(
+            anchor: &std::path::Path,
+            create_anchor: bool,
+            suffix: &[&str],
+            hook: Hook,
+        ) -> Result<Self, super::FilesHomeError> {
+            #[cfg(unix)]
+            {
+                Self::hold_export_with(
+                    anchor,
+                    create_anchor,
+                    suffix,
+                    std::sync::Mutex::new(Some(hook)),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = hook;
+                Self::hold_export(anchor, create_anchor, suffix)
             }
         }
 

@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 
 use crate::files_home::{FilesHome, FilesHomeError};
 
+#[path = "workflow_export/home.rs"]
+mod home;
+#[cfg(test)]
+use home::{PosixHomeInputs, WindowsHomeInputs, posix_gobby_home, windows_gobby_home};
+
 /// The definition kinds Python exports, each to its own directory (`paths.py:419-441`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportKind {
@@ -39,7 +44,8 @@ impl ExportKind {
 pub enum ExportScope<'a> {
     /// `<checkout>/.gobby/workflows/<kind>`; the checkout already exists.
     Project(&'a Path),
-    /// `<home>/workflows/<kind>`; a missing home is created.
+    /// `<home>/workflows/<kind>`; a missing home is created. A relative home is made absolute
+    /// against the working directory.
     Global(&'a Path),
 }
 
@@ -63,8 +69,10 @@ pub struct ExportName(String);
 impl ExportName {
     /// Refuses a stem containing `/` or NUL, an empty stem, `.` and `..`.
     pub fn new(stem: &str) -> Result<Self, ExportError> {
-        let _ = stem;
-        Err(ExportError::InvalidName)
+        if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\0']) {
+            return Err(ExportError::InvalidName);
+        }
+        Ok(Self(format!("{stem}.yaml")))
     }
 
     /// The file name, with its `.yaml` suffix.
@@ -76,14 +84,20 @@ impl ExportName {
 /// A held export directory.
 #[derive(Debug)]
 pub struct ExportRoot {
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "publication and unlink read it from green 4")
+    )]
     home: FilesHome,
 }
+
+/// The anchor of an export walk, whether the anchor may be created, and the suffix below it.
+type Destination<'a> = (PathBuf, bool, Vec<&'a str>);
 
 impl ExportRoot {
     /// Holds the kind directory of `scope`, creating missing governed components.
     pub fn hold(scope: ExportScope<'_>, kind: ExportKind) -> Result<Self, ExportError> {
-        let _ = (scope, kind);
-        Err(FilesHomeError::Unsupported.into())
+        Self::walk(destination(scope, kind)?)
     }
 
     /// Holds `<checkout>/.gobby/plans/coverage/<project>/<root_task>`, whose two last
@@ -93,8 +107,7 @@ impl ExportRoot {
         project: &str,
         root_task: &str,
     ) -> Result<Self, ExportError> {
-        let _ = (checkout, project, root_task);
-        Err(FilesHomeError::Unsupported.into())
+        Self::walk(coverage_destination(checkout, project, root_task)?)
     }
 
     /// `hold` with `hook` firing during the export walk.
@@ -104,8 +117,7 @@ impl ExportRoot {
         kind: ExportKind,
         hook: crate::files_home::hook::Hook,
     ) -> Result<Self, ExportError> {
-        let _ = (scope, kind, hook);
-        Err(FilesHomeError::Unsupported.into())
+        Self::walk_hooked(destination(scope, kind)?, hook)
     }
 
     /// `hold_coverage_manifest` with `hook` firing during the export walk.
@@ -116,51 +128,90 @@ impl ExportRoot {
         root_task: &str,
         hook: crate::files_home::hook::Hook,
     ) -> Result<Self, ExportError> {
-        let _ = (checkout, project, root_task, hook);
-        Err(FilesHomeError::Unsupported.into())
+        Self::walk_hooked(coverage_destination(checkout, project, root_task)?, hook)
+    }
+
+    fn walk(destination: Destination<'_>) -> Result<Self, ExportError> {
+        let (anchor, create, suffix) = destination;
+        let home = FilesHome::hold_export(&anchor, create, &suffix)?;
+        Ok(Self { home })
+    }
+
+    #[cfg(test)]
+    fn walk_hooked(
+        destination: Destination<'_>,
+        hook: crate::files_home::hook::Hook,
+    ) -> Result<Self, ExportError> {
+        let (anchor, create, suffix) = destination;
+        let home = FilesHome::hold_export_hooked(&anchor, create, &suffix, hook)?;
+        Ok(Self { home })
     }
 }
 
-/// The home inputs Python's `posixpath.expanduser` reads: `HOME`, and the passwd entry of the
-/// real uid (`None`) or of a named account (`Some(name)`).
-pub(crate) struct PosixHomeInputs<'a> {
-    pub home: Option<&'a [u8]>,
-    pub account: &'a dyn Fn(Option<&[u8]>) -> Option<Vec<u8>>,
+fn destination(
+    scope: ExportScope<'_>,
+    kind: ExportKind,
+) -> Result<Destination<'static>, ExportError> {
+    let absolute = |path: &Path| std::path::absolute(path).map_err(FilesHomeError::from);
+    Ok(match scope {
+        ExportScope::Project(checkout) => (
+            absolute(checkout)?,
+            false,
+            vec![".gobby", "workflows", kind.directory()],
+        ),
+        ExportScope::Global(home) => (absolute(home)?, true, vec!["workflows", kind.directory()]),
+    })
 }
 
-/// The home inputs Python's `ntpath.expanduser` reads, as UTF-16.
-#[derive(Default)]
-pub(crate) struct WindowsHomeInputs<'a> {
-    pub userprofile: Option<&'a [u16]>,
-    pub homedrive: Option<&'a [u16]>,
-    pub homepath: Option<&'a [u16]>,
-    pub username: Option<&'a [u16]>,
+fn coverage_destination<'a>(
+    checkout: &Path,
+    project: &'a str,
+    root_task: &'a str,
+) -> Result<Destination<'a>, ExportError> {
+    if !sanitized(project) || !sanitized(root_task) {
+        return Err(ExportError::InvalidComponent);
+    }
+    let anchor = std::path::absolute(checkout).map_err(FilesHomeError::from)?;
+    Ok((
+        anchor,
+        false,
+        vec![".gobby", "plans", "coverage", project, root_task],
+    ))
 }
 
-/// `paths.py:103-108` over POSIX inputs: a missing or blank configured value is the home plus
-/// `.gobby`; otherwise the configured value with a leading tilde expanded.
-pub(crate) fn posix_gobby_home(
-    configured: Option<&[u8]>,
-    inputs: &PosixHomeInputs<'_>,
-) -> Result<Vec<u8>, ExportError> {
-    let _ = (configured, inputs);
-    Err(ExportError::HomeUnresolved)
+/// The device names Python's `_sanitize` suffixes with `_` (`coverage_manifest.py:18-24`).
+fn python_reserved(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            upper
+                .strip_prefix(prefix)
+                .is_some_and(|digit| matches!(digit.as_bytes(), [b'1'..=b'9']))
+        })
 }
 
-/// `paths.py:103-108` over Windows inputs.
-pub(crate) fn windows_gobby_home(
-    configured: Option<&[u16]>,
-    inputs: &WindowsHomeInputs<'_>,
-) -> Result<Vec<u16>, ExportError> {
-    let _ = (configured, inputs);
-    Err(ExportError::HomeUnresolved)
+/// Whether `component` is a value Python's `_sanitize` can return: allowlisted ASCII, at most
+/// 64 bytes, starting and ending with an alphanumeric (`strip("-._")`), except that a reserved
+/// device name ends with its added `_`, and an unsuffixed reserved name never appears.
+fn sanitized(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    let allowed = |byte: &u8| byte.is_ascii_alphanumeric() || b"._-".contains(byte);
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    if bytes.len() > 64 || !bytes.iter().all(allowed) || !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if last.is_ascii_alphanumeric() {
+        return !python_reserved(component);
+    }
+    *last == b'_' && python_reserved(&component[..component.len() - 1])
 }
 
 /// The Gobby home Python resolves from `GOBBY_HOME` (`configured`) and this process's home
 /// inputs. It touches no file. A relative result stays relative, as Python's does.
 pub fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, ExportError> {
-    let _ = configured;
-    Err(ExportError::HomeUnresolved)
+    home::python_gobby_home(configured)
 }
 
 #[cfg(test)]

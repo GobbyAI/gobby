@@ -172,6 +172,16 @@ fn python_gobby_home_matches_configured_default_and_tilde() {
     assert_eq!(windows_got, windows_want);
 }
 
+/// The platform resolver keeps a configured path that has no tilde, without reading any home
+/// input, and refuses nothing for it.
+#[test]
+fn python_gobby_home_keeps_a_configured_path_without_tilde() {
+    let configured = std::env::temp_dir().join("configured gobby home");
+    let resolved =
+        super::python_gobby_home(Some(configured.as_os_str())).map_err(|error| error.to_string());
+    assert_eq!(resolved, Ok(configured));
+}
+
 #[cfg(unix)]
 mod fixture {
     use std::fs;
@@ -347,7 +357,8 @@ fn accepts_0775_private_group_component() {
         ExportKind::Rule,
     ));
     assert_eq!(held, None);
-    assert_eq!(fixture::mode_of(&dot.join("workflows/rules")), Some(0o755));
+    // The created mode depends on the inherited umask; the umask-002 child test pins it.
+    assert!(fixture::mode_of(&dot.join("workflows/rules")).is_some());
 }
 
 /// With no private group (the default script), a 0775 component above the anchor, the anchor

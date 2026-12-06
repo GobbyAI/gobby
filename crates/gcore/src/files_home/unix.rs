@@ -24,19 +24,19 @@ const CHUNK: usize = 64 * 1024;
 
 /// A path and the (dev, ino) it named when it was held.
 #[derive(Debug)]
-struct Anchor {
-    path: CString,
-    identity: Identity,
+pub(super) struct Anchor {
+    pub(super) path: CString,
+    pub(super) identity: Identity,
 }
 
 /// What `hold` keeps: the root descriptor, its anchor, the anchors of every ancestor from `/`
 /// down to the root's parent, and the capture directory's descriptor when it is usable.
 #[derive(Debug)]
 pub(super) struct Held {
-    root: OwnedFd,
-    root_anchor: Anchor,
-    ancestors: Vec<Anchor>,
-    capture: Option<OwnedFd>,
+    pub(super) root: OwnedFd,
+    pub(super) root_anchor: Anchor,
+    pub(super) ancestors: Vec<Anchor>,
+    pub(super) capture: Option<OwnedFd>,
 }
 
 /// A descendant's parent directory, reached from the root, and the leaf name below it.
@@ -53,7 +53,7 @@ pub(super) struct DirectoryScanState {
     stream: sys::DirectoryStream,
 }
 
-fn effective_uid() -> libc::uid_t {
+pub(super) fn effective_uid() -> libc::uid_t {
     // SAFETY: `geteuid` takes no arguments, cannot fail and touches no memory.
     unsafe { libc::geteuid() }
 }
@@ -261,7 +261,7 @@ fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
 }
 
 /// Why opening `name` below `directory` failed: a symlink is `Symlink`, anything else the error.
-fn refuse_component(directory: RawFd, name: &CStr, error: io::Error) -> FilesHomeError {
+pub(super) fn refuse_component(directory: RawFd, name: &CStr, error: io::Error) -> FilesHomeError {
     match sys::stat_at(directory, name) {
         Ok(status) if sys::kind(&status) == libc::S_IFLNK => FilesHomeError::Symlink,
         _ => FilesHomeError::Io(error),
