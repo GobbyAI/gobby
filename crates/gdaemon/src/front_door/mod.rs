@@ -10,6 +10,7 @@ pub mod compare;
 pub mod cors;
 pub mod health;
 pub mod internal_call;
+pub mod pre_proof;
 pub mod proxy;
 pub mod registry;
 pub mod relay;
