@@ -92,9 +92,10 @@ impl PrefixReads {
             Err(RecvTimeoutError::Timeout) => {
                 let mut admission = lock_admission(lock);
                 // The worker sends, then releases under this lock, so it has either finished
-                // (and its result is waiting) or will see the parked mark.
+                // (and its result is waiting) or will see the parked mark. A result that
+                // arrived after the deadline is discarded, as `future.result` raises.
                 match receiver.try_recv() {
-                    Ok(result) => result,
+                    Ok(_) => None,
                     Err(_) => {
                         parked.store(true, Ordering::Relaxed);
                         admission.parked += 1;

@@ -47,6 +47,32 @@ fn a_worker_freed_after_the_deadline_never_starts_the_waiting_read() {
 }
 
 #[test]
+fn a_read_that_succeeds_after_its_deadline_is_discarded_without_parking() {
+    let reads = PrefixReads::default();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let result = thread::scope(|scope| {
+        let caller = scope.spawn(|| {
+            reads.read_with(SHORT, move || {
+                let _ = started_tx.send(());
+                let _ = go_rx.recv();
+                Some((PathBuf::from("/late"), b"late".to_vec()))
+            })
+        });
+        let _ = started_rx.recv();
+        // The worker's result lands while the timed-out caller waits on the held lock.
+        let admission = lock_admission(&reads.state.0);
+        thread::sleep(SHORT * 3);
+        let _ = go_tx.send(());
+        thread::sleep(SHORT);
+        drop(admission);
+        caller.join()
+    });
+    assert!(matches!(result, Ok(None)));
+    assert_eq!(settled(&reads), (0, 0));
+}
+
+#[test]
 fn a_read_that_panics_after_its_deadline_leaves_no_parked_worker() {
     let reads = PrefixReads::default();
     let (started_tx, started_rx) = mpsc::channel();
