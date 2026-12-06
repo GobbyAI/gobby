@@ -1,13 +1,15 @@
 //! The dormant boundary for effects on a selected project checkout.
 //!
-//! The checkout directory's identity is pinned when it is opened. Each effect opens that
-//! directory again, checks the identity and walks to the selected file from its handle
-//! without following links. A component swapped after selection, even for an in-root
-//! link, refuses the effect before any byte is read or written.
+//! The checkout directory's identity is pinned when it is opened, and the checkout itself
+//! may not be a link. Each effect opens that directory again, checks the identity and
+//! walks to the selected file from its handle without following links. A component
+//! swapped after selection, even for an in-root link, refuses the effect before any byte
+//! is read or written. A write stages the new content beside the file and renames it over
+//! the selected name, so a failed write leaves the prior content in place.
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use uuid::Uuid;
@@ -62,6 +64,8 @@ pub struct LocalRoot {
     identity: Identity,
 }
 
+/// A file chosen below a [`LocalRoot`]. A write replaces the file, so the selection is
+/// spent by it: select again before a later effect.
 #[derive(Debug)]
 pub struct SelectedFile {
     names: Vec<OsString>,
@@ -85,6 +89,13 @@ impl From<io::Error> for Stop {
     }
 }
 
+/// The selected file opened read-only, and the directory that holds it.
+struct Reached {
+    parent: File,
+    file: File,
+    identities: Vec<Identity>,
+}
+
 impl LocalRoot {
     /// Admit a checkout for local effects. Scope and target are refused before any
     /// filesystem access, and an unavailable node never falls back to a hub-side path.
@@ -100,7 +111,14 @@ impl LocalRoot {
         match target {
             EffectTarget::UnavailableNode => Err(LocalEffectError::NodeUnavailable),
             EffectTarget::Standalone | EffectTarget::NodeLocal => {
-                let (identity, is_dir) = sys::identity(&sys::open_root(checkout)?)?;
+                let directory = sys::open_root(checkout).map_err(|error| {
+                    if sys::is_entry_refusal(&error) {
+                        LocalEffectError::UnsafePath
+                    } else {
+                        error.into()
+                    }
+                })?;
+                let (identity, is_dir) = sys::identity(&directory)?;
                 if !is_dir {
                     return Err(LocalEffectError::UnsafePath);
                 }
@@ -125,8 +143,11 @@ impl LocalRoot {
         if names.is_empty() {
             return Err(LocalEffectError::UnsafePath);
         }
-        match self.walk(&names, None, false) {
-            Ok((_, identities)) => Ok(SelectedFile { names, identities }),
+        match self.walk(&names, None) {
+            Ok(reached) => Ok(SelectedFile {
+                names,
+                identities: reached.identities,
+            }),
             Err(Stop::Refused) => Err(LocalEffectError::UnsafePath),
             Err(Stop::Io(error)) => Err(error.into()),
         }
@@ -134,9 +155,10 @@ impl LocalRoot {
 
     /// Read at most [`MAX_LOADED_FILE_BYTES`] from the selected file.
     pub fn read(&self, file: &SelectedFile) -> Result<Vec<u8>, LocalEffectError> {
-        let opened = self.reopen(file, false)?;
+        let reached = self.reopen(file)?;
         let mut bytes = Vec::new();
-        opened
+        reached
+            .file
             .take(MAX_LOADED_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_LOADED_FILE_BYTES {
@@ -145,42 +167,37 @@ impl LocalRoot {
         Ok(bytes)
     }
 
-    /// Replace the selected file's content in place. The file is truncated only after its
-    /// identity is confirmed on the opened descriptor.
+    /// Replace the selected file's content. The new content is staged in the file's
+    /// directory with the file's permissions, synced, then renamed over the selected name
+    /// only after every recorded identity is confirmed. On any failure the stage is removed
+    /// and the prior file is untouched.
     pub fn write(&self, file: &SelectedFile, data: &[u8]) -> Result<(), LocalEffectError> {
         if data.len() > MAX_LOADED_FILE_BYTES {
             return Err(LocalEffectError::TooLarge);
         }
-        let mut opened = self.reopen(file, true)?;
-        opened.set_len(0)?;
-        opened.write_all(data)?;
-        opened.flush()?;
+        let reached = self.reopen(file)?;
+        let name = file.names.last().ok_or(LocalEffectError::UnsafePath)?;
+        sys::replace(&reached.parent, &reached.file, name, data)?;
         Ok(())
     }
 
     /// Any failure to reach the recorded entries again means the selection no longer holds.
-    fn reopen(&self, file: &SelectedFile, write: bool) -> Result<File, LocalEffectError> {
-        self.walk(&file.names, Some(&file.identities), write)
-            .map(|(opened, _)| opened)
+    fn reopen(&self, file: &SelectedFile) -> Result<Reached, LocalEffectError> {
+        self.walk(&file.names, Some(&file.identities))
             .map_err(|_| LocalEffectError::IdentityChanged)
     }
 
     /// Walk `names` from a freshly opened root. With `expected`, every opened entry must
     /// carry the identity recorded at selection.
-    fn walk(
-        &self,
-        names: &[OsString],
-        expected: Option<&[Identity]>,
-        write: bool,
-    ) -> Result<(File, Vec<Identity>), Stop> {
-        let mut current = sys::open_root(&self.path)?;
-        if sys::identity(&current)?.0 != self.identity {
+    fn walk(&self, names: &[OsString], expected: Option<&[Identity]>) -> Result<Reached, Stop> {
+        let mut parent = sys::open_root(&self.path)?;
+        if sys::identity(&parent)?.0 != self.identity {
             return Err(Stop::Refused);
         }
         let mut identities = Vec::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
             let last = index + 1 == names.len();
-            let next = sys::open_at(&current, name, last && write)?;
+            let next = sys::open_at(&parent, name)?;
             let (identity, is_dir) = sys::identity(&next)?;
             let kind_ok = if last {
                 sys::is_regular(&next)?
@@ -191,39 +208,46 @@ impl LocalRoot {
                 return Err(Stop::Refused);
             }
             identities.push(identity);
-            current = next;
+            if last {
+                return Ok(Reached {
+                    parent,
+                    file: next,
+                    identities,
+                });
+            }
+            parent = next;
         }
-        Ok((current, identities))
+        Err(Stop::Refused)
     }
 }
 
 #[cfg(unix)]
 mod sys {
-    use std::ffi::OsStr;
-    use std::fs::File;
-    use std::io;
-    use std::os::unix::fs::MetadataExt;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{File, Permissions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rustix::fs::{Mode, OFlags};
+    use rustix::fs::{AtFlags, Mode, OFlags};
     use rustix::io::Errno;
 
     use super::Identity;
 
+    const STAGE_ATTEMPTS: usize = 16;
+    static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     pub(super) fn open_root(path: &Path) -> io::Result<File> {
-        // The checkout path comes from the project record. Links above it, such as /var
-        // on macOS, resolve once here, and the directory's identity is what is pinned.
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // The checkout path comes from the project record. Links above the checkout, such
+        // as /var on macOS, resolve once here; the checkout entry itself may not be a link,
+        // and the directory's identity is what is pinned.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         Ok(File::from(rustix::fs::open(path, flags, Mode::empty())?))
     }
 
-    pub(super) fn open_at(directory: &File, name: &OsStr, write: bool) -> io::Result<File> {
-        let access = if write {
-            OFlags::WRONLY
-        } else {
-            OFlags::RDONLY
-        };
-        let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    pub(super) fn open_at(directory: &File, name: &OsStr) -> io::Result<File> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         Ok(File::from(rustix::fs::openat(
             directory,
             name,
@@ -241,15 +265,54 @@ mod sys {
         Ok(file.metadata()?.file_type().is_file())
     }
 
-    /// A link refused by `O_NOFOLLOW` (ELOOP), a directory opened for writing (EISDIR) and
-    /// a file where a directory was expected (ENOTDIR) refuse the entry. They are not I/O
-    /// faults.
+    /// A link refused by `O_NOFOLLOW` (ELOOP) and a file where a directory was expected
+    /// (ENOTDIR) refuse the entry. They are not I/O faults.
     pub(super) fn is_entry_refusal(error: &io::Error) -> bool {
         error.raw_os_error().is_some_and(|code| {
-            [Errno::LOOP, Errno::ISDIR, Errno::NOTDIR]
+            [Errno::LOOP, Errno::NOTDIR]
                 .iter()
                 .any(|refused| refused.raw_os_error() == code)
         })
+    }
+
+    /// Stage `data` beside `name` in `directory` and rename it over `name`.
+    pub(super) fn replace(
+        directory: &File,
+        current: &File,
+        name: &OsStr,
+        data: &[u8],
+    ) -> io::Result<()> {
+        let mode = current.metadata()?.mode() & 0o7777;
+        let (stage, mut staged) = create_stage(directory, name)?;
+        let result = staged
+            .set_permissions(Permissions::from_mode(mode))
+            .and_then(|()| staged.write_all(data))
+            .and_then(|()| staged.sync_all())
+            .and_then(|()| Ok(rustix::fs::renameat(directory, &stage, directory, name)?));
+        if result.is_err() {
+            let _ = rustix::fs::unlinkat(directory, &stage, AtFlags::empty());
+        }
+        result
+    }
+
+    fn create_stage(directory: &File, name: &OsStr) -> io::Result<(OsString, File)> {
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        for _ in 0..STAGE_ATTEMPTS {
+            let mut stage = OsString::from(".");
+            stage.push(name);
+            stage.push(format!(
+                ".{}.{}.stage",
+                std::process::id(),
+                STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match rustix::fs::openat(directory, &stage, flags, Mode::RUSR | Mode::WUSR) {
+                Ok(descriptor) => return Ok((stage, File::from(descriptor))),
+                Err(Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
     }
 }
 
@@ -270,7 +333,7 @@ mod sys {
         Err(unsupported())
     }
 
-    pub(super) fn open_at(_directory: &File, _name: &OsStr, _write: bool) -> io::Result<File> {
+    pub(super) fn open_at(_directory: &File, _name: &OsStr) -> io::Result<File> {
         Err(unsupported())
     }
 
@@ -284,5 +347,14 @@ mod sys {
 
     pub(super) fn is_entry_refusal(_error: &io::Error) -> bool {
         false
+    }
+
+    pub(super) fn replace(
+        _directory: &File,
+        _current: &File,
+        _name: &OsStr,
+        _data: &[u8],
+    ) -> io::Result<()> {
+        Err(unsupported())
     }
 }
