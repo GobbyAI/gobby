@@ -1,5 +1,5 @@
-use super::shell::patterns::{
-    command_substitution, fd_duplication, fd_duplication_word, fd_output_word,
+use super::syntax::{
+    ShellText, command_substitution, fd_duplication, fd_duplication_word, fd_output_word,
 };
 use super::{
     HeredocBody, ShellDialect, ShellParseError, extract_heredoc_bodies, scan_shell_command,
@@ -74,7 +74,11 @@ fn shell_patterns_match_python_cases() {
         (">&2x", 0, None),
         (">&", 0, None),
     ] {
-        assert_eq!(fd_duplication(text, start), Ok(expected), "{text:?}");
+        assert_eq!(
+            fd_duplication(&ShellText::new(text), start),
+            Ok(expected),
+            "{text:?}"
+        );
     }
 
     // _normalization_shell.py:56,59 and _normalization_redirects.py:274.
@@ -93,60 +97,320 @@ fn normalizer_corpus_accounts_for_every_owned_vector() {
     normalize_support::entry::assert_rows(&corpus.vectors, Route::Private, private_entry);
 }
 
-fn private_entry(entry: &str, _call: &Call) -> Result<Value, String> {
-    let short = entry
+fn private_entry(entry: &str, call: &Call) -> Result<Value, String> {
+    use super::ansi_c;
+    use super::shell::{self, heredoc, substitution};
+    use super::syntax::{self, case, providers};
+    use super::{ShellToken, stdin, words};
+    use serde::de::DeserializeOwned;
+
+    fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, String> {
+        serde_json::from_value(value.clone()).map_err(|err| err.to_string())
+    }
+
+    fn argument<T: DeserializeOwned>(call: &Call, index: usize) -> Result<T, String> {
+        decode(
+            call.args
+                .get(index)
+                .ok_or_else(|| format!("missing argument {index}"))?,
+        )
+    }
+
+    fn keyword<T: DeserializeOwned>(call: &Call, name: &str, default: T) -> Result<T, String> {
+        call.kwargs.get(name).map_or(Ok(default), decode)
+    }
+
+    fn token(value: &Value) -> Result<ShellToken, String> {
+        Ok(ShellToken {
+            value: decode(value.get("value").ok_or("missing token value")?)?,
+            quoted: decode(value.get("quoted").ok_or("missing quote flag")?)?,
+        })
+    }
+
+    fn tokens(value: &Value) -> Result<Vec<ShellToken>, String> {
+        value
+            .as_array()
+            .ok_or("expected token list")?
+            .iter()
+            .map(token)
+            .collect()
+    }
+
+    fn token_value(token: &ShellToken) -> Value {
+        json!({"value": token.value, "quoted": token.quoted})
+    }
+
+    fn result<T: serde::Serialize, E>(result: Result<T, E>) -> Value {
+        match result {
+            Ok(value) => json!(value),
+            Err(_) => json!({"raised": "ValueError"}),
+        }
+    }
+
+    let name = entry
         .strip_prefix("gobby.hooks.")
         .ok_or("not a hook entry")?;
-    // Neutral results until the pair's green ports each helper. Keep this dispatch
-    // explicit so the replay cannot accept an owned but unimplemented entry.
-    let outcome = match short {
-        "_ansi_c._digits"
-        | "_shell_execution_words.option_word_count"
-        | "_shell_syntax.skip_line_continuations" => json!(0),
-        "_ansi_c.opens_ansi_c_quote"
-        | "_normalization_shell._contains_unexpanded_shell_reference"
-        | "_normalization_shell._is_env_assignment"
-        | "_normalization_shell._looks_file_like"
-        | "_normalization_shell._looks_path_target"
-        | "_normalization_shell._quoted_tilde_word"
-        | "_normalization_shell.has_shell_input_redirection"
-        | "_normalization_shell.is_dynamic_program_word"
-        | "_normalization_shell.is_fd_duplication_token"
-        | "_normalization_shell.is_shell_input_redirection_token"
-        | "_normalization_shell.is_shell_output_redirection_token"
-        | "_normalization_shell.is_unquoted_shell_control_token"
-        | "_normalization_shell_stdin._safe_stdin_options" => json!(false),
-        "_normalization_shell._input_redirection_paths"
-        | "_normalization_shell._shell_positional_args"
-        | "_normalization_shell._substitution_output_redirects"
-        | "_normalization_shell.shell_token_values"
-        | "_normalization_shell.strip_input_redirections"
-        | "_normalization_shell.strip_output_redirections"
-        | "_shell_execution_words._split_env_argv"
-        | "_shell_execution_words._unwrap"
-        | "_shell_syntax._compound_comparison_operators" => json!([]),
-        "_normalization_shell.backtick_body" | "_normalization_shell_stdin._literal_printf" => {
-            json!("")
-        }
-        "_ansi_c._zsh_modified"
-        | "_ansi_c.decode_ansi_c_escape"
-        | "_case_syntax._balanced_parens_end"
-        | "_case_syntax._word_end"
-        | "_case_syntax._word_expansion_end"
-        | "_case_syntax.case_pattern_end"
-        | "_case_syntax.pid_parameter_end"
-        | "_normalization_shell._cached_substitution_end"
-        | "_normalization_shell._compound_word_end"
-        | "_normalization_shell._double_bracket_end"
-        | "_normalization_shell._find_substitution_end"
-        | "_normalization_shell._quoted_substitution_close"
-        | "_normalization_shell._skip_heredocs"
-        | "_normalization_shell._substitution_end"
-        | "_provider_shell_syntax._group_spans"
-        | "_provider_shell_syntax._prepare"
-        | "_shell_syntax._scan_unquoted_shell_operator"
-        | "_shell_syntax.joined_prefix_end" => Value::Null,
-        _ => return Err(format!("no private lexical dispatcher for {short}")),
+    let first = || {
+        call.args
+            .first()
+            .ok_or_else(|| "missing argument 0".to_string())
     };
-    Ok(outcome)
+    let indexed = |index| {
+        call.args
+            .get(index)
+            .ok_or_else(|| format!("missing argument {index}"))
+    };
+    let word = || {
+        first()?
+            .as_str()
+            .ok_or_else(|| "expected a string".to_string())
+    };
+    let text = || word().map(ShellText::new);
+    let index = || argument::<usize>(call, 1);
+    let depth = || keyword(call, "depth", 0);
+    let backtick = || keyword(call, "backtick", false);
+    let allowed: &[&str] = match name {
+        "_ansi_c.decode_ansi_c_escape" => &["dialect"],
+        "_case_syntax._balanced_parens_end" | "_case_syntax._word_expansion_end" => &["depth"],
+        "_case_syntax._word_end" => &["depth", "backtick"],
+        "_normalization_shell._compound_word_end" => &["word_start"],
+        "_provider_shell_syntax._prepare" => &["data"],
+        "_shell_execution_words.option_word_count" => &["infer_long_options", "flag_options"],
+        _ => &[],
+    };
+    if let Some(unexpected) = call
+        .kwargs
+        .keys()
+        .find(|key| !allowed.contains(&key.as_str()))
+    {
+        return Err(format!("unexpected keyword {unexpected} for {entry}"));
+    }
+
+    Ok(match name {
+        "_ansi_c._digits" => {
+            let alphabet: String = argument(call, 2)?;
+            json!(ansi_c::digits(
+                text()?.chars(),
+                index()?,
+                &alphabet,
+                argument(call, 3)?
+            ))
+        }
+        "_ansi_c._zsh_modified" => result(ansi_c::zsh_modified(text()?.chars(), index()?)),
+        "_ansi_c.decode_ansi_c_escape" => {
+            let dialect = match call
+                .kwargs
+                .get("dialect")
+                .and_then(Value::as_str)
+                .unwrap_or("bash")
+            {
+                "bash" => ShellDialect::Bash,
+                "zsh" => ShellDialect::Zsh,
+                _ => return Err("unknown shell dialect".into()),
+            };
+            result(ansi_c::decode_ansi_c_escape(
+                text()?.chars(),
+                index()?,
+                dialect,
+            ))
+        }
+        "_ansi_c.opens_ansi_c_quote" => {
+            result(ansi_c::opens_ansi_c_quote(text()?.chars(), index()?))
+        }
+        "_case_syntax._balanced_parens_end" => {
+            result(case::balanced_parens_end(&text()?, index()?, depth()?))
+        }
+        "_case_syntax._word_end" => {
+            result(case::word_end(&text()?, index()?, depth()?, backtick()?))
+        }
+        "_case_syntax._word_expansion_end" => {
+            result(case::word_expansion_end(&text()?, index()?, depth()?))
+        }
+        "_case_syntax.case_pattern_end" => result(case::case_pattern_end(
+            &text()?,
+            index()?,
+            argument(call, 2)?,
+        )),
+        "_case_syntax.pid_parameter_end" => json!(case::pid_parameter_end(&text()?, index()?)),
+        "_normalization_shell._cached_substitution_end"
+        | "_normalization_shell._find_substitution_end"
+        | "_normalization_shell._substitution_end" => result(substitution::substitution_end(
+            &text()?,
+            index()?,
+            argument(call, 2)?,
+            argument(call, 3)?,
+        )),
+        "_normalization_shell._compound_word_end" => result(substitution::compound_word_end(
+            &text()?,
+            index()?,
+            keyword(call, "word_start", false)?,
+            0,
+        )),
+        "_normalization_shell._contains_unexpanded_shell_reference" => {
+            json!(shell::contains_unexpanded_shell_reference(word()?))
+        }
+        "_normalization_shell._double_bracket_end" => {
+            json!(substitution::double_bracket_end(&text()?, index()?))
+        }
+        "_normalization_shell._input_redirection_paths" => {
+            json!(shell::input_redirection_paths(&tokens(first()?)?))
+        }
+        "_normalization_shell._is_env_assignment" => json!(shell::is_env_assignment(word()?)),
+        "_normalization_shell._looks_file_like" => json!(
+            argument::<Option<String>>(call, 0)?
+                .as_deref()
+                .is_some_and(shell::looks_file_like)
+        ),
+        "_normalization_shell._looks_path_target" => json!(
+            argument::<Option<String>>(call, 0)?
+                .as_deref()
+                .is_some_and(shell::looks_path_target)
+        ),
+        "_normalization_shell._quoted_substitution_close" => json!(
+            substitution::quoted_substitution_close(&text()?, index()?, 0)
+        ),
+        "_normalization_shell._quoted_tilde_word" => {
+            let raw: String = argument(call, 1)?;
+            json!(shell::quoted_tilde_word(word()?, &raw))
+        }
+        "_normalization_shell._shell_positional_args" => {
+            let words: Vec<String> = argument(call, 0)?;
+            json!(shell::shell_positional_args(&words))
+        }
+        "_normalization_shell._skip_heredocs" => {
+            let tokens = tokens(indexed(1)?)?;
+            if tokens.len() < 2 {
+                indexed(2)?.clone()
+            } else {
+                json!(heredoc::skip_heredocs(
+                    &text()?,
+                    &tokens,
+                    argument(call, 2)?
+                ))
+            }
+        }
+        "_normalization_shell._substitution_output_redirects" => {
+            let redirects = substitution::substitution_output_redirects(
+                &text()?,
+                index()?,
+                argument(call, 2)?,
+                0,
+            );
+            json!(
+                redirects
+                    .iter()
+                    .map(|(token, span)| json!([token_value(token), span]))
+                    .collect::<Vec<_>>()
+            )
+        }
+        "_normalization_shell.backtick_body" => json!(substitution::backtick_body(word()?)),
+        "_normalization_shell.has_shell_input_redirection" => {
+            json!(shell::has_shell_input_redirection(&tokens(first()?)?))
+        }
+        "_normalization_shell.is_dynamic_program_word" => {
+            json!(shell::is_dynamic_program_word(word()?))
+        }
+        "_normalization_shell.is_fd_duplication_token" => {
+            json!(shell::is_fd_duplication_token(&token(first()?)?))
+        }
+        "_normalization_shell.is_shell_input_redirection_token" => {
+            json!(shell::is_shell_input_redirection_token(&token(first()?)?))
+        }
+        "_normalization_shell.is_shell_output_redirection_token" => {
+            json!(shell::is_shell_output_redirection_token(&token(first()?)?))
+        }
+        "_normalization_shell.is_unquoted_shell_control_token" => {
+            json!(shell::is_unquoted_shell_control_token(&token(first()?)?))
+        }
+        "_normalization_shell.shell_token_values" => json!(
+            tokens(first()?)?
+                .into_iter()
+                .map(|token| token.value)
+                .collect::<Vec<_>>()
+        ),
+        "_normalization_shell.strip_input_redirections"
+        | "_normalization_shell.strip_output_redirections" => {
+            let output = name.ends_with("strip_output_redirections");
+            json!(
+                shell::strip_redirections(&tokens(first()?)?, output)
+                    .iter()
+                    .map(token_value)
+                    .collect::<Vec<_>>()
+            )
+        }
+        "_normalization_shell_stdin._literal_printf" => {
+            let args: Vec<String> = argument(call, 0)?;
+            json!(stdin::literal_printf(&args))
+        }
+        "_normalization_shell_stdin._safe_stdin_options" => {
+            let args: Vec<String> = argument(call, 0)?;
+            let shell: String = argument(call, 1)?;
+            json!(stdin::safe_stdin_options(&args, &shell))
+        }
+        "_provider_shell_syntax._group_spans" => match providers::group_spans(&text()?) {
+            Ok(groups) => {
+                let braces: serde_json::Map<_, _> = groups
+                    .braces
+                    .iter()
+                    .map(|(start, end)| {
+                        (start.to_string(), end.map_or(json!(-1), |end| json!(end)))
+                    })
+                    .collect();
+                json!([
+                    braces,
+                    groups.compounds,
+                    groups.functions,
+                    groups.loop_lists
+                ])
+            }
+            Err(_) => json!({"raised": "ValueError"}),
+        },
+        "_provider_shell_syntax._prepare" => result(providers::prepare(
+            word()?,
+            index()?,
+            keyword(call, "data", false)?,
+        )),
+        "_shell_execution_words._split_env_argv" => result(words::split_env_argv(word()?)),
+        "_shell_execution_words._unwrap" => {
+            let args: Vec<String> = argument(call, 0)?;
+            json!(words::unwrap(&args, words::UnwrapOptions::default()).words)
+        }
+        "_shell_execution_words.option_word_count" => {
+            let values: Vec<String> = argument(call, 1)?;
+            let flags: Vec<String> = keyword(call, "flag_options", Vec::new())?;
+            let values: Vec<_> = values.iter().map(String::as_str).collect();
+            let flags: Vec<_> = flags.iter().map(String::as_str).collect();
+            json!(words::option_word_count(
+                word()?,
+                &values,
+                keyword(call, "infer_long_options", false)?,
+                &flags
+            ))
+        }
+        "_shell_syntax._compound_comparison_operators" => {
+            let mut positions: Vec<_> =
+                syntax::compound_comparison_operators(&text()?, index()?, argument(call, 2)?)
+                    .into_iter()
+                    .collect();
+            positions.sort_unstable();
+            json!(positions)
+        }
+        "_shell_syntax._scan_unquoted_shell_operator" => {
+            let text = text()?;
+            let index = index()?;
+            if index >= text.len() {
+                json!({"raised": "IndexError"})
+            } else {
+                result(syntax::scan_unquoted_operator(&text, index))
+            }
+        }
+        "_shell_syntax.joined_prefix_end" => {
+            let prefix: String = argument(call, 2)?;
+            json!(syntax::joined_prefix_end(&text()?, index()?, &prefix))
+        }
+        "_shell_syntax.skip_line_continuations" => {
+            json!(syntax::skip_line_continuations(&text()?, index()?))
+        }
+        _ => return Err(format!("no private lexical dispatcher for {name}")),
+    })
 }
