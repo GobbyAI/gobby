@@ -46,6 +46,16 @@ SERVE_WINDOW_SECONDS = 0.5
 # Far above the lowest free descriptor; the worker branch never opens it here.
 UNUSED_DESCRIPTOR = 1023
 
+
+@pytest.fixture(autouse=True)
+def _restore_uvicorn_error_filters() -> Iterator[None]:
+    """http_serve installs a process-wide uvicorn.error filter; put the original list back."""
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    original = list(uvicorn_error.filters)
+    yield
+    uvicorn_error.filters[:] = original
+
+
 SUBSYSTEMS = "gobby.runner_lifecycle_subsystems"
 # Entries whose op wraps one Python start function unchanged: entry -> (patch target, async).
 DELEGATING_ENTRIES: dict[str, tuple[str, bool]] = {
@@ -733,13 +743,11 @@ async def test_http_serve_stores_the_lifespan_list_binds_and_installs_no_signal_
 async def test_http_serve_installs_the_uvicorn_shutdown_filter_tied_to_the_shutdown_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from gobby.servers.uvicorn_shutdown import (
-        UvicornShutdownLogFilter,
-        remove_uvicorn_shutdown_filter,
-    )
+    from gobby.servers.uvicorn_shutdown import UvicornShutdownLogFilter
 
     uvicorn_error = logging.getLogger("uvicorn.error")
     before = list(uvicorn_error.filters)
+    assert not [f for f in before if isinstance(f, UvicornShutdownLogFilter)]
     runner = _http_runner()
     server = FakeServer()
     monkeypatch.setattr(services, "build_worker_server", lambda _runner: server)
@@ -762,8 +770,6 @@ async def test_http_serve_installs_the_uvicorn_shutdown_filter_tied_to_the_shutd
     finally:
         runner._shutdown_requested = True
         server.release.set()
-        for log_filter in [f for f in uvicorn_error.filters if f not in before]:
-            remove_uvicorn_shutdown_filter(cast(UvicornShutdownLogFilter, log_filter))
 
 
 @pytest.mark.asyncio
