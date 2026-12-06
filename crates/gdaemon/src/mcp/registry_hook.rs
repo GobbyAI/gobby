@@ -8,21 +8,32 @@
 
 use std::sync::Arc;
 
+use gobby_core::family::Extensions;
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 
 /// What the production composer hands its contributors. A contributor that needs more
 /// adds a field here in its own commit.
-pub struct ServeDeps {
+pub struct ServeDeps<'a> {
     pub pool: Arc<Pool>,
+    /// The bag that becomes every route family's `FamilyContext` extensions.
+    ///
+    /// A tool family that shares a service with its routes builds the service once, keeps an
+    /// `Arc` of it, and inserts the same `Arc` here inside a wrapper type the family owns; a
+    /// route reads it back with `FamilyContext::extension::<Wrapper>()`. The bag holds one
+    /// value per type, so a second insert of the same type replaces the first: always insert
+    /// a named wrapper, never a bare `Arc<Pool>` or other shared type. A service that can
+    /// only be built after the registry (one that needs the registry itself) goes in as a
+    /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
+    pub services: &'a mut Extensions,
 }
 
 /// The native tool families of the production gateway, in listing order.
-pub fn production_families(_deps: &ServeDeps) -> Vec<Box<dyn ToolFamily>> {
+pub fn production_families(_deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
     Vec::new()
 }
 
 /// The production registry: `production_families` compiled by `ToolRegistry::new`.
-pub fn production_registry(deps: &ServeDeps) -> Result<ToolRegistry, RegistryError> {
+pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, RegistryError> {
     ToolRegistry::new(production_families(deps))
 }
