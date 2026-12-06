@@ -7247,6 +7247,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### B0-WRITE
 
 <!-- gport:kept found:B0-WRITE -->
+- Team claim refusals and the single manager per epic are deferred to #26195. Python retains its existing behavior while these paths are proxied. Native task writes omit `team_manager_required`, `team_seat_required`, and the rule entry point for those checks. The operator directed that team claim scope be rewritten as a rule after the port. Red 5 sections 4.1 and 4.3 and Green 6 omit these team cases.
 <!-- gport:end found:B0-WRITE -->
 
 ### B0-CLOSE
