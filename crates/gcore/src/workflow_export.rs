@@ -73,9 +73,14 @@ pub enum ExportError {
 pub struct ExportName(String);
 
 impl ExportName {
-    /// Refuses a stem containing `/` or NUL, an empty stem, `.` and `..`.
+    /// Refuses a stem containing `/` or NUL, an empty stem, `.` and `..`; on Windows also a
+    /// stem [`windows_stem_refused`] names.
     pub fn new(stem: &str) -> Result<Self, ExportError> {
         if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\0']) {
+            return Err(ExportError::InvalidName);
+        }
+        #[cfg(windows)]
+        if windows_stem_refused(stem) {
             return Err(ExportError::InvalidName);
         }
         Ok(Self(format!("{stem}.yaml")))
@@ -267,6 +272,14 @@ fn sanitized(component: &str) -> bool {
 /// inputs. It touches no file. A relative result stays relative, as Python's does.
 pub fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, ExportError> {
     home::python_gobby_home(configured)
+}
+
+/// Whether Windows refuses `stem` as an export file name. Not yet implemented: accepts every
+/// stem.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_stem_refused(stem: &str) -> bool {
+    let _ = stem;
+    false
 }
 
 #[cfg(test)]

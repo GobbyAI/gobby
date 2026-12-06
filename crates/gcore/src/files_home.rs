@@ -745,3 +745,6 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod scan_tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests;

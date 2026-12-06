@@ -1,6 +1,6 @@
 use super::{
     ExportError, ExportName, PosixHomeInputs, WindowsHomeInputs, posix_gobby_home,
-    windows_gobby_home,
+    windows_gobby_home, windows_stem_refused,
 };
 
 fn wide(text: &str) -> Vec<u16> {
@@ -51,6 +51,58 @@ fn refuses_separator_and_dot_stems() {
             ("x.yaml", Some("x.yaml.yaml".to_owned())),
         ]
     );
+}
+
+/// The Windows stem filter, run on every platform: a reserved character (`:` included, so no
+/// stream alias), a code point below 32, or a device name before the first dot, matched
+/// case-insensitively with trailing spaces trimmed, is refused. Names that only resemble a
+/// device are kept.
+#[test]
+fn windows_workflow_stems_refuse_device_and_stream_aliases() {
+    let mut devices: Vec<String> = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for family in ["COM", "LPT"] {
+        for suffix in ('0'..='9').chain(['\u{b9}', '\u{b2}', '\u{b3}']) {
+            devices.push(format!("{family}{suffix}"));
+        }
+    }
+    let mut refused = Vec::new();
+    for device in &devices {
+        refused.push(device.clone());
+        refused.push(device.to_lowercase());
+        refused.push(format!("{device}.tar"));
+        refused.push(format!("{device}  .x.y"));
+        refused.push(format!("{device} "));
+    }
+    for reserved in ['<', '>', ':', '"', '/', '\\', '|', '?', '*'] {
+        refused.push(format!("a{reserved}b"));
+    }
+    refused.push("stream:$DATA".to_owned());
+    refused.extend((0u8..32).map(|code| format!("a{}b", char::from(code))));
+    let accepted: Vec<_> = refused
+        .iter()
+        .filter(|stem| !windows_stem_refused(stem))
+        .collect();
+    assert!(accepted.is_empty(), "accepted: {accepted:?}");
+
+    let kept = [
+        "CONSOLE",
+        "COM10",
+        "LPT",
+        "nul_",
+        "a.con",
+        "x.CON",
+        "COM\u{2074}",
+        "con-fig",
+        " spaced",
+    ];
+    let wrongly: Vec<_> = kept
+        .into_iter()
+        .filter(|stem| windows_stem_refused(stem))
+        .collect();
+    assert!(wrongly.is_empty(), "refused: {wrongly:?}");
 }
 
 /// `paths.py:103-108` with injected POSIX inputs: a blank or missing value is `~/.gobby`; a
