@@ -6464,6 +6464,239 @@
       }
     },
     {
+      "id": "synthetic-rule-1h-found-work-unavailable-confirmation",
+      "kind": "handler_pass",
+      "provenance": "synthetic",
+      "scenario_ids": [],
+      "family": "found_work",
+      "observer": null,
+      "transition": null,
+      "rules": [
+        {
+          "name": "synthetic-rule-1h-found-work-unavailable-confirmation",
+          "event": "stop",
+          "when": "found_work_shirk and not found_work_shirk_confirmed",
+          "effects": [
+            {
+              "type": "inject_context",
+              "template": "Synthetic found-work alert.",
+              "delivery": "eager"
+            }
+          ]
+        }
+      ],
+      "event": {
+        "type": "stop",
+        "source": "claude",
+        "data": {
+          "assistant_response": "I found a regression. Should I fix it?"
+        },
+        "metadata": {}
+      },
+      "seam_failures": [],
+      "entry": "handler",
+      "posix_only": true,
+      "domain": {
+        "repo": {
+          "files": {
+            "synthetic.py": "x = 1\n"
+          },
+          "commits": [
+            {
+              "message": "synthetic base",
+              "add": [
+                "synthetic.py"
+              ]
+            }
+          ]
+        },
+        "sessions": {
+          "self": {
+            "source": "claude"
+          }
+        }
+      },
+      "expect": {
+        "outcome_class": "allow",
+        "eager_variable_delta": {
+          "_blocked_turn_end_pending": false,
+          "_found_work_analysis_cache_key": "{digest}",
+          "_found_work_shirk": true,
+          "_found_work_shirk_confirmed": false,
+          "_found_work_terminal_validation_failures": [],
+          "_gobby_feedback_survey_active": false,
+          "_variable_defaults_loaded": true,
+          "active_task_id": null,
+          "claimed_task_extra_skills": [],
+          "claimed_task_is_source_work": false,
+          "claimed_task_requires_tdd": false,
+          "claimed_tasks": {},
+          "project": {
+            "id": "{project}",
+            "name": "synthetic-project",
+            "path": "{repo}"
+          },
+          "stop_attempts": 1,
+          "task_claimed": false,
+          "task_has_commits": false,
+          "turn_interrupt_initiated": false,
+          "unresolvable_claimed_task_extra_skills": []
+        },
+        "on_receipt_payload": null,
+        "effect_log": [
+          {
+            "event": "stop"
+          },
+          {
+            "seam": "coordination_waits",
+            "call": "count_active_waits",
+            "outcome": "ok"
+          },
+          {
+            "seam": "completion_subscribers",
+            "call": "has_active_agent_wait",
+            "outcome": "ok"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "seam": "rule_definitions",
+            "call": "list_by_event",
+            "outcome": "ok"
+          },
+          {
+            "effect": "inject_context",
+            "delivery": "eager",
+            "rule": "synthetic-rule-1h-found-work-unavailable-confirmation"
+          },
+          {
+            "write": "rule_eval",
+            "call": "record_rule_evaluation",
+            "outcome": "ok"
+          }
+        ],
+        "audit_records": [
+          {
+            "rule": "synthetic-rule-1h-found-work-unavailable-confirmation",
+            "result": "allow",
+            "event": "stop"
+          }
+        ],
+        "response": {
+          "context": "Synthetic found-work alert.",
+          "context_parts": [
+            [
+              "rule:synthetic-rule-1h-found-work-unavailable-confirmation",
+              "Synthetic found-work alert."
+            ]
+          ]
+        },
+        "passes": [
+          {
+            "outcome_class": "allow",
+            "response": {
+              "context": "Synthetic found-work alert.",
+              "context_parts": [
+                [
+                  "rule:synthetic-rule-1h-found-work-unavailable-confirmation",
+                  "Synthetic found-work alert."
+                ]
+              ]
+            },
+            "effect_log": [
+              {
+                "event": "stop"
+              },
+              {
+                "seam": "coordination_waits",
+                "call": "count_active_waits",
+                "outcome": "ok"
+              },
+              {
+                "seam": "completion_subscribers",
+                "call": "has_active_agent_wait",
+                "outcome": "ok"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "seam": "rule_definitions",
+                "call": "list_by_event",
+                "outcome": "ok"
+              },
+              {
+                "effect": "inject_context",
+                "delivery": "eager",
+                "rule": "synthetic-rule-1h-found-work-unavailable-confirmation"
+              },
+              {
+                "write": "rule_eval",
+                "call": "record_rule_evaluation",
+                "outcome": "ok"
+              }
+            ],
+            "audit_records": [
+              {
+                "rule": "synthetic-rule-1h-found-work-unavailable-confirmation",
+                "result": "allow",
+                "event": "stop"
+              }
+            ],
+            "eager_variable_delta": {
+              "_blocked_turn_end_pending": false,
+              "_found_work_analysis_cache_key": "{digest}",
+              "_found_work_shirk": true,
+              "_found_work_shirk_confirmed": false,
+              "_found_work_terminal_validation_failures": [],
+              "_gobby_feedback_survey_active": false,
+              "_variable_defaults_loaded": true,
+              "active_task_id": null,
+              "claimed_task_extra_skills": [],
+              "claimed_task_is_source_work": false,
+              "claimed_task_requires_tdd": false,
+              "claimed_tasks": {},
+              "project": {
+                "id": "{project}",
+                "name": "synthetic-project",
+                "path": "{repo}"
+              },
+              "stop_attempts": 1,
+              "task_claimed": false,
+              "task_has_commits": false,
+              "turn_interrupt_initiated": false,
+              "unresolvable_claimed_task_extra_skills": []
+            },
+            "facts": {
+              "foreign_dirty_edit_conflict": "",
+              "foreign_landing_merge": false,
+              "session_owned_reviewable_paths": null,
+              "foreign_staged_commit_conflict": "",
+              "base_merge_git_step": false,
+              "base_merge_write": false,
+              "commit_has_reviewable_paths": true,
+              "commit_records_only_plan_paths": false,
+              "has_dirty_files": false,
+              "target_task_has_edits": false,
+              "has_target_task_dirty_files": false,
+              "found_work_shirk": true,
+              "found_work_shirk_confirmed": false,
+              "terminal_validation_failure": false,
+              "terminal_validation_failure_commands": [],
+              "unclaimed_found_work": false,
+              "unclaimed_found_work_tasks": []
+            },
+            "observer_failures": []
+          }
+        ]
+      }
+    },
+    {
       "id": "synthetic-family-found-work-block",
       "kind": "handler_pass",
       "entry": "handler",
