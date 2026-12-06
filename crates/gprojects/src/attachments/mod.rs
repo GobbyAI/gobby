@@ -3,6 +3,7 @@
 //! The bytes live in the files owner's `files_home` and the rows in the hub database. A
 //! remote-mode daemon answers the limits itself and relays every other route to the owner.
 
+pub mod cleanup;
 pub(crate) mod content;
 mod delete;
 mod form;

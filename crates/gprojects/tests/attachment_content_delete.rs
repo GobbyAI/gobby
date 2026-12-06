@@ -13,6 +13,10 @@ use gobby_core::admission::{AgentClaims, Caller, ObjectScope, Refusal};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_projects::attachments::cleanup::{
+    AttachmentOwner, CleanupOutcome, CleanupScope, remove_owned_attachment,
+};
+use gobby_projects::attachments::namespace::AttachmentNamespace;
 use gobby_projects::files_owner::HOP_HEADER;
 use gobby_test_support::database::RunDatabase;
 use serde_json::json;
@@ -871,4 +875,220 @@ async fn assert_hop_refused(family: &dyn RouteFamily<()>, mut request: Request<B
             json!({"detail": {"error": "hop_refused", "message": "repeated files proxy hop"}})
         )
     );
+}
+
+#[tokio::test]
+async fn owner_cleanup_removes_a_conversations_message_bound_attachment() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let attachment = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let conversation = "owner-cleanup-conversation";
+    let message = Uuid::new_v4();
+    let connection = pool.get().await.unwrap();
+    connection
+        .execute(
+            "INSERT INTO chat_messages (id, conversation_id, role, seq) \
+             VALUES ($1, $2, 'user', 1)",
+            &[&message, &conversation],
+        )
+        .await
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE chat_attachments SET message_id = $2 WHERE id = $1",
+            &[&attachment.id, &message.to_string()],
+        )
+        .await
+        .unwrap();
+    drop(connection);
+    let owner = AttachmentOwner {
+        pool: &pool,
+        files_home: Some(&fixture.files),
+        namespace: AttachmentNamespace::Legacy,
+    };
+    let outcome = remove_owned_attachment(
+        &owner,
+        attachment.id,
+        Uuid::parse_str(PROJECT).unwrap(),
+        CleanupScope::Conversation {
+            conversation_id: conversation,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome, CleanupOutcome::Removed);
+    assert_eq!(attachment.claim(&pool).await, None);
+    assert!(!attachment.path.exists());
+}
+
+#[tokio::test]
+async fn owner_cleanup_does_not_remove_another_projects_attachment() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    foreign_project(&pool).await;
+    let fixture = Fixture::new();
+    let attachment = Attachment::seed(&fixture, &pool, FOREIGN_PROJECT).await;
+    let conversation = "owner-cleanup-foreign-project";
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE chat_attachments SET conversation_id = $2 WHERE id = $1",
+            &[&attachment.id, &conversation],
+        )
+        .await
+        .unwrap();
+    let owner = AttachmentOwner {
+        pool: &pool,
+        files_home: Some(&fixture.files),
+        namespace: AttachmentNamespace::Legacy,
+    };
+    let outcome = remove_owned_attachment(
+        &owner,
+        attachment.id,
+        Uuid::parse_str(PROJECT).unwrap(),
+        CleanupScope::Conversation {
+            conversation_id: conversation,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome, CleanupOutcome::Missing);
+    assert_eq!(attachment.claim(&pool).await, Some(None));
+    assert_eq!(fs::read(attachment.path).unwrap(), BYTES);
+}
+
+#[tokio::test]
+async fn owner_cleanup_clear_rechecks_the_session_and_live_lease() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let queued = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let leased = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let outside = tempfile::tempdir().unwrap();
+    let outside_path = outside.path().join(NAME);
+    fs::write(&outside_path, BYTES).unwrap();
+    let project = Uuid::parse_str(PROJECT).unwrap();
+    let machine = Uuid::parse_str(MACHINE).unwrap();
+    let session = Uuid::new_v4();
+    let token = Uuid::new_v4();
+    let connection = pool.get().await.unwrap();
+    connection
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id) \
+             VALUES ($1, 'owner-cleanup-session', $2, 'claude', $3)",
+            &[&session, &machine, &project],
+        )
+        .await
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE chat_attachments SET target_session_id = $2, local_path = $3 WHERE id = $1",
+            &[&queued.id, &session, &outside_path.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE chat_attachments SET target_session_id = $2, claim_token = $3, \
+             claimed_at = clock_timestamp() WHERE id = $1",
+            &[&leased.id, &session, &token],
+        )
+        .await
+        .unwrap();
+    drop(connection);
+    let owner = AttachmentOwner {
+        pool: &pool,
+        files_home: Some(&fixture.files),
+        namespace: AttachmentNamespace::Legacy,
+    };
+    let scope = |target_session_id| CleanupScope::Clear {
+        conversation_id: "owner-cleanup-clear",
+        target_session_id,
+    };
+    let unselected = remove_owned_attachment(&owner, queued.id, project, scope(None))
+        .await
+        .unwrap();
+    let held = remove_owned_attachment(&owner, leased.id, project, scope(Some(session)))
+        .await
+        .unwrap();
+    let selected = remove_owned_attachment(&owner, queued.id, project, scope(Some(session)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (unselected, held, selected),
+        (
+            CleanupOutcome::Ineligible,
+            CleanupOutcome::Refused,
+            CleanupOutcome::Removed,
+        )
+    );
+    assert_eq!(queued.claim(&pool).await, None);
+    assert_eq!(leased.claim(&pool).await, Some(Some(token)));
+    assert!(!queued.path.exists());
+    assert_eq!(fs::read(leased.path).unwrap(), BYTES);
+    assert_eq!(fs::read(outside_path).unwrap(), BYTES);
+}
+
+#[tokio::test]
+async fn owner_cleanup_rechecks_staleness_in_the_canonical_namespace() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let fresh = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let old = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let source = fixture.files.join("_personal/attachments");
+    let destination = fixture.files.join("attachments");
+    fs::rename(&source, &destination).unwrap();
+    let fresh_path = destination.join(fresh.path.strip_prefix(&source).unwrap());
+    let old_path = destination.join(old.path.strip_prefix(&source).unwrap());
+    let old_locator = old_path.strip_prefix(&fixture.files).unwrap();
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE chat_attachments SET created_at = clock_timestamp() - interval '2 days', \
+             local_path = $2 WHERE id = $1",
+            &[&old.id, &old_locator.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    let owner = AttachmentOwner {
+        pool: &pool,
+        files_home: Some(&fixture.files),
+        namespace: AttachmentNamespace::Canonical,
+    };
+    let cutoff = chrono::Utc::now() - chrono::TimeDelta::days(1);
+    let project = Uuid::parse_str(PROJECT).unwrap();
+    let fresh_outcome = remove_owned_attachment(
+        &owner,
+        fresh.id,
+        project,
+        CleanupScope::StaleUpload { cutoff },
+    )
+    .await
+    .unwrap();
+    let old_outcome = remove_owned_attachment(
+        &owner,
+        old.id,
+        project,
+        CleanupScope::StaleUpload { cutoff },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fresh_outcome, CleanupOutcome::Ineligible);
+    assert_eq!(old_outcome, CleanupOutcome::Removed);
+    assert_eq!(fresh.claim(&pool).await, Some(None));
+    assert_eq!(old.claim(&pool).await, None);
+    assert_eq!(fs::read(fresh_path).unwrap(), BYTES);
+    assert!(!old_path.exists());
 }
