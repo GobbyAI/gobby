@@ -2,16 +2,88 @@ use anyhow::Result;
 use gobby_tasks::graph::enriched_dependency_tree;
 use gobby_tasks::query::{ListFilters, QueueFilters, TaskPage, list_tasks_snapshot, queue_page};
 use gobby_tasks::{
-    DependencyDirection, TaskQueue, dependency_cycles, dependency_tree, list_cross_project_tasks,
-    list_task_ids, queue_task_ids, search_tasks,
+    DependencyDirection, TaskLineageError, TaskQueue, dependency_cycles, dependency_tree,
+    list_cross_project_tasks, list_task_ids, queue_task_ids, search_tasks, task_lineage,
 };
 use serde_json::{Value, json};
 use tokio_postgres::Client;
+use uuid::Uuid;
 
 mod support;
 use support::{
     BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, FOREIGN, PROJECT, ROOT, add_edge, with_database,
 };
+
+#[test]
+fn task_lineage_orders_parents_across_projects() -> Result<()> {
+    with_database(async |client| {
+        let root = Uuid::parse_str(ROOT)?;
+        let child = Uuid::parse_str(CHILD)?;
+        let foreign = Uuid::parse_str(FOREIGN)?;
+        assert_eq!(task_lineage(&client, root).await?, [root]);
+        client
+            .execute(
+                "UPDATE tasks SET parent_task_id = $1 WHERE id = $2",
+                &[&foreign, &root],
+            )
+            .await?;
+        assert_eq!(task_lineage(&client, child).await?, [child, root, foreign]);
+        Ok(())
+    })
+}
+
+#[test]
+fn task_lineage_stops_before_the_first_repeat() -> Result<()> {
+    with_database(async |client| {
+        let root = Uuid::parse_str(ROOT)?;
+        let child = Uuid::parse_str(CHILD)?;
+        client
+            .execute(
+                "UPDATE tasks SET parent_task_id = $1 WHERE id = $2",
+                &[&child, &root],
+            )
+            .await?;
+        assert_eq!(task_lineage(&client, child).await?, [child, root]);
+        Ok(())
+    })
+}
+
+#[test]
+fn task_lineage_includes_a_dangling_parent_but_refuses_a_missing_start() -> Result<()> {
+    with_database(async |mut client| {
+        let root = Uuid::parse_str(ROOT)?;
+        let missing = Uuid::nil();
+        let transaction = client.transaction().await?;
+        transaction
+            .batch_execute("SET CONSTRAINTS tasks_parent_task_id_fkey DEFERRED")
+            .await?;
+        transaction
+            .execute(
+                "UPDATE tasks SET parent_task_id = $1 WHERE id = $2",
+                &[&missing, &root],
+            )
+            .await?;
+        assert!(matches!(
+            task_lineage(&transaction, missing).await,
+            Err(TaskLineageError::NotFound(id)) if id == missing
+        ));
+        assert_eq!(task_lineage(&transaction, root).await?, [root, missing]);
+        transaction.rollback().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn task_lineage_keeps_database_errors_distinct() -> Result<()> {
+    with_database(async |mut client| {
+        let transaction = client.transaction().await?;
+        assert!(transaction.batch_execute("SELECT 1 / 0").await.is_err());
+        let result = task_lineage(&transaction, Uuid::parse_str(ROOT)?).await;
+        assert!(matches!(result, Err(TaskLineageError::Database(_))));
+        transaction.rollback().await?;
+        Ok(())
+    })
+}
 
 #[test]
 fn list_matches_python() -> Result<()> {
@@ -199,6 +271,30 @@ fn dependency_graph_matches_python() -> Result<()> {
                 && cycle.iter().any(|id| id == BLOCKER)
                 && cycle.iter().any(|id| id == BLOCKED)
         }));
+        Ok(())
+    })
+}
+
+/// Python adds ref, title and task_type to each node after building the tree
+/// (`tasks_dependency_routes.py:60-84`; recorded twin `tasks_http_dependencies_list_truncated`):
+/// an agent reads the answer as JSON text, so the key order is part of it.
+#[test]
+fn an_enriched_tree_keeps_pythons_key_order() -> Result<()> {
+    with_database(async |client| {
+        let direction = DependencyDirection::Blockers;
+        let tree = enriched_dependency_tree(&client, BLOCKED, direction, 1, None).await?;
+        let expected = json!({
+            "id": BLOCKED,
+            "blockers": [{
+                "id": BLOCKER, "_truncated": true, "ref": "#5",
+                "title": "waiting prerequisite", "task_type": "task"
+            }],
+            "ref": "#3",
+            "title": "blocked root",
+            "task_type": "task",
+        });
+        assert_eq!(tree, expected);
+        assert_eq!(tree.to_string(), expected.to_string());
         Ok(())
     })
 }

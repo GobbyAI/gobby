@@ -25,7 +25,7 @@ use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_tasks::mcp::{CompactRow, Fragment, Slot, compact_page, compose, read_fragments};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
 const MACHINE: &str = "30000000-0000-0000-0000-000000000001";
@@ -358,7 +358,8 @@ fn rest_payload(result: Value) -> Value {
     }
 }
 
-/// Call the case's tool as recorded and compare the whole recorded response.
+/// Call the case's tool as recorded and compare the whole recorded response, then its text: an
+/// agent reads the answer as JSON text, so the key order is part of it.
 async fn call(registry: &ToolRegistry, case: &Case, context: ToolContext) -> Result<()> {
     let recorded = parsed(case.json);
     let invocation = &recorded["invocation"];
@@ -368,8 +369,94 @@ async fn call(registry: &ToolRegistry, case: &Case, context: ToolContext) -> Res
         .call(server, tool, context, invocation["arguments"].clone())
         .await
         .map_err(|error| anyhow::anyhow!("{}: {error}", case.name))?;
-    assert_eq!(rest_payload(output), recorded["response"], "{}", case.name);
+    let answer = rest_payload(output);
+    assert_eq!(answer, recorded["response"], "{}", case.name);
+    assert_eq!(
+        answer.to_string(),
+        recorded["response"].to_string(),
+        "{}",
+        case.name
+    );
     Ok(())
+}
+
+/// Replay one recorded call case alone and compare its answer and the answer's text.
+fn assert_recorded_text(name: &str) -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_machine(&client).await?;
+        let case = call_cases()
+            .into_iter()
+            .find(|case| case.name == name)
+            .expect("a recorded call case");
+        let context = replay(&client, &case).await?;
+        call(&registry(read_fragments(pool(&url)?))?, &case, context).await
+    })
+}
+
+#[test]
+fn the_task_card_keeps_pythons_key_order() -> Result<()> {
+    assert_recorded_text("tasks_mcp_get_task_ok")
+}
+
+#[test]
+fn the_ready_list_keeps_pythons_key_order() -> Result<()> {
+    assert_recorded_text("tasks_mcp_list_ready_tasks_ok")
+}
+
+#[test]
+fn the_search_page_keeps_pythons_key_order() -> Result<()> {
+    assert_recorded_text("tasks_mcp_search_tasks_ok")
+}
+
+#[test]
+fn file_overlaps_keep_pythons_key_order() -> Result<()> {
+    let recorded = parsed(contract!("tasks_ops_find_file_overlaps_ok"));
+    let overlaps = &recorded["response"]["result"]["overlaps"];
+    assert!(
+        overlaps.as_array().is_some_and(|pairs| !pairs.is_empty()),
+        "{overlaps}"
+    );
+    assert_recorded_text("tasks_ops_find_file_overlaps_ok")
+}
+
+/// Python's syntax refusal (`mcp_proxy/tools/tasks/_search.py:94-101`, message from
+/// `search/keyword.py:24-29`). No sanitized query is known to reach pg_search's parse error,
+/// so the run database puts a view in place of `tasks` whose rows raise pg_search's message
+/// while the search runs.
+#[test]
+fn a_search_syntax_error_keeps_pythons_key_order() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_machine(&client).await?;
+        let case = seeded!(
+            "tasks_mcp_search_tasks_ok",
+            "de09ef85-2e27-55ea-bfd1-a54d996df175"
+        );
+        let context = replay(&client, &case).await?;
+        client
+            .batch_execute(
+                "ALTER TABLE tasks RENAME TO parsed_tasks;
+                 CREATE FUNCTION unparsable_tasks() RETURNS SETOF parsed_tasks
+                    LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'could not parse query string: alpha'; END $$;
+                 CREATE VIEW tasks AS SELECT * FROM unparsable_tasks();",
+            )
+            .await?;
+        let answer = registry(read_fragments(pool(&url)?))?
+            .call(TASKS, "search_tasks", context, json!({"query": "alpha"}))
+            .await
+            .map_err(|error| anyhow::anyhow!("search_tasks: {error}"))?;
+        let expected = json!({
+            "error": "Search query could not be parsed: 'alpha'. \
+                      Simplify the query to plain words and retry.",
+            "error_code": "SEARCH_QUERY_SYNTAX_ERROR",
+            "tasks": [],
+            "count": 0,
+            "query": "alpha",
+        });
+        assert_eq!(answer, expected);
+        assert_eq!(answer.to_string(), expected.to_string());
+        Ok(())
+    })
 }
 
 #[test]

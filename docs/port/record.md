@@ -3072,6 +3072,11 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   the [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json).
   The activation commit adds the live citations and entries when it flips the
   corresponding routes.
+- An attestation record answers its stored `created_at` text, where Python parses
+  the body and writes UTC as `Z`. Only a hand-written body that stores `+00:00`
+  differs: every writer stores `TaskAttestation.model_dump_json()`, which writes
+  `Z` (`src/gobby/tasks/attestations.py:129` and `:322`,
+  `src/gobby/tasks/attestation_conversion.py:102`), and no Rust code writes one.
 
 <!-- gport:end debt:B0-READ -->
 

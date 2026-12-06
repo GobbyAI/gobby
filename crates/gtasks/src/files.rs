@@ -80,8 +80,8 @@ pub async fn find_file_overlaps(client: &Client, task_ids: &[&str]) -> Result<Va
             json!({
                 "task_a": task_a,
                 "task_b": task_b,
-                "overlap_count": shared.len(),
                 "shared_files": shared,
+                "overlap_count": shared.len(),
             })
         })
         .collect();

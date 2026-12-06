@@ -19,5 +19,5 @@ pub mod suggest;
 pub use graph::{DependencyDirection, dependency_cycles, dependency_tree};
 pub use hub::list_cross_project_tasks;
 pub use model::task_projections;
-pub use query::{TaskQueue, list_task_ids, queue_task_ids};
+pub use query::{TaskLineageError, TaskQueue, list_task_ids, queue_task_ids, task_lineage};
 pub use search::search_tasks;

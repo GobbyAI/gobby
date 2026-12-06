@@ -233,10 +233,13 @@ async fn search_tasks(
     let hits = match search_filtered(&mut client, &filters, query, limit, min_score).await {
         Ok(hits) => hits,
         Err(error @ SearchError::Syntax { .. }) => {
-            let mut payload = refused(error.to_string());
-            payload["error_code"] = json!("SEARCH_QUERY_SYNTAX_ERROR");
-            payload["query"] = json!(query);
-            return Ok(payload);
+            return Ok(json!({
+                "error": error.to_string(),
+                "error_code": "SEARCH_QUERY_SYNTAX_ERROR",
+                "tasks": [],
+                "count": 0,
+                "query": query,
+            }));
         }
         Err(error) => return Err(raised(error)),
     };
@@ -257,7 +260,7 @@ async fn search_tasks(
             Some(payload)
         })
         .collect();
-    Ok(json!({"count": tasks.len(), "tasks": tasks, "query": query}))
+    Ok(json!({"tasks": tasks, "count": tasks.len(), "query": query}))
 }
 
 /// `match_preview` (`tasks/_formatters.py:105-114`).
@@ -346,7 +349,7 @@ async fn list_ready_tasks(
         .await
         .map_err(raised)?;
     let tasks: Vec<Value> = page.rows.into_iter().map(|(_, brief)| brief).collect();
-    Ok(json!({"count": tasks.len(), "tasks": tasks}))
+    Ok(json!({"tasks": tasks, "count": tasks.len()}))
 }
 
 async fn list_blocked_tasks(
