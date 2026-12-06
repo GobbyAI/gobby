@@ -350,13 +350,16 @@ fn invalidate_follows_python_gates_and_errors() {
     );
 }
 
+/// Takes the fence from a serve pool, given the deployment token.
+type LoseFence = fn(&Pool, &str);
+
 #[test]
 fn invalidate_deletes_nothing_once_the_write_fence_is_lost() {
     let fixture = Fixture::new();
     seed_state(&fixture, PROJECT);
     let token = gobby_core::grant::deployment_token(fixture.home(false));
     let runtime = runtime();
-    let lost: [(&str, fn(&Pool, &str)); 2] = [
+    let lost: [(&str, LoseFence); 2] = [
         ("a revoked fence", |pool, _| pool.revoke_fence()),
         ("an epoch with no lease row", |pool, token| {
             pool.rebind_fence(WriteFence::new(token, 1));
