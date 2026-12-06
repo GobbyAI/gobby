@@ -30,6 +30,7 @@ from gobby.cli import cli as root_cli
 from gobby.cli import daemon_preflight
 from gobby.cli._daemon_protected_runs import clear_protected_runs as real_clear_protected_runs
 from gobby.cli._daemon_services import ServiceStartResult
+from gobby.cli.hub_backup import _stores as hub_stores
 from gobby.cli.hub_backup import cli as hub_cli
 from gobby.cli.hub_backup._manifest import (
     MANIFEST_FORMAT,
@@ -574,15 +575,63 @@ class TestRegistration:
 
 
 class TestRestore:
-    def test_restore_uses_explicit_target_and_verified_hub_artifact(
+    def test_restore_uses_explicit_target_and_verified_hub_artifact_with_worktree_skip(
         self,
         harness: _Harness,
         runtime: CliRuntime,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
+        from gobby.code_index.eligibility import code_index_id_for_root
+
         backup_root = tmp_path / "backup"
+        worktree = tmp_path / "registered-worktree"
+        main_id = "10000000-0000-4000-8000-000000000001"
+        main = f"code_symbols_{main_id}"
+        overlay = f"code_symbols_{code_index_id_for_root(worktree)}"
+        unknown = "code_symbols_20000000-0000-4000-8000-000000000002"
+        retained = {main, unknown, "memories"}
+
+        def execute_registry_query(sql: str) -> SimpleNamespace:
+            if "FROM public.worktrees" in sql:
+                return SimpleNamespace(fetchall=lambda: [(str(worktree),)])
+            assert "FROM public.projects" in sql
+            return SimpleNamespace(fetchall=lambda: [(main_id,)])
+
+        @contextmanager
+        def connect(database_url: str, *, connect_timeout: int) -> Iterator[SimpleNamespace]:
+            assert database_url == harness.database_url
+            assert connect_timeout > 0
+            yield SimpleNamespace(execute=execute_registry_query)
+
+        qdrant = Mock(spec=hub_stores.QdrantClient)
+        qdrant.get_collections.return_value = SimpleNamespace(
+            collections=[SimpleNamespace(name=name) for name in (*sorted(retained), overlay)]
+        )
+        qdrant.count.return_value = SimpleNamespace(count=0)
+        qdrant.scroll.return_value = ([], None)
+        qdrant.create_snapshot.return_value = SimpleNamespace(name="server.snapshot")
+
+        def download(*, destination: Path, **_kwargs: object) -> None:
+            destination.write_bytes(b"snapshot")
+
+        monkeypatch.setattr(hub_stores.psycopg, "connect", connect)
+        monkeypatch.setattr(hub_stores, "QdrantClient", lambda **_kwargs: qdrant)
+        monkeypatch.setattr(hub_stores, "_download_qdrant_snapshot", download)
+        monkeypatch.setattr(hub_cli, "snapshot_qdrant", hub_stores.snapshot_qdrant)
         _run_ok(runtime, backup_root)
+
+        assert {
+            call.kwargs["collection_name"] for call in qdrant.create_snapshot.call_args_list
+        } == retained
+        assert harness.snapshots_seen is not None
+        assert harness.snapshots_seen.keys() == retained
+        manifest = load_manifest(backup_root / MANIFEST_NAME)
+        details = manifest.stores["qdrant"].details
+        assert details["skipped_collections"] == {overlay: "registered worktree code index"}
+        assert details["unresolved_code_collections"] == [unknown]
+        assert not (backup_root / "qdrant" / f"{overlay}.snapshot").exists()
+
         calls: list[tuple[Path, dict[str, object]]] = []
         restore_steps: list[str] = []
 
