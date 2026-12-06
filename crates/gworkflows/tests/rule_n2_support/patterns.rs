@@ -1,8 +1,66 @@
+use gobby_workflows::matching::patterns::{
+    PatternEngine, PatternRuntimeError, compile as compile_pattern,
+};
 use serde_json::{Value, json};
 
 use super::rule_n2_support::{Handler, require_handler};
 
-pub(super) const HANDLERS: &[(&str, Handler)] = &[];
+pub(super) const HANDLERS: &[(&str, Handler)] = &[
+    ("patterns.compile", compile),
+    ("patterns.search", search),
+    (
+        "patterns.search_injected_fallback_error",
+        search_injected_fallback_error,
+    ),
+];
+
+fn compile(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    match compile_pattern(pattern) {
+        Ok(compiled) => {
+            let engine = match compiled.engine() {
+                PatternEngine::Linear => "linear",
+                PatternEngine::Fancy => "fancy",
+            };
+            json!({"engine": engine, "verbose": compiled.uses_verbose_flag()})
+        }
+        Err(error) => json!({"err": "incompatible", "verbose": error.verbose}),
+    }
+}
+
+fn search(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let mut compile_count = 0;
+    let mut compile = || {
+        compile_count += 1;
+        compile_pattern(pattern).expect("search pattern compiles")
+    };
+    let compiled = compile();
+    let matches: Vec<_> = input["subjects"]
+        .as_array()
+        .expect("subject inputs")
+        .iter()
+        .map(|subject| {
+            compiled
+                .search(subject.as_str().expect("subject input"))
+                .expect("ordinary search succeeds")
+        })
+        .collect();
+    json!({"compile_count": compile_count, "matches": matches})
+}
+
+fn search_injected_fallback_error(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let subject = input["subject"].as_str().expect("subject input");
+    let compiled = compile_pattern(pattern).expect("fallback pattern compiles");
+    assert_eq!(compiled.engine(), PatternEngine::Fancy);
+    let injected =
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded);
+    match compiled.search_with_injected_fallback_error(subject, injected) {
+        Err(PatternRuntimeError::BacktrackLimitExceeded) => json!({"err": "backtrack_limit"}),
+        other => json!({"unexpected": format!("{other:?}")}),
+    }
+}
 
 fn fixture_rows() -> Vec<Value> {
     let fixture: Value = serde_json::from_str(include_str!("../fixtures/rule_n2/patterns.json"))
