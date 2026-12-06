@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_log::capture;
+use std::fs::File;
 
 const LOCAL_MACHINE: &str = "local-machine";
 const REMOTE_MACHINE: &str = "c628bfe8-3ed0-4c7b-9ba9-99ca221dbdc9";
