@@ -1,8 +1,11 @@
 //! Run Git in an explicit checkout and capture its byte streams.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
+
+mod engine;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct GitOutput {
@@ -25,18 +28,55 @@ pub enum GitChildError {
     SpawnFailed,
 }
 
+/// Run `git -C root` with the caller's literal arguments and optional input bytes.
+///
+/// Git environment selectors are removed. Nonzero exit codes are completed results.
 pub fn run_git(
-    _root: &Path,
-    _args: &[OsString],
-    _stdin: Option<&[u8]>,
-    _timeout: Duration,
+    root: &Path,
+    args: &[OsString],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
-    Err(GitChildError::SpawnFailed)
+    run_with_observer(root, args, stdin, timeout, |_| {})
 }
 
-#[cfg(test)]
-fn is_git_variable(_name: &std::ffi::OsStr, _ignore_ascii_case: bool) -> bool {
-    false
+fn run_with_observer(
+    root: &Path,
+    args: &[OsString],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    on_spawn: impl FnOnce(u32),
+) -> Result<GitOutput, GitChildError> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    for (name, _) in std::env::vars_os() {
+        if is_git_variable(&name, cfg!(windows)) {
+            command.env_remove(name);
+        }
+    }
+
+    engine::run(&mut command, stdin, timeout, on_spawn)
+}
+
+fn is_git_variable(name: &OsStr, ignore_ascii_case: bool) -> bool {
+    let Some(prefix) = name.as_encoded_bytes().get(..4) else {
+        return false;
+    };
+    if ignore_ascii_case {
+        prefix.eq_ignore_ascii_case(b"GIT_")
+    } else {
+        prefix == b"GIT_"
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -44,9 +84,9 @@ fn run_git_observed(
     root: &Path,
     args: &[OsString],
     timeout: Duration,
-    _on_spawn: impl FnOnce(u32),
+    on_spawn: impl FnOnce(u32),
 ) -> Result<GitOutput, GitChildError> {
-    run_git(root, args, None, timeout)
+    run_with_observer(root, args, None, timeout, on_spawn)
 }
 
 #[cfg(test)]
