@@ -477,7 +477,9 @@ def _run_backup(
     postgres_artifacts, postgres_details = dump_postgres(database_url, backup_root)
     postgres_details["schema_object_counts"] = schema_objects
     artifacts.extend(postgres_artifacts)
-    qdrant_artifacts, qdrant_details = snapshot_qdrant(qdrant_url, qdrant_api_key, backup_root)
+    qdrant_artifacts, qdrant_details = snapshot_qdrant(
+        qdrant_url, qdrant_api_key, backup_root, database_url=database_url
+    )
     artifacts.extend(qdrant_artifacts)
     falkordb_artifacts, falkordb_details = dump_falkordb(
         backup_root,

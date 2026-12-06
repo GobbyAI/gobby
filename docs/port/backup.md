@@ -13,6 +13,18 @@ No new code is needed. Every command below already exists. `gobby hub-backup` st
 all-store backup (Qdrant, FalkorDB, files_home and volumes). Its own restore check runs in a
 disposable container and never on 127.0.0.1:60892.
 
+## Worktree code-index collections
+
+Hub backup omits logical Qdrant snapshots for code-index collections owned by registered
+worktrees. The manifest lists them by name and reason under `stores.qdrant.details.skipped_collections`.
+It records unresolved code collections under `unresolved_code_collections` and snapshots
+and verifies those collections along with registered project and non-code collections.
+The cold volume archive still contains the full Qdrant volume.
+
+After a restore that uses the logical snapshots, rebuild a missing collection from its
+worktree with `gcode vector rebuild --full --project <worktree-path>`. If PostgreSQL lacks
+the worktree's index facts, run `gcode index --full --project <worktree-path>` first.
+
 ## Names
 
 - `TS`: the UTC time at the start, as `YYYYMMDDTHHMMSSZ`.

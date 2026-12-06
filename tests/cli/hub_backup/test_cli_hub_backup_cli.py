@@ -314,8 +314,9 @@ class _Harness:
         return artifacts, {"postgres_version": "16.4", "archive_list_checked": True}
 
     def snapshot_qdrant(
-        self, url: str | None, api_key: str | None, backup_root: Path
+        self, url: str | None, api_key: str | None, backup_root: Path, *, database_url: str
     ) -> tuple[list[ArtifactRecord], dict[str, object]]:
+        assert database_url == self.database_url
         self._step("snapshot_qdrant")
         self.qdrant_snapshot_settings = (url, api_key)
         artifacts = [_artifact(f"qdrant-{QDRANT_COLLECTION}", QDRANT_SNAPSHOT_RELPATH, backup_root)]
