@@ -21,6 +21,7 @@ import json
 import os
 import queue
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1215,6 +1216,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest order with ``--reverse``, and only the comma-separated names of ``--cases``.
     ``--pins`` with ``--family`` writes the family's pin module and starts no daemon. A run
     without ``--family`` skips every template of a shared family, which its family run records.
+    The run's ``recorder-v3-*`` scratch directory is removed when the run ends, however it ends;
+    ``--keep-scratch`` keeps it and names it on stderr.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--templates", type=Path, default=TEMPLATE_DIR)
@@ -1223,6 +1226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--cases")
     parser.add_argument("--pins", action="store_true")
+    parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args(argv)
     given = {"--reverse": args.reverse, "--cases": args.cases is not None, "--pins": args.pins}
     for flag in (flag for flag, used in given.items() if used and args.family is None):
@@ -1235,9 +1239,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     scratch = Path(tempfile.mkdtemp(prefix="recorder-v3-"))
     edge = FakeEdge(scratch / "edge")
-    (scratch / "edge").mkdir(parents=True, exist_ok=True)
-    edge.start()
     try:
+        (scratch / "edge").mkdir(parents=True, exist_ok=True)
+        edge.start()
         if args.family is not None:
             from tests.contracts import pilot_policy
             from tests.contracts.platform_secret_fields import platform_response_secret_fields
@@ -1270,7 +1274,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             pilot_writer.write_committed(target, case, registry=registry, scratch_root=args.out)
             print(f"recorded {case['name']}", file=sys.stderr)
     finally:
-        edge.stop()
+        try:
+            edge.stop()
+        finally:
+            if args.keep_scratch:
+                print(f"kept scratch {scratch}", file=sys.stderr)
+            else:
+                shutil.rmtree(scratch)
     return 0
 
 
