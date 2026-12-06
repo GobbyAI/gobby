@@ -4625,6 +4625,8 @@ class TestShutdownLoop:
             ),
             db_executor=SimpleNamespace(run=AsyncMock(), submit=MagicMock()),
             wake_dispatcher=SimpleNamespace(bind_owner_loop=MagicMock()),
+            # run_daemon reads it at once; the runner's init always sets it, None without a server.
+            websocket_server=None,
         )
 
     @pytest.mark.asyncio
