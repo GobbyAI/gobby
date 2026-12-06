@@ -176,17 +176,23 @@ impl LocalRoot {
     /// synced. The selected name is checked to still be the selected file, the stage is
     /// renamed over it relative to the same descriptor, and the directory is synced.
     ///
-    /// Tier 1 holds against any concurrent same-user change: no effect outside the
-    /// checkout, no link followed, the destination never partly written, and `Ok` only when
-    /// a check after publication finds the staged file at the selected name.
+    /// Tier 1 holds against any concurrent same-user change (rulings O2 and O2-a): effects
+    /// reach only directories admitted by the no-follow identity walk from the pinned
+    /// checkout root and the files selected in them, no link is followed, the destination
+    /// is never partly written, and `Ok` comes only when a check after publication finds
+    /// the staged file at the selected name.
     ///
     /// Tier 2 holds when no other writer changes the directory during the call: a file
     /// changed since selection refuses with `IdentityChanged` and nothing is displaced.
     ///
     /// Limitation: a same-user process that changes the directory during the call can have
-    /// its entry replaced, as with Python's `os.replace`. That process already holds write
-    /// access to the checkout, so no authority is crossed. A failed write unlinks the stage
-    /// only while its name still holds the staged file.
+    /// its entry replaced, as with Python's `os.replace`. A same-user process that moves an
+    /// admitted directory during the call takes the write with it, onto the entry the
+    /// caller selected. A failed write checks that the stage name still holds the staged
+    /// file and then unlinks it; these are two operations, so a same-user process that
+    /// swaps another entry in at the stage name between them can have that entry removed.
+    /// Each such process already holds write access to the checkout (and, to move a
+    /// directory out, to the destination), so no authority is crossed.
     pub fn write(&self, file: &SelectedFile, data: &[u8]) -> Result<(), LocalEffectError> {
         if data.len() > MAX_LOADED_FILE_BYTES {
             return Err(LocalEffectError::TooLarge);
@@ -399,8 +405,9 @@ mod sys {
         (stat.st_dev as u64, stat.st_ino as u64)
     }
 
-    /// Unlink the stage name only while it still names the staged file. A same-user
-    /// process may have put another entry there; that entry is left alone.
+    /// Unlink the stage name after checking that it still names the staged file, so an
+    /// entry another process put there before the check is left alone. The check and the
+    /// unlink are two operations; [`super::LocalRoot::write`] states the limitation.
     fn remove_owned_stage(directory: &File, stage: &OsStr, owned: Identity) {
         if matches!(entry_is(directory, stage, owned), Ok(true)) {
             let _ = rustix::fs::unlinkat(directory, stage, AtFlags::empty());
