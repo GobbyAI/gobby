@@ -80,6 +80,46 @@ pub enum ConfigError {
     Invalid(Vec<ConfigViolation>),
 }
 
+/// Why the active state could not be read, in fixed text only: a driver's or the parser's
+/// message can quote the stored state, a credential included.
+#[derive(Debug, PartialEq, Eq)]
+enum StateReadError {
+    Malformed { line: usize, column: usize },
+    Unreadable,
+}
+
+impl fmt::Display for StateReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StateReadError::Malformed { line, column } => write!(
+                f,
+                "the stored active configuration state is malformed at line {line}, column {column}"
+            ),
+            StateReadError::Unreadable => {
+                f.write_str("the active configuration state could not be read")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StateReadError {}
+
+/// Replaces an `active_state` failure with its fixed category, dropping the cause.
+fn state_read_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> ConfigError {
+    let category = match error.downcast_ref::<serde_json::Error>() {
+        Some(parse) => StateReadError::Malformed {
+            line: parse.line(),
+            column: parse.column(),
+        },
+        None => StateReadError::Unreadable,
+    };
+    ConfigError::Database(Box::new(category))
+}
+
+#[cfg(test)]
+#[path = "config/tests.rs"]
+mod tests;
+
 /// One invalid key: the dotted configuration key and Python's validator text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigViolation {
@@ -158,7 +198,7 @@ impl AiConfigSnapshot {
         match active_state(pool, deployment_token).await {
             Ok(Some(active)) => Self::from_active(active, deployment_token).map(Some),
             Ok(None) => Ok(None),
-            Err(error) => Err(ConfigError::Database(error)),
+            Err(error) => Err(state_read_error(&*error)),
         }
     }
 
