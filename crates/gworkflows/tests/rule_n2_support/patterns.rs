@@ -12,6 +12,12 @@ pub(super) const HANDLERS: &[(&str, Handler)] = &[
         "patterns.search_injected_fallback_error",
         search_injected_fallback_error,
     ),
+    ("patterns.captures_at", captures_at),
+    (
+        "patterns.captures_injected_fallback_error",
+        captures_injected_fallback_error,
+    ),
+    ("patterns.captures_iterate", captures_iterate),
 ];
 
 fn compile(input: &Value) -> Value {
@@ -60,6 +66,96 @@ fn search_injected_fallback_error(input: &Value) -> Value {
         Err(PatternRuntimeError::BacktrackLimitExceeded) => json!({"err": "backtrack_limit"}),
         other => json!({"unexpected": format!("{other:?}")}),
     }
+}
+
+fn start_offset(input: &Value) -> usize {
+    let start = input["start"].as_u64().expect("byte start offset");
+    usize::try_from(start).expect("byte offset fits usize")
+}
+
+fn captures_at(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let subject = input["subject"].as_str().expect("subject input");
+    let compiled = compile_pattern(pattern).expect("capture pattern compiles");
+    let captures = match compiled.captures_at(subject, start_offset(input)) {
+        Ok(captures) => captures,
+        Err(PatternRuntimeError::InvalidStart) => return json!({"err": "invalid_start"}),
+        Err(error) => panic!("unexpected capture search error: {error}"),
+    };
+    let group_count = compiled.group_count();
+    let group_spans = captures.as_ref().map(|captures| {
+        (0..=group_count)
+            .map(|index| captures.span(index).map(|span| [span.start, span.end]))
+            .collect::<Vec<_>>()
+    });
+    let names = input["group_index"]
+        .as_object()
+        .expect("recorded group names");
+    let mut indices = serde_json::Map::new();
+    let mut named_spans = serde_json::Map::new();
+    for name in names.keys() {
+        let index = compiled.group_index(name).expect("recorded group exists");
+        let span = captures
+            .as_ref()
+            .and_then(|captures| captures.span(index))
+            .map(|span| [span.start, span.end]);
+        indices.insert(name.clone(), json!(index));
+        named_spans.insert(name.clone(), json!(span));
+    }
+    json!({
+        "group_count": group_count,
+        "group_index": indices,
+        "group_spans": group_spans,
+        "named_spans": named_spans,
+    })
+}
+
+fn captures_injected_fallback_error(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let subject = input["subject"].as_str().expect("subject input");
+    let compiled = compile_pattern(pattern).expect("fallback capture pattern compiles");
+    assert_eq!(compiled.engine(), PatternEngine::Fancy);
+    let injected =
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded);
+    match compiled.captures_at_with_injected_fallback_error(subject, start_offset(input), injected)
+    {
+        Err(PatternRuntimeError::BacktrackLimitExceeded) => json!({"err": "backtrack_limit"}),
+        other => json!({"unexpected": format!("{other:?}")}),
+    }
+}
+
+fn captures_iterate(input: &Value) -> Value {
+    let pattern = input["pattern"].as_str().expect("pattern input");
+    let subject = input["subject"].as_str().expect("subject input");
+    let compiled = compile_pattern(pattern).expect("capture iteration pattern compiles");
+    let mut from = 0;
+    let mut spans = Vec::new();
+    while let Some(captures) = compiled
+        .captures_at(subject, from)
+        .expect("capture iteration succeeds")
+    {
+        let span = captures.span(0).expect("match has group 0");
+        spans.push([span.start, span.end]);
+        from = span.end;
+        if span.is_empty() {
+            let Some(next) = subject[from..].chars().next() else {
+                break;
+            };
+            from += next.len_utf8();
+        }
+    }
+    let Some(replacement) = input["replacement"].as_str() else {
+        return json!({"spans": spans});
+    };
+    let mut substitution = String::new();
+    let mut last = 0;
+    for &[start, end] in &spans {
+        substitution.push_str(&subject[last..start]);
+        substitution.push_str(replacement);
+        last = end;
+    }
+    substitution.push_str(&subject[last..]);
+    json!({"spans": spans, "substitution": substitution})
 }
 
 fn fixture_rows() -> Vec<Value> {
