@@ -43,11 +43,14 @@ def _without_head(case: Any) -> Any:
 
     A case committed before head tags existed has no ``tags`` key, while the recorder now writes
     one ahead of ``ledger_key``, so a key holding only the head tag is dropped rather than
-    compared by its position.
+    compared by its position. A case with no head tag, an explicit ``tags: []`` included, is
+    returned unchanged.
     """
     if not isinstance(case, dict) or not isinstance(case.get("tags"), list):
         return case
     tags = [tag for tag in case["tags"] if not (isinstance(tag, str) and HEAD_TAG.fullmatch(tag))]
+    if len(tags) == len(case["tags"]):
+        return case
     return {
         key: tags if key == "tags" else value
         for key, value in case.items()

@@ -430,6 +430,27 @@ def test_compare_drops_a_head_only_tags_key_wherever_it_sits(
     assert report.differences == expected
 
 
+@pytest.mark.parametrize(("empty_side", "pointer"), [("committed", "/tags"), ("scratch", "/name")])
+def test_compare_keeps_an_explicit_empty_tags_key_that_held_no_head_tag(
+    tmp_path: Path, empty_side: str, pointer: str
+) -> None:
+    """Only a removed head tag drops the ``tags`` key; an explicit ``tags: []`` still differs.
+
+    The pointer names the committed case's key where the two key orders part.
+    """
+    untagged = {key: value for key, value in _recorded(FIRST, HEAD_ONE).items() if key != "tags"}
+    first, *rest = untagged.items()
+    empty_tags = dict([first, ("tags", []), *rest])
+    committed_case, scratch_case = (
+        (empty_tags, untagged) if empty_side == "committed" else (untagged, empty_tags)
+    )
+    committed, scratch = _recording_dirs(tmp_path, [committed_case], [scratch_case])
+    report = pilot_compare.compare(committed, scratch, cases=[FIRST])
+    assert report.differences == (
+        pilot_compare.Difference(FIRST, f"first difference at {pointer}"),
+    )
+
+
 def test_compare_names_the_first_differing_pointer(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
