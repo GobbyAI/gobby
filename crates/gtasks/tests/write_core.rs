@@ -11,6 +11,7 @@ use gobby_core::project_metadata;
 use gobby_core::route_family::RouteFamily;
 use gobby_core::write_fence::WriteFence;
 use gobby_tasks::family::TasksFamily;
+use gobby_tasks::write::create::{NewTask, create_task};
 use gobby_tasks::write::crud::{DeleteMode, Deleted, TaskPatch, Updated, delete_task, update_task};
 use gobby_tasks::write::dependencies::{DependencyType, add_dependency, remove_dependency};
 use gobby_tasks::write::{ProtectionRefusal, WriteError, protection_refusal};
@@ -880,6 +881,145 @@ fn seam_revoked_fence_refuses_before_any_write() -> Result<()> {
                 Err(WriteError::Transaction(TransactionError::Stale(_)))
             ),
             "revoked write must return a stale fence: {result:?}"
+        );
+        assert_eq!(snapshot_tasks(&client).await?, before);
+        Ok(())
+    })
+}
+
+fn new_task(title: &str) -> NewTask {
+    NewTask {
+        project_id: PROJECT.into(),
+        title: title.into(),
+        description: None,
+        parent_task_id: None,
+        priority: 2,
+        task_type: "task".into(),
+        labels: None,
+        category: None,
+        validation_criteria: None,
+        implementation_domain: None,
+    }
+}
+
+#[test]
+fn seam_create_allocates_unique_sequences_and_persists_paths() -> Result<()> {
+    with_write_database(async |client, pool| {
+        let first = NewTask {
+            labels: Some(vec![]),
+            ..new_task("first")
+        };
+        let second = new_task("second");
+        let (first_id, second_id) =
+            tokio::join!(create_task(&pool, &first), create_task(&pool, &second));
+        let first_id = first_id?;
+        let second_id = second_id?;
+        let roots = client
+            .query(
+                "SELECT id::text, seq_num, path_cache, labels IS NULL FROM tasks
+                 WHERE id IN ($1::text::uuid, $2::text::uuid) ORDER BY seq_num",
+                &[&first_id, &second_id],
+            )
+            .await?;
+        let sequences: Vec<i32> = roots.iter().map(|row| row.get(1)).collect();
+        assert_eq!(sequences, [6, 7]);
+        for row in &roots {
+            assert_eq!(row.get::<_, String>(2), row.get::<_, i32>(1).to_string());
+            assert!(row.get::<_, bool>(3), "empty labels must be SQL NULL");
+        }
+        let parent = roots
+            .iter()
+            .find(|row| row.get::<_, &str>(0) == first_id)
+            .expect("first create persisted");
+        let child_id = create_task(
+            &pool,
+            &NewTask {
+                parent_task_id: Some(first_id.clone()),
+                ..new_task("child")
+            },
+        )
+        .await?;
+        let child = client
+            .query_one(
+                "SELECT seq_num, path_cache, parent_task_id::text FROM tasks WHERE id = $1::text::uuid",
+                &[&child_id],
+            )
+            .await?;
+        assert_eq!(child.get::<_, i32>(0), 8);
+        assert_eq!(
+            child.get::<_, String>(1),
+            format!("{}.8", parent.get::<_, &str>(2))
+        );
+        assert_eq!(child.get::<_, String>(2), first_id);
+        Ok(())
+    })
+}
+
+#[test]
+fn seam_create_refuses_closed_parent_by_sequence_reference() -> Result<()> {
+    with_write_database(async |client, pool| {
+        seed_branch(&client, true).await?;
+        let before = snapshot_tasks(&client).await?;
+        let child = NewTask {
+            parent_task_id: Some(CHILD.into()),
+            ..new_task("blocked child")
+        };
+        let result = create_task(&pool, &child).await;
+        assert!(
+            matches!(&result, Err(WriteError::ParentClosed { parent_task_id, parent_ref })
+                if parent_task_id == CHILD && parent_ref == "#2"),
+            "closed parent must be identified by #2: {result:?}"
+        );
+        assert_eq!(snapshot_tasks(&client).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn seam_create_refuses_invalid_fields_and_out_of_range_priority() -> Result<()> {
+    with_write_database(async |client, pool| {
+        let before = snapshot_tasks(&client).await?;
+        for (task, expected) in [
+            (
+                NewTask {
+                    category: Some("unknown".into()),
+                    ..new_task("bad category")
+                },
+                "Invalid category 'unknown'. Expected one of: code, config, docs, manual, planning, refactor, research, test.",
+            ),
+            (
+                NewTask {
+                    task_type: "unknown".into(),
+                    ..new_task("bad type")
+                },
+                "Invalid task_type 'unknown'. Expected one of: task, bug, feature, epic, chore, refactor, simple_fix, research_spike, architecture_doc, prd_doc.",
+            ),
+            (
+                NewTask {
+                    implementation_domain: Some("unknown".into()),
+                    ..new_task("bad domain")
+                },
+                "Invalid implementation_domain 'unknown'. Expected one of: backend, frontend, fullstack.",
+            ),
+        ] {
+            let result = create_task(&pool, &task).await;
+            assert!(
+                matches!(&result, Err(WriteError::Invalid(message)) if message == expected),
+                "expected {expected:?}: {result:?}"
+            );
+        }
+        let result = create_task(
+            &pool,
+            &NewTask {
+                priority: i64::from(i32::MAX) + 1,
+                ..new_task("bad priority")
+            },
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(WriteError::Transaction(TransactionError::Server(error)))
+                if error.code() == Some(&tokio_postgres::error::SqlState::NUMERIC_VALUE_OUT_OF_RANGE)),
+            "the priority column must reject overflow: {result:?}"
         );
         assert_eq!(snapshot_tasks(&client).await?, before);
         Ok(())

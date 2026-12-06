@@ -22,7 +22,9 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
-use gobby_tasks::mcp::{CompactRow, Fragment, Slot, compact_page, compose, read_fragments};
+use gobby_tasks::mcp::{
+    CompactRow, Fragment, Slot, compact_page, compose, read_fragments, write_fragments,
+};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -147,6 +149,10 @@ fn structured(json: &str) -> Value {
 /// The recorded descriptor of one tool: name, description and inputSchema.
 fn recorded_schema(tool: &str) -> Value {
     let json = match tool {
+        "create_task" => contract!("tasks_mcp_schema_create_task"),
+        "delete_task" => contract!("tasks_mcp_schema_delete_task"),
+        "add_dependency" => contract!("tasks_mcp_schema_add_dependency"),
+        "remove_dependency" => contract!("tasks_mcp_schema_remove_dependency"),
         "get_task" => contract!("tasks_mcp_schema_get_task"),
         "list_tasks" => contract!("tasks_mcp_schema_list_tasks"),
         "get_session_tasks" => contract!("tasks_mcp_schema_get_session_tasks"),
@@ -532,6 +538,124 @@ fn tasks_mcp_read_descriptors_and_projection_match() -> Result<()> {
             .await?;
         let context = replay(&client, &hub).await?;
         call(&registry(read_fragments(pool(&url)?))?, &hub, context).await
+    })
+}
+
+#[test]
+fn tasks_mcp_write_descriptors_match_python_listing() -> Result<()> {
+    let pool = pool("postgresql://test@127.0.0.1:1/test")?;
+    let mut fragments = write_fragments(Arc::clone(&pool));
+    fragments.extend(read_fragments(pool));
+    let registry = registry(fragments)?;
+    let writes = [
+        "create_task",
+        "delete_task",
+        "add_dependency",
+        "remove_dependency",
+    ];
+    let listing = recorded_listing(TASKS);
+    let reads = OWNED
+        .iter()
+        .find_map(|(server, names)| (*server == TASKS).then_some(*names))
+        .expect("task read tools");
+    let expected: Vec<&str> = listing
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .filter(|name| writes.contains(name) || reads.contains(name))
+        .collect();
+    assert_eq!(names(&registry, TASKS), expected);
+    for name in writes {
+        let registered = registry.tool(TASKS, name).expect("write tool in listing");
+        let schema = recorded_schema(name);
+        let listed = listing
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .expect("write tool in recording");
+        assert_eq!(registered.description(), schema["description"], "{name}");
+        assert_eq!(registered.input_schema(), &schema["inputSchema"], "{name}");
+        assert_eq!(
+            registered.brief().map(Value::from),
+            Some(listed["brief"].clone()),
+            "{name}"
+        );
+        assert!(!registered.read_only(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tasks_mcp_dependency_writes_preserve_refusals_and_repeat_remove() -> Result<()> {
+    with_database_url(async |url, client| {
+        let project = "d3000000-0000-4000-8000-000000000001";
+        let task = "d3000000-0000-4000-8000-000000000002";
+        let blocker = "d3000000-0000-4000-8000-000000000003";
+        let missing = "d3000000-0000-4000-8000-000000000004";
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'edge-write')",
+                &[&project],
+            )
+            .await?;
+        for (id, seq) in [(task, 1), (blocker, 2)] {
+            client
+                .execute(
+                    "INSERT INTO tasks (id, project_id, title, seq_num) VALUES
+                     ($1::text::uuid, $2::text::uuid, 'task fixture', $3)",
+                    &[&id, &project, &seq],
+                )
+                .await?;
+        }
+        let registry = registry(write_fragments(pool(&url)?))?;
+        let call = |tool: &'static str, task, blocker| {
+            registry.call(
+                TASKS,
+                tool,
+                ToolContext::default(),
+                json!({"task_id": task, "depends_on": blocker}),
+            )
+        };
+        for (left, right, message) in [
+            (
+                missing,
+                blocker,
+                format!("Invalid task_id: Task {missing} not found"),
+            ),
+            (
+                task,
+                missing,
+                format!("Invalid depends_on: Task {missing} not found"),
+            ),
+            (task, task, "Task cannot depend on itself".into()),
+        ] {
+            assert_eq!(
+                call("add_dependency", left, right).await?,
+                json!({"error": message})
+            );
+        }
+        assert_eq!(
+            call("add_dependency", task, blocker).await?,
+            json!({"added": true, "task_id": task, "depends_on": blocker, "dep_type": "blocks"})
+        );
+        let error = call("add_dependency", blocker, task)
+            .await
+            .expect_err("opposite edge must raise");
+        let message = format!("Adding dependency {blocker} blocks {task} would create a cycle");
+        assert!(error.to_string().contains(&message), "{error}");
+        let count = async || -> Result<i64> {
+            Ok(client
+                .query_one("SELECT count(*) FROM task_dependencies", &[])
+                .await?
+                .get(0))
+        };
+        assert_eq!(count().await?, 1);
+        for _ in 0..2 {
+            assert_eq!(
+                call("remove_dependency", task, blocker).await?,
+                json!({"removed": true, "task_id": task, "depends_on": blocker})
+            );
+            assert_eq!(count().await?, 0);
+        }
+        Ok(())
     })
 }
 
