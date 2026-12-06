@@ -52,6 +52,9 @@ use tokio::time::Instant;
 use super::super::admission_runtime_public::{home, recording_backend, signing_key};
 use super::{NONCE_PATH, activate};
 
+#[path = "spenders/issuer.rs"]
+mod issuer;
+
 const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
 
 /// What the spender family saw: the caller's class, the proved operation and the body it read.

@@ -227,8 +227,13 @@ async fn facts(
     Option<VerifiedCredentialIssuer>,
     Extensions,
 ) {
+    // Admission's record proves a non-signed caller by the credential it verified; this
+    // stands in for it, since these observations never run admission.
+    let proof = extensions
+        .get::<VerifiedCredential>()
+        .map(|_| CallerProof::CREDENTIAL);
     let mut request = spoofed_wire(extensions);
-    attach_facts(table, pool, &mut request).await;
+    attach_facts(table, pool, &mut request, proof).await;
     let (parts, _forged_body) = request.into_parts();
     let peer = verified_socket_peer(&parts).await;
     let issuer = verified_credential_issuer(&parts).cloned();
@@ -486,27 +491,46 @@ async fn issuer_comes_only_from_the_verified_credential() {
         ("daemon-owned", daemon_owned),
         ("renewal", Caller::AgentRenewal(claims("session"))),
     ] {
-        assert_eq!(issuer(&caller, true, Some("owner".into())), None, "{label}");
+        for proof in [CallerProof::CREDENTIAL, CallerProof::SIGNED_CAPABILITY] {
+            assert_eq!(
+                issuer(&caller, Some(proof), Some("owner".into())),
+                None,
+                "{label}: {proof:?}"
+            );
+        }
     }
 
-    // A missing owner row and a failed owner lookup both leave a bearer with no issuer.
+    // A missing owner row and a failed owner lookup both leave an agent with no issuer,
+    // proved by a bearer or by a signed capability; no header stands in for the owner.
     for kind in ["session", "agent"] {
-        assert_eq!(
-            issuer(&Caller::Agent(claims(kind)), true, None),
-            None,
-            "{kind}: no owner"
-        );
+        for proof in [CallerProof::CREDENTIAL, CallerProof::SIGNED_CAPABILITY] {
+            assert_eq!(
+                issuer(&Caller::Agent(claims(kind)), Some(proof), None),
+                None,
+                "{kind}: no owner, {proof:?}"
+            );
+        }
     }
-    // An unverified credential has no issuer, whatever its caller.
+    // A caller with no proof has no issuer, whatever its caller.
     assert_eq!(
-        issuer(&api_key_caller(), false, None),
+        issuer(&api_key_caller(), None, None),
         None,
         "unverified key"
+    );
+    // A signed capability proves only an agent.
+    assert_eq!(
+        issuer(
+            &api_key_caller(),
+            Some(CallerProof::SIGNED_CAPABILITY),
+            None
+        ),
+        None,
+        "a key under a signed proof"
     );
     assert_eq!(
         issuer(
             &Caller::Agent(claims("session")),
-            false,
+            None,
             Some("owner".into())
         ),
         None,
@@ -562,7 +586,7 @@ async fn issuer_comes_only_from_the_verified_credential() {
         "a key needs no owner lookup"
     );
     assert_eq!(
-        issuer(&api_key_caller(), true, None),
+        issuer(&api_key_caller(), Some(CallerProof::CREDENTIAL), None),
         Some(VerifiedCredentialIssuer::MachineOwner {
             user_id: "key-user".into()
         }),
@@ -575,13 +599,17 @@ async fn issuer_comes_only_from_the_verified_credential() {
             Some(MACHINE),
             "{kind}: owner looked up"
         );
-        assert_eq!(
-            issuer(&caller, true, Some("owner".into())),
-            Some(VerifiedCredentialIssuer::MintingSession {
-                session_id: "minted-session".into()
-            }),
-            "{kind} token"
-        );
+        // The positive control of the no-owner arm, and the same issuer for the same
+        // claims whichever proof admitted them.
+        for proof in [CallerProof::CREDENTIAL, CallerProof::SIGNED_CAPABILITY] {
+            assert_eq!(
+                issuer(&caller, Some(proof), Some("owner".into())),
+                Some(VerifiedCredentialIssuer::MintingSession {
+                    session_id: "minted-session".into()
+                }),
+                "{kind} token, {proof:?}"
+            );
+        }
     }
 
     // Through the door: a spoofed issuer already on the request is replaced by the

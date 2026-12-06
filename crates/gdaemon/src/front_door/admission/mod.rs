@@ -144,7 +144,7 @@ pub async fn attach(state: &FrontDoorState, request: &mut Request<Body>) -> Opti
         let Some(body) = signed_body::read_bounded(request.body_mut(), MAX_MANAGED_BODY).await
         else {
             let refusal = Refusal::new(StatusCode::UNAUTHORIZED, Some("signed_request_rejected"));
-            return record(state, request, Admission::Rejected(refusal), None).await;
+            return record(state, request, Admission::Rejected(refusal), None, true).await;
         };
         Some(body)
     } else {
@@ -168,7 +168,7 @@ pub async fn attach(state: &FrontDoorState, request: &mut Request<Body>) -> Opti
         .then_some(SignedOperation(PROTECTED_RUNS_OPERATION));
         (admission, operation)
     };
-    record(state, request, admission, operation).await
+    record(state, request, admission, operation, signed_body.is_some()).await
 }
 
 /// Whether admission proves the request as a signed protected-runs read: the branch of
@@ -181,22 +181,57 @@ fn signed_proof_due(request: &Request<Body>) -> bool {
         && is_signed_protected_runs(request.method(), &path, request.headers())
 }
 
+/// What proved an admitted caller, from which the issuer fact is derived. Only [`record`]
+/// builds one, from the path that admitted the request, so the fact producer never takes a
+/// credential read back from the request's extensions as proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallerProof {
+    /// The credential the request presented, which admission verified.
+    Credential(Sealed),
+    /// A signed capability proved over the request: its MAC, its nonce spent once, then its
+    /// run's liveness. Its claims name the caller, and no `Authorization` header is read, as
+    /// in Python's `admit_signed_request` (src/gobby/servers/auth_service.py:501-545).
+    SignedCapability(Sealed),
+}
+
+/// Seals [`CallerProof`]: its field is private to this module, so nothing else builds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sealed(());
+
+/// The two proofs, for unit tests of the fact producer, which never run admission.
+#[cfg(test)]
+impl CallerProof {
+    pub(crate) const CREDENTIAL: Self = Self::Credential(Sealed(()));
+    pub(crate) const SIGNED_CAPABILITY: Self = Self::SignedCapability(Sealed(()));
+}
+
 /// Attaches `admission`, its signed operation and the credential it verified to the
 /// request's extensions, clearing any it does not carry, then the peer and issuer facts,
-/// and returns its refusal.
+/// and returns its refusal. `signed_proof` says the admission came from the signed-body
+/// branch, the only one that calls [`prove_signed`].
 async fn record(
     state: &FrontDoorState,
     request: &mut Request<Body>,
     admission: Admission,
     operation: Option<SignedOperation>,
+    signed_proof: bool,
 ) -> Option<Refusal> {
-    let (refusal, credential) = match &admission {
-        Admission::Rejected(refusal) => (Some(refusal.clone()), None),
-        Admission::Admitted(caller) => (
-            None,
-            VerifiedCredential::of(caller, request.headers(), request.extensions()),
-        ),
-        Admission::Unauthenticated => (None, None),
+    let (refusal, credential, proof) = match &admission {
+        Admission::Rejected(refusal) => (Some(refusal.clone()), None, None),
+        Admission::Admitted(caller) => {
+            let credential =
+                VerifiedCredential::of(caller, request.headers(), request.extensions());
+            let proof = if signed_proof {
+                matches!(caller, Caller::Agent(_))
+                    .then_some(CallerProof::SignedCapability(Sealed(())))
+            } else {
+                credential
+                    .as_ref()
+                    .map(|_| CallerProof::Credential(Sealed(())))
+            };
+            (None, credential, proof)
+        }
+        Admission::Unauthenticated => (None, None, None),
     };
     let extensions = request.extensions_mut();
     extensions.insert(admission);
@@ -212,6 +247,7 @@ async fn record(
         Arc::new(super::peer_identity::SystemTable),
         state.context.serve_pool(),
         request,
+        proof,
     )
     .await;
     refusal

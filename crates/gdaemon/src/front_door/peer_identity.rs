@@ -18,8 +18,8 @@ use gobby_core::process_identity::{
     ProcessInfo, is_codex_shared_host, process_info, stable_cli_pid_with,
 };
 
+use super::admission::CallerProof;
 use super::browser_testing::{LocalAddress, ObservedPeer};
-use super::internal_call::VerifiedCredential;
 use crate::mcp::authority::machine_owner;
 
 // One reader per platform; the Windows file also serves any platform without one.
@@ -231,20 +231,22 @@ pub(crate) fn owner_machine(caller: &Caller) -> Option<&str> {
     }
 }
 
-/// The issuer of a verified credential. `owner` is the machine owner looked up for
-/// [`owner_machine`]; a missing owner and a failed lookup are both `None`, which leaves a
-/// bearer with no issuer (`servers/auth_service.py:447-455`).
+/// The issuer of a caller admission proved, or `None` without a proof. `owner` is the
+/// machine owner looked up for [`owner_machine`]; a missing owner and a failed lookup are
+/// both `None`, which leaves an agent with no issuer (`servers/auth_service.py:447-455`).
+/// A bearer and a signed capability give the same claims the same issuer, the session
+/// they were minted for (`servers/auth_service.py:538-545`).
 pub(crate) fn issuer(
     caller: &Caller,
-    verified: bool,
+    proof: Option<CallerProof>,
     owner: Option<String>,
 ) -> Option<VerifiedCredentialIssuer> {
-    if !verified {
-        return None;
-    }
+    let proof = proof?;
     match caller {
-        Caller::ApiKey { user_id, .. } => Some(VerifiedCredentialIssuer::MachineOwner {
-            user_id: user_id.clone(),
+        Caller::ApiKey { user_id, .. } => matches!(proof, CallerProof::Credential(_)).then(|| {
+            VerifiedCredentialIssuer::MachineOwner {
+                user_id: user_id.clone(),
+            }
         }),
         Caller::Agent(claims) => owner.map(|_| VerifiedCredentialIssuer::MintingSession {
             session_id: claims.session_id.clone(),
@@ -261,14 +263,16 @@ pub(crate) fn issuer(
     }
 }
 
-/// Replace both facts on `request` after its admission, which its extensions hold with
-/// its verified credential: the OS is read through `table` and machine owners through
-/// `pool`. The whole request is in hand, and only the admission, the credential and the
-/// accepted socket's endpoints the door observed are read; no header or body is.
+/// Replace both facts on `request` after its admission, which its extensions hold, with
+/// `proof`, what admission says proved the caller: the OS is read through `table` and
+/// machine owners through `pool`. The whole request is in hand, and only the admission and
+/// the accepted socket's endpoints the door observed are read; no header, body or
+/// credential extension is.
 pub(crate) async fn attach_facts<B>(
     table: Arc<dyn ProcessTable>,
     pool: Option<Arc<Pool>>,
     request: &mut Request<B>,
+    proof: Option<CallerProof>,
 ) {
     let extensions = request.extensions_mut();
     extensions.remove::<VerifiedCredentialIssuer>();
@@ -276,12 +280,11 @@ pub(crate) async fn attach_facts<B>(
     let Some(Admission::Admitted(caller)) = extensions.get::<Admission>().cloned() else {
         return;
     };
-    let verified = extensions.get::<VerifiedCredential>().is_some();
-    let owner = match (owner_machine(&caller).filter(|_| verified), pool) {
+    let owner = match (owner_machine(&caller).filter(|_| proof.is_some()), pool) {
         (Some(machine), Some(pool)) => machine_owner(&pool, machine).await,
         _ => None,
     };
-    if let Some(issuer) = issuer(&caller, verified, owner) {
+    if let Some(issuer) = issuer(&caller, proof, owner) {
         extensions.insert(issuer);
     }
     let tuple = match (
