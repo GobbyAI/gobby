@@ -69,6 +69,52 @@ impl IntentMarker {
         Ok(())
     }
 
+    /// What `before_spawn` read, for the clear once this spawn's listener is bound.
+    pub(crate) fn at_spawn(&self, slot: Arc<MarkerSlot>) -> SpawnMarker {
+        SpawnMarker {
+            path: self.path.clone(),
+            bytes: self.before_spawn.clone(),
+            slot,
+        }
+    }
+}
+
+/// The active marker as one spawn found it.
+pub(crate) struct SpawnMarker {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+    slot: Arc<MarkerSlot>,
+}
+
+impl SpawnMarker {
+    /// Removes the active marker once the spawn's listener is bound, as Python's own listen
+    /// does, but only while it still holds the bytes it had before the spawn: a marker written
+    /// since belongs to its writer. The source record stays. The check and the removal run under
+    /// the slot's lock, so gdaemon's own writer cannot rename a marker in between; a CLI writes
+    /// outside that lock. A failed removal is logged, and the start goes on. Blocking.
+    pub(crate) fn clear_at_bind(&self) {
+        let Some(bytes) = &self.bytes else {
+            return;
+        };
+        let _state = self.slot.lock();
+        let removed = match std::fs::read(&self.path) {
+            Ok(current) if current == *bytes => std::fs::remove_file(&self.path),
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        match removed {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                target: "gobby.lifecycle",
+                "failed to clear the shutdown marker {}: {error}",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+impl IntentMarker {
     /// The fresh, unapplied intent a live backend has announced. Observing it does not consume it.
     pub async fn pending(&self, now: f64) -> io::Result<Option<Intent>> {
         Ok(self.fresh(now).await?.map(|marker| marker.intent))

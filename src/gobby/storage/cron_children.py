@@ -153,7 +153,9 @@ def _active_pipeline_children(db: HubDatabase, job_id: str) -> list[CronRunChild
         f"""
         SELECT DISTINCT pe.id, pe.status
           FROM cron_runs cr
+          JOIN cron_jobs cj ON cj.id = cr.cron_job_id
           JOIN pipeline_executions pe ON pe.id = cr.pipeline_execution_id
+                                     AND pe.project_id = cj.project_id
          WHERE cr.cron_job_id = %s
            AND cr.status = 'dispatched'
            AND pe.status IN ({placeholders})
@@ -176,12 +178,27 @@ def _active_agent_children(db: HubDatabase, job_id: str) -> list[CronRunChild]:
     placeholders = ", ".join("%s" for _ in ACTIVE_AGENT_RUN_STATUSES)
     rows = db.fetchall(
         f"""
-        SELECT DISTINCT ar.id, ar.status
-          FROM cron_runs cr
-          JOIN agent_runs ar ON ar.id = cr.agent_run_id
-         WHERE cr.cron_job_id = %s
-           AND cr.status = 'dispatched'
-           AND ar.status IN ({placeholders})
+        WITH job_runs AS (
+            SELECT cr.*, cj.project_id
+              FROM cron_runs cr JOIN cron_jobs cj ON cj.id = cr.cron_job_id
+             WHERE cr.cron_job_id = %s
+        ), children AS (
+            SELECT ar.id, ar.status FROM job_runs cr
+              JOIN agent_runs ar ON ar.id = cr.agent_run_id
+              JOIN sessions parent ON parent.id = ar.parent_session_id
+                                  AND parent.project_id = cr.project_id
+             WHERE cr.status = 'dispatched'
+            UNION
+            SELECT ar.id, ar.status FROM job_runs cr
+              JOIN sessions parent ON parent.project_id = cr.project_id
+                                  AND parent.machine_id = cr.machine_id AND parent.source = 'cron'
+                                  AND parent.external_id = 'cron-' || cr.cron_job_id::text || '-'
+                                                           || cr.id::text || '-agent-spawn'
+              JOIN agent_runs ar ON ar.parent_session_id = parent.id
+             WHERE cr.status = 'failed' AND cr.agent_run_id IS NULL
+               AND starts_with(cr.error, 'cron_spawn_identity_held:')
+        )
+        SELECT id, status FROM children WHERE status IN ({placeholders})
         """,  # nosec B608
         (job_id, *ACTIVE_AGENT_RUN_STATUSES),
     )
@@ -209,6 +226,8 @@ def _reconcile_linked_pipeline_runs(db: HubDatabase, machine_id: str) -> int:
          WHERE cr.cron_job_id = cj.id
            AND cj.action_type = 'pipeline'
            AND pe.id = cr.pipeline_execution_id
+           AND pe.project_id = cj.project_id
+           AND cr.agent_run_id IS NULL
            AND pe.status IN ({placeholders})
            AND cr.status IN ('pending', 'running')
            AND cr.machine_id = %s
@@ -226,10 +245,13 @@ def _reconcile_linked_agent_runs(db: HubDatabase, machine_id: str) -> int:
            SET status = 'dispatched',
                completed_at = COALESCE(cr.completed_at, NOW()),
                error = NULL
-          FROM cron_jobs cj, agent_runs ar
+          FROM cron_jobs cj, agent_runs ar, sessions parent
          WHERE cr.cron_job_id = cj.id
            AND cj.action_type = 'agent_spawn'
            AND ar.id = cr.agent_run_id
+           AND parent.id = ar.parent_session_id
+           AND parent.project_id = cj.project_id
+           AND cr.pipeline_execution_id IS NULL
            AND ar.status IN ({placeholders})
            AND cr.status IN ('pending', 'running')
            AND cr.machine_id = %s

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -53,6 +53,9 @@ use tokio::net::TcpListener;
 
 use super::class_b::{Liveness, NOW, USER, claims, forged};
 use super::headers;
+
+#[path = "../rules_registration.rs"]
+mod rules_registration;
 
 /// A route-table family answering `native` on one item route, counting its runs.
 struct TableFamily {
@@ -285,7 +288,15 @@ impl Forwarded {
     }
 }
 
-type Seen = Arc<Mutex<Vec<Forwarded>>>;
+#[derive(Debug, PartialEq, Eq)]
+struct Relayed {
+    forwarded: Forwarded,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+}
+
+type Seen = Arc<Mutex<Vec<Relayed>>>;
 
 /// A backend that answers every request with the body `backend` and records it.
 async fn recording_backend() -> (SocketAddr, Seen) {
@@ -300,6 +311,7 @@ async fn recording_backend() -> (SocketAddr, Seen) {
             let record = Arc::clone(&record);
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<Incoming>| {
+                    let record = Arc::clone(&record);
                     let header = |name: &str| {
                         request
                             .headers()
@@ -315,8 +327,15 @@ async fn recording_backend() -> (SocketAddr, Seen) {
                             .filter(|name| request.headers().contains_key(*name))
                             .collect(),
                     };
-                    record.lock().expect("backend record").push(forwarded);
-                    async {
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = body.collect().await.expect("relayed body").to_bytes();
+                        record.lock().expect("backend record").push(Relayed {
+                            forwarded,
+                            method: parts.method,
+                            uri: parts.uri,
+                            body,
+                        });
                         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
                             b"backend",
                         ))))
@@ -332,7 +351,11 @@ async fn recording_backend() -> (SocketAddr, Seen) {
 }
 
 fn forwarded(seen: &Seen) -> Vec<Forwarded> {
-    seen.lock().expect("backend record").clone()
+    seen.lock()
+        .expect("backend record")
+        .iter()
+        .map(|record| record.forwarded.clone())
+        .collect()
 }
 
 /// Accepts any well-formed key and names one fixed identity.

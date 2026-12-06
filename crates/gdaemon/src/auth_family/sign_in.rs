@@ -382,7 +382,20 @@ impl<C: MonotonicClock> SignIn<C> {
         };
         match agent::classify(&token, &self.gobby_home, unix_now(), &authority, &request).await {
             Admission::Admitted(Caller::Agent(claims)) => Some(claims),
-            _ => None,
+            // Python verifies an unexpired token only, and a renewal or grant is never
+            // classified on this path; neither is an agent the mint can name.
+            Admission::Admitted(
+                Caller::AgentRenewal(_)
+                | Caller::RuntimeGrant(_)
+                | Caller::ApiKey { .. }
+                | Caller::BreakGlass
+                | Caller::Browser { .. }
+                | Caller::BrowserConfined(_)
+                | Caller::Internal { .. }
+                | Caller::DaemonOwned { .. },
+            )
+            | Admission::Unauthenticated
+            | Admission::Rejected(_) => None,
         }
     }
 
