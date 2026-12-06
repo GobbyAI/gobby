@@ -49,7 +49,10 @@ pub async fn serve(
         Ok(target) => target,
         Err(refused) => return refused.into_response(),
     };
-    let lookup = || async { Ok::<_, Infallible>(Some(find(&pool, id).await)) };
+    let lookup = || async {
+        let (found, project) = find(&pool, id).await;
+        Ok::<_, Infallible>(Some((found, Some(project))))
+    };
     let found = match scoped_get(&parts, lookup).await {
         Ok(found) => found.into_inner(),
         Err(refusal) => return refusal.into_response(),

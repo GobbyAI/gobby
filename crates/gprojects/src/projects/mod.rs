@@ -147,7 +147,7 @@ async fn inventory(
         .await
         .map_err(|error| database(error).into_response())?;
     let rows = rows.into_iter().map(|row| {
-        let project = row.id.clone();
+        let project = Some(row.id.clone());
         (row, project)
     });
     let rows = scoped_list(parts, |_| ready(Ok::<_, Infallible>(rows.collect())))
@@ -179,7 +179,7 @@ async fn one(
         None => None,
     };
     let found = row.map(|row| {
-        let project = row.id.clone();
+        let project = Some(row.id.clone());
         (row, project)
     });
     match scoped_get(parts, || ready(Ok::<_, Infallible>(found))).await {
