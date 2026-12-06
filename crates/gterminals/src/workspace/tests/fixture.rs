@@ -95,6 +95,23 @@ impl Fixture {
         .await?
     }
 
+    /// Runs `sql` as the schema owner on its own connection, outside the runtime pool.
+    pub(super) async fn seed(&self, sql: &str) -> anyhow::Result<()> {
+        let (url, name, sql) = (
+            self.schema.url.clone(),
+            self.schema.name.clone(),
+            sql.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut connection = gobby_core::postgres::connect_readwrite(&url)?;
+            connection.batch_execute(&format!(
+                "SET statement_timeout = 5000; SET search_path TO {name}; {sql}"
+            ))?;
+            Ok(())
+        })
+        .await?
+    }
+
     pub(super) async fn snapshot(&self) -> anyhow::Result<Value> {
         let client = self.pool.get().await?;
         let row = client

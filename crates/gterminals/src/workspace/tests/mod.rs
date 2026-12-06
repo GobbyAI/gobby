@@ -1,4 +1,5 @@
 mod fixture;
+mod lifecycle;
 
 use anyhow::Context;
 use gobby_core::postgres_pool::Pool;

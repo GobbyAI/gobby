@@ -23,3 +23,4 @@ pub mod state;
 #[cfg(unix)]
 mod state_services;
 pub mod websocket;
+mod workspace_effects;
