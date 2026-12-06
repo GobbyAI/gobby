@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gobby_core::hub_identity::lowest_free_ref;
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::layout::{Axis, Layout};
-use super::model::{Error, ExpectedPanes, LayoutChange, Pane, Tab, Target, Workspace};
+use super::model::{
+    Error, ExpectedPanes, LayoutChange, Node, Pane, Tab, Target, Workspace, python_repr,
+};
 
-const WORKSPACE_MISSING: Error = Error::NotFound("Workspace does not exist");
-const TAB_MISSING: Error = Error::NotFound("Tab does not exist");
-const PANE_MISSING: Error = Error::NotFound("Pane does not exist");
+// workspaces.py:208–211
+fn missing(kind: &str, reference: impl std::fmt::Display) -> Error {
+    Error::NotFound(format!("{kind} {reference} not found").into())
+}
 
 fn decode<T: DeserializeOwned>(encoded: String) -> Result<T, Error> {
     Ok(serde_json::from_str(&encoded)?)
@@ -26,19 +29,22 @@ pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result
         if let Ok(id) = text.parse::<Uuid>() {
             return resolve_id(tx, id).await;
         }
+        let quoted = python_repr(text);
         if !looks_like_ref(text) {
+            let node = local_node(tx, local).await?;
             let row = tx.query_opt(
                 "SELECT to_jsonb(w)::text FROM workspaces w WHERE machine_id = $1 AND name = $2",
                 &[&local, &text],
             )
             .await?;
-            return resolve_children(
-                tx,
-                decode(row.ok_or(WORKSPACE_MISSING)?.get(0))?,
-                None,
-                None,
-            )
-            .await;
+            // workspaces.py:398–400
+            let workspace = decode(row.ok_or_else(|| missing("Workspace", &quoted))?.get(0))?;
+            return Ok(Target {
+                workspace,
+                tab: None,
+                pane: None,
+                node,
+            });
         }
         let parts: Vec<_> = text.split(':').collect();
         if parts.len() > 4
@@ -46,36 +52,53 @@ pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result
                 .iter()
                 .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
         {
-            return Err(Error::InvalidRef("Malformed workspace reference"));
+            // workspaces.py:95–98
+            return Err(Error::InvalidRef(
+                format!("Malformed workspace ref {quoted}").into(),
+            ));
         }
-        let refs = parts
-            .iter()
-            .map(|part| part.parse::<i32>().map_err(|_| WORKSPACE_MISSING))
-            .collect::<Result<Vec<_>, _>>()?;
-        let (machine, workspace_ref) = if let [workspace_ref] = refs.as_slice() {
-            (local, *workspace_ref)
-        } else {
-            let machine = tx
+        let local_node = local_node(tx, local).await?;
+        let (node, refs) = if let [node_ref, refs @ ..] = parts.as_slice()
+            && !refs.is_empty()
+        {
+            let missing_node = || missing("Node", python_repr(node_ref));
+            // Native range guard: PostgreSQL refs are signed 32-bit, so a
+            // larger decimal ref cannot name a node (workspaces.py:370).
+            let node_ref = node_ref.parse::<i32>().map_err(|_| missing_node())?;
+            let row = tx
                 .query_opt(
-                    "SELECT m.id FROM machines m JOIN machines local
+                    "SELECT m.id, m.ref, m.hostname FROM machines m JOIN machines local
                      ON local.owner_user_id = m.owner_user_id
                      WHERE local.id = $1 AND m.ref = $2",
-                    &[&local, &refs[0]],
+                    &[&local, &node_ref],
                 )
                 .await?
-                .ok_or(Error::NotFound("Node does not exist"))?
-                .try_get(0)
-                .map_err(TransactionError::from)?;
-            (machine, refs[1])
+                .ok_or_else(missing_node)?;
+            (
+                Node {
+                    id: row.get(0),
+                    reference: row.get(1),
+                    hostname: row.get(2),
+                },
+                refs,
+            )
+        } else {
+            (local_node, parts.as_slice())
         };
+        // All stored refs are signed 32-bit. An out-of-range numeric component
+        // cannot match the corresponding row (workspaces.py:388–414).
+        let workspace_ref = refs[0]
+            .parse::<i32>()
+            .map_err(|_| missing("Workspace", &quoted))?;
         let row = tx
             .query_opt(
                 "SELECT to_jsonb(w)::text FROM workspaces w WHERE machine_id = $1 AND ref = $2",
-                &[&machine, &workspace_ref],
+                &[&node.id, &workspace_ref],
             )
             .await?;
-        let workspace = decode(row.ok_or(WORKSPACE_MISSING)?.get(0))?;
-        resolve_children(tx, workspace, refs.get(2).copied(), refs.get(3).copied()).await
+        // workspaces.py:398
+        let workspace = decode(row.ok_or_else(|| missing("Workspace", &quoted))?.get(0))?;
+        resolve_children(tx, workspace, node, &refs[1..], &quoted).await
     })
     .await
 }
@@ -83,32 +106,40 @@ pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result
 async fn resolve_children(
     tx: &Transaction<'_>,
     workspace: Workspace,
-    tab_ref: Option<i32>,
-    pane_ref: Option<i32>,
+    node: Node,
+    refs: &[&str],
+    quoted: &str,
 ) -> Result<Target, Error> {
-    let Some(tab_ref) = tab_ref else {
+    let Some(tab_ref) = refs.first() else {
         return Ok(Target {
             workspace,
             tab: None,
             pane: None,
+            node,
         });
     };
+    let tab_ref = tab_ref.parse::<i32>().map_err(|_| missing("Tab", quoted))?;
     let row = tx
         .query_opt(
             "SELECT to_jsonb(t)::text FROM workspace_tabs t WHERE workspace_id = $1 AND ref = $2",
             &[&workspace.id, &tab_ref],
         )
         .await?;
-    let tab: Tab = decode(row.ok_or(TAB_MISSING)?.get(0))?;
-    let pane = match pane_ref {
+    // workspaces.py:400–406
+    let tab: Tab = decode(row.ok_or_else(|| missing("Tab", quoted))?.get(0))?;
+    let pane = match refs.get(1) {
         Some(reference) => {
+            let reference = reference
+                .parse::<i32>()
+                .map_err(|_| missing("Pane", quoted))?;
             let row = tx
                 .query_opt(
                     "SELECT to_jsonb(p)::text FROM workspace_panes p WHERE tab_id = $1 AND ref = $2",
                     &[&tab.id, &reference],
                 )
                 .await?;
-            Some(decode(row.ok_or(PANE_MISSING)?.get(0))?)
+            // workspaces.py:408–414
+            Some(decode(row.ok_or_else(|| missing("Pane", quoted))?.get(0))?)
         }
         None => None,
     };
@@ -116,10 +147,31 @@ async fn resolve_children(
         workspace,
         tab: Some(tab),
         pane,
+        node,
     })
 }
 
+async fn find_node(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Node>, Error> {
+    Ok(tx
+        .query_opt("SELECT ref, hostname FROM machines WHERE id = $1", &[&id])
+        .await?
+        .map(|row| Node {
+            id,
+            reference: row.get(0),
+            hostname: row.get(1),
+        }))
+}
+
+async fn local_node(tx: &Transaction<'_>, id: Uuid) -> Result<Node, Error> {
+    // workspaces.py:353–356
+    find_node(tx, id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Local machine {id} is not registered").into()))
+}
+
 async fn resolve_id(tx: &Transaction<'_>, id: Uuid) -> Result<Target, Error> {
+    // workspaces.py:425–427
+    let missing_id = || Error::NotFound(format!("No workspace, tab, or pane has id {id}").into());
     let pane: Option<Pane> = tx
         .query_opt(
             "SELECT to_jsonb(p)::text FROM workspace_panes p WHERE id = $1",
@@ -138,7 +190,7 @@ async fn resolve_id(tx: &Transaction<'_>, id: Uuid) -> Result<Target, Error> {
         .map(|row| decode(row.get(0)))
         .transpose()?;
     if pane.is_some() && tab.is_none() {
-        return Err(TAB_MISSING);
+        return Err(missing_id());
     }
     let workspace_id = tab.as_ref().map_or(id, |tab| tab.workspace_id);
     let row = tx
@@ -147,11 +199,15 @@ async fn resolve_id(tx: &Transaction<'_>, id: Uuid) -> Result<Target, Error> {
             &[&workspace_id],
         )
         .await?;
-    let workspace = decode(row.ok_or(WORKSPACE_MISSING)?.get(0))?;
+    let workspace: Workspace = decode(row.ok_or_else(missing_id)?.get(0))?;
+    let node = find_node(tx, workspace.machine_id)
+        .await?
+        .ok_or_else(missing_id)?;
     Ok(Target {
         workspace,
         tab,
         pane,
+        node,
     })
 }
 
@@ -182,10 +238,16 @@ pub(crate) async fn create(
     machine: Uuid,
     name: Option<&str>,
 ) -> Result<(Workspace, bool), Error> {
-    let name = name.unwrap_or("default").trim();
+    let raw_name = name.unwrap_or("default");
+    let name = raw_name.trim();
     if name.is_empty() || looks_like_ref(name) || name.parse::<Uuid>().is_ok() {
+        // workspaces.py:108–112
         return Err(Error::InvalidOp(
-            "Workspace name is empty or reads as a reference",
+            format!(
+                "Workspace name {} is empty or reads as a ref or uuid",
+                python_repr(raw_name)
+            )
+            .into(),
         ));
     }
     pool.transaction(None, async |tx| {
@@ -194,7 +256,8 @@ pub(crate) async fn create(
             &[&machine],
         )
         .await?
-        .ok_or(Error::NotFound("Node does not exist"))?;
+        // workspaces.py:214–220, 437
+        .ok_or_else(|| missing("machines", machine))?;
         let existing = tx
             .query_opt(
                 "SELECT to_jsonb(w)::text FROM workspaces w WHERE machine_id = $1 AND name = $2",
@@ -224,8 +287,11 @@ async fn lock_workspaces(tx: &Transaction<'_>, ids: &[Uuid]) -> Result<(), Error
             &[&ids],
         )
         .await?;
-    if rows.len() != ids.iter().collect::<BTreeSet<_>>().len() {
-        return Err(WORKSPACE_MISSING);
+    let locked: BTreeSet<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+    let requested: BTreeSet<Uuid> = ids.iter().copied().collect();
+    if let Some(id) = requested.difference(&locked).next() {
+        // workspaces.py:214–220
+        return Err(missing("workspaces", id));
     }
     Ok(())
 }
@@ -237,14 +303,16 @@ async fn tab_home(tx: &Transaction<'_>, id: Uuid) -> Result<Uuid, Error> {
             &[&id],
         )
         .await?;
-    Ok(row.ok_or(TAB_MISSING)?.get(0))
+    // workspaces.py:578, 583
+    Ok(row.ok_or_else(|| missing("Tab", id))?.get(0))
 }
 
 async fn pane_home(tx: &Transaction<'_>, id: Uuid) -> Result<Uuid, Error> {
     let row = tx
         .query_opt("SELECT tab_id FROM workspace_panes WHERE id = $1", &[&id])
         .await?;
-    Ok(row.ok_or(PANE_MISSING)?.get(0))
+    // workspaces.py:228–230
+    Ok(row.ok_or_else(|| missing("Pane", id))?.get(0))
 }
 
 async fn lock_tabs(tx: &Transaction<'_>, ids: &[Uuid]) -> Result<BTreeMap<Uuid, Tab>, Error> {
@@ -255,8 +323,9 @@ async fn lock_tabs(tx: &Transaction<'_>, ids: &[Uuid]) -> Result<BTreeMap<Uuid, 
         )
         .await?;
     let homes: BTreeMap<Uuid, Uuid> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
-    if ids.iter().any(|id| !homes.contains_key(id)) {
-        return Err(TAB_MISSING);
+    if let Some(id) = ids.iter().find(|id| !homes.contains_key(*id)) {
+        // workspaces.py:295–297
+        return Err(missing("Tab", id));
     }
     lock_workspaces(tx, &homes.values().copied().collect::<Vec<_>>()).await?;
     let rows = tx
@@ -266,20 +335,28 @@ async fn lock_tabs(tx: &Transaction<'_>, ids: &[Uuid]) -> Result<BTreeMap<Uuid, 
             &[&ids],
         )
         .await?;
-    if rows.len() != homes.len() {
-        return Err(TAB_MISSING);
-    }
-    rows.into_iter()
+    let tabs: BTreeMap<Uuid, Tab> = rows
+        .into_iter()
         .map(|row| {
             let tab: Tab = decode(row.get(0))?;
-            if homes.get(&tab.id) != Some(&tab.workspace_id) {
-                return Err(Error::NotFound(
-                    "A tab moved to another workspace concurrently; retry",
-                ));
-            }
-            Ok((tab.id, tab))
+            Ok::<_, Error>((tab.id, tab))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    for (id, home) in homes {
+        // workspaces.py:214–220, 298–304
+        let tab = tabs.get(&id).ok_or_else(|| missing("workspace_tabs", id))?;
+        if tab.workspace_id != home {
+            return Err(Error::NotFound(
+                "A tab moved to another workspace concurrently; retry".into(),
+            ));
+        }
+    }
+    Ok(tabs)
+}
+
+fn take_locked_tab(tabs: &mut BTreeMap<Uuid, Tab>, id: Uuid) -> Result<Tab, Error> {
+    // Native guard: the caller can consume each successfully locked row only once.
+    tabs.remove(&id).ok_or_else(|| missing("Tab", id))
 }
 
 async fn lock_pane_tabs(
@@ -295,8 +372,9 @@ async fn lock_pane_tabs(
     let tabs = lock_tabs(tx, &ids).await?;
     for (&pane, &home) in panes.iter().zip(&homes) {
         if pane_home(tx, pane).await? != home {
+            // workspaces.py:308–315
             return Err(Error::NotFound(
-                "A pane moved to another tab concurrently; retry",
+                "A pane moved to another tab concurrently; retry".into(),
             ));
         }
     }
@@ -343,16 +421,18 @@ pub(crate) async fn create_tab(
 async fn write_positions(tx: &Transaction<'_>, order: &[Uuid]) -> Result<LayoutChange, Error> {
     let mut tabs = Vec::with_capacity(order.len());
     for (position, id) in order.iter().enumerate() {
+        // Native range guard: PostgreSQL stores positions as signed 32-bit integers.
         let position = i32::try_from(position)
-            .map_err(|_| Error::InvalidOp("Tab position is out of range"))?;
+            .map_err(|_| Error::InvalidOp("Tab position is out of range".into()))?;
         let row = tx
-            .query_one(
+            .query_opt(
                 "UPDATE workspace_tabs AS t SET position = $2, updated_at = now()
                  WHERE id = $1 RETURNING to_jsonb(t)::text",
                 &[id, &position],
             )
             .await?;
-        tabs.push(decode(row.get(0))?);
+        // workspaces.py:319–333
+        tabs.push(decode(row.ok_or_else(|| missing("Tab", id))?.get(0))?);
     }
     Ok(LayoutChange {
         tabs,
@@ -367,7 +447,10 @@ pub(crate) async fn reorder_tabs(
 ) -> Result<LayoutChange, Error> {
     let requested: BTreeSet<Uuid> = order.iter().copied().collect();
     if requested.len() != order.len() {
-        return Err(Error::InvalidOp("Tab order names a tab more than once"));
+        // workspaces.py:624
+        return Err(Error::InvalidOp(
+            "Tab order names a tab more than once".into(),
+        ));
     }
     pool.transaction(None, async |tx| {
         lock_workspaces(tx, &[workspace]).await?;
@@ -381,7 +464,8 @@ pub(crate) async fn reorder_tabs(
             .map(|row| row.get(0))
             .collect();
         if requested != current {
-            return Err(Error::Busy("Tabs changed since the order was read"));
+            // workspaces.py:632
+            return Err(Error::Busy("Tabs changed since the order was read; retry"));
         }
         write_positions(tx, order).await
     })
@@ -399,8 +483,9 @@ pub(crate) async fn move_tab(
         lock_workspaces(tx, &[source, target]).await?;
         let home = tab_home(tx, tab).await?;
         if home != source && home != target {
+            // workspaces.py:587
             return Err(Error::NotFound(
-                "A tab moved to another workspace concurrently; retry",
+                format!("Tab {tab} moved concurrently; retry").into(),
             ));
         }
         tx.query(
@@ -439,13 +524,14 @@ async fn write_layout(tx: &Transaction<'_>, tab: Uuid, layout: Layout) -> Result
     layout.validate()?;
     let layout = serde_json::to_string(&layout)?;
     let row = tx
-        .query_one(
+        .query_opt(
             "UPDATE workspace_tabs AS t SET layout = $2::text::jsonb, updated_at = now()
              WHERE id = $1 RETURNING to_jsonb(t)::text",
             &[&tab, &layout],
         )
         .await?;
-    decode(row.get(0))
+    // workspaces.py:247–252
+    decode(row.ok_or_else(|| missing("Tab", tab))?.get(0))
 }
 
 async fn clear_tab_focus(tx: &Transaction<'_>, workspace: Uuid, tab: Uuid) -> Result<(), Error> {
@@ -490,9 +576,12 @@ pub(crate) async fn swap_panes(pool: &Pool, first: Uuid, second: Uuid) -> Result
     pool.transaction(None, async |tx| {
         let (homes, mut tabs) = lock_pane_tabs(tx, &[first, second], &[]).await?;
         if homes[0] != homes[1] {
-            return Err(Error::InvalidOp("Only panes in the same tab can swap"));
+            // workspaces.py:718
+            return Err(Error::InvalidOp(
+                "Only panes in the same tab can swap".into(),
+            ));
         }
-        let tab = tabs.remove(&homes[0]).ok_or(TAB_MISSING)?;
+        let tab = take_locked_tab(&mut tabs, homes[0])?;
         write_layout(tx, tab.id, tab.layout.swap(first, second)).await
     })
     .await
@@ -506,12 +595,13 @@ pub(crate) async fn move_pane(
     axis: Axis,
 ) -> Result<LayoutChange, Error> {
     if beside == Some(pane) {
-        return Err(Error::InvalidOp("A pane cannot move beside itself"));
+        // workspaces.py:742
+        return Err(Error::InvalidOp("A pane cannot move beside itself".into()));
     }
     pool.transaction(None, async |tx| {
         let (homes, mut tabs) = lock_pane_tabs(tx, &[pane], &[target]).await?;
         let home = homes[0];
-        let tab = tabs.remove(&target).ok_or(TAB_MISSING)?;
+        let tab = take_locked_tab(&mut tabs, target)?;
         let mut change = LayoutChange::default();
         let (layout, row) = if home == target {
             let row = tx
@@ -530,18 +620,15 @@ pub(crate) async fn move_pane(
                     &[&target, &reference, &pane],
                 )
                 .await?;
-            drop_from_layout(
-                tx,
-                tabs.remove(&home).ok_or(TAB_MISSING)?,
-                pane,
-                &mut change,
-            )
-            .await?;
+            drop_from_layout(tx, take_locked_tab(&mut tabs, home)?, pane, &mut change).await?;
             (Some(tab.layout), row)
         };
         let layout = Layout::place(layout, pane, beside, axis)?;
         change.tabs.push(write_layout(tx, target, layout).await?);
-        change.panes.push(decode(row.ok_or(PANE_MISSING)?.get(0))?);
+        // workspaces.py:763–766
+        change
+            .panes
+            .push(decode(row.ok_or_else(|| missing("Pane", pane))?.get(0))?);
         Ok(change)
     })
     .await
@@ -557,16 +644,11 @@ pub(crate) async fn remove_pane(pool: &Pool, pane: Uuid) -> Result<LayoutChange,
             )
             .await?;
         let mut change = LayoutChange {
-            removed_panes: vec![decode(row.ok_or(PANE_MISSING)?.get(0))?],
+            // Native guard: a pane checked under its tab's lock must still exist at deletion.
+            removed_panes: vec![decode(row.ok_or_else(|| missing("Pane", pane))?.get(0))?],
             ..LayoutChange::default()
         };
-        drop_from_layout(
-            tx,
-            tabs.remove(&homes[0]).ok_or(TAB_MISSING)?,
-            pane,
-            &mut change,
-        )
-        .await?;
+        drop_from_layout(tx, take_locked_tab(&mut tabs, homes[0])?, pane, &mut change).await?;
         Ok(change)
     })
     .await
@@ -578,7 +660,7 @@ pub(crate) async fn close_tab(
     expected: Option<&ExpectedPanes>,
 ) -> Result<LayoutChange, Error> {
     pool.transaction(None, async |tx| {
-        let tab = lock_tabs(tx, &[id]).await?.remove(&id).ok_or(TAB_MISSING)?;
+        let tab = take_locked_tab(&mut lock_tabs(tx, &[id]).await?, id)?;
         if let Some(expected) = expected {
             let rows = tx
                 .query(
@@ -589,7 +671,8 @@ pub(crate) async fn close_tab(
                 .await?;
             let current: ExpectedPanes = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
             if &current != expected {
-                return Err(Error::Busy("Panes changed since they were read"));
+                // workspaces.py:982
+                return Err(Error::Busy("Panes changed since they were read; retry"));
             }
         }
         let rows = tx
@@ -638,7 +721,10 @@ pub(crate) async fn select(
                 &[&tab],
             )
             .await?
-            .ok_or(TAB_MISSING)?;
+            // workspace_ops.py:215 resolves the tab (workspaces.py:427) before writing focus.
+            .ok_or_else(|| {
+                Error::NotFound(format!("No workspace, tab, or pane has id {tab}").into())
+            })?;
         write_focus(tx, workspace, Some(row.get(0)), Some(tab), row.get(1)).await
     })
     .await
@@ -652,7 +738,10 @@ async fn write_focus(
     pane: Option<Uuid>,
 ) -> Result<(Workspace, Option<Tab>), Error> {
     if tab.is_none() && pane.is_some() {
-        return Err(Error::InvalidOp("A focused pane needs its focused tab"));
+        // workspaces.py:816
+        return Err(Error::InvalidOp(
+            "A focused pane needs its focused tab".into(),
+        ));
     }
     let row = tx
         .query_opt(
@@ -661,7 +750,8 @@ async fn write_focus(
             &[&workspace, &project, &tab],
         )
         .await?;
-    let updated = decode(row.ok_or(WORKSPACE_MISSING)?.get(0))?;
+    // workspaces.py:827
+    let updated = decode(row.ok_or_else(|| missing("Workspace", workspace))?.get(0))?;
     let Some(tab) = tab else {
         return Ok((updated, None));
     };
@@ -674,8 +764,9 @@ async fn write_focus(
             &[&tab, &workspace, &pane],
         )
         .await?;
+    // workspaces.py:841–844
     let row = row.ok_or(Error::InvalidOp(
-        "Focus hints name a tab or pane outside the workspace",
+        "Focus hints name a tab or pane outside the workspace".into(),
     ))?;
     Ok((updated, Some(decode(row.get(0))?)))
 }

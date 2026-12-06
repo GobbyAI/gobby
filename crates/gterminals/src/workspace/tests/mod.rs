@@ -23,7 +23,7 @@ async fn invoke(
     local_machine: &str,
     op: &str,
     args: Value,
-) -> Result<Value, &'static str> {
+) -> Result<Value, (&'static str, String)> {
     use super::{layout::Axis, model::Error, repository};
 
     let local = local_machine.parse().unwrap();
@@ -31,13 +31,14 @@ async fn invoke(
     let result: Result<Value, Error> = async {
         Ok(match op {
             "resolve_workspace" | "resolve_pane" => {
-                let target = repository::resolve(pool, local, args["ref"].as_str().unwrap())
+                let reference = args["ref"].as_str().unwrap();
+                let target = repository::resolve(pool, local, reference)
                     .await?
                     .require_local(local)?;
                 if op == "resolve_workspace" {
-                    json!(target.into_workspace()?)
+                    json!(target.into_workspace(reference)?)
                 } else {
-                    json!(target.into_pane()?)
+                    json!(target.into_pane(reference)?)
                 }
             }
             "create" => {
@@ -97,8 +98,23 @@ async fn invoke(
         if matches!(error, Error::Database(_) | Error::Encoding(_)) {
             eprintln!("{op}: {error:?}");
         }
-        error.code()
+        (error.code(), error.to_string())
     })
+}
+
+#[test]
+fn workspace_python_repr_matches_quoting_and_escapes() {
+    use super::model::python_repr;
+
+    assert_eq!(python_repr("plain"), "'plain'");
+    assert_eq!(python_repr("one'quote"), r#""one'quote""#);
+    assert_eq!(python_repr("two'\"quotes\\"), r#"'two\'"quotes\\'"#);
+    assert_eq!(python_repr("\n\r\t"), r"'\n\r\t'");
+    assert_eq!(
+        python_repr("\0\u{a0}\u{200d}\u{f0000}"),
+        r"'\x00\xa0\u200d\U000f0000'"
+    );
+    assert_eq!(python_repr("e\u{301}"), "'e\u{301}'");
 }
 
 async fn observed(pool: &Pool, op: &str, args: Value) -> Value {
@@ -241,45 +257,83 @@ async fn workspace_layout_refusal_has_no_partial_delta() -> anyhow::Result<()> {
     let pool = &fixture.pool;
 
     let cases = [
-        ("resolve_pane", json!({"ref": TAB}), "invalid_ref"),
-        ("resolve_pane", json!({"ref": "2:21:1:999"}), "not_found"),
-        ("resolve_workspace", json!({"ref": FOREIGN}), "invalid_op"),
+        (
+            "resolve_pane",
+            json!({"ref": TAB}),
+            "invalid_ref",
+            format!("'{TAB}' does not name a pane"),
+        ),
+        (
+            "resolve_pane",
+            json!({"ref": "2:21:1:999"}),
+            "not_found",
+            "Pane '2:21:1:999' not found".into(),
+        ),
+        (
+            "resolve_workspace",
+            json!({"ref": FOREIGN}),
+            "invalid_op",
+            "Workspace ops on node 3 (other-node) run on that node".into(),
+        ),
+        (
+            "resolve_workspace",
+            json!({"ref": " 2:bad's "}),
+            "invalid_ref",
+            r#"Malformed workspace ref "2:bad's""#.into(),
+        ),
         (
             "move_pane",
             json!({"pane":FIRST, "tab":TAB, "beside":SECOND, "axis":"diagonal"}),
             "invalid_op",
+            "Split axis must be horizontal or vertical, not 'diagonal'".into(),
         ),
         (
             "move_pane",
             json!({"pane":FIRST, "tab":SIBLING_TAB, "beside":THIRD, "axis":"horizontal"}),
             "not_found",
+            format!("Pane {THIRD} is not in the target tab"),
         ),
         (
             "reorder",
             json!({"workspace":HOME, "tabs":[TAB,TAB]}),
             "invalid_op",
+            "Tab order names a tab more than once".into(),
+        ),
+        (
+            "reorder",
+            json!({"workspace":HOME, "tabs":[]}),
+            "busy",
+            "Tabs changed since the order was read; retry".into(),
         ),
         (
             "swap",
             json!({"first":FIRST, "second":SIBLING_PANE}),
             "invalid_op",
+            "Only panes in the same tab can swap".into(),
         ),
         (
             "move_pane",
             json!({"pane":FIRST, "tab":TAB, "beside":FIRST, "axis":"horizontal"}),
             "invalid_op",
+            "A pane cannot move beside itself".into(),
         ),
         (
             "hints",
             json!({"workspace":DESTINATION, "tab":TAB, "pane":SECOND}),
             "invalid_op",
+            "Focus hints name a tab or pane outside the workspace".into(),
         ),
-        ("close_tab", json!({"tab":TAB, "expected_panes":{}}), "busy"),
+        (
+            "close_tab",
+            json!({"tab":TAB, "expected_panes":{}}),
+            "busy",
+            "Panes changed since they were read; retry".into(),
+        ),
     ];
-    for (op, args, code) in cases {
+    for (op, args, code, reason) in cases {
         assert_eq!(
             invoke(pool, LOCAL_MACHINE, op, args).await,
-            Err(code),
+            Err((code, reason)),
             "{op}"
         );
         assert_eq!(

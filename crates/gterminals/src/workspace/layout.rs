@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::model::Error;
+use super::model::{Error, python_repr};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,8 +19,13 @@ impl TryFrom<&str> for Axis {
         match value {
             "horizontal" => Ok(Self::Horizontal),
             "vertical" => Ok(Self::Vertical),
+            // workspace_layout.py:167–172
             _ => Err(Error::InvalidOp(
-                "Split axis must be horizontal or vertical",
+                format!(
+                    "Split axis must be horizontal or vertical, not {}",
+                    python_repr(value)
+                )
+                .into(),
             )),
         }
     }
@@ -60,14 +65,35 @@ impl Layout {
         match self {
             Self::Pane { pane_id } => {
                 if !panes.insert(*pane_id) {
-                    return Err(Error::InvalidOp("A pane may appear only once in a layout"));
+                    // workspace_layout.py:149–152
+                    return Err(Error::InvalidOp(
+                        "Layout leaf needs a pane uuid that appears once".into(),
+                    ));
                 }
             }
             Self::Split {
                 ratio, children, ..
             } => {
                 if !(*ratio > 0.0 && *ratio < 1.0) {
-                    return Err(Error::InvalidOp("Split ratio must be between 0 and 1"));
+                    // workspace_layout.py:175–178
+                    let value = if ratio.is_nan() {
+                        "nan".into()
+                    } else {
+                        format!("{ratio:?}")
+                    };
+                    let value = match value.split_once('e') {
+                        Some((mantissa, exponent)) => {
+                            // Rust's Debug omits Python's sign and zero padding for exponents.
+                            let (sign, digits) = exponent
+                                .strip_prefix('-')
+                                .map_or(('+', exponent), |digits| ('-', digits));
+                            format!("{mantissa}e{sign}{digits:0>2}")
+                        }
+                        None => value,
+                    };
+                    return Err(Error::InvalidOp(
+                        format!("Split ratio must be between 0 and 1, not {value}").into(),
+                    ));
                 }
                 for child in children.iter() {
                     child.validate_node(panes)?;
@@ -142,7 +168,10 @@ impl Layout {
             return Ok(Self::split(axis, 0.5, layout, Self::pane(pane)));
         };
         if !layout.contains(beside) {
-            return Err(Error::NotFound("Pane is not in the target tab"));
+            // workspace_layout.py:219–220
+            return Err(Error::NotFound(
+                format!("Pane {beside} is not in the target tab").into(),
+            ));
         }
         Ok(layout.map_panes(&|id| {
             if id == beside {
