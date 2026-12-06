@@ -452,6 +452,28 @@ class TestGobbyRunnerRun:
         ]
         assert "WebSocket server startup failed" in caplog.text
 
+    async def test_websocket_startup_failure_marks_the_service_degraded(self) -> None:
+        """A failed background bind reaches /api/health's degraded_services, not just the log."""
+        from gobby.runner_lifecycle_subsystems import _start_websocket_server
+        from gobby.servers.http import HTTPServer
+        from gobby.servers.routes.admin._health import _get_degraded_services
+
+        websocket_server = SimpleNamespace(
+            start=AsyncMock(side_effect=OSError("address already in use"))
+        )
+        runner = SimpleNamespace(websocket_server=websocket_server, degraded_services=set())
+
+        _start_websocket_server(cast(GobbyRunner, runner), None)
+        with pytest.raises(OSError, match="address already in use"):
+            await runner._websocket_task
+
+        assert runner.degraded_services == {"websocket_server"}
+        # The mark reaches only the forwarded /api/health body: the callback touches no other
+        # runner state, so nothing restarts the worker, changes admission or fills a slot.
+        server = SimpleNamespace(get_runner=lambda: runner)
+        assert _get_degraded_services(cast(HTTPServer, server)) == ["websocket_server"]
+        assert set(vars(runner)) == {"websocket_server", "degraded_services", "_websocket_task"}
+
     async def test_subsystem_init_failure_finishes_startup_tracker(self) -> None:
         tracker = runner_lifecycle.StartupTracker()
 

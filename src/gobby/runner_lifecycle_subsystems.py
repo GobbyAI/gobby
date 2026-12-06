@@ -518,9 +518,11 @@ async def _wake_interrupted_pipeline_subscribers(
 
 
 def _record_websocket_startup_result(
-    task: asyncio.Future[None], tracker: StartupTracker | None
+    task: asyncio.Future[None], runner: GobbyRunner, tracker: StartupTracker | None
 ) -> None:
     """Report background WebSocket startup failures as soon as they happen."""
+    from gobby.runner_init.services import mark_service_degraded
+
     if task.cancelled():
         return
 
@@ -528,6 +530,8 @@ def _record_websocket_startup_result(
     if error is None:
         return
 
+    # /api/health lists the failed bind in degraded_services, the gdaemon form included.
+    mark_service_degraded(runner, "websocket_server")
     logger.error(
         "WebSocket server startup failed",
         exc_info=(type(error), error, error.__traceback__),
@@ -601,7 +605,7 @@ def _start_websocket_server(runner: GobbyRunner, tracker: StartupTracker | None)
             runner.websocket_server.start(), name="websocket-server"
         )
         runner._websocket_task.add_done_callback(
-            lambda task: _record_websocket_startup_result(task, tracker)
+            lambda task: _record_websocket_startup_result(task, runner, tracker)
         )
         if tracker:
             tracker.schedule("WebSocket server")
