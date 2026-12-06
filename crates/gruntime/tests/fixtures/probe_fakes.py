@@ -22,6 +22,11 @@ certificate:
 - ``second_index/<subject hash>.1``, the CA with no ``.0`` before it;
 - ``bad_first/<subject hash>.0``, BAD, before ``bad_first/<subject hash>.1``, the CA.
 
+Two certificates carry the CA's subject and key, so they verify the server's certificate
+and share its subject hash, but are no CA to OpenSSL: NOT_CA says ``CA:FALSE`` and
+NO_CONSTRAINTS has no basic constraints. Each is ``<case dir>/<name>.pem`` and
+``<case dir>/<name>/<subject hash>.0``, with ``not_ca`` and ``no_constraints`` as names.
+
 They are written before the port.
 
 ``<case dir>/scenario.json`` scripts both. The n-th ``codex`` process takes entry n of
@@ -403,6 +408,25 @@ def _tls_context(case: Path) -> ssl.SSLContext:
     )
     signing = ("-CA", ca, "-CAkey", ca_key, "-set_serial", "2", "-days", "1", "-sha256")
     _openssl("x509", "-req", "-in", request, *signing, "-extfile", extensions, "-out", leaf)
+    # The CA's subject and key under extensions that make no CA; `-extfile` sets them all.
+    ca_request = case / "ca.csr"
+    _openssl("req", "-new", "-key", ca_key, "-subj", "/CN=gobby-probe-ca", "-out", ca_request)
+    usage = "keyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n"
+    not_ca = (("not_ca", "basicConstraints=critical,CA:FALSE\n"), ("no_constraints", ""))
+    for name, constraints in not_ca:
+        (case / f"{name}.ext").write_text(constraints + usage, encoding="utf-8")
+        self_signing = ("-signkey", ca_key, "-days", "1", "-sha256")
+        _openssl(
+            "x509",
+            "-req",
+            "-in",
+            ca_request,
+            *self_signing,
+            "-extfile",
+            case / f"{name}.ext",
+            "-out",
+            case / f"{name}.pem",
+        )
     subject_hash = _openssl("x509", "-hash", "-noout", "-in", ca).strip()
     other = f"{int(subject_hash, 16) ^ 0xFFFFFFFF:08x}"
     placed = (
@@ -414,6 +438,8 @@ def _tls_context(case: Path) -> ssl.SSLContext:
         ("second_index", f"{subject_hash}.1", ca),
         ("bad_first", f"{subject_hash}.0", None),
         ("bad_first", f"{subject_hash}.1", ca),
+        ("not_ca", f"{subject_hash}.0", case / "not_ca.pem"),
+        ("no_constraints", f"{subject_hash}.0", case / "no_constraints.pem"),
     )
     (case / "empty").mkdir()
     for directory, name, source in placed:

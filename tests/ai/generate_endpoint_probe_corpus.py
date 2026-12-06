@@ -1027,7 +1027,27 @@ def _tls_cases() -> Iterator[Case]:
             protocol, "tls_ca_in_ssl_cert_file", trust={"SSL_CERT_FILE": "ca.pem"}, **options
         )
         yield _chat(protocol, "tls_ca_not_configured", **refused, **options)
+        # An issuer must be a CA to OpenSSL, and Python's default context is strict, so a
+        # certificate with the CA's subject and key but CA:FALSE or no basic constraints
+        # anchors nothing.
+        not_ca = (("tls_non_ca_issuer", "not_ca"), ("tls_unconstrained_issuer", "no_constraints"))
+        for name, certificate in not_ca:
+            yield _chat(
+                protocol,
+                f"{name}_in_ssl_cert_file",
+                trust={"SSL_CERT_FILE": f"{certificate}.pem"},
+                **refused,
+                **options,
+            )
         if protocol in ("openai-compatible", "ollama"):
+            for name, certificate in not_ca:
+                yield _chat(
+                    protocol,
+                    f"{name}_in_ssl_cert_dir",
+                    trust={"SSL_CERT_DIR": certificate},
+                    **refused,
+                    **options,
+                )
             yield _chat(
                 protocol, "tls_ca_in_ssl_cert_dir", trust={"SSL_CERT_DIR": "certs"}, **options
             )

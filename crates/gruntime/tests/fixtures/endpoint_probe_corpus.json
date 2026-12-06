@@ -14695,6 +14695,130 @@
    },
    "expected": {
     "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_non_ca_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "not_ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_unconstrained_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "no_constraints.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_non_ca_issuer_in_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "not_ca"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "openai-compatible_tls_unconstrained_issuer_in_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "no_constraints"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "openai-compatible",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
     "log": [
      19,
      20,
@@ -15232,6 +15356,68 @@
     "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
     "name": "chat-test",
+    "protocol": "vllm",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Cannot connect to local vllm endpoint at https://127.0.0.1:{port}/v1: "
+     }
+    }
+   },
+   "name": "vllm_tls_non_ca_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "not_ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "vllm",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Cannot connect to local vllm endpoint at https://127.0.0.1:{port}/v1: "
+     }
+    }
+   },
+   "name": "vllm_tls_unconstrained_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "no_constraints.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
     "protocol": "lmstudio",
     "tool_chat": false,
     "wire_api": "chat-completions"
@@ -15348,6 +15534,68 @@
   {
    "codex_installed": true,
    "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "lmstudio",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "lmstudio_tls_non_ca_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "not_ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}/v1",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "lmstudio",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "lmstudio_tls_unconstrained_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "no_constraints.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
     "api_base": "https://127.0.0.1:{port}",
     "api_key": "sk-Q7vX2mK9pL4tR8wZ",
     "model": "synthetic-chat",
@@ -15440,6 +15688,130 @@
     "tls": true
    },
    "timeout_seconds": 60.0
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_non_ca_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "not_ca.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_unconstrained_issuer_in_ssl_cert_file",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_FILE": "no_constraints.pem"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_non_ca_issuer_in_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "not_ca"
+   }
+  },
+  {
+   "codex_installed": true,
+   "endpoint": {
+    "api_base": "https://127.0.0.1:{port}",
+    "api_key": "sk-Q7vX2mK9pL4tR8wZ",
+    "model": "synthetic-chat",
+    "name": "chat-test",
+    "protocol": "ollama",
+    "tool_chat": false,
+    "wire_api": "chat-completions"
+   },
+   "expected": {
+    "delays": [],
+    "log": [],
+    "outcome": {
+     "error": {
+      "prefix": "Chat-completions endpoint activation failed: "
+     }
+    }
+   },
+   "name": "ollama_tls_unconstrained_issuer_in_ssl_cert_dir",
+   "scenario": {
+    "codex": [],
+    "http": [],
+    "tls": true
+   },
+   "timeout_seconds": 60.0,
+   "trust": {
+    "SSL_CERT_DIR": "no_constraints"
+   }
   },
   {
    "codex_installed": true,
