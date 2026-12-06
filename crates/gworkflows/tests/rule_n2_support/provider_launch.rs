@@ -76,10 +76,22 @@ fn injected_resource_failure(_: &str) -> Result<ModuleAst, PythonSourceError> {
 fn provider_launch_vectors_equal() {
     let launch = require_launch();
     let oracle = crate::normalization_oracle();
-    for id in [
+    let ordinary = [
         DIRECT_ROW,
         "hand-provider_launch_guard.blocks_direct_provider_launch",
-    ] {
+    ];
+    let known_bad = [
+        ("known-bad-vector-1f79ed390d5a", "known-bad-1f79ed390d5a"),
+        ("known-bad-vector-b95a55516a5c", "known-bad-b95a55516a5c"),
+    ];
+    let recorded_count = oracle["vectors"]
+        .as_array()
+        .expect("normalization vectors")
+        .iter()
+        .filter(|row| row["entry"] == LAUNCH_ENTRY)
+        .count();
+    assert_eq!(recorded_count, ordinary.len() + known_bad.len());
+    for id in ordinary {
         let (tool, command, blocked) = launch_args(&oracle, id);
         let expected = if blocked {
             Verdict::DirectLaunch
@@ -87,6 +99,25 @@ fn provider_launch_vectors_equal() {
             Verdict::Allow
         };
         assert_eq!(launch(tool, command, 0, parse_module), expected, "{id}");
+    }
+
+    let registry: Value = serde_json::from_str(include_str!(
+        "../../../../tests/contracts/rules_known_bad.json"
+    ))
+    .expect("D18 registry");
+    for (vector_id, registry_id) in known_bad {
+        let (tool, command, python_observed) = launch_args(&oracle, vector_id);
+        let row = oracle_case(&registry, "rows", registry_id);
+        assert_eq!(row["entry"], LAUNCH_ENTRY, "{registry_id}");
+        assert_eq!(row["input"], command, "{registry_id}");
+        assert_eq!(row["python_observed"], python_observed, "{registry_id}");
+        let correct = row["correct"].as_bool().expect("D18 corrected verdict");
+        assert!(correct, "{registry_id}: corrected verdict must block");
+        assert_eq!(
+            launch(tool, command, 0, parse_module) != Verdict::Allow,
+            correct,
+            "{vector_id}: D18 corrected verdict"
+        );
     }
 
     let (tool, direct, _) = launch_args(&oracle, DIRECT_ROW);
