@@ -264,6 +264,7 @@ mod recovery_order;
 #[path = "recovery_serve.rs"]
 mod recovery_serve;
 
+mod rule2_evaluate_agent;
 mod rule2_rules;
 
 #[path = "rule2/support.rs"]
