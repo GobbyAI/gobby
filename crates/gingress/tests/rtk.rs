@@ -208,7 +208,7 @@ fn rtk_incompatible_or_unconfirmed_candidate_is_skipped() {
     let timeout = DEFAULT_PROBE_TIMEOUT;
     let cases = [
         ("fake executable", vec![output(0, "unrelated 3.5.0", "")]),
-        ("old version", vec![output(0, "rtk 0.44.99", "")]),
+        ("old version", vec![output(0, "rtk 0.44.9", "")]),
         ("floor prerelease", vec![output(0, "rtk 0.45.0-rc1", "")]),
         ("failed version", vec![output(1, "rtk 0.45.0", "")]),
         ("timeout or process error", vec![None]),
@@ -376,6 +376,11 @@ fn rtk_version_grammar_matches_python() {
     fs::write(&path, b"fixture").unwrap();
     let accepted = [
         ("rtk 0.45.0", "0.45.0"),
+        ("RTK 0.45.0", "0.45.0"),
+        ("rtk\t0.45.0", "0.45.0"),
+        ("rtk 0.045.0", "0.045.0"),
+        ("rtk 0.45.0+build", "0.45.0+build"),
+        ("rtk 0.46.0-rc1", "0.46.0-rc1"),
         ("\n RTK\t0.045.0\r\n", "0.045.0"),
         ("rtk\u{000b}0.45.0", "0.45.0"),
         ("rtk\u{000c}0.45.0", "0.45.0"),
@@ -393,6 +398,8 @@ fn rtk_version_grammar_matches_python() {
     let refused = [
         ("suffix with whitespace", "rtk 0.45.0+b x"),
         ("empty suffix", "rtk 0.45.0+"),
+        ("bare prerelease suffix", "rtk 0.45.0-"),
+        ("unexpected trailing text", "rtk 0.45.0 extra"),
         ("missing component", "rtk 0.45"),
         ("extra component", "rtk 0.45.0.1"),
         ("rtk-ascii-fullwidth-digit", "rtk \u{ff10}.45.0"),
@@ -417,6 +424,11 @@ fn rtk_version_grammar_matches_python() {
     }
 
     for (line, error, version) in [
+        (
+            b"rtk 0.44.9".as_slice(),
+            "RTK 0.45.0 or newer is required",
+            Some("0.44.9"),
+        ),
         (
             b"rtk 0.45.0-rc1".as_slice(),
             "RTK 0.45.0 or newer is required",
@@ -499,5 +511,54 @@ fn rtk_unix_path_execute_bit_limitation() {
     assert_eq!(
         *runner.calls.borrow(),
         [(argv(&first, &["--version"]), DEFAULT_PROBE_TIMEOUT)]
+    );
+}
+
+#[test]
+fn rtk_skips_existing_named_tilde_override() {
+    const CHILD: &str = "GOBBY_RTK_TILDE_FIXTURE_CHILD";
+    let relative = Path::new("~rtk-fixture").join(EXE_NAME);
+    if std::env::var_os(CHILD).is_some() {
+        assert!(relative.is_file(), "literal relative override fixture");
+        let home = Path::new("missing-home");
+        let env = rtk_env(&relative, &[]);
+        let runner = ScriptedRunner::default();
+        let result = resolve_rtk(
+            &RtkProbeCache::default(),
+            &runner,
+            &env,
+            home,
+            DEFAULT_PROBE_TIMEOUT,
+        );
+        assert!(result.is_none());
+        assert!(runner.calls.borrow().is_empty());
+        assert_eq!(
+            rtk_candidates(&env, home),
+            [relative, home.join(".gobby").join("bin").join(EXE_NAME)]
+        );
+        return;
+    }
+
+    // The resolver sees process-relative paths. Give the child its own cwd so
+    // this fixture never changes the parent test process or checkout.
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("~rtk-fixture")).unwrap();
+    executable(&fixture.0.join(relative));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&fixture.0)
+        .env(CHILD, "1")
+        .args([
+            "--exact",
+            "rtk_skips_existing_named_tilde_override",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "named-tilde fixture child exited {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
 }
