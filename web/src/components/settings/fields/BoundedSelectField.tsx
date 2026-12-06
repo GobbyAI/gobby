@@ -14,9 +14,8 @@ export interface BoundedSelectFieldProps {
 /**
  * A Select constrained to a known set of values — the primitive for the audit's
  * "missing validation" rows where the backend currently persists free text.
- * If the stored value is outside the allowed set it is surfaced as a flagged,
- * selectable option so the user can see and correct it rather than have it
- * silently disappear.
+ * An unsupported stored value appears as a disabled option so the user can
+ * see it and choose a supported replacement.
  */
 export function BoundedSelectField({
   value,
