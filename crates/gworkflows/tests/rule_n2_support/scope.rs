@@ -1,3 +1,7 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde_json::{Value, json};
 
 use super::rule_n2_support::Handler;
@@ -205,6 +209,51 @@ fn prefix(path: &str, limit: usize) -> Value {
     json!({"op":"prefix", "path":path, "limit":limit})
 }
 
+struct LocalScriptDir(PathBuf);
+
+impl Drop for LocalScriptDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("sample.sh"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn check_local_prefix_refusal() {
+    // RULE-N1 bbc16748d103 tests the worker controls directly:
+    // bounded_prefix_timeout_does_not_hide_later_reads covers an in-flight deadline,
+    // a later successful read and refusal while both workers are parked.
+    // a_worker_freed_after_the_deadline_never_starts_the_waiting_read covers queue expiry.
+    // Here the same local request must go from opaque to proved only after its file exists.
+    let run = require_scope_handler("shell_body_scope");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("test clock after the Unix epoch")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("rule-n2-prefix-{}-{nonce}", std::process::id()));
+    fs::create_dir(&path).expect("create isolated script directory");
+    let directory = LocalScriptDir(path);
+    let root = directory
+        .0
+        .canonicalize()
+        .expect("resolve script directory");
+    let request = json!({
+        "query":{"origin":"local","checkout":root,"cwd":root,"argv":["sh","sample.sh"]},
+        "script":[],
+    });
+    assert_eq!(
+        run(&request)["result"],
+        json!({"kind":"execute", "read_only":false, "write_paths":[], "scope_unknown":true}),
+    );
+
+    let target = format!("output-{nonce}.txt");
+    fs::write(root.join("sample.sh"), format!("touch {target}\n")).expect("write inert shell text");
+    assert_eq!(
+        run(&request)["result"],
+        json!({"kind":"write","read_only":false,"write_paths":[root.join(target)],
+               "scope_unknown":false}),
+    );
+}
+
 #[test]
 fn read_limits_preserve_exact_edges() {
     let run = require_scope_handler("script_read_limits");
@@ -248,22 +297,6 @@ fn read_limits_preserve_exact_edges() {
             json!({"proved":scripts.min(8), "opaque":scripts - scripts.min(8)}),
         );
     }
-    for (scenario, running, parked, starts) in [
-        ("deadline_running", 0, 0, 1),
-        ("deadline_queued", 2, 0, 0),
-        ("all_workers_parked", 2, 2, 0),
-    ] {
-        let timed_read = [(prefix(SCRIPT, 65_537), json!({"error":"timeout"}))];
-        assert_eq!(
-            replay(
-                run,
-                json!({"scenario":scenario, "running":running, "parked":parked,
-                       "cwd":ROOT, "argv":["sh","sample.sh"]}),
-                if starts == 0 { &[] } else { &timed_read },
-            ),
-            json!({"opaque":true, "timeout_ms":2_000, "starts":starts}),
-            "{scenario}",
-        );
-    }
+    check_local_prefix_refusal();
     super::navigation::check_navigation_limits();
 }
