@@ -10,7 +10,7 @@ import pytest
 from tests.contracts.checkouts_remote_corpus import CORPUS_DIR, load_corpus
 
 ROOT = Path(__file__).resolve().parents[2]
-MANIFEST = ROOT / "tests/fixtures/port/ag4-checkouts.json"
+MANIFEST = ROOT / "tests/fixtures/port/ag4-checkouts/manifest.json"
 SELECTED = re.compile(
     r"(?:MCP gobby-(?:worktrees|clones):\S+"
     r"|HTTP \S+ /api/source-control/(?:worktrees|clones)(?:/\S+)?)"
@@ -38,11 +38,19 @@ def test_checkout_corpus_covers_every_selected_ledger_row() -> None:
     assert set(remote_manifest["required"]["case"]) == set(remote_by_id)
 
     document = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
+    case_files = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((MANIFEST.parent / "cases").glob("*.json"))
+    ]
+    document["cases"] = [case for case_file in case_files for case in case_file["cases"]]
     cases = document.get("cases", [])
     recorded = {case["identity"] for case in cases}
     missing = sorted(selected - recorded)
     assert not missing, "Missing checkout oracle identities:\n" + "\n".join(missing)
     assert recorded == selected
+    assert sorted(case_file["identity"] for case_file in case_files) == sorted(selected)
+    for case_file in case_files:
+        assert {case["identity"] for case in case_file["cases"]} == {case_file["identity"]}
 
     for identity in sorted(key for key in selected if key.startswith("HTTP ")):
         admission = [case for case in cases if case["identity"] == identity and "caller" in case]
