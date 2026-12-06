@@ -795,7 +795,15 @@ async fn dispatched(
         }
     };
     match result {
-        Ok(result) => result,
+        Ok(mut result) => {
+            // Python normalizes internal results before after-workflow and offload.
+            if let Some(object) = result.as_object_mut()
+                && object.get("success") == Some(&Value::Bool(true))
+            {
+                object.remove("success");
+            }
+            result
+        }
         Err(ToolError::InvalidArguments(message)) => {
             invalid_arguments(registry, server, tool, message)
         }

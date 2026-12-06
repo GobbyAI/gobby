@@ -1099,7 +1099,10 @@ fn an_unmarked_api_key_native_call_runs_no_op_and_takes_the_context_scope() {
         let reply = fixture
             .send(&Req::call(NATIVE, "native_tool", json!({"a": 1})))
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
         assert_eq!(
             fixture.log.handed(),
@@ -1158,14 +1161,14 @@ fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
             (
                 offloaded.status,
                 &offloaded.body["success"],
-                &offloaded.body["offloaded"]
+                &offloaded.body["result"]["offloaded"]
             ),
             (200, &json!(true), &json!(true)),
             "{offloaded:?}"
         );
         assert_eq!(
             inline,
-            ok(json!({"success": true, "text": "x".repeat(LARGE)}))
+            ok(json!({"success": true, "result": {"text": "x".repeat(LARGE)}}))
         );
         assert_eq!(fixture.log.phases(), Vec::<String>::new());
     });
@@ -1195,7 +1198,10 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
         let reply = fixture
             .send(&Req::per_tool(NATIVE, "native_tool", json!({"a": 1})).agent())
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(
             fixture.log.events(),
             ["context", "op before", "native native_tool", "op after"]
@@ -1278,7 +1284,7 @@ fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
                 .set(header, owner);
             assert_eq!(
                 fixture.send(&request).await,
-                ok(json!({"success": true, "echo": arguments})),
+                ok(json!({"success": true, "result": {"echo": arguments}})),
                 "{kind}",
             );
         }
@@ -1344,7 +1350,7 @@ fn a_rest_config_write_runs_for_an_api_key_and_a_class_a_cookie_as_the_operator(
                     .set("cookie", &format!("gobby_session={token}")),
             )
             .await;
-        let written = ok(json!({"success": true, "written": true}));
+        let written = ok(json!({"success": true, "result": {"written": true}}));
         assert_eq!((by_key, by_cookie), (written.clone(), written));
         assert_eq!(
             fixture.log.principals(),
@@ -1492,18 +1498,18 @@ fn a_percent_encoded_intent_is_decoded_and_reaches_the_handler_and_both_completi
         let proxied = fixture
             .send(&at(REMOTE, "remote_tool", "?intent=read%20only"))
             .await;
-        for envelope in [&native, &proxied] {
+        for (envelope, payload) in [(&native, &native.body["result"]), (&proxied, &proxied.body)] {
             assert_eq!(
                 (
                     envelope.status,
-                    &envelope.body["offloaded"],
-                    envelope.body["matches"].is_array()
+                    &payload["offloaded"],
+                    payload["matches"].is_array()
                 ),
                 (200, &json!(true), true),
                 "{envelope:?}"
             );
         }
-        assert_eq!(echoed, ok(json!({"success": true, "echo": {}})));
+        assert_eq!(echoed, ok(json!({"success": true, "result": {"echo": {}}})));
         assert_eq!(
             fixture.log.intents(),
             [Some("read only".to_owned()), Some("read only".to_owned())]
@@ -1588,7 +1594,7 @@ fn a_marked_api_key_call_carries_its_verified_authority_through_both_phases() {
         let reply = fixture
             .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {}})));
+        assert_eq!(reply, ok(json!({"success": true, "result": {"echo": {}}})));
         let authority = json!({"class": "api_key", "scope_user_id": "user-1"});
         let carried: Vec<Value> = fixture
             .log
@@ -2085,7 +2091,11 @@ fn the_call_route_answers_pythons_server_checks_before_any_pass() {
         let done = ok(json!({"success": true}));
         assert_eq!(
             replies,
-            [done.clone(), ok(json!({"success": true, "echo": {}})), done]
+            [
+                done.clone(),
+                ok(json!({"success": true, "result": {"echo": {}}})),
+                done
+            ]
         );
         let sent: Vec<Value> = fixture
             .log
@@ -2167,7 +2177,10 @@ fn an_unmarked_call_resolved_to_a_native_entry_takes_the_context_pair() {
         let reply = fixture
             .send(&Req::call(&upper, "native_tool", json!({"a": 1})))
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
         assert_eq!(
             fixture.log.handed(),
