@@ -2354,6 +2354,44 @@ async fn a_suffixed_pipeline_record_is_recorded_under_the_base_name() {
     );
 }
 
+/// A communications start failure reaches the row as its declared id. A null reply, which an
+/// older worker sends for every outcome, records nothing, and an undeclared id, a non-string
+/// or a non-list `errors` is ignored; none of them fails the slot.
+#[tokio::test]
+async fn a_communications_start_failure_reaches_the_row_as_its_declared_id() {
+    let clean_records = [
+        format!("record {MONITOR_STEP} completed"),
+        format!("record {PIPELINE_STEP} completed"),
+    ];
+    let mut replies = Replies::complete(clean());
+    replies.communications = Some(Answer::Result(
+        json!({"errors": ["communications", "probe id", 7, "communications"]}),
+    ));
+    let (_fx, _channel, row, result) = run_replies(replies).await;
+    let mut expected = vec!["record communications failed".to_owned()];
+    expected.extend(clean_records.iter().cloned());
+    assert_eq!(row_records(&row), expected, "{:?}", row.calls());
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+
+    for reply in [
+        Value::Null,
+        json!({"errors": "communications"}),
+        json!({"errors": [{"id": "communications"}]}),
+        json!({"errors": ["mcp_servers_typo"]}),
+    ] {
+        let mut replies = Replies::complete(clean());
+        replies.communications = Some(Answer::Result(reply.clone()));
+        let (_fx, _channel, row, result) = run_replies(replies).await;
+        assert_eq!(
+            row_records(&row),
+            clean_records,
+            "{reply}: {:?}",
+            row.calls()
+        );
+        assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }), "{reply}");
+    }
+}
+
 #[tokio::test]
 async fn a_settled_barrier_sends_the_agent_run_step_null() {
     let (_fx, channel, _row, result) = run_replies(Replies::complete(clean())).await;

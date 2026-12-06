@@ -1,0 +1,575 @@
+{
+  "join": [
+    {
+      "args": [],
+      "joined": ""
+    },
+    {
+      "args": [
+        ""
+      ],
+      "joined": "''"
+    },
+    {
+      "args": [
+        "",
+        ""
+      ],
+      "joined": "'' ''"
+    },
+    {
+      "args": [
+        "echo",
+        "hello"
+      ],
+      "joined": "echo hello"
+    },
+    {
+      "args": [
+        "echo",
+        "hello world"
+      ],
+      "joined": "echo 'hello world'"
+    },
+    {
+      "args": [
+        "printf",
+        "%s\\n",
+        "it's"
+      ],
+      "joined": "printf '%s\\n' 'it'\"'\"'s'"
+    },
+    {
+      "args": [
+        "sh",
+        "-c",
+        "echo $HOME && ls *.py"
+      ],
+      "joined": "sh -c 'echo $HOME && ls *.py'"
+    },
+    {
+      "args": [
+        "a\"b",
+        "c'd",
+        "e\\f"
+      ],
+      "joined": "'a\"b' 'c'\"'\"'d' 'e\\f'"
+    },
+    {
+      "args": [
+        "tab\there",
+        "new\nline"
+      ],
+      "joined": "'tab\there' 'new\nline'"
+    },
+    {
+      "args": [
+        "caf\u00e9",
+        "\ud83d\ude00",
+        "plain"
+      ],
+      "joined": "'caf\u00e9' '\ud83d\ude00' plain"
+    },
+    {
+      "args": [
+        "--flag=value",
+        "-x",
+        "--"
+      ],
+      "joined": "--flag=value -x --"
+    },
+    {
+      "args": [
+        "#comment",
+        "~home",
+        "!bang"
+      ],
+      "joined": "'#comment' '~home' '!bang'"
+    }
+  ],
+  "quote": [
+    {
+      "input": "",
+      "quoted": "''"
+    },
+    {
+      "input": "a",
+      "quoted": "a"
+    },
+    {
+      "input": "simple-word_1.2/x:y,z@h%+=",
+      "quoted": "simple-word_1.2/x:y,z@h%+="
+    },
+    {
+      "input": "with space",
+      "quoted": "'with space'"
+    },
+    {
+      "input": "tab\there",
+      "quoted": "'tab\there'"
+    },
+    {
+      "input": "new\nline",
+      "quoted": "'new\nline'"
+    },
+    {
+      "input": "it's",
+      "quoted": "'it'\"'\"'s'"
+    },
+    {
+      "input": "'",
+      "quoted": "''\"'\"''"
+    },
+    {
+      "input": "\"",
+      "quoted": "'\"'"
+    },
+    {
+      "input": "a\"b",
+      "quoted": "'a\"b'"
+    },
+    {
+      "input": "$HOME",
+      "quoted": "'$HOME'"
+    },
+    {
+      "input": "`date`",
+      "quoted": "'`date`'"
+    },
+    {
+      "input": "a;b",
+      "quoted": "'a;b'"
+    },
+    {
+      "input": "a&b",
+      "quoted": "'a&b'"
+    },
+    {
+      "input": "a|b",
+      "quoted": "'a|b'"
+    },
+    {
+      "input": "*",
+      "quoted": "'*'"
+    },
+    {
+      "input": "?",
+      "quoted": "'?'"
+    },
+    {
+      "input": "[x]",
+      "quoted": "'[x]'"
+    },
+    {
+      "input": "~",
+      "quoted": "'~'"
+    },
+    {
+      "input": "#",
+      "quoted": "'#'"
+    },
+    {
+      "input": "!",
+      "quoted": "'!'"
+    },
+    {
+      "input": "\\",
+      "quoted": "'\\'"
+    },
+    {
+      "input": "caf\u00e9",
+      "quoted": "'caf\u00e9'"
+    },
+    {
+      "input": "\ud83d\ude00",
+      "quoted": "'\ud83d\ude00'"
+    },
+    {
+      "input": "\u00e9t\u00e9 'x'",
+      "quoted": "'\u00e9t\u00e9 '\"'\"'x'\"'\"''"
+    },
+    {
+      "input": "-",
+      "quoted": "-"
+    },
+    {
+      "input": "--flag=value",
+      "quoted": "--flag=value"
+    },
+    {
+      "input": "a\u0000b",
+      "quoted": "'a\u0000b'"
+    }
+  ],
+  "split": [
+    {
+      "input": "",
+      "tokens": []
+    },
+    {
+      "input": " ",
+      "tokens": []
+    },
+    {
+      "input": " \t\r\n ",
+      "tokens": []
+    },
+    {
+      "input": "a",
+      "tokens": [
+        "a"
+      ]
+    },
+    {
+      "input": "a b  c",
+      "tokens": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    {
+      "input": "a\tb\rc\nd",
+      "tokens": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ]
+    },
+    {
+      "input": "  leading and trailing  ",
+      "tokens": [
+        "leading",
+        "and",
+        "trailing"
+      ]
+    },
+    {
+      "input": "a\u000bb\fc",
+      "tokens": [
+        "a\u000bb\fc"
+      ]
+    },
+    {
+      "input": "a\u00a0b",
+      "tokens": [
+        "a\u00a0b"
+      ]
+    },
+    {
+      "input": "'single quoted' word",
+      "tokens": [
+        "single quoted",
+        "word"
+      ]
+    },
+    {
+      "input": "\"double quoted\" word",
+      "tokens": [
+        "double quoted",
+        "word"
+      ]
+    },
+    {
+      "input": "''",
+      "tokens": [
+        ""
+      ]
+    },
+    {
+      "input": "\"\"",
+      "tokens": [
+        ""
+      ]
+    },
+    {
+      "input": "a '' b",
+      "tokens": [
+        "a",
+        "",
+        "b"
+      ]
+    },
+    {
+      "input": "a \"\" b",
+      "tokens": [
+        "a",
+        "",
+        "b"
+      ]
+    },
+    {
+      "input": "''''",
+      "tokens": [
+        ""
+      ]
+    },
+    {
+      "input": "'a'\"b\"c",
+      "tokens": [
+        "abc"
+      ]
+    },
+    {
+      "input": "pre'mid'post",
+      "tokens": [
+        "premidpost"
+      ]
+    },
+    {
+      "error": "No closing quotation",
+      "input": "it's"
+    },
+    {
+      "input": "'it'\\''s'",
+      "tokens": [
+        "it's"
+      ]
+    },
+    {
+      "input": "\"it's\"",
+      "tokens": [
+        "it's"
+      ]
+    },
+    {
+      "input": "'a\"b'",
+      "tokens": [
+        "a\"b"
+      ]
+    },
+    {
+      "input": "\"a'b\"",
+      "tokens": [
+        "a'b"
+      ]
+    },
+    {
+      "input": "\\a\\b",
+      "tokens": [
+        "ab"
+      ]
+    },
+    {
+      "input": "a\\ b",
+      "tokens": [
+        "a b"
+      ]
+    },
+    {
+      "input": "\\'quoted\\'",
+      "tokens": [
+        "'quoted'"
+      ]
+    },
+    {
+      "input": "\\\"quoted\\\"",
+      "tokens": [
+        "\"quoted\""
+      ]
+    },
+    {
+      "input": "\\\\",
+      "tokens": [
+        "\\"
+      ]
+    },
+    {
+      "input": "a\\\nb",
+      "tokens": [
+        "a\nb"
+      ]
+    },
+    {
+      "input": "\"a\\\"b\"",
+      "tokens": [
+        "a\"b"
+      ]
+    },
+    {
+      "input": "\"a\\\\b\"",
+      "tokens": [
+        "a\\b"
+      ]
+    },
+    {
+      "input": "\"a\\$b\"",
+      "tokens": [
+        "a\\$b"
+      ]
+    },
+    {
+      "input": "\"a\\nb\"",
+      "tokens": [
+        "a\\nb"
+      ]
+    },
+    {
+      "input": "\"a\\\nb\"",
+      "tokens": [
+        "a\\\nb"
+      ]
+    },
+    {
+      "input": "'a\\b'",
+      "tokens": [
+        "a\\b"
+      ]
+    },
+    {
+      "input": "'a\\'",
+      "tokens": [
+        "a\\"
+      ]
+    },
+    {
+      "input": "#not a comment",
+      "tokens": [
+        "#not",
+        "a",
+        "comment"
+      ]
+    },
+    {
+      "input": "a # b",
+      "tokens": [
+        "a",
+        "#",
+        "b"
+      ]
+    },
+    {
+      "input": "a#b",
+      "tokens": [
+        "a#b"
+      ]
+    },
+    {
+      "input": "echo $HOME ${PATH} `date` $(pwd)",
+      "tokens": [
+        "echo",
+        "$HOME",
+        "${PATH}",
+        "`date`",
+        "$(pwd)"
+      ]
+    },
+    {
+      "input": "a;b|c&d>e<f",
+      "tokens": [
+        "a;b|c&d>e<f"
+      ]
+    },
+    {
+      "input": "a && b || c",
+      "tokens": [
+        "a",
+        "&&",
+        "b",
+        "||",
+        "c"
+      ]
+    },
+    {
+      "input": "cmd > out.txt 2>&1",
+      "tokens": [
+        "cmd",
+        ">",
+        "out.txt",
+        "2>&1"
+      ]
+    },
+    {
+      "input": "cmd >file\nnext",
+      "tokens": [
+        "cmd",
+        ">file",
+        "next"
+      ]
+    },
+    {
+      "input": "*.py ?x [ab]",
+      "tokens": [
+        "*.py",
+        "?x",
+        "[ab]"
+      ]
+    },
+    {
+      "input": "~/path ~user",
+      "tokens": [
+        "~/path",
+        "~user"
+      ]
+    },
+    {
+      "input": "a=b c='d e'",
+      "tokens": [
+        "a=b",
+        "c=d e"
+      ]
+    },
+    {
+      "input": "caf\u00e9 \u00fcber na\u00efve",
+      "tokens": [
+        "caf\u00e9",
+        "\u00fcber",
+        "na\u00efve"
+      ]
+    },
+    {
+      "input": "\u65e5\u672c \u8a9e",
+      "tokens": [
+        "\u65e5\u672c",
+        "\u8a9e"
+      ]
+    },
+    {
+      "input": "emoji \ud83d\ude00 'quoted \ud83d\ude00'",
+      "tokens": [
+        "emoji",
+        "\ud83d\ude00",
+        "quoted \ud83d\ude00"
+      ]
+    },
+    {
+      "input": "nul\u0000byte",
+      "tokens": [
+        "nul\u0000byte"
+      ]
+    },
+    {
+      "error": "No closing quotation",
+      "input": "unterminated 'single"
+    },
+    {
+      "error": "No closing quotation",
+      "input": "unterminated \"double"
+    },
+    {
+      "error": "No closing quotation",
+      "input": "'"
+    },
+    {
+      "error": "No closing quotation",
+      "input": "\""
+    },
+    {
+      "error": "No escaped character",
+      "input": "trailing backslash\\"
+    },
+    {
+      "error": "No escaped character",
+      "input": "\\"
+    },
+    {
+      "error": "No escaped character",
+      "input": "\"escape at end\\"
+    },
+    {
+      "error": "No closing quotation",
+      "input": "'ok' \"open"
+    }
+  ]
+}
