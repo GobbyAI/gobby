@@ -134,8 +134,26 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
 }
 
 /// The internal registries' servers, each a global row.
-fn internal_rows(_state: &FrontDoorState) -> Vec<ExternalServer> {
-    Vec::new()
+fn internal_rows(state: &FrontDoorState) -> Vec<ExternalServer> {
+    let Some(runtime) = state.context.extension::<super::runtime::NativeRuntime>() else {
+        return Vec::new();
+    };
+    let Some(tools) = runtime.tools() else {
+        return Vec::new();
+    };
+    let registry = tools.registry();
+    registry
+        .servers()
+        .map(|(server, _)| ExternalServer {
+            name: server.to_owned(),
+            project_id: None,
+            enabled: true,
+            tools: registry
+                .tools(server)
+                .map(super::discovery::entry)
+                .collect(),
+        })
+        .collect()
 }
 
 /// The list answer built from the rows the guard admitted.
