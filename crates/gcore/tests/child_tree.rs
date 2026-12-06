@@ -9,6 +9,9 @@ use std::process::Command;
 
 #[path = "child_tree/adapter.rs"]
 mod adapter;
+#[cfg(unix)]
+#[path = "child_tree/one_shot.rs"]
+mod one_shot;
 
 use adapter::{
     BASE_ENV_ALLOW, EnvPolicy, KeyCase, LookupMode, ProviderEnvironment, compose_env,

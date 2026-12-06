@@ -1,13 +1,93 @@
-//! The harness-free native child for `child_tree`. `--print-env` writes every variable the
-//! process received as `key NUL value NUL`, raw, to stdout and exits 0.
+//! The harness-free native child for `child_tree`. Every mode reports through files in a
+//! directory the test owns, each written whole (temporary name, then rename), so a reader never
+//! sees a partial report.
+//!
+//! - `--print-env`: writes every variable received as `key NUL value NUL` to stdout.
+//! - `--sleep`: sleeps until killed.
+//! - `--tree <dir> <bytes>`: reports `leader.pid`, starts a grandchild (`--sleep`) that holds
+//!   stdout and stderr, reports `grandchild.pid`, writes `<bytes>` bytes to each stream, reports
+//!   `ready`, then sleeps.
+//! - `--escapee <dir>`: reports `leader.pid`, starts a grandchild that leaves the group with
+//!   `setsid` and reports `escapee.pid`, reports `ready`, then sleeps.
+//! - `--term-log <dir> <ignore|exit>`: installs a TERM handler, reports `leader.pid` and `ready`,
+//!   then every 20 ms appends a beat to `beat.log`; the first TERM appends to `term.log` and, in
+//!   `exit` mode, exits 0.
+//! - `--exit-holding <dir> <bytes>`: starts a grandchild (`--sleep`) that holds stdout, reports
+//!   `grandchild.pid`, writes `<bytes>` bytes to stdout and exits 0.
+//! - `--self-kill`: sends itself SIGKILL (Unix) or exits 9 (elsewhere).
+//! - `--overfill <bytes> <code>`: writes `<bytes>` pattern bytes to stdout and to stderr in
+//!   alternating chunks, then exits `<code>`.
+//! - `--stdin-and-sigxfsz <dir>`: reads stdin to its end, reports the byte count in `stdin.len`
+//!   and the SIGXFSZ disposition it started with in `sigxfsz` (`default`, `ignored`, `handled`).
+//! - `--argv-cwd <dir> <args>...`: reports its working directory in `cwd` and the arguments
+//!   after `<dir>`, raw and NUL-terminated, in `argv`.
 
-use std::io::Write;
-use std::process::ExitCode;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TERMED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
-    match std::env::args_os().nth(1).as_deref() {
-        Some(mode) if mode == "--print-env" => print_env(),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let arg = |index: usize| args.get(index).map(String::as_str);
+    match (arg(0), arg(1), arg(2)) {
+        (Some("--print-env"), None, None) => print_env(),
+        (Some("--sleep"), None, None) => sleep_forever(),
+        (Some("--tree"), Some(dir), Some(bytes)) => tree(Path::new(dir), count(bytes)),
+        (Some("--escapee"), Some(dir), None) => escapee(Path::new(dir)),
+        (Some("--setsid-sleep"), Some(dir), None) => setsid_sleep(Path::new(dir)),
+        (Some("--term-log"), Some(dir), Some(mode)) => term_log(Path::new(dir), mode == "exit"),
+        (Some("--exit-holding"), Some(dir), Some(bytes)) => {
+            exit_holding(Path::new(dir), count(bytes))
+        }
+        (Some("--self-kill"), None, None) => self_kill(),
+        (Some("--overfill"), Some(bytes), Some(code)) => {
+            overfill(count(bytes), code.parse().unwrap_or(1))
+        }
+        (Some("--stdin-and-sigxfsz"), Some(dir), None) => stdin_and_sigxfsz(Path::new(dir)),
+        (Some("--argv-cwd"), Some(dir), _) => argv_cwd(Path::new(dir)),
         _ => ExitCode::from(2),
+    }
+}
+
+fn count(text: &str) -> usize {
+    text.parse().unwrap_or(0)
+}
+
+fn report(dir: &Path, name: &str, contents: &str) {
+    let temporary = dir.join(format!(".{name}.{}", std::process::id()));
+    if std::fs::write(&temporary, contents).is_ok() {
+        let _ = std::fs::rename(&temporary, dir.join(name));
+    }
+}
+
+fn append(path: &Path, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+fn me() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("child_tree_fixture"))
+}
+
+fn sleep_forever() -> ExitCode {
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
     }
 }
 
@@ -23,4 +103,198 @@ fn print_env() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// Starts `--sleep` sharing this process's stdout and stderr and reports its pid; the handle is
+/// dropped without waiting, so the grandchild outlives this process.
+fn hold_streams(dir: &Path) -> bool {
+    match Command::new(me())
+        .arg("--sleep")
+        .stdin(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            report(dir, "grandchild.pid", &child.id().to_string());
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn write_bytes(stream: &mut impl Write, byte: u8, bytes: usize) {
+    let chunk = [byte; 4096];
+    let mut left = bytes;
+    while left > 0 {
+        let size = left.min(chunk.len());
+        if stream.write_all(&chunk[..size]).is_err() {
+            return;
+        }
+        left -= size;
+    }
+    let _ = stream.flush();
+}
+
+fn tree(dir: &Path, bytes: usize) -> ExitCode {
+    report(dir, "leader.pid", &std::process::id().to_string());
+    if !hold_streams(dir) {
+        return ExitCode::FAILURE;
+    }
+    write_bytes(&mut std::io::stdout().lock(), b'o', bytes);
+    write_bytes(&mut std::io::stderr().lock(), b'e', bytes);
+    report(dir, "ready", "");
+    sleep_forever()
+}
+
+fn escapee(dir: &Path) -> ExitCode {
+    report(dir, "leader.pid", &std::process::id().to_string());
+    let started = Command::new(me())
+        .args(["--setsid-sleep".as_ref(), dir.as_os_str()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if started.is_err() {
+        return ExitCode::FAILURE;
+    }
+    while !dir.join("escapee.pid").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    report(dir, "ready", "");
+    sleep_forever()
+}
+
+fn setsid_sleep(dir: &Path) -> ExitCode {
+    #[cfg(unix)]
+    // SAFETY: setsid takes no arguments and only changes this process's session and group.
+    unsafe {
+        libc::setsid();
+    }
+    report(dir, "escapee.pid", &std::process::id().to_string());
+    sleep_forever()
+}
+
+#[cfg(unix)]
+extern "C" fn on_term(_: libc::c_int) {
+    TERMED.store(true, Ordering::SeqCst);
+}
+
+fn term_log(dir: &Path, exit_on_term: bool) -> ExitCode {
+    #[cfg(unix)]
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+    }
+    report(dir, "leader.pid", &std::process::id().to_string());
+    report(dir, "ready", "");
+    let mut logged = false;
+    loop {
+        append(&dir.join("beat.log"), &now_ms().to_string());
+        if !logged && TERMED.load(Ordering::SeqCst) {
+            logged = true;
+            append(&dir.join("term.log"), &now_ms().to_string());
+            if exit_on_term {
+                return ExitCode::SUCCESS;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn exit_holding(dir: &Path, bytes: usize) -> ExitCode {
+    if !hold_streams(dir) {
+        return ExitCode::FAILURE;
+    }
+    write_bytes(&mut std::io::stdout().lock(), b'o', bytes);
+    ExitCode::SUCCESS
+}
+
+fn self_kill() -> ExitCode {
+    #[cfg(unix)]
+    // SAFETY: kill with this process's own pid and a valid signal number.
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGKILL);
+    }
+    ExitCode::from(9)
+}
+
+/// The byte at `index` of a stream's pattern; stdout and stderr use different patterns.
+fn pattern(index: usize, stderr: bool) -> u8 {
+    let step = if stderr { 7 } else { 1 };
+    ((index * step) % 251) as u8
+}
+
+fn overfill(bytes: usize, code: u8) -> ExitCode {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    let mut written = 0;
+    while written < bytes {
+        let size = (bytes - written).min(8192);
+        let out: Vec<u8> = (written..written + size)
+            .map(|i| pattern(i, false))
+            .collect();
+        let err: Vec<u8> = (written..written + size)
+            .map(|i| pattern(i, true))
+            .collect();
+        if stdout.write_all(&out).is_err() || stderr.write_all(&err).is_err() {
+            return ExitCode::FAILURE;
+        }
+        written += size;
+    }
+    let _ = stdout.flush();
+    let _ = stderr.flush();
+    ExitCode::from(code)
+}
+
+fn stdin_and_sigxfsz(dir: &Path) -> ExitCode {
+    let disposition = sigxfsz_disposition();
+    let mut input = Vec::new();
+    let read = std::io::stdin().read_to_end(&mut input);
+    report(dir, "sigxfsz", disposition);
+    match read {
+        Ok(_) => {
+            report(dir, "stdin.len", &input.len().to_string());
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn argv_cwd(dir: &Path) -> ExitCode {
+    let mut argv = Vec::new();
+    for arg in std::env::args_os().skip(3) {
+        argv.extend_from_slice(arg.as_encoded_bytes());
+        argv.push(0);
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return ExitCode::FAILURE;
+    };
+    let temporary = dir.join(format!(".argv.{}", std::process::id()));
+    if std::fs::write(&temporary, &argv).is_err()
+        || std::fs::rename(&temporary, dir.join("argv")).is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+    report(dir, "cwd", &cwd.to_string_lossy());
+    ExitCode::SUCCESS
+}
+
+#[cfg(unix)]
+fn sigxfsz_disposition() -> &'static str {
+    // SAFETY: a null new action only reads the current disposition into `current`.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGXFSZ, std::ptr::null(), &mut current) != 0 {
+            return "unknown";
+        }
+        match current.sa_sigaction {
+            libc::SIG_DFL => "default",
+            libc::SIG_IGN => "ignored",
+            _ => "handled",
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sigxfsz_disposition() -> &'static str {
+    "default"
 }

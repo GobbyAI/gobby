@@ -470,6 +470,10 @@ fn cleanup(
 }
 
 mod descendants {
+    #[cfg(test)]
+    #[path = "tests.rs"]
+    mod tests;
+
     /// A descendant identified by PID and kernel start time.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) struct Tracked {
