@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-use super::{Failure, Reads, admitted_task, answer, connect, id, internal, project, reply};
+use super::{
+    Failure, Reads, admitted_task, answer, confined, connect, id, internal, project, reply,
+};
 use crate::detail::{resolve_mcp_task_reference, scoped_reference};
 use crate::query::hydrate;
 use crate::write::WriteError;
@@ -49,8 +51,9 @@ pub(super) async fn create(State(pool): State<Reads>, parts: Parts, body: Bytes)
         let project_id = body.string("project_id", true);
         body.finish()?;
 
+        let confined = confined(&parts)?;
         let client = connect(&pool).await?;
-        let project_id = project(&client, &parts, None, project_id.flatten())
+        let project_id = project(&client, &parts, confined, project_id.flatten())
             .await?
             .map_err(|message| Failure::value_error(StatusCode::BAD_REQUEST, message))?;
         let category = category.flatten();
