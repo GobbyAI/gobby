@@ -11,6 +11,7 @@ pub mod cors;
 pub mod health;
 pub mod internal_call;
 pub(crate) mod peer_identity;
+pub mod pre_proof;
 pub mod proxy;
 pub mod registry;
 pub mod relay;

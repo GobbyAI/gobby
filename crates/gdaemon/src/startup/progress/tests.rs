@@ -322,9 +322,10 @@ fn a_credential_shaped_name_is_not_in_the_public_set() {
 }
 
 #[test]
-fn public_step_names_are_the_hub_step_the_five_init_phases_then_the_two_recovery_records() {
-    // The hub step, the five INIT_PHASES ids of lifecycle/worker_handshake.rs in order, then
-    // the two recovery record names the worker's tracker reports.
+fn public_step_names_are_the_hub_step_init_phases_recovery_records_then_reported_subsystems() {
+    // The hub step, the five INIT_PHASES ids of lifecycle/worker_handshake.rs in order, the
+    // two recovery record names the worker's tracker reports, then the subsystem ids a worker
+    // start reply may report.
     assert_eq!(
         PUBLIC_STEP_NAMES,
         [
@@ -336,8 +337,21 @@ fn public_step_names_are_the_hub_step_the_five_init_phases_then_the_two_recovery
             "runtime_services",
             "Agent lifecycle monitor",
             "Pipeline recovery",
+            "mcp_servers",
+            "embeddings",
+            "terminal_host",
+            "code_index_bm25",
+            "code_index_tasks",
+            "ui_development_server",
+            "communications",
         ],
         "a name enters the public set only by a reviewed edit of this list"
+    );
+    assert!(
+        crate::lifecycle::services::REPORTED_SUBSYSTEMS
+            .iter()
+            .all(|id| PUBLIC_STEP_NAMES.contains(id)),
+        "every reported subsystem id is a public name"
     );
 }
 

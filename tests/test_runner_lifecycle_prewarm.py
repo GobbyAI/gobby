@@ -89,6 +89,40 @@ async def test_workflow_skill_prewarm_failure_logs_project_and_traceback(
     assert "RuntimeError: prewarm failed for project-id" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_the_ordered_stop_cancels_and_awaits_the_worker_skill_prewarm() -> None:
+    from gobby import runner_lifecycle_shutdown
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def prewarm() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    task = asyncio.create_task(prewarm())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    runner = cast(
+        GobbyRunner,
+        SimpleNamespace(
+            http_server=SimpleNamespace(services=SimpleNamespace(), app=None),
+            wake_replay_coordinator=None,
+            _skill_prewarm_task=task,
+        ),
+    )
+    try:
+        await runner_lifecycle_shutdown.stop_restart_recovery(runner)
+        assert cancelled.is_set()
+        assert task.done() and task.cancelled()
+    finally:
+        task.cancel()
+        await asyncio.wait({task})
+
+
 def test_workflow_skill_prewarm_skip_logs_missing_context(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
