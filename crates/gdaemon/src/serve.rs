@@ -373,8 +373,9 @@ where
             form,
         );
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
-        let registry = mcp::registry_hook::production_registry(&mcp::registry_hook::ServeDeps {
+        let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
+            services: &mut extensions,
         })?;
         let compiled = BackendTable::compiled_default(&registry);
         let table = BackendTable::new(
@@ -652,6 +653,8 @@ pub(crate) async fn install_mcp_runtime(
         startup: parts.startup.clone(),
         extensions: parts.extensions.clone(),
     });
+    // Before admission, so no family dispatches through an empty slot.
+    mcp::registry_hook::fill_native_tools(&ctx);
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native
     {

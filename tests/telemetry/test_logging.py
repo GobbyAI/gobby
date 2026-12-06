@@ -1,9 +1,15 @@
+import asyncio
 import io
 import json
 import logging
+import os
+import sys
 import warnings
+from collections.abc import Coroutine
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import psycopg
@@ -554,3 +560,68 @@ def test_otel_trace_formatter_extra_fields() -> None:
 
     formatted = formatter.format(record)
     assert "msg | custom_field=value" in formatted
+
+
+def test_daemon_main_renders_root_records_plainly_before_services_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.server.mcpserver.server import MCPServer
+
+    import gobby.runner as runner
+    import gobby.runner_backend as runner_backend
+    import gobby.utils.dev as dev
+    import gobby.utils.spawn as spawn
+    import gobby.worker.channel as channel
+
+    root = logging.getLogger()
+    gobby_logger = logging.getLogger("gobby")
+    gobby_state = (list(gobby_logger.handlers), gobby_logger.propagate)
+    stderr = io.StringIO()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", logging.WARNING)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    # main() pops launch and identity variables; keep the test process's own.
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    for module, name, value in (
+        (runner, "_raise_fd_limit", lambda: None),
+        (runner, "_force_exit_after_expired_settlement", lambda: None),
+        (runner_backend, "take_supervisor_fd", lambda: None),
+        (runner_backend, "take_front_door_secret", lambda: None),
+        (channel, "take_worker_boot", lambda: None),
+        (spawn, "seal_inherited_descriptors", lambda: None),
+        (dev, "worktree_daemon_refusal", lambda: None),
+    ):
+        monkeypatch.setattr(module, name, value)
+    at_start: dict[str, Any] = {}
+
+    def run(main_coroutine: Coroutine[Any, Any, None], *, loop_factory: object) -> None:
+        main_coroutine.close()
+        at_start["handlers"] = list(root.handlers)
+        at_start["level"] = root.level
+        MCPServer("x")
+        at_start["after_server"] = list(root.handlers)
+
+    monkeypatch.setattr(runner, "asyncio", SimpleNamespace(run=run))
+
+    runner.main()
+
+    assert len(at_start["handlers"]) == 1
+    [handler] = at_start["handlers"]
+    assert type(handler) is logging.StreamHandler
+    assert handler.stream is stderr
+    assert at_start["level"] == logging.INFO
+    assert at_start["after_server"] == [handler]
+    assert (list(gobby_logger.handlers), gobby_logger.propagate) == gobby_state
+
+    loop = asyncio.new_event_loop()
+    try:
+        try:
+            raise ValueError("late adapter outcome")
+        except ValueError as error:
+            loop.call_exception_handler({"message": "shielded future failed", "exception": error})
+    finally:
+        loop.close()
+    rendered = stderr.getvalue()
+    assert "ERROR asyncio: shielded future failed" in rendered
+    assert "Traceback (most recent call last):" in rendered
+    assert "ValueError: late adapter outcome" in rendered

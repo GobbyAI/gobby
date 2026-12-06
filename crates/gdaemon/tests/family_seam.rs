@@ -679,6 +679,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "health",
             "projects",
             "providers",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -802,6 +803,7 @@ fn families_list_holds_no_surface() {
             "health",
             "projects",
             "providers",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -1299,6 +1301,7 @@ fn activation_plan_excludes_surfaces() {
             "health",
             "projects",
             "providers",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -1344,6 +1347,7 @@ async fn composition_preserves_startup() {
             "health",
             "projects",
             "providers",
+            "rules",
             "runtime_signed",
             "startup_progress",
             "terminal_ws"
@@ -1374,6 +1378,7 @@ async fn composition_preserves_startup() {
                 "health",
                 "projects",
                 "providers",
+                "rules",
                 "runtime_signed",
                 "startup_progress",
                 "terminal_ws",
