@@ -34,6 +34,11 @@ GIT_HISTORY = "src_base"
 CHECKOUT_REPO = "checkout"
 CONFINED_CREDENTIAL = "browser"
 OTHER = "other"
+# The checkout routes' branch, and the branch of the enclosing run-root repository
+# (recorder_daemon_v3.py builds it with initial_branch main).
+TRUNK = "trunk"
+ENCLOSING_BRANCH = "main"
+ENCLOSING_REPO = "enclosing_git_repo"
 
 # The credential kinds that carry each caller class (the recorder's credential forms).
 CALLER_CREDENTIALS: dict[str, frozenset[str]] = {
@@ -68,11 +73,11 @@ SELECTOR_ABSENT = "absent"
 SELECTOR_OWN = "own"
 SELECTOR_OTHER = "other"
 VARIANTS: dict[str, tuple[str, str | None, bool, bool, bool]] = {
-    "selector_absent": (SELECTOR_ABSENT, None, False, True, True),
+    "no_selector": (SELECTOR_ABSENT, None, False, True, True),
     "selector_own": (SELECTOR_OWN, None, False, False, True),
     "selector_foreign": (SELECTOR_OTHER, None, True, False, True),
     "other_checkout_first": (SELECTOR_ABSENT, OTHER, True, True, True),
-    "enclosing_repo": (SELECTOR_OWN, None, False, False, False),
+    ENCLOSING_REPO: (SELECTOR_OWN, None, False, False, False),
 }
 
 
@@ -156,12 +161,12 @@ def _recorded_head(case: Mapping[str, Any]) -> bool:
     return len(heads) == 1
 
 
-def _shape(route: str) -> str:
-    return route.replace("{branch_name:path}", "trunk")
+def _shape(route: str, branch: str = TRUNK) -> str:
+    return route.replace("{branch_name:path}", branch)
 
 
 def _evidence_gaps(
-    case: Mapping[str, Any], method: str, route: str, *, git_delta: bool
+    case: Mapping[str, Any], method: str, route: str, *, git_delta: bool, branch: str = TRUNK
 ) -> list[str]:
     """What a recorded case misses of its row, response and git evidence."""
     name = str(case.get("name"))
@@ -169,7 +174,7 @@ def _evidence_gaps(
     if case.get("kind") != "http" or case.get("ledger_key") != f"HTTP {method} {route}":
         gaps.append(f"{name} is not an HTTP case of {method} {route}")
     request = _request(case)
-    if request.get("method") != method or request.get("path") != _shape(route):
+    if request.get("method") != method or request.get("path") != _shape(route, branch):
         gaps.append(f"{name} is sent to another row")
     if pilot_family.http_status(case) is None:
         gaps.append(f"{name} records no response")
@@ -215,10 +220,34 @@ def test_src_recording_has_complete_admission_and_git_contract() -> None:
     assert not stray, f"SRC admission cases outside the inventory's cells: {stray}"
 
 
+def _enclosing_gaps(name: str, route: str, case: Mapping[str, Any]) -> list[str]:
+    """What a case misses of the enclosing run-root repository's Git answer."""
+    gaps: list[str] = []
+    if any("git" in step for step in _seeds(case)):
+        gaps.append(f"{name} seeds git history, so its checkout is no plain directory")
+    if pilot_family.http_status(case) != 200:
+        gaps.append(f"{name} records no 200 answer from the enclosing repository")
+    response = case.get("response")
+    body = response.get("body") if isinstance(response, Mapping) else None
+    if route in (GET_ROUTES["status"], GET_ROUTES["branches"]) and (
+        not isinstance(body, Mapping) or body.get("current_branch") != ENCLOSING_BRANCH
+    ):
+        gaps.append(f"{name} does not answer the enclosing repository's {ENCLOSING_BRANCH}")
+    if route == GET_ROUTES["diff"] and (_query(case).get("base"), _query(case).get("head")) != (
+        ENCLOSING_BRANCH,
+        ENCLOSING_BRANCH,
+    ):
+        gaps.append(f"{name} does not diff the enclosing repository's {ENCLOSING_BRANCH}")
+    return gaps
+
+
 def _variant_gaps(name: str, route: str, case: Mapping[str, Any]) -> list[str]:
     variant = name.removeprefix(CONFINED).partition("_")[2]
     selector, confined_to, other_project, own_group, git_delta = VARIANTS[variant]
-    gaps = _evidence_gaps(case, "GET", route, git_delta=git_delta)
+    branch = ENCLOSING_BRANCH if variant == ENCLOSING_REPO else TRUNK
+    gaps = _evidence_gaps(case, "GET", route, git_delta=git_delta, branch=branch)
+    if variant == ENCLOSING_REPO:
+        gaps.extend(_enclosing_gaps(name, route, case))
     if _credential_kind(case) != CONFINED_CREDENTIAL:
         gaps.append(f"{name} sends no class B browser credential")
     sessions = [seeded for seeded in _principals(case) if seeded.get("kind") == "session"]
