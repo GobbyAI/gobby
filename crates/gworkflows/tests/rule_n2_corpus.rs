@@ -2,6 +2,8 @@
 mod cwd;
 #[path = "rule_n2_support/interpreters.rs"]
 mod interpreters;
+#[path = "rule_n2_support/matching.rs"]
+mod matching;
 #[path = "rule_n2_support/navigation.rs"]
 mod navigation;
 #[path = "rule_n2_support/patterns.rs"]
