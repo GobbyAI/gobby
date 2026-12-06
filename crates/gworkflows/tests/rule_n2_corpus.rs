@@ -8,6 +8,8 @@ mod matching;
 mod navigation;
 #[path = "rule_n2_support/patterns.rs"]
 mod patterns;
+#[path = "rule_n2_support/provider_launch.rs"]
+mod provider_launch;
 #[path = "rule_n2_support/python_source.rs"]
 mod python_source;
 mod rule_n2_support;
