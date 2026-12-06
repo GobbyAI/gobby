@@ -2714,7 +2714,7 @@ async fn code_index_prune_requires_operator_admission() {
     let proxied = callers.door(target, &[], |state| state);
     let api_key = format!("Bearer {TEST_API_KEY}");
     let served = "503 Code index pruner not available";
-    let rows: [(&str, &[(&'static str, &str)], &str); 5] = [
+    let rows: [code_index::CallerRow<'_>; 5] = [
         ("API key", &[("authorization", &api_key)], served),
         (
             "break-glass",

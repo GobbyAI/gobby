@@ -511,6 +511,10 @@ impl Callers {
     }
 }
 
+/// One caller of an [`Answers::ask`] table: its label, its request headers and the answer it
+/// expects.
+pub(crate) type CallerRow<'a> = (&'a str, &'a [(&'static str, &'a str)], &'a str);
+
 /// Answers collected across a test, so one failure shows every request that differs.
 #[derive(Default)]
 pub(crate) struct Answers {

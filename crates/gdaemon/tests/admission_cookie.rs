@@ -338,7 +338,7 @@ fn a_live_session_admits_its_user_and_keeps_its_row() {
 #[test]
 fn code_index_reads_require_verified_cookie_and_confine_class_b() {
     use crate::admission_local::BREAK_GLASS;
-    use crate::front_door::code_index::{Answers, Callers, FORWARDED, NATIVE};
+    use crate::front_door::code_index::{Answers, CallerRow, Callers, FORWARDED, NATIVE};
     use axum::http::Method;
     use gobby_daemon::front_door::FrontDoorState;
     use gobby_daemon::front_door::admission::browser::{
@@ -423,7 +423,7 @@ fn code_index_reads_require_verified_cookie_and_confine_class_b() {
         for (method, path, served) in routes {
             let route = (&method, path);
             let expired = format!("gobby_session={}", expired_token(path));
-            let rows: [(&str, &[(&'static str, &str)], &str); 10] = [
+            let rows: [CallerRow<'_>; 10] = [
                 ("API key", &[("authorization", API_KEY_BEARER)], served),
                 (
                     "break-glass",
