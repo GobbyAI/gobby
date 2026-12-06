@@ -1,0 +1,1849 @@
+[
+ {
+  "matcher": {
+   "id": "python-tests",
+   "label": "Python tests",
+   "enabled": true,
+   "languages": [
+    "python"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "pytest",
+    "python -m pytest",
+    "python3 -m pytest",
+    "coverage run",
+    "python -m coverage run",
+    "python3 -m coverage run"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [
+    "-k",
+    "-m",
+    "--run",
+    "-run",
+    "--filter"
+   ],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "python-lint-type",
+   "label": "Python lint/type checks",
+   "enabled": true,
+   "languages": [
+    "python"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "ruff check",
+    "python -m ruff check",
+    "python3 -m ruff check",
+    "pylint",
+    "python -m pylint",
+    "python3 -m pylint",
+    "flake8",
+    "python -m flake8",
+    "python3 -m flake8",
+    "mypy",
+    "python -m mypy",
+    "python3 -m mypy",
+    "pyright",
+    "basedpyright"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w",
+    "--install-types"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "python-dependency-audit",
+   "label": "Python dependency vulnerability audit",
+   "enabled": true,
+   "languages": [
+    "python"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "pip-audit",
+    "python -m pip_audit",
+    "python3 -m pip_audit"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--dry-run",
+    "-d",
+    "-V",
+    "--ignore-vuln",
+    "--skip-editable",
+    "--no-deps",
+    "--disable-pip",
+    "--local",
+    "-l",
+    "--requirement",
+    "-r",
+    "--path",
+    "--locked"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  },
+  "argument_grammar": "pip_audit"
+ },
+ {
+  "matcher": {
+   "id": "python-task-runners",
+   "label": "Python task runner checks",
+   "enabled": true,
+   "languages": [
+    "python"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "tox",
+    "nox"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w",
+    "--install-types"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "gobby-test-types-audit",
+   "label": "Gobby test-types ratchet",
+   "enabled": true,
+   "languages": [
+    "python"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "type_check"
+   ],
+   "prefixes": [
+    "gobby test-types audit"
+   ],
+   "required_args_all": [
+    "--baseline",
+    "--fail-on-new"
+   ],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "gobby-test-types-suppressions",
+   "label": "Gobby Python suppression ratchet",
+   "enabled": true,
+   "languages": [
+    "python"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "type_check"
+   ],
+   "prefixes": [
+    "gobby test-types suppressions"
+   ],
+   "required_args_all": [
+    "--baseline"
+   ],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "gobby-plan-validation",
+   "label": "Gobby plan validation",
+   "enabled": true,
+   "languages": [
+    "markdown"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "gobby plans validate"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "python-format-check",
+   "label": "Python format checks",
+   "enabled": true,
+   "languages": [
+    "python"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "format"
+   ],
+   "prefixes": [
+    "ruff format",
+    "python -m ruff format",
+    "python3 -m ruff format",
+    "black",
+    "python -m black",
+    "python3 -m black",
+    "isort",
+    "python -m isort",
+    "python3 -m isort"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "--check",
+    "--check-only"
+   ],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "js-ts-tests",
+   "label": "JavaScript and TypeScript tests",
+   "enabled": true,
+   "languages": [
+    "javascript",
+    "typescript"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "vitest",
+    "jest",
+    "playwright test",
+    "npm test",
+    "npm run test",
+    "pnpm test",
+    "pnpm run test",
+    "yarn test",
+    "yarn run test",
+    "bun test",
+    "bun run test",
+    "deno test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "js-ts-script-checks",
+   "label": "JavaScript and TypeScript package script checks",
+   "enabled": true,
+   "languages": [
+    "javascript",
+    "typescript"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint",
+    "type_check",
+    "format"
+   ],
+   "prefixes": [
+    "npm run lint",
+    "npm run check",
+    "npm run typecheck",
+    "npm run type-check",
+    "pnpm lint",
+    "pnpm run lint",
+    "pnpm check",
+    "pnpm run check",
+    "pnpm typecheck",
+    "pnpm type-check",
+    "pnpm run typecheck",
+    "pnpm run type-check",
+    "yarn lint",
+    "yarn run lint",
+    "yarn check",
+    "yarn run check",
+    "yarn typecheck",
+    "yarn type-check",
+    "yarn run typecheck",
+    "yarn run type-check",
+    "bun run lint",
+    "bun run check",
+    "bun run typecheck"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "js-ts-direct-checks",
+   "label": "JavaScript and TypeScript lint/type checks",
+   "enabled": true,
+   "languages": [
+    "javascript",
+    "typescript"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint",
+    "type_check",
+    "format"
+   ],
+   "prefixes": [
+    "tsc",
+    "vue-tsc",
+    "svelte-check",
+    "eslint",
+    "stylelint",
+    "biome check",
+    "oxlint",
+    "deno lint",
+    "deno check"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "js-ts-format-check",
+   "label": "JavaScript and TypeScript format checks",
+   "enabled": true,
+   "languages": [
+    "javascript",
+    "typescript"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "format"
+   ],
+   "prefixes": [
+    "prettier"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "--check",
+    "--list-different"
+   ],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "go-tests",
+   "label": "Go tests",
+   "enabled": true,
+   "languages": [
+    "go"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "go test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [
+    "-run"
+   ],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "go-checks",
+   "label": "Go static checks",
+   "enabled": true,
+   "languages": [
+    "go"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "go vet",
+    "golangci-lint run",
+    "staticcheck"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "rust-tests",
+   "label": "Rust tests",
+   "enabled": true,
+   "languages": [
+    "rust"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "cargo test",
+    "cargo nextest run"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": [
+    "cargo test",
+    "cargo nextest run"
+   ]
+  }
+ },
+ {
+  "matcher": {
+   "id": "rust-checks",
+   "label": "Rust checks",
+   "enabled": true,
+   "languages": [
+    "rust"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "cargo check",
+    "cargo clippy"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "rust-format-check",
+   "label": "Rust format checks",
+   "enabled": true,
+   "languages": [
+    "rust"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "format"
+   ],
+   "prefixes": [
+    "cargo fmt"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "--check"
+   ],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "java-kotlin-validation",
+   "label": "Java and Kotlin tests and checks",
+   "enabled": true,
+   "languages": [
+    "java",
+    "kotlin"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test",
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "mvn test",
+    "mvn verify",
+    "./mvnw test",
+    "./mvnw verify",
+    "gradle test",
+    "gradle check",
+    "./gradlew test",
+    "./gradlew check"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "java-kotlin-static-checks",
+   "label": "Java and Kotlin static checks",
+   "enabled": true,
+   "languages": [
+    "java",
+    "kotlin"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "ktlint"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "php-tests",
+   "label": "PHP tests",
+   "enabled": true,
+   "languages": [
+    "php"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "phpunit",
+    "vendor/bin/phpunit",
+    "composer test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "php-static-checks",
+   "label": "PHP static checks",
+   "enabled": true,
+   "languages": [
+    "php"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "phpstan",
+    "psalm"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "dart-tests",
+   "label": "Dart and Flutter tests",
+   "enabled": true,
+   "languages": [
+    "dart"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "dart test",
+    "flutter test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "dart-static-checks",
+   "label": "Dart and Flutter static checks",
+   "enabled": true,
+   "languages": [
+    "dart"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "dart analyze",
+    "flutter analyze"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "csharp-tests",
+   "label": "C# tests",
+   "enabled": true,
+   "languages": [
+    "csharp"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "dotnet test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "csharp-build",
+   "label": "C# build checks",
+   "enabled": true,
+   "languages": [
+    "csharp"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "dotnet build"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "csharp-format-check",
+   "label": "C# format checks",
+   "enabled": true,
+   "languages": [
+    "csharp"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "format"
+   ],
+   "prefixes": [
+    "dotnet format"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "--verify-no-changes"
+   ],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "c-cpp-tests",
+   "label": "C and C++ tests",
+   "enabled": true,
+   "languages": [
+    "c",
+    "cpp"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "ctest"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "c-cpp-build",
+   "label": "C and C++ build checks",
+   "enabled": true,
+   "languages": [
+    "c",
+    "cpp"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint",
+    "type_check"
+   ],
+   "prefixes": [
+    "cmake --build"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "c-cpp-static-checks",
+   "label": "C and C++ static checks",
+   "enabled": true,
+   "languages": [
+    "c",
+    "cpp",
+    "objc"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "clang-tidy",
+    "cppcheck"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "elixir-tests",
+   "label": "Elixir tests",
+   "enabled": true,
+   "languages": [
+    "elixir"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "mix test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "elixir-static-checks",
+   "label": "Elixir static checks",
+   "enabled": true,
+   "languages": [
+    "elixir"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "mix credo"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "elixir-format-check",
+   "label": "Elixir format checks",
+   "enabled": true,
+   "languages": [
+    "elixir"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "format"
+   ],
+   "prefixes": [
+    "mix format"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "--check-formatted"
+   ],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "ruby-tests",
+   "label": "Ruby tests",
+   "enabled": true,
+   "languages": [
+    "ruby"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "rspec",
+    "bundle exec rspec",
+    "rake test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "ruby-static-checks",
+   "label": "Ruby static checks",
+   "enabled": true,
+   "languages": [
+    "ruby"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "rubocop"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "swift-tests",
+   "label": "Swift tests",
+   "enabled": true,
+   "languages": [
+    "swift"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "swift test"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "swift-static-checks",
+   "label": "Swift static checks",
+   "enabled": true,
+   "languages": [
+    "swift"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "swiftlint"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "shell-tests",
+   "label": "Shell tests",
+   "enabled": true,
+   "languages": [
+    "bash"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "bats"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [
+    "--filter",
+    "-f"
+   ],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "shell-static-checks",
+   "label": "Shell static checks",
+   "enabled": true,
+   "languages": [
+    "bash"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "shellcheck"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "--list-optional",
+    "-V",
+    "--version",
+    "--help"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "shell-format-check",
+   "label": "Shell format checks",
+   "enabled": true,
+   "languages": [
+    "bash"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "format"
+   ],
+   "prefixes": [
+    "shfmt"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "-d",
+    "--diff",
+    "-l",
+    "--list"
+   ],
+   "forbidden_args_any": [
+    "--fix",
+    "--unsafe-fixes",
+    "--write",
+    "-w"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "data-doc-validation",
+   "label": "Markdown YAML and JSON checks",
+   "enabled": true,
+   "languages": [
+    "markdown",
+    "yaml",
+    "json"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint",
+    "format"
+   ],
+   "prefixes": [
+    "markdownlint",
+    "yamllint",
+    "jsonlint"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "actionlint",
+   "label": "GitHub Actions workflow lint",
+   "enabled": true,
+   "languages": [
+    "yaml"
+   ],
+   "bounded_inputs": true,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "actionlint"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [
+    "-help",
+    "-version",
+    "-init-config",
+    "--init-config"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "json-jq-validation",
+   "label": "JSON validation with jq",
+   "enabled": true,
+   "languages": [
+    "json"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "jq empty",
+    "jq -e",
+    "jq --exit-status"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "prettier-format-check",
+   "label": "Prettier format checks",
+   "enabled": true,
+   "languages": [
+    "markdown",
+    "yaml",
+    "json",
+    "javascript",
+    "typescript"
+   ],
+   "bounded_inputs": false,
+   "categories": [
+    "format"
+   ],
+   "prefixes": [
+    "prettier"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "--check",
+    "--list-different"
+   ],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "git-diff-check",
+   "label": "Git whitespace checks",
+   "enabled": true,
+   "languages": [],
+   "bounded_inputs": false,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "git diff"
+   ],
+   "required_args_all": [],
+   "required_args_any": [
+    "--check"
+   ],
+   "forbidden_args_any": [
+    "--output",
+    "--ext-diff",
+    "--textconv"
+   ],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "make-tests",
+   "label": "Make test targets",
+   "enabled": true,
+   "languages": [],
+   "bounded_inputs": false,
+   "categories": [
+    "test"
+   ],
+   "prefixes": [
+    "make test",
+    "make tests"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ },
+ {
+  "matcher": {
+   "id": "make-lint",
+   "label": "Make lint target",
+   "enabled": true,
+   "languages": [],
+   "bounded_inputs": false,
+   "categories": [
+    "lint"
+   ],
+   "prefixes": [
+    "make lint"
+   ],
+   "required_args_all": [],
+   "required_args_any": [],
+   "forbidden_args_any": [],
+   "non_executing_args_any": [
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--fixtures",
+    "--markers",
+    "--dry-run"
+   ],
+   "evidence_weakening_args_any": [],
+   "evidence_weakening_bare_args_after": []
+  }
+ }
+]
