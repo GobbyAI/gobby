@@ -1,4 +1,7 @@
-//! Unix singleton protocol shared with Python's offline exclusion tooling.
+//! Singleton protocol shared with Python's offline exclusion tooling. Direct and
+//! maintenance claims, probes and liveness run on Unix and Windows; service
+//! reservations and their nonce files stay Unix-only until the Windows service start
+//! owns native nonce handling.
 //!
 //! Operations are synchronous, bounded local filesystem work. Lifecycle callers
 //! must run them outside async executor threads. A claim owns its flock descriptor;
@@ -14,24 +17,33 @@
 //! A producer handing its description to a child detaches by close alone. An adopted
 //! description becomes an owned claim only after acceptance.
 
+pub mod platform;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gobby_core::durable_file::try_exclusive_lock as try_lock;
 use gobby_core::json::{CANONICAL, Json, dumps};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
+use platform::ProcessObservation;
+#[cfg(unix)]
 use rand::{RngCore, rngs::OsRng};
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
 pub const SERVICE_LAUNCH_ENV: &str = "GOBBY_SERVICE_LAUNCH";
+#[cfg(unix)]
 pub const SERVICE_NONCE_ENV: &str = "GOBBY_SERVICE_NONCE";
 /// Lossless JSON fields, including Python integers wider than a machine word.
 pub type PidRecord = BTreeMap<String, Box<RawValue>>;
@@ -63,6 +75,7 @@ pub enum ProbeState {
 }
 
 /// Immutable projection of a service reservation. Nonces are not diagnostic data.
+#[cfg(unix)]
 #[derive(Clone, PartialEq)]
 pub struct ServiceReservation {
     pub backend: String,
@@ -73,7 +86,8 @@ pub struct ServiceReservation {
 }
 
 /// A lock description this process opened itself. Dropping it unlocks the description, then
-/// closes it, so the flock ends here even while a child still holds a copy.
+/// closes it, so the flock ends here even while a child still holds a copy. Windows handles
+/// are opened non-inheritable and their byte-range lock ends when the handle closes.
 struct LockFile(File);
 
 impl std::ops::Deref for LockFile {
@@ -89,6 +103,7 @@ impl std::ops::DerefMut for LockFile {
     }
 }
 
+#[cfg(unix)]
 impl Drop for LockFile {
     fn drop(&mut self) {
         // SAFETY: the owned File keeps the descriptor valid for this syscall. Unlocking a
@@ -106,6 +121,7 @@ pub struct PidFileClaim {
 
 impl PidFileClaim {
     /// Exposed for diagnostics, never for inheritance or ownership transfer.
+    #[cfg(unix)]
     pub fn fileno(&self) -> Option<RawFd> {
         self.file.as_ref().map(|file| file.as_raw_fd())
     }
@@ -117,6 +133,7 @@ impl PidFileClaim {
 
     /// Publish a service reservation while still holding exclusion, then release.
     /// On failure the claim remains held; nonce cleanup touches only a minted nonce.
+    #[cfg(unix)]
     pub fn into_service_reservation(&mut self, backend: &str) -> io::Result<ServiceReservation> {
         let file = self
             .file
@@ -150,26 +167,26 @@ const PID_RECORD_MAX: u64 = 64;
 /// it is opened (a FIFO is never opened), the open neither follows a symlink nor waits, and at
 /// most one byte past a PID record is read.
 fn names_this_process(pid_file: &Path) -> bool {
+    bounded_pid(pid_file) == Some(std::process::id())
+}
+
+fn bounded_pid(pid_file: &Path) -> Option<u32> {
     let regular = |metadata: fs::Metadata| metadata.is_file() && metadata.len() <= PID_RECORD_MAX;
     if !fs::symlink_metadata(pid_file).is_ok_and(regular) {
-        return false;
+        return None;
     }
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(pid_file)
-    else {
-        return false;
-    };
+    let file = platform::open_regular_read(pid_file).ok()?;
     if !file.metadata().is_ok_and(regular) {
-        return false;
+        return None;
     }
     let mut text = String::new();
     file.take(PID_RECORD_MAX + 1)
         .read_to_string(&mut text)
-        .is_ok()
-        && text.len() as u64 <= PID_RECORD_MAX
-        && text.trim().parse::<u32>().ok() == Some(std::process::id())
+        .ok()?;
+    if text.len() as u64 > PID_RECORD_MAX {
+        return None;
+    }
+    text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -193,6 +210,9 @@ fn now() -> f64 {
 pub fn current_boot_id() -> &'static str {
     static BOOT: OnceLock<String> = OnceLock::new();
     BOOT.get_or_init(|| {
+        if cfg!(windows) {
+            return platform::select_boot_identity(true, "").into();
+        }
         if let Ok(value) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
             return if value.trim().is_empty() {
                 "boot:unknown".into()
@@ -253,28 +273,17 @@ fn boot_time_text(seconds: libc::time_t) -> String {
 
 fn open_lock(pid_file: &Path) -> io::Result<LockFile> {
     // std sets CLOEXEC atomically on Unix, including descriptors opened by
-    // concurrent threads while another thread launches a process.
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(suffixed(pid_file, ".lock"))
-        .map(LockFile)
-}
-
-fn try_lock(file: &File) -> io::Result<bool> {
-    // SAFETY: the borrowed File keeps the descriptor valid for this syscall.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock {
-        Ok(false)
-    } else {
-        Err(error)
-    }
+    // concurrent threads while another thread launches a process, and opens Windows
+    // handles non-inheritable.
+    platform::owner_only(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+    )
+    .open(suffixed(pid_file, ".lock"))
+    .map(LockFile)
 }
 
 fn read_record(file: &mut File) -> io::Result<Option<PidRecord>> {
@@ -363,16 +372,15 @@ fn write_role(file: &mut File, role: Role, generation: &BigInt, ack: Value) -> i
 }
 
 fn write_pid(pid_file: &Path) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut file = platform::owner_only(OpenOptions::new().write(true).create(true).truncate(true))
         .open(pid_file)?;
     file.write_all(std::process::id().to_string().as_bytes())?;
     file.sync_all()
 }
 
+/// Whether `gobby.pid` names another process that may still be running. An exited
+/// (zombie) owner has released every singleton descriptor and does not block, as in
+/// Python's `_pid_is_alive`; a process whose absence cannot be established does.
 fn other_pid_alive(pid_file: &Path) -> bool {
     let Some(pid) = fs::read_to_string(pid_file)
         .ok()
@@ -383,11 +391,7 @@ fn other_pid_alive(pid_file: &Path) -> bool {
     if pid <= 0 || pid as u32 == std::process::id() {
         return false;
     }
-    // SAFETY: signal 0 tests existence/permission without delivering a signal.
-    unsafe {
-        libc::kill(pid, 0) == 0
-            || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
-    }
+    platform::blocks_claim(platform::observe(pid as u32))
 }
 
 fn record_value(record: &PidRecord, key: &str) -> Option<Value> {
@@ -453,15 +457,31 @@ fn clear_stale(mut record: Option<PidRecord>) -> Option<PidRecord> {
 }
 
 pub fn claim_pid_file(pid_file: &Path, role: Role) -> io::Result<Option<PidFileClaim>> {
+    Ok(match acquire_direct(pid_file, role)? {
+        DirectClaim::Acquired(claim) => Some(claim),
+        DirectClaim::LockHeld(_) | DirectClaim::Refused => None,
+    })
+}
+
+/// Outcome of one direct acquisition attempt.
+enum DirectClaim {
+    Acquired(PidFileClaim),
+    /// Another description holds the lock; the opened description is kept for inspection.
+    LockHeld(LockFile),
+    /// The lock was won, but a live reservation or prior PID refuses the claim. Nothing was written.
+    Refused,
+}
+
+fn acquire_direct(pid_file: &Path, role: Role) -> io::Result<DirectClaim> {
     let mut file = open_lock(pid_file)?;
     if !try_lock(&file)? {
-        return Ok(None);
+        return Ok(DirectClaim::LockHeld(file));
     }
     let record = clear_stale(read_record(&mut file)?);
     if reservation_is_live(reservation(&record).as_ref(), now(), current_boot_id())
         || other_pid_alive(pid_file)
     {
-        return Ok(None);
+        return Ok(DirectClaim::Refused);
     }
     let generation = next_generation(&record);
     acquire_record(&mut file, |file| {
@@ -471,12 +491,91 @@ pub fn claim_pid_file(pid_file: &Path, role: Role) -> io::Result<Option<PidFileC
         }
         Ok(())
     })?;
-    Ok(Some(PidFileClaim {
+    Ok(DirectClaim::Acquired(PidFileClaim {
         file: Some(file),
         pid_file: pid_file.into(),
         role,
         generation,
     }))
+}
+
+/// Admission for a one-shot maintenance operation.
+pub enum MaintenanceAdmission {
+    /// A fresh maintenance claim; it releases when dropped, on every exit.
+    Acquired(PidFileClaim),
+    /// The caller's own unreleased daemon or maintenance claim already covers this PID path.
+    /// The caller keeps that claim alive through the operation.
+    HeldByThisProcess,
+}
+
+/// Why maintenance may not run. Neither variant carries text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaintenanceClaimError {
+    Busy(MaintenanceBusy),
+    /// Lock inspection, open or publication failed; there is no owner evidence.
+    Unavailable,
+}
+
+/// Who holds the singleton. Only a stable, fully checked daemon observation is verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaintenanceBusy {
+    VerifiedDaemon { pid: u32, generation: BigInt },
+    Unverified,
+}
+
+/// Admits one maintenance operation. `held` is the caller's own claim, if any: an
+/// unreleased daemon or maintenance claim for this exact `pid_file` admits without an open
+/// or a write. A released claim or one for another path is ignored, unlike Python's
+/// home-blind held-claim shortcut. Otherwise this acquires a maintenance claim with the
+/// direct-claim rules and never touches `gobby.pid`.
+pub fn require_maintenance_claim(
+    pid_file: &Path,
+    held: Option<&PidFileClaim>,
+) -> Result<MaintenanceAdmission, MaintenanceClaimError> {
+    if held.is_some_and(|claim| claim.file.is_some() && claim.pid_file == pid_file) {
+        return Ok(MaintenanceAdmission::HeldByThisProcess);
+    }
+    match acquire_direct(pid_file, Role::Maintenance) {
+        Ok(DirectClaim::Acquired(claim)) => Ok(MaintenanceAdmission::Acquired(claim)),
+        Ok(DirectClaim::LockHeld(mut file)) => Err(MaintenanceClaimError::Busy(
+            verified_daemon(pid_file, &mut file).unwrap_or(MaintenanceBusy::Unverified),
+        )),
+        Ok(DirectClaim::Refused) => Err(MaintenanceClaimError::Busy(MaintenanceBusy::Unverified)),
+        Err(_) => Err(MaintenanceClaimError::Unavailable),
+    }
+}
+
+/// Classifies a lock held by another description without writing. The record must be a
+/// stable, checksummed daemon record of this boot with no reservation, a positive
+/// generation, and a PID that `gobby.pid` names and that is positively running. Anything
+/// unreadable, changing or unproven is unverified.
+fn verified_daemon(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy> {
+    let mut raw = Vec::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_to_end(&mut raw).ok()?;
+    let record = decode_record(&raw)?;
+    let text = |key: &str| record_value(&record, key);
+    if text("state") != Some(json!("daemon"))
+        || text("role") != Some(json!("daemon"))
+        || text("reservation") != Some(Value::Null)
+        || text("boot_id") != Some(json!(current_boot_id()))
+    {
+        return None;
+    }
+    let pid = u32::try_from(text("pid")?.as_u64()?)
+        .ok()
+        .filter(|pid| *pid > 0)?;
+    let generation = decimal_generation(record.get("generation")?.get())
+        .filter(|generation| generation.sign() == Sign::Plus)?;
+    if bounded_pid(pid_file) != Some(pid) || platform::observe(pid) != ProcessObservation::Live {
+        return None;
+    }
+    let mut again = Vec::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_to_end(&mut again).ok()?;
+    // The owner must still hold the lock: a won lock here means it changed hands.
+    (again == raw && try_lock(file).ok() == Some(false))
+        .then_some(MaintenanceBusy::VerifiedDaemon { pid, generation })
 }
 
 /// Reads a held lock without requiring write permission on its inode.
@@ -518,11 +617,18 @@ pub fn probe_daemon_lock(pid_file: &Path) -> io::Result<ProbeState> {
     })
 }
 
+/// Windows nonce files belong to the native Windows service start (task #26175); until it
+/// lands a stale reservation is cleared in the record only.
+#[cfg(windows)]
+fn unlink_matching_nonce(_path: &Path, _nonce: &str) {}
+
+#[cfg(unix)]
 fn unlink_matching_nonce(path: &Path, nonce: &str) {
     // Python uses the same owner/mode/content validation as one-shot consume.
     let _ = consume_nonce(path, nonce);
 }
 
+#[cfg(unix)]
 fn create_nonce(path: &Path, nonce: &str) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -547,6 +653,7 @@ fn create_nonce(path: &Path, nonce: &str) -> io::Result<()> {
     result
 }
 
+#[cfg(unix)]
 fn validate_nonce_owner(info: &fs::Metadata) -> io::Result<()> {
     // SAFETY: getuid has no arguments or memory preconditions.
     if info.uid() != unsafe { libc::getuid() } || info.mode() & 0o7777 != 0o600 {
@@ -555,6 +662,7 @@ fn validate_nonce_owner(info: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn consume_nonce(path: &Path, expected: &str) -> io::Result<()> {
     validate_nonce_owner(&fs::metadata(path)?)?;
     if fs::read_to_string(path)? != expected {
@@ -563,6 +671,7 @@ fn consume_nonce(path: &Path, expected: &str) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+#[cfg(unix)]
 fn mint_reservation(
     file: &mut File,
     pid_file: &Path,
@@ -606,6 +715,7 @@ fn mint_reservation(
     })
 }
 
+#[cfg(unix)]
 pub fn reserve_service_start(pid_file: &Path, backend: &str) -> io::Result<ServiceReservation> {
     let mut file = open_lock(pid_file)?;
     if !try_lock(&file)? {
@@ -624,6 +734,7 @@ pub fn reserve_service_start(pid_file: &Path, backend: &str) -> io::Result<Servi
 }
 
 /// Explicit input keeps tests and async callers from mutating process-global env.
+#[cfg(unix)]
 pub fn convert_or_acquire_service_claim(
     pid_file: &Path,
     nonce_path: Option<&Path>,
@@ -669,6 +780,7 @@ pub fn convert_or_acquire_service_claim(
 }
 
 /// Python's marked-service branch selects conversion only for the exact value 1.
+#[cfg(unix)]
 pub fn claim_from_environment(pid_file: &Path) -> io::Result<Option<PidFileClaim>> {
     if std::env::var(SERVICE_LAUNCH_ENV).as_deref() == Ok("1") {
         let nonce = std::env::var_os(SERVICE_NONCE_ENV)
@@ -680,6 +792,7 @@ pub fn claim_from_environment(pid_file: &Path) -> io::Result<Option<PidFileClaim
     }
 }
 
+#[cfg(unix)]
 pub fn cancel_service_reservation(pid_file: &Path) -> io::Result<ProbeState> {
     let mut file = open_lock(pid_file)?;
     if !try_lock(&file)? {
@@ -696,6 +809,7 @@ pub fn cancel_service_reservation(pid_file: &Path) -> io::Result<ProbeState> {
     Ok(ProbeState::Absent)
 }
 
+#[cfg(unix)]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

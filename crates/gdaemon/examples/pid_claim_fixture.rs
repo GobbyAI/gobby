@@ -2,7 +2,8 @@
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use gobby_daemon::lifecycle::pid_file::{
-        Role, claim_from_environment, claim_pid_file, decode_record, reserve_service_start,
+        MaintenanceAdmission, claim_from_environment, decode_record, require_maintenance_claim,
+        reserve_service_start,
     };
     use std::io::{BufRead, Write};
     let mut args = std::env::args_os().skip(1);
@@ -44,13 +45,16 @@ fn main() -> anyhow::Result<()> {
     }
     let maintenance = matches!(mode, Some("maintenance" | "maintenance-fail"));
     let mut claim = if maintenance {
-        claim_pid_file(&path, Role::Maintenance)?
+        match require_maintenance_claim(&path, None).map_err(maintenance_label)? {
+            MaintenanceAdmission::Acquired(claim) => claim,
+            MaintenanceAdmission::HeldByThisProcess => anyhow::bail!("no claim was supplied"),
+        }
     } else {
-        claim_from_environment(&path)?
-    }
-    .ok_or_else(|| anyhow::anyhow!("claim refused"))?;
+        claim_from_environment(&path)?.ok_or_else(|| anyhow::anyhow!("claim refused"))?
+    };
+    let suffix = if maintenance { " acquired" } else { "" };
     println!(
-        "ready {} {}",
+        "ready {} {}{suffix}",
         std::process::id(),
         claim.fileno().expect("held claim")
     );
@@ -164,7 +168,9 @@ fn same_process(
     path: &std::path::Path,
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> anyhow::Result<()> {
-    use gobby_daemon::lifecycle::pid_file::{Role, claim_pid_file};
+    use gobby_daemon::lifecycle::pid_file::{
+        MaintenanceAdmission, Role, claim_pid_file, require_maintenance_claim,
+    };
     use std::ffi::OsStr;
     use std::io::{BufRead, Write};
 
@@ -195,19 +201,30 @@ fn same_process(
         return Ok(());
     }
 
-    let mut acquired =
-        claim_pid_file(path, Role::Maintenance)?.ok_or_else(|| anyhow::anyhow!("claim refused"))?;
-    println!(
-        "ready {} {}",
-        std::process::id(),
-        acquired
-            .fileno()
-            .ok_or_else(|| anyhow::anyhow!("maintenance claim lacks descriptor"))?
-    );
+    let admission = require_maintenance_claim(path, Some(&held)).map_err(maintenance_label)?;
+    let (fd, label) = match &admission {
+        MaintenanceAdmission::Acquired(claim) => (claim.fileno(), "acquired"),
+        MaintenanceAdmission::HeldByThisProcess => (held.fileno(), "held_by_this_process"),
+    };
+    let fd = fd.ok_or_else(|| anyhow::anyhow!("admitted claim lacks descriptor"))?;
+    println!("ready {} {fd} {label}", std::process::id());
     std::io::stdout().flush()?;
     stdin.read_line(&mut line)?;
-    acquired.release();
+    drop(admission);
     Ok(())
+}
+
+/// The test-only projection of a maintenance refusal; production errors carry no text.
+#[cfg(unix)]
+fn maintenance_label(
+    error: gobby_daemon::lifecycle::pid_file::MaintenanceClaimError,
+) -> anyhow::Error {
+    use gobby_daemon::lifecycle::pid_file::{MaintenanceBusy, MaintenanceClaimError};
+    anyhow::anyhow!(match error {
+        MaintenanceClaimError::Busy(MaintenanceBusy::VerifiedDaemon { .. }) => "verified_daemon",
+        MaintenanceClaimError::Busy(MaintenanceBusy::Unverified) => "unverified",
+        MaintenanceClaimError::Unavailable => "unavailable",
+    })
 }
 
 #[cfg(not(unix))]
@@ -218,21 +235,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    enum Observation {
-        Gone,
-        Exited,
-        Live,
-        Indeterminate,
-    }
+    use gobby_daemon::lifecycle::pid_file::platform::{
+        ProcessObservation as Observation, blocks_claim, select_boot_identity,
+    };
 
     fn windows_blocks_claim(observation: Observation) -> bool {
-        // Model the current policy: only a definitively absent PID admits.
-        !matches!(observation, Observation::Gone)
+        // The production policy the Windows observation feeds.
+        blocks_claim(observation)
     }
 
     fn windows_boot_identity(native_boot_identity: &str) -> &str {
-        // The current policy has no Windows selector when given a boot identity.
-        native_boot_identity
+        // The production selector, asked for the Windows host family on any host.
+        select_boot_identity(true, native_boot_identity)
     }
 
     #[test]

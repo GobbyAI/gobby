@@ -71,6 +71,10 @@ nix = { version = "0.29", default-features = false, features = ["user"] }
 [target.'cfg(not(unix))'.dependencies]
 dirs = "6"
 
+# The singleton's prior-PID observation: OpenProcess and a zero-timeout wait.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
