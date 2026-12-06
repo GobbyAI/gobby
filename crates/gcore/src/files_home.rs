@@ -522,28 +522,53 @@ impl FilesHome {
         }
     }
 
-    /// Red stand-in: enumerates the held root itself.
-    #[cfg(test)]
+    /// Opens the held root itself for enumeration, through an independent descriptor; pages
+    /// come from [`Self::next_directory_page`].
     pub fn scan_root(&self) -> Result<DirectoryScan, FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            self.scan_root_unix().map(|state| DirectoryScan { state })
+        }
+        #[cfg(not(unix))]
+        {
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
-    /// Red stand-in: the identity of the descendant directory at `rel`, opened no-follow.
-    #[cfg(test)]
+    /// The identity of the descendant directory at `rel`, opened without following a
+    /// symlink. A symlink or non-directory is refused.
     pub fn dir_identity(&self, rel: &RelPath) -> Result<Identity, FilesHomeError> {
-        let _ = rel;
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            self.dir_identity_unix(rel)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel;
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
-    /// Red stand-in: removes the directory tree at `rel` only when its root is `expected`.
-    #[cfg(test)]
+    /// Removes the directory tree at `rel` only when its root is the directory `expected`
+    /// identifies. The root is captured first, as `unlink_if` does: another object is
+    /// restored (`Changed`) or parked (`Conflict`). The tree is then emptied bottom-up through
+    /// held descriptors, never following a symlink or crossing a device. A failure before any
+    /// removal restores the tree; after one, the partial tree stays parked and the error names
+    /// it with `CaptureStep::TreeRemove`. A symlink or non-directory root is refused.
     pub fn remove_tree_if(
         &self,
         rel: &RelPath,
         expected: Identity,
     ) -> Result<Unlinked, FilesHomeError> {
-        let _ = (rel, expected);
-        Err(FilesHomeError::Unsupported)
+        #[cfg(unix)]
+        {
+            self.remove_tree_if_unix(rel, expected)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel, expected);
+            Err(FilesHomeError::Unsupported)
+        }
     }
 }
 

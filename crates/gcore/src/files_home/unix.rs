@@ -20,6 +20,8 @@ use super::{
     Identity, Published, RelName, RelPath, Unlinked, Untrusted,
 };
 
+mod tree;
+
 /// The size of one streamed read or write.
 const CHUNK: usize = 64 * 1024;
 
@@ -67,7 +69,8 @@ struct Parent {
 }
 
 pub(super) struct DirectoryScanState {
-    rel: RelPath,
+    /// The scanned descendant; `None` for the held root itself.
+    rel: Option<RelPath>,
     root: Identity,
     directory: Identity,
     stream: sys::DirectoryStream,
@@ -403,7 +406,7 @@ impl FilesHome {
         )
         .map_err(|error| refuse_component(parent.directory.as_raw_fd(), &parent.leaf, error))?;
         let scan = DirectoryScanState {
-            rel: rel.clone(),
+            rel: Some(rel.clone()),
             root: self.held.root_anchor.identity,
             directory: sys::identity(&sys::fstat(fd.as_fd())?),
             stream: sys::DirectoryStream::open(fd)?,
@@ -417,8 +420,11 @@ impl FilesHome {
         if self.held.root_anchor.identity != scan.root {
             return Err(FilesHomeError::IdentityChanged);
         }
+        let Some(rel) = &scan.rel else {
+            return Ok(());
+        };
         let parent = self
-            .open_parent(&scan.rel)
+            .open_parent(rel)
             .map_err(|_| FilesHomeError::IdentityChanged)?;
         let status = sys::stat_at(parent.directory.as_raw_fd(), &parent.leaf)
             .map_err(|_| FilesHomeError::IdentityChanged)?;
@@ -644,7 +650,13 @@ impl FilesHome {
             Err(error) => return Err(error),
         };
         let directory = parent.directory.as_raw_fd();
-        self.unlink_captured(directory, &parent.leaf, capture.as_raw_fd(), expected)
+        self.unlink_captured(
+            directory,
+            &parent.leaf,
+            capture.as_raw_fd(),
+            expected,
+            false,
+        )
     }
 
     /// Removes this publication's stage `temp`, which holds `file`. An export hold takes the
@@ -662,7 +674,7 @@ impl FilesHome {
         }
         let staged = sys::identity(&sys::fstat(file.as_fd())?);
         let capture = self.capture().ok_or(FilesHomeError::CaptureUnavailable)?;
-        match self.unlink_captured(directory, temp, capture.as_raw_fd(), staged)? {
+        match self.unlink_captured(directory, temp, capture.as_raw_fd(), staged, false)? {
             Unlinked::Removed | Unlinked::Missing => Ok(()),
             Unlinked::Changed => {
                 Err(io::Error::other("the staging name holds another object").into())
@@ -677,13 +689,15 @@ impl FilesHome {
 
     /// Moves `leaf` below `directory` into `capture`, then removes it there only when it is the
     /// object `expected` identifies; another object is restored to `leaf`, or parked when a
-    /// third took that name meanwhile.
+    /// third took that name meanwhile. With `tree`, the expected directory's descendants are
+    /// removed first, bottom-up (`tree::remove_captured_tree`).
     fn unlink_captured(
         &self,
         directory: RawFd,
         leaf: &CStr,
         capture: RawFd,
         expected: Identity,
+        tree: bool,
     ) -> Result<Unlinked, FilesHomeError> {
         let captured = RelName(Uuid::new_v4().simple().to_string());
         let captured_name = sys::c_name(captured.0.as_bytes())?;
@@ -726,6 +740,17 @@ impl FilesHome {
             Err(error) => return Err(recover(CaptureStep::Stat, error)),
         };
         if sys::identity(&status) == expected {
+            if tree {
+                return match self.remove_captured_tree(capture, &captured_name, &status) {
+                    Ok(()) => Ok(Unlinked::Removed),
+                    Err(tree::Removal::Untouched(step, error)) => Err(recover(step, error)),
+                    Err(tree::Removal::Partial) => Err(FilesHomeError::AfterCapture {
+                        step: CaptureStep::TreeRemove,
+                        parked: Some(captured),
+                        restored: false,
+                    }),
+                };
+            }
             let flags = if sys::kind(&status) == libc::S_IFDIR {
                 libc::AT_REMOVEDIR
             } else {
