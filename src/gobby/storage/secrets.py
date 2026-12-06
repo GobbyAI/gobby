@@ -572,7 +572,9 @@ class SecretStore:
     ) -> SecretInfo:
         """Encrypt and store a secret (upsert)."""
         if category not in VALID_CATEGORIES:
-            raise ValueError(f"Invalid category '{category}'. Must be one of: {VALID_CATEGORIES}")
+            raise ValueError(
+                f"Invalid category '{category}'. Must be one of: {sorted(VALID_CATEGORIES)}"
+            )
 
         name = normalize_and_validate_secret_name(name)
         scope_id = _write_project_id(project_id)
