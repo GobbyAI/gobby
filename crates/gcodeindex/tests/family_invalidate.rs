@@ -4,9 +4,11 @@ mod support;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode, header};
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
 use serde_json::{Value, json};
 use support::{
     FOREIGN, FOREIGN_PROJECT, Fixture, HUB, PROJECT, admitted_get, answer_request, family, runtime,
@@ -346,4 +348,52 @@ fn invalidate_follows_python_gates_and_errors() {
             json!({"error": "Code indexer not available"}),
         ),
     );
+}
+
+#[test]
+fn invalidate_deletes_nothing_once_the_write_fence_is_lost() {
+    let fixture = Fixture::new();
+    seed_state(&fixture, PROJECT);
+    let token = gobby_core::grant::deployment_token(fixture.home(false));
+    let runtime = runtime();
+    let lost: [(&str, fn(&Pool, &str)); 2] = [
+        ("a revoked fence", |pool, _| pool.revoke_fence()),
+        ("an epoch with no lease row", |pool, token| {
+            pool.rebind_fence(WriteFence::new(token, 1));
+        }),
+    ];
+    for (case, lose) in lost {
+        let context = fixture.context(fixture.home(false), Extensions::new());
+        lose(&context.serve_pool().expect("fixture serve pool"), &token);
+        let mut router = family().router().with_state(context);
+        assert_eq!(
+            runtime.block_on(post(&mut router, project_body(PROJECT))),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"status": "error", "message": "Internal server error", "error_logged": true}),
+            ),
+            "{case}",
+        );
+        assert_eq!(state_counts(&fixture, HUB, PROJECT), [1, 1, 1, 1], "{case}");
+    }
+
+    let mut conn =
+        connect_readwrite_without_grant(fixture.database().url()).expect("fixture database");
+    conn.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, 1, 'fixture-secret')",
+        &[&token],
+    )
+    .expect("seed the lease row at the fence's epoch");
+    let context = fixture.context(fixture.home(false), Extensions::new());
+    context
+        .serve_pool()
+        .expect("fixture serve pool")
+        .rebind_fence(WriteFence::new(&token, 1));
+    let mut router = family().router().with_state(context);
+    assert_eq!(
+        runtime.block_on(post(&mut router, project_body(PROJECT))),
+        recorded_response(INVALIDATE_OK),
+    );
+    assert_eq!(state_counts(&fixture, HUB, PROJECT), [0, 0, 0, 1]);
 }
