@@ -1720,7 +1720,7 @@ def test_live_owners_read_history_once_for_all_held_paths(guard_harness: GuardHa
         "task_edited_checkout_times": {h.foreign_task.id: {root: times}},
         "session_unclaimed_edits": {root: {"src/next": {"edited_at": 7.0}}},
     }
-    with patch.object(SessionVariableManager, "get_variable_subset", return_value=variables):
+    with patch.object(SessionVariableManager, "layer_variable_subset", return_value=variables):
         owners = _live_path_owners(
             h.db, checkout_root=root, exclude_session_id=h.current_session.id
         )
