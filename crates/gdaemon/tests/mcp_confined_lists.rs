@@ -375,9 +375,16 @@ fn the_tool_lists_create_no_other_confined_admission() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         let fixture = Fixture::new(&hub, None).await;
+        for path in ["/api/mcp/tools", "/api/mcp/fixture-internal/tools"] {
+            let (status, body) = fixture.request(Method::HEAD, path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "HEAD {path}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).expect("not-found response"),
+                json!({"detail": "Not Found"}),
+                "HEAD {path}"
+            );
+        }
         for (method, path, session) in [
-            (Method::HEAD, "/api/mcp/tools", None),
-            (Method::HEAD, "/api/mcp/fixture-internal/tools", None),
             (Method::GET, "/mcp", Some(OTHER_SESSION)),
             (Method::GET, "/mcp", None),
             (Method::POST, "/mcp", None),
