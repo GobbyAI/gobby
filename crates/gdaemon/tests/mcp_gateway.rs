@@ -99,7 +99,7 @@ struct FixtureFamily {
     dispatched: Shared<Vec<Value>>,
 }
 
-fixture_args!(FixtureArgs { "text" });
+fixture_args!(FixtureArgs { "text", "x" });
 
 impl ToolFamily for FixtureFamily {
     fn server(&self) -> ToolServer {
@@ -648,6 +648,37 @@ async fn a_fixture_tool_call_is_served_natively_in_a_session_the_relayed_initial
     assert!(
         count(&native.probes) >= 1,
         "the session is probed live before the call is served"
+    );
+}
+
+#[tokio::test]
+async fn the_call_tool_wrapper_preserves_omitted_null_and_present_arguments() {
+    let native = Native::new().await;
+    let (stub, _) = counting_stub(json!({})).await;
+    let home = tempfile::tempdir().expect("home");
+    let (addr, task) = session_door(&native.door(Presents::ReplayKey), stub, home.path()).await;
+    let host = format!("127.0.0.1:{}", addr.port());
+    let rows = [json!({}), json!({"x": null}), json!({"x": 1})];
+    for arguments in &rows {
+        let invocation = json!({
+            "tool": "call_tool",
+            "arguments": {
+                "server_name": FIXTURE_SERVER,
+                "tool_name": FIXTURE_TOOL,
+                "arguments": arguments,
+                "session_id": CALLER_REF,
+            },
+        });
+        let answer = session_call_as(addr, &host, &invocation)
+            .await
+            .expect("the wrapped call answers");
+        assert_eq!(answer["result"]["isError"], false, "{arguments}: {answer}");
+    }
+    task.abort();
+    assert_eq!(
+        *native.dispatched.lock().expect("dispatches"),
+        rows,
+        "the handler receives no x key, x as null, and x as 1, respectively"
     );
 }
 
