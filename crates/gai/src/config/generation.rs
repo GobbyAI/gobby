@@ -105,12 +105,22 @@ impl AiConfigSnapshot {
         }
     }
 
+    /// The named endpoint's API key from this snapshot's own binding. An unknown endpoint
+    /// is unresolved, as Python raises for it; a known endpoint with no key has none.
     pub async fn generation_endpoint_key(
         &self,
-        _name: &str,
-        _secrets: &dyn SecretSource,
+        name: &str,
+        secrets: &dyn SecretSource,
     ) -> Result<Option<String>, BindingError> {
-        Err(BindingError::Unavailable)
+        let key = format!("ai.generation.endpoints.{name}.api_key");
+        let known = matches!(
+            field(self.generation_config(), "endpoints"),
+            Json::Object(endpoints) if endpoints.iter().any(|(endpoint, _)| endpoint == name)
+        );
+        if !known {
+            return Err(BindingError::Unresolved { key });
+        }
+        self.secret_value(&key, secrets).await
     }
 }
 
