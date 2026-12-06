@@ -19,6 +19,7 @@ from gobby.hooks._path_scope import checkout_root
 from gobby.hooks.checkout_reads import event_machine_id
 from gobby.hooks.events import tool_execution_id
 from gobby.hooks.normalization import is_shell_tool, tool_input_error
+from gobby.storage.hub.read_scope import SESSION_VARIABLES_TABLES, scoped_read
 from gobby.storage.sessions._constants import LIVE_SESSION_STATUS_ORDER
 from gobby.storage.sessions._contested_expiry import PROJECT_SESSION_VARIABLES_SQL
 from gobby.utils.daemon_git import GitFailed, GitOk, GitResult, daemon_git, parse_porcelain_v1_z
@@ -575,6 +576,7 @@ _OWNER_VARIABLE_KEYS = (
     "task_edited_checkout_times",
     "session_unclaimed_edits",
 )
+_OWNER_FLEET_TABLES = SESSION_VARIABLES_TABLES | {"sessions", "projects"}
 
 
 def _live_path_owners(
@@ -585,25 +587,34 @@ def _live_path_owners(
     exclude_session_id: str | None = None,
 ) -> dict[str, tuple[ForeignPathOwner, ...]]:
     key_scope = variable_key_scope(_OWNER_VARIABLE_KEYS)
-    # One read projects every live session's owner variables; a missing row reads as unstored.
-    rows = db.fetchall(
-        f"""
-        SELECT sessions.id AS session_id, sessions.seq_num AS session_seq_num,
-               sessions.project_id AS project_id, projects.name AS project_name,
-               sv.session_id IS NOT NULL AS stored, {PROJECT_SESSION_VARIABLES_SQL} AS variables
-        FROM sessions
-        LEFT JOIN projects ON projects.id = sessions.project_id
-        LEFT JOIN session_variables sv ON sv.session_id = sessions.id
-        WHERE sessions.id IS DISTINCT FROM %s AND sessions.status = ANY(%s)
-          AND sessions.machine_id = %s
-        ORDER BY sessions.seq_num
-        """,
-        (key_scope, exclude_session_id, list(LIVE_SESSION_STATUS_ORDER), event_machine_id()),
+    machine_id = event_machine_id()
+    # One read projects every live session's owner variables, and every scan in one hook
+    # event reuses that snapshot; a missing row reads as unstored.
+    rows = scoped_read(
+        db,
+        ("live_path_owner_fleet", machine_id, tuple(key_scope)),
+        _OWNER_FLEET_TABLES,
+        lambda: db.fetchall(
+            f"""
+            SELECT sessions.id AS session_id, sessions.seq_num AS session_seq_num,
+                   sessions.project_id AS project_id, projects.name AS project_name,
+                   sv.session_id IS NOT NULL AS stored,
+                   {PROJECT_SESSION_VARIABLES_SQL} AS variables
+            FROM sessions
+            LEFT JOIN projects ON projects.id = sessions.project_id
+            LEFT JOIN session_variables sv ON sv.session_id = sessions.id
+            WHERE sessions.status = ANY(%s) AND sessions.machine_id = %s
+            ORDER BY sessions.seq_num
+            """,
+            (key_scope, list(LIVE_SESSION_STATUS_ORDER), machine_id),
+        ),
     )
     variable_manager = SessionVariableManager(db)
     live_sessions: list[tuple[Any, str, dict[str, Any], AbstractSet[str]]] = []
     for row in rows:
         owner_session_id = str(row["session_id"])
+        if owner_session_id == exclude_session_id:
+            continue
         variables = variable_manager.layer_variable_subset(row, key_scope)
         held: AbstractSet[str] = session_dirty_file_set_for_checkout(variables, checkout_root)
         if paths is not None:
