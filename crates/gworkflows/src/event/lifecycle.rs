@@ -2,6 +2,51 @@ use std::fmt;
 
 use gobby_core::json::Json;
 
+/// Populate common provider correlation fields from normalized event data.
+pub fn correlate_hook_lifecycle(event: &mut super::HookEvent) {
+    let data = &event.data;
+    let first_text = |keys: &[&str]| {
+        keys.iter()
+            .filter_map(|&key| data.get(key).and_then(serde_json::Value::as_str))
+            .find(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let lifecycle = &mut event.lifecycle;
+    if lifecycle
+        .provider_turn_key
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        lifecycle.provider_turn_key = first_text(&["turn_id", "turnId", "prompt_id", "promptId"]);
+    }
+    if lifecycle.request_id.as_deref().is_none_or(str::is_empty) {
+        lifecycle.request_id = first_text(&[
+            "request_id",
+            "requestId",
+            "interaction_id",
+            "interactionId",
+            "elicitation_id",
+            "elicitationId",
+            "item_id",
+            "itemId",
+            "tool_call_id",
+            "toolCallId",
+            "tool_use_id",
+            "toolUseId",
+        ]);
+    }
+    if lifecycle.wait_token.as_deref().is_none_or(str::is_empty) {
+        lifecycle.wait_token.clone_from(&lifecycle.request_id);
+    }
+    if lifecycle.protocol_cursor.is_none() {
+        // A present transcript cursor masks the fallback even when invalid.
+        lifecycle.protocol_cursor = data
+            .get("transcript_cursor")
+            .or_else(|| data.get("protocol_cursor"))
+            .and_then(|cursor| ProtocolCursor::try_from(&Json::from(cursor)).ok());
+    }
+}
+
 /// The normalized reason for a turn ending, when known.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TurnDisposition {
