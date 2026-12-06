@@ -68,7 +68,7 @@ impl Case {
         &self,
         request: Request<Body>,
         from: SocketAddr,
-    ) -> Result<Caller, Response<Body>> {
+    ) -> Result<Caller, Box<Response<Body>>> {
         let mut request = request;
         self.state.auth.authenticate(&mut request).await.unwrap();
         let (parts, body) = request.into_parts();
@@ -94,7 +94,7 @@ impl Case {
         assert!(!response.headers().contains_key(RETRY_AFTER));
         assert!(!self.ports.stop.in_progress());
         self.assert_no_marker();
-        response_json(response).await
+        response_json(*response).await
     }
 
     fn assert_no_marker(&self) {
@@ -315,7 +315,7 @@ async fn port_unavailability(failure: Failure, managed: bool) {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[RETRY_AFTER], "1");
     assert_eq!(
-        response_json(response).await,
+        response_json(*response).await,
         json!({"status":"unavailable","backend":{"state":"down","target":peer().to_string()}})
     );
     assert_eq!(
@@ -624,7 +624,7 @@ async fn signed_body_over_limit_refuses() {
     let response = case.admit(request, peer()).await.unwrap_err();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        response_json(response).await["code"],
+        response_json(*response).await["code"],
         "signed_request_rejected"
     );
     case.assert_no_port_call();
