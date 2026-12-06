@@ -16,7 +16,7 @@ mod class_b;
 mod class_b_door;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::fixture_database::migrated_database;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -286,6 +286,11 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// A verifier on the run database's pool. Built inside a runtime.
 fn run_verifier(run: &RunDatabase) -> SessionCookieVerifier {
+    SessionCookieVerifier::new(run_pool(run))
+}
+
+/// The run database's pool. Built inside a runtime.
+fn run_pool(run: &RunDatabase) -> Arc<Pool> {
     let pool = Pool::build(
         run.url(),
         PoolSettings {
@@ -295,7 +300,7 @@ fn run_verifier(run: &RunDatabase) -> SessionCookieVerifier {
         },
     )
     .expect("a run database pool");
-    SessionCookieVerifier::new(Arc::new(pool))
+    Arc::new(pool)
 }
 
 /// Run each token through a verifier on the run database's pool, in order.
@@ -567,6 +572,73 @@ fn unknown_and_malformed_tokens_are_session_invalid() {
         ]
     );
     assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
+}
+
+/// 2030-01-01T00:00:00Z, a session expiry far ahead of the hub's clock.
+const FUTURE_EXPIRY: &str = "2030-01-01 00:00:00+00";
+const FUTURE_EXPIRY_UNIX: u64 = 1_893_456_000;
+/// 2020-01-01T00:00:00Z, a session expiry long behind the hub's clock.
+const PAST_EXPIRY: &str = "2020-01-01 00:00:00+00";
+const PAST_EXPIRY_UNIX: u64 = 1_577_836_800;
+
+/// Insert a session row for `token` that expires at the fixed instant `expires_at`.
+fn insert_session_expiring_at(client: &mut postgres::Client, token: &str, expires_at: &str) {
+    client
+        .execute(
+            "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \
+             VALUES (gen_random_uuid(), $1::text::uuid, $2, $3::text::timestamptz)",
+            &[&USER, &sha256_hex(token), &expires_at],
+        )
+        .expect("insert the session row");
+}
+
+/// Verify `token` with the host clock reading `now`.
+fn verify_with_host_clock(run: &RunDatabase, token: &str, now: SystemTime) -> Admission {
+    runtime().block_on(async {
+        SessionCookieVerifier::with_clock(run_pool(run), Arc::new(move || now))
+            .verify(token)
+            .await
+    })
+}
+
+/// Python's `utc_now() > expires_at` reads the daemon host's clock, so a session whose expiry
+/// the host clock has passed is refused and deleted while the hub's clock is still before it.
+#[test]
+fn a_session_past_expiry_on_the_host_clock_is_refused_and_deleted() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session_expiring_at(&mut client, EXPIRED_TOKEN, FUTURE_EXPIRY);
+    let just_past = UNIX_EPOCH + Duration::from_secs(FUTURE_EXPIRY_UNIX) + Duration::from_micros(1);
+    assert_eq!(
+        verify_with_host_clock(&run, EXPIRED_TOKEN, just_past),
+        session_invalid()
+    );
+    assert_eq!(session_rows(&mut client, EXPIRED_TOKEN), 0);
+}
+
+/// The comparison is strict and on the host clock: a session is live at its expiry instant,
+/// and live while the host clock is before an expiry the hub's clock has passed.
+#[test]
+fn a_session_is_live_until_the_host_clock_passes_its_expiry() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session_expiring_at(&mut client, LIVE_TOKEN, FUTURE_EXPIRY);
+    insert_session_expiring_at(&mut client, EXPIRED_TOKEN, PAST_EXPIRY);
+    let at_expiry = UNIX_EPOCH + Duration::from_secs(FUTURE_EXPIRY_UNIX);
+    let before_expiry = UNIX_EPOCH + Duration::from_secs(PAST_EXPIRY_UNIX - 1);
+    let admitted = Admission::Admitted(Caller::Browser {
+        user_id: USER.to_owned(),
+    });
+    assert_eq!(
+        [
+            verify_with_host_clock(&run, LIVE_TOKEN, at_expiry),
+            verify_with_host_clock(&run, EXPIRED_TOKEN, before_expiry),
+        ],
+        [admitted.clone(), admitted]
+    );
+    assert_eq!(session_rows(&mut client, EXPIRED_TOKEN), 1);
 }
 
 /// The admin lifecycle cookie port reads the front door's own verifier: a live row is
