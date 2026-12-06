@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -99,12 +100,21 @@ pub async fn verify_cookie(verifier: Option<&SessionCookieVerifier>, token: &str
 /// (`src/gobby/storage/hub/postgres_pool.py:405-425`), and request authentication opens none.
 pub struct SessionCookieVerifier {
     pool: Arc<Pool>,
+    clock: Clock,
 }
 
+/// The host clock a session's expiry is compared against.
+type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
 impl SessionCookieVerifier {
-    /// A verifier reading through `pool`.
+    /// A verifier reading through `pool`, comparing expiry against the host clock.
     pub fn new(pool: Arc<Pool>) -> Self {
-        Self { pool }
+        Self::with_clock(pool, Arc::new(SystemTime::now))
+    }
+
+    /// A verifier reading through `pool`, comparing expiry against `clock`.
+    pub fn with_clock(pool: Arc<Pool>, clock: Clock) -> Self {
+        Self { pool, clock }
     }
 
     /// The admission for a class A token: the session's user when its row is live, and a
@@ -134,12 +144,9 @@ impl SessionCookieVerifier {
 
     async fn lookup(&self, hash: &str) -> anyhow::Result<Admission> {
         let client = self.pool.get().await?;
-        // Python compares `utc_now() > expires_at`; here the comparison runs on the hub's
-        // clock, and the user is read in the same statement.
         let row = client
             .query_opt(
-                "SELECT user_id::text, clock_timestamp() > expires_at \
-                 FROM auth_sessions WHERE token_hash = $1",
+                "SELECT user_id::text, expires_at FROM auth_sessions WHERE token_hash = $1",
                 &[&hash],
             )
             .await?;
@@ -148,8 +155,10 @@ impl SessionCookieVerifier {
         let Some(row) = row else {
             return Ok(session_invalid());
         };
-        let expired: bool = row.try_get(1)?;
-        if expired {
+        // Python's `utc_now() > expires_at`: strictly past expiry on the daemon host's clock,
+        // whatever the hub's clock reads.
+        let expires_at: SystemTime = row.try_get(1)?;
+        if (self.clock)() > expires_at {
             // `AuthStore.delete_session`: the row named by the hash is removed on read.
             let deleted = self
                 .pool
