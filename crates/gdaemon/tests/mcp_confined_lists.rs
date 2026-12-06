@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
-use gobby_core::admission::AgentClaims;
+use axum::http::request::Parts;
+use axum::http::{Method, Request, Response, StatusCode};
+use gobby_core::admission::{AgentClaims, InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::route_family::BoxFut;
@@ -78,6 +79,18 @@ impl CapabilityLiveness for Live {
     }
 }
 
+struct NoBackend;
+
+impl InternalCall for NoBackend {
+    fn forward<'a>(
+        &'a self,
+        _: &'a Parts,
+        _: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async { Err(InternalCallError::Unavailable) })
+    }
+}
+
 struct Fixture {
     door: FrontDoor,
     cookie: String,
@@ -93,6 +106,7 @@ impl Fixture {
         )
         .expect("Native table");
         let mut extensions = Extensions::new();
+        extensions.insert(Arc::new(NoBackend) as Arc<dyn InternalCall>);
         extensions.insert(NativeTools::new(registry, table, Arc::new(FixtureSessions)));
         if let Some(external) = external {
             extensions.insert(ExternalTools(external));
