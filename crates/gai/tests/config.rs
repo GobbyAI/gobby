@@ -361,3 +361,271 @@ async fn snapshot_captures_config_and_secret_bindings_atomically() {
     drop(pool);
     database.teardown().expect("drop the isolated run database");
 }
+
+#[test]
+fn generation_accessors_apply_profile_defaults() {
+    let defaults = snapshot(json!({})).unwrap().generation_profiles();
+    let entries = |tier: &str| {
+        defaults[tier]
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.candidate.as_str(),
+                    candidate.reasoning_effort.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(defaults.len(), 3);
+    assert_eq!(
+        entries("feature_low"),
+        [("codex/gpt-5.6-luna", None), ("claude/haiku", None)]
+    );
+    assert_eq!(
+        entries("feature_mid"),
+        [("codex/gpt-6-luna", None), ("claude/sonnet", None)]
+    );
+    assert_eq!(
+        entries("feature_high"),
+        [
+            ("codex/gpt-5.6-sol", Some("xhigh")),
+            ("claude/opus", Some("high"))
+        ]
+    );
+
+    let overrides = snapshot(json!({
+        "ai.generation.profile_defaults.feature_low": [
+            {"candidate": "CODEX/gpt-fixture", "reasoning_effort": " XHIGH "},
+            "claude/haiku",
+            "codex/gpt-fixture",
+        ],
+        "ai.generation.profile_defaults.feature_high": [],
+    }))
+    .unwrap()
+    .generation_profiles();
+    assert_eq!(overrides["feature_mid"], defaults["feature_mid"]);
+    assert!(overrides["feature_high"].is_empty());
+    let low = &overrides["feature_low"];
+    assert_eq!(low.len(), 2);
+    assert_eq!(low[0].candidate, "codex/gpt-fixture");
+    assert_eq!(low[0].reasoning_effort.as_deref(), Some("xhigh"));
+    assert_eq!(low[1].candidate, "claude/haiku");
+    assert_eq!(low[1].reasoning_effort, None);
+}
+
+#[test]
+fn generation_accessors_project_endpoints_and_redact_debug() {
+    let snapshot = snapshot(json!({
+        "ai.generation.endpoints.responses.api_base": "https://fixture-endpoint.example.test/v1?route=fixture-query",
+        "ai.generation.endpoints.responses.wire_api": "responses",
+        "ai.generation.endpoints.responses.model": "fixture-model",
+        "ai.generation.endpoints.responses.api_key": "fixture-key-text",
+        "ai.generation.endpoints.responses.tool_chat": true,
+        "ai.generation.endpoints.responses.probed_model": "fixture-served-model",
+        "ai.generation.endpoints.responses.input_modalities": ["text", "image"],
+        "ai.generation.endpoints.responses.probed_json": true,
+        "ai.generation.endpoints.responses.probed_tools": false,
+        "ai.generation.endpoints.ollama.api_base": "http://127.0.0.1:11434",
+        "ai.generation.endpoints.ollama.protocol": "ollama",
+        "ai.generation.endpoints.ollama.model": "fixture-ollama-model",
+    })).unwrap();
+    let endpoints = snapshot.generation_endpoints();
+    assert_eq!(endpoints.len(), 2);
+    let responses = &endpoints["responses"];
+    assert_eq!(responses.protocol, "openai-compatible");
+    assert_eq!(responses.wire_api, "responses");
+    assert_eq!(
+        responses.api_base,
+        "https://fixture-endpoint.example.test/v1?route=fixture-query"
+    );
+    assert_eq!(responses.model, "fixture-model");
+    assert!(responses.tool_chat);
+    assert_eq!(
+        responses.probed_model.as_deref(),
+        Some("fixture-served-model")
+    );
+    assert_eq!(
+        responses.input_modalities.as_deref(),
+        Some(["text".into(), "image".into()].as_slice())
+    );
+    assert_eq!(responses.probed_json, Some(true));
+    assert_eq!(responses.probed_tools, Some(false));
+    let ollama = &endpoints["ollama"];
+    assert_eq!(ollama.protocol, "ollama");
+    assert_eq!(ollama.wire_api, "chat-completions");
+    assert!(!ollama.tool_chat);
+    assert_eq!(ollama.probed_model, None);
+    assert_eq!(ollama.input_modalities, None);
+    assert_eq!(ollama.probed_json, None);
+    assert_eq!(ollama.probed_tools, None);
+    let debug = format!("{endpoints:?}");
+    assert!(debug.contains("[redacted]"));
+    for sentinel in [
+        "fixture-endpoint.example.test",
+        "fixture-query",
+        "fixture-key-text",
+    ] {
+        assert!(!debug.contains(sentinel), "endpoint debug leaks {sentinel}");
+    }
+}
+
+#[test]
+fn generation_accessors_clamp_budgets() {
+    let defaults = snapshot(json!({})).unwrap().generation_budgets();
+    assert_eq!(defaults.timeout_seconds, 1200.0);
+    assert_eq!(defaults.candidate_timeout_seconds, 30.0);
+    assert_eq!(defaults.cli_candidate_timeout_seconds, 600.0);
+    assert_eq!(defaults.spawn_cold_max_concurrency, 3);
+    let clamped = snapshot(json!({
+        "ai.generation.timeout_seconds": 12.5,
+        "ai.generation.candidate_timeout_seconds": 20.0,
+        "ai.generation.cli_candidate_timeout_seconds": 60.0,
+        "ai.generation.spawn_cold_max_concurrency": 1,
+    }))
+    .unwrap()
+    .generation_budgets();
+    assert_eq!(clamped.timeout_seconds, 12.5);
+    assert_eq!(clamped.candidate_timeout_seconds, 12.5);
+    assert_eq!(clamped.cli_candidate_timeout_seconds, 12.5);
+    assert_eq!(clamped.spawn_cold_max_concurrency, 1);
+    assert!(matches!(
+        snapshot(json!({"ai.generation.spawn_cold_max_concurrency": 0})),
+        Err(ConfigError::Invalid(_))
+    ));
+}
+
+const ENDPOINT_KEY: &str = "ai.generation.endpoints.fixture.api_key";
+const ENDPOINT_REFERENCE: &str = "$secret:generation-fixture";
+
+fn endpoint_snapshot(revision: i64, value: Value, binding: Value) -> AiConfigSnapshot {
+    AiConfigSnapshot::from_active(
+        ActiveState {
+            revision,
+            document: serde_json::from_value(state_document(
+                json!({
+                    "ai.generation.endpoints.fixture.api_base": "https://fixture.example.test/v1",
+                    "ai.generation.endpoints.fixture.model": "fixture-model",
+                    (ENDPOINT_KEY): value,
+                }),
+                binding,
+            ))
+            .unwrap(),
+        },
+        DEPLOYMENT,
+    )
+    .expect("valid generation endpoint fixture")
+}
+
+fn endpoint_binding(reference: &str, fingerprint: &str, seal: Option<&str>) -> Value {
+    json!({(ENDPOINT_KEY): {"reference": reference, "fingerprint": fingerprint, "sealed": seal}})
+}
+
+fn endpoint_aad(fingerprint: &str) -> Vec<u8> {
+    format!("config-binding:{DEPLOYMENT}:{ENDPOINT_KEY}:{fingerprint}").into_bytes()
+}
+
+#[derive(Default)]
+struct EndpointSecrets {
+    opens: Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl SecretSource for EndpointSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        token: &'a str,
+        aad: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        self.opens.lock().unwrap().push((token.into(), aad.into()));
+        Box::pin(async move {
+            match token {
+                "seal-first" => Ok(b"key-first".to_vec()),
+                "seal-second" => Ok(b"key-second".to_vec()),
+                "seal-invalid-utf8" => Ok(vec![0xff]),
+                _ => Err(SecretError::InvalidToken),
+            }
+        })
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        panic!("a snapshot must never resolve an endpoint key from the named secret store");
+    }
+}
+
+#[tokio::test]
+async fn generation_accessors_resolve_keys_from_their_own_revision() {
+    let secrets = EndpointSecrets::default();
+    let first = endpoint_snapshot(
+        41,
+        json!(ENDPOINT_REFERENCE),
+        endpoint_binding(ENDPOINT_REFERENCE, "fp-first", Some("seal-first")),
+    );
+    let second = endpoint_snapshot(
+        42,
+        json!(ENDPOINT_REFERENCE),
+        endpoint_binding(ENDPOINT_REFERENCE, "fp-second", Some("seal-second")),
+    );
+    let literal = endpoint_snapshot(43, json!("fixture-literal"), json!({}));
+    let unset = endpoint_snapshot(44, Value::Null, json!({}));
+
+    assert_eq!(
+        literal.generation_endpoint_key("fixture", &secrets).await,
+        Ok(Some("fixture-literal".into()))
+    );
+    assert_eq!(
+        unset.generation_endpoint_key("fixture", &secrets).await,
+        Ok(None)
+    );
+    assert_eq!(
+        second.generation_endpoint_key("fixture", &secrets).await,
+        Ok(Some("key-second".into()))
+    );
+    assert_eq!(
+        first.generation_endpoint_key("fixture", &secrets).await,
+        Ok(Some("key-first".into()))
+    );
+    assert_eq!(
+        *secrets.opens.lock().unwrap(),
+        [
+            ("seal-second".into(), endpoint_aad("fp-second")),
+            ("seal-first".into(), endpoint_aad("fp-first")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn generation_accessors_refuse_unresolved_endpoint_keys() {
+    let secrets = EndpointSecrets::default();
+    for binding in [
+        json!({}),
+        endpoint_binding("$secret:wrong-reference", "fp-mismatch", Some("seal-first")),
+        endpoint_binding(ENDPOINT_REFERENCE, "fp-missing-seal", None),
+        endpoint_binding(ENDPOINT_REFERENCE, "fp-invalid-seal", Some("seal-invalid")),
+        endpoint_binding(
+            ENDPOINT_REFERENCE,
+            "fp-invalid-utf8",
+            Some("seal-invalid-utf8"),
+        ),
+    ] {
+        let snapshot = endpoint_snapshot(41, json!(ENDPOINT_REFERENCE), binding);
+        assert_eq!(
+            snapshot.generation_endpoint_key("fixture", &secrets).await,
+            Err(BindingError::Unresolved {
+                key: ENDPOINT_KEY.into()
+            })
+        );
+    }
+    let known = endpoint_snapshot(42, Value::Null, json!({}));
+    assert_eq!(
+        known.generation_endpoint_key("absent", &secrets).await,
+        Err(BindingError::Unresolved {
+            key: "ai.generation.endpoints.absent.api_key".into()
+        })
+    );
+    assert_eq!(
+        *secrets.opens.lock().unwrap(),
+        [
+            ("seal-invalid".into(), endpoint_aad("fp-invalid-seal")),
+            ("seal-invalid-utf8".into(), endpoint_aad("fp-invalid-utf8")),
+        ]
+    );
+}

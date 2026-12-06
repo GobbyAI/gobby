@@ -1,7 +1,10 @@
 //! The AI configuration snapshot read from the active configuration state, and the secret
 //! source that resolves its credentials.
 
+mod generation;
 mod snapshot;
+
+pub use generation::{GenerationBudgets, GenerationCandidate, GenerationEndpoint};
 
 use std::collections::BTreeMap;
 use std::fmt;

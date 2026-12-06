@@ -7309,6 +7309,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 <!-- gport:kept found:AI-1A -->
 - AI-1A (registration): `crates/gdaemon/src/front_door/registry.rs` gains three FAMILIES lines and their `use` for `gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS}` (crates/gai/src/families.rs). Proxy default, empty routers, `claims` false, no claim rows, no other frozen file changes. `tests/contracts/http/manifest.json` declares `ai`, `ai-embedding-switch` and `providers` with parity "proxy", origin "python".
 - AI-1A (gate on CP-WAVE1-CUT): once `POST /api/embeddings` is Native it refuses a body over 16 MiB with 413, where Python sets no limit. gcode's embedding batcher sends whole batches with no byte budget, so before the cut makes embeddings Native it needs a byte budget and a rule for one oversized symbol. The coordinator adds this gate to CP-WAVE1-CUT by name.
+- AiConfigSnapshot read accessors for AI-1B (coordinator ruling 1b06d1b9): generation profiles, endpoints, sealed endpoint key, and budgets. Paths: `crates/gai/src/config.rs`, `crates/gai/src/config/`, `crates/gai/tests/config*`. Python's `GenerationConfig` (`src/gobby/config/ai.py`) has no default-profile or breaker setting. The generation breaker defaults live in `src/gobby/ai/_text_generation_service.py`, so neither value becomes a snapshot accessor.
 <!-- gport:end found:AI-1A -->
 
 ### AI-1B
