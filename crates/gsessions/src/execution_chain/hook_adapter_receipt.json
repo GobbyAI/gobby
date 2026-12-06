@@ -1,0 +1,147 @@
+{
+  "direct_exec_names": [
+    "exec_command",
+    "functions.exec_command"
+  ],
+  "functions_exec_names": [
+    "exec",
+    "functions.exec"
+  ],
+  "cases": [
+    {
+      "name": "literal_call",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\"}))",
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one"
+      }
+    },
+    {
+      "name": "wrapped_literal_with_workdir",
+      "arguments": {
+        "arguments": "text(await tools.exec_command({cmd: \"echo one\", workdir: \"/fixture\"}))"
+      },
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one",
+        "workdir": "/fixture"
+      }
+    },
+    {
+      "name": "wrapped_map_no_workdir",
+      "arguments": {
+        "arguments": {
+          "cmd": "echo one"
+        }
+      },
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one"
+      }
+    },
+    {
+      "name": "wrapped_map_with_workdir",
+      "arguments": {
+        "arguments": {
+          "cmd": "echo one",
+          "workdir": "/fixture"
+        }
+      },
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one",
+        "workdir": "/fixture"
+      }
+    },
+    {
+      "name": "wrapped_map_null_workdir",
+      "arguments": {
+        "arguments": {
+          "cmd": "echo one",
+          "workdir": null
+        }
+      },
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one"
+      }
+    },
+    {
+      "name": "wrapped_map_blank_workdir",
+      "arguments": {
+        "arguments": {
+          "cmd": "echo one",
+          "workdir": "  "
+        }
+      },
+      "wrapper_error": null,
+      "shell_input": {
+        "command": "echo one"
+      }
+    },
+    {
+      "name": "literal_batch",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\", workdir: \"/fixture\"}));text(await tools.exec_command({cmd: \"echo two\", workdir: \"/fixture\"}));",
+      "wrapper_error": null,
+      "shell_input": null
+    },
+    {
+      "name": "ambiguous_batch",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\"}));text(await tools.exec_command({cmd: command}));",
+      "wrapper_error": "functions.exec shell wrappers may contain exactly one static exec_command call; run batched validations as separate native commands",
+      "shell_input": null
+    },
+    {
+      "name": "nonliteral_command",
+      "arguments": "text(await tools.exec_command({cmd: command}))",
+      "wrapper_error": "functions.exec shell wrapper command must be one statically attributable literal exec_command call",
+      "shell_input": null
+    },
+    {
+      "name": "null_workdir",
+      "arguments": "text(await tools.exec_command({cmd: \"echo one\", workdir: null}))",
+      "wrapper_error": "functions.exec shell wrapper arguments must be one statically attributable literal object",
+      "shell_input": null
+    },
+    {
+      "name": "no_call",
+      "arguments": "text(\"hello\")",
+      "wrapper_error": null,
+      "shell_input": null
+    },
+    {
+      "name": "no_arguments_field",
+      "arguments": {
+        "cmd": "echo one"
+      },
+      "wrapper_error": null,
+      "shell_input": null
+    },
+    {
+      "name": "empty_wrapped_command",
+      "arguments": {
+        "arguments": {
+          "cmd": ""
+        }
+      },
+      "wrapper_error": null,
+      "shell_input": null
+    },
+    {
+      "name": "nonstring_wrapped_command",
+      "arguments": {
+        "arguments": {
+          "cmd": 42
+        }
+      },
+      "wrapper_error": null,
+      "shell_input": null
+    },
+    {
+      "name": "nonstring_input",
+      "arguments": 42,
+      "wrapper_error": null,
+      "shell_input": null
+    }
+  ]
+}
