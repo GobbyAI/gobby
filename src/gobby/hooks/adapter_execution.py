@@ -104,6 +104,12 @@ class AdapterHookTimeout(TimeoutError):
         self.execution_duration_seconds = execution_duration_seconds
 
 
+def _retrieve_late_outcome(pending: asyncio.Future[dict[str, Any]]) -> None:
+    """Own a departed request's late worker outcome; the timeout path finalizes it."""
+    if not pending.cancelled():
+        pending.exception()
+
+
 def start_envelope_lease_renewal(envelope_id: str, owner_token: str) -> asyncio.Task[None]:
     """Renew a live envelope lease until the owner can no longer CAS.
 
@@ -408,7 +414,15 @@ async def run_adapter_hook(
         if timeout_seconds is None:
             return await pending
         remaining = max(0.0, timeout_seconds - (submitted_at - arrived_at))
-        return await asyncio.wait_for(asyncio.shield(pending), timeout=remaining)
+        try:
+            done, _ = await asyncio.wait((pending,), timeout=remaining)
+        except asyncio.CancelledError:
+            pending.add_done_callback(_retrieve_late_outcome)
+            raise
+        if not done:
+            pending.add_done_callback(_retrieve_late_outcome)
+            raise TimeoutError
+        return pending.result()
     except WorkflowEvaluationTimeout as exc:
         exception_type = type(exc).__name__
         (
