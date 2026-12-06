@@ -22,7 +22,7 @@ pub const HEADER: &str = "x-gobby-break-glass";
 pub const STAGING_DIRNAME: &str = ".break_glass-staging";
 
 /// The largest credential file read, in bytes.
-const MAX_BYTES: u64 = 4096;
+pub const MAX_BYTES: u64 = 4096;
 /// The credential's length: base64url without padding of 32 bytes (`token_urlsafe(32)`).
 const CREDENTIAL_LEN: usize = 43;
 /// The OS-random bytes one credential encodes.
