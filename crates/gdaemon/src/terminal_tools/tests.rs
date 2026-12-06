@@ -605,7 +605,10 @@ fn send_wake_refusal_carries_the_recipient_guidance() -> Result<()> {
     else {
         return Ok(());
     };
-    assert_eq!(result.response["error_code"], "message_recipient_not_allowed");
+    assert_eq!(
+        result.response["error_code"],
+        "message_recipient_not_allowed"
+    );
     assert_eq!(
         result.response["error"],
         "The recipient definition does not admit this sender's capabilities. \

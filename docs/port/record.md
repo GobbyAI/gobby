@@ -3214,6 +3214,9 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:TERM-1 -->
+- Difference (D84): `send_wake` reads the recipient policy through a worker op, so the read can fail. A failed or lost `recipient_policy` call answers `send_keys_target_unconfirmed` with no gate call and nothing typed (ruled by gobby#23088, message 637507cb). Python reads in process and has no such failure. No corpus case shows it; `terminal_tools::tests` covers both cases.
+- Difference (D84): Rust checks machine ownership in `send_keys` before the `write_terminal` call, so the check precedes the write coordinator's idempotent replay. Python replays a recorded key before `_dispatch` checks ownership (`src/gobby/terminals/write_coordinator.py`), so a non-owner's retry of a recorded key gets the recorded outcome there and the stage-none refusal here. No corpus case shows it.
+- Difference (D84): `capture_output` reads a live terminal through the `capture_terminal` worker op. A failed or lost call falls through to the transcript tail, and then to `no_live_pane_or_transcript`, where Python's in-process snapshot error fails the tool call. No corpus case shows it.
 <!-- gport:end debt:TERM-1 -->
 
 ### TERM-2: Workspaces: WS rows and WorkspaceOps
@@ -7178,6 +7181,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### TERM-1
 
 <!-- gport:kept found:TERM-1 -->
+- The native terminal tools touch two frozen files, approved by gobby#23088: `crates/gdaemon/src/serve.rs` passes `supervisor.worker_ops()` into `ServeDeps`, and `crates/gdaemon/src/state_services.rs` widens `terminal_effects` to `pub(crate)` so the tool family can reach its worker callers.
 - T6 inserts one terminal handle into `FamilyContext` before bind. Every listener route table receives that context and resolves the active lease's attachment registry through the handle, including when Python owns the terminal host. The Owner-only write route remains separate until the shared-registry change in execution 15/16.
 <!-- gport:end found:TERM-1 -->
 

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer};
+use gobby_core::mcp::{
+    LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer,
+};
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::repository::{self, Backend, State, Terminal};
 use schemars::JsonSchema;
@@ -213,6 +215,12 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
     }
 }
 
+/// A session actor for terminal effects.
+struct Actor {
+    id: Uuid,
+    project_id: Option<Uuid>,
+}
+
 struct Session {
     id: String,
     project_id: Option<Uuid>,
@@ -328,7 +336,6 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             Ok(capture) => return capture,
             Err(error) => error,
         };
-        // Refusal stub. The lead fills in the capture refusal handling.
         json!({
             "success": false, "error_code": "no_live_pane_or_transcript",
             "error": format!("No live managed terminal for session {}", args.session_id),
@@ -337,7 +344,6 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
     }
 
     async fn send_keys(&self, ctx: &ToolContext, mut args: SendKeysArgs, wake: bool) -> Value {
-        // Refusal stubs. Keep the effect behind each prerequisite.
         if args
             .idempotency_key
             .as_ref()
@@ -366,7 +372,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
     ) -> Value {
         let reference = &args.session_id;
         let keys = args.keys.as_str();
-        // Refusal stubs. Only a verified caller with a dispatch session reaches the worker.
+        // Only a verified caller with a dispatch session reaches the worker.
         let (Some(caller), Some(sender)) = (&ctx.caller, ctx.session_id.as_deref()) else {
             return refused(
                 "send_keys_caller_required",
@@ -391,13 +397,12 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         }
         if wake {
             match self.effects.recipient_policy(sender, &target.id).await {
-                Ok(RecipientPolicy::RecipientPolicy { withheld }) if withheld.is_empty() => {}
-                Ok(_) => {
-                    return refused(
-                        "message_recipient_not_allowed",
-                        "The recipient definition does not admit this sender's capabilities.",
-                    );
+                Ok(RecipientPolicy::RecipientPolicy { withheld }) => {
+                    if withheld.contains(&target.id) {
+                        return refused("message_recipient_not_allowed", RECIPIENT_REFUSAL);
+                    }
                 }
+                // A failed policy read is a D84 divergence: Python's read cannot fail here.
                 Err(_) => return unconfirmed(),
             }
         }
@@ -424,7 +429,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 message,
                 recovery,
             })) => {
-                // Refusal stub. Report the gate's typed refusal without attempting a write.
+                // The gate's typed refusal answers without a write.
                 return json!({"success": false, "error_code": code, "error": message, "recovery": recovery});
             }
             Err(_) => return unconfirmed(),
@@ -435,10 +440,6 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 format!("No live managed terminal for session {}", target.id),
             );
         };
-        if let Err(refusal) = self.check_write_owner(caller, &terminal).await {
-            return refusal;
-        }
-
         let (kind, payload, submit) = match named.as_deref() {
             Some(key) if named_key(key) => ("key", key, false),
             Some(_) => {
@@ -449,20 +450,26 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             None => ("text", keys.trim_end_matches('\n'), keys.ends_with('\n')),
         };
+        // Python checks ownership inside the write coordinator, after the named-key refusal.
+        if !self.write_owner_admits(caller, &terminal).await {
+            return json!({
+                "success": false, "error_code": "terminal_write_failed",
+                "error": "terminal write failed at stage none", "stage": "none",
+                "indeterminate": false,
+            });
+        }
         let request = json!({
             "terminal_id": terminal.id,
             "action_key": format!("mcp-send-keys:{}:{key}", target.id),
             "origin": "daemon", "kind": kind, "payload": payload,
             "submit": submit, "idempotency_key": key,
         });
-        write_result(self.effects.write_terminal(request).await)
+        write_result(self.effects.write_terminal(request).await, &target.id)
     }
 
-    async fn check_write_owner(
-        &self,
-        caller: &ToolCaller,
-        terminal: &Terminal,
-    ) -> Result<(), Value> {
+    /// Whether the caller may write to the terminal's machine. Python answers every
+    /// refusal, a failed read included, as the same stage-none write failure.
+    async fn write_owner_admits(&self, caller: &ToolCaller, terminal: &Terminal) -> bool {
         let user = match caller {
             ToolCaller::ApiKey { user_id } | ToolCaller::Browser { user_id } => {
                 Some(user_id.as_str())
@@ -470,7 +477,16 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             ToolCaller::Session { user_id, .. } | ToolCaller::Agent { user_id, .. } => {
                 user_id.as_deref()
             }
-            ToolCaller::DaemonOwned { .. } => None,
+            // An unbound daemon-owned call reads no machines row (compat.py:488).
+            ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Unbound,
+            } => return true,
+            ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Bound { user_id },
+            } => user_id.as_deref(),
+        };
+        let Some(user) = user else {
+            return false;
         };
         let owner = self
             .pool
@@ -488,39 +504,44 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 )
             })
             .await;
-        // Refusal stub. The lead will complete the ownership refusal mapping.
-        match owner {
-            Ok(owner) if user.is_some() && user == owner.as_deref() => Ok(()),
-            Ok(_) => Err(
-                json!({"success": false, "error_code": "terminal_write_failed", "error": "The terminal belongs to another machine owner", "stage": "none", "indeterminate": false}),
-            ),
-            Err(_) => Err(
-                json!({"success": false, "error_code": "machine_ownership_unavailable", "stage": "none"}),
-            ),
-        }
+        matches!(owner, Ok(Some(owner)) if owner == user)
     }
 
     async fn terminate_terminal(&self, ctx: &ToolContext, args: TerminateArgs) -> Value {
-        // Refusal stubs. Only operator or project-scoped calls reach the worker.
         let Some(caller) = &ctx.caller else {
             return refused(
                 "forbidden",
                 "Terminal termination requires authenticated request context",
             );
         };
-        let operator = ctx.session_id.is_none()
-            && matches!(
+        // actor_scope.py: no session context is the operator; a session actor is its caller row.
+        let actor = match ctx.session_id.as_deref() {
+            None if matches!(
                 caller,
-                ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }
-            );
-        if !operator && ctx.session_id.is_none() {
-            return refused(
-                "forbidden",
-                "Terminal termination requires an agent credential's session",
-            );
-        }
+                ToolCaller::ApiKey { .. }
+                    | ToolCaller::Browser { .. }
+                    | ToolCaller::DaemonOwned { .. }
+            ) =>
+            {
+                None
+            }
+            None => {
+                return refused(
+                    "forbidden",
+                    "Terminal termination requires an agent credential's session",
+                );
+            }
+            Some(reference) => match self.actor(reference).await {
+                Ok(actor) => Some(actor),
+                Err(refusal) => return refusal,
+            },
+        };
+        let project = actor
+            .as_ref()
+            .and_then(|actor| actor.project_id)
+            .map(|id| id.to_string());
         let terminal = self
-            .resolve_terminal(&args.reference, ctx.project_id.as_deref())
+            .resolve_terminal(&args.reference, project.as_deref())
             .await;
         let Ok(Some(terminal)) = terminal else {
             return refused(
@@ -529,7 +550,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             );
         };
         let id = terminal.id;
-        if !operator && ctx.project_id.as_deref() != Some(terminal.project_id.to_string().as_str())
+        if let Some(actor) = &actor
+            && !self.admits(actor, &terminal).await
         {
             return refused(
                 "forbidden",
@@ -558,6 +580,71 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 format!("Failed to terminate terminal {id}: {}", worker_error(error)),
             ),
         }
+    }
+
+    /// Load the calling session; a missing or autonomous caller cannot act on terminals.
+    async fn actor(&self, reference: &str) -> Result<Actor, Value> {
+        let row = async {
+            let client = self.pool.get().await?;
+            let id = Uuid::parse_str(reference)?;
+            let row = client
+                .query_opt(
+                    "SELECT project_id, agent_run_id IS NOT NULL FROM sessions WHERE id = $1",
+                    &[&id],
+                )
+                .await?;
+            anyhow::Ok(match row {
+                Some(row) => Some((id, row.try_get(0)?, row.try_get::<_, bool>(1)?)),
+                None => None,
+            })
+        }
+        .await;
+        match row {
+            Ok(Some((_, _, true))) => Err(refused(
+                "forbidden",
+                "Autonomous agent sessions cannot act on terminals",
+            )),
+            Ok(Some((id, project_id, false))) => Ok(Actor { id, project_id }),
+            Ok(None) | Err(_) => Err(refused(
+                "forbidden",
+                format!("Caller session {reference} not found"),
+            )),
+        }
+    }
+
+    /// actor_scope.py `admits`: the caller's project, the caller itself, or its agent tree.
+    async fn admits(&self, actor: &Actor, terminal: &Terminal) -> bool {
+        if actor.project_id == Some(terminal.project_id) {
+            return true;
+        }
+        let Some(bound) = terminal.session_id else {
+            return false;
+        };
+        if bound == actor.id {
+            return true;
+        }
+        // UNION drops repeated rows, so a parent_session_id cycle ends the walk.
+        let related = async {
+            let client = self.pool.get().await?;
+            let row = client
+                .query_one(
+                    "WITH RECURSIVE chain(origin, id) AS (
+                         SELECT id, parent_session_id FROM sessions
+                         WHERE id IN ($1, $2) AND parent_session_id IS NOT NULL
+                         UNION
+                         SELECT chain.origin, sessions.parent_session_id
+                         FROM chain JOIN sessions ON sessions.id = chain.id
+                         WHERE sessions.parent_session_id IS NOT NULL
+                     )
+                     SELECT EXISTS (SELECT 1 FROM chain
+                         WHERE (origin = $1 AND id = $2) OR (origin = $2 AND id = $1))",
+                    &[&actor.id, &bound],
+                )
+                .await?;
+            anyhow::Ok(row.try_get::<_, bool>(0)?)
+        }
+        .await;
+        related.unwrap_or(false)
     }
 
     async fn resolve_terminal(
@@ -630,6 +717,11 @@ fn named_key(key: &str) -> bool {
     )
 }
 
+/// team_communications.py `REFUSAL`.
+const RECIPIENT_REFUSAL: &str = "The recipient definition does not admit this sender's \
+    capabilities. Report to the report_to session named in your launch prompt, or through \
+    your report route. Use gobby-agents:send_message(target='session', target_id=<report route>).";
+
 fn refused(code: &'static str, error: impl Into<String>) -> Value {
     json!({"success": false, "error_code": code, "error": error.into()})
 }
@@ -649,7 +741,7 @@ fn worker_error(error: OpError) -> String {
     }
 }
 
-fn write_result(answer: Result<Value, OpError>) -> Value {
+fn write_result(answer: Result<Value, OpError>, target: &str) -> Value {
     match answer {
         Ok(value) => match value.get("_type").and_then(Value::as_str) {
             Some("Delivered") => json!({"success": true}),
@@ -660,8 +752,14 @@ fn write_result(answer: Result<Value, OpError>) -> Value {
                 json!({"success": false, "error": "send_keys failed"})
             }
             _ => {
-                // Refusal stub. Preserve the coordinator's explicit error data.
+                // The write shim's refusals (worker/terminal_ops.py:107-117), answered as
+                // _terminal_send_keys.py:223-238 and :255-260 do.
                 if let (Some(code), Some(error)) = (value.get("code"), value.get("error")) {
+                    let error = if code == "terminal_target_unavailable" {
+                        json!(format!("No live managed terminal for session {target}"))
+                    } else {
+                        error.clone()
+                    };
                     let mut failure = json!({"success": false, "error_code": code, "error": error});
                     if let Some(stage) = value.get("stage") {
                         failure["stage"] = stage.clone();

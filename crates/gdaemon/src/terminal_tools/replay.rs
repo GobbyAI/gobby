@@ -11,7 +11,6 @@ use gobby_core::mcp::ToolRegistry;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
@@ -36,6 +35,7 @@ use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcom
 use crate::mcp::intercept::{CallerSessions, NativeTools};
 use crate::mcp::preflight::{Served, pass_runs};
 use crate::mcp::proxy_backend::RestForm;
+use crate::mcp::rest_shapes;
 use crate::mcp::routing::{Backend, BackendTable, ToolKey};
 
 const CORPUS_MACHINE: &str = "21000000-0000-4000-8000-000000000002";
@@ -293,6 +293,8 @@ fn scripted_effects(case: &Case, seeded: &Seeded) -> Vec<Answer> {
             .get("session_id")
             .and_then(Value::as_str)
             == Some("@session_id:target@");
+    // terminal_gap_wake_no_terminal admits the target; terminal_gap_wake_not_admitted's
+    // guarded target is withheld.
     if bound_target && case.invocation.tool == "send_wake" {
         let withheld = seeded
             .sessions
@@ -304,6 +306,8 @@ fn scripted_effects(case: &Case, seeded: &Seeded) -> Vec<Answer> {
             json!({"_type": "RecipientPolicy", "withheld": withheld}),
         ));
     }
+    // terminal_gap_keys_no_terminal and terminal_gap_wake_no_terminal: the gate finds no
+    // live terminal. terminal_gap_keys_speed_command refuses before the gate.
     if bound_target
         && !seeded.target_guarded
         && !case
@@ -316,6 +320,7 @@ fn scripted_effects(case: &Case, seeded: &Seeded) -> Vec<Answer> {
         effects.push(Answer::Reply(json!({"_type": "SendKeysRefusal", "code": "send_keys_no_live_terminal",
             "message": "send_keys refused: the target has no live terminal. Use gobby-agents:send_message for cross-session communication.", "recovery": null})));
     }
+    // terminal_gap_terminate_seeded_live: the worker kills the seeded live terminal.
     if case.invocation.tool == "terminate_terminal" && case.seed.iter().any(|seed| matches!(seed, Seed::Sql(file) if file == "terminal_gap_terminate_seeded_live.sql")) {
         effects.push(Answer::Reply(json!({"killed": true, "error": null})));
     }
@@ -383,16 +388,8 @@ fn replay_case(corpus: &Path, case: &Case) -> Result<Option<Value>> {
             "unexpected REST answer form: {:?}",
             answer.form
         );
-        // The REST route shapes Native Plain results after CallEntry. These tools return objects.
-        let mut response = answer.result;
-        if classify_raw_tool_result(&response).status == ToolOutcomeStatus::Failed {
-            response
-                .as_object_mut()
-                .context("terminal failure must be an object")?
-                .insert("success".into(), Value::Bool(false));
-        } else if response.get("success") != Some(&Value::Bool(true)) {
-            response = json!({"success": true, "result": response});
-        }
+        // The REST route shapes Native Plain results after CallEntry.
+        let mut response = rest_shapes::shape(answer.result, false);
         for mask in &case.mask {
             ensure!(
                 mask == "/response/idempotency_key",
