@@ -618,7 +618,8 @@ fn registered_handoff_tools_default_to_proxy_before_their_cuts() -> anyhow::Resu
     use gobby_daemon::mcp::routing::{Backend, BackendTable};
 
     with_sessions_hub(async |_, pool, _, _| {
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         let table = BackendTable::compiled_default(&registry);
@@ -2109,7 +2110,8 @@ fn claim_hold_and_release_require_owner() -> anyhow::Result<()> {
              VALUES ('{RUN}', '{MACHINE}', '{OTHER}', '{RUN_BOUND}', 'codex', 'fixture', 'running');
              UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{RUN_BOUND}';"
         )).await?;
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         let call = async |actor: Option<&str>, tool: &str, args: Value| {
@@ -2362,7 +2364,8 @@ fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
              VALUES (gen_random_uuid(), '{PROJECT}', 'Feedback fixture', 1, '{FOREIGN}');"
             ))
             .await?;
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         let call = async |observations: Value| {
@@ -2533,7 +2536,8 @@ fn mcp_registration_preserves_ambient_identity_and_revival() -> anyhow::Result<(
                  (id, external_id, machine_id, source, project_id, seq_num, session_type, status, transcript_processed)
              VALUES ('{SESSION}', 'expired-terminal', '{MACHINE}', 'codex', '{PROJECT}', 1, 'terminal', 'expired', true);"
         )).await?;
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         let canonical_ref = "sessions-family#1";
@@ -2670,7 +2674,8 @@ fn a_caller_revives_only_a_session_its_process_still_owns() -> anyhow::Result<()
     let none = Value::Null;
     with_sessions_hub(async |_, pool, _, _| {
         let client = pool.get().await?;
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         // (case, variables, the session's process, its child's status and process, revived)
@@ -2891,7 +2896,8 @@ fn mcp_status_line_catches_up_the_transcript_before_it_writes() -> anyhow::Resul
         };
         // No production owner is bound yet, so the production registry refuses as a failed
         // flush does.
-        let unbound = production_registry(&ServeDeps {
+        let unbound = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         for (case, registry, owned, accepted) in [
@@ -2985,7 +2991,8 @@ fn mcp_registration_refuses_an_explicit_foreign_machine() -> anyhow::Result<()> 
                  UPDATE machines SET last_seen = '2026-01-01T00:00:00+00:00';"
             ))
             .await?;
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         // Python compares the texts, so a value that is no machine ID is refused the same way.
@@ -3231,7 +3238,8 @@ fn defaults_leave_sessions_python_owned() -> anyhow::Result<()> {
             .collect();
         assert_eq!(owners, [RouteBackend::Proxy]);
 
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         let table = BackendTable::compiled_default(&registry);
@@ -3754,7 +3762,8 @@ fn mark_loop_complete_writes_the_recorded_stop_reason() -> anyhow::Result<()> {
                  VALUES ('{SESSION}', '{{\"keep\":true}}');"
             ))
             .await?;
-        let registry = production_registry(&ServeDeps {
+        let registry = production_registry(&mut ServeDeps {
+            services: &mut gobby_core::family::Extensions::new(),
             pool: Arc::clone(pool),
         })?;
         let case = recording("sessions_mcp_mark_loop_complete");

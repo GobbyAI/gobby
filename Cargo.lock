@@ -2623,6 +2623,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-postgres",
  "ureq",
@@ -2683,6 +2684,7 @@ dependencies = [
  "gobby-sessions",
  "gobby-terminals",
  "gobby-test-support",
+ "gobby-workflows",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
@@ -2732,6 +2734,16 @@ dependencies = [
  "tempfile",
  "ureq",
  "uuid",
+]
+
+[[package]]
+name = "gobby-ingress"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "unicase",
 ]
 
 [[package]]
@@ -2941,6 +2953,26 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "ureq",
+]
+
+[[package]]
+name = "gobby-workflows"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "fancy-regex",
+ "gobby-assets",
+ "gobby-core",
+ "gobby-templates",
+ "gobby-test-support",
+ "regex",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

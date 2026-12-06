@@ -81,6 +81,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "rules": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "sessions": {
       "parity": "proxy",
       "origin": "python"

@@ -143,6 +143,12 @@ filter = 'package(gobby-client) & binary(suite) & test(/^loop_liveness::/) & tes
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
+# Each runs the Python proof generator for longer than the leak-timeout period, so a
+# test spawned beside it can read as leaky (see the leak-timeout note above).
+filter = 'package(gobby-workflows) & binary(prepared_regex) & (test(=every_rule_pattern_compiles) | test(=changed_patterns_preserve_consumer_observables))'
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 filter = 'package(gobby-client) & binary(suite) & test(/^teardown::/)'
 test-group = 'gterm-pty'
 
