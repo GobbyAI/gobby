@@ -25,6 +25,13 @@ After a restore that uses the logical snapshots, rebuild a missing collection fr
 worktree with `gcode vector rebuild --full --project <worktree-path>`. If PostgreSQL lacks
 the worktree's index facts, run `gcode index --full --project <worktree-path>` first.
 
+## Backup verification failures
+
+A verification failure exits nonzero and reports the retained path beside the requested
+output directory. The directory name includes `unverified` and the failed check. Use
+`manifest.unverified.json` to identify the checks that passed and find the source facts
+and checksums for inspecting the staged artifacts or verifying them again.
+
 ## Names
 
 - `TS`: the UTC time at the start, as `YYYYMMDDTHHMMSSZ`.
