@@ -10,8 +10,8 @@ pub mod llm;
 pub mod providers;
 pub mod registry;
 
-/// The embedding switch's extension point. AI-2 adds its rows here.
-pub mod switch {}
+/// Native embedding catalog and switch lifecycle.
+pub mod switch;
 
 use std::sync::Arc;
 
