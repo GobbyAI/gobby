@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_update_context_default",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-tasks:update_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "update_task",
+    "arguments": {"task_id": "3bd136ba-fff1-52e5-84b9-babb0e700001", "title": "Synthetic renamed task"}
+  },
+  "seed": [
+    {"project":{"policy":{"foreign_claims":true}}},
+    {"principal":{"kind":"session","label":"holder","agent":"synthetic-protected","fixed_session":true}},
+    {"principal":{"kind":"session","label":"caller","agent":"default"}},
+    {"sql":"tasks_mcp_update_context_default.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "claimed_by_session_id"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

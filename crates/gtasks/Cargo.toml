@@ -49,3 +49,7 @@ path = "tests/detail.rs"
 [[test]]
 name = "mcp"
 path = "tests/mcp.rs"
+
+[[test]]
+name = "write_core"
+path = "tests/write_core.rs"
