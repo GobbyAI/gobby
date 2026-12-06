@@ -9,6 +9,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, LOCATION, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use bytes::Bytes;
+use gobby_core::admission::{Admission, AgentClaims, Caller as Admitted};
 use gobby_core::break_glass;
 use gobby_core::route_family::RouteFamily;
 use serde_json::json;
@@ -74,8 +75,11 @@ fn managed_ports(worker: &Rig) -> AdminLifecyclePorts {
     ports
 }
 
+/// The claim's answer for a restart carrying `headers`, under `caller` as shared admission's
+/// verdict.
 async fn admit_restart(
     ports: &AdminLifecyclePorts,
+    caller: Admitted,
     headers: &[(&'static str, &str)],
 ) -> Result<Caller, Response<Body>> {
     let state = state(peer(), context(Path::new(""), RunnerMode::Rust, None));
@@ -83,7 +87,8 @@ async fn admit_restart(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let (parts, body) = request.body(Body::empty()).unwrap().into_parts();
+    let (mut parts, body) = request.body(Body::empty()).unwrap().into_parts();
+    parts.extensions.insert(Admission::Admitted(caller));
     admit(&state, ports, &parts, body).await
 }
 
@@ -93,8 +98,19 @@ async fn managed_binding_sends_bearer_and_identity_headers_only() {
     let rig = rig([Answer::Reply(admitted.clone()), Answer::Reply(admitted)]);
     let ports = managed_ports(&rig);
     let bearer = format!("Bearer {BEARER}");
+    let agent = Admitted::Agent(AgentClaims {
+        kind: "agent_run".into(),
+        session_id: "s-1".into(),
+        project_id: "p-1".into(),
+        machine_id: "m-1".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    });
     let caller = admit_restart(
         &ports,
+        agent,
         &[
             ("x-gobby-session-id", "s-1"),
             ("authorization", &bearer),
@@ -107,8 +123,14 @@ async fn managed_binding_sends_bearer_and_identity_headers_only() {
     )
     .await;
     assert_eq!(caller.ok(), Some(Caller::Managed));
+    let key = Admitted::ApiKey {
+        user_id: "u-1".into(),
+        machine_id: "m-1".into(),
+        key_id: "k-1".into(),
+    };
     let keyed = admit_restart(
         &ports,
+        key,
         &[("x-gobby-key-id", "k-1"), ("authorization", &bearer)],
     )
     .await;

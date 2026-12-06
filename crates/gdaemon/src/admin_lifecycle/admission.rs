@@ -71,15 +71,12 @@ pub async fn admit(
         };
         return admit_managed(state, ports, parts, body, bearer, caller).await;
     }
-    let verdict = match parts.extensions.get::<Admission>() {
-        Some(Admission::Admitted(caller)) => Some(caller),
-        Some(Admission::Unauthenticated | Admission::Rejected(_)) | None => None,
-    };
-    let break_glass = match verdict {
-        Some(Admitted::BreakGlass) => headers
+    let principal = principal(parts).map_err(|refusal| *refusal)?;
+    let break_glass = match principal {
+        Some(Principal::BreakGlass) => headers
             .get(break_glass::HEADER)
             .and_then(|value| value.to_str().ok()),
-        _ => None,
+        Some(Principal::ApiKey | Principal::Browser | Principal::Agent) | None => None,
     };
     // Admission reads only the first `Authorization` value, so a second one could carry a
     // principal it never verified.
@@ -88,7 +85,7 @@ pub async fn admit(
         return Err(presence_refusal(path));
     }
 
-    let api_key = matches!(verdict, Some(Admitted::ApiKey { .. }));
+    let api_key = principal == Some(Principal::ApiKey);
     if (api_key || break_glass.is_some())
         && SESSION_SELECTOR_HEADERS
             .iter()
@@ -104,21 +101,29 @@ pub async fn admit(
         return Err(browser_authority_refused());
     }
     if let Some(bearer) = bearer {
-        if let Some(credential) = break_glass {
-            return Ok(Caller::BreakGlass(credential.to_owned()));
-        }
-        return admit_managed(state, ports, parts, body, Some(bearer), Caller::Managed).await;
+        // Managed admission answers only a bearer shared admission verified as an agent, or
+        // one presented beside a verified API key.
+        return match principal {
+            Some(Principal::BreakGlass) => break_glass
+                .map(|credential| Caller::BreakGlass(credential.to_owned()))
+                .ok_or_else(missing_auth),
+            Some(Principal::Agent | Principal::ApiKey) => {
+                admit_managed(state, ports, parts, body, Some(bearer), Caller::Managed).await
+            }
+            Some(Principal::Browser) => Err(presence_refusal(path)),
+            None => Err(missing_auth()),
+        };
     }
-    match verdict {
+    match principal {
         None => Err(missing_auth()),
-        Some(Admitted::ApiKey { .. }) => Ok(Caller::ApiKey(copy_headers(
+        Some(Principal::ApiKey) => Ok(Caller::ApiKey(copy_headers(
             headers,
             authenticated_headers(),
         ))),
-        Some(Admitted::BreakGlass) => break_glass
+        Some(Principal::BreakGlass) => break_glass
             .map(|credential| Caller::BreakGlass(credential.to_owned()))
             .ok_or_else(missing_auth),
-        Some(Admitted::Browser { .. }) => {
+        Some(Principal::Browser) => {
             let Some(cookie) = cookie else {
                 return Err(missing_auth());
             };
@@ -140,12 +145,37 @@ pub async fn admit(
             ))
         }
         // An agent principal whose first `Authorization` value is no agent token.
-        Some(Admitted::Agent(_)) => Err(presence_refusal(path)),
-        Some(Admitted::BrowserConfined(_)) => Err(browser_authority_refused()),
-        Some(Admitted::AgentRenewal(_)) => Err(route_not_permitted()),
-        Some(Admitted::RuntimeGrant(_)) => Err(route_not_permitted()),
-        Some(Admitted::Internal { .. }) => Err(route_not_permitted()),
-        Some(Admitted::DaemonOwned { .. }) => Err(route_not_permitted()),
+        Some(Principal::Agent) => Err(presence_refusal(path)),
+    }
+}
+
+/// A caller class shared admission verified that the admin rows serve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Principal {
+    ApiKey,
+    BreakGlass,
+    Browser,
+    Agent,
+}
+
+/// The served principal shared admission attached to the request, `None` when it attached
+/// none or did not admit the request. Every caller class the rows do not serve is refused
+/// here, each by its own arm.
+fn principal(parts: &Parts) -> Result<Option<Principal>, Box<Response<Body>>> {
+    let caller = match parts.extensions.get::<Admission>() {
+        Some(Admission::Admitted(caller)) => caller,
+        Some(Admission::Unauthenticated | Admission::Rejected(_)) | None => return Ok(None),
+    };
+    match caller {
+        Admitted::ApiKey { .. } => Ok(Some(Principal::ApiKey)),
+        Admitted::BreakGlass => Ok(Some(Principal::BreakGlass)),
+        Admitted::Browser { .. } => Ok(Some(Principal::Browser)),
+        Admitted::Agent(_) => Ok(Some(Principal::Agent)),
+        Admitted::BrowserConfined(_) => Err(Box::new(browser_authority_refused())),
+        Admitted::AgentRenewal(_) => Err(Box::new(route_not_permitted())),
+        Admitted::RuntimeGrant(_) => Err(Box::new(route_not_permitted())),
+        Admitted::Internal { .. } => Err(Box::new(route_not_permitted())),
+        Admitted::DaemonOwned { .. } => Err(Box::new(route_not_permitted())),
     }
 }
 
