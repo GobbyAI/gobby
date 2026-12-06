@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 use gobby_runtime::json::{self, Json};
 use gobby_runtime::validation::candidate::{
-    Accepted, Binding, CandidateError, ConfigPatch, SecretUpdate, StoredConfig, TreeError,
-    desired_config, document_candidate, secret_name, validate_candidate,
+    Accepted, Binding, CandidateError, ConfigPatch, LocatedTreeError, SecretUpdate, StoredConfig,
+    TreeError, desired_config, document_candidate, document_candidate_located, secret_name,
+    validate_candidate,
 };
 use serde::Deserialize;
 
@@ -164,6 +165,47 @@ fn document_candidates_have_no_bindings() -> Result<()> {
         unbound > 0 && differences.is_empty(),
         "{}",
         differences.join("\n")
+    );
+    Ok(())
+}
+
+/// The located errors are the joined detail taken apart: joined back, they equal it byte
+/// for byte, and every other answer is the same.
+#[test]
+fn located_errors_join_to_the_detail() -> Result<()> {
+    let mut invalid = 0usize;
+    let mut nested = 0usize;
+    for case in corpus()?.candidates {
+        let values = pairs(&case.values)?;
+        let joined = document_candidate(&values);
+        let located = document_candidate_located(&values);
+        match (&joined, &located) {
+            (Ok(tree), Ok(located_tree)) => ensure!(tree == located_tree, "{}", case.name),
+            (Err(TreeError::Invalid(detail)), Err(LocatedTreeError::Invalid(errors))) => {
+                invalid += 1;
+                nested += errors.iter().filter(|error| !error.loc.is_empty()).count();
+                let rejoined: Vec<String> = errors
+                    .iter()
+                    .map(|error| {
+                        if error.loc.is_empty() {
+                            error.message.clone()
+                        } else {
+                            format!("{}: {}", error.loc, error.message)
+                        }
+                    })
+                    .collect();
+                ensure!(rejoined.join("; ") == *detail, "{}: {errors:?}", case.name);
+            }
+            (Err(TreeError::Integrity(left)), Err(LocatedTreeError::Integrity(right)))
+            | (Err(TreeError::Unported(left)), Err(LocatedTreeError::Unported(right))) => {
+                ensure!(left == right, "{}", case.name);
+            }
+            _ => bail!("{}: {joined:?} against {located:?}", case.name),
+        }
+    }
+    ensure!(
+        invalid > 0 && nested > 0,
+        "the corpus reaches no located refusal"
     );
     Ok(())
 }

@@ -505,6 +505,7 @@ fn database_url_comes_from_the_shared_entry() {
 }
 
 /// The test hub from the process environment, or `None` after printing a skip line.
+#[cfg(feature = "postgres")]
 fn test_database_url() -> Option<String> {
     match database_url_from(&|name| std::env::var(name).ok()) {
         Ok(url) => Some(url),

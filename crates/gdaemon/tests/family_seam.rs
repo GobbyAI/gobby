@@ -672,10 +672,13 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "cron",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
             "startup_progress",
@@ -793,10 +796,13 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "cron",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
             "startup_progress",
@@ -1288,10 +1294,13 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "cron",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
             "startup_progress",
@@ -1331,10 +1340,13 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
             "cron",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
             "startup_progress",
@@ -1359,10 +1371,13 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "ai",
+                "ai-embedding-switch",
                 "admin_lifecycle",
                 "cron",
                 "health",
                 "projects",
+                "providers",
                 "rules",
                 "runtime_signed",
                 "startup_progress",

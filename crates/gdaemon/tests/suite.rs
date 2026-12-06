@@ -61,6 +61,9 @@ mod admission_signed;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[path = "ai_family_shells.rs"]
+mod ai_family_shells;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
