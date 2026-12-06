@@ -1,0 +1,57 @@
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperCase {
+    Inventory,
+    PrepareAndMatch,
+    AdmitRegexes,
+    WriteScope,
+    CredentialPaths,
+    SessionScope,
+    Capabilities,
+    DeclaredPaths,
+    AssistantResponse,
+    DefinitionPins,
+    ReadDefinition,
+    PosixCommand,
+    RemoteFetch,
+    LaunchAuthority,
+    DeliveryTool,
+    PendingMessages,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Unavailable,
+    UnavailableReader,
+    Syntax,
+    Tokenization,
+    Depth,
+    Resource,
+    Opaque,
+    Matcher,
+    VerboseFlag,
+    LaunchDepth,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Invocation {
+    Compile(Value),
+    Search(Value),
+    CheckoutPaths(Value),
+    Session(Value),
+    Definition(Value),
+    HasPendingMessages(Value),
+    PendingMessageCount(Value),
+    Parse(Value),
+    Read(Value),
+}
+
+pub type Outcome = Result<Value, Failure>;
+pub type Seam<'a> = &'a mut dyn FnMut(Invocation) -> Outcome;
+
+// Green binds each case to its production entry point. Scripted seam replies
+// are inputs to that implementation, and never serve as driver outputs.
+pub fn run(_case: HelperCase, _input: Value, _seam: Seam<'_>) -> Outcome {
+    Err(Failure::Unavailable)
+}
