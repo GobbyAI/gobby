@@ -46,6 +46,28 @@ const SIGNED_ROUTES: [(Method, &str, &str); 2] = [
     ),
 ];
 
+/// The operation a signed request on `method` `path` names, or `None` for a route that takes no
+/// signed request.
+pub fn route_operation(method: &Method, path: &str) -> Option<&'static str> {
+    SIGNED_ROUTES
+        .iter()
+        .find(|(route_method, route_path, _)| route_method == method && *route_path == path)
+        .map(|(_, _, operation)| *operation)
+}
+
+/// The agent bearer a signed `payload` encodes under `key`, and its signature, from which the
+/// request MAC key derives. The daemon recomputes both from the payload; the bearer is never
+/// read from the request.
+pub fn signed_bearer(
+    key: &CapabilitySigningKey,
+    payload: &str,
+) -> Result<(String, Vec<u8>), ErrorStack> {
+    let signed = format!("{AGENT_TOKEN_VERSION}.{payload}");
+    let signature = hmac_sha256(key.as_bytes(), signed.as_bytes())?;
+    let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(&signature));
+    Ok((token, signature))
+}
+
 /// One request as the route received it. `now` is Unix seconds, against which the capability's
 /// expiry is read.
 pub struct SignedRequest<'a> {
@@ -134,12 +156,10 @@ impl SignedRequests {
         F: FnOnce(TokenClaims) -> Fut,
         Fut: Future<Output = bool>,
     {
-        let Some((method, path, operation)) = SIGNED_ROUTES
-            .iter()
-            .find(|(method, path, _)| method == request.method && *path == request.path)
-        else {
+        let Some(operation) = route_operation(request.method, request.path) else {
             return Ok(SignedVerdict::NotSigned);
         };
+        let (method, path) = (request.method, request.path);
         let payload = header(request.headers, PAYLOAD_HEADER);
         let nonce = header(request.headers, NONCE_HEADER);
         let presented = header(request.headers, MAC_HEADER);
@@ -149,9 +169,7 @@ impl SignedRequests {
         ) else {
             return Ok(SignedVerdict::Rejected);
         };
-        let signed = format!("{AGENT_TOKEN_VERSION}.{payload}");
-        let signature = hmac_sha256(key.as_bytes(), signed.as_bytes())?;
-        let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(&signature));
+        let (token, signature) = signed_bearer(key, &payload)?;
         let Ok(claims) = classify_agent_token(&token, Some(key), request.now) else {
             return Ok(SignedVerdict::Rejected);
         };

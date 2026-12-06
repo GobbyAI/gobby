@@ -27,7 +27,11 @@ pub mod matrix;
 pub mod session_ref;
 
 use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
-use gobby_core::admission::{Admission, BrowserScope, Caller, ObjectScope, Refusal};
+use gobby_core::admission::{
+    Admission, BrowserScope, Caller, ObjectScope, Refusal, SignedOperation,
+};
+use gobby_core::capability_signing_key::read_capability_signing_key;
+use gobby_runtime::signed::{self, SignedRequest, SignedVerdict};
 
 use super::FrontDoorState;
 use super::auth::ResolvedKey;
@@ -69,14 +73,35 @@ pub const SIGNED_HEADERS: [&str; 3] = [
 
 /// Whether Python admits the request as a signed restart: `POST /api/admin/restart`
 /// presenting any one of [`SIGNED_HEADERS`] (signed_request.py `signed_route_operation`
-/// and `has_signed_headers`). Python's other signed route, protected-runs, has no native
-/// verifier, so it never reads as signed here. The class B cookie check is the caller's.
+/// and `has_signed_headers`). The class B cookie check is the caller's.
 pub fn is_signed_restart(method: &Method, path: &str, headers: &HeaderMap) -> bool {
     *method == Method::POST
         && path == crate::admin_lifecycle::RESTART_PATH
-        && SIGNED_HEADERS
-            .iter()
-            .any(|name| headers.contains_key(*name))
+        && has_signed_headers(headers)
+}
+
+/// The operation Python's other signed route names.
+const PROTECTED_RUNS_OPERATION: &str = "protected-runs";
+
+/// Whether the request is a signed protected-runs read the front door proves: Python's
+/// signed route presenting any one of [`SIGNED_HEADERS`], while the runtime-signed family
+/// owns the signed-request store. Before that, the store's nonces are issued elsewhere, so
+/// the request never reads as signed here. The class B cookie check is the caller's.
+pub fn is_signed_protected_runs(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    signed::native_owner()
+        && signed::route_operation(method, path) == Some(PROTECTED_RUNS_OPERATION)
+        && has_signed_headers(headers)
+}
+
+/// Whether admission reads the request as signed rather than by its other credentials.
+pub fn is_signed(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    is_signed_restart(method, path, headers) || is_signed_protected_runs(method, path, headers)
+}
+
+fn has_signed_headers(headers: &HeaderMap) -> bool {
+    SIGNED_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
 }
 
 /// Whether `path` is under one of Python's protected prefixes.
@@ -104,15 +129,23 @@ fn is_public(path: &str) -> bool {
 /// refusal when the admission is `Rejected`, for the serving point to answer if the
 /// request is claimed.
 pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Option<Refusal> {
-    let admission = {
+    let (admission, operation) = {
         let path = request_path::of(request);
-        let request = AdmissionRequest {
+        let admission_request = AdmissionRequest {
             method: request.method(),
             path: &path,
+            query: request.uri().query(),
             headers: request.headers(),
             extensions: request.extensions(),
+            prove_signed: true,
         };
-        admission(state, &request).await
+        let admission = admission(state, &admission_request).await;
+        // Only the signed proof admits an agent on a signed protected-runs request: the
+        // request never reaches the other credentials.
+        let operation = (matches!(admission, Admission::Admitted(Caller::Agent(_)))
+            && is_signed_protected_runs(request.method(), &path, request.headers()))
+        .then_some(SignedOperation(PROTECTED_RUNS_OPERATION));
+        (admission, operation)
     };
     let (refusal, credential) = match &admission {
         Admission::Rejected(refusal) => (Some(refusal.clone()), None),
@@ -124,6 +157,10 @@ pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Opti
     };
     let extensions = request.extensions_mut();
     extensions.insert(admission);
+    match operation {
+        Some(operation) => extensions.insert(operation),
+        None => extensions.remove::<SignedOperation>(),
+    };
     match credential {
         Some(credential) => extensions.insert(credential),
         None => extensions.remove::<VerifiedCredential>(),
@@ -162,8 +199,13 @@ struct AdmissionRequest<'a> {
     method: &'a Method,
     /// The decoded path.
     path: &'a str,
+    /// The raw query, which a signed request's MAC binds.
+    query: Option<&'a str>,
     headers: &'a HeaderMap,
     extensions: &'a Extensions,
+    /// Whether a signed protected-runs request is proved, spending its nonce. Only the
+    /// serving point proves; a refusal read for an unclaimed request leaves it unread.
+    prove_signed: bool,
 }
 
 /// The refusal of a credential the request presents, or `None` when it presents none or
@@ -180,8 +222,10 @@ pub async fn presented_refusal<B>(
     let request = AdmissionRequest {
         method: request.method(),
         path: &path,
+        query: request.uri().query(),
         headers: request.headers(),
         extensions: request.extensions(),
+        prove_signed: false,
     };
     match presented(state, &request).await {
         Some(Admission::Rejected(refusal)) => Some(refusal),
@@ -206,6 +250,7 @@ async fn presented(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Op
         path,
         headers,
         extensions,
+        ..
     } = *request;
     if let Some(decided) = decided_confinement(extensions) {
         return Some(match decided {
@@ -222,6 +267,16 @@ async fn presented(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Op
     // verify, so admission defers it unread.
     if !candidate && is_signed_restart(method, path, headers) {
         return Some(Admission::Unauthenticated);
+    }
+    // A signed protected-runs read is admitted the same way, proved here: the MAC first,
+    // then the capability's liveness, then its nonce spent once. It never falls through to
+    // another credential.
+    if !candidate && is_signed_protected_runs(method, path, headers) {
+        return Some(if request.prove_signed {
+            prove_signed(state, request).await
+        } else {
+            Admission::Unauthenticated
+        });
     }
     let decision = credential(state, request, candidate).await?;
     Some(match decision {
@@ -342,6 +397,51 @@ async fn legacy(
     }
     let token = class_a_candidate(request.headers)?;
     Some(verify_cookie(state.session_cookies.as_deref(), &token).await)
+}
+
+/// Python's `admit_signed_request` on the signed-request store the runtime-signed family's
+/// nonce route issues from. A request that does not verify, or whose capability is not live,
+/// is refused 401 with its code; a store that cannot compute the proof refuses 503
+/// `lookup_unavailable`.
+async fn prove_signed(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Admission {
+    let refused = |code| Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some(code)));
+    // The key file is read on the blocking pool, so a slow file never holds an async worker.
+    let key = match state.credential_home.clone() {
+        Some(home) => tokio::task::spawn_blocking(move || read_capability_signing_key(&home).ok())
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let authority = state.agent_authority.clone();
+    let verdict = signed::requests()
+        .admit(
+            &SignedRequest {
+                method: request.method,
+                path: request.path,
+                query: request.query,
+                headers: request.headers,
+                body: b"",
+                now: unix_now(),
+            },
+            key.as_ref(),
+            |claims| async move {
+                let Some(authority) = authority else {
+                    return false;
+                };
+                authority.liveness(&agent::agent_claims(claims)).await == Ok(true)
+            },
+        )
+        .await;
+    match verdict {
+        Ok(SignedVerdict::Admitted(claims)) => {
+            Admission::Admitted(Caller::Agent(agent::agent_claims(claims)))
+        }
+        Ok(SignedVerdict::NotSigned) => refused("missing_auth"),
+        Ok(SignedVerdict::Rejected) => refused("signed_request_rejected"),
+        Ok(SignedVerdict::RunInactive) => refused("run_inactive"),
+        Err(_) => cookie::lookup_unavailable(),
+    }
 }
 
 /// The admission for a bearer that is not a resolved API key, which Python reads as an
