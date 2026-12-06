@@ -2,6 +2,7 @@
 
 mod claim_hold;
 pub mod clear_lineage;
+pub mod composer;
 pub mod events;
 mod family;
 mod feedback;
@@ -19,9 +20,11 @@ pub mod model;
 pub mod mutate;
 mod operator;
 pub mod ports;
+pub mod progress;
 pub mod refs;
 pub mod register;
 pub mod status_line;
+pub mod stop;
 pub mod store;
 pub mod terminal_kill;
 pub mod variables;

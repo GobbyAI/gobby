@@ -300,9 +300,23 @@ async fn answer_from_peer(
 }
 
 fn context(home: &Path, pool: Arc<Pool>, extensions: Extensions) -> Arc<FamilyContext> {
+    context_with_publisher(
+        home,
+        pool,
+        extensions,
+        Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+    )
+}
+
+fn context_with_publisher(
+    home: &Path,
+    pool: Arc<Pool>,
+    extensions: Extensions,
+    publisher: Arc<dyn gobby_core::family::FramePublisher>,
+) -> Arc<FamilyContext> {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Arc::new(FamilyContext::new(ContextParts {
-        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        publisher,
         backend: None,
         lease: None,
         budget: None,
@@ -324,8 +338,28 @@ fn with_sessions_hub(
     })
 }
 
+#[derive(Default)]
+struct SessionsHubOptions {
+    extensions: Extensions,
+    publisher: Option<Arc<dyn gobby_core::family::FramePublisher>>,
+    repair: bool,
+}
+
 fn with_sessions_hub_and_repair(
     repair: bool,
+    test: impl AsyncFnOnce(&FrontDoor, &Arc<Pool>, &str, &str, Option<&str>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_sessions_hub_options(
+        SessionsHubOptions {
+            repair,
+            ..Default::default()
+        },
+        test,
+    )
+}
+
+fn with_sessions_hub_options(
+    options: SessionsHubOptions,
     test: impl AsyncFnOnce(&FrontDoor, &Arc<Pool>, &str, &str, Option<&str>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let Some(run) = crate::fixture_database::ready_database() else {
@@ -379,7 +413,11 @@ fn with_sessions_hub_and_repair(
                         browser_testing,
                         Arc::new(FixtureCapability),
                     );
-            let mut extensions = Extensions::new();
+            let SessionsHubOptions {
+                mut extensions,
+                publisher,
+                repair,
+            } = options;
             let credential = if repair {
                 gobby_core::break_glass::ensure_credential(home.path())?;
                 extensions.insert(gobby_sessions::ports::NativeTerminalRepairPort(Arc::new(
@@ -389,7 +427,12 @@ fn with_sessions_hub_and_repair(
             } else {
                 None
             };
-            state.context = context(home.path(), Arc::clone(&pool), extensions);
+            state.context = match publisher {
+                Some(publisher) => {
+                    context_with_publisher(home.path(), Arc::clone(&pool), extensions, publisher)
+                }
+                None => context(home.path(), Arc::clone(&pool), extensions),
+            };
             let table = RouteTable::new(
                 FAMILIES,
                 &BTreeMap::from([("sessions".into(), RouteBackend::Native)]),
@@ -3168,6 +3211,552 @@ fn a_confined_browser_cannot_write_sessions_in_its_own_project() -> anyhow::Resu
             .await?
             .get(0);
         assert_eq!(count, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn defaults_leave_sessions_python_owned() -> anyhow::Result<()> {
+    use gobby_daemon::front_door::registry::{activation_plan, selectable};
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+    use gobby_daemon::mcp::routing::{Backend, BackendTable};
+
+    with_sessions_hub(async |_, pool, _, _| {
+        let families = selectable(Some(pool), Path::new("/nonexistent/gobby-home"));
+        let plan = activation_plan(&families, &BTreeMap::new());
+        let owners: Vec<_> = plan
+            .iter()
+            .filter(|entry| entry.family.name() == "sessions")
+            .map(|entry| entry.backend)
+            .collect();
+        assert_eq!(owners, [RouteBackend::Proxy]);
+
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let table = BackendTable::compiled_default(&registry);
+        for tool in ["release_composer", "mark_loop_complete"] {
+            assert_eq!(table.backend("gobby-sessions", tool), Backend::Proxy);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn stop_http_routes_match_python_recordings() -> anyhow::Result<()> {
+    use gobby_core::family::{FramePublisher, PublishRefused};
+
+    struct EventRecorder(mpsc::UnboundedSender<Vec<String>>);
+
+    impl FramePublisher for EventRecorder {
+        fn publish_frames(
+            &self,
+            _filter: &Value,
+            frames: Vec<String>,
+        ) -> Result<(), PublishRefused> {
+            self.0.send(frames).map_err(|_| PublishRefused)
+        }
+    }
+
+    let (published, mut events) = mpsc::unbounded_channel();
+    let options = SessionsHubOptions {
+        publisher: Some(Arc::new(EventRecorder(published))),
+        ..Default::default()
+    };
+    with_sessions_hub_options(options, async |door, pool, _, _, _| {
+        let auth = Some(("authorization", API_KEY));
+        for name in [
+            "sessions_http_stop_get_prefix_ref",
+            "sessions_http_stop_delete_prefix_ref",
+            "sessions_http_stop_post_prefix_ref",
+            "sessions_http_stop_get_absent",
+        ] {
+            let case = recording(name);
+            let (status, body) = elected_request(door, &case, auth).await;
+            assert_eq!(json!(status), case["response"]["status"], "{name}: {body}");
+            assert_eq!(body, case["response"]["body"], "{name}");
+        }
+
+        let mut signal = recording("sessions_http_stop_post");
+        let target = signal["response"]["body"]["session_id"]
+            .as_str()
+            .expect("recorded session ID")
+            .to_owned();
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES ($1::text::uuid, 'stop-fixture', $2::text::uuid, 'codex', $3::text::uuid, 'active')",
+                &[&target, &MACHINE, &PROJECT],
+            )
+            .await?;
+        let (status, response) = elected_request(door, &signal, auth).await;
+        assert_eq!(json!(status), signal["response"]["status"], "{response}");
+        let time = response["signaled_at"].as_str().expect("stop timestamp");
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(time)?
+                .offset()
+                .local_minus_utc(),
+            0
+        );
+        assert!(
+            time.ends_with("+00:00"),
+            "Python sends an explicit UTC offset"
+        );
+        signal["response"]["body"]["signaled_at"] = json!(time);
+        assert_eq!(response, signal["response"]["body"]);
+
+        let mut pending = recording("sessions_http_stop_get_pending");
+        pending["request"]["path"] = json!(format!("/api/sessions/{target}/stop"));
+        pending["response"]["body"]["session_id"] = json!(target);
+        pending["response"]["body"]["signaled_at"] = json!(time);
+        assert_eq!(
+            elected_request(door, &pending, auth).await,
+            (200, pending["response"]["body"].clone())
+        );
+
+        let acknowledged_at =
+            chrono::DateTime::parse_from_rfc3339(time)?.to_utc() + chrono::TimeDelta::seconds(5);
+        assert!(gobby_sessions::stop::acknowledge(pool, &target, acknowledged_at).await?);
+        let mut acknowledged = recording("sessions_http_stop_get_acknowledged");
+        acknowledged["request"]["path"] = pending["request"]["path"].clone();
+        acknowledged["response"]["body"]["session_id"] = json!(target);
+        acknowledged["response"]["body"]["signaled_at"] = json!(time);
+        acknowledged["response"]["body"]["acknowledged_at"] = json!(acknowledged_at.to_rfc3339());
+        signal["request"]["body"] = json!({"reason": "second attempt", "source": "retry"});
+        assert_eq!(
+            elected_request(door, &signal, auth).await,
+            (200, response),
+            "the retry returns the original signal"
+        );
+        assert_eq!(
+            elected_request(door, &acknowledged, auth).await,
+            (200, acknowledged["response"]["body"].clone())
+        );
+
+        let mut clear = recording("sessions_http_stop_delete");
+        clear["request"]["path"] = pending["request"]["path"].clone();
+        clear["response"]["body"]["session_id"] = json!(target);
+        assert_eq!(
+            elected_request(door, &clear, auth).await,
+            (200, clear["response"]["body"].clone())
+        );
+        clear["response"]["body"]["status"] = json!("no_signal");
+        clear["response"]["body"]["was_present"] = json!(false);
+        assert_eq!(
+            elected_request(door, &clear, auth).await,
+            (200, clear["response"]["body"].clone())
+        );
+
+        let absent = recording("sessions_http_stop_get_absent");
+        signal["request"]["path"] = absent["request"]["path"].clone();
+        assert_eq!(
+            elected_request(door, &signal, auth).await,
+            (500, json!({"detail": "Internal server error"}))
+        );
+        clear["request"]["path"] = absent["request"]["path"].clone();
+        clear["response"]["body"]["session_id"] = absent["response"]["body"]["session_id"].clone();
+        assert_eq!(
+            elected_request(door, &clear, auth).await,
+            (200, clear["response"]["body"].clone())
+        );
+        for name in [
+            "session_stop_signaled",
+            "session_stop_signaled",
+            "session_stop_cleared",
+        ] {
+            let frames = events.try_recv()?;
+            assert_eq!(frames.len(), 1);
+            let event: Value = serde_json::from_str(&frames[0])?;
+            let timestamp = event["timestamp"]
+                .as_str()
+                .expect("session event timestamp");
+            chrono::DateTime::parse_from_rfc3339(timestamp)?;
+            assert_eq!(
+                event,
+                json!({
+                    "type": "session_event", "event": name, "session_id": target,
+                    "project_id": PROJECT, "timestamp": timestamp,
+                })
+            );
+        }
+        assert!(
+            events.try_recv().is_err(),
+            "only successful signals and clears publish events"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn elected_websocket_stop_replies_before_broadcasting() -> anyhow::Result<()> {
+    use gobby_core::admission::Caller;
+    use gobby_core::family::websocket::{
+        WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+    };
+    use gobby_core::family::{FramePublisher, PublishRefused};
+    use gobby_daemon::websocket::registry::ClaimMatch;
+
+    enum Delivery {
+        Reply(String),
+        Published { filter: Value, frames: Vec<String> },
+    }
+
+    struct Recorder(mpsc::UnboundedSender<Delivery>);
+
+    impl WsSender for Recorder {
+        fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+            let result = match frame {
+                WsFrame::Text(text) => self
+                    .0
+                    .send(Delivery::Reply(text))
+                    .map_err(|_| WsSendRefused),
+                WsFrame::Binary(_) => Err(WsSendRefused),
+            };
+            Box::pin(std::future::ready(result))
+        }
+
+        fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+            Box::pin(std::future::ready(Err(WsSendRefused)))
+        }
+    }
+
+    impl FramePublisher for Recorder {
+        fn publish_frames(
+            &self,
+            filter: &Value,
+            frames: Vec<String>,
+        ) -> Result<(), PublishRefused> {
+            self.0
+                .send(Delivery::Published {
+                    filter: filter.clone(),
+                    frames,
+                })
+                .map_err(|_| PublishRefused)
+        }
+    }
+
+    with_sessions_hub(async |_, pool, _, _| {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES ($1::text::uuid, 'ws-stop-fixture', $2::text::uuid, 'codex', $3::text::uuid, 'active')",
+                &[&SESSION, &MACHINE, &PROJECT],
+            )
+            .await?;
+        let home = tempfile::tempdir()?;
+        let auth = AuthState::new(
+            "ws-stop-fixture".into(),
+            None,
+            home.path().join("bootstrap.yaml"),
+        )?;
+        let mut state =
+            FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth));
+        let (deliver, mut deliveries) = mpsc::unbounded_channel();
+        let recorder = Arc::new(Recorder(deliver));
+        state.context = context_with_publisher(
+            home.path(),
+            Arc::clone(pool),
+            Extensions::new(),
+            recorder.clone(),
+        );
+        let table = RouteTable::new(
+            FAMILIES,
+            &BTreeMap::from([("sessions".into(), RouteBackend::Native)]),
+            &state,
+        );
+        let ClaimMatch::Claimed(claim) = table.websocket().lookup("stop_request") else {
+            panic!("elected Sessions must have exactly one stop_request claim");
+        };
+        assert_eq!(claim.family, "sessions");
+        let connection = WsConnection {
+            id: WsConnectionId::new(1),
+            caller: Caller::Browser {
+                user_id: USER.into(),
+            },
+            sender: recorder,
+        };
+        claim
+            .port
+            .handle(
+                &connection,
+                "stop_request",
+                json!({
+                    "type": "stop_request", "session_id": SESSION, "reason": "fixture stop",
+                }),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("native stop handler failed: {error:?}"))?;
+        let Delivery::Reply(reply) = deliveries.try_recv()? else {
+            panic!("the stop reply must precede broadcast");
+        };
+        let reply: Value = serde_json::from_str(&reply)?;
+        let signaled_at = reply["signaled_at"].as_str().expect("stop timestamp");
+        assert!(signaled_at.ends_with("+00:00"));
+        assert_eq!(
+            reply,
+            json!({
+                "type": "stop_response", "session_id": SESSION, "success": true,
+                "signaled_at": signaled_at,
+            })
+        );
+        let Delivery::Published { filter, frames } = deliveries.try_recv()? else {
+            panic!("expected the autonomous event after the reply");
+        };
+        assert_eq!(frames.len(), 1);
+        let event: Value = serde_json::from_str(&frames[0])?;
+        let timestamp = event["timestamp"].as_str().expect("event timestamp");
+        assert!(timestamp.ends_with("+00:00"));
+        assert_eq!(
+            event,
+            json!({
+                "type": "autonomous_event", "event": "stop_requested", "session_id": SESSION,
+                "reason": "fixture stop", "source": "websocket", "timestamp": timestamp,
+            })
+        );
+        let foreign = gobby_daemon::websocket::subscriptions::SubscriptionState::Initialized(
+            [format!("autonomous_event:project_id={FOREIGN_PROJECT}")].into(),
+        );
+        assert!(!foreign.matches_confined(&filter));
+        assert!(
+            deliveries.try_recv().is_err(),
+            "only one publication is allowed"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn elected_loop_progress_prune_has_one_immediate_daily_registration() {
+    use gobby_daemon::periodic::natives::NATIVE_STEPS;
+    use gobby_daemon::periodic::steps::groups;
+
+    const GROUP: &str = "loop-progress-cleanup";
+    let groups = groups();
+    let mut cleanup = groups.iter().filter(|group| group.group == GROUP);
+    let group = cleanup.next().expect("loop progress cleanup group");
+    assert!(cleanup.next().is_none(), "cleanup must have one schedule");
+    assert_eq!(group.cadence.first_run, Duration::ZERO);
+    assert_eq!(group.cadence.next, Duration::from_secs(86_400));
+
+    let mut entries = NATIVE_STEPS.iter().filter(|entry| entry.group == GROUP);
+    let entry = entries.next().expect("native cleanup registration");
+    assert_eq!(entry.family, Some("sessions"));
+    assert!(
+        entries.next().is_none(),
+        "cleanup must have one elected native step"
+    );
+}
+
+#[test]
+fn release_composer_reports_missing_live_terminal() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, _, _, _| {
+        let case = recording("sessions_http_release_composer_no_terminal");
+        let (status, body) = elected_request(door, &case, Some(("authorization", API_KEY))).await;
+        assert_eq!(json!(status), case["response"]["status"], "{body}");
+        assert_eq!(body, case["response"]["body"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn release_composer_refuses_the_target_session_on_http() -> anyhow::Result<()> {
+    use gobby_core::admission::{Admission, Caller};
+    use gobby_core::route_family::RouteFamily;
+    use gobby_sessions::SESSIONS;
+    use tower_service::Service;
+
+    with_sessions_hub(async |door, pool, _, _| {
+        let mut http = recording(
+            "sessions_http_admission_post_sessions_session_id_release_composer_api_key_selector",
+        );
+        let path = format!("/api/sessions/{SESSION}/release-composer");
+        http["request"]["path"] = json!(path);
+        http["request"]["headers"]["x-gobby-session-id"] = json!(SESSION);
+        assert_eq!(
+            elected_request(door, &http, Some(("authorization", API_KEY))).await,
+            (403, http["response"]["body"].clone()),
+            "the public gateway keeps its selector refusal"
+        );
+
+        // Compare the handler's legacy response at its already-admitted boundary.
+        let home = tempfile::tempdir()?;
+        let auth = AuthState::new(
+            "composer-http-fixture".into(),
+            None,
+            home.path().join("bootstrap.yaml"),
+        )?;
+        let mut state =
+            FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth));
+        state.context = context(home.path(), Arc::clone(pool), Extensions::new());
+        let mut router = RouteFamily::<FrontDoorState>::router(&SESSIONS).with_state::<()>(state);
+        let mut request = Request::post(path)
+            .header("x-gobby-session-id", SESSION)
+            .body(Body::empty())?;
+        request
+            .extensions_mut()
+            .insert(Admission::Admitted(Caller::Browser {
+                user_id: USER.into(),
+            }));
+        let response = router.call(request).await?;
+        let status = response.status().as_u16();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        let oracle = recording("sessions_mcp_release_composer_own");
+        assert_eq!(
+            (status, body),
+            (403, json!({"detail": oracle["response"]["error"]}))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn release_composer_refuses_the_target_session_on_mcp() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    with_sessions_hub(async |_, pool, _, _| {
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES ($1::text::uuid, 'composer-fixture', $2::text::uuid, 'codex', $3::text::uuid, 'active')",
+                &[&SESSION, &MACHINE, &PROJECT],
+            )
+            .await?;
+        let oracle = recording("sessions_mcp_release_composer_own");
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let result = registry
+            .call(
+                "gobby-sessions",
+                "release_composer",
+                ToolContext {
+                    project_id: Some(PROJECT.into()),
+                    session_id: Some(SESSION.into()),
+                    ..ToolContext::default()
+                },
+                json!({"session_id": SESSION}),
+            )
+            .await?;
+        assert_eq!(result, oracle["response"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn release_composer_calls_only_the_owned_target() -> anyhow::Result<()> {
+    use gobby_core::domain_error::DomainError;
+    use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
+
+    const TARGET_TERMINAL: &str = "32000000-0000-4000-8000-00000000004a";
+    const OTHER: &str = "32000000-0000-4000-8000-00000000004b";
+    const OTHER_TERMINAL: &str = "32000000-0000-4000-8000-00000000004c";
+
+    struct FixtureComposer(mpsc::UnboundedSender<(String, Option<String>)>);
+
+    impl ComposerRelease for FixtureComposer {
+        fn release<'a>(
+            &'a self,
+            session_id: &'a str,
+            caller_session_id: Option<&'a str>,
+        ) -> BoxFut<'a, Result<String, DomainError>> {
+            let terminal_id = match session_id {
+                SESSION => TARGET_TERMINAL,
+                OTHER => OTHER_TERMINAL,
+                _ => panic!("unexpected fixture session {session_id}"),
+            };
+            self.0
+                .send((terminal_id.to_owned(), caller_session_id.map(str::to_owned)))
+                .expect("fixture must observe the owner invocation");
+            Box::pin(std::future::ready(Ok(terminal_id.to_owned())))
+        }
+    }
+
+    let (invocations, mut observed) = mpsc::unbounded_channel();
+    let mut extensions = Extensions::new();
+    extensions.insert(ComposerReleasePort(Arc::new(FixtureComposer(invocations))));
+    with_sessions_hub_options(
+        SessionsHubOptions {
+            extensions,
+            ..Default::default()
+        },
+        async |door, pool, _, _, _| {
+            pool.get()
+                .await?
+                .batch_execute(&format!(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ('{SESSION}', 'composer-target', '{MACHINE}', 'codex', '{PROJECT}', 'active'),
+                    ('{OTHER}', 'composer-other', '{MACHINE}', 'codex', '{PROJECT}', 'active');"
+                ))
+                .await?;
+            let mut http = recording("sessions_http_release_composer_no_terminal");
+            http["request"]["path"] = json!(format!("/api/sessions/{SESSION}/release-composer"));
+            assert_eq!(
+                elected_request(door, &http, Some(("authorization", API_KEY))).await,
+                (
+                    200,
+                    json!({"status": "released", "session_id": SESSION, "terminal_id": TARGET_TERMINAL})
+                )
+            );
+            assert_eq!(observed.try_recv()?, (TARGET_TERMINAL.into(), None));
+            assert!(
+                observed.try_recv().is_err(),
+                "only the target composer was released"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn mark_loop_complete_writes_the_recorded_stop_reason() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    with_sessions_hub(async |_, pool, _, _| {
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+                 VALUES ('{SESSION}', 'loop-fixture', '{MACHINE}', 'codex', '{PROJECT}', 1);
+                 INSERT INTO session_variables (session_id, variables)
+                 VALUES ('{SESSION}', '{{\"keep\":true}}');"
+            ))
+            .await?;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let case = recording("sessions_mcp_mark_loop_complete");
+        let result = registry
+            .call(
+                "gobby-sessions",
+                "mark_loop_complete",
+                ToolContext {
+                    project_id: Some(PROJECT.into()),
+                    session_id: Some(SESSION.into()),
+                    ..ToolContext::default()
+                },
+                json!({"session_id": "#1"}),
+            )
+            .await?;
+        let mut expected = case["response"]["result"].clone();
+        expected["success"] = json!(true);
+        expected["session_id"] = json!(SESSION);
+        assert_eq!(result, expected);
+        let variables: Value = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+                &[&SESSION],
+            )
+            .await?
+            .get(0);
+        assert_eq!(variables, json!({"keep": true, "stop_reason": "completed"}));
         Ok(())
     })
 }
