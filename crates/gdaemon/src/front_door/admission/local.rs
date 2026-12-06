@@ -29,10 +29,10 @@ use super::cookie::{bearer_token, latin1, py_strip};
 const MACHINE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The credential file's name in the Gobby home (`utils/break_glass.py`).
-const BREAK_GLASS_FILENAME: &str = "break_glass";
+pub(super) const BREAK_GLASS_FILENAME: &str = "break_glass";
 
 /// The header that presents the credential.
-const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
+pub(super) const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
 
 /// Python's code and message for a session selector beside an unbound credential.
 const SESSION_REQUIRES_BOUND_CREDENTIAL: &str = "session_requires_bound_credential";
@@ -51,14 +51,7 @@ pub struct BreakGlassRequest<'a> {
 
 /// Whether `request` is break-glass against the credential in `gobby_home`.
 pub fn break_glass_admits(gobby_home: &Path, request: &BreakGlassRequest<'_>) -> bool {
-    if request.websocket {
-        return false;
-    }
-    // Python's `is_loopback_host` on the peer: an IPv4-mapped loopback address counts.
-    if !request
-        .peer
-        .is_some_and(|peer| peer.to_canonical().is_loopback())
-    {
+    if !break_glass_eligible(request.peer, request.websocket) {
         return false;
     }
     // Starlette's `headers.get` reads the first value, decoded as latin-1.
@@ -71,6 +64,13 @@ pub fn break_glass_admits(gobby_home: &Path, request: &BreakGlassRequest<'_>) ->
     !credential.is_empty() && constant_time_eq(credential.as_bytes(), presented.as_bytes())
 }
 
+/// Whether a request could be break-glass before its credential is read: a loopback
+/// socket peer, and never a WebSocket upgrade.
+pub(super) fn break_glass_eligible(peer: Option<IpAddr>, websocket: bool) -> bool {
+    // Python's `is_loopback_host` on the peer: an IPv4-mapped loopback address counts.
+    !websocket && peer.is_some_and(|peer| peer.to_canonical().is_loopback())
+}
+
 /// The stripped credential, read from the same inode that was checked: an owner-only
 /// regular file opened without following a symlink, so a FIFO never blocks the open.
 /// Any failure, a non-UTF-8 file included, reads as no credential.
@@ -79,7 +79,9 @@ fn read_credential(path: &Path) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    let mut file = std::fs::OpenOptions::new()
+    use gobby_core::break_glass::MAX_BYTES;
+
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
@@ -90,11 +92,16 @@ fn read_credential(path: &Path) -> Option<String> {
     if !metadata.file_type().is_file()
         || metadata.mode() & 0o077 != 0
         || metadata.uid() != owner_uid
+        || metadata.len() > MAX_BYTES
     {
         return None;
     }
+    // The file can grow after the length check, so the read stops one byte past the bound.
     let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
+    file.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_BYTES {
+        return None;
+    }
     Some(py_strip(&text).to_owned())
 }
 

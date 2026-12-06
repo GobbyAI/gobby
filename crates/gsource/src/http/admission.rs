@@ -90,6 +90,10 @@ pub(crate) fn refusal(parts: &Parts) -> Option<Response<Body>> {
         Caller::BrowserConfined(_) => None,
         // No agent capability names a source-control route (auth_service.py:112).
         Caller::Agent(_) => Some(forbidden()),
+        // Produced only on the runtime handshake, and only on routes a family binds a
+        // runtime grant to; neither names a source-control row.
+        Caller::AgentRenewal(_) => Some(forbidden()),
+        Caller::RuntimeGrant(_) => Some(forbidden()),
         // Neither is ever produced from a request.
         Caller::Internal { .. } => Some(forbidden()),
         Caller::DaemonOwned { .. } => Some(forbidden()),

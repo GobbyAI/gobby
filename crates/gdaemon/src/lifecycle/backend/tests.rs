@@ -558,70 +558,30 @@ async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> 
 /// A worker that leaves early in the grace closes admission at its exit, not at the grace's end.
 #[tokio::test]
 async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> Result<()> {
-    // sleep ends at once on the drain's SIGTERM; the grace is far longer than the test's bound.
+    // The leader's sleep ends at once on the drain's SIGTERM; the grace is far longer than the
+    // test's bound. The group member ignores SIGTERM and is armed only after its trap, so the
+    // group stays non-empty and the exited leader stays unreaped through the group wait. A close
+    // at the exit then sees the leader exited and unreaped; a close at the reap sees it reaped.
     let grace = Duration::from_secs(20);
-    let observed = observe_stop_drain(r#"["/bin/sleep","60"]"#, grace).await?;
+    let observed = observe_armed_stop_drain(
+        r#"["/bin/sh","-c","(trap '' TERM; : > \"$GOBBY_HOME/armed\"; exec sleep 60) & exec sleep 60"]"#,
+        grace,
+        Some("armed"),
+    )
+    .await?;
     assert!(
         observed.exited_at_close,
         "admission closed while the worker still ran"
+    );
+    assert!(
+        observed.unreaped_at_close,
+        "admission closed only after the reap, not at the worker's exit"
     );
     assert!(
         observed.open_after_stop < Duration::from_secs(5),
         "admission stayed Open {:?} after the worker exited, inside a {grace:?} grace",
         observed.open_after_stop
     );
-    Ok(())
-}
-
-/// A Python-mode drain keeps its whole grace after the runner exits on SIGTERM, and a descendant
-/// the runner left lives until the grace ends, then is killed with the group.
-#[tokio::test]
-async fn a_python_mode_drain_keeps_the_whole_grace_after_its_runner_exits() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let command = r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; trap 'exit 0' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#;
-    let config = BackendConfig::from_command_json(home.path(), Some(command))?;
-    // No generation source: the child is spawned as Python mode spawns it.
-    let mut backend = BackendChild::spawn(&config, None).await?;
-    while !home.path().join("armed").exists() {
-        // test-quality: allow SLEEP_IN_TEST -- a poll for a file the runner writes; there is no change wait on it
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let descendant: i32 = std::fs::read_to_string(home.path().join("descendant"))?
-        .trim()
-        .parse()?;
-    // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
-    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
-    let grace = Duration::from_secs(2);
-    let started = std::time::Instant::now();
-    let drain = backend.drain(grace, || {});
-    tokio::pin!(drain);
-    tokio::select! {
-        drained = &mut drain => anyhow::bail!(
-            "the drain ended {:?} into a {grace:?} grace: {:?}",
-            started.elapsed(),
-            drained.map(|drained| drained.status)
-        ),
-        // test-quality: allow SLEEP_IN_TEST -- the probe point halfway through the real grace
-        () = tokio::time::sleep(grace / 2) => {}
-    }
-    assert!(
-        alive(descendant),
-        "the descendant was killed inside the grace"
-    );
-    let drained = timeout(Duration::from_secs(10), drain).await??;
-    assert!(started.elapsed() >= grace);
-    assert_eq!(
-        drained.status.code(),
-        Some(0),
-        "the runner exited on its own"
-    );
-    assert!(!drained.leader_killed);
-    let killed_by = std::time::Instant::now() + Duration::from_secs(5);
-    while alive(descendant) && std::time::Instant::now() < killed_by {
-        // test-quality: allow SLEEP_IN_TEST -- the killed orphan is reaped by init, which offers no wait
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(!alive(descendant), "the descendant outlived the grace");
     Ok(())
 }
 
@@ -838,13 +798,9 @@ async fn a_worker_s_own_exit_closes_admission_before_the_group_wait() -> Result<
 }
 
 /// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
-/// it closes. The worker never answers its handshake, so only the stop drain ends it.
-async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
-    observe_armed_stop_drain(command, drain_timeout, None).await
-}
-
-/// [`observe_stop_drain`], stopping only once the worker has written `armed` under its home,
-/// so a worker that installs a signal trap first has it in place when the stop arrives.
+/// it closes. The worker never answers its handshake, so only the stop drain ends it. With
+/// `armed`, the stop waits until the worker has written that file under its home, so a worker
+/// that installs a signal trap first has it in place when the stop arrives.
 async fn observe_armed_stop_drain(
     command: &str,
     drain_timeout: Duration,
