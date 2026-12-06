@@ -4,13 +4,17 @@
 //! request that is forwarded afterwards carries every byte the client sent, and its trailers,
 //! or fails as the client's body failed.
 
+use std::future::poll_fn;
+use std::pin::{Pin, pin};
+use std::task::Poll;
+
 use axum::body::Body;
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
-use http_body_util::{BodyExt, BodyStream, StreamBody};
-use hyper::body::Frame;
-use tokio::time::{Instant, timeout_at};
+use http_body_util::{BodyStream, StreamBody};
+use hyper::body::{Body as _, Frame};
+use tokio::time::{Instant, sleep_until};
 
 use crate::front_door::pre_proof::PRE_PROOF_DEADLINE;
 
@@ -23,18 +27,27 @@ use crate::front_door::pre_proof::PRE_PROOF_DEADLINE;
 /// frame that crossed the bound with the unread remainder, or the original error.
 ///
 /// The whole read runs under one deadline, [`PRE_PROOF_DEADLINE`] from entry, never reset by
-/// a frame, since the body is read before the caller's credential is proven. A read the
+/// a frame and checked before each one, since the body is read before the caller's credential
+/// is proven. A read the
 /// deadline cuts returns `None` and leaves the bytes already read and then the unread
 /// remainder, so a request forwarded afterwards still carries every byte.
 pub(crate) async fn read_bounded(body: &mut Body, limit: usize) -> Option<Bytes> {
-    let deadline = Instant::now() + PRE_PROOF_DEADLINE;
+    let mut expiry = pin!(sleep_until(Instant::now() + PRE_PROOF_DEADLINE));
     let mut original = std::mem::take(body);
     let mut buffer: Vec<u8> = Vec::new();
     let mut trailers: Option<HeaderMap> = None;
     loop {
-        // Polling a frame takes nothing from the body until it yields, so the cut frame
-        // future drops no byte.
-        let Ok(next) = timeout_at(deadline, original.frame()).await else {
+        // The deadline is polled before the body, so it wins over a frame ready at or after
+        // it. Polling a frame takes nothing from the body until it yields, so a cut read drops
+        // no byte.
+        let next = poll_fn(|cx| {
+            if expiry.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Pin::new(&mut original).poll_frame(cx).map(Some)
+        })
+        .await;
+        let Some(next) = next else {
             let read = held(Bytes::from(buffer), trailers);
             *body = rechain(read, BodyStream::new(original));
             return None;
