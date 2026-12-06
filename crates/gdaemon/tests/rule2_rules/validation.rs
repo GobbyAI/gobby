@@ -93,6 +93,7 @@ async fn authored_admission_reports_diagnostics_without_publishing() -> Result<(
     let fixture = Fixture::open().await?;
     let mut revisions = fixture.watch_revisions().await?;
     let mut malformed = definition("synthetic-group");
+    malformed["event"] = json!("before_tool");
     malformed["when"] = json!("assistant_response_matches_any(['('], regex=True)");
     malformed["effects"][0]["reason"] = json!(format!(
         "{{{{ 'a' | regex_search('{}') }}}}",
@@ -176,12 +177,43 @@ async fn authored_regex_list_over_cap_refuses_without_publication() -> Result<()
 
 #[tokio::test]
 async fn authored_condition_pattern_over_cap_refuses_without_publication() -> Result<()> {
-    let mut body = definition("synthetic-group");
-    body["when"] = json!(format!(
-        "assistant_response_matches_any(['ok', '{}'], regex=True)",
-        "a".repeat(2049)
-    ));
+    let body = hook_condition_definition(&"a".repeat(2049));
     expect_over_cap_without_publication(body, "when").await
+}
+
+fn hook_condition_definition(pattern: &str) -> Value {
+    let mut body = definition("synthetic-group");
+    body["event"] = json!("before_tool");
+    body["when"] = json!(format!(
+        "assistant_response_matches_any(['ok', '{pattern}'], regex=True)"
+    ));
+    body
+}
+
+#[tokio::test]
+async fn authored_hook_condition_accepts_a_short_pattern() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let body = hook_condition_definition("aaa");
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&reply, 201, "valid hook condition publishes");
+    let after = stored(&fixture).await?;
+    assert_eq!(after["rules"][0]["definition_json"]["when"], body["when"]);
+    let revision = before["revision"].as_i64().context("rules revision")? + 1;
+    assert_eq!(after["revision"], revision);
+    assert_eq!(
+        revisions.through_fence().await?,
+        [format!("rules:{revision}")]
+    );
+    Ok(())
 }
 
 #[tokio::test]
