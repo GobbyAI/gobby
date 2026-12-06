@@ -41,8 +41,10 @@ pub struct ShellScan {
 pub enum ShellParseError {
     UnclosedQuoteOrEscape,
     UnclosedSubstitution,
+    UnclosedWordExpansion,
     NestingLimit,
     InvalidAnsiEscape,
+    UnrepresentableAnsiScalar,
     PatternRuntime,
 }
 
@@ -57,7 +59,7 @@ pub fn scan_shell_command(
     command: &str,
     dialect: ShellDialect,
 ) -> Result<ShellScan, ShellParseError> {
-    scan::scan(&ShellText::new(command), dialect, 0)
+    scan::scan(&ShellText::new(command), dialect)
 }
 
 pub fn tokenize_shell_command(

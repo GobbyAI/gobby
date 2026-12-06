@@ -1,5 +1,5 @@
 use super::ShellText;
-use super::case::{CaseSyntax, MAX_NESTING, pid_parameter_end};
+use super::case::{CaseSyntax, pid_parameter_end};
 use crate::normalize::ansi_c::opens_ansi_c_quote;
 use crate::normalize::pyre::py_isspace;
 use crate::normalize::shell::heredoc::skip_heredocs;
@@ -178,9 +178,6 @@ pub(in crate::normalize) fn prepare(
     depth: usize,
     data: bool,
 ) -> Result<(String, Vec<String>), ShellParseError> {
-    if depth > MAX_NESTING {
-        return Err(ShellParseError::NestingLimit);
-    }
     let text = ShellText::new(command);
     let groups = if data {
         GroupSpans::default()
@@ -191,7 +188,7 @@ pub(in crate::normalize) fn prepare(
     let mut expansions = Vec::new();
     let mut quote = None;
     let mut parameter_quotes = Vec::new();
-    let mut cases = CaseSyntax::new(depth, false);
+    let mut cases = CaseSyntax::new(0, false);
     let mut index = 0;
     let mut line_start = 0;
     while let Some(mut ch) = text.at(index) {
@@ -212,6 +209,13 @@ pub(in crate::normalize) fn prepare(
                 continue;
             }
             if let Some(&end) = groups.loop_lists.get(&index) {
+                // Like _prepare in src/gobby/hooks/_provider_shell_syntax.py, loop-list
+                // preparation recurses without passing through the substitution limit.
+                // Bound this edge so a long list chain returns before exhausting the stack.
+                const MAX_LOOP_LIST_DEPTH: usize = 64;
+                if depth >= MAX_LOOP_LIST_DEPTH {
+                    return Err(ShellParseError::NestingLimit);
+                }
                 let (_, nested) = prepare(text.slice(index + 1, end - 1), depth + 1, false)?;
                 expansions.extend(nested);
                 output.push_str("__gobby_loop_list__");

@@ -12,25 +12,24 @@ pub(in crate::normalize) fn compound_word_end(
     text: &ShellText<'_>,
     index: usize,
     word_start: bool,
-    depth: usize,
 ) -> Result<Option<usize>, ShellParseError> {
     let Some(ch @ ('$' | '?' | '*' | '+' | '@' | '!' | '(' | '[')) = text.at(index) else {
         return Ok(None);
     };
     if joined_prefix_end(text, index, "$((").is_some() {
-        return balanced_parens_end(text, skip_line_continuations(text, index + 1), depth);
+        return balanced_parens_end(text, skip_line_continuations(text, index + 1), 0);
     }
     if "?*+@!".contains(ch) && text.at(index + 1) == Some('(') {
-        return balanced_parens_end(text, index + 1, depth);
+        return balanced_parens_end(text, index + 1, 0);
     }
     if !word_start {
         return Ok(None);
     }
     if text.starts(index, "((") {
-        return balanced_parens_end(text, index, depth);
+        return balanced_parens_end(text, index, 0);
     }
     if ch == '(' {
-        return Ok(Some(substitution_end(text, index + 1, false, depth)? + 1));
+        return Ok(Some(substitution_end(text, index + 1, false, 0)? + 1));
     }
     if text.starts(index, "[[") && text.at(index + 2).is_some_and(py_isspace) {
         return Ok(double_bracket_end(text, index + 2));
@@ -74,18 +73,25 @@ pub(in crate::normalize) fn double_bracket_end(
 pub(in crate::normalize) fn quoted_substitution_close(
     text: &ShellText<'_>,
     index: usize,
-    depth: usize,
-) -> Option<usize> {
-    match text.at(index)? {
-        '`' => substitution_end(text, index + 1, true, depth).ok(),
-        '$' => {
-            let start = joined_prefix_end(text, index, "$(")?;
+) -> Result<Option<usize>, ShellParseError> {
+    let (start, backtick) = match text.at(index) {
+        Some('`') => (index + 1, true),
+        Some('$') => {
+            let Some(start) = joined_prefix_end(text, index, "$(") else {
+                return Ok(None);
+            };
             if text.at(skip_line_continuations(text, start)) == Some('(') {
-                return None;
+                return Ok(None);
             }
-            substitution_end(text, start, false, depth).ok()
+            (start, false)
         }
-        _ => None,
+        _ => return Ok(None),
+    };
+    match substitution_end(text, start, backtick, 0) {
+        Ok(close) => Ok(Some(close)),
+        // A line scan can encounter a surrogate while finding heredoc openers.
+        Err(error @ ShellParseError::UnrepresentableAnsiScalar) => Err(error),
+        Err(_) => Ok(None),
     }
 }
 
@@ -95,13 +101,15 @@ pub(in crate::normalize) fn substitution_output_redirects(
     text: &ShellText<'_>,
     start: usize,
     end: usize,
-    depth: usize,
-) -> Vec<Redirect> {
+) -> Result<Vec<Redirect>, ShellParseError> {
     let Some(source) = (start <= end && end <= text.len()).then(|| text.slice(start, end)) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok(scan) = scan(&ShellText::new(source), ShellDialect::Bash, depth) else {
-        return Vec::new();
+    let scan = match scan(&ShellText::new(source), ShellDialect::Bash) {
+        Ok(scan) => scan,
+        // Dropping this error would discard any other redirects in the body.
+        Err(error @ ShellParseError::UnrepresentableAnsiScalar) => return Err(error),
+        Err(_) => return Ok(Vec::new()),
     };
     let mut redirects = Vec::new();
     for (index, pair) in scan.tokens.windows(2).enumerate() {
@@ -112,7 +120,7 @@ pub(in crate::normalize) fn substitution_output_redirects(
             }
         }
     }
-    redirects
+    Ok(redirects)
 }
 
 pub(in crate::normalize) fn backtick_body(text: &str) -> String {
@@ -180,7 +188,7 @@ pub(in crate::normalize) fn substitution_end(
     let mut parameter_quotes = Vec::new();
     let mut level = 1;
     let arithmetic = !backtick && text.at(start) == Some('(');
-    let mut cases = CaseSyntax::new(depth, backtick);
+    let mut cases = CaseSyntax::new(0, backtick);
     let mut line = String::new();
     let mut index = start;
     while let Some(mut ch) = text.at(index) {
@@ -263,7 +271,8 @@ pub(in crate::normalize) fn substitution_end(
             index = end;
             continue;
         } else if quote.is_none() && !arithmetic && parameter_quotes.is_empty() && ch == '\n' {
-            let scanned = scan(&ShellText::new(&line), ShellDialect::Bash, depth + 1)?;
+            // The line contains expansion markers, so this is a fresh lexical scan.
+            let scanned = scan(&ShellText::new(&line), ShellDialect::Bash)?;
             index = skip_heredocs(text, &scanned.tokens, index + 1);
             line.clear();
             continue;

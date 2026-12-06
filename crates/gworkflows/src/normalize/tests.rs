@@ -2,8 +2,8 @@ use super::syntax::{
     ShellText, command_substitution, fd_duplication, fd_duplication_word, fd_output_word,
 };
 use super::{
-    HeredocBody, ShellDialect, ShellParseError, extract_heredoc_bodies, scan_shell_command,
-    tokenize_shell_command,
+    HeredocBody, ShellDialect, ShellParseError, ShellToken, extract_heredoc_bodies,
+    scan_shell_command, tokenize_shell_command,
 };
 use crate::normalize as normalize_api;
 use serde_json::{Value, json};
@@ -12,6 +12,106 @@ use serde_json::{Value, json};
 mod normalize_support;
 
 use normalize_support::fixture::{self, Call, Route};
+
+#[test]
+fn shell_scan_oracle_restarts_the_nesting_counter_for_each_scan() {
+    let nested = format!("{}a\nb{}", "$(".repeat(24), ")".repeat(24));
+    let group = format!("({nested})");
+    assert_eq!(
+        scan_shell_command(&group, ShellDialect::Bash)
+            .expect("Python scans the complete group")
+            .tokens,
+        [ShellToken {
+            value: group,
+            quoted: false,
+        }],
+    );
+
+    let command = format!("echo \"$(cat >out.txt; {nested})\"");
+    let scan = scan_shell_command(&command, ShellDialect::Bash)
+        .expect("Python scans the quoted substitution");
+    let words: Vec<_> = scan
+        .tokens
+        .iter()
+        .map(|token| token.value.as_str())
+        .collect();
+    assert_eq!(&words[2..], [">", "out.txt"]);
+    assert_eq!(
+        scan.spans[2..]
+            .iter()
+            .map(|&(start, end)| &command[start..end])
+            .collect::<Vec<_>>(),
+        [">", "out.txt"],
+    );
+}
+
+#[test]
+fn shell_scan_oracle_provider_checks_nesting_only_at_expansions() {
+    use super::syntax::providers::prepare;
+
+    let command = format!("{}1{}", "$((".repeat(25), "))".repeat(25));
+    assert_eq!(
+        prepare(&command, 0, false),
+        Ok(("__gobby_arithmetic__".to_owned(), Vec::new())),
+    );
+    assert_eq!(
+        prepare("$(echo ok)", 25, true),
+        Err(ShellParseError::NestingLimit),
+    );
+    let loop_lists = |depth| {
+        format!(
+            "{}echo ok{}",
+            "foreach item (".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+    assert_eq!(
+        prepare(&loop_lists(64), 0, false),
+        Ok(("foreach item __gobby_loop_list__".to_owned(), Vec::new())),
+    );
+    assert_eq!(
+        prepare(&loop_lists(65), 0, false),
+        Err(ShellParseError::NestingLimit),
+    );
+}
+
+#[test]
+fn shell_scan_oracle_surrogates_fail_closed_even_in_quoted_children() {
+    for command in [
+        r"echo $'\ud800'",
+        r#"echo "$(printf %s $'\ud800'; cat >out.txt)""#,
+        "echo \"$(printf %s $'\\ud800'\ncat >out.txt)\"",
+    ] {
+        assert_eq!(
+            scan_shell_command(command, ShellDialect::Bash),
+            Err(ShellParseError::UnrepresentableAnsiScalar),
+        );
+    }
+    let scan = scan_shell_command(r"echo $'\U00110000'", ShellDialect::Bash)
+        .expect("Bash preserves an out-of-range escape literally");
+    assert_eq!(scan.tokens[1].value, r"\U00110000");
+    let scan = scan_shell_command(
+        r#"echo "$(printf %s $'\U00110000'; cat >out.txt)""#,
+        ShellDialect::Bash,
+    )
+    .expect("literal child escapes keep sibling redirects");
+    assert_eq!(scan.tokens[2].value, ">");
+    assert_eq!(scan.tokens[3].value, "out.txt");
+}
+
+#[test]
+fn shell_scan_oracle_provider_data_distinguishes_word_expansions() {
+    use super::syntax::providers::prepare;
+
+    assert_eq!(
+        prepare("$(do${x", 0, true),
+        Err(ShellParseError::UnclosedWordExpansion),
+    );
+    assert_eq!(
+        prepare("$(echo x", 0, true),
+        Ok(("__gobby_expansion__".to_owned(), vec!["echo x".to_owned()])),
+    );
+}
 
 #[test]
 fn malformed_shell_input_matches_python() {
@@ -244,7 +344,6 @@ fn private_entry(entry: &str, call: &Call) -> Result<Value, String> {
             &text()?,
             index()?,
             keyword(call, "word_start", false)?,
-            0,
         )),
         "_normalization_shell._contains_unexpanded_shell_reference" => {
             json!(shell::contains_unexpanded_shell_reference(word()?))
@@ -266,9 +365,9 @@ fn private_entry(entry: &str, call: &Call) -> Result<Value, String> {
                 .as_deref()
                 .is_some_and(shell::looks_path_target)
         ),
-        "_normalization_shell._quoted_substitution_close" => json!(
-            substitution::quoted_substitution_close(&text()?, index()?, 0)
-        ),
+        "_normalization_shell._quoted_substitution_close" => {
+            result(substitution::quoted_substitution_close(&text()?, index()?))
+        }
         "_normalization_shell._quoted_tilde_word" => {
             let raw: String = argument(call, 1)?;
             json!(shell::quoted_tilde_word(word()?, &raw))
@@ -290,18 +389,14 @@ fn private_entry(entry: &str, call: &Call) -> Result<Value, String> {
             }
         }
         "_normalization_shell._substitution_output_redirects" => {
-            let redirects = substitution::substitution_output_redirects(
-                &text()?,
-                index()?,
-                argument(call, 2)?,
-                0,
-            );
-            json!(
+            let redirects =
+                substitution::substitution_output_redirects(&text()?, index()?, argument(call, 2)?);
+            result(redirects.map(|redirects| {
                 redirects
                     .iter()
                     .map(|(token, span)| json!([token_value(token), span]))
                     .collect::<Vec<_>>()
-            )
+            }))
         }
         "_normalization_shell.backtick_body" => json!(substitution::backtick_body(word()?)),
         "_normalization_shell.has_shell_input_redirection" => {

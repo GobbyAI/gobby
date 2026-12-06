@@ -14,6 +14,9 @@ pub(super) fn digits(text: &[char], start: usize, alphabet: &str, width: usize) 
 }
 
 fn scalar(code: u32) -> Result<char, ShellParseError> {
+    if (0xd800..=0xdfff).contains(&code) {
+        return Err(ShellParseError::UnrepresentableAnsiScalar);
+    }
     char::from_u32(code).ok_or(ShellParseError::InvalidAnsiEscape)
 }
 

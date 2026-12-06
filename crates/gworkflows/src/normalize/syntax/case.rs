@@ -57,7 +57,7 @@ pub(in crate::normalize) fn word_expansion_end(
         }
         index += 1;
     }
-    Err(ShellParseError::UnclosedSubstitution)
+    Err(ShellParseError::UnclosedWordExpansion)
 }
 
 pub(in crate::normalize) fn word_end(

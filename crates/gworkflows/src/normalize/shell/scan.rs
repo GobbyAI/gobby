@@ -7,7 +7,7 @@ use super::{
 };
 use crate::normalize::ansi_c::{decode_ansi_c_escape, opens_ansi_c_quote};
 use crate::normalize::pyre::py_isspace;
-use crate::normalize::syntax::case::{CaseSyntax, MAX_NESTING};
+use crate::normalize::syntax::case::CaseSyntax;
 use crate::normalize::syntax::{
     ShellText, command_substitution, compound_comparison_operators, joined_prefix_end, plain_word,
     scan_unquoted_operator, skip_line_continuations,
@@ -153,11 +153,7 @@ fn plain_scan(command: &str) -> Option<ShellScan> {
 pub(super) fn scan(
     text: &ShellText<'_>,
     dialect: ShellDialect,
-    depth: usize,
 ) -> Result<ShellScan, ShellParseError> {
-    if depth > MAX_NESTING {
-        return Err(ShellParseError::NestingLimit);
-    }
     if let Some(scan) = plain_scan(text.slice(0, text.len())) {
         return Ok(scan);
     }
@@ -166,7 +162,7 @@ pub(super) fn scan(
     let mut quote = None;
     let mut escaped = false;
     let mut comparisons = HashSet::new();
-    let mut cases = CaseSyntax::new(depth, false);
+    let mut cases = CaseSyntax::new(0, false);
     let mut arm_terminator = None;
     while let Some(ch) = text.at(index) {
         if matches!(quote, Some(Quote::Single | Quote::Ansi)) {
@@ -200,18 +196,15 @@ pub(super) fn scan(
                 escaped = true;
             } else if ch == '"' {
                 quote = None;
-            } else if let Some(close) = quoted_substitution_close(text, index, depth) {
+            } else if let Some(close) = quoted_substitution_close(text, index)? {
                 let start = if ch == '`' {
                     index + 1
                 } else {
                     skip_line_continuations(text, index + 1) + 1
                 };
-                state.redirects.extend(substitution_output_redirects(
-                    text,
-                    start,
-                    close,
-                    depth + 1,
-                ));
+                state
+                    .redirects
+                    .extend(substitution_output_redirects(text, start, close)?);
                 state.current.push_str(text.slice(index, close + 1));
                 index = close + 1;
                 continue;
@@ -256,7 +249,7 @@ pub(super) fn scan(
         }
         if ch == '`' {
             state.begin(index);
-            let end = substitution_end(text, index + 1, true, depth)? + 1;
+            let end = substitution_end(text, index + 1, true, 0)? + 1;
             state.current.push_str(text.slice(index, end));
             index = end;
             continue;
@@ -297,12 +290,9 @@ pub(super) fn scan(
             index += 1;
             continue;
         }
-        if let Some(end) = compound_word_end(
-            text,
-            index,
-            state.current.is_empty() && !state.quoted,
-            depth,
-        )? {
+        if let Some(end) =
+            compound_word_end(text, index, state.current.is_empty() && !state.quoted)?
+        {
             if cases.pattern_end(0) == Some(end - 1) {
                 cases.pattern_paren(text, end - 1, 0, None)?;
                 arm_terminator = Some(end - 1);
