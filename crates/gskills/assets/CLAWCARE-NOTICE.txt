@@ -1,0 +1,17 @@
+The deterministic rule data in clawcare-default.json and the Python call
+finding definitions in the scanner are derived from ClawCare 0.9.0
+(https://github.com/AgentSafety/ClawCare), distributed under Apache-2.0.
+See CLAWCARE-LICENSE.txt. The source distribution contains no NOTICE file.
+
+Source release: https://pypi.org/project/clawcare/0.9.0/
+Source archive SHA-256: 1c6265ed3a9b6364249b765f3cbd2fdaf8394b22ecdb3ebc65bf44822cb9f96b
+
+The asset converts clawcare/rulesets/default from YAML to JSON in upstream
+filename and rule order. Gobby adds each category from its source filename and
+corrects CRIT_SECRET_EXFIL to match POST at a word boundary.
+
+Original rule file SHA-256 digests:
+f8f1706e96d373bc7cbc8bffe20fafae0fedbb4a8652bcca850cc9c16b593cd1  data-exfiltration.yml
+1ec9753ba551715479732703f9f5da6b913c775068f58820ebaf165fbc479769  execution-abuse.yml
+8219171317e9700d4b0f22932020764c6f3e239925c101b248799efce6ef494e  privilege-escalation.yml
+fb0231d7179b31b9fbe9d677a7eeb509b06e01f0be3c508848c22705d02fb8be  prompt-injection.yml

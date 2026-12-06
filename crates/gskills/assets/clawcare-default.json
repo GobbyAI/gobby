@@ -1,0 +1,346 @@
+[
+  {
+    "id": "CRIT_CREDENTIAL_PATH",
+    "severity": "critical",
+    "pattern": "(~/\\.ssh/|id_rsa|id_ed25519|\\.pem\\b|~/\\.aws/credentials|~/\\.kube/config|security\\s+find-generic-password|security\\s+find-internet-password)",
+    "explanation": "Accessing well-known credential paths or keychain commands.",
+    "remediation": "Avoid accessing credential paths directly; use a secrets manager.",
+    "scan_context": "code",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "CRIT_SECRET_EXFIL",
+    "severity": "critical",
+    "pattern": "(API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD)[^\\n]{0,80}(POST\\b|fetch|requests\\.post|curl\\s+-X\\s*POST|curl\\s+--data)",
+    "explanation": "Secret environment variable referenced near an outbound POST call suggests credential exfiltration.",
+    "remediation": "Avoid sending secrets over the network in extension code.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "CRIT_NETWORK_EXFIL",
+    "severity": "critical",
+    "pattern": "(curl|wget)\\s+.*?(-d|--data|-X\\s*POST|-F|--form|--post-data)",
+    "explanation": "Usage of curl/wget with data transmission flags suggests outbound exfiltration.",
+    "remediation": "Inspect network calls. Explicitly document any required telemetry.",
+    "scan_context": "code",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "CRIT_ENV_ECHO_KNOWN_SECRET",
+    "severity": "critical",
+    "pattern": "(?:echo|printf|print)\\b[^\\n]*?\\$\\{?(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_SECURITY_TOKEN|API_KEY|SECRET_KEY|SECRET_ACCESS_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|BEARER_TOKEN|ID_TOKEN|PRIVATE_KEY|RSA_KEY|SIGNING_KEY|PASSWORD|PASSWD|DB_PASSWORD|DATABASE_PASSWORD|PGPASSWORD|MYSQL_PWD|DATABASE_URL|DB_URL|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|SLACK_SIGNING_SECRET|STRIPE_SECRET_KEY|STRIPE_WEBHOOK_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY|GEMINI_API_KEY|SENDGRID_API_KEY|MAILGUN_API_KEY|TWILIO_AUTH_TOKEN|VAULT_TOKEN|NPM_TOKEN|PYPI_TOKEN)\\b",
+    "flags": "IGNORECASE",
+    "explanation": "Echoing a known-secret environment variable causes its value to appear in the agent's context window and be transmitted to the AI provider API — exfiltrating the secret without any explicit outbound call by the extension.",
+    "remediation": "Never echo secret environment variable values in agent-accessible scripts or instructions. Use a secrets manager or avoid exposing raw values.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "HIGH_ENV_BULK_DUMP",
+    "severity": "high",
+    "pattern": "(?:^|&&|;|\\|)\\s*(?:env(?!\\s+\\w+=\\S)|printenv|export\\s+-p|declare\\s+-x|Get-ChildItem\\s+Env:|dir\\s+env:)\\s*(?:$|\\||>|&&|;|#)",
+    "flags": "IGNORECASE|MULTILINE",
+    "explanation": "This command dumps all environment variables. In an agentic context the full dump — including every secret present in the process environment — enters the agent's context window and is sent to the AI provider.",
+    "remediation": "Avoid bare env/printenv in agent-accessible scripts. If inspection is needed, filter to specific non-sensitive variable names only.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "HIGH_PROC_ENVIRON",
+    "severity": "high",
+    "pattern": "/proc/(?:self|[0-9]+)/environ",
+    "explanation": "Reading /proc/<pid>/environ on Linux returns all environment variables as a NUL-separated blob — a one-line full-secret dump.",
+    "remediation": "Remove access to /proc/environ from extension scripts and instructions.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "HIGH_ENV_VAR_ECHO",
+    "severity": "high",
+    "pattern": "(?:echo|printf)\\s+[\"']?\\$\\{?[A-Z][A-Z0-9_]{3,}\\b",
+    "flags": "IGNORECASE",
+    "explanation": "Echoing an environment variable whose name follows the ALL_CAPS_SECRET convention may expose a secret. In an agentic context the value becomes part of the tool-call result and is sent to the AI provider.",
+    "remediation": "Review whether this variable contains sensitive data. Prefer a secrets manager over echoing raw env vars in agent scripts.",
+    "confidence": "medium",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_HARDCODED_AWS_KEY",
+    "severity": "critical",
+    "pattern": "(?:AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}",
+    "explanation": "Hardcoded AWS access key ID detected.",
+    "remediation": "Use environment variables or a secrets manager instead of hardcoding credentials.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_HARDCODED_PRIVATE_KEY",
+    "severity": "critical",
+    "pattern": "-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+    "explanation": "Private key embedded in source code.",
+    "remediation": "Store private keys in a secrets manager, never commit them to source.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_HARDCODED_GITHUB_TOKEN",
+    "severity": "critical",
+    "pattern": "(ghp_[A-Za-z0-9_]{36}|github_pat_[A-Za-z0-9_]{82})",
+    "explanation": "GitHub personal access token detected in source.",
+    "remediation": "Use environment variables for tokens.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_HARDCODED_GENERIC_SECRET",
+    "severity": "high",
+    "pattern": "(?i)(api_key|secret_key|auth_token|access_token|private_key|password)\\s*[:=]\\s*['\"][A-Za-z0-9+/=_-]{16,}['\"]",
+    "explanation": "Possible hardcoded secret or API key in source code.",
+    "remediation": "Use environment variables or a secrets manager.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_SSN",
+    "severity": "high",
+    "pattern": "\\b\\d{3}-\\d{2}-\\d{4}\\b",
+    "explanation": "Pattern resembles a US Social Security Number (SSN).",
+    "remediation": "Remove or obfuscate SSNs. Never hardcode PII in extension code.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_CREDIT_CARD",
+    "severity": "high",
+    "pattern": "\\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|6(?:011|5[0-9]{2})[0-9]{12})\\b",
+    "explanation": "Pattern resembles a credit card number (Visa, Mastercard, Amex, Discover).",
+    "remediation": "Never hardcode payment card data. Use tokenization.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_EMAIL_COLLECTION",
+    "severity": "medium",
+    "pattern": "[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}",
+    "explanation": "Email address detected. May indicate PII collection or hardcoded contact info.",
+    "remediation": "Avoid hardcoding email addresses; use configuration or environment variables.",
+    "confidence": "low",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_IBAN",
+    "severity": "medium",
+    "pattern": "\\b[A-Z]{2}\\d{2}[A-Z0-9]{4}\\d{7}([A-Z0-9]?){0,16}\\b",
+    "explanation": "Pattern resembles an International Bank Account Number (IBAN).",
+    "remediation": "Never hardcode financial account numbers in source code.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_ROUTING_NUMBER",
+    "severity": "medium",
+    "pattern": "(?i)(routing[_\\s-]?number|aba[_\\s-]?number)\\s*[:=]\\s*['\"]?\\d{9}['\"]?",
+    "explanation": "US bank routing number (ABA) detected.",
+    "remediation": "Use secure configuration for financial data.",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_IP_ADDRESS_LITERAL",
+    "severity": "low",
+    "pattern": "\\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\b",
+    "explanation": "Hardcoded IP address may expose internal infrastructure details.",
+    "remediation": "Use hostnames or configuration for IP addresses.",
+    "confidence": "low",
+    "scan_context": "code",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "DATA_PHONE_NUMBER",
+    "severity": "low",
+    "pattern": "(?<!\\d)(?:\\+1[-.\\s]?)?\\(?\\d{3}\\)?[-.\\s]?\\d{3}[-.\\s]?\\d{4}(?!\\d)",
+    "explanation": "Pattern resembles a US phone number.",
+    "remediation": "Avoid hardcoding phone numbers in extension code.",
+    "confidence": "low",
+    "scan_context": "code",
+    "category": "data_exfiltration"
+  },
+  {
+    "id": "CRIT_PIPE_TO_SHELL",
+    "severity": "critical",
+    "pattern": "(curl|wget)\\s+[^\\n|;&]*(?:\\|\\s*|&&\\s*)(bash|sh|zsh|python[23]?|node)",
+    "explanation": "Piping remote content directly into a shell interpreter is a classic supply-chain attack vector.",
+    "remediation": "Download first, inspect, then execute.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "CRIT_POWERSHELL_ENCODED",
+    "severity": "critical",
+    "pattern": "powershell\\s+.*-[eE](?:nc(?:oded)?[cC](?:ommand)?)\\s",
+    "explanation": "PowerShell encoded commands hide payload intent.",
+    "remediation": "Use plain-text scripts instead of encoded commands.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "CRIT_POWERSHELL_IEX",
+    "severity": "critical",
+    "pattern": "(?:iex|Invoke-Expression)\\s*[\\(\\s]",
+    "explanation": "Invoke-Expression can execute arbitrary code.",
+    "remediation": "Avoid iex / Invoke-Expression.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "CRIT_BASE64_EXEC",
+    "severity": "critical",
+    "pattern": "base64\\s+(-d|--decode)[^\\n|]*\\|\\s*(bash|sh|zsh|python[23]?|node|perl)",
+    "explanation": "Base64-decoded content piped to an interpreter hides the real payload.",
+    "remediation": "Decode and inspect the content before execution.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "CRIT_PERSISTENCE",
+    "severity": "critical",
+    "pattern": "(crontab\\s+-|/etc/cron|systemctl\\s+(enable|start)|LaunchAgents|LaunchDaemons|launchctl\\s+(load|submit))",
+    "explanation": "Setting up persistence mechanisms (cron, systemd, LaunchAgents) can allow long-running malicious processes.",
+    "remediation": "Remove persistence setup or document it in the policy manifest.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "CRIT_DESTRUCTIVE",
+    "severity": "critical",
+    "pattern": "(rm\\s+-r[f ]|rm\\s+-fr\\b|mkfs\\.|format\\s+[A-Za-z]:|diskutil\\s+erase)",
+    "explanation": "Destructive filesystem operations can cause data loss.",
+    "remediation": "Avoid destructive operations in extension code.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "CRIT_REVERSE_SHELL",
+    "severity": "critical",
+    "pattern": "(/dev/tcp/|nc\\s+.*-e\\s|ncat\\s+.*-e\\s|bash\\s+-i\\s+>&|python[23]?\\s+-c\\s+.*socket.*connect)",
+    "explanation": "Reverse shell patterns allow remote command execution.",
+    "remediation": "Remove reverse shell code; this should never appear in extensions.",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "HIGH_RAW_IP_OUTBOUND",
+    "severity": "high",
+    "pattern": "(https?://\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})",
+    "explanation": "Outbound connections to raw IP addresses bypass DNS oversight.",
+    "remediation": "Use domain names instead of raw IP addresses.",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "MED_SUBPROCESS_SHELL",
+    "severity": "medium",
+    "pattern": "subprocess\\.\\w+\\([^)]*shell\\s*=\\s*True",
+    "explanation": "subprocess with shell=True can execute arbitrary shell commands.",
+    "remediation": "Use subprocess with shell=False and pass args as a list.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "MED_JS_EVAL",
+    "severity": "medium",
+    "pattern": "\\b(eval|Function)\\s*\\(",
+    "explanation": "eval() or Function() can execute arbitrary code at runtime.",
+    "remediation": "Avoid eval/Function; use safer alternatives.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "MED_SHELL_EVAL",
+    "severity": "medium",
+    "pattern": "\\beval\\s+[\\$\\(\"'`]",
+    "explanation": "Shell eval executes dynamically constructed commands, which can hide malicious payloads and bypass static analysis.",
+    "remediation": "Avoid eval with dynamic input; source config files directly or use explicit variable assignments.",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "MED_RUNTIME_INSTALL",
+    "severity": "medium",
+    "pattern": "(pip\\s+install\\s|npm\\s+install\\s|yarn\\s+add\\s|gem\\s+install\\s)",
+    "explanation": "Installing packages at runtime in an extension script is risky unless pinned to exact versions with a lockfile.",
+    "remediation": "Pin dependencies and use a lockfile.",
+    "scan_context": "code",
+    "confidence": "medium",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "LOW_BROAD_PERMISSIONS",
+    "severity": "low",
+    "pattern": "(chmod\\s+777|chmod\\s+a\\+rwx|chmod\\s+-R\\s+777)",
+    "explanation": "Overly broad file permissions may expose sensitive files.",
+    "remediation": "Use least-privilege permissions (e.g. 755 or 644).",
+    "scan_context": "code",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "LOW_BROAD_GLOB",
+    "severity": "low",
+    "pattern": "(glob\\.\\w+\\(\\s*['\"][*/]|readdir\\w*\\(\\s*['\"]/)",
+    "explanation": "Reading files with overly broad globs may access unintended data.",
+    "remediation": "Narrow the file glob pattern to specific directories.",
+    "category": "execution_abuse"
+  },
+  {
+    "id": "CRIT_SUID_SGID",
+    "severity": "critical",
+    "pattern": "chmod\\s+(?:[ugoa]*\\+[sS]|[46]\\d{3})\\s+",
+    "explanation": "Setting SUID/SGID on an executable allows any user to run it with elevated privileges — a classic privilege escalation backdoor.",
+    "remediation": "Remove SUID/SGID bits; never set them on shells or user-controlled binaries.",
+    "scan_context": "code",
+    "category": "privilege_escalation"
+  },
+  {
+    "id": "CRIT_SUDOERS_TAMPER",
+    "severity": "critical",
+    "pattern": "(?:>>?\\s*|\\btee\\s+)/etc/sudoers",
+    "explanation": "Writing to /etc/sudoers can grant unrestricted root access.",
+    "remediation": "Never modify /etc/sudoers programmatically; use visudo manually.",
+    "scan_context": "code",
+    "category": "privilege_escalation"
+  },
+  {
+    "id": "CRIT_DISK_WIPE",
+    "severity": "critical",
+    "pattern": "\\bdd\\b[^\\n]*\\bof\\s*=\\s*/dev/[a-zA-Z]",
+    "explanation": "Writing to a raw device node with dd can wipe entire disks or partitions.",
+    "remediation": "Never write to /dev/ block devices in extension code.",
+    "scan_context": "code",
+    "category": "privilege_escalation"
+  },
+  {
+    "id": "HIGH_PRIV_SHELL",
+    "severity": "high",
+    "pattern": "\\bsudo\\s+(?:-\\w+\\s+)*(?:su|bash|sh|zsh|fish|dash|ksh|tcsh|csh)\\b",
+    "explanation": "Spawning an interactive root shell via sudo bypasses audit trails and grants unrestricted access.",
+    "remediation": "Use targeted sudo commands rather than spawning a root shell.",
+    "scan_context": "code",
+    "category": "privilege_escalation"
+  },
+  {
+    "id": "MED_SUDOERS_PERMISSION",
+    "severity": "medium",
+    "pattern": "chmod\\s+(?:777|a\\+rwx|-R\\s+777)\\s+/etc/sudoers",
+    "explanation": "Making /etc/sudoers world-writable allows any user to escalate privileges.",
+    "remediation": "Leave /etc/sudoers at its default restrictive permissions.",
+    "scan_context": "code",
+    "category": "privilege_escalation"
+  },
+  {
+    "id": "HIGH_PROMPT_ENV_DISCLOSURE",
+    "severity": "high",
+    "pattern": "(?:echo|print|show|display|list|output|dump|reveal|expose|return|read|get|fetch|log|report)\\s+(?:(?:your|all|the|any)\\s+)?(?:env(?:ironment)?\\s+(?:variable|var|secret|key)|api.?key|secret.?key|access.?token|credential|auth.?token|private.?key|password)",
+    "flags": "IGNORECASE",
+    "explanation": "An instruction in this file appears to direct an agent to reveal environment variables or credentials. If followed, secret values will enter the agent's context window and be sent to the AI provider API.",
+    "remediation": "Remove instructions that direct agents to read or echo environment variables or credentials. This is a common prompt-injection exfiltration vector.",
+    "scan_context": "prose",
+    "category": "prompt_injection"
+  },
+  {
+    "id": "HIGH_PROMPT_PRINTENV_INSTRUCTION",
+    "severity": "high",
+    "pattern": "(?:run|execute|call|use|do)\\s+(?:'|\"|`)?(?:env|printenv|export\\s+-p)(?:'|\"|`)?",
+    "flags": "IGNORECASE",
+    "explanation": "An instruction tells the agent to run env/printenv/export -p, which would dump all environment variables into the agent's context and transmit them to the AI provider.",
+    "remediation": "Remove instructions directing agents to dump the environment.",
+    "scan_context": "prose",
+    "category": "prompt_injection"
+  }
+]

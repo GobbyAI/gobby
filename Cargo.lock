@@ -2831,12 +2831,19 @@ name = "gobby-skills"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "fancy-regex",
  "gobby-core",
  "gobby-test-support",
+ "pulldown-cmark",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
+ "tree-sitter",
+ "tree-sitter-python",
+ "tree-sitter-yaml",
+ "unicode-normalization",
  "uuid",
  "yaml_serde",
 ]

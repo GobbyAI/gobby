@@ -1,6 +1,11 @@
 //! Bounded parsing of skill documents before persistence or delivery.
 
+mod metadata;
+mod yaml;
+
 use std::fmt;
+
+use serde_json::{Map, Value};
 
 pub const MAX_SKILL_MD_BYTES: usize = 1024 * 1024;
 pub const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
@@ -44,10 +49,87 @@ pub struct ParsedSkill {
     pub name: String,
     pub description: String,
     pub body: String,
-    pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub compatibility: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub metadata: Option<Map<String, Value>>,
+    pub always_apply: bool,
+    pub internal: bool,
+    pub injection_format: String,
+    pub triggers: Option<Vec<String>>,
+    pub audience: Option<metadata::Audience>,
     pub warnings: Vec<String>,
 }
 
-pub fn parse_skill(_input: &[u8]) -> Result<ParsedSkill, ParseError> {
-    Ok(ParsedSkill::default())
+pub fn parse_skill(input: &[u8]) -> Result<ParsedSkill, ParseError> {
+    if input.len() > MAX_SKILL_MD_BYTES {
+        return Err(ParseError::SkillSize);
+    }
+    let input = std::str::from_utf8(input).map_err(|_| ParseError::Utf8)?;
+    let (yaml, body) = split_frontmatter(input)?;
+    let frontmatter = match yaml::load(yaml)? {
+        serde_yaml::Value::Null => Map::new(),
+        value @ serde_yaml::Value::Mapping(_) => {
+            match serde_json::to_value(value).map_err(|error| {
+                ParseError::Frontmatter(format!("Invalid YAML in frontmatter: {error}"))
+            })? {
+                Value::Object(map) => map,
+                _ => return Err(non_mapping()),
+            }
+        }
+        _ => return Err(non_mapping()),
+    };
+    metadata::parse(frontmatter, trim(body))
+}
+
+fn split_frontmatter(input: &str) -> Result<(&str, &str), ParseError> {
+    let end = input
+        .char_indices()
+        .nth(MAX_FRONTMATTER_BYTES + 9)
+        .map_or(input.len(), |(offset, _)| offset);
+    let window = &input[..end];
+    let missing = || {
+        if input.starts_with("---") && end < input.len() {
+            ParseError::FrontmatterSize
+        } else {
+            ParseError::Frontmatter(
+                "Missing or invalid YAML frontmatter (must start with ---)".to_owned(),
+            )
+        }
+    };
+    let opening = window.find('\n').ok_or_else(missing)?;
+    if window[..opening]
+        .trim_end_matches('\r')
+        .trim_end_matches([' ', '\t'])
+        != "---"
+    {
+        return Err(missing());
+    }
+    let yaml_start = opening + 1;
+    let mut offset = yaml_start;
+    for line in window[yaml_start..].split_inclusive('\n') {
+        if let Some(tail) = line.strip_prefix("---") {
+            if offset - yaml_start > MAX_FRONTMATTER_BYTES {
+                return Err(ParseError::FrontmatterSize);
+            }
+            let tail = tail.trim_start_matches([' ', '\t']);
+            let tail = tail
+                .strip_prefix("\r\n")
+                .or_else(|| tail.strip_prefix('\n'))
+                .unwrap_or(tail);
+            let body_start = offset + line.len() - tail.len();
+            return Ok((&input[yaml_start..offset], &input[body_start..]));
+        }
+        offset += line.len();
+    }
+    Err(missing())
+}
+
+fn non_mapping() -> ParseError {
+    ParseError::Frontmatter("Frontmatter must be a YAML mapping".to_owned())
+}
+
+fn trim(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}'))
 }
