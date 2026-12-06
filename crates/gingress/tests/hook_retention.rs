@@ -233,3 +233,118 @@ fn retention_preserves_unsettled_receipts_and_claims() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn startup_marks_and_workflow_audit_prune_strictly_before_cutoff() -> Result<()> {
+    let database = test_database()?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    admin.batch_execute(
+        "CREATE TABLE session_startup_marks (machine_id text, source text, external_id text,
+            created_at timestamptz, PRIMARY KEY (machine_id, source, external_id));
+         CREATE TABLE workflow_audit_log (id integer PRIMARY KEY, \"timestamp\" timestamptz);
+         GRANT SELECT, DELETE ON session_startup_marks, workflow_audit_log TO gobby_daemon_runtime;
+         INSERT INTO session_startup_marks VALUES
+            ('machine-a', 'codex', 'old', '2026-01-24 23:59:59+00'),
+            ('machine-a', 'codex', 'cutoff', '2026-01-25 00:00:00+00');
+         INSERT INTO workflow_audit_log VALUES
+            (1, '2026-01-28 23:59:59+00'),
+            (2, '2026-01-29 00:00:00+00'),
+            (3, '2026-01-24 23:59:59+00');",
+    )?;
+
+    let pool = pool(&database)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let now = fixed_now()?;
+    let marks = runtime.block_on(gobby_ingress::maintenance::prune_startup_marks(&pool, now))?;
+    let audit = runtime.block_on(gobby_ingress::maintenance::prune_workflow_audit(
+        &pool, now, 3,
+    ))?;
+    let retained_marks: Vec<String> = admin
+        .query("SELECT external_id FROM session_startup_marks", &[])?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    let retained_audit: Vec<i32> = admin
+        .query("SELECT id FROM workflow_audit_log ORDER BY id", &[])?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+
+    assert_eq!(
+        (marks, audit, retained_marks, retained_audit),
+        (1, 2, vec!["cutoff".to_owned()], vec![2]),
+        "startup marks keep seven days and audit keeps its configured days, cutoff inclusive"
+    );
+    Ok(())
+}
+
+#[test]
+fn expired_session_retirement_terminalizes_spool_and_retires_budgets() -> Result<()> {
+    let database = test_database()?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    admin.batch_execute(
+        "CREATE TABLE sessions (id uuid PRIMARY KEY, status text);
+         CREATE TABLE hook_receipt_effects (receipt_id uuid PRIMARY KEY, session_id uuid,
+           state text, transition_at timestamptz);
+         CREATE TABLE hook_force_continue_budgets (session_id uuid,
+           execution_num integer, updated_at timestamptz, PRIMARY KEY(session_id, execution_num));
+         GRANT SELECT ON sessions TO gobby_daemon_runtime;
+         GRANT SELECT, UPDATE, DELETE ON hook_receipt_effects, hook_force_continue_budgets
+           TO gobby_daemon_runtime;
+         INSERT INTO sessions VALUES
+           ('00000000-0000-4000-8000-0000000000e1', 'expired'),
+           ('00000000-0000-4000-8000-0000000000a1', 'active');
+         INSERT INTO hook_receipt_effects VALUES
+           ('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-0000000000e1',
+            'prepared', '2026-01-31 12:00:00+00'),
+           ('00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-0000000000e1',
+            'released', '2026-01-31 12:00:00+00'),
+           ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-0000000000e1',
+            'acknowledged', '2026-01-31 12:00:00+00'),
+           ('00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-0000000000a1',
+            'prepared', '2026-01-31 12:00:00+00');
+         INSERT INTO hook_force_continue_budgets VALUES
+           ('00000000-0000-4000-8000-0000000000e1', 1, '2026-01-31 12:00:00+00'),
+           ('00000000-0000-4000-8000-0000000000e1', 2, '2026-01-31 12:00:00+00'),
+           ('00000000-0000-4000-8000-0000000000a1', 1, '2026-01-31 12:00:00+00');",
+    )?;
+
+    let pool = pool(&database)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let retired = runtime.block_on(
+        gobby_ingress::maintenance::retire_expired_session_hook_effects(&pool, fixed_now()?),
+    )?;
+    let receipts: Vec<(String, bool)> = admin
+        .query(
+            "SELECT state, transition_at = '2026-02-01 00:00:00+00'
+             FROM hook_receipt_effects ORDER BY receipt_id",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let budgets: i64 = admin
+        .query_one("SELECT count(*) FROM hook_force_continue_budgets", &[])?
+        .get(0);
+
+    let terminal = ("terminal-undelivered".to_owned(), true);
+    assert_eq!(
+        (retired, receipts, budgets),
+        (
+            2,
+            vec![
+                terminal.clone(),
+                terminal,
+                ("acknowledged".to_owned(), false),
+                ("prepared".to_owned(), false),
+            ],
+            1,
+        ),
+        "only an expired session's spool receipts terminalize at now and its budgets retire"
+    );
+    Ok(())
+}

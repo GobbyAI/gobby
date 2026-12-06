@@ -801,7 +801,13 @@ fn regular_mtime(path: &Path) -> Option<f64> {
         .then(|| info.modified().ok().map(unix_seconds))
         .flatten()
 }
-fn prune(directory: &Path, cutoff: f64, max: usize) -> DirectoryPruneResult {
+/// Deletes processed markers in `directory` whose mtime is strictly before `cutoff` (Unix
+/// seconds), in one pass bounded to `max` counted entries.
+///
+/// Blocking: call it off the async runtime. Fresh regular files cost a stat and stay outside
+/// the bound. Each expired entry is re-checked and removed under the same lock shard the
+/// marker writers hold, in batches of 64 per lock hold.
+pub fn prune(directory: &Path, cutoff: f64, max: usize) -> DirectoryPruneResult {
     let mut result = DirectoryPruneResult::default();
     let Ok(entries) = fs::read_dir(directory) else {
         return result;
