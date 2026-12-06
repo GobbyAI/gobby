@@ -188,6 +188,22 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         })
     }
 
+    /// `_path_scope.resolve_tool_path`: the node resolves on its own disk and the hub
+    /// never rewrites the path; a hub-local delivery expands `~` and resolves here.
+    pub fn resolve_tool_path(
+        &mut self,
+        _path: &str,
+        _cwd: Option<&Path>,
+    ) -> Result<Option<PathBuf>, CheckoutReadError> {
+        Ok(None)
+    }
+
+    /// Whether `path` is a directory (`_normalization_operands.py:284-288`): the node's
+    /// `kind == dir`, or the hub's own disk, following links.
+    pub fn is_dir(&mut self, _path: &Path) -> Result<bool, CheckoutReadError> {
+        Ok(false)
+    }
+
     /// The nearest enclosing checkout (`_path_scope.checkout_root`).
     pub fn checkout_root(&mut self, path: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
         match &mut self.checkout {

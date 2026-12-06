@@ -11,6 +11,15 @@ use serde_json::{Value, json};
 #[path = "../../tests/normalize_support/mod.rs"]
 mod normalize_support;
 
+// The pair 6 entries are crate-private, so only the unit tests replay them. Declaring
+// the pair 6 support here keeps it out of the integration target, which cannot use it.
+#[path = "../../tests/normalize_support/pair6.rs"]
+mod normalize_pair6;
+#[path = "tests/pair6.rs"]
+mod pair6;
+#[path = "tests/pair6_hand.rs"]
+mod pair6_hand;
+
 use normalize_support::fixture::{self, Call, Route};
 
 #[test]

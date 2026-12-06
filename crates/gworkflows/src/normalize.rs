@@ -1,6 +1,35 @@
 //! Shell command normalization and the Python text semantics it depends on.
 
 mod ansi_c;
+// Segment classification is wired into canonical normalization by RULE-N2.
+macro_rules! dormant_modules {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[cfg_attr(
+                not(test),
+                allow(dead_code, reason = "segment classifiers are wired in by RULE-N2")
+            )]
+            mod $name;
+        )*
+    };
+}
+dormant_modules!(
+    archives,
+    commands,
+    compound,
+    env,
+    interpreter_segments,
+    metadata,
+    navigation,
+    operands,
+    patch,
+    paths,
+    perl,
+    pipeline,
+    redirects,
+    sed,
+    segments,
+);
 pub(crate) mod pyre;
 // Segment and rule-normalization callers arrive in the next port pair.
 #[cfg_attr(

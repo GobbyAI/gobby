@@ -15,3 +15,7 @@ pub use local_checkout::LocalCheckout;
 #[cfg(test)]
 #[path = "seams/checkout_tests.rs"]
 mod checkout_tests;
+
+#[cfg(test)]
+#[path = "seams/tool_path_tests.rs"]
+mod tool_path_tests;

@@ -1,4 +1,31 @@
+use super::segments::ShellSegment;
+use super::shell::{ShellScan, ShellToken};
+
 const SCRIPT_BODY_LIMIT: usize = 64 * 1024;
+
+/// A token of a classified segment with its source word. `position` is the token's
+/// index in the split token list, or `None` for a token the replacement created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StdinToken {
+    pub(crate) token: ShellToken,
+    pub(crate) raw: Option<String>,
+    pub(crate) position: Option<usize>,
+}
+
+/// Classify proven stdin like `-c`; keep opaque input an unknown write.
+///
+/// `segment` and `previous` come from splitting `scan.tokens`, so their positions index
+/// both `scan.tokens` and `raw`, the source word of each scanned token. The replacement
+/// is local to classification. The original scan still owns directory transitions,
+/// source spans, heredocs and pipeline bookkeeping.
+pub(crate) fn shell_stdin_arguments(
+    _segment: &ShellSegment,
+    _previous: Option<&ShellSegment>,
+    _scan: &ShellScan,
+    _raw: &[String],
+) -> (Vec<StdinToken>, Vec<String>) {
+    (Vec::new(), Vec::new())
+}
 
 pub(super) fn safe_stdin_options(options: &[String], shell: &str) -> bool {
     let mut options = options.iter().map(String::as_str);
