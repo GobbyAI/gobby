@@ -1,0 +1,324 @@
+use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use gobby_core::admission::AgentClaims;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
+    PublishRefused, config_channel,
+};
+use gobby_core::mcp::ToolRegistry;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_test_support::database::RunDatabase;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_postgres::{AsyncMessage, Client, NoTls};
+
+use crate::fixture_database;
+
+const NOW: i64 = 1_800_000_000;
+const USER: &str = "2a400000-0000-4000-8000-000000000001";
+const MACHINE: &str = "2a400000-0000-4000-8000-000000000002";
+const REVISION_FENCE: &str = "rule2-test-fence";
+
+struct FixtureKey;
+
+impl KeyResolver for FixtureKey {
+    fn resolve<'a>(&'a self, _digest: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async {
+            Ok(Some(KeyIdentity {
+                user_id: USER.into(),
+                key_id: "rule-registry-fixture".into(),
+                machine_id: MACHINE.into(),
+            }))
+        })
+    }
+}
+
+struct LiveFixture;
+
+impl CapabilityLiveness for LiveFixture {
+    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+#[derive(Default)]
+struct PublishedFrames(Mutex<Vec<Value>>);
+
+impl FramePublisher for PublishedFrames {
+    fn publish_frames(&self, event: &Value, _frames: Vec<String>) -> Result<(), PublishRefused> {
+        self.0
+            .lock()
+            .map_err(|_| PublishRefused)?
+            .push(event.clone());
+        Ok(())
+    }
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+pub struct RevisionWatch {
+    client: Client,
+    pending: mpsc::UnboundedReceiver<String>,
+    connection: tokio::task::JoinHandle<()>,
+}
+
+impl RevisionWatch {
+    pub async fn through_fence(&mut self) -> Result<Vec<String>> {
+        self.client
+            .execute(
+                "SELECT pg_notify('gobby_definition_revisions', $1)",
+                &[&REVISION_FENCE],
+            )
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut received = Vec::new();
+            while let Some(payload) = self.pending.recv().await {
+                if payload == REVISION_FENCE {
+                    return Ok(received);
+                }
+                received.push(payload);
+            }
+            anyhow::bail!("revision listener disconnected before the fence");
+        })
+        .await
+        .context("waiting for revision delivery fence")?
+    }
+}
+
+impl Drop for RevisionWatch {
+    fn drop(&mut self) {
+        self.connection.abort();
+    }
+}
+
+pub struct Fixture {
+    pub pool: Arc<Pool>,
+    pub registry: ToolRegistry,
+    door: FrontDoor,
+    browser: Arc<BrowserTestingRegistry>,
+    peer: SocketAddr,
+    backend_attempts: Arc<AtomicUsize>,
+    frames: Arc<PublishedFrames>,
+    backend: tokio::task::JoinHandle<()>,
+    _home: tempfile::TempDir,
+    _run: RunDatabase,
+}
+
+impl Fixture {
+    pub async fn open() -> Result<Self> {
+        let run = tokio::task::spawn_blocking(fixture_database::ready_database)
+            .await?
+            .context("RULE-2 replay requires the isolated PostgreSQL test hub")?;
+        ensure!(
+            run.name().is_some(),
+            "RULE-2 requires a disposable database"
+        );
+        let home = tempfile::tempdir()?;
+        let pool = Arc::new(Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-rule-registry-replay".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let backend_addr = listener.local_addr()?;
+        let backend_attempts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&backend_attempts);
+        let fallback = axum::Router::new().fallback(move || {
+            let count = Arc::clone(&count);
+            async move {
+                count.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::NOT_IMPLEMENTED,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"backend":"proxy"}"#,
+                )
+            }
+        });
+        let browser = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(|| NOW as f64)));
+        let auth = Arc::new(AuthState::new(
+            "rule-fixture-secret".into(),
+            Some(Arc::new(FixtureKey)),
+            Default::default(),
+        )?);
+        let state = FrontDoorState::new(backend_addr, BackendState::Down, auth)
+            .with_browser_testing(
+                BrowserTestingOwner::Native,
+                browser.clone(),
+                Arc::new(LiveFixture),
+            );
+        let family = FAMILIES
+            .iter()
+            .copied()
+            .find(|family| family.name() == "rules")
+            .context("registered RulesFamily")?;
+        let (config_publisher, config) = config_channel(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(serde_json::Map::from_iter([(
+                "workflow.definition_regex_max_length".into(),
+                Value::from(2048),
+            )])),
+        });
+        let frames = Arc::new(PublishedFrames::default());
+        let mut services = Extensions::new();
+        let registry = production_registry(&mut ServeDeps {
+            pool: pool.clone(),
+            services: &mut services,
+        })?;
+        let context = Arc::new(FamilyContext::new(ContextParts {
+            publisher: frames.clone(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool.clone()),
+            config,
+            home: home.path().to_path_buf(),
+            degraded: DegradedServices::default(),
+            config_publisher,
+            startup: None,
+            extensions: services,
+        }));
+        family
+            .start(&context)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let state = FrontDoorState { context, ..state };
+        let routes = BTreeMap::from([("rules".into(), RouteBackend::Native)]);
+        let door = FrontDoor::new(state.clone(), RouteTable::new(FAMILIES, &routes, &state));
+        let backend = tokio::spawn(async move {
+            axum::serve(listener, fallback)
+                .await
+                .expect("serve loopback fallback");
+        });
+        Ok(Self {
+            pool,
+            registry,
+            door,
+            browser,
+            peer: "127.0.0.1:4000".parse()?,
+            backend_attempts,
+            frames,
+            backend,
+            _home: home,
+            _run: run,
+        })
+    }
+
+    pub fn relays(&self) -> usize {
+        self.backend_attempts.load(Ordering::Relaxed)
+    }
+
+    pub fn frames(&self) -> Vec<Value> {
+        self.frames.0.lock().expect("frame capture").clone()
+    }
+
+    pub async fn watch_revisions(&self) -> Result<RevisionWatch> {
+        let (client, mut connection) = tokio_postgres::connect(self._run.url(), NoTls).await?;
+        let (tx, pending) = mpsc::unbounded_channel();
+        let connection = tokio::spawn(async move {
+            while let Some(Ok(message)) = poll_fn(|cx| connection.poll_message(cx)).await {
+                if let AsyncMessage::Notification(message) = message
+                    && tx.send(message.payload().to_owned()).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let watch = RevisionWatch {
+            client,
+            pending,
+            connection,
+        };
+        watch
+            .client
+            .batch_execute("LISTEN gobby_definition_revisions")
+            .await?;
+        Ok(watch)
+    }
+
+    pub async fn install_failure_fixture(&self, sql: &str) -> Result<()> {
+        let mut client = self.pool.get().await?;
+        let transaction = client.transaction().await?;
+        // The pool uses the restricted runtime role. Only this fixture DDL uses the login role.
+        transaction.batch_execute("SET LOCAL ROLE NONE").await?;
+        transaction.batch_execute(sql).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub fn confined_cookie(&self, project: &str) -> String {
+        let claims = AgentClaims {
+            kind: "agent_run".into(),
+            session_id: "2a400000-0000-4000-8000-000000000003".into(),
+            project_id: project.into(),
+            machine_id: MACHINE.into(),
+            agent_run_id: Some("2a400000-0000-4000-8000-000000000004".into()),
+            managed_execution_id: None,
+            iat: NOW,
+            exp: NOW + 3600,
+        };
+        format!("gobby_session={}", self.browser.mint(USER, &claims))
+    }
+
+    pub async fn send(
+        &self,
+        method: Method,
+        uri: &str,
+        body: &Value,
+        cookie: Option<&str>,
+    ) -> Result<Reply> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:60887")
+            .header("content-type", "application/json");
+        request = match cookie {
+            Some(cookie) => request.header("cookie", cookie),
+            None => request.header(
+                "authorization",
+                format!("Bearer {}", gobby_core::api_key_format::encode(&[7; 32])),
+            ),
+        };
+        let payload = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        };
+        let request = request.body(payload)?;
+        let response = self.door.handle(request, self.peer, false).await;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+        let body = serde_json::from_slice(&bytes)
+            .with_context(|| format!("{uri}: JSON response ({status})"))?;
+        Ok(Reply { status, body })
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.backend.abort();
+    }
+}
