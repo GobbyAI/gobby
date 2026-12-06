@@ -1,8 +1,19 @@
+use gobby_workflows::normalize::python_source::ast::{self, Expr, Stmt};
+use gobby_workflows::normalize::python_source::{
+    ExpressionAst, ModuleAst, PythonSourceError, parse_expression, parse_expression_with_parser,
+    parse_module, parse_module_with_parser,
+};
+use ruff_python_parser::{Mode, ParseOptions, Parsed, parse_unchecked};
 use serde_json::{Value, json};
 
 use super::rule_n2_support::{Handler, require_handler};
 
-pub(super) const HANDLERS: &[(&str, Handler)] = &[];
+pub(super) const HANDLERS: &[(&str, Handler)] = &[
+    ("python_source.parse_module", parse_module_view),
+    ("python_source.parse_expression", parse_expression_view),
+    ("python_source.injected_rejection", injected_rejection),
+    ("python_source.injected_acceptance", injected_acceptance),
+];
 const NATIVE_DEPTH_BOUND: usize = 6000;
 
 // D18 entries pair each measured CPython-accepted mismatch with its native error.
@@ -266,5 +277,193 @@ fn python_depth_bounds_left_deep_operator_and_postfix_chains() {
                 );
             }
         }
+    }
+}
+
+fn text<'a>(input: &'a Value, field: &str) -> &'a str {
+    input[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing {field} input"))
+}
+
+fn refusal(error: PythonSourceError) -> Value {
+    let name = match error {
+        PythonSourceError::Syntax { .. } => "Syntax",
+        PythonSourceError::UnsupportedSyntax { .. } => "UnsupportedSyntax",
+        PythonSourceError::OpaqueParserFailure => "OpaqueParserFailure",
+        PythonSourceError::Depth { .. } => "Depth",
+        PythonSourceError::Resource => "Resource",
+    };
+    json!({"err": name})
+}
+
+fn parse_module_view(input: &Value) -> Value {
+    match parse_module(text(input, "source")) {
+        Ok(module) => json!({"ok": module_view(&module, text(input, "view"))}),
+        Err(error) => refusal(error),
+    }
+}
+
+fn parse_expression_view(input: &Value) -> Value {
+    match parse_expression(text(input, "source")) {
+        Ok(expression) => json!({"ok": expression_view(&expression, text(input, "view"))}),
+        Err(error) => refusal(error),
+    }
+}
+
+// The injected parsers replace only the Ruff call; preflight and mapping run for real.
+fn name_module(_: &str, _: Mode) -> Parsed<ast::Mod> {
+    parse_unchecked("name", ParseOptions::from(Mode::Module))
+}
+
+fn name_expression(_: &str, _: Mode) -> Parsed<ast::Mod> {
+    parse_unchecked("name", ParseOptions::from(Mode::Expression))
+}
+
+fn injected_rejection(input: &Value) -> Value {
+    assert_eq!(input["parser_fixture"], "opaque_failure");
+    assert_eq!(input["evidence"], "injected-fixture");
+    let source = text(input, "source");
+    // The fixture parser returns the other mode's tree, an adapter-contract failure.
+    let result = match text(input, "mode") {
+        "exec" => parse_module_with_parser(source, name_expression).map(drop),
+        "eval" => parse_expression_with_parser(source, name_module).map(drop),
+        other => panic!("invalid mode {other}"),
+    };
+    match result {
+        Ok(()) => json!({"ok": "unexpected tree"}),
+        Err(error) => refusal(error),
+    }
+}
+
+fn injected_acceptance(input: &Value) -> Value {
+    assert_eq!(input["parser_fixture"], "parsed_name_expression");
+    assert_eq!(input["evidence"], "injected-fixture");
+    let source = text(input, "source");
+    match text(input, "mode") {
+        "exec" => match parse_module_with_parser(source, name_module) {
+            Ok(module) => json!({"ok": module_view(&module, "categories")}),
+            Err(error) => refusal(error),
+        },
+        "eval" => match parse_expression_with_parser(source, name_expression) {
+            Ok(expression) => json!({"ok": expression_view(&expression, "categories")}),
+            Err(error) => refusal(error),
+        },
+        other => panic!("invalid mode {other}"),
+    }
+}
+
+fn module_view(module: &ModuleAst, view: &str) -> Value {
+    let categories: Vec<&str> = module.body().iter().map(statement_category).collect();
+    match view {
+        "dump" => Value::String(dump_module(module.body())),
+        "categories" => json!({"categories": categories}),
+        "unary_prefix" => {
+            let [Stmt::Expr(statement)] = module.body() else {
+                panic!("unary_prefix view needs one expression statement");
+            };
+            json!({"categories": categories, "prefix_count": prefix_count(&statement.value)})
+        }
+        "category_runs" => {
+            let mut runs: Vec<(&str, u64)> = Vec::new();
+            for category in categories {
+                match runs.last_mut() {
+                    Some((last, count)) if *last == category => *count += 1,
+                    _ => runs.push((category, 1)),
+                }
+            }
+            json!({"category_runs": runs})
+        }
+        other => panic!("unknown module view {other}"),
+    }
+}
+
+fn expression_view(expression: &ExpressionAst, view: &str) -> Value {
+    let expression = expression.expression();
+    let categories = [expression_category(expression)];
+    match view {
+        "categories" => json!({"categories": categories}),
+        "unary_prefix" => {
+            json!({"categories": categories, "prefix_count": prefix_count(expression)})
+        }
+        other => panic!("unknown expression view {other}"),
+    }
+}
+
+// Iterative: the chain can be 6000 levels deep.
+fn prefix_count(mut expression: &Expr) -> usize {
+    let mut count = 0;
+    while let Expr::UnaryOp(unary) = expression {
+        count += 1;
+        expression = &unary.operand;
+    }
+    count
+}
+
+// CPython class names for the categories the fixtures record.
+fn statement_category(statement: &Stmt) -> &'static str {
+    match statement {
+        Stmt::Expr(_) => "Expr",
+        Stmt::Assign(_) => "Assign",
+        Stmt::Try(_) => "Try",
+        _ => panic!("categories view has no name for this statement kind"),
+    }
+}
+
+fn expression_category(expression: &Expr) -> &'static str {
+    match expression {
+        Expr::Name(_) => "Name",
+        Expr::BinOp(_) => "BinOp",
+        Expr::UnaryOp(_) => "UnaryOp",
+        Expr::Call(_) => "Call",
+        Expr::Attribute(_) => "Attribute",
+        Expr::TString(_) => "TemplateStr",
+        _ => panic!("categories view has no name for this expression kind"),
+    }
+}
+
+// `ast.dump` for the shallow corpus vectors only.
+fn dump_module(body: &[Stmt]) -> String {
+    if body.is_empty() {
+        return "Module()".to_owned();
+    }
+    let statements: Vec<String> = body.iter().map(dump_statement).collect();
+    format!("Module(body=[{}])", statements.join(", "))
+}
+
+fn dump_statement(statement: &Stmt) -> String {
+    match statement {
+        Stmt::Expr(statement) => format!("Expr(value={})", dump_expression(&statement.value)),
+        _ => panic!("dump view has no mapping for this statement kind"),
+    }
+}
+
+fn dump_expression(expression: &Expr) -> String {
+    match expression {
+        Expr::Name(name) => {
+            assert_eq!(
+                name.ctx,
+                ast::ExprContext::Load,
+                "dump view maps Load names only"
+            );
+            format!("Name(id='{}', ctx=Load())", name.id)
+        }
+        Expr::NumberLiteral(ast::ExprNumberLiteral {
+            value: ast::Number::Int(value),
+            ..
+        }) => format!("Constant(value={value})"),
+        Expr::Call(call) => {
+            assert!(
+                call.arguments.keywords.is_empty(),
+                "dump view maps positional calls only"
+            );
+            let func = dump_expression(&call.func);
+            if call.arguments.args.is_empty() {
+                return format!("Call(func={func})");
+            }
+            let args: Vec<String> = call.arguments.args.iter().map(dump_expression).collect();
+            format!("Call(func={func}, args=[{}])", args.join(", "))
+        }
+        _ => panic!("dump view has no mapping for this expression kind"),
     }
 }
