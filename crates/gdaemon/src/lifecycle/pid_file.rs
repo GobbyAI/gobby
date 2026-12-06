@@ -537,9 +537,18 @@ pub fn require_maintenance_claim(
     }
     match acquire_direct(pid_file, Role::Maintenance) {
         Ok(DirectClaim::Acquired(claim)) => Ok(MaintenanceAdmission::Acquired(claim)),
-        Ok(DirectClaim::LockHeld(mut file)) => Err(MaintenanceClaimError::Busy(
-            verified_daemon(pid_file, &mut file).unwrap_or(MaintenanceBusy::Unverified),
-        )),
+        Ok(DirectClaim::LockHeld(mut file)) => {
+            let Some(candidate) = daemon_candidate(pid_file, &mut file) else {
+                return Err(MaintenanceClaimError::Busy(MaintenanceBusy::Unverified));
+            };
+            // The owner must still hold the lock: a won lock means it changed hands, and a
+            // failed lock inspection leaves no owner evidence.
+            Err(match try_lock(&file) {
+                Ok(false) => MaintenanceClaimError::Busy(candidate),
+                Ok(true) => MaintenanceClaimError::Busy(MaintenanceBusy::Unverified),
+                Err(_) => MaintenanceClaimError::Unavailable,
+            })
+        }
         Ok(DirectClaim::Refused) => Err(MaintenanceClaimError::Busy(MaintenanceBusy::Unverified)),
         Err(_) => Err(MaintenanceClaimError::Unavailable),
     }
@@ -548,8 +557,9 @@ pub fn require_maintenance_claim(
 /// Classifies a lock held by another description without writing. The record must be a
 /// stable, checksummed daemon record of this boot with no reservation, a positive
 /// generation, and a PID that `gobby.pid` names and that is positively running. Anything
-/// unreadable, changing or unproven is unverified.
-fn verified_daemon(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy> {
+/// unreadable (including held bytes a platform will not read), changing or unproven is
+/// unverified. The caller rechecks that the lock is still held.
+fn daemon_candidate(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy> {
     let mut raw = Vec::new();
     file.seek(SeekFrom::Start(0)).ok()?;
     file.read_to_end(&mut raw).ok()?;
@@ -573,9 +583,7 @@ fn verified_daemon(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy> 
     let mut again = Vec::new();
     file.seek(SeekFrom::Start(0)).ok()?;
     file.read_to_end(&mut again).ok()?;
-    // The owner must still hold the lock: a won lock here means it changed hands.
-    (again == raw && try_lock(file).ok() == Some(false))
-        .then_some(MaintenanceBusy::VerifiedDaemon { pid, generation })
+    (again == raw).then_some(MaintenanceBusy::VerifiedDaemon { pid, generation })
 }
 
 /// Reads a held lock without requiring write permission on its inode.
