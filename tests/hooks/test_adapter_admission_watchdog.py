@@ -391,13 +391,16 @@ async def test_evaluation_timeout_inside_the_deadline_reaches_the_caller(
 async def test_exhausted_budget_times_out_before_a_bridged_worker_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The worker has already finished; wrap_future bridges its result onto the loop on
-    # the next callback pass, after the zero budget has been spent.
+    # The worker finishes on the loop's next callback pass, after the zero budget has
+    # been spent: only a request that yields there can take its result.
+    loop = asyncio.get_running_loop()
     worker: Future[dict[str, Any]] = Future()
-    worker.set_result({"continue": True})
-    monkeypatch.setattr(
-        adapter_execution, "_HOOK_ADAPTER_EXECUTOR", SimpleNamespace(submit=lambda _fn: worker)
-    )
+
+    def submit(_fn: object) -> Future[dict[str, Any]]:
+        loop.call_soon(worker.set_result, {"continue": True})
+        return worker
+
+    monkeypatch.setattr(adapter_execution, "_HOOK_ADAPTER_EXECUTOR", SimpleNamespace(submit=submit))
     payload = _payload("exhausted-budget", "env-exhausted")
     del payload["_platform_session_id"]
 
