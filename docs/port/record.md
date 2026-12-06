@@ -7263,6 +7263,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### SRC
 
 <!-- gport:kept found:SRC -->
+- SRC (registration): `crates/gdaemon/src/front_door/registry.rs` gains one FAMILIES line and its `use` for `gobby_source::SOURCE_CONTROL` (crates/gsource/src/lib.rs). Proxy default, empty prefixes, no router; five claim rows bind the shared admission in crates/gsource/src/http/admission.rs and stay off (`claim_enabled` false) until a native service exists. No other frozen file changes.
 <!-- gport:end found:SRC -->
 
 ### PLANS

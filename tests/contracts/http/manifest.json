@@ -70,6 +70,10 @@
     "projects": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "source_control": {
+      "parity": "proxy",
+      "origin": "python"
     }
   }
 }

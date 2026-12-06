@@ -13,3 +13,7 @@ name = "gobby_source"
 
 [lints]
 workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["route-family"] }
