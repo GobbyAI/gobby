@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::{
-    AdmissionDeps, Cadence, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+    AdmissionDeps, Cadence, GroupOrigin, NativeFuture, NativeOutcome, NativeStep, NativeStop,
     Registry as PeriodicRegistry, SegmentSpec, start, steps,
 };
 
@@ -203,7 +203,7 @@ async fn a_sealed_order_stays_pending_while_native_cadence_continues() {
     assert!(!gated.is_empty(), "the missing hold slot must gate a group");
     let control = groups
         .iter()
-        .find(|spec| !spec.is_native_only() && spec.slots.is_empty())
+        .find(|spec| spec.origin == GroupOrigin::WorkerRow && spec.slots.is_empty())
         .unwrap()
         .group
         .clone();
@@ -220,7 +220,7 @@ async fn a_sealed_order_stays_pending_while_native_cadence_continues() {
         .collect();
     let native = groups
         .iter_mut()
-        .find(|spec| spec.is_native_only())
+        .find(|spec| spec.origin != GroupOrigin::WorkerRow)
         .unwrap();
     native.group = "probe-cadence".to_owned();
     native.cadence = Cadence {

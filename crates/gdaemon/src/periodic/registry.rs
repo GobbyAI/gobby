@@ -32,10 +32,24 @@ pub enum SegmentSpec {
     },
 }
 
+/// Who defines a group, and so how the driver starts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupOrigin {
+    /// A row of the worker's loop inventory. It starts only from an agreeing
+    /// `periodic.schedule` reply, whatever its bound natives.
+    WorkerRow,
+    /// A group a native owner declares. Until its readiness lands it starts at lease entry.
+    GenerationNative,
+    /// A lease-owned native group (the test-schema sweep, native cron). It starts at lease
+    /// entry and never takes part in schedule agreement.
+    LeaseNative,
+}
+
 /// One group of the loop list: one Python loop iteration, as ordered segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSpec {
     pub group: String,
+    pub origin: GroupOrigin,
     pub segments: Vec<SegmentSpec>,
     /// Slots that must be in this spawn's succeeded set on a hub.
     pub slots: Vec<RecoverySlot>,
@@ -48,15 +62,6 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
-    /// Whether every segment is native, so the group runs without a worker.
-    pub fn is_native_only(&self) -> bool {
-        !self.segments.is_empty()
-            && self
-                .segments
-                .iter()
-                .all(|segment| matches!(segment, SegmentSpec::Native { .. }))
-    }
-
     /// The `skip_rest_on_error` and `error_scope` of this group's native segment for `step`.
     pub(crate) fn native_error_rule(&self, step: &str) -> Option<(bool, &str)> {
         self.segments.iter().find_map(|segment| match segment {
@@ -73,6 +78,47 @@ impl GroupSpec {
         self.segments.iter().any(
             |segment| matches!(segment, SegmentSpec::Native { step: name, .. } if name == step),
         )
+    }
+
+    /// Splits `step` out of its Python segment into a native segment at the same ordinal,
+    /// keeping its Python siblings on either side. Returns false when no Python segment of
+    /// this group names it.
+    fn split_python(&mut self, step: &str) -> bool {
+        let Some((index, at)) = self
+            .segments
+            .iter()
+            .enumerate()
+            .find_map(|(index, segment)| match segment {
+                SegmentSpec::Python { steps } => steps
+                    .iter()
+                    .position(|name| name == step)
+                    .map(|at| (index, at)),
+                SegmentSpec::Native { .. } => None,
+            })
+        else {
+            return false;
+        };
+        let SegmentSpec::Python { steps } = &mut self.segments[index] else {
+            return false;
+        };
+        let mut before = std::mem::take(steps);
+        let after = before.split_off(at + 1);
+        before.pop();
+        let (skip_rest_on_error, error_scope) = super::steps::python_rule(&self.group, step);
+        let mut parts = Vec::with_capacity(3);
+        if !before.is_empty() {
+            parts.push(SegmentSpec::Python { steps: before });
+        }
+        parts.push(SegmentSpec::Native {
+            step: step.to_owned(),
+            skip_rest_on_error,
+            error_scope: error_scope.to_owned(),
+        });
+        if !after.is_empty() {
+            parts.push(SegmentSpec::Python { steps: after });
+        }
+        self.segments.splice(index..=index, parts);
+        true
     }
 }
 
@@ -210,6 +256,9 @@ impl Statuses {
 }
 
 struct RegistryState {
+    /// The table's groups, in order. A binding may split a worker row's Python segment, but
+    /// groups are never added or removed, so statuses stay index-aligned.
+    groups: Vec<GroupSpec>,
     natives: BTreeMap<String, Arc<dyn NativeStep>>,
     started: bool,
     refused_bindings: Vec<String>,
@@ -220,7 +269,6 @@ struct RegistryState {
 
 /// The lease's group table with its native bindings and statuses.
 pub struct Registry {
-    groups: Vec<GroupSpec>,
     state: Mutex<RegistryState>,
 }
 
@@ -228,8 +276,8 @@ impl Registry {
     pub fn new(groups: Vec<GroupSpec>) -> Self {
         let statuses = groups.iter().map(GroupStatus::new).collect();
         Self {
-            groups,
             state: Mutex::new(RegistryState {
+                groups,
                 natives: BTreeMap::new(),
                 started: false,
                 refused_bindings: Vec::new(),
@@ -243,20 +291,26 @@ impl Registry {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The table's groups, in order.
-    pub fn groups(&self) -> &[GroupSpec] {
-        &self.groups
+    /// A snapshot of the table's groups, in order.
+    pub fn groups(&self) -> Vec<GroupSpec> {
+        self.state().groups.clone()
     }
 
-    /// Binds `native` to the native segment named `step`. Refused once the driver has
-    /// started, and the refusal is recorded in [`Registry::statuses`].
+    /// Binds `native` to the native segment named `step`, or to the Python step `step` of a
+    /// worker row, which then becomes a native segment at its ordinal. Refused once the
+    /// driver has started, and the refusal is recorded in [`Registry::statuses`].
     pub fn bind_native(&self, step: &str, native: Arc<dyn NativeStep>) -> Result<(), BindRefused> {
         let mut state = self.state();
         if state.started {
             state.refused_bindings.push(step.to_owned());
             return Err(BindRefused::Started);
         }
-        if !self.groups.iter().any(|group| group.has_native(step)) {
+        if !state.groups.iter().any(|group| group.has_native(step))
+            && !state
+                .groups
+                .iter_mut()
+                .any(|group| group.origin == GroupOrigin::WorkerRow && group.split_python(step))
+        {
             return Err(BindRefused::UnknownStep);
         }
         if state.natives.contains_key(step) {
@@ -288,7 +342,7 @@ impl Registry {
     pub(crate) fn bound_natives(&self) -> Vec<String> {
         let state = self.state();
         let mut bound: Vec<String> = Vec::new();
-        for group in &self.groups {
+        for group in &state.groups {
             for segment in &group.segments {
                 if let SegmentSpec::Native { step, .. } = segment
                     && state.natives.contains_key(step)
@@ -304,10 +358,11 @@ impl Registry {
     /// Sets the generation whose op-group results are recorded, and clears every op group's
     /// admission state.
     pub(crate) fn set_generation(&self, generation: Option<u64>) {
-        let mut state = self.state();
+        let mut guard = self.state();
+        let state = &mut *guard;
         state.generation = generation;
-        for (spec, status) in self.groups.iter().zip(state.statuses.iter_mut()) {
-            if !spec.is_native_only() {
+        for (spec, status) in state.groups.iter().zip(state.statuses.iter_mut()) {
+            if spec.origin == GroupOrigin::WorkerRow {
                 status.enabled = false;
                 status.withheld = None;
                 status.refused = None;
@@ -325,9 +380,10 @@ impl Registry {
     /// Shows the runs each recovery slot held on every op group gated on that slot, until the
     /// generation changes.
     pub(crate) fn show_held(&self, held: &BTreeMap<RecoverySlot, Vec<String>>) {
-        let mut state = self.state();
-        for (spec, status) in self.groups.iter().zip(state.statuses.iter_mut()) {
-            if spec.is_native_only() && status.enabled {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        for (spec, status) in state.groups.iter().zip(state.statuses.iter_mut()) {
+            if spec.origin != GroupOrigin::WorkerRow && status.enabled {
                 continue;
             }
             let gates: BTreeSet<&RecoverySlot> = spec

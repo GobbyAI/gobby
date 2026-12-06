@@ -43,8 +43,8 @@ use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::{
-    AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
-    Registry, SegmentSpec, steps,
+    AdmissionDeps, Cadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, Registry, SegmentSpec, steps,
 };
 use crate::startup::progress::shared;
 
@@ -1163,6 +1163,7 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
                     let mut groups = steps::groups();
                     groups.push(GroupSpec {
                         group: PARKS_ON_STOP.to_owned(),
+                        origin: GroupOrigin::GenerationNative,
                         segments: vec![SegmentSpec::Native {
                             step: PARKS_ON_STOP.to_owned(),
                             skip_rest_on_error: false,

@@ -23,8 +23,8 @@ pub use driver::{
     Attachment, Delivered, DriverHandle, PeriodicRequest, PortError, PortFuture, WorkerPort,
 };
 pub use registry::{
-    BindRefused, Cadence, GroupSpec, GroupStatus, LastResult, NativeFuture, NativeOutcome,
-    NativeStep, NativeStop, Registry, SegmentSkew, SegmentSpec, Statuses,
+    BindRefused, Cadence, GroupOrigin, GroupSpec, GroupStatus, LastResult, NativeFuture,
+    NativeOutcome, NativeStep, NativeStop, Registry, SegmentSkew, SegmentSpec, Statuses,
 };
 
 /// What admission needs beyond the attached generation: whether this daemon is a hub, which

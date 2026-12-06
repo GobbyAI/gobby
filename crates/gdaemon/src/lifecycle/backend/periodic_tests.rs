@@ -46,8 +46,8 @@ use crate::lifecycle::worker_ops::OpError;
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use crate::periodic::runtime_rotation::ROTATION_STEP;
 use crate::periodic::{
-    AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
-    Registry, SegmentSpec, Statuses,
+    AdmissionDeps, Cadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
+    NativeStop, Registry, SegmentSpec, Statuses,
 };
 use crate::startup::progress::shared;
 use gobby_core::family::lifecycle::SpawnKind;
@@ -110,6 +110,7 @@ fn gated(slot: RecoverySlot) -> BTreeSet<String> {
 fn python_group(name: &str, slots: Vec<RecoverySlot>) -> GroupSpec {
     GroupSpec {
         group: name.to_owned(),
+        origin: GroupOrigin::WorkerRow,
         segments: vec![SegmentSpec::Python {
             steps: vec![format!("{name}-step")],
         }],
@@ -127,6 +128,7 @@ fn python_group(name: &str, slots: Vec<RecoverySlot>) -> GroupSpec {
 fn native_group() -> GroupSpec {
     GroupSpec {
         group: NATIVE_GROUP.to_owned(),
+        origin: GroupOrigin::GenerationNative,
         segments: vec![SegmentSpec::Native {
             step: NATIVE_STEP.to_owned(),
             skip_rest_on_error: false,
@@ -167,7 +169,7 @@ fn gated_groups() -> Vec<GroupSpec> {
 fn op_groups(groups: &[GroupSpec]) -> Vec<String> {
     groups
         .iter()
-        .filter(|group| !group.is_native_only())
+        .filter(|group| group.origin == GroupOrigin::WorkerRow)
         .map(|group| group.group.clone())
         .collect()
 }
@@ -1908,9 +1910,8 @@ async fn daemon_lease_under(home: &Path) -> DaemonLease {
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
-        .iter()
-        .filter(|spec| !spec.is_native_only())
-        .cloned()
+        .into_iter()
+        .filter(|spec| spec.origin == GroupOrigin::WorkerRow)
         .collect();
     let hub_only = op_specs
         .iter()
@@ -2030,30 +2031,38 @@ fn probe_native(_context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeS
 
 /// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
 fn gated_lease() -> (Registry, [NativeEntry; 2]) {
-    let mut ungated = native_group();
-    ungated.group = "probe-ungated".to_owned();
-    ungated.segments = vec![SegmentSpec::Native {
-        step: UNGATED_STEP.to_owned(),
-        skip_rest_on_error: false,
-        error_scope: "pass".to_owned(),
-    }];
+    fn ungated_group() -> GroupSpec {
+        let mut ungated = native_group();
+        ungated.group = "probe-ungated".to_owned();
+        ungated.segments = vec![SegmentSpec::Native {
+            step: UNGATED_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        }];
+        ungated
+    }
     let entries = [
-        NativeEntry {
-            step: NATIVE_STEP,
-            group: NATIVE_GROUP,
-            family: Some(GATED_FAMILY.0),
-            hub_only: false,
-            construct: probe_native,
-        },
-        NativeEntry {
-            step: UNGATED_STEP,
-            group: "probe-ungated",
-            family: None,
-            hub_only: false,
-            construct: probe_native,
-        },
+        NativeEntry::generation(
+            NATIVE_GROUP,
+            NATIVE_STEP,
+            Some(GATED_FAMILY.0),
+            false,
+            native_group,
+            probe_native,
+        ),
+        NativeEntry::generation(
+            "probe-ungated",
+            UNGATED_STEP,
+            None,
+            false,
+            ungated_group,
+            probe_native,
+        ),
     ];
-    (Registry::new(vec![native_group(), ungated]), entries)
+    (
+        Registry::new(vec![native_group(), ungated_group()]),
+        entries,
+    )
 }
 
 #[test]
@@ -2176,13 +2185,14 @@ fn native_context_carries_lease_home() {
         probe_native(context)
     }
     let home = lease_home(HUB_BOOTSTRAP);
-    let entries = [NativeEntry {
-        step: NATIVE_STEP,
-        group: NATIVE_GROUP,
-        family: None,
-        hub_only: false,
-        construct: recording,
-    }];
+    let entries = [NativeEntry::generation(
+        NATIVE_GROUP,
+        NATIVE_STEP,
+        None,
+        false,
+        native_group,
+        recording,
+    )];
     let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, false);
     assert_eq!(
         lock(&SEEN).take(),
@@ -2199,13 +2209,14 @@ fn native_context_carries_lease_fence() {
         probe_native(context)
     }
     let home = lease_home(HUB_BOOTSTRAP);
-    let entries = [NativeEntry {
-        step: NATIVE_STEP,
-        group: NATIVE_GROUP,
-        family: None,
-        hub_only: false,
-        construct: recording,
-    }];
+    let entries = [NativeEntry::generation(
+        NATIVE_GROUP,
+        NATIVE_STEP,
+        None,
+        false,
+        native_group,
+        recording,
+    )];
     let fence = WriteFence::new("fedcba9876543210", 42);
     let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), Some(&fence), false);
     assert_eq!(lock(&SEEN).take(), Some(fence));

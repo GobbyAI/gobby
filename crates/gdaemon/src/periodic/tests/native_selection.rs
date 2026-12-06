@@ -100,13 +100,7 @@ fn static_entry_creates_a_native_split() {
 
     let case = vector("mixed_split");
     let name = recorded_string(&case["schedule"]["reply"]["groups"][0]["group"]);
-    let entry = NativeEntry {
-        step: STEP,
-        group: name,
-        family: None,
-        hub_only: false,
-        construct,
-    };
+    let entry = NativeEntry::existing(name, STEP, None, false, construct);
     let partitions = case["rows"][name]["partition"]
         .as_array()
         .expect("recorded partition");

@@ -208,18 +208,67 @@ fn sweep_child_carries_the_lease_fence() {
     );
 }
 
-#[test]
-fn native_steps_list_the_sweep_once_with_no_family_gate() {
-    let entries: Vec<(&str, &str, Option<&str>)> = NATIVE_STEPS
+struct Idle;
+
+impl NativeStep for Idle {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        Box::pin(async {
+            NativeOutcome {
+                ok: true,
+                error: None,
+            }
+        })
+    }
+}
+
+/// A group's ordered steps, each with whether it is a native segment.
+fn flattened(spec: &GroupSpec) -> Vec<(String, bool)> {
+    spec.segments
         .iter()
-        .filter(|entry| entry.group == SWEEP_GROUP)
-        .map(|entry| (entry.step, entry.group, entry.family))
-        .collect();
-    assert_eq!(
-        entries,
-        [(SWEEP_STEP, SWEEP_GROUP, None)],
-        "the sweep group's one native step is the test-schema sweep, ungated by family"
-    );
+        .flat_map(|segment| match segment {
+            SegmentSpec::Python { steps } => {
+                steps.iter().map(|step| (step.clone(), false)).collect()
+            }
+            SegmentSpec::Native { step, .. } => vec![(step.clone(), true)],
+        })
+        .collect()
+}
+
+#[test]
+fn native_steps_overlay_unique_inventory_steps_at_their_ordinal() {
+    let table = crate::periodic::steps::groups();
+    let mut keys = std::collections::BTreeSet::new();
+    for entry in NATIVE_STEPS {
+        let key = (entry.group, entry.step);
+        assert!(keys.insert(key), "{key:?} registers once");
+        let before = table
+            .iter()
+            .find(|spec| spec.group == entry.group)
+            .map(flattened)
+            .unwrap_or_else(|| panic!("{key:?} names a group of the inventory"));
+        let ordinal = before
+            .iter()
+            .position(|(step, _)| step == entry.step)
+            .unwrap_or_else(|| panic!("{key:?} names a step of its group"));
+        let registry = Registry::new(table.clone());
+        assert_eq!(
+            registry.bind_native(entry.step, Arc::new(Idle)),
+            Ok(()),
+            "{key:?} binds onto the inventory"
+        );
+        let after = registry
+            .groups()
+            .iter()
+            .find(|spec| spec.group == entry.group)
+            .map(flattened);
+        let mut expected = before;
+        expected[ordinal].1 = true;
+        assert_eq!(
+            after,
+            Some(expected),
+            "{key:?} reads as native at its ordinal, its siblings unchanged"
+        );
+    }
 }
 
 #[test]

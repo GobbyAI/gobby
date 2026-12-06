@@ -20,7 +20,8 @@ use time::OffsetDateTime;
 use tokio::process::Child;
 
 use crate::periodic::registry::{
-    Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop, SegmentSpec,
+    Cadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+    SegmentSpec,
 };
 use crate::startup::hub::{
     DATABASE_URL_ENV, DriverFailure, resolve_database_url, verify_database_identity,
@@ -119,6 +120,7 @@ impl SweepLauncher {
 pub fn sweep_group() -> GroupSpec {
     GroupSpec {
         group: SWEEP_GROUP.to_owned(),
+        origin: GroupOrigin::LeaseNative,
         segments: vec![SegmentSpec::Native {
             step: SWEEP_STEP.to_owned(),
             skip_rest_on_error: false,

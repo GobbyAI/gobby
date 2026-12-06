@@ -432,6 +432,7 @@ fn native_in(step: &str, skip_rest_on_error: bool, error_scope: &str) -> Segment
 fn group(name: &str, segments: Vec<SegmentSpec>) -> GroupSpec {
     GroupSpec {
         group: name.to_owned(),
+        origin: GroupOrigin::WorkerRow,
         segments,
         slots: Vec::new(),
         node_slots: None,
@@ -446,6 +447,7 @@ fn group(name: &str, segments: Vec<SegmentSpec>) -> GroupSpec {
 
 fn native_group(name: &str, step: &str, next: Duration) -> GroupSpec {
     GroupSpec {
+        origin: GroupOrigin::GenerationNative,
         cadence: Cadence {
             first_run: Duration::ZERO,
             next,
@@ -679,9 +681,12 @@ async fn start_queued_past_the_iteration_deadline_sends_no_frame_and_skips_the_r
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let registry = Arc::new(Registry::new(vec![GroupSpec {
         iteration_timeout: Some(10 * SECOND),
-        ..group("alpha", vec![python("a1"), python("a2")])
+        ..group("alpha", vec![python("a1"), native("a2", false)])
     }]));
-    let worker = FakeWorker::scheduling(&[("alpha", 0, &["python", "python"])]);
+    let later = ProbeNative::new("a2", SECOND);
+    let _ = registry.bind_native("a2", Arc::new(later.clone()));
+    // A Python segment and the bound native after it, as the worker partitions the row.
+    let worker = FakeWorker::scheduling(&[("alpha", 0, &["python", "native:a2"])]);
     let origin = Instant::now();
     worker.with(|state| state.hold_until = Some(origin + 15 * SECOND));
     let handle = driver(&registry);
@@ -704,6 +709,7 @@ async fn start_queued_past_the_iteration_deadline_sends_no_frame_and_skips_the_r
         worker.starts("alpha").is_empty(),
         "no start frame was written"
     );
+    assert_eq!(later.run_count(), 0, "the later segment never ran");
     let result = last_result(&registry, "alpha");
     assert_eq!(
         result.map(|result| (result.ok, result.timed_out, result.skipped_rest)),

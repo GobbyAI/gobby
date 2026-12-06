@@ -2367,7 +2367,7 @@ async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_sess
 async fn failed_periodic_admission_releases_the_lease_and_spawns_no_worker() -> Result<()> {
     use gobby_core::{bootstrap::RunMode, family::FamilyContext, recovery_step::RecoveryProgress};
     use gobby_daemon::lifecycle::{recovery::driver::RecoveryDriver, worker_handshake::RunnerMode};
-    use gobby_daemon::periodic::{AdmissionDeps, Cadence, GroupSpec, Registry};
+    use gobby_daemon::periodic::{AdmissionDeps, Cadence, GroupOrigin, GroupSpec, Registry};
 
     database_case(async |db| {
         let home = TempDir::new()?;
@@ -2390,6 +2390,7 @@ async fn failed_periodic_admission_releases_the_lease_and_spawns_no_worker() -> 
             // The monitor group requires a native binding that this registry omits.
             Arc::new(Registry::new(vec![GroupSpec {
                 group: "agent-monitor".into(),
+                origin: GroupOrigin::WorkerRow,
                 segments: Vec::new(),
                 slots: Vec::new(),
                 node_slots: None,

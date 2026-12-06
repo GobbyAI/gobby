@@ -23,7 +23,9 @@ use crate::periodic::admission::{
     Admission, AdmittedGroup, PlanSegment, admit_generation, missing_slot,
 };
 use crate::periodic::native_tasks::NativeTasks;
-use crate::periodic::registry::{NativeFuture, NativeOutcome, Registry, SegmentSpec};
+use crate::periodic::registry::{
+    GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, Registry, SegmentSpec,
+};
 
 mod group_task;
 
@@ -321,24 +323,22 @@ async fn command_loop(
 }
 
 impl Lease {
-    fn group_task(&self, index: usize) -> Option<GroupTask> {
-        let spec = self.registry.groups().get(index)?.clone();
-        Some(GroupTask {
+    fn group_task(&self, index: usize, spec: GroupSpec) -> GroupTask {
+        GroupTask {
             registry: Arc::clone(&self.registry),
             index,
             spec,
             mode: self.mode.subscribe(),
             native_stop: self.native_stop.subscribe(),
-        })
+        }
     }
 
-    /// Starts each bound native-only group once its recovery prerequisites have succeeded.
+    /// Starts each lease-native or generation-native group once its recovery prerequisites
+    /// have succeeded. A worker row, whatever its bound natives, starts only from admission.
     fn start_natives(&mut self, succeeded: &BTreeSet<RecoverySlot>) {
-        for index in 0..self.registry.groups().len() {
-            let Some(task) = self.group_task(index) else {
-                continue;
-            };
-            if !task.spec.is_native_only() || self.native_started.contains(&index) {
+        for (index, spec) in self.registry.groups().into_iter().enumerate() {
+            let task = self.group_task(index, spec);
+            if task.spec.origin == GroupOrigin::WorkerRow || self.native_started.contains(&index) {
                 continue;
             }
             match missing_slot(&task.spec, succeeded, self.deps) {
@@ -462,6 +462,7 @@ impl Lease {
         if current.id != admission.generation {
             return;
         }
+        let specs = self.registry.groups();
         let mut tasks = Vec::new();
         for AdmittedGroup {
             index,
@@ -469,8 +470,8 @@ impl Lease {
             plan,
         } in admission.groups
         {
-            if let Some(task) = self.group_task(index) {
-                tasks.push((task, first_run, plan));
+            if let Some(spec) = specs.get(index) {
+                tasks.push((self.group_task(index, spec.clone()), first_run, plan));
             }
         }
         let Some(current) = self.current.as_mut() else {

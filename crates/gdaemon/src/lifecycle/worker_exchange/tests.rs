@@ -20,7 +20,9 @@ use super::*;
 use crate::lifecycle::worker_handshake::{
     ChannelError, RunnerMode, WORKER_PROTOCOL_VERSION, perform_recovery_invoke,
 };
-use crate::periodic::{self, AdmissionDeps, Attachment, Cadence, GroupSpec, Registry, SegmentSpec};
+use crate::periodic::{
+    self, AdmissionDeps, Attachment, Cadence, GroupOrigin, GroupSpec, Registry, SegmentSpec,
+};
 
 const GENERATION: u64 = 7;
 const SECOND: Duration = Duration::from_secs(1);
@@ -1219,6 +1221,7 @@ async fn invoke_op_failed_is_returned_and_keeps_the_exchange_open() {
 fn counting_registry() -> Arc<Registry> {
     Arc::new(Registry::new(vec![GroupSpec {
         group: GROUP.to_owned(),
+        origin: GroupOrigin::WorkerRow,
         segments: vec![SegmentSpec::Python {
             steps: vec!["count".to_owned()],
         }],

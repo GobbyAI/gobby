@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::groups;
+use super::{groups, python_rule};
 use crate::periodic::registry::{GroupSpec, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
@@ -23,7 +23,8 @@ fn slots(value: &Value) -> Vec<String> {
 }
 
 /// A group of the loop list in the table's shape: name, first run, next, timeout, slots, node
-/// slots, hub only, and segments as (native step, skip rule and error scope) or Python steps.
+/// slots, hub only, and its steps in order as (step, native, skip rule, error scope). A
+/// Python step of the table takes its rule from `python_rule`.
 type Shape = (
     String,
     Duration,
@@ -32,7 +33,7 @@ type Shape = (
     Vec<String>,
     Option<Vec<String>>,
     bool,
-    Vec<(Option<(String, bool, String)>, Vec<String>)>,
+    Vec<(String, bool, bool, String)>,
 );
 
 fn listed(group: &Value) -> Shape {
@@ -47,31 +48,28 @@ fn listed(group: &Value) -> Shape {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|segment| {
-            let steps = segment["steps"].as_array().cloned().unwrap_or_default();
-            let names = steps
-                .iter()
-                .filter_map(|step| step["step"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>();
-            if segment["kind"] == "native" {
-                let step = &steps[0];
-                let native = (
-                    step["step"]
-                        .as_str()
-                        .expect("a listed step name")
-                        .to_owned(),
-                    step["skip_rest_on_error"]
-                        .as_bool()
-                        .expect("a listed skip rule"),
-                    step["error_scope"]
-                        .as_str()
-                        .expect("a listed error scope")
-                        .to_owned(),
-                );
-                (Some(native), Vec::new())
-            } else {
-                (None, names)
-            }
+        .flat_map(|segment| {
+            let native = segment["kind"] == "native";
+            segment["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |step| {
+                    (
+                        step["step"]
+                            .as_str()
+                            .expect("a listed step name")
+                            .to_owned(),
+                        native,
+                        step["skip_rest_on_error"]
+                            .as_bool()
+                            .expect("a listed skip rule"),
+                        step["error_scope"]
+                            .as_str()
+                            .expect("a listed error scope")
+                            .to_owned(),
+                    )
+                })
         })
         .collect();
     (
@@ -102,16 +100,24 @@ fn tabled(spec: &GroupSpec) -> Shape {
         spec.hub_only,
         spec.segments
             .iter()
-            .map(|segment| match segment {
-                SegmentSpec::Python { steps } => (None, steps.clone()),
+            .flat_map(|segment| match segment {
+                SegmentSpec::Python { steps } => steps
+                    .iter()
+                    .map(|step| {
+                        let (skip_rest_on_error, error_scope) = python_rule(&spec.group, step);
+                        (
+                            step.clone(),
+                            false,
+                            skip_rest_on_error,
+                            error_scope.to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
                 SegmentSpec::Native {
                     step,
                     skip_rest_on_error,
                     error_scope,
-                } => (
-                    Some((step.clone(), *skip_rest_on_error, error_scope.clone())),
-                    Vec::new(),
-                ),
+                } => vec![(step.clone(), true, *skip_rest_on_error, error_scope.clone())],
             })
             .collect(),
     )

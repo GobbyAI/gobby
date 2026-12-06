@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gobby_core::recovery_step::RecoverySlot as S;
 
-use crate::periodic::registry::{Cadence, GroupSpec, SegmentSpec};
+use crate::periodic::registry::{Cadence, GroupOrigin, GroupSpec, SegmentSpec};
 use crate::periodic::sweep::sweep_group;
 
 /// One segment of a row: a run of Python steps, or one native step with its skip rule and
@@ -100,6 +100,7 @@ impl Row {
             *self;
         GroupSpec {
             group: group.to_owned(),
+            origin: GroupOrigin::WorkerRow,
             segments: segments
                 .iter()
                 .map(|segment| match segment {
@@ -123,6 +124,87 @@ impl Row {
             },
         }
     }
+}
+
+/// The skip rule and error scope of the Python steps whose rule is not `(false, "pass")`,
+/// as the loop list gives them: (group, step, skip rest on error, error scope). A `None`
+/// step sets the group's default, and a named step overrides it. A native registration
+/// that replaces a Python step keeps its rule.
+static RULES: &[(&str, Option<&str>, bool, &str)] = &[
+    ("hook-inbox-drain", None, true, "pass"),
+    ("comms-message-cleanup", None, true, "pass"),
+    ("expired-isolation-cleanup", None, true, "pass"),
+    ("session-expire", None, true, "expire-pass"),
+    (
+        "session-expire",
+        Some("retire-hook-effects"),
+        false,
+        "expire-pass",
+    ),
+    (
+        "session-expire",
+        Some("soft-deleted-definition-purge"),
+        false,
+        "definition-purge",
+    ),
+    (
+        "session-expire",
+        Some("dream-hidden-purge"),
+        false,
+        "dream-purge",
+    ),
+    (
+        "session-expire",
+        Some("dream-run-history-prune"),
+        false,
+        "dream-purge",
+    ),
+    (
+        "session-expire",
+        Some("prompt-file-cleanup"),
+        false,
+        "prompt-files",
+    ),
+    ("agent-monitor", None, true, "monitor-pass"),
+    (
+        "agent-monitor",
+        Some("closed-team-teardown"),
+        false,
+        "reconcile-callback",
+    ),
+    (
+        "agent-monitor",
+        Some("parked-non-task-resume"),
+        false,
+        "resume-callback",
+    ),
+    (
+        "agent-monitor",
+        Some("acknowledged-stale-sweep"),
+        false,
+        "monitor-pass",
+    ),
+    ("system-automation", None, true, "tick"),
+    ("model-metadata-refresh", None, true, "pass"),
+    (
+        "model-metadata-refresh",
+        Some("coverage-audit"),
+        false,
+        "pass",
+    ),
+];
+
+/// The skip rule and error scope of the Python step `step` of `group`.
+pub(crate) fn python_rule(group: &str, step: &str) -> (bool, &'static str) {
+    let rule = |wanted: Option<&str>| {
+        RULES
+            .iter()
+            .find(|(name, named, ..)| *name == group && *named == wanted)
+            .map(|&(.., skip_rest_on_error, error_scope)| (skip_rest_on_error, error_scope))
+    };
+    rule(Some(step))
+        .or_else(|| rule(None))
+        .unwrap_or((false, "pass"))
 }
 
 /// The lease's group table: the native test-schema sweep, then every op group.
