@@ -20,6 +20,7 @@ pub mod parser;
 pub mod paths;
 pub mod protocol;
 mod protocol_text;
+pub mod raw_read;
 pub mod reader;
 pub mod render;
 mod render_blocks;
