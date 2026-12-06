@@ -4715,3 +4715,34 @@ def test_live_owner_scans_in_one_hook_event_share_one_fleet_snapshot(
     assert second == first
     assert set(first) == {"foreign.txt"}
     assert len(fleet_reads) == 1
+
+
+@pytest.mark.parametrize(
+    ("spelling", "expected_paths"),
+    [
+        (str.upper, {"foreign.txt"}),
+        (lambda session_id: session_id.replace("-", ""), {"foreign.txt"}),
+        (lambda _session_id: "not-a-session-uuid", {"foreign.txt", "owned.txt"}),
+    ],
+    ids=["uppercase", "unhyphenated", "unparsable"],
+)
+def test_live_owner_scan_excludes_the_caller_by_uuid_value(
+    guard_harness: GuardHarness,
+    spelling: Callable[[str], str],
+    expected_paths: set[str],
+) -> None:
+    h = guard_harness
+    root = str(h.repo)
+    SessionVariableManager(h.db).merge_variables(
+        h.current_session.id,
+        {
+            "session_dirty_files": ["owned.txt"],
+            "session_dirty_file_checkouts": {root: ["owned.txt"]},
+        },
+    )
+
+    owners = _live_path_owners(
+        h.db, checkout_root=root, exclude_session_id=spelling(h.current_session.id)
+    )
+
+    assert set(owners) == expected_paths
