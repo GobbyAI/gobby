@@ -29,10 +29,12 @@ from gobby.install.bin_generations import (
     hold_status,
     promotion_refusal,
     read_state,
+    record_promotion,
     retain_outgoing,
     set_hold,
 )
 from gobby.install.version_probe import probe_native_bin_version
+from tests.fixtures.git_repo import init_repo
 
 if TYPE_CHECKING:
     from gobby.install.bin_restore import RestoreOutcome
@@ -45,6 +47,7 @@ HOLD_TASK = "restore-owner-task"
 HOLD_SESSION = "restore-owner-session"
 MIB = 1024 * 1024
 STAMPED_SET = ("gcode", "gdaemon", "ghook")
+CUT_TAG = "port/CP-RUNNER-CUT"
 CRATE_DIRS = ("gcode", "gdaemon", "ghook", "gclient", "gmcp", "gterminal", "gcore")
 IDENTITY: dict[str, int | str] = {
     "runner_protocol": 1,
@@ -108,7 +111,7 @@ class _Daemon:
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A Gobby-shaped checkout, so release preflight never reads the real one."""
     root = tmp_path / "checkout"
-    root.mkdir()
+    init_repo(root)
     (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
     for name in CRATE_DIRS:
         crate = root / "crates" / name
@@ -122,8 +125,35 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         )
         (crate / "src" / "lib.rs").write_text("pub fn initial() {}\n")
     monkeypatch.setattr(promotion, "_workspace_crates_root", lambda: root / "crates")
-    subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+    _commit(root, "Python runner generation")
+    _commit(root, "Rust worker cutover")
+    _git(root, "tag", "--no-sign", "-am", "Rust worker cutover", CUT_TAG)
     return root
+
+
+def _git(checkout: Path, *args: str) -> str:
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "-c",
+            "user.name=Restore Fixture",
+            "-c",
+            "user.email=restore@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _commit(checkout: Path, subject: str) -> str:
+    _git(checkout, "commit", "--allow-empty", "--no-gpg-sign", "-qm", subject)
+    return _git(checkout, "rev-parse", "HEAD")
 
 
 def _at(minutes: int) -> datetime:
@@ -200,6 +230,8 @@ def _write_stamp(bin_dir: Path, identity: dict[str, int | str] = IDENTITY) -> No
 
 
 def _retain(bin_dir: Path, members: list[str], minute: int) -> Generation:
+    cut_commit = _git(bin_dir.with_name("checkout"), "rev-parse", f"{CUT_TAG}^{{commit}}")
+    record_promotion(bin_dir, members, source_commit=cut_commit, now=_at(minute))
     generation = retain_outgoing(bin_dir, members, now=_at(minute))
     assert generation is not None
     return generation
@@ -325,6 +357,123 @@ def test_restore_refusal_is_none_for_a_restorable_generation(tmp_path: Path) -> 
     bin_dir, generation = _outgoing_store(tmp_path)
 
     assert restore_refusal(bin_dir, generation, ["gdaemon"], now=_at(10)) is None
+
+
+def _set_retained_commit(generation: Generation, member: str, commit: str | None) -> None:
+    record: dict[str, object] = generation.manifest["members"][member]
+    if commit is None:
+        record.pop("source_commit", None)
+    else:
+        record["source_commit"] = commit
+    _write(generation.path / "manifest.json", _json_bytes(generation.manifest), 0o600)
+
+
+def _assert_cut_refusal(bin_dir: Path, generation: Generation, members: list[str]) -> None:
+    from gobby.install.bin_restore import RestoreError, restore_refusal
+
+    before = _snapshot(bin_dir)
+    daemon = _Daemon()
+
+    with pytest.raises(RestoreError, match="^refusing to restore: ") as error:
+        _restore(bin_dir, generation, members, daemon)
+
+    reason = restore_refusal(bin_dir, generation, members, now=_at(10))
+    assert (str(error.value), daemon.events, _snapshot(bin_dir)) == (
+        f"refusing to restore: {reason}",
+        [],
+        before,
+    )
+
+
+@pytest.mark.parametrize("source", ["parent", "side-branch", "missing", "unknown", "malformed"])
+def test_restore_refuses_unproven_runner_cut_source(
+    tmp_path: Path, checkout: Path, source: str
+) -> None:
+    bin_dir, generation = _outgoing_store(tmp_path)
+    parent = _git(checkout, "rev-parse", f"{CUT_TAG}^{{commit}}^")
+    commit: str | None
+    if source == "side-branch":
+        _git(checkout, "switch", "-q", "--detach", parent)
+        commit = _commit(checkout, "Build on the replaced branch")
+    else:
+        commit = {"parent": parent, "missing": None, "unknown": "0" * 40, "malformed": "HEAD"}[
+            source
+        ]
+    _set_retained_commit(generation, "gdaemon", commit)
+
+    _assert_cut_refusal(bin_dir, generation, ["gdaemon"])
+
+
+def test_restore_refuses_if_trusted_checkout_lacks_the_cut_tag(
+    tmp_path: Path, checkout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir, generation = _outgoing_store(tmp_path)
+    decoy = tmp_path / "caller"
+    _git(checkout, "clone", "-q", "--local", "--no-hardlinks", str(checkout), str(decoy))
+    _git(checkout, "tag", "-d", CUT_TAG)
+    monkeypatch.chdir(decoy)
+
+    _assert_cut_refusal(bin_dir, generation, ["gdaemon"])
+
+
+def test_partial_restore_uses_the_generations_gdaemon_source(
+    tmp_path: Path, checkout: Path
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _write_stamp(bin_dir)
+    for name in ("gdaemon", "gmcp"):
+        _install(bin_dir, name, "1.0.0", marker="old")
+    generation = _retain(bin_dir, ["gdaemon", "gmcp"], 0)
+    _set_retained_commit(generation, "gdaemon", _git(checkout, "rev-parse", "HEAD^"))
+    _install(bin_dir, "gmcp", "1.0.1", marker="new")
+
+    _assert_cut_refusal(bin_dir, generation, ["gmcp"])
+
+
+def test_companion_only_restore_checks_only_selected_members(
+    tmp_path: Path, checkout: Path
+) -> None:
+    from gobby.install.bin_restore import restore_refusal
+
+    bin_dir = tmp_path / "bin"
+    for name in ("gmcp", "gclient"):
+        _install(bin_dir, name, "1.0.0", marker="old")
+    generation = _retain(bin_dir, ["gmcp", "gclient"], 0)
+    _set_retained_commit(generation, "gclient", _git(checkout, "rev-parse", "HEAD^"))
+    _install(bin_dir, "gmcp", "1.0.1", marker="new")
+    _install(bin_dir, "gclient", "1.0.1", marker="new")
+
+    assert restore_refusal(bin_dir, generation, ["gmcp"], now=_at(10)) is None
+    _assert_cut_refusal(bin_dir, generation, ["gmcp", "gclient"])
+
+
+@pytest.mark.parametrize("members", [STAMPED_SET, ("gmcp",)], ids=["stamped-set", "companion"])
+def test_restore_preserves_source_commits_when_recaptured(
+    tmp_path: Path, checkout: Path, members: tuple[str, ...]
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _write_stamp(bin_dir)
+    source_commits: dict[str, str] = {}
+    for name in members:
+        _install(bin_dir, name, "1.0.0", marker="retained")
+        source_commits[name] = _commit(checkout, f"Retained build of {name}")
+        record_promotion(bin_dir, [name], source_commit=source_commits[name], now=_at(0))
+    generation = retain_outgoing(bin_dir, members, now=_at(0))
+    assert generation is not None
+    for name in members:
+        _install(bin_dir, name, "1.0.1", marker="outgoing")
+
+    outcome = _restore(bin_dir, generation, list(members), _Daemon())
+    # Capture the restored bytes without seeding their provenance in the fixture.
+    recaptured = retain_outgoing(bin_dir, members, now=_at(11))
+
+    assert recaptured is not None
+    installed = read_state(bin_dir)["installed"]
+    assert (
+        outcome.restored,
+        {name: installed[name]["source_commit"] for name in members},
+        {name: recaptured.manifest["members"][name]["source_commit"] for name in members},
+    ) == (dict.fromkeys(members, "1.0.0"), source_commits, source_commits)
 
 
 def test_restore_refusal_writes_nothing_under_bin_dir(tmp_path: Path) -> None:

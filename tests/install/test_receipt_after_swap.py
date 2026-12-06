@@ -27,12 +27,13 @@ import pytest
 
 from gobby.install import bin_freshness_promotion as promotion
 from gobby.install import bin_release_identity
-from gobby.install.bin_generations import Generation, retain_outgoing
+from gobby.install.bin_generations import Generation, record_promotion, retain_outgoing
 from gobby.install.bin_release_identity import BinaryReleaseIdentity
 from gobby.install.bin_set_coherence import (
     BinarySetCoherenceError,
     promote_workspace_binary_set,
 )
+from tests.fixtures.git_repo import init_repo
 
 if TYPE_CHECKING:
     from gobby.install.bin_restore import RestoreOutcome
@@ -80,7 +81,7 @@ class _Daemon:
 def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A Gobby-shaped checkout, so release preflight never reads the real one."""
     root = tmp_path / "checkout"
-    root.mkdir()
+    init_repo(root)
     (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
     for name in CRATE_DIRS:
         crate = root / "crates" / name
@@ -94,7 +95,31 @@ def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         )
         (crate / "src" / "lib.rs").write_text("pub fn initial() {}\n")
     monkeypatch.setattr(promotion, "_workspace_crates_root", lambda: root / "crates")
-    subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Restore Fixture",
+            "-c",
+            "user.email=restore@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            "Rust worker cutover",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "tag", "--no-sign", "port/CP-RUNNER-CUT"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
     return root
 
 
@@ -211,11 +236,15 @@ def _retain(bin_dir: Path, members: list[str], minute: int) -> Generation:
     return generation
 
 
-def _outgoing_store(tmp_path: Path) -> tuple[Path, Generation]:
+def _outgoing_store(tmp_path: Path, checkout: Path) -> tuple[Path, Generation]:
     """A bin dir whose retained gdaemon is 1.0.0 and whose installed gdaemon is 1.0.1."""
     bin_dir = tmp_path / "bin"
     _write_stamp(bin_dir)
     _install(bin_dir, "gdaemon", "1.0.0", marker="old")
+    source_commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+    ).strip()
+    record_promotion(bin_dir, ["gdaemon"], source_commit=source_commit, now=_at(0))
     generation = _retain(bin_dir, ["gdaemon"], 0)
     _install(bin_dir, "gdaemon", "1.0.1", marker="new")
     return bin_dir, generation
@@ -305,9 +334,10 @@ def test_retry_of_the_same_build_is_accepted_after_its_receipt_write_failed(
 
 def test_restore_completes_when_the_receipt_write_fails_after_the_swap(
     tmp_path: Path,
+    checkout: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bin_dir, generation = _outgoing_store(tmp_path)
+    bin_dir, generation = _outgoing_store(tmp_path, checkout)
     monkeypatch.setattr(
         promotion,
         "write_release_identity",
