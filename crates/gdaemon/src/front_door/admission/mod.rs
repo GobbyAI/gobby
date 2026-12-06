@@ -25,8 +25,9 @@ pub mod grant_route;
 pub mod local;
 pub mod matrix;
 pub mod session_ref;
+mod signed_body;
 
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
 use gobby_core::admission::{
     Admission, BrowserScope, Caller, ObjectScope, Refusal, SignedOperation,
@@ -132,16 +133,17 @@ fn is_public(path: &str) -> bool {
 /// request is claimed.
 ///
 /// A signed protected-runs request the front door proves has its body read first, up to
-/// [`MAX_MANAGED_BODY`], so the MAC binds it as Python's does, and the body is put back
-/// for the handler. A body over the bound, or one that cannot be read, is refused 401
-/// `signed_request_rejected` before the proof, so its nonce is unspent.
+/// [`MAX_MANAGED_BODY`], so the MAC binds it as Python's does. A body over the bound, or one
+/// that cannot be read, is refused 401 `signed_request_rejected` before the proof, so its
+/// nonce is unspent. Either way the body is left as it arrived, since the family has not yet
+/// decided whether it claims the request, and one it does not claim is forwarded.
 pub async fn attach(state: &FrontDoorState, request: &mut Request<Body>) -> Option<Refusal> {
     let signed_body = if signed_proof_due(request) {
-        let Ok(body) = to_bytes(std::mem::take(request.body_mut()), MAX_MANAGED_BODY).await else {
+        let Some(body) = signed_body::read_bounded(request.body_mut(), MAX_MANAGED_BODY).await
+        else {
             let refusal = Refusal::new(StatusCode::UNAUTHORIZED, Some("signed_request_rejected"));
             return record(request, Admission::Rejected(refusal), None);
         };
-        *request.body_mut() = Body::from(body.clone());
         Some(body)
     } else {
         None
