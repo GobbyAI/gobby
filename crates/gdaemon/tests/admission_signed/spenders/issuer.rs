@@ -29,6 +29,9 @@ use crate::admission_cookie::{USER, run_database};
 
 const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
 const SESSION: &str = "52800000-0000-4000-8000-000000000011";
+/// A route the agent capability matrix opens to a bearer without binding identity headers;
+/// protected-runs is not one, since only its signed form admits an agent.
+const BEARER_ROUTE: &str = "/api/providers/models";
 
 /// `state` with a context whose serve pool reaches `url`, so admission can look up owners.
 fn pooled(state: &FrontDoorState, url: &str) -> FrontDoorState {
@@ -108,7 +111,7 @@ async fn issuers(
     );
     let bearer = Request::builder()
         .method(Method::GET)
-        .uri(PROTECTED_RUNS)
+        .uri(BEARER_ROUTE)
         .header("host", "127.0.0.1:60887")
         .header("authorization", token)
         .body(Body::empty())
