@@ -212,7 +212,7 @@ async fn replay_context(
         attach(&state, &mut request).await.is_none(),
         "credential refused"
     );
-    let (parts, ()) = request.into_parts();
+    let (parts, _) = request.into_parts();
     let Admission::Admitted(caller) = admission::of(&parts) else {
         return Err(anyhow!("credential not admitted"));
     };

@@ -159,7 +159,7 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
         .await
         .map_err(|response| anyhow!("API key authentication returned {}", response.status()))?;
     ensure!(admission::attach(&state, &mut request).await.is_none());
-    let (parts, ()) = request.into_parts();
+    let (parts, _) = request.into_parts();
     let verified = HubCallerSessions::new(pool)
         .resolve(&parts, CALLER, None)
         .await
