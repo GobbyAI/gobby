@@ -672,13 +672,18 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "code_index",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ]
@@ -787,7 +792,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .collect();
     assert_eq!(
         scoped,
-        ["cron", "code_index", "health", "projects", "ws_native"]
+        ["cron", "code_index", "health", "projects", "source_control", "ws_native"]
     );
 }
 
@@ -797,13 +802,18 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "code_index",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ]
@@ -1293,13 +1303,18 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "code_index",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1337,13 +1352,18 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "ai",
+            "ai-embedding-switch",
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "code_index",
             "health",
             "projects",
+            "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1366,13 +1386,18 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "ai",
+                "ai-embedding-switch",
                 "admin_lifecycle",
+                "checkouts",
                 "cron",
                 "code_index",
                 "health",
                 "projects",
+                "providers",
                 "rules",
                 "runtime_signed",
+                "source_control",
                 "startup_progress",
                 "terminal_ws",
                 "runtime"

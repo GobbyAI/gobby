@@ -260,6 +260,7 @@ def register_send_keys_tool(
 
     @registry.tool(
         name="send_keys",
+        terminal_control=True,
         description=(
             "Send keystrokes to a session's terminal. This is for terminal control; use "
             "`gobby-agents:send_message` for direct cross-session agent communication. "
