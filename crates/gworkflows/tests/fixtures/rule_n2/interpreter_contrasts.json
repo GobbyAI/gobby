@@ -1,5 +1,6 @@
 {
  "cpython_version": "3.14.3",
+ "recursion_limit": 1000,
  "rows": [
   {
    "id": "bfs_nested_after_top",
@@ -7,6 +8,8 @@
    "input": {
     "source": "from pathlib import Path as P\nif x:\n    P('a').touch()\nP('b').touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -24,6 +27,8 @@
    "input": {
     "source": "import os\nos.remove('b') if os.remove('t') else os.remove('c')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -42,6 +47,8 @@
    "input": {
     "source": "import os\n{os.remove('k1'): os.remove('v1'), os.remove('k2'): os.remove('v2')}"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -61,6 +68,8 @@
    "input": {
     "source": "import os\ndef f(a=os.remove('A'), *, b=os.remove('B')):\n    pass"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -78,6 +87,8 @@
    "input": {
     "source": "import os\nif a:\n    pass\nelif b:\n    pass\nelif c:\n    os.remove('deep')\nx = [[os.remove('mid')]]"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -95,6 +106,8 @@
    "input": {
     "source": "import os\nif a:\n    pass\nelse:\n    os.remove('e')\nx = [os.remove('m')]"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -112,6 +125,8 @@
    "input": {
     "source": "import os\nf(k=[os.remove('kw')], *[os.remove('st')])"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -129,6 +144,8 @@
    "input": {
     "source": "import os\n@g(os.remove('d'))\ndef f(x=os.remove('p')):\n    os.remove('b')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -147,6 +164,8 @@
    "input": {
     "source": "import os\nf\"{os.remove('f')}\""
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -163,6 +182,8 @@
    "input": {
     "source": "import os\nf\"{x:{os.remove('s')}}\" ; os.remove('t')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -180,6 +201,8 @@
    "input": {
     "source": "import os\nos.remove('a'); os.remove('b'); os.remove('a')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -197,6 +220,8 @@
    "input": {
     "source": "import os\nos.rename('s', 'd')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -214,6 +239,8 @@
    "input": {
     "source": "import shutil\nshutil.copy('s', 'd')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -230,6 +257,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -246,6 +275,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\np = Path('b')\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -260,6 +291,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\nq = p\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -274,6 +307,8 @@
    "input": {
     "source": "x.replace('a', 'b')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -285,6 +320,8 @@
    "input": {
     "source": "from pathlib import Path\nPath('o').open('w')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -301,6 +338,8 @@
    "input": {
     "source": "from pathlib import Path\nprint(Path('o').open().read())"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -312,6 +351,8 @@
    "input": {
     "source": "open('f', b'r')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -328,6 +369,8 @@
    "input": {
     "source": "print(open('f', 'rb').read())"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -339,6 +382,8 @@
    "input": {
     "source": "open('f', mode='a')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -355,6 +400,8 @@
    "input": {
     "source": "open(name, 'w')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -369,6 +416,8 @@
    "input": {
     "source": "import io\nio.open('f', 'w')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -383,6 +432,8 @@
    "input": {
     "source": "import tarfile\ntarfile.open('t.tgz', 'r:gz')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -394,6 +445,8 @@
    "input": {
     "source": "import tarfile\ntarfile.open('t.tgz', 'w:gz')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -410,6 +463,8 @@
    "input": {
     "source": "import zipfile\nzipfile.ZipFile('z.zip', 'w')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -426,6 +481,8 @@
    "input": {
     "source": "import zipfile\nprint(zipfile.ZipFile('z.zip').namelist())"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -437,6 +494,8 @@
    "input": {
     "source": "import zipfile\nzipfile.ZipFile('z.zip').extractall('out')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -453,6 +512,8 @@
    "input": {
     "source": "x.extract('m', 'out')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -464,6 +525,8 @@
    "input": {
     "source": "import tarfile\nx.extract('m', path='out')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -480,6 +543,8 @@
    "input": {
     "source": "import subprocess\nsubprocess.run(['rm', 'x'])"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -494,6 +559,8 @@
    "input": {
     "source": "import subprocess\nsubprocess.run(['git', 'commit'])"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -508,6 +575,8 @@
    "input": {
     "source": "import subprocess\nsubprocess.run(['git', 1, 'commit'])"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -522,6 +591,8 @@
    "input": {
     "source": "import subprocess\nsubprocess.run(['git', 'status'])"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -533,6 +604,8 @@
    "input": {
     "source": "import os\nos.system('\\x1crm x')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -547,6 +620,8 @@
    "input": {
     "source": "import os\nos.system('   ')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -558,6 +633,8 @@
    "input": {
     "source": "eval('1')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -572,6 +649,8 @@
    "input": {
     "source": "print(x.__class__)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -586,6 +665,8 @@
    "input": {
     "source": "import json\nprint(json.__name__)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -597,6 +678,8 @@
    "input": {
     "source": "import sys\nsys.modules"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -611,6 +694,8 @@
    "input": {
     "source": "import json\njson.x = 1"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -625,6 +710,8 @@
    "input": {
     "source": "import csv\ncsv.io"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -639,6 +726,8 @@
    "input": {
     "source": "import os as json"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -653,6 +742,8 @@
    "input": {
     "source": "import statistics as st\nprint(st.mean([1]))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -664,6 +755,8 @@
    "input": {
     "source": "from os import *"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -678,6 +771,8 @@
    "input": {
     "source": "import os\nimport shutil as os"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -692,6 +787,8 @@
    "input": {
     "source": "print = 1"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -706,6 +803,8 @@
    "input": {
     "source": "f = open"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -720,6 +819,8 @@
    "input": {
     "source": "import json, sys\nprint(json.load(sys.stdin)['a'])"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -731,6 +832,8 @@
    "input": {
     "source": "import json\njson.load(x)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -742,6 +845,8 @@
    "input": {
     "source": "import json\nprint(json.load(open('a.json')))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -753,6 +858,8 @@
    "input": {
     "source": "print(sorted([1], key=lambda v: v))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -764,6 +871,8 @@
    "input": {
     "source": "print(sorted([1], key=lambda v: v.foo()))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -775,6 +884,8 @@
    "input": {
     "source": "print(list(filter(None, [1])))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -786,6 +897,8 @@
    "input": {
     "source": "print(list(map(x.y, [1])))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -797,6 +910,8 @@
    "input": {
     "source": "import sys\nfor line in iter(sys.stdin.readline, ''):\n    print(line)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -808,6 +923,8 @@
    "input": {
     "source": "with open('a') as fh:\n    print(fh.read())"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -819,6 +936,8 @@
    "input": {
     "source": "with open('a', 'w') as fh:\n    fh.write('x')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -835,6 +954,8 @@
    "input": {
     "source": "with open('a', 'w') as fh:\n    fh.write('x')\nfh = 2"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -851,6 +972,8 @@
    "input": {
     "source": "async def f():\n    pass"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -862,6 +985,8 @@
    "input": {
     "source": "import os\nasync def f():\n    async for x in y:\n        os.remove('a')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -878,6 +1003,8 @@
    "input": {
     "source": "class A:\n    pass"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -889,6 +1016,8 @@
    "input": {
     "source": "def f(v):\n    return v + 1\nprint(f(1))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -900,6 +1029,8 @@
    "input": {
     "source": "def f[T: os.remove('tp')](v):\n    return v\nprint(f(1))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -916,6 +1047,8 @@
    "input": {
     "source": "import os\nf = lambda: 1\nos.remove('a')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -932,6 +1065,8 @@
    "input": {
     "source": "async def f():\n    return [x async for x in y]"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -943,6 +1078,8 @@
    "input": {
     "source": "global x"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -954,6 +1091,8 @@
    "input": {
     "source": "del x"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -965,6 +1104,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\nglobals()\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -979,6 +1120,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\nprint(p.name)\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -995,6 +1138,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\nprint(p.exists())\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1011,6 +1156,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\nm = p.exists\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1025,6 +1172,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\nprint(x._y)\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1039,6 +1188,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\nx[0] = 1\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1053,6 +1204,8 @@
    "input": {
     "source": "from pathlib import Path\n(p := Path('a')).touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1067,6 +1220,8 @@
    "input": {
     "source": "from pathlib import Path\np: Path = Path('a')\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1083,6 +1238,8 @@
    "input": {
     "source": "from pathlib import Path\np = Path('a')\np += 1\np.touch()"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1097,6 +1254,8 @@
    "input": {
     "source": "type X = int"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -1108,6 +1267,8 @@
    "input": {
     "source": "match x:\n    case [a, *rest]:\n        print(a)\n    case {'k': v, **others}:\n        print(v)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -1119,6 +1280,8 @@
    "input": {
     "source": "try:\n    pass\nexcept ValueError as err:\n    print(err)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -1130,6 +1293,8 @@
    "input": {
     "source": "print(*x)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -1141,6 +1306,8 @@
    "input": {
     "source": "print(**x)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -1152,6 +1319,8 @@
    "input": {
     "source": "import xml.etree.ElementTree as ET\nprint(ET.fromstring('<a/>').tag)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -1163,6 +1332,8 @@
    "input": {
     "source": "import csv\nprint(csv.reader.x)"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -1174,6 +1345,8 @@
    "input": {
     "source": "import re\nprint(re.compile('a').match('a'))"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -1185,6 +1358,8 @@
    "input": {
     "source": "import sys\nsys.stdout.write('x')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -1196,6 +1371,8 @@
    "input": {
     "source": "print(1"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "SyntaxError",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -1207,6 +1384,8 @@
    "input": {
     "source": ""
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "read_only",
     "mutation": null
@@ -1218,6 +1397,8 @@
    "input": {
     "source": "print(t'{x}')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "indeterminate",
     "mutation": null
@@ -1229,6 +1410,8 @@
    "input": {
     "source": "import os\nos.remove('a')\nglobal y"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
@@ -1245,12 +1428,39 @@
    "input": {
     "source": "import os\nos.system('\\u2003rm x')"
    },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
    "expected": {
     "classification": "mutation",
     "mutation": {
      "targets": null,
      "unverified": false
     }
+   }
+  },
+  {
+   "id": "binop_chain_control",
+   "entry": "python_source",
+   "input": {
+    "source": "print(1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "binop_chain_recursion",
+   "entry": "python_source",
+   "input": {
+    "source": "print(1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "error": "RecursionError"
    }
   },
   {

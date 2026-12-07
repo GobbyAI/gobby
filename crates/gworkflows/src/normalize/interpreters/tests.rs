@@ -62,15 +62,70 @@ fn classifiers_match_recorded_python_outcomes() {
     let fixture: Value = serde_json::from_str(CONTRASTS).expect("contrast recording");
     let rows = fixture["rows"].as_array().expect("contrast rows");
     assert!(rows.len() > 100, "contrast rows: {}", rows.len());
-    let failures: Vec<String> = rows
-        .iter()
-        .filter_map(|row| {
-            let actual = actual(row);
-            (actual != row["expected"])
-                .then(|| format!("{}: expected {}, got {actual}", row["id"], row["expected"]))
-        })
-        .collect();
+    let mut failures: Vec<String> = rows.iter().filter_map(row_failure).collect();
+    for (id, _) in RESOURCE_DIVERGENCES {
+        if !rows.iter().any(|row| row["id"] == *id) {
+            failures.push(format!("{id}: recorded divergence has no row"));
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Python rows where the recorded classifier raised a CPython resource error on source
+/// both parsers accept, with the native verdict given instead. Native counts no CPython
+/// stack position. A row joins only under a coordinator ruling.
+///
+/// `binop_chain_recursion` (ruling b1f7fa00): under CPython 3.14.3 with recursion limit
+/// 1,000, Python's recursive walk propagates RecursionError, first at about 495
+/// operands, and gives no verdict. Native's iterative proof decides the 1,000-operand
+/// chain on its merits, as the 300-operand control agrees.
+const RESOURCE_DIVERGENCES: &[(&str, &str)] = &[("binop_chain_recursion", "read_only")];
+
+#[test]
+fn chains_over_the_structural_bound_stay_indeterminate() {
+    let within = format!("print(1{})", "+1".repeat(5000));
+    let over = format!("print(1{})", "+1".repeat(6100));
+    assert!(crate::normalize::python_source::parse_module(&within).is_ok());
+    assert!(matches!(
+        crate::normalize::python_source::parse_module(&over),
+        Err(crate::normalize::python_source::PythonSourceError::Depth { .. })
+    ));
+    let (within_verdict, _) = super::python_source_evidence(&within);
+    let (over_verdict, mutation) = super::python_source_evidence(&over);
+    assert_eq!(within_verdict, PythonExecution::ReadOnly);
+    assert_eq!(over_verdict, PythonExecution::Indeterminate);
+    assert!(mutation.is_none());
+}
+
+fn row_failure(row: &Value) -> Option<String> {
+    let id = &row["id"];
+    let actual = actual(row);
+    if row["entry"] == "python_source" {
+        let source = row["input"]["source"].as_str().expect("python source");
+        let native = if crate::normalize::python_source::parse_module(source).is_ok() {
+            "accepted"
+        } else {
+            "rejected"
+        };
+        let cpython = row["cpython_parse"].as_str().expect("cpython parse tag");
+        if row["parse_mode"] != "exec" || (native == "accepted") != (cpython == "accepted") {
+            return Some(format!(
+                "{id}: {} parse is CPython {cpython}, native {native}; a mismatch needs its D18 row",
+                row["parse_mode"]
+            ));
+        }
+        if row["expected"].get("error").is_some() {
+            let ruled = RESOURCE_DIVERGENCES
+                .iter()
+                .find(|(divergent, _)| id == divergent)
+                .map(|(_, verdict)| *verdict);
+            return (ruled != actual["classification"].as_str()).then(|| {
+                format!("{id}: CPython raised {}, native {actual}", row["expected"])
+            });
+        }
+    }
+    (actual != row["expected"])
+        .then(|| format!("{id}: expected {}, got {actual}", row["expected"]))
 }
 
 fn stdin_segment(interpreter: &str) -> ShellSegmentMetadata {

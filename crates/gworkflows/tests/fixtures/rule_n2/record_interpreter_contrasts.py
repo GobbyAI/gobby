@@ -5,6 +5,7 @@ The programs are classified as source only; none of them runs.
 
 import json
 import platform
+import sys
 from pathlib import Path
 
 from gobby.hooks._inline_interpreter_classifier import (
@@ -15,6 +16,7 @@ from gobby.hooks._python_pipeline_classifier import (
     _classify_python_source_evidence,
     _inline_interpreter_parts,
 )
+from gobby.utils.python_source import parse_agent_source
 
 PYTHON = {
     "bfs_nested_after_top": "from pathlib import Path as P\nif x:\n    P('a').touch()\nP('b').touch()",
@@ -114,7 +116,44 @@ PYTHON = {
     "tstring": "print(t'{x}')",
     "global_trusted_write": "import os\nos.remove('a')\nglobal y",
     "nonlocal_unicode_space": "import os\nos.system('\\u2003rm x')",
+    # A left-deep BinOp chain: CPython parses both, and the classifier's recursive
+    # walk raises RecursionError on the long one (first at about 495 operands under
+    # the default recursion limit of 1,000).
+    "binop_chain_control": "print(" + "+".join(["1"] * 300) + ")",
+    "binop_chain_recursion": "print(" + "+".join(["1"] * 1000) + ")",
 }
+
+
+def cpython_parse(source: str) -> str:
+    """The result tag of the classifier's own exec-mode parse of `source`."""
+    try:
+        parse_agent_source(source)
+    except SyntaxError:
+        return "SyntaxError"
+    except RecursionError:
+        return "RecursionError"
+    except MemoryError:
+        return "MemoryError"
+    return "accepted"
+
+
+def python_outcome(source: str) -> dict[str, object]:
+    """The classifier's verdict and evidence, or the resource error it raised."""
+    try:
+        classification, evidence = _classify_python_source_evidence(source)
+    except RecursionError:
+        return {"error": "RecursionError"}
+    except MemoryError:
+        return {"error": "MemoryError"}
+    return {
+        "classification": str(classification),
+        "mutation": (
+            {"targets": evidence.targets, "unverified": evidence.unverified}
+            if evidence is not None
+            else None
+        ),
+    }
+
 
 INLINE = {
     "node_nbsp": ("node", "require('fs')\u00a0.writeFileSync('a','b')"),
@@ -180,20 +219,14 @@ def main() -> None:
         raise SystemExit("Run the recording with CPython 3.14.3")
     rows: list[dict[str, object]] = []
     for key, source in PYTHON.items():
-        classification, evidence = _classify_python_source_evidence(source)
         rows.append(
             {
                 "id": key,
                 "entry": "python_source",
                 "input": {"source": source},
-                "expected": {
-                    "classification": str(classification),
-                    "mutation": (
-                        {"targets": evidence.targets, "unverified": evidence.unverified}
-                        if evidence is not None
-                        else None
-                    ),
-                },
+                "parse_mode": "exec",
+                "cpython_parse": cpython_parse(source),
+                "expected": python_outcome(source),
             }
         )
     for key, (interpreter, source) in INLINE.items():
@@ -223,7 +256,11 @@ def main() -> None:
                 "expected": _inline_interpreter_parts(parts),
             }
         )
-    payload = {"cpython_version": platform.python_version(), "rows": rows}
+    payload = {
+        "cpython_version": platform.python_version(),
+        "recursion_limit": sys.getrecursionlimit(),
+        "rows": rows,
+    }
     Path(__file__).with_name("interpreter_contrasts.json").write_text(
         json.dumps(payload, indent=1, ensure_ascii=True) + "\n", encoding="utf-8"
     )
