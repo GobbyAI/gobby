@@ -673,6 +673,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         selected,
         [
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "health",
             "projects",
@@ -794,6 +795,7 @@ fn families_list_holds_no_surface() {
         names,
         [
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "health",
             "projects",
@@ -1289,6 +1291,7 @@ fn activation_plan_excludes_surfaces() {
         names,
         [
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "health",
             "projects",
@@ -1332,6 +1335,7 @@ async fn composition_preserves_startup() {
         family_names(&families),
         [
             "admin_lifecycle",
+            "checkouts",
             "cron",
             "health",
             "projects",
@@ -1360,6 +1364,7 @@ async fn composition_preserves_startup() {
             family_names(&selectable(Some(&pool), home)),
             [
                 "admin_lifecycle",
+                "checkouts",
                 "cron",
                 "health",
                 "projects",

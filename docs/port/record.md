@@ -7382,6 +7382,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### AG-4
 
 <!-- gport:kept found:AG-4 -->
+- AG-4 (registration): `crates/gdaemon/src/front_door/registry.rs` gains one FAMILIES line and its `use` for `gobby_agents::CHECKOUTS` (crates/gagents/src/family.rs). Proxy default, no prefixes, no claim rows, no browser scope, no other frozen file changes.
 <!-- gport:end found:AG-4 -->
 
 ### AG-3

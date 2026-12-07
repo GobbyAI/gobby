@@ -84,6 +84,10 @@
     "rules": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "checkouts": {
+      "parity": "proxy",
+      "origin": "python"
     }
   }
 }
