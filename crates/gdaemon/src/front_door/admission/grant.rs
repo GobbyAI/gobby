@@ -211,7 +211,12 @@ impl GrantTable {
                 }
             }
             for &claimant in families.iter().chain(surfaces) {
-                if claims_path(claimant, &requirement.method, requirement.path) {
+                // A row's path always has its declaring family's route table entry, and
+                // dispatch never lets a claim that yields to the route table answer such a
+                // path, so only a claim that does not yield can shadow the row.
+                if !claimant.claims_yield_to_route_table()
+                    && claims_path(claimant, &requirement.method, requirement.path)
+                {
                     return Err(GrantTableError::SurfaceOverlap {
                         family: name,
                         row,

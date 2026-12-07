@@ -7480,6 +7480,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
   - `src/gobby/cli/daemon_start.py`: the direct runner passes `GOBBY_PACKAGE_WEB_DIR`, the packaged web UI path, to gdaemon (a999b8a4b3).
   - `src/gobby/cli/installers/service_common.py`: rendered service units carry `GOBBY_PACKAGE_WEB_DIR` (a999b8a4b3), and that key stays out of the launch keys whose absence marks a unit stale (29d99ab8f6).
   - `src/gobby/config/bootstrap.py`: a loopback `bind_host` is stored as the loopback literal it was classified as, so a resolver cannot answer its raw spelling with another address (d2337f31d8).
+  - `crates/gdaemon/src/front_door/admission/grant.rs` (A1-RUNTIME's file, fix concurred by its owner): registering the ui family, whose catch-all claim yields to the route table, made `GrantTable::build` refuse every code-index grant row as a surface overlap, so the production table bound nothing and grant routes answered 401 `missing_grant`. The overlap check now skips claims that yield to the route table; a claim that does not yield still refuses. Red: `front_door::code_index_grant_*` failed on 4db1326e9b81 and the new `admission_grant::grant_table_build_ignores_only_claims_that_yield_to_the_route_table` (4333fe38673e) was verified from source only, without a separate red run.
 <!-- gport:end found:AUTH -->
 
 ### CP-WAVE1-REVIEW
