@@ -256,28 +256,38 @@ struct Generation {
 
 impl Generation {
     /// Aborts the admission and op groups and tells the native groups to stop; returns the
-    /// native groups for the caller to join.
-    fn retire(mut self) -> NativeTasks {
+    /// native groups, with their group indices, for the caller to join.
+    fn retire(mut self) -> (NativeTasks, BTreeSet<usize>) {
         self.admission.abort();
         self.groups.abort_all();
         self.native_stop.send_replace(true);
-        self.natives
+        (self.natives, self.native_started)
     }
 }
 
-/// Counts one outgoing generation's native join until it ends or is dropped.
-struct Retirement(watch::Sender<usize>);
+/// Marks an outgoing generation's native groups unsettled until their join ends or is dropped.
+struct Retirement {
+    unsettled: watch::Sender<BTreeSet<usize>>,
+    groups: BTreeSet<usize>,
+}
 
 impl Retirement {
-    fn begin(pending: &watch::Sender<usize>) -> Self {
-        pending.send_modify(|count| *count += 1);
-        Self(pending.clone())
+    fn begin(unsettled: &watch::Sender<BTreeSet<usize>>, groups: BTreeSet<usize>) -> Self {
+        unsettled.send_modify(|pending| pending.extend(groups.iter().copied()));
+        Self {
+            unsettled: unsettled.clone(),
+            groups,
+        }
     }
 }
 
 impl Drop for Retirement {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        self.unsettled.send_modify(|pending| {
+            for index in &self.groups {
+                pending.remove(index);
+            }
+        });
     }
 }
 
@@ -292,8 +302,11 @@ struct Lease {
     admitted: mpsc::UnboundedSender<Admitted>,
     /// Joins of outgoing generations' native groups, each bounded by `NATIVE_STOP_BOUND`.
     retiring: JoinSet<()>,
-    /// How many of those joins are still running; a new generation admits nothing until zero.
-    retirements: watch::Sender<usize>,
+    /// The native groups whose outgoing generation's join has not ended. A new generation
+    /// admits nothing until the set is empty or `settle_by` passes, then withholds the rest.
+    unsettled: watch::Sender<BTreeSet<usize>>,
+    /// The latest retirement's stop deadline.
+    settle_by: Instant,
 }
 
 enum Admitted {
@@ -330,7 +343,8 @@ async fn command_loop(
         current: None,
         admitted,
         retiring: JoinSet::new(),
-        retirements: watch::channel(0).0,
+        unsettled: watch::channel(BTreeSet::new()).0,
+        settle_by: Instant::now(),
     };
     lease.start_natives(&BTreeSet::new());
     let (end, deadline) = loop {
@@ -391,8 +405,9 @@ impl Lease {
         }
     }
 
-    /// Starts the current generation's native groups whose slots succeeded and whose owner
-    /// holds its ready receipt for the generation. Their results are fenced to it.
+    /// Starts the current generation's native groups whose slots succeeded, whose previous
+    /// owner settled and whose owner holds its ready receipt for the generation. Their results
+    /// are fenced to it.
     fn start_generation_natives(&mut self, succeeded: &BTreeSet<RecoverySlot>) {
         let Some(generation) = self.current.as_ref().map(|current| current.id) else {
             return;
@@ -409,6 +424,12 @@ impl Lease {
             let Some(plan) = self.native_plan(index, &spec, succeeded, Some(generation)) else {
                 continue;
             };
+            if self.unsettled.borrow().contains(&index) {
+                self.registry.update(index, Some(generation), |status| {
+                    status.withheld = Some("withheld:previous_owner_unsettled".to_owned());
+                });
+                continue;
+            }
             if let Some(ready) = self.registry.ready(&spec.group)
                 && !ready(generation)
             {
@@ -482,11 +503,14 @@ impl Lease {
     /// Tells `generation`'s native groups to stop and joins them in the background within
     /// `NATIVE_STOP_BOUND`, cancelling any still running then, or at once when the lease
     /// stops; either way the join waits for each cancelled future's drop, which the lease's
-    /// stop bounds. The next generation admits nothing until every such join has ended.
+    /// stop bounds. Its groups stay unsettled until the join ends: the next generation admits
+    /// nothing until they settle or the stop deadline passes, and withholds those still
+    /// unsettled then.
     fn retire(&mut self, generation: Generation) {
         while self.retiring.try_join_next().is_some() {}
-        let mut natives = generation.retire();
-        let pending = Retirement::begin(&self.retirements);
+        let (mut natives, groups) = generation.retire();
+        self.settle_by = Instant::now() + NATIVE_STOP_BOUND;
+        let pending = Retirement::begin(&self.unsettled, groups);
         let mut lease_stop = self.native_stop.subscribe();
         self.retiring.spawn(async move {
             let _pending = pending;
@@ -528,15 +552,17 @@ impl Lease {
         let admitted = self.admitted.clone();
         let admission_port = Arc::clone(&port);
         let mut mode = self.mode.subscribe();
-        let mut retirements = self.retirements.subscribe();
+        let mut unsettled = self.unsettled.subscribe();
+        let settle_by = self.settle_by;
         let admission = tokio::spawn(async move {
             // Ends at its next poll once the lease is fenced, before any further frame.
             let admission = tokio::select! {
                 biased;
                 _ = stopping(&mut mode) => None,
                 admission = async {
-                    // The outgoing generation's native groups end before this one admits.
-                    retirements.wait_for(|pending| *pending == 0).await.ok()?;
+                    // Outgoing native groups settle, or the stop deadline passes, before this
+                    // generation admits; a group still unsettled then stays withheld.
+                    let _ = timeout_at(settle_by, unsettled.wait_for(BTreeSet::is_empty)).await;
                     if let Some((admission, round)) = gate {
                         admission.wait_open(round).await.ok()?;
                     }
