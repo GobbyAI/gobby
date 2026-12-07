@@ -1,5 +1,6 @@
 //! Git writes and the positional checkout probe (`_normalization_git.py:198-307,427-651`).
 
+use super::apply::ApplyRewriteScope;
 use super::{git_add_positional_args_after, git_command_parts, git_option_flags, git_restore_positional_args_after, set};
 use crate::normalize::operands::shell_positional_args_after;
 use crate::normalize::paths::rebase_shell_paths;
@@ -160,11 +161,13 @@ fn proven_root<B: NodeCheckoutBackend>(
     }
 }
 
-/// Classify Git writes; explicit selectors that lack proof fail closed.
+/// Classify Git writes; explicit selectors that lack proof fail closed. `apply_scope`
+/// is the Bash tool layer's patch-read grant for a literal `git apply`.
 pub(crate) fn classify_git_mutation<B: NodeCheckoutBackend>(
     parts: &[String],
     cwd: Option<&str>,
     base_cwd: Option<&Path>,
+    apply_scope: ApplyRewriteScope,
     reads: &mut CheckoutReads<'_, B>,
 ) -> Result<Option<ShellSegmentMetadata>, CheckoutReadError> {
     let (parts, git_cwd, unknown) = git_command_parts(parts, cwd, base_cwd);
@@ -222,12 +225,11 @@ pub(crate) fn classify_git_mutation<B: NodeCheckoutBackend>(
         return Ok(Some(metadata(SegmentKind::Execute, Vec::new(), true)));
     }
     if operation == "apply" {
-        // The patch-read grant comes from the Bash tool layer together with the rewrite
-        // that consumes the checked text, so segment classification alone never reads it.
-        let scope = super::apply::ApplyRewriteScope::Denied;
+        // Only the Bash tool layer grants the patch read, together with the rewrite that
+        // consumes the checked text; every other caller passes Denied.
         // The root serves only the patch proof, so a denied scope or a node origin
         // makes no root lookup and no backend I/O.
-        let root = if scope == super::apply::ApplyRewriteScope::Granted && !reads.node_origin() {
+        let root = if apply_scope == ApplyRewriteScope::Granted && !reads.node_origin() {
             proven_root(git_cwd, unknown, reads)?
         } else {
             None
@@ -237,7 +239,7 @@ pub(crate) fn classify_git_mutation<B: NodeCheckoutBackend>(
             unknown,
             git_cwd,
             root.as_deref(),
-            scope,
+            apply_scope,
             reads,
         )));
     }

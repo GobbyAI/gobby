@@ -8,6 +8,7 @@ pub(crate) mod uv;
 pub(crate) use bindings::*;
 pub(crate) use files::classify_file_command;
 
+use super::git::apply::ApplyRewriteScope;
 use super::git::{
     classify_git_mutation, classify_search_segment, git_command_is_read_only, git_mutation_cwd,
 };
@@ -73,6 +74,9 @@ pub(crate) struct CommandInputs<'a, 'r, B: NodeCheckoutBackend> {
     pub(crate) interpreters: &'a mut dyn InterpreterSource,
     /// Literal values of the command's leading bare assignments.
     pub(crate) bindings: &'a BTreeMap<String, String>,
+    /// The `git apply` patch-read grant (`apply_rewrite_scope`): Granted only by the Bash
+    /// tool layer for one literal `git apply` whose provider runs the rewritten input.
+    pub(crate) apply_scope: ApplyRewriteScope,
 }
 
 /// `code_navigation.shell_command_name`.
@@ -465,7 +469,8 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
         return Ok(classify_for_loop_header(parts, cwd));
     }
     if cmd == "git" {
-        let mut metadata = match classify_git_mutation(parts, cwd, base_cwd, inputs.reads)? {
+        let scope = inputs.apply_scope;
+        let mut metadata = match classify_git_mutation(parts, cwd, base_cwd, scope, inputs.reads)? {
             Some(metadata) => metadata,
             None => {
                 classify_search_segment(&cmd, parts, cwd, base_cwd, shell_stdin, inputs.navigation)

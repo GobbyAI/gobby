@@ -382,6 +382,7 @@ fn with_inputs<T>(
         navigation: &mut navigation,
         interpreters: &mut interpreters,
         bindings: &bindings,
+        apply_scope: crate::normalize::git::apply::ApplyRewriteScope::Denied,
     };
     body(&mut inputs).map_err(read_error)
 }
