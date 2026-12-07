@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/gai", "crates/gassets", "crates/gchat", "crates/gcode", "crates/gcore", "crates/gclient", "crates/gcron", "crates/gdaemon", "crates/ghook", "crates/gingress", "crates/gprojects", "crates/gruntime", "crates/gterminal", "crates/gterminals", "crates/gmcp", "crates/gport", "crates/gtest-support", "crates/gtpl", "crates/gworkflows"]
+members = ["crates/gai", "crates/gassets", "crates/gchat", "crates/gcode", "crates/gcore", "crates/gclient", "crates/gcron", "crates/gdaemon", "crates/ghook", "crates/gingress", "crates/gprojects", "crates/gruntime", "crates/gsource", "crates/gterminal", "crates/gterminals", "crates/gmcp", "crates/gport", "crates/gtest-support", "crates/gtpl", "crates/gworkflows"]
 resolver = "3"
 
 # Inherited by daemon family crates (crates/AGENTS.md, "Daemon family crates").

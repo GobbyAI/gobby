@@ -38,6 +38,7 @@ postgres = "0.19"
 gobby-ai = { path = "../gai" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
+gobby-source = { path = "../gsource" }
 gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"
