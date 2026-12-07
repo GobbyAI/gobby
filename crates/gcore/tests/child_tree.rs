@@ -15,6 +15,9 @@ mod one_shot;
 #[cfg(unix)]
 #[path = "child_tree/owned.rs"]
 mod owned;
+#[cfg(windows)]
+#[path = "child_tree/windows_teardown.rs"]
+mod windows_teardown;
 
 use adapter::{
     BASE_ENV_ALLOW, EnvPolicy, KeyCase, LookupMode, ProviderEnvironment, compose_env,

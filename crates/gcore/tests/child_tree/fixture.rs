@@ -24,6 +24,11 @@
 //!   and the SIGXFSZ disposition it started with in `sigxfsz` (`default`, `ignored`, `handled`).
 //! - `--argv-cwd <dir> <args>...`: reports its working directory in `cwd` and the arguments
 //!   after `<dir>`, raw and NUL-terminated, in `argv`.
+//! - `--beat-tree <dir>`: reports `leader.pid`, starts a grandchild (`--sleep`) and reports
+//!   `grandchild.pid`, reports `ready`, then every 20 ms appends a beat to `beat.log`, keeping
+//!   the default response to every signal.
+//! - `--ctrl-log <dir>` (Windows): `--beat-tree` that also handles console control events: each
+//!   `CTRL_BREAK_EVENT` is ignored and its first arrival appends to `break.log`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +66,9 @@ fn main() -> ExitCode {
         }
         (Some("--stdin-and-sigxfsz"), Some(dir), None) => stdin_and_sigxfsz(Path::new(dir)),
         (Some("--argv-cwd"), Some(dir), _) => argv_cwd(Path::new(dir)),
+        (Some("--beat-tree"), Some(dir), None) => beat_tree(Path::new(dir)),
+        #[cfg(windows)]
+        (Some("--ctrl-log"), Some(dir), None) => ctrl_log(Path::new(dir)),
         _ => ExitCode::from(2),
     }
 }
@@ -220,6 +228,57 @@ fn term_log(dir: &Path, exit_on_term: bool) -> ExitCode {
             }
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn beat_tree(dir: &Path) -> ExitCode {
+    report(dir, "leader.pid", &std::process::id().to_string());
+    if !hold_streams(dir) {
+        return ExitCode::FAILURE;
+    }
+    report(dir, "ready", "");
+    loop {
+        beat(dir);
+    }
+}
+
+/// One beat: appends to `beat.log`, then waits 20 ms.
+fn beat(dir: &Path) {
+    append(&dir.join("beat.log"), &now_ms().to_string());
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+#[cfg(windows)]
+static BROKEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe extern "system" fn on_ctrl(event: u32) -> windows_sys::core::BOOL {
+    if event == windows_sys::Win32::System::Console::CTRL_BREAK_EVENT {
+        BROKEN.store(true, Ordering::SeqCst);
+        return 1;
+    }
+    0
+}
+
+#[cfg(windows)]
+fn ctrl_log(dir: &Path) -> ExitCode {
+    // SAFETY: the handler only stores to an atomic and stays valid for the process's lifetime.
+    if unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1) } == 0
+    {
+        return ExitCode::FAILURE;
+    }
+    report(dir, "leader.pid", &std::process::id().to_string());
+    if !hold_streams(dir) {
+        return ExitCode::FAILURE;
+    }
+    report(dir, "ready", "");
+    let mut logged = false;
+    loop {
+        if !logged && BROKEN.load(Ordering::SeqCst) {
+            logged = true;
+            append(&dir.join("break.log"), &now_ms().to_string());
+        }
+        beat(dir);
     }
 }
 

@@ -12,6 +12,7 @@ mod cleanup;
 pub(crate) mod env;
 mod owned;
 mod run;
+mod teardown;
 mod watchdog;
 
 #[cfg(unix)]

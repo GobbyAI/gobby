@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::adapter::owned::{
-    ChildError, ChildSpec, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog,
+    ChildError, ChildSpec, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog, detach, survive,
 };
 use super::fixture;
 use super::one_shot::{
@@ -28,6 +28,10 @@ const OWNER_POLL: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_secs(3);
 /// One fixture beat (20 ms) plus scheduling slack.
 const BEAT_SLACK_MS: u128 = 100;
+/// Long enough for any reaper of a lost owner's tree to have acted: owner poll, ladder, slack.
+const SURVIVE_WINDOW: Duration = Duration::from_secs(4);
+/// A live host beats at least once in this window, however stretched the host's timers are.
+const BEAT_WINDOW: Duration = Duration::from_secs(1);
 
 fn reap_tree() -> OwnerLoss {
     OwnerLoss::ReapTree {
@@ -52,6 +56,38 @@ fn quiet_tree(dir: &Path) -> ChildSpec<'static> {
     )
     .stdout(StdioSpec::Null)
     .stderr(StdioSpec::Null)
+}
+
+/// `--beat-tree <dir>`: a beating leader and a sleeping grandchild, both reported.
+fn beat_tree(dir: &Path) -> ChildSpec<'static> {
+    provider(dir, ["--beat-tree".into(), dir.as_os_str().to_owned()])
+}
+
+/// Whether the host logs at least one new beat across `BEAT_WINDOW`.
+async fn still_beating(reports: &Reports) -> bool {
+    let before = reports.stamps("beat.log").len();
+    tokio::time::sleep(BEAT_WINDOW).await;
+    reports.stamps("beat.log").len() > before
+}
+
+/// What a survive test leaves running by design. Dropping it kills each pid that is still a live
+/// fixture, with the leader's own group, so a failed assert leaves nothing behind.
+struct Survivors(Vec<i32>);
+
+impl Drop for Survivors {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            let fixture = ps_field(pid, "comm").is_some_and(|name| name.contains("child_tree_fix"));
+            if alive(pid) && fixture {
+                // SAFETY: plain signals to a live fixture this test started; a pid that leads no
+                // group makes `killpg` fail harmlessly.
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
 }
 
 /// This process's children, without reaping any: `None` when it has none left, live or
@@ -194,6 +230,12 @@ async fn owner_process() {
         tokio::time::sleep(OWNER_POLL + GONE_LIMIT).await;
         report_children(&dir);
         return;
+    }
+    if mode == "survive" {
+        let _child = OwnedChild::spawn(beat_tree(&dir), survive())
+            .await
+            .unwrap_or_else(|error| panic!("survive launch failed: {error}"));
+        std::future::pending::<()>().await;
     }
     if mode == "missing" {
         let missing = OwnedChild::spawn(
@@ -593,5 +635,106 @@ async fn watched_child_owns_its_group() {
     assert!(
         reports.read("int.log").is_none(),
         "the owner's terminal interrupt reached the provider"
+    );
+}
+
+#[tokio::test]
+async fn survive_leaves_host_alive_after_owner_death() {
+    let reports = Reports::new();
+    let mut owner = Owner::start("survive", &reports);
+    reports.ready().await;
+    let leader = reports.pid("leader.pid");
+    let grandchild = reports.pid("grandchild.pid");
+    let _survivors = Survivors(vec![leader, grandchild]);
+    owner.kill();
+    tokio::time::sleep(SURVIVE_WINDOW).await;
+    assert!(alive(leader), "the leader died after owner loss");
+    assert!(alive(grandchild), "the grandchild died after owner loss");
+    // SAFETY: `getsid` only reads the session of a live process.
+    let session = unsafe { libc::getsid(leader) };
+    assert_eq!(
+        session, leader,
+        "the surviving leader does not lead a session of its own"
+    );
+    assert!(
+        still_beating(&reports).await,
+        "the surviving host stopped beating after owner loss"
+    );
+}
+
+#[tokio::test]
+async fn explicit_survive_transfer_leaves_host_alive_after_handle_drop() {
+    // Control: an armed handle that is dropped still reaps its tree.
+    let reports = Reports::new();
+    let child = OwnedChild::spawn(beat_tree(reports.path()), survive())
+        .await
+        .unwrap_or_else(|error| panic!("survive launch failed: {error}"));
+    reports.ready().await;
+    let leader = reports.pid("leader.pid");
+    let grandchild = reports.pid("grandchild.pid");
+    let _survivors = Survivors(vec![leader, grandchild]);
+    drop(child);
+    assert!(
+        within(SURVIVE_WINDOW, || !alive(leader) && !alive(grandchild)),
+        "dropping an armed survive handle left its tree running"
+    );
+    assert!(
+        within(GONE_LIMIT, || children_left().is_none()),
+        "dropping an armed survive handle left a child unreaped"
+    );
+
+    // Transfer: once detached, the tree outlives the handle and keeps serving.
+    let reports = Reports::new();
+    let child = OwnedChild::spawn(beat_tree(reports.path()), survive())
+        .await
+        .unwrap_or_else(|error| panic!("survive launch failed: {error}"));
+    reports.ready().await;
+    let leader = reports.pid("leader.pid");
+    let grandchild = reports.pid("grandchild.pid");
+    let _survivors = Survivors(vec![leader, grandchild]);
+    detach(child).expect("detach a survive child");
+    tokio::time::sleep(SURVIVE_WINDOW).await;
+    assert!(alive(leader), "detach reaped the host");
+    assert!(alive(grandchild), "detach reaped the host's grandchild");
+    assert!(
+        still_beating(&reports).await,
+        "the detached host stopped beating"
+    );
+
+    // The detached direct child is still reaped when it exits while this owner lives.
+    // SAFETY: a plain signal to the live fixture leader this test started.
+    unsafe {
+        libc::kill(leader, libc::SIGKILL);
+    }
+    assert!(
+        within(GONE_LIMIT, || children_left().is_none()),
+        "the detached host exited and was left unreaped"
+    );
+}
+
+#[tokio::test]
+async fn survive_explicit_stop_before_transfer_reaps() {
+    let reports = Reports::new();
+    let ladder = StopLadder::graceful(TERM_GRACE, REAP_BUDGET);
+    let mut child = OwnedChild::spawn(beat_tree(reports.path()).stop(ladder), survive())
+        .await
+        .unwrap_or_else(|error| panic!("survive launch failed: {error}"));
+    reports.ready().await;
+    let leader = reports.pid("leader.pid");
+    let grandchild = reports.pid("grandchild.pid");
+    let _survivors = Survivors(vec![leader, grandchild]);
+    child
+        .stop(ladder)
+        .await
+        .expect("an armed survive child stops cleanly");
+    assert!(
+        within(GONE_LIMIT, || !alive(leader) && !alive(grandchild)),
+        "an explicit stop before transfer left the tree running"
+    );
+    let status = child.wait().await.expect("the stopped provider's status");
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "a graceful stop before transfer did not end the provider with TERM"
     );
 }

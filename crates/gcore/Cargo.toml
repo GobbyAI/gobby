@@ -111,6 +111,15 @@ tempfile = "3"
 serial_test = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 gobby-test-support = { path = "../gtest-support" }
+
+# The child-tree fixture's console control handler and the Windows teardown tests' process probes.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
