@@ -886,6 +886,29 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
         ("call_tool", json!({"arguments": [1]}), "arguments"),
         (
             "call_tool",
+            json!({
+                "server_name": "fixture-server", "tool_name": "fixture_tool",
+                "arguments": {}, "args": {"attempt": true},
+            }),
+            "arguments",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "{"}),
+            "arguments",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "[1]"}),
+            "arguments",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": [1]}),
+            "args",
+        ),
+        (
+            "call_tool",
             json!({"server_name": "a", "tool_name": "b", "preflight_enabled": null}),
             "preflight_enabled",
         ),
