@@ -17,6 +17,7 @@ dormant_modules!(
     archives,
     commands,
     compound,
+    cwd,
     env,
     execution,
     interpreter_segments,
@@ -32,6 +33,8 @@ dormant_modules!(
     sed,
     segments,
 );
+#[cfg(feature = "test-support")]
+pub use cwd::directory_segments as cwd_directory_segments;
 #[cfg(feature = "test-support")]
 pub mod interpreter_probes;
 pub(crate) mod pyre;
