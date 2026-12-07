@@ -101,6 +101,22 @@ async fn echo(
     dispatcher.call(CARRIER, "echo", Map::new(), carrier).await
 }
 
+/// Yields until the invocation behind `carrier` has dropped its receipt, which its task does
+/// as it ends.
+async fn released(carrier: &DispatchAuthority) {
+    for _ in 0..10_000 {
+        if carrier
+            .receipt::<crate::mcp::in_process::Lease>()
+            .and_then(|lease| lease.0.upgrade())
+            .is_none()
+        {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the invocation never released its receipt");
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct WaitArgs {
     #[serde(default)]
@@ -367,9 +383,7 @@ async fn a_timed_out_handler_keeps_its_receipt_until_its_task_ends() {
         "the timed-out handler still runs, so its carrier still authorizes"
     );
     gateway.probe.release.notify_one();
-    // The paused clock advances only once every task is idle, so the handler's task has
-    // ended when this sleep returns.
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    released(&carrier).await;
     assert_eq!(
         gateway.probe.nested(),
         [Ok(json!({"echo": true}))],
@@ -409,5 +423,34 @@ async fn the_shared_dispatcher_reads_the_bags_filled_slot() {
     assert!(
         shared_dispatch(&context(Extensions::new())).is_none(),
         "a composition with no slot has no dispatcher"
+    );
+}
+
+#[tokio::test]
+async fn an_ended_invocation_refuses_new_calls_while_an_earlier_one_is_in_flight() {
+    let gateway = Gateway::new().await;
+    let bound = bind_daemon_owned(daemon_owned_scope()).expect("a daemon-owned receipt");
+    let carrier = bound.authority().clone();
+    let parked = tokio::spawn({
+        let (slot, carrier) = (gateway.probe.slot.clone(), carrier.clone());
+        async move { slot.call(CARRIER, wait_tool(), Map::new(), &carrier).await }
+    });
+    gateway.probe.started.notified().await;
+    drop(bound);
+    assert_eq!(
+        echo(&gateway.probe.slot, &carrier).await,
+        Err(InProcessDispatchError::Unauthorized),
+        "the invocation's end refuses a new call, though the parked call is still in flight"
+    );
+    gateway.probe.release.notify_one();
+    assert_eq!(
+        parked.await.expect("the parked call joins"),
+        Ok(json!({"released": null})),
+        "the call admitted before the end finishes"
+    );
+    assert_eq!(
+        gateway.probe.nested(),
+        [Err(InProcessDispatchError::Unauthorized)],
+        "the parked handler's own nested call after the end is refused"
     );
 }

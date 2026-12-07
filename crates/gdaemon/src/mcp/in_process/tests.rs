@@ -1279,5 +1279,66 @@ async fn proxy_size_bounds_answer_their_own_errors() {
     );
 }
 
+#[tokio::test]
+async fn a_dispatched_reply_must_name_the_call_as_it_ran() {
+    let caller = api_key();
+    let named = json!({"compat": 1, "dispatched": true, "outcome_class": "executed",
+                       "result_type": "dict", "result": {"ran": true}, "server_name": REMOTE,
+                       "tool_name": "remote", "arguments": {}, "effective_session_id": SESSION,
+                       "project_id": PROJECT});
+    let edited = |edit: &dyn Fn(&mut Map<String, Value>)| {
+        let mut body = named.as_object().cloned().unwrap_or_default();
+        edit(&mut body);
+        let text: &'static str = Value::Object(body).to_string().leak();
+        text
+    };
+    let cases = [
+        (edited(&|_| {}), Ok(json!({"ran": true})), "names the call"),
+        (
+            edited(&|body| drop(body.remove("server_name"))),
+            Err(InProcessDispatchError::Decode),
+            "no server",
+        ),
+        (
+            edited(&|body| drop(body.remove("tool_name"))),
+            Err(InProcessDispatchError::Decode),
+            "no tool",
+        ),
+        (
+            edited(&|body| drop(body.insert("arguments".to_owned(), json!([])))),
+            Err(InProcessDispatchError::Decode),
+            "arguments not an object",
+        ),
+        (
+            edited(&|body| {
+                for key in ["server_name", "tool_name", "arguments"] {
+                    body.remove(key);
+                }
+                body.insert("dispatched".to_owned(), json!(false));
+            }),
+            Ok(json!({"ran": true})),
+            "an undispatched reply names nothing",
+        ),
+        (
+            edited(&|body| drop(body.insert("dispatched".to_owned(), json!("yes")))),
+            Err(InProcessDispatchError::Decode),
+            "dispatched not a boolean",
+        ),
+    ];
+    for (reply, expected, case) in cases {
+        let (address, inbox) = worker(Some(reply)).await;
+        let fixture = Fixture::over(address, inbox).await;
+        let bound = bound_for(&fixture, &caller).await;
+        assert_eq!(
+            fixture
+                .call(REMOTE, "remote", json!({}), bound.authority())
+                .await,
+            expected,
+            "{case}"
+        );
+        assert_eq!(received(&fixture.inbox).len(), 1, "{case}: one request");
+    }
+}
+
 #[path = "route_tests.rs"]
 mod route;

@@ -9,6 +9,7 @@
 //! undecided compatibility call. Neither leg runs the rule pass, the after callback or
 //! offload, and neither retries.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use axum::http::Request;
@@ -39,6 +40,9 @@ struct Receipt {
     project_id: Option<String>,
     dispatch_project_id: Option<String>,
     outbound: Outbound,
+    /// Set when the invocation ends. A call admitted after that is refused, whoever still
+    /// holds the receipt for an earlier call in flight.
+    ended: AtomicBool,
 }
 
 /// How a Proxy call proves the receipt's caller to the compatibility endpoint.
@@ -53,8 +57,14 @@ struct Lease(Weak<Receipt>);
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
 /// carrier it lent out, and every clone of that carrier, stops authorizing.
 pub(crate) struct BoundDispatch {
-    _receipt: Arc<Receipt>,
+    receipt: Arc<Receipt>,
     authority: DispatchAuthority,
+}
+
+impl Drop for BoundDispatch {
+    fn drop(&mut self) {
+        self.receipt.ended.store(true, Ordering::Release);
+    }
 }
 
 impl BoundDispatch {
@@ -67,12 +77,10 @@ impl BoundDispatch {
             project_id: scope.project_id().map(str::to_owned),
             dispatch_project_id: scope.dispatch_project_id().map(str::to_owned),
             outbound,
+            ended: AtomicBool::new(false),
         });
         let authority = DispatchAuthority::new(Lease(Arc::downgrade(&receipt)));
-        Self {
-            _receipt: receipt,
-            authority,
-        }
+        Self { receipt, authority }
     }
 
     /// The carrier a nested call presents.
@@ -231,6 +239,7 @@ async fn dispatch(
     let Some(receipt) = authority
         .receipt::<Lease>()
         .and_then(|lease| lease.0.upgrade())
+        .filter(|receipt| !receipt.ended.load(Ordering::Acquire))
     else {
         return Err(InProcessDispatchError::Unauthorized);
     };
@@ -295,7 +304,8 @@ async fn proxy(
 }
 
 /// The tool result inside the compatibility endpoint's reply envelope, read as the gateway's
-/// Proxy leg reads it: a bound refusal answers as a tool failure.
+/// Proxy leg reads an undecided call's reply: a bound refusal answers as a tool failure, and a
+/// dispatched reply must name the call as it ran.
 fn tool_result(reply: Value) -> Result<Value, InProcessDispatchError> {
     let Value::Object(mut body) = reply else {
         return Err(InProcessDispatchError::Decode);
@@ -303,12 +313,18 @@ fn tool_result(reply: Value) -> Result<Value, InProcessDispatchError> {
     if let Some(refusal) = body.get("refusal").and_then(Value::as_str) {
         return Ok(call_tool::failure(refusal));
     }
-    if !body.get("dispatched").is_some_and(Value::is_boolean) {
+    let Some(dispatched) = body.get("dispatched").and_then(Value::as_bool) else {
         return Err(InProcessDispatchError::Decode);
-    }
+    };
     let result_type = body.get("result_type").and_then(Value::as_str);
     if result_type == Some("too_large") {
         return Err(InProcessDispatchError::TooLarge);
+    }
+    let names_the_call = body.get("server_name").is_some_and(Value::is_string)
+        && body.get("tool_name").is_some_and(Value::is_string)
+        && body.get("arguments").is_some_and(Value::is_object);
+    if dispatched && !names_the_call {
+        return Err(InProcessDispatchError::Decode);
     }
     let call_tool_result = result_type == Some("call_tool_result");
     let mut result = body

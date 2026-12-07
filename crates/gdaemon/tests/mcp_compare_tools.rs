@@ -67,12 +67,14 @@ const PROXIED: &str = "proxied_sample";
 /// A read-only tool whose answer is the principal it runs under.
 const PRINCIPAL: &str = "principal_sample";
 
+/// The recorded events, whether the native leg hangs, and a signal raised on each push.
 #[derive(Default)]
-struct Trace(Mutex<Vec<(&'static str, Value)>>, bool);
+struct Trace(Mutex<Vec<(&'static str, Value)>>, bool, tokio::sync::Notify);
 
 impl Trace {
     fn push(&self, name: &'static str, value: Value) {
         self.0.lock().unwrap().push((name, value));
+        self.2.notify_one();
     }
 
     fn take(&self) -> Vec<(&'static str, Value)> {
@@ -418,7 +420,7 @@ impl Fixture {
     }
 
     async fn built(hangs: bool, principal: bool, tool_result: Option<Value>) -> Self {
-        let trace = Arc::new(Trace(Mutex::default(), hangs));
+        let trace = Arc::new(Trace(Mutex::default(), hangs, tokio::sync::Notify::new()));
         let callers = Arc::new(Mutex::new(Vec::new()));
         let registry = ToolRegistry::new(vec![Box::new(Family {
             trace: Arc::clone(&trace),
@@ -427,9 +429,9 @@ impl Fixture {
         })])
         .unwrap();
         let read_schema = registry.tool(SERVER, READ).unwrap().input_schema().clone();
-        let schemas = Arc::new(Trace(Mutex::default(), false));
+        let schemas = Arc::new(Trace::default());
         let (python_schemas, endpoint_schemas) = (Arc::clone(&schemas), Arc::clone(&schemas));
-        let leases = Arc::new(Trace(Mutex::default(), false));
+        let leases = Arc::new(Trace::default());
         let python_leases = Arc::clone(&leases);
         let python_list = Arc::new(Mutex::new((200, listed())));
         let server_list = Arc::clone(&python_list);
@@ -803,7 +805,7 @@ async fn a_compare_read_outlives_its_dropped_connection() {
             .iter()
             .all(|step| events.iter().any(|(event, _)| event == step))
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            fixture.trace.2.notified().await;
             events.extend(fixture.trace.take());
         }
     })
