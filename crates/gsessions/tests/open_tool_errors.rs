@@ -438,6 +438,46 @@ fn open_tool_errors_match_python() -> Result<(), serde_json::Error> {
         "first_at": "2026-01-02T00:00:00-00:00",
         "last_at": "2026-01-02T00:00:00Z",
         "count": 1
+      },
+      {
+        "tool": "read",
+        "target_key": "x",
+        "error": "date 8",
+        "first_at": "2026-01-02T00.5Z",
+        "last_at": "2026-01-02T00:00:00Z",
+        "count": 1
+      },
+      {
+        "tool": "read",
+        "target_key": "x",
+        "error": "date 9",
+        "first_at": "2026-01-02T00:00.5Z",
+        "last_at": "2026-01-02T00:00:00Z",
+        "count": 1
+      },
+      {
+        "tool": "read",
+        "target_key": "x",
+        "error": "date 10",
+        "first_at": "2026-01-02T0000,5Z",
+        "last_at": "2026-01-02T00:00:00Z",
+        "count": 1
+      },
+      {
+        "tool": "read",
+        "target_key": "x",
+        "error": "date 11",
+        "first_at": "2026-01-02T00:00:00+01:00.5",
+        "last_at": "2026-01-02T00:00:00Z",
+        "count": 1
+      },
+      {
+        "tool": "read",
+        "target_key": "x",
+        "error": "date 12",
+        "first_at": "2026-01-02T00:00:00.5Z",
+        "last_at": "2026-01-02T00:00:00Z",
+        "count": 1
       }
     ]
   ]
@@ -452,7 +492,7 @@ fn open_tool_errors_match_python() -> Result<(), serde_json::Error> {
         r#"[{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 2","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:02+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 3","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:03+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 4","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:04+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 5","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:05+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 6","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:06+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 7","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:07+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 8","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:08+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 11","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:09+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 9","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:09+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"record 10","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:10+00:00","count":1}]"#,
         r#"[{"error_id":"error-0a334bdb","tool":"1.5","target_key":"1.5","error":"1.5","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-b0dc5a87","tool":"1e+20","target_key":"1e+20","error":"1e+20","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-96e8c49c","tool":"[1, 'a', None, True]","target_key":"[1, 'a', None, True]","error":"[1, 'a', None, True]","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-7f057d55","tool":"{'k': \"v'q\"}","target_key":"{'k': \"v'q\"}","error":"{'k': \"v'q\"}","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-af73ce11","tool":"é猫","target_key":"é猫","error":"é猫","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-635fdfaf","tool":"['outer', {'nested': 'a\\x01b\\n'}]","target_key":"['outer', {'nested': 'a\\x01b\\n'}]","error":"['outer', {'nested': 'a\\x01b\\n'}]","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1}]"#,
         r#"[{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 0","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 1","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 2","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":5},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 3","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 4","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":12},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 5","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 6","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 7","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":999999},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"count 8","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1}]"#,
-        r#"[{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 2","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 3","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 4","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 6","first_at":"2026-01-01T22:59:30+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 7","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1}]"#,
+        r#"[{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 2","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 3","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 4","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 6","first_at":"2026-01-01T22:59:30+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 7","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 8","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 9","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 10","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 11","first_at":"2026-01-01T22:59:59+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1},{"error_id":"error-c2c58704","tool":"read","target_key":"x","error":"date 12","first_at":"2026-01-02T00:00:00+00:00","last_at":"2026-01-02T00:00:00+00:00","count":1}]"#,
     ];
 
     assert_eq!(cases.len(), expected.len());
