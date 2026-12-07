@@ -209,7 +209,24 @@ impl ToolFamily for RemoteFamily {
                 }
             },
         );
-        ToolServer::new(REMOTE, "Fixture proxied family", vec![remote])
+        let log = Arc::clone(&self.0);
+        let scoped = ToolDefinition::new(
+            "scoped",
+            "Served by the worker; requires session and project",
+            move |ctx: ToolContext, args: ScopedArgs| {
+                let log = Arc::clone(&log);
+                async move {
+                    record(
+                        &log,
+                        "remote-native",
+                        &ctx,
+                        json!({"session_id": args.session_id}),
+                    );
+                    Ok::<Value, ToolError>(Value::Null)
+                }
+            },
+        );
+        ToolServer::new(REMOTE, "Fixture proxied family", vec![remote, scoped])
     }
 }
 
@@ -400,6 +417,7 @@ impl Fixture {
             (ToolKey::new(INNER, "record"), Backend::Native),
             (ToolKey::new(INNER, "scoped"), Backend::Native),
             (ToolKey::new(REMOTE, "remote"), Backend::Proxy),
+            (ToolKey::new(REMOTE, "scoped"), Backend::Proxy),
         ];
         let policy = Arc::new(Counting::default());
         let post = Arc::new(Counting::default());
@@ -857,7 +875,69 @@ async fn arguments_do_not_establish_context_or_grant_ownership() {
             }
             other => panic!("{caller:?}: unexpected caller {other:?}"),
         }
+
+        // The Proxy leg: the explicit arguments reach the worker as sent and the canonical
+        // scope is the verified one. The worker injects an omitted required field itself,
+        // so the call may leave it out or send the verified value, never another.
+        let before = received(&fixture.inbox).len();
+        let proxied = fixture
+            .call(
+                REMOTE,
+                "scoped",
+                json!({"session_id": OTHER_SESSION, "user_id": "spoofed-user"}),
+                bound.authority(),
+            )
+            .await;
+        assert_eq!(
+            proxied,
+            Ok(serde_json::from_str::<Value>(REMOTE_REPLY).expect("reply")),
+            "{caller:?}: the Proxy leg answers the worker's result"
+        );
+        let sent = received(&fixture.inbox);
+        assert_eq!(sent.len(), before + 1, "{caller:?}: one worker request");
+        let body = &sent[before].body;
+        assert_eq!(body["cli_internal"], json!(false), "{caller:?}");
+        assert_eq!(
+            body["session_id"],
+            json!(SESSION),
+            "{caller:?}: verified session"
+        );
+        assert_eq!(
+            body["project_id"],
+            json!(PROJECT),
+            "{caller:?}: verified project"
+        );
+        assert_eq!(
+            body["arguments"]["session_id"],
+            json!(OTHER_SESSION),
+            "{caller:?}: the explicit target survives"
+        );
+        assert_eq!(
+            body["arguments"]["user_id"],
+            json!("spoofed-user"),
+            "{caller:?}: an explicit argument survives unread"
+        );
+        assert!(
+            [Value::Null, json!(PROJECT)].contains(&body["arguments"]["project_id"]),
+            "{caller:?}: an omitted project is left out or the verified one, got {}",
+            body["arguments"]["project_id"]
+        );
+        let keys: Vec<&str> = body["arguments"]
+            .as_object()
+            .map(|arguments| arguments.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            keys.iter()
+                .all(|key| ["session_id", "user_id", "project_id"].contains(key)),
+            "{caller:?}: no other argument is added, got {keys:?}"
+        );
     }
+    assert!(
+        seen(&fixture.seen)
+            .iter()
+            .all(|call| call.tool != "remote-native"),
+        "the Proxy leg never runs the native handler"
+    );
     fixture.assert_bypassed("scoped");
 }
 
@@ -930,18 +1010,28 @@ async fn dispatch_matches_all_five_callers_and_refuses_absence() {
     let no_caller = Request::new(()).into_parts().0;
     let renewal = admitted(&Caller::AgentRenewal(session_claims("agent_run", None)));
     let break_glass = admitted(&Caller::BreakGlass);
-    for (case, parts) in [
-        ("no caller", &no_caller),
-        ("renewal", &renewal),
-        ("break-glass", &break_glass),
+    for (case, parts, refusal) in [
+        (
+            "no caller",
+            &no_caller,
+            InProcessDispatchError::Unauthorized,
+        ),
+        ("renewal", &renewal, InProcessDispatchError::Unauthorized),
+        (
+            "break-glass",
+            &break_glass,
+            InProcessDispatchError::NoOutboundForm,
+        ),
     ] {
-        assert!(
-            bind_verified_dispatch(parts, &any_scope).is_err(),
+        assert_eq!(
+            bind_verified_dispatch(parts, &any_scope).err(),
+            Some(refusal),
             "{case}: no receipt"
         );
     }
-    assert!(
-        bind_daemon_owned(any_scope).is_err(),
+    assert_eq!(
+        bind_daemon_owned(any_scope).err(),
+        Some(InProcessDispatchError::Unauthorized),
         "an API key scope is no daemon-owned authority"
     );
     assert_eq!(
@@ -1014,24 +1104,27 @@ async fn confined_browser_gets_no_receipt_on_any_method() {
             "{method} confined mint"
         );
     }
+    assert_eq!(
+        seen(&fixture.seen).len(),
+        before,
+        "no confined mint reaches a handler"
+    );
+    assert!(
+        received(&fixture.inbox).is_empty(),
+        "no confined mint reaches the worker"
+    );
+}
 
-    // The three POST doors refuse a confined cookie before any handler or worker contact.
-    let (door, cookie) = confined_door(closed_address().await);
-    for (path, body) in [
-        (
-            "/mcp".to_owned(),
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": "record", "arguments": {}}}),
-        ),
-        (
-            "/api/mcp/tools/call".to_owned(),
-            json!({"server_name": INNER, "tool_name": "record", "arguments": {}}),
-        ),
-        (format!("/api/mcp/{INNER}/tools/record"), json!({})),
-    ] {
+/// The three POST doors refuse a confined cookie in admission, before any route. This
+/// holds before the dispatcher exists, so it is its own test.
+#[tokio::test]
+async fn confined_cookie_is_refused_at_every_post_door() {
+    let (address, inbox) = worker(Some(REMOTE_REPLY)).await;
+    let (door, cookie) = confined_door(address);
+    let send = async |method: Method, path: &str, body: Value| {
         let request = Request::builder()
-            .method(Method::POST)
-            .uri(path.as_str())
+            .method(method)
+            .uri(path)
             .header("host", "127.0.0.1")
             .header("cookie", cookie.as_str())
             .header("content-type", "application/json")
@@ -1045,16 +1138,36 @@ async fn confined_browser_gets_no_receipt_on_any_method() {
             .await
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
+        (status, text)
+    };
+
+    // Positive control: the same cookie on a route no family claims reaches this door's
+    // worker, so the zero-contact count below can see a contact.
+    let (status, text) = send(Method::GET, "/api/s17-fixture-unclaimed", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "unclaimed GET: {text}");
+    assert_eq!(received(&inbox).len(), 1, "the control reaches the worker");
+
+    for (path, body) in [
+        (
+            "/mcp".to_owned(),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "record", "arguments": {}}}),
+        ),
+        (
+            "/api/mcp/tools/call".to_owned(),
+            json!({"server_name": INNER, "tool_name": "record", "arguments": {}}),
+        ),
+        (format!("/api/mcp/{INNER}/tools/record"), json!({})),
+    ] {
+        let (status, text) = send(Method::POST, &path, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {text}");
         assert!(text.contains("browser_authority_refused"), "{path}: {text}");
     }
+    // This worker is the door's only backend, and the door holds no native tool handler,
+    // so it is the one place a confined request past admission could take effect.
     assert_eq!(
-        seen(&fixture.seen).len(),
-        before,
-        "no confined case reaches a handler"
-    );
-    assert!(
-        received(&fixture.inbox).is_empty(),
+        received(&inbox).len(),
+        1,
         "no confined case reaches the worker"
     );
 }
