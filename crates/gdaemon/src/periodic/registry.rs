@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use gobby_core::family::ConfigEpoch;
 use gobby_core::recovery_step::RecoverySlot;
 use tokio::sync::watch;
 
@@ -147,10 +148,11 @@ impl NativeStop {
 /// One run of a native step.
 pub type NativeFuture = Pin<Box<dyn Future<Output = NativeOutcome> + Send>>;
 
-/// Configuration and UTC time captured once for an attempt.
+/// The configuration epoch and UTC anchor the driver captures once per attempt and hands
+/// to every native step of that attempt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttemptContext {
-    pub epoch: gobby_core::family::ConfigEpoch,
+    pub epoch: ConfigEpoch,
     pub utc_anchor: chrono::DateTime<chrono::Utc>,
 }
 
@@ -158,6 +160,8 @@ pub struct AttemptContext {
 pub trait NativeStep: Send + Sync {
     fn run(&self, stop: NativeStop) -> NativeFuture;
 
+    /// Run one attempt's step with the attempt's shared capture, when the lease captures
+    /// one. A step outside every shared-capture cohort may ignore it.
     fn run_attempt(
         &self,
         stop: NativeStop,
@@ -271,11 +275,20 @@ struct RegistryState {
     statuses: Vec<GroupStatus>,
     /// The attached generation whose op-group results may be recorded.
     generation: Option<u64>,
+    /// Groups whose interval and failure retry resolve from each attempt's captured epoch.
+    cadences: BTreeMap<String, CapturedCadence>,
 }
+
+/// Resolves a group's interval and its declared failure retry from a captured epoch.
+pub type CapturedCadence = fn(&ConfigEpoch) -> (Duration, Option<Duration>);
+
+/// Captures the configuration epoch and UTC anchor that one native attempt shares.
+pub type AttemptCapture = Arc<dyn Fn() -> AttemptContext + Send + Sync>;
 
 /// The lease's group table with its native bindings and statuses.
 pub struct Registry {
     state: Mutex<RegistryState>,
+    capture: Option<AttemptCapture>,
 }
 
 impl Registry {
@@ -289,25 +302,42 @@ impl Registry {
                 refused_bindings: Vec::new(),
                 statuses,
                 generation: None,
+                cadences: BTreeMap::new(),
             }),
+            capture: None,
         }
     }
 
+    /// Captures one epoch and UTC anchor at the start of every native attempt. Test fixtures
+    /// inject it until the lease wires its family context.
     #[cfg(test)]
     pub(crate) fn with_attempt_capture(
-        self,
-        _capture: impl Fn() -> AttemptContext + Send + Sync + 'static,
+        mut self,
+        capture: impl Fn() -> AttemptContext + Send + Sync + 'static,
     ) -> Self {
+        self.capture = Some(Arc::new(capture));
         self
     }
 
     #[cfg(test)]
-    pub(crate) fn with_captured_cadence(
-        self,
-        _group: &str,
-        _resolve: fn(&gobby_core::family::ConfigEpoch) -> (Duration, Option<Duration>),
-    ) -> Self {
+    pub(crate) fn with_captured_cadence(self, group: &str, resolve: CapturedCadence) -> Self {
+        self.set_captured_cadence(group, resolve);
         self
+    }
+
+    /// Times `group` from each attempt's captured epoch instead of its fixed cadence.
+    pub(crate) fn set_captured_cadence(&self, group: &str, resolve: CapturedCadence) {
+        self.state().cadences.insert(group.to_owned(), resolve);
+    }
+
+    /// The epoch and UTC anchor for one attempt, when this lease captures them.
+    pub(crate) fn capture_attempt(&self) -> Option<AttemptContext> {
+        self.capture.as_ref().map(|capture| capture())
+    }
+
+    /// The captured cadence of `group`, if its owner declared one.
+    pub(crate) fn captured_cadence(&self, group: &str) -> Option<CapturedCadence> {
+        self.state().cadences.get(group).copied()
     }
 
     fn state(&self) -> MutexGuard<'_, RegistryState> {

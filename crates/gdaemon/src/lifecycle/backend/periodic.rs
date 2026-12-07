@@ -206,12 +206,17 @@ fn bind_natives(
                     .bind_native(entry.step, step)
                     .map_err(|refused| anyhow::anyhow!("{refused:?}"))
             });
-        if let Err(error) = bound {
-            tracing::warn!(
+        match bound {
+            Ok(()) => {
+                if let Some(resolve) = entry.cadence {
+                    registry.set_captured_cadence(entry.group, resolve);
+                }
+            }
+            Err(error) => tracing::warn!(
                 target: "gobby.lifecycle",
                 "periodic native {} unbound: {error:#}",
                 entry.step
-            );
+            ),
         }
     }
 }

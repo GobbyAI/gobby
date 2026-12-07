@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gobby_core::write_fence::WriteFence;
 
 use crate::periodic::agent_monitor;
-use crate::periodic::registry::{GroupSpec, NativeStep};
+use crate::periodic::registry::{CapturedCadence, GroupSpec, NativeStep};
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 
@@ -38,6 +38,9 @@ pub struct NativeEntry {
     pub spec: Option<fn() -> GroupSpec>,
     /// Builds the step from the lease's context.
     pub construct: Construct,
+    /// Resolves the group's interval and failure retry from each attempt's captured epoch.
+    /// `None` keeps the group's fixed or worker-selected cadence.
+    pub cadence: Option<CapturedCadence>,
 }
 
 impl NativeEntry {
@@ -57,6 +60,7 @@ impl NativeEntry {
             hub_only,
             spec: None,
             construct,
+            cadence: None,
         }
     }
 
@@ -76,6 +80,15 @@ impl NativeEntry {
             hub_only,
             spec: Some(spec),
             construct,
+            cadence: None,
+        }
+    }
+
+    /// Times the group from each attempt's captured epoch through `resolve`.
+    pub const fn cadence(self, resolve: CapturedCadence) -> Self {
+        Self {
+            cadence: Some(resolve),
+            ..self
         }
     }
 }

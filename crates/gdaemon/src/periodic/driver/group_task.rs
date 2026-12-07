@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::periodic::admission::PlanSegment;
-use crate::periodic::registry::{GroupSpec, LastResult, NativeStop, Registry};
+use crate::periodic::registry::{AttemptContext, GroupSpec, LastResult, NativeStop, Registry};
 
 use super::{
     Backoff, Delivered, Mode, NATIVE_STOP_BOUND, PeriodicRequest, PortError, WorkerPort, stopping,
@@ -215,9 +215,15 @@ impl GroupTask {
                 worker,
                 id: format!("{}:{}:{seq}", worker.generation, self.spec.group),
             });
-            match self.iteration(attempt.as_ref(), &plan, deadline).await {
+            let context = self.registry.capture_attempt();
+            match self
+                .iteration(attempt.as_ref(), &plan, deadline, context.as_ref())
+                .await
+            {
                 Ok(iteration) => {
-                    let delay = iteration.next_delay.unwrap_or(self.spec.cadence.next);
+                    let delay = iteration
+                        .next_delay
+                        .unwrap_or_else(|| self.cadence_delay(context.as_ref(), &iteration.result));
                     if !iteration.result.ok {
                         tracing::warn!(
                             group = %self.spec.group,
@@ -249,11 +255,29 @@ impl GroupTask {
         }
     }
 
+    /// The delay after an iteration that reported no explicit one. A group with a captured
+    /// cadence takes its interval from the attempt's epoch, and a failed run retries at the
+    /// lesser of that interval and its declared retry. Any other group keeps its fixed cadence.
+    fn cadence_delay(&self, context: Option<&AttemptContext>, result: &LastResult) -> Duration {
+        let captured = self.registry.captured_cadence(&self.spec.group);
+        let Some((interval, retry)) = captured
+            .zip(context)
+            .map(|(resolve, context)| resolve(&context.epoch))
+        else {
+            return self.spec.cadence.next;
+        };
+        match retry {
+            Some(retry) if !result.ok => interval.min(retry),
+            _ => interval,
+        }
+    }
+
     async fn iteration(
         &mut self,
         attempt: Option<&Attempt<'_>>,
         plan: &[PlanSegment],
         deadline: Option<Instant>,
+        context: Option<&AttemptContext>,
     ) -> Result<Iteration, Halt> {
         let mut result = LastResult {
             ok: true,
@@ -290,7 +314,7 @@ impl GroupTask {
                     attempt,
                 ) => {
                     let worker = attempt.map(|attempt| attempt.worker.port.as_ref());
-                    let end = self.native_segment(step, deadline, worker).await?;
+                    let end = self.native_segment(step, deadline, worker, context).await?;
                     if !end.ok && !end.timed_out && *skip_rest_on_error {
                         skip_scopes.push(error_scope.clone());
                     }
@@ -423,6 +447,7 @@ impl GroupTask {
         step: &str,
         deadline: Option<Instant>,
         worker: Option<&dyn WorkerPort>,
+        context: Option<&AttemptContext>,
     ) -> Result<SegmentEnd, Halt> {
         let Some(native) = self.registry.native(step) else {
             return Ok(SegmentEnd::failed(
@@ -439,7 +464,7 @@ impl GroupTask {
             return Err(Halt::Exit);
         }
         let stop = NativeStop(self.native_stop.clone());
-        let mut run = native.run_attempt(stop, None, worker);
+        let mut run = native.run_attempt(stop, context, worker);
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,
