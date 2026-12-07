@@ -547,11 +547,9 @@ const CONFIG_VALUES = {
   voice: {
     enabled: true,
     tts_enabled: true,
-    tts_provider: "chatterbox",
+    tts_provider: "crane",
     tts_reference_audio: "~/.gobby/voice/reference.wav",
     tts_reference_text: null,
-    tts_temperature: 0.8,
-    tts_chatterbox_max_generation_tokens: 1000,
     tts_clause_max_chars: 220,
     tts_device: "auto",
     stt_enabled: true,

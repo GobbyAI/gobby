@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_prompt_put_inherits",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/corpus/inherit",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Second body {{ topic }}"
+    }
+  },
+  "seed": [
+    {
+      "sql": "a1_config_prompt_put_inherits.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "prompts",
+      "key": ["name", "scope"],
+      "columns": ["name", "description", "content", "version", "variables", "scope", "enabled"],
+      "order": "set"
+    }
+  ],
+  "mask": [],
+  "daemon": "own"
+}

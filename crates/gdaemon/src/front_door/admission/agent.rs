@@ -192,7 +192,7 @@ async fn renewal(
 /// The admitted claims of a verified token. A token with no kind carries the empty kind:
 /// the verifier refuses an empty one, so it can only mean absent, and it never reads as a
 /// session token.
-pub(super) fn agent_claims(verified: TokenClaims) -> AgentClaims {
+pub(crate) fn agent_claims(verified: TokenClaims) -> AgentClaims {
     AgentClaims {
         kind: verified.kind.unwrap_or_default(),
         session_id: verified.session_id,

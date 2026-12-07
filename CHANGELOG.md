@@ -218,7 +218,7 @@ nets to no user-facing change.
 - Apply the sandbox attribute to the PDF iframe in MessageItem.
 - Avoid legacy lifecycle stage audit matches (#14807).
 - Satisfy React hook lint in the activity UI (#14810).
-- Surface Chatterbox runtime import failures (#14811).
+- Surface runtime import failures in the former embedded TTS provider (#14811).
 - Handle missing hook-server state (#14813).
 - Apply CodeRabbit/review cleanup across batches (#14764, #14765, #14782,
   #14788, #14789, #14791, #14799, #14800, #14802, #14803, #14804, #14815).
@@ -923,8 +923,8 @@ unavailable, fix the blocker and re-run the full matrix.
 #### Conductor, webhooks, and embeddings
 
 - Add aiohttp for the webhook executor (#11971)
-- Avoid mypy `no-redef` in Chatterbox TTS (#11973)
-- Avoid mypy `no-redef` in Chatterbox torch import (#11972)
+- Avoid mypy `no-redef` in the former embedded TTS provider (#11973)
+- Avoid mypy `no-redef` in the embedded TTS provider's Torch import (#11972)
 - Report the configured embeddings provider in status (#11810)
 - Use the uv binary for voice dependency auto-install (#11962)
 
@@ -1122,7 +1122,7 @@ Web chat now routes to Claude (SDK), Gemini (ACP client), and Codex (CLI subproc
 
 #### Voice
 
-- Replace Kokoro TTS with Chatterbox voice cloning (#11567)
+- Replace Kokoro TTS with an embedded voice-cloning provider (#11567)
 - Lazy voice model loading with idle eviction, mic gated on warmup, and preloaded voice models (#11573, #11613)
 - Settings-driven STT/TTS controls in web voice UI (#11645)
 
@@ -1222,7 +1222,7 @@ A long tail of Codex hook fixes brings the Codex adapter to parity with the Clau
 
 #### Voice and TTS
 
-- Float32 defaults and MPS conditioning audio dtype for Chatterbox compatibility (#11568)
+- Float32 defaults and MPS conditioning audio dtype for the former embedded TTS provider (#11568)
 - Preserve TTS sentence ordering and prevent audio cutoff on conversation ID re-key (#11577, #11605)
 - Pass voice readiness through the chat page and reset title counter via `conversationSwitchKey` (#11575, #11609)
 

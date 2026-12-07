@@ -21,11 +21,17 @@ mod capabilities;
 #[cfg(unix)]
 mod challenge;
 
+#[path = "classifier.rs"]
+mod classifier;
+
 #[path = "config.rs"]
 mod config;
 
 #[path = "config_write.rs"]
 mod config_write;
+
+#[path = "endpoint_probe.rs"]
+mod endpoint_probe;
 
 #[path = "grant.rs"]
 mod grant;
@@ -53,15 +59,27 @@ mod managed_launch;
 #[cfg(unix)]
 mod managed_rotation;
 
+#[path = "preview.rs"]
+mod preview;
+
+#[path = "prompts.rs"]
+mod prompts;
+
 #[path = "renewal.rs"]
 #[cfg(unix)]
 mod renewal;
+
+#[path = "secret_routes.rs"]
+mod secret_routes;
 
 #[path = "secret_write.rs"]
 mod secret_write;
 
 #[path = "secrets.rs"]
 mod secrets;
+
+#[path = "shlex.rs"]
+mod shlex;
 
 #[path = "signed.rs"]
 #[cfg(unix)]

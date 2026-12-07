@@ -138,7 +138,7 @@ Also: code index contains `/private/tmp/gobby-grok-edit-probe.olxVdb` (91 files,
 
 - `crates/gwiki/src/ingest/mediawiki.rs` (157 lines) — zero callers. `wayback.rs` (550 lines) — reachable only from a test; 23 `#[allow(dead_code)]`.
 - Unused deps — Rust: `ignore`+`dirs` (gcode), `dirs` (ghook — the size-optimized binary), `postgres-types` (gcore), `linked-hash-map` (gwiki); `gobby-core` declared twice in gwiki; `ureq` in gcode serves one file. Python: `tomli-w`, `opentelemetry-instrumentation-logging`, `opentelemetry-semantic-conventions`, `pygments` (dev-only CVE pin shipped to prod), `anthropic` (instrumentor patches an SDK nothing calls). Web: `recharts`, `react-arborist`, `@dagrejs/dagre` + 2 misplaced `@types/*`.
-- **`chatterbox-tts` non-optional for one file** (`voice/tts_chatterbox.py`) — drags the Torch stack and causes 9 `[tool.uv]` pin overrides; `voice = []` extra is a no-op.
+- **Embedded TTS dependency required for one provider**. It pulls in the Torch stack and causes nine `[tool.uv]` pin overrides. The `voice = []` extra is a no-op.
 - 6 orphan web modules (per-export verified, ~21 KB): `useAgentSpawn.ts`, `useSessionTokenEvents.ts`, `useAgentRuns.ts`, `isolationColors.ts`, `Textarea.tsx`, `useVoiceCapabilities.ts`.
 
 ### File-size ceiling (rule 2)
@@ -280,7 +280,7 @@ Of 27 investigated tables: **1 × (a) broken inflow** (`task_delivery_campaigns`
 2. **DB quick wins (~1.2 GB + hygiene):** purge `session_variables` for expired/deleted sessions (648 MB); drop leaked `gobby_test_*` schemas (3 known); drop `savings_ledger`; `VACUUM FULL` `step_executions` + add payload retention.
 3. **DB policy (biggest ongoing win, ~2.5 GB steady-state):** stop persisting `allow` rule_evals (or sample); clear session variables on expiry; add retention for `loop_progress`; decide `token_events` policy; drop its 3 unused indexes; add `gobby_test_*` schema sweep to startup.
 4. **Dead code:** Tier-1 Python files (~700 lines), memory-dream merge chain (~500), `postgres activate` ritual (~230), mediawiki/wayback Rust (~700), 6 web orphans, no-op CLI flags/params.
-5. **Deps:** remove 5 Python + 5 Rust + 3 web dead deps; move `pygments`/`@types/*` to dev; make `chatterbox-tts` a real optional extra.
+5. **Deps:** remove 5 Python + 5 Rust + 3 web dead deps, move `pygments`/`@types/*` to dev, and make embedded TTS a real optional extra.
 6. **Consolidation:** `_sanitize_url` first (divergent redaction = leak risk), then `_daemon_error_message`/`get_project_path`/`truncate_tool_brief`, webhook stacks.
 7. **Templates/docs:** retire never-run pipelines + nightly agents (DB-verified safe); fix rules CLAUDE.md; regenerate `skills/gcode/SKILL.md`; `gemini`→`agy` detection; doc fixes; delete scratch files.
 8. **Policy decisions needed from Josh:** Rust inline-test line-count reading (3 hard violations either way); token_events retention; pre-0.5.0 migration-path removal; BM25 idx_scan verification before touching indexes.

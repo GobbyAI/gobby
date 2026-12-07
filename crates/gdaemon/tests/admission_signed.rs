@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 
 use super::admission_runtime_public::{Seen, door, home, recording_backend, take_forwarded};
 
+#[path = "admission_signed/spenders.rs"]
+mod spenders;
+
 const NONCE_PATH: &str = "/api/runtime/signed-request/nonce";
 const JSON_TYPE: Option<&str> = Some("application/json");
 

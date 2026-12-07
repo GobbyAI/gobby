@@ -23,6 +23,7 @@ use crate::lifecycle::recovery::{RECOVERY_ORDER, SlotOwner, SlotSpec};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{ChannelError, WorkerCallError, WorkerSession};
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
+use crate::startup::progress::StartupProgress;
 
 const GENERATION: u64 = 7;
 /// The bind instant a driver is built with.
@@ -649,4 +650,71 @@ fn the_communications_slot_runs_its_worker_op_outside_node_mode() {
         spec,
         Some((Some("services.communications_start"), true, false))
     );
+}
+
+/// A start op's `errors` member reaches the startup row as declared subsystem ids, each with
+/// the fixed reason only. Each id is checked against the closed set and recorded once; an
+/// undeclared id, a non-string or a non-list is ignored and changes neither `ran` nor
+/// `result`. A reply without the member, which an older worker sends, records nothing.
+#[tokio::test]
+async fn a_start_op_errors_member_reaches_the_row_as_declared_ids_only() {
+    let position = |id: &str| {
+        ENTRY_IDS
+            .iter()
+            .position(|entry| *entry == id)
+            .expect("a listed entry")
+    };
+    let mut replies = healthy_replies(true);
+    replies[position("mcp_connections")] = Answer::Result(json!({
+        "entry": "mcp_connections",
+        "ran": true,
+        "result": null,
+        "errors": ["mcp_servers", "websocket_server", "probe id", 7, "mcp_servers"],
+    }));
+    replies[position("embedding_check")] = Answer::Result(json!({
+        "entry": "embedding_check",
+        "ran": true,
+        "result": null,
+        "errors": "embeddings",
+    }));
+    let mut channel = script(replies);
+    let mut session = new_session();
+    let progress = StartupProgress::new();
+    let outcome = run_worker_start(
+        &mut channel,
+        &mut session,
+        &ALL_ENTRIES,
+        &LIFESPAN,
+        None,
+        &progress,
+        &|| {},
+    )
+    .await
+    .expect("a list whose entries ran returns Ok");
+    assert_eq!(
+        outcome_of(&outcome, StartEntry::McpConnections),
+        Some(EntryOutcome::Ran(Value::Null))
+    );
+    let body: Value = serde_json::from_slice(&progress.body()).expect("the body is JSON");
+    assert_eq!(
+        body["errors"],
+        json!([{"subsystem": "mcp_servers", "error": "failed; see the daemon log"}])
+    );
+
+    let mut channel = script(healthy_replies(true));
+    let mut session = new_session();
+    let progress = StartupProgress::new();
+    run_worker_start(
+        &mut channel,
+        &mut session,
+        &ALL_ENTRIES,
+        &LIFESPAN,
+        None,
+        &progress,
+        &|| {},
+    )
+    .await
+    .expect("an older worker's list returns Ok");
+    let body: Value = serde_json::from_slice(&progress.body()).expect("the body is JSON");
+    assert_eq!(body["errors"], json!([]));
 }

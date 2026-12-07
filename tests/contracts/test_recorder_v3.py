@@ -1408,6 +1408,101 @@ def test_a_recorded_shutdown_marker_is_waited_for_and_one_that_never_comes_fails
     assert sum(slept) == waited
 
 
+LATE_MARKER = {"source": "http_restart", "intent": "restart"}
+
+
+def _answer(status: int) -> dict[str, Any]:
+    return {"status": status, "headers": {}, "body": {}}
+
+
+def _final_read_after_the_answer(
+    tmp_path: Path, effect: Mapping[str, Any], status: int, *, late_marker: bool
+) -> dict[int, list[Any]]:
+    """The case's first marker read finds none; the final read runs after ``status`` answered."""
+    before = recorder_admin.marker_digest(tmp_path)
+    drained: dict[int, list[Any]] = {0: recorder_admin.marker_captures(tmp_path, before)}
+    assert drained == {0: []}
+    if late_marker:
+        (tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(LATE_MARKER))
+    recorder_admin.final_marker_reads(
+        None, tmp_path, [effect], {0: before}, drained, response=_answer(status)
+    )
+    return drained
+
+
+def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"the final read waited {seconds}s for a marker")
+
+    monkeypatch.setattr(
+        recorder_admin, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=no_sleep)
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("late_marker", [True, False])
+@pytest.mark.parametrize("status", [401, 403, 409, 422])
+def test_a_recording_whose_answer_is_not_2xx_rereads_its_marker_once_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, late_marker: bool
+) -> None:
+    """A refused request writes no marker, so record mode reads once and never waits."""
+    _no_sleep(monkeypatch)
+    drained = _final_read_after_the_answer(
+        tmp_path, {"channel": "shutdown_marker"}, status, late_marker=late_marker
+    )
+    assert drained == {0: [LATE_MARKER] if late_marker else []}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("written_at", [3, None])
+def test_a_recording_whose_answer_is_2xx_waits_within_the_bound_for_a_late_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written_at: int | None
+) -> None:
+    """gdaemon writes the marker just after a 2xx answer, so record mode waits for it.
+
+    A marker that lands during the wait is the case's; when none lands by the bound the case
+    records none.
+    """
+    slept: list[float] = []
+    marker_path = tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == written_at:
+            marker_path.write_text(json.dumps(LATE_MARKER))
+
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=sleep)
+    monkeypatch.setattr(recorder_admin, "time", clock)
+
+    drained = _final_read_after_the_answer(
+        tmp_path, {"channel": "shutdown_marker"}, 200, late_marker=False
+    )
+
+    if written_at is None:
+        assert drained == {0: []}, "a 2xx with no marker recorded one"
+        assert sum(slept) == recorder_admin.PROTECTED_RUN_WAIT_SECONDS
+    else:
+        assert drained == {0: [LATE_MARKER]}, "a late marker after a 2xx was lost"
+        assert sum(slept) == written_at * recorder_admin.POLL_SECONDS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("late_marker", [True, False])
+@pytest.mark.parametrize("status", [200, 409])
+def test_a_replay_whose_recording_holds_no_marker_never_waits_whatever_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, late_marker: bool
+) -> None:
+    """Replay keys on the recording alone: an empty recorded marker list never waits."""
+    _no_sleep(monkeypatch)
+    drained = _final_read_after_the_answer(
+        tmp_path,
+        {"channel": "shutdown_marker", "recorded": []},
+        status,
+        late_marker=late_marker,
+    )
+    assert drained == {0: [LATE_MARKER] if late_marker else []}
+
+
 @pytest.mark.unit
 def test_a_recorder_recipe_without_its_run_is_refused_as_a_recorder_error() -> None:
     with (

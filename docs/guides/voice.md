@@ -2,9 +2,9 @@
 
 Gobby provides speech-to-text (STT) and text-to-speech (TTS) for web chat and
 attached CLI conversations. Browser capture uses local Whisper through
-`faster-whisper`. TTS defaults to embedded Chatterbox Turbo; the external
-[Crane provider](./crane-tts.md) is also registered. The one-shot HTTP audio
-endpoint supports transcription and translation through configured audio bindings.
+`faster-whisper`. TTS uses the external [Crane provider](./crane-tts.md).
+The one-shot HTTP audio endpoint supports transcription and translation through
+configured audio bindings.
 
 ## Overview
 
@@ -33,9 +33,9 @@ sequenceDiagram
 
 The browser records audio, sends it to the local daemon over the chat
 WebSocket, and receives transcription/status events plus TTS audio frames.
-With the current `chatterbox` provider, STT and TTS inference run on your
-machine. The browser VAD may fetch its WebAssembly runtime from the configured
-asset URL, but it does not send recorded audio to a third-party service.
+Whisper runs on the daemon host. Crane receives normalized text, the reference
+recording, and its transcript at the configured service URL. The browser VAD
+may fetch its WebAssembly runtime from the configured asset URL.
 
 ## Installation
 
@@ -78,7 +78,7 @@ voice:
   enabled: true
   stt_enabled: true
   tts_enabled: true
-  tts_provider: chatterbox
+  tts_provider: crane
 ```
 
 Inspect active/pending values after the patch; follow the
@@ -118,23 +118,8 @@ provider selection.
 
 ## Reference Audio
 
-Chatterbox performs zero-shot voice cloning from a short reference clip:
-
-```yaml
-voice:
-  tts_reference_audio: ~/.gobby/voice/reference.wav
-```
-
-Guidelines:
-
-- Duration: longer than 5 seconds is required; 10-20 seconds works well
-- Format: WAV
-- Content: clean speech, one speaker, consistent tone
-- Quality: quiet room, minimal noise, no overlapping voices
-
-### Optional `tts_reference_text`
-
-Crane requires the exact, nonempty transcript of its reference recording:
+Crane requires a readable, nonempty WAV and the exact transcript of the
+reference recording. Use clean speech from one speaker.
 
 ```yaml
 voice:
@@ -142,41 +127,13 @@ voice:
   tts_reference_text: "The exact transcript of that reference clip."
 ```
 
-Chatterbox reports `supports_reference_text: false` and ignores this field.
-
 ## TTS Provider
-
-### Chatterbox
-
-Chatterbox Turbo is the default embedded TTS provider.
-
-```yaml
-voice:
-  enabled: true
-  tts_enabled: true
-  tts_provider: chatterbox
-  tts_reference_audio: ~/.gobby/voice/reference.wav
-  tts_temperature: 0.55
-  tts_device: auto
-  tts_clause_max_chars: 180
-  tts_chatterbox_max_generation_tokens: 1000
-```
-
-Notes:
-
-- Uses `tts_reference_audio`
-- Ignores `tts_reference_text`
-- Outputs PCM audio at 24 kHz unless the upstream model reports another rate
-- `tts_device` accepts `auto`, `cuda`, `mps`, or `cpu`
-- `tts_clause_max_chars` splits assistant text before synthesis
-- `tts_chatterbox_max_generation_tokens` caps each Chatterbox generation call
 
 ### Crane
 
-Crane is an external provider selected with `tts_provider: crane`. The operator
+Crane is the default provider, selected with `tts_provider: crane`. The operator
 manages its process; Gobby checks readiness and consumes its streamed PCM.
-It requires a readable nonempty WAV plus `tts_reference_text`. Its reference
-duration requirement differs from Chatterbox's five-second minimum. See
+`tts_clause_max_chars` bounds the text sent in each synthesis request. See
 [Crane setup and recovery](./crane-tts.md).
 
 ## Web Chat Usage
@@ -307,11 +264,10 @@ prompt/vocabulary until model cleanup.
 | "Voice not enabled" | Enable through `gobby install voice` or revisioned config; inspect active values |
 | Voice controls are hidden | Check `/api/voice/status`; at least one side must be enabled in daemon config |
 | STT toggle is disabled | Use HTTPS or localhost and check `stt_enabled`, `stt_available`, and `stt_reason` |
-| TTS toggle is disabled | Check `tts_enabled`, `tts_available`, `tts_reason`, and `tts_reference_audio_exists` |
+| TTS toggle is disabled | Check `tts_enabled`, `tts_available`, and `tts_reason` |
 | Warmup never reaches ready | Check `stt_warmup_error` and `tts_warmup_error` |
-| Reference audio is rejected | Chatterbox: readable clip longer than 5 seconds. Crane: valid nonempty WAV and transcript |
+| Reference audio is rejected | Check that the WAV is readable and nonempty and that its transcript is configured |
 | Cloning sounds wrong | Use a cleaner 10-20s clip with one speaker |
-| Chatterbox is unstable on your machine | Try `tts_device: cpu` |
 | Technical terms transcribe poorly | Add them with the `gobby-voice` vocabulary tools |
 
 _Last verified: 2026-09-12_

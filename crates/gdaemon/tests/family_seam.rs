@@ -678,6 +678,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "projects",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ]
@@ -784,7 +785,10 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["cron", "health", "projects", "ws_native"]);
+    assert_eq!(
+        scoped,
+        ["cron", "health", "projects", "source_control", "ws_native"]
+    );
 }
 
 #[test]
@@ -799,6 +803,7 @@ fn families_list_holds_no_surface() {
             "projects",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ]
@@ -1294,6 +1299,7 @@ fn activation_plan_excludes_surfaces() {
             "projects",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1337,6 +1343,7 @@ async fn composition_preserves_startup() {
             "projects",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1365,6 +1372,7 @@ async fn composition_preserves_startup() {
                 "projects",
                 "rules",
                 "runtime_signed",
+                "source_control",
                 "startup_progress",
                 "terminal_ws",
                 "runtime"

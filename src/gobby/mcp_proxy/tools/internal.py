@@ -97,6 +97,7 @@ class InternalTool:
 
     ``read_only`` means the handler performs no storage write, process or terminal
     side effect, and registers no subscription.
+    ``terminal_control`` classifies terminal access, including read-only access.
     """
 
     name: str
@@ -106,6 +107,7 @@ class InternalTool:
     brief: str | None = None
     output_schema: dict[str, Any] | None = None
     read_only: bool = False
+    terminal_control: bool = False
 
 
 class InternalToolRegistry:
@@ -145,6 +147,7 @@ class InternalToolRegistry:
         brief: str | None = None,
         output_schema: dict[str, Any] | None = None,
         read_only: bool = False,
+        terminal_control: bool = False,
     ) -> None:
         """
         Register a tool with the registry.
@@ -156,6 +159,7 @@ class InternalToolRegistry:
             func: The callable that implements the tool (sync or async)
             brief: Optional custom brief for list_tools (overrides auto-generation)
             read_only: Whether the handler has no externally visible mutation or subscription
+            terminal_control: Whether the handler accesses a terminal
         """
         self._tools[name] = InternalTool(
             name=name,
@@ -165,6 +169,7 @@ class InternalToolRegistry:
             brief=brief,
             output_schema=output_schema,
             read_only=read_only,
+            terminal_control=terminal_control,
         )
         logger.debug("Registered internal tool '%s' on '%s'", name, self.name)
 
@@ -174,6 +179,7 @@ class InternalToolRegistry:
         description: str | None = None,
         brief: str | None = None,
         read_only: bool = False,
+        terminal_control: bool = False,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """
         Decorator to register a function as a tool.
@@ -183,6 +189,7 @@ class InternalToolRegistry:
             description: Optional description (defaults to docstring)
             brief: Optional custom brief for list_tools (overrides auto-generation)
             read_only: Whether the handler has no externally visible mutation or subscription
+            terminal_control: Whether the handler accesses a terminal
 
         Returns:
             Decorator function
@@ -243,6 +250,7 @@ class InternalToolRegistry:
                 func=func,
                 brief=brief,
                 read_only=read_only,
+                terminal_control=terminal_control,
             )
             return func
 

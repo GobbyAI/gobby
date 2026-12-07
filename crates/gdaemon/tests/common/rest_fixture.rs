@@ -559,7 +559,7 @@ impl AgentAuthority for EveryAgentLive {
 // The run database.
 
 pub(crate) struct Hub {
-    pool: Arc<Pool>,
+    pub(crate) pool: Arc<Pool>,
     pub(crate) runtime: tokio::runtime::Runtime,
     run: RunDatabase,
 }

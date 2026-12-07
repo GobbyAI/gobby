@@ -332,6 +332,15 @@ def _points(ranges: Sequence[Sequence[int]]) -> set[int]:
     return {point for low, high in ranges for point in range(low, high + 1)}
 
 
+@cache
+def _point_mask(ranges: RangeSet) -> int:
+    """Represent each membership set once without allocating a Python int per point."""
+    mask = 0
+    for low, high in ranges:
+        mask |= ((1 << (high - low + 1)) - 1) << low
+    return mask
+
+
 def _cut(ranges: Sequence[Sequence[int]], low: int, high: int) -> list[list[int]]:
     return [
         [max(start, low), min(end, high)] for start, end in ranges if end >= low and start <= high
@@ -412,14 +421,40 @@ def _recomputed_stable(
             return False
     items = node.detail.get("items") if node.kind == "class" else None
     if isinstance(items, Sequence) and not isinstance(items, str):
-        composed: set[int] = set()
+        composed = 0
         for item in items:
-            composed |= _points(check.python_membership(str(item), engine))
+            composed |= _point_mask(check.python_membership(str(item), engine))
         if node.detail.get("negated"):
-            composed = _points(_complement(_ranges(sorted(composed))))
-        if composed != _points(domain.python_for(consumer, atom)):
+            composed = _point_mask(ALL_SCALARS) & ~composed
+        if composed != _point_mask(domain.python_for(consumer, atom)):
             return False
     return True
+
+
+def test_recomputed_stability_expands_each_points_set_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _point_mask.cache_clear()
+    traversals: Counter[RangeSet] = Counter()
+
+    class CountedRanges(tuple[tuple[int, int], ...]):
+        def __iter__(self) -> Iterator[tuple[int, int]]:
+            traversals[self] += 1
+            return super().__iter__()
+
+    digits = ((0x30, 0x32),)
+    underscore = ((0x5F, 0x5F),)
+    ranges = {r"\d": CountedRanges(digits), "_": CountedRanges(underscore)}
+    monkeypatch.setattr(check, "python_membership", lambda atom, engine: ranges[atom])
+    atom = r"[\d_]"
+    domain = check.DomainTable(python={("re", atom): digits + underscore})
+    membership = {
+        "shorthand": [{"engine": "re", "atom": r"\d", "digest": check.membership_digest(digits)}]
+    }
+
+    assert _recomputed_stable("BOOL", atom, membership, domain)
+    assert _recomputed_stable("BOOL", atom, membership, domain)
+    assert traversals == {digits: 1, underscore: 1}
 
 
 @cache

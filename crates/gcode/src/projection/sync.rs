@@ -186,7 +186,7 @@ pub fn pending_after_code_fact_write(request: ProjectionSyncRequest) -> Projecti
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, gcode_postgres_tests))]
 pub fn sync_after_index(
     ctx: &Context,
     graph_file_paths: &[String],

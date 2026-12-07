@@ -38,6 +38,7 @@ from gobby.storage.config_store import ConfigStore
 from gobby.storage.embedding_generation_state import managed_projection_targets
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.secrets import SecretStore
+from gobby.utils.session_context import reset_request_principal, set_request_principal
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -252,13 +253,20 @@ async def test_invalid_reference_secret_is_redacted_from_mcp_result(world: _Worl
     invalid = "plaintext must not leak"
     registry = create_config_registry(lambda: world.values)
 
-    result = await registry.call(
-        "patch_config_values",
-        {
-            "expected_revision": world.runtime.snapshot.revision,
-            "values": {"databases": {"falkordb": {"password": invalid}}},
-        },
-    )
+    async def operator() -> None:
+        return None
+
+    principal = set_request_principal(operator)
+    try:
+        result = await registry.call(
+            "patch_config_values",
+            {
+                "expected_revision": world.runtime.snapshot.revision,
+                "values": {"databases": {"falkordb": {"password": invalid}}},
+            },
+        )
+    finally:
+        reset_request_principal(principal)
 
     assert result["error"] == {
         "code": "validation_error",
