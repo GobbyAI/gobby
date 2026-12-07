@@ -30,6 +30,7 @@ pub mod descriptor_seal;
 pub mod durable_file;
 pub mod files_home;
 pub mod grant;
+pub mod host_usage;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
 pub mod installed_set;
