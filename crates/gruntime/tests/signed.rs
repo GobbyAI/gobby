@@ -280,21 +280,90 @@ async fn a_valid_mac_over_another_payloads_nonce_spends_it() -> Result<()> {
     Ok(())
 }
 
+/// The verdict for a seat whose liveness reads `live`, and how many times liveness was read.
+async fn sent_counting(
+    request: &Signed,
+    store: &SignedRequests,
+    live: bool,
+) -> Result<(SignedVerdict, u64)> {
+    let reads = AtomicU64::new(0);
+    let headers = request.headers()?;
+    let signed = SignedRequest {
+        method: &request.method,
+        path: &request.path,
+        query: Some(&request.query),
+        headers: &headers,
+        body: &request.body,
+        now: NOW,
+    };
+    let verdict = store
+        .admit(&signed, Some(&key()?), |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            ready(live)
+        })
+        .await?;
+    Ok((verdict, reads.load(Ordering::SeqCst)))
+}
+
+/// Ruling d6443351 (the order of Python's D68 branch): payload verification, the MAC, the nonce
+/// spend, then liveness. A bad MAC reads no state and does not learn whether the run is live.
+/// Python at 0.9.0 answers run_inactive here (auth_service.py:519-520), a declared difference
+/// until D68 lands.
 #[tokio::test]
-async fn an_inactive_owner_is_refused_before_the_mac_is_read() -> Result<()> {
+async fn a_bad_mac_on_an_inactive_run_is_rejected_without_a_liveness_read() -> Result<()> {
     let store = store();
     let payload = payload(SESSION, NOW + 60);
     let nonce = issue(&store, &payload)?;
     let request = Signed::new(&RESTART, &payload, &nonce)?;
     let mut forged = request.clone();
     forged.mac = "0".repeat(64);
-    for refused in [&forged, &request] {
-        let verdict = refused
-            .sent_with(&store, &refused.headers()?, Some(&key()?), false)
-            .await?;
-        assert_eq!(verdict, SignedVerdict::RunInactive);
-    }
+    assert_eq!(
+        sent_counting(&forged, &store, false).await?,
+        (SignedVerdict::Rejected, 0)
+    );
+    assert!(
+        admitted(&request.sent(&store).await?),
+        "the nonce is unspent"
+    );
+    Ok(())
+}
+
+/// Ruling d6443351: a replayed proof stops at the spent nonce, before liveness.
+#[tokio::test]
+async fn a_replayed_proof_is_rejected_without_a_liveness_read() -> Result<()> {
+    let store = store();
+    let payload = payload(SESSION, NOW + 60);
+    let nonce = issue(&store, &payload)?;
+    let request = Signed::new(&RESTART, &payload, &nonce)?;
     assert!(admitted(&request.sent(&store).await?));
+    for live in [true, false] {
+        assert_eq!(
+            sent_counting(&request, &store, live).await?,
+            (SignedVerdict::Rejected, 0),
+            "live {live}"
+        );
+    }
+    Ok(())
+}
+
+/// Ruling d6443351: a good MAC on an inactive run spends its nonce and then answers
+/// run_inactive after one read. Python at 0.9.0 leaves the nonce unspent
+/// (auth_service.py:519-534), a declared difference until D68 lands.
+#[tokio::test]
+async fn a_good_mac_on_an_inactive_run_spends_its_nonce_and_answers_run_inactive() -> Result<()> {
+    let store = store();
+    let payload = payload(SESSION, NOW + 60);
+    let nonce = issue(&store, &payload)?;
+    let request = Signed::new(&RESTART, &payload, &nonce)?;
+    assert_eq!(
+        sent_counting(&request, &store, false).await?,
+        (SignedVerdict::RunInactive, 1)
+    );
+    assert_eq!(
+        request.sent(&store).await?,
+        SignedVerdict::Rejected,
+        "the nonce was spent"
+    );
     Ok(())
 }
 
