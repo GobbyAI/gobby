@@ -469,6 +469,9 @@ fn cleanup(
     exit
 }
 
+mod oneshot;
+pub(super) use oneshot::OneShot;
+
 mod descendants {
     #[cfg(test)]
     #[path = "tests.rs"]

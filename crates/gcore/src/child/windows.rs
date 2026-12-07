@@ -51,6 +51,7 @@ use windows_sys::Win32::System::Threading::{
 use super::watchdog::{
     LaunchReply, LaunchRequest, WATCHDOG_REFUSED, read_frame, read_reply, write_frame, write_reply,
 };
+pub(super) use super::windows_spawn::OneShot;
 use super::{LaunchError, ProviderEnvironment};
 
 const PIPE_PREFIX: &str = r"\\.\pipe\gobby-child-";
@@ -345,7 +346,9 @@ fn server_pid(channel: &File) -> Option<u32> {
     (unsafe { GetNamedPipeServerProcessId(channel.as_raw_handle(), &mut pid) } != 0).then_some(pid)
 }
 
-fn kill_on_close_job() -> io::Result<OwnedHandle> {
+/// An unnamed job that terminates every member when its last handle closes. The caller is not
+/// a member.
+pub(super) fn kill_on_close_job() -> io::Result<OwnedHandle> {
     // SAFETY: an unnamed job with default, non-inheritable security.
     let job = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
     // SAFETY: an all-zero limit structure is valid; only LimitFlags is set.
@@ -363,6 +366,13 @@ fn kill_on_close_job() -> io::Result<OwnedHandle> {
     if set == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(job)
+}
+
+/// A kill-on-close job holding this watchdog, so every provider it starts is a member before
+/// any provider code runs.
+fn watchdog_job() -> io::Result<OwnedHandle> {
+    let job = kill_on_close_job()?;
     // SAFETY: placing this watchdog in its own job; children inherit membership.
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
         return Err(io::Error::last_os_error());
@@ -444,7 +454,7 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
         write_reply(channel, &LaunchReply::Failed { error });
         1
     };
-    let job = match kill_on_close_job() {
+    let job = match watchdog_job() {
         Ok(job) => job,
         Err(error) => return failed(&mut channel, error.to_string()),
     };

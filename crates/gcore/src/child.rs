@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 
+mod cleanup;
 pub(crate) mod env;
+mod run;
 mod watchdog;
 
 #[cfg(unix)]
@@ -20,11 +22,17 @@ use unix as platform;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_spawn;
+#[cfg(windows)]
 use windows as platform;
 
 pub use env::{
     BASE_ENV_ALLOW, EnvPolicy, KeyCase, LookupMode, compose_env, compose_env_with,
     is_drive_relative, resolve_executable,
+};
+pub use run::{
+    CancelSignal, Capture, Captured, ChildError, ChildSpec, Cleanup, LeaderExit, RunOutcome,
+    RunSpec, StopLadder, run, run_blocking,
 };
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};
 
