@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use gobby_core::admission::{
     Admission, AgentClaims, ApiKeyIdentity, AuthorityUnavailable, Caller, NodeAdmissionAuthority,
@@ -122,7 +123,7 @@ impl Doors {
             .fold(Request::get(ROUTE), |request, (name, value)| {
                 request.header(*name, *value)
             })
-            .body(())
+            .body(Body::empty())
             .expect("a request");
         attach(&self.state, &mut request).await;
         request
