@@ -18,11 +18,17 @@ fancy-regex = "=0.11.0"
 # D76 exact pins (coordinator release b2846986, RULE-1B commit 2).
 minijinja = { version = "=3.1.0", features = ["preserve_order", "unstable_machinery", "urlencode"] }
 minijinja-contrib = { version = "=3.1.0", features = ["pycompat", "rand"] }
+num-bigint = "=0.4.6"
+num-integer = "=0.1.46"
+num-traits = "=0.2.19"
 regex = "1"
 # Exact pin (D76). A re-pin must re-check the doc(hidden) lexer::lex entry and the OtherError mapping.
 ruff_python_ast = "=0.0.23"
 ruff_python_parser = { version = "=0.0.23", features = ["stacker"] }
 serde_json = "1"
+# Exact pin (coordinator ruling): the condition evaluator grows its stack per child poll. The
+# parser's stacker feature already locks this version.
+stacker = "=0.1.25"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
 uuid = "1"

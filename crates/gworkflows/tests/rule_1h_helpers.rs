@@ -1,0 +1,786 @@
+#[path = "rule_1h_support/helpers.rs"]
+mod helpers;
+
+use std::collections::VecDeque;
+
+use helpers::{DescriptionSite, Failure, HelperCase, Invocation, Outcome, run};
+use serde_json::{Value, json};
+
+const SESSION: &str = "11111111-1111-4111-8111-111111111111";
+const TARGET: &str = "22222222-2222-4222-8222-222222222222";
+const PROJECT: &str = "33333333-3333-4333-8333-333333333333";
+const FOREIGN_PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+
+type Step = (Invocation, Outcome);
+
+fn check(
+    case: HelperCase,
+    input: Value,
+    script: impl IntoIterator<Item = Step>,
+    expected: Outcome,
+) {
+    let mut pending: VecDeque<_> = script.into_iter().collect();
+    let mut unexpected = Vec::new();
+    let mut seam = |call| match pending.pop_front() {
+        Some((expected, reply)) if call == expected => reply,
+        next => {
+            unexpected.push((call, next));
+            Err(Failure::Unavailable)
+        }
+    };
+    let mut evaluated = Vec::new();
+    let mut evaluate = |source: &str| {
+        evaluated.push(source.to_owned());
+        Err(Failure::UnexpectedEvaluation)
+    };
+    let result = run(case, input.clone(), &mut seam, &mut evaluate);
+    assert_eq!(result, expected, "{case:?} {input}");
+    assert!(
+        evaluated.is_empty(),
+        "{case:?}: unexpected evaluation of {evaluated:?}"
+    );
+    assert!(
+        unexpected.is_empty(),
+        "{case:?}: unexpected seam calls {unexpected:?}"
+    );
+    assert!(
+        pending.is_empty(),
+        "{case:?}: unused seam replies {pending:?}"
+    );
+}
+
+// Union of the published Python builders and their path/session registrations:
+// safe_evaluator.py:428–447, 478–828, engine/templating.py:51–102,
+// condition_helpers_paths.py:374–383 and condition_helpers_sessions.py:545–618.
+const PYTHON_HELPERS: &[&str] = &[
+    "agent_workspace_read_violation",
+    "agent_workspace_write_dirs",
+    "agent_workspace_write_violation",
+    "all",
+    "all_tasks_have_label",
+    "any",
+    "approval_command_word_expansion",
+    "assistant_response_matches_any",
+    "blocks_direct_provider_launch",
+    "bool",
+    "claimed_task_source_code_write",
+    "claims_without_edit_target",
+    "command_sets_environment",
+    "context_instructions",
+    "credential_file_access",
+    "dev_pod_launch_refusal",
+    "dict",
+    "first_unloaded_instruction",
+    "get_touched_file_paths",
+    "git_mutating_mcp_call",
+    "has_active_agent_wait",
+    "has_active_coordination_wait",
+    "has_durable_stop_wait",
+    "has_open_tool_error",
+    "has_pending_messages",
+    "has_stop_signal",
+    "int",
+    "is_argumentless_proxy_tool",
+    "is_current_plan_artifact",
+    "is_discovery_tool",
+    "is_message_delivery_tool",
+    "is_operator_tool",
+    "is_plan_file",
+    "is_tool_unlocked",
+    "is_validation_command",
+    "isinstance",
+    "len",
+    "list",
+    "mcp_called",
+    "mcp_failed",
+    "mcp_result_has",
+    "mcp_result_is_null",
+    "missing_claimed_task_extra_skills",
+    "navigation_requires_index",
+    "network_override_allowed",
+    "normalize_path",
+    "operator_session",
+    "outstanding_monolith_paths",
+    "paths_written_this_turn",
+    "pending_message_count",
+    "pending_selection_fence_calls",
+    "plan_write_paths_allowed",
+    "projected_definition_pins",
+    "projected_monolith_paths",
+    "remote_fetch_execution",
+    "requires_task_for_any_touched_file",
+    "schema_lease_key",
+    "seat_readiness_completed",
+    "send_keys_target_in_scope",
+    "send_message_target_allowed",
+    "session_composer_state",
+    "session_declared_paths_cover",
+    "session_has_capability",
+    "session_refs_equal",
+    "session_transcript_write",
+    "shell_command_consumes_code_review",
+    "shell_command_invokes_gcode",
+    "shell_command_runs_ocr_review",
+    "skill_fetch_batch_directive",
+    "skill_fetch_directive",
+    "skill_loaded",
+    "spawn_capabilities_allowed",
+    "spawn_target_allowed",
+    "spawner_admitted",
+    "str",
+    "task_commit_project_path_allowlist_violation",
+    "task_has_no_commits",
+    "task_label_update_allowed",
+    "task_mutation_requires_tasks_skill",
+    "task_needs_human_review",
+    "task_state_in",
+    "task_type_in",
+    "temp_scratchpad_write",
+    "temp_write_admitted_dirs",
+    "time_in_windows",
+    "tool_call_failed",
+    "tool_call_succeeded",
+    "touches_claude_memory_path",
+    "touches_docker_policy_path",
+    "touches_ui_design_path",
+    "wrapped_validation_command",
+    "write_paths_match",
+    "write_paths_within",
+];
+
+#[test]
+fn every_helper_name_resolves() {
+    // The test driver presents the resolved inventory in sorted name order.
+    check(
+        HelperCase::Inventory,
+        json!(null),
+        [],
+        Ok(json!(PYTHON_HELPERS)),
+    );
+}
+
+#[test]
+fn regex_validation_and_runtime_share_prepared_patterns() {
+    // regex_validation.py:58–103 extracts the field and literal. Runtime
+    // write_paths_match fullmatches (condition_helpers_paths.py:74–99).
+    let pattern = "/synthetic/docs/.*[.]md";
+    let path = "/synthetic/docs/é.md";
+    let source = "write_paths_match(event.data, tool_input, '/synthetic/docs/.*[.]md')";
+    let spec =
+        json!({"field": "when", "pattern": pattern, "mode": "fullmatch", "ignore_case": false});
+    let input = json!({"source": source, "field": "when", "paths": [path]});
+    let search = || Invocation::Search(json!({"prepared": "p0", "subject": path, "start": 0}));
+    for (end, matched) in [(path.len(), true), (path.len() - 1, false)] {
+        check(
+            HelperCase::PrepareAndMatch,
+            input.clone(),
+            [
+                (Invocation::Compile(spec.clone()), Ok(json!("p0"))),
+                (search(), Ok(json!({"group0": [0, end]}))),
+            ],
+            Ok(json!({"specs": [spec], "matched": matched})),
+        );
+    }
+    check(
+        HelperCase::PrepareAndMatch,
+        input.clone(),
+        [(Invocation::Compile(spec.clone()), Err(Failure::Matcher))],
+        Err(Failure::Matcher),
+    );
+    check(
+        HelperCase::PrepareAndMatch,
+        input,
+        [
+            (Invocation::Compile(spec), Ok(json!("p0"))),
+            (search(), Err(Failure::Matcher)),
+        ],
+        Err(Failure::Matcher),
+    );
+    check(
+        HelperCase::AdmitRegexes,
+        json!({"when": "assistant_response_matches_any(['[literal'], regex=False)"}),
+        [],
+        Ok(json!([])),
+    );
+    check(
+        HelperCase::AssistantResponse,
+        json!({"text": "A [LITERAL entry", "patterns": ["[literal"], "regex": false}),
+        [],
+        Ok(json!("[LITERAL")),
+    );
+    let spec = json!({"field": "when", "pattern": "word", "mode": "search", "ignore_case": true});
+    check(
+        HelperCase::AdmitRegexes,
+        json!({"when": "assistant_response_matches_any(patterns=['word'], regex=true)"}),
+        [(Invocation::Compile(spec.clone()), Ok(json!("p1")))],
+        Ok(json!([spec])),
+    );
+}
+
+#[test]
+fn site_row_9_write_scope_fails_closed() {
+    // write_paths_within accepts only proven component-wise containment.
+    for (path, expected) in [
+        ("/synthetic/docs/item.md", true),
+        ("/synthetic/docs-other/item.md", false),
+    ] {
+        let query = json!({"checkout": "/synthetic", "tool_input": {"file_path": path}});
+        check(
+            HelperCase::WriteScope,
+            json!({"query": query, "dirs": ["docs"]}),
+            [(Invocation::CheckoutPaths(query.clone()), Ok(json!([path])))],
+            Ok(json!(expected)),
+        );
+    }
+    let query = json!({"checkout": "/synthetic", "tool_input": {"file_path": "docs/item.md"}});
+    check(
+        HelperCase::WriteScope,
+        json!({"query": query, "dirs": ["docs"]}),
+        [(
+            Invocation::CheckoutPaths(query.clone()),
+            Err(Failure::UnavailableReader),
+        )],
+        Ok(json!(false)),
+    );
+}
+
+#[test]
+fn protected_operand_and_unknown_reads_refuse() {
+    // credential_file_policy.py:177–245 refuses the protected or indeterminate
+    // operand. These inputs are never opened or executed.
+    for (path, resolution, protected) in [
+        (
+            "~/.gobby/bootstrap.yaml",
+            Ok(json!("/synthetic/home/.gobby/bootstrap.yaml")),
+            true,
+        ),
+        (
+            "~/.gobby/synthetic-neighbor.txt",
+            Ok(json!("/synthetic/home/.gobby/synthetic-neighbor.txt")),
+            false,
+        ),
+        ("relative.txt", Err(Failure::UnavailableReader), true),
+    ] {
+        check(
+            HelperCase::CredentialPaths,
+            json!({"kind": "read", "path": path, "home": "/synthetic/home", "checkout": "/synthetic/project"}),
+            [(
+                Invocation::CheckoutPaths(json!({"path": path, "checkout": "/synthetic/project"})),
+                resolution,
+            )],
+            Ok(json!({"protected": protected})),
+        );
+    }
+}
+
+#[test]
+fn session_scope_and_capabilities_match_python() {
+    // condition_helpers_sessions.py:90–128 delegates project/agent-tree scope.
+    for (project, related, expected) in [
+        (PROJECT, false, true),
+        (FOREIGN_PROJECT, false, false),
+        (FOREIGN_PROJECT, true, true),
+    ] {
+        check(
+            HelperCase::SessionScope,
+            json!({"caller": SESSION, "target": TARGET}),
+            [
+                (
+                    Invocation::Session(json!(SESSION)),
+                    Ok(json!({"project_id": PROJECT})),
+                ),
+                (
+                    Invocation::Session(json!(TARGET)),
+                    Ok(json!({"project_id": project, "parent_id": related.then_some(SESSION)})),
+                ),
+            ],
+            Ok(json!(expected)),
+        );
+    }
+    assert_capabilities(json!(["*"]), true, false);
+}
+
+#[test]
+fn holds_capability_and_declares_keep_distinct_wildcard_semantics() {
+    // agent_models.py:31–45,431–437 distinguishes wildcard and literal grants.
+    assert_capabilities(json!(["*"]), true, false);
+    assert_capabilities(json!(["synthetic_feature"]), true, true);
+    assert_capabilities(json!(["unrelated"]), false, false);
+}
+
+fn assert_capabilities(capabilities: Value, holds: bool, declares: bool) {
+    check(
+        HelperCase::Capabilities,
+        json!({"session": SESSION, "capability": "synthetic_feature"}),
+        [(
+            Invocation::Definition(json!(SESSION)),
+            Ok(json!({"enabled": true, "capabilities": capabilities})),
+        )],
+        Ok(json!({"holds": holds, "declares": declares})),
+    );
+}
+
+#[test]
+fn session_declared_paths_cover_matches_declared_scope() {
+    // agent_resolver.py:61–65 and agent_models.py:439–449 require a resolved
+    // grant, nonempty paths and a complete component-wise match.
+    let definition = json!({"enabled": true, "capabilities": ["direct_integration_commit"], "direct_integration_commit_paths": ["docs/*.md"]});
+    for (paths, resolved, expected) in [
+        (json!(["docs/a.md", "docs/b.md"]), definition.clone(), true),
+        (
+            json!(["docs/a.md", "docs/deeper/b.md"]),
+            definition.clone(),
+            false,
+        ),
+        (json!([]), definition, false),
+        (json!(["docs/a.md"]), Value::Null, false),
+    ] {
+        check(
+            HelperCase::DeclaredPaths,
+            json!({"session": SESSION, "paths": paths}),
+            [(Invocation::Definition(json!(SESSION)), Ok(resolved))],
+            Ok(json!(expected)),
+        );
+    }
+}
+
+#[test]
+fn assistant_response_scan_limit_is_exact() {
+    // The corpus boundary case uses offsets 7,999, 8,000 and 8,001.
+    // assistant_response_matching.py:93–99 truncates characters before masking.
+    let text = format!("{}abc", "é".repeat(7_998));
+    for (pattern, expected) in [("a", json!("a")), ("b", json!("b")), ("c", Value::Null)] {
+        check(
+            HelperCase::AssistantResponse,
+            json!({"text": text, "patterns": [pattern], "regex": false}),
+            [],
+            Ok(expected),
+        );
+    }
+    for (text, expected) in [
+        ("\u{60}word\u{60} WORD".to_owned(), json!("WORD")),
+        (format!("{}\"word\"", "é".repeat(7_995)), json!("word")),
+    ] {
+        check(
+            HelperCase::AssistantResponse,
+            json!({"text": text, "patterns": ["word"], "regex": false}),
+            [],
+            Ok(expected),
+        );
+    }
+}
+
+#[test]
+fn helper_read_limits_match_python() {
+    // definition_pins.py:362–379: the post-stat read is bounded too.
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let path = "/synthetic/project/condition.py";
+    for (stat_bytes, read_bytes, expected) in [
+        (MAX_BYTES, Some(MAX_BYTES), Ok(json!(MAX_BYTES))),
+        (MAX_BYTES + 1, None, Err(Failure::Resource)),
+        (MAX_BYTES, Some(MAX_BYTES + 1), Err(Failure::Resource)),
+    ] {
+        let script = read_bytes.map(|size| {
+            (
+                Invocation::Read(json!({"path": path, "limit": MAX_BYTES + 1})),
+                Ok(json!("x".repeat(size))),
+            )
+        });
+        check(
+            HelperCase::ReadDefinition,
+            json!({"path": path, "stat_bytes": stat_bytes}),
+            script,
+            expected,
+        );
+    }
+
+    // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the
+    // max wrapper depth and command length before the conservative fetch check.
+    let fetch = "curl https://example.invalid/data";
+    let padded = |length| format!("{fetch}{}", " ".repeat(length - fetch.len()));
+    for (command, depth, expected) in [
+        (fetch.to_owned(), 8, false),
+        (fetch.to_owned(), 9, true),
+        (padded(65_536), 0, false),
+        (padded(65_537), 0, true),
+    ] {
+        check(
+            HelperCase::RemoteFetch,
+            json!({"command": command, "depth": depth}),
+            [],
+            Ok(json!(expected)),
+        );
+    }
+
+    // condition_helpers_sessions.py:187–214 permits five launcher hops.
+    for (hops, expected) in [(5, Ok(json!("session-5"))), (6, Err(Failure::LaunchDepth))] {
+        let script = (0..=5).map(|index| {
+            let id = format!("session-{index}");
+            let parent = (index < hops).then(|| format!("session-{}", index + 1));
+            let source = if parent.is_some() {
+                "pipeline"
+            } else {
+                "synthetic"
+            };
+            (
+                Invocation::Session(json!(id)),
+                Ok(json!({"id": id, "source": source, "parent_id": parent})),
+            )
+        });
+        check(
+            HelperCase::LaunchAuthority,
+            json!({"caller": "session-0"}),
+            script,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn delivery_tool_classification_is_pure() {
+    // enforcement/blocking.py:106–110,203–215 classifies a fixed tool set.
+    for (name, expected) in [
+        (Some("get_inter_session_message"), true),
+        (Some("get_inter_session_messages"), true),
+        (Some("get_attachment"), true),
+        (Some("send_message"), false),
+        (Some(""), false),
+        (None, false),
+    ] {
+        check(
+            HelperCase::DeliveryTool,
+            json!(name),
+            [],
+            Ok(json!(expected)),
+        );
+    }
+}
+
+#[test]
+fn pending_messages_require_bound_session_reads() {
+    // engine/templating.py:322–342 supplies the operations and UUID. The
+    // scripted reader decides whether the valid session's queue is empty.
+    for (has, count) in [(true, 2), (false, 0)] {
+        check(
+            HelperCase::PendingMessages,
+            json!({"session": SESSION, "query": "both"}),
+            [
+                (
+                    Invocation::HasPendingMessages(json!(SESSION)),
+                    Ok(json!(has)),
+                ),
+                (
+                    Invocation::PendingMessageCount(json!(SESSION)),
+                    Ok(json!(count)),
+                ),
+            ],
+            Ok(json!([has, count])),
+        );
+    }
+    for (query, call) in [
+        ("has", Invocation::HasPendingMessages(json!(SESSION))),
+        ("count", Invocation::PendingMessageCount(json!(SESSION))),
+    ] {
+        check(
+            HelperCase::PendingMessages,
+            json!({"session": SESSION, "query": query}),
+            [(call, Err(Failure::UnavailableReader))],
+            Err(Failure::UnavailableReader),
+        );
+    }
+}
+
+#[test]
+fn pending_messages_rejects_non_uuid_without_a_query() {
+    check(
+        HelperCase::PendingMessages,
+        json!({"session": "synthetic-not-a-uuid", "query": "both"}),
+        [],
+        Ok(json!([false, 0])),
+    );
+}
+
+#[test]
+fn interpreter_paths_retains_syntax_fallback_and_protects_resource_failures() {
+    // The credential corpus uses non-Python syntax, a safe neighbor and a NUL.
+    for (path, expected) in [
+        ("~/.gobby/bootstrap.yaml", true),
+        ("~/.gobby/synthetic-neighbor.txt", false),
+    ] {
+        let source = format!("console.log(\"{path}\"); @");
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": format!("node -e '{source}'"), "home": "/synthetic/home"}),
+            [],
+            Ok(json!({"protected": expected})),
+        );
+    }
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": "node -e 'console.log(\"~/.gobby/bootstrap.yaml\"); \0'", "home": "/synthetic/home"}),
+        [],
+        Ok(json!({"protected": true, "cause": "nul"})),
+    );
+    for (failure, cause) in [(Failure::Resource, "resource"), (Failure::Opaque, "opaque")] {
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": "node -e '42'"}),
+            [(
+                Invocation::Parse(json!({"source": "42", "mode": "module"})),
+                Err(failure),
+            )],
+            Ok(json!({"protected": true, "cause": cause})),
+        );
+    }
+    let source = format!("{}42{}", "(".repeat(201), ")".repeat(201));
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": format!("node -e '{source}'")}),
+        [],
+        Ok(json!({"protected": true, "cause": "depth"})),
+    );
+}
+
+#[test]
+fn definition_pin_parser_keeps_syntax_fallback_and_refuses_resource_failure() {
+    // condition_helpers_definition_pins.py:194–211 checks YAML and regex after
+    // SyntaxError. Use a single-word synthetic name to avoid the prose detector.
+    for (source, pins) in [
+        ("- agent: quartz", json!(["definition:quartz"])),
+        ("agent = 'quartz' @", json!(["definition:quartz"])),
+        ("- description: quartz", json!([])),
+    ] {
+        check(
+            HelperCase::DefinitionPins,
+            json!({"source": source, "names": ["quartz"]}),
+            [],
+            Ok(pins),
+        );
+    }
+    for failure in [Failure::Depth, Failure::Resource, Failure::Opaque] {
+        let source = "agent: 'quartz'";
+        check(
+            HelperCase::DefinitionPins,
+            json!({"source": source, "names": ["quartz"]}),
+            [(
+                Invocation::Parse(json!({"source": source, "mode": "module"})),
+                Err(failure),
+            )],
+            Err(failure),
+        );
+    }
+}
+
+#[test]
+fn command_text_uses_posix_lexing_on_every_platform() {
+    // credential_file_policy.py:152–174 uses POSIX shlex regardless of host OS.
+    for platform in ["macos", "linux", "windows"] {
+        check(
+            HelperCase::PosixCommand,
+            json!({"platform": platform, "command": "node -e 'console.log(\"./synthetic notes.txt\"); @'"}),
+            [],
+            Ok(json!(["./synthetic notes.txt"])),
+        );
+        check(
+            HelperCase::PosixCommand,
+            json!({"platform": platform, "command": "node -e 'console.log(\"C:\\synthetic\\notes.txt\"); @'"}),
+            [],
+            Ok(json!(["C:\\synthetic\\notes.txt"])),
+        );
+        check(
+            HelperCase::PosixCommand,
+            json!({"platform": platform, "command": "node -e 'console.log(\"C:\\synthetic\\notes.txt\"); @"}),
+            [],
+            Ok(json!([])),
+        );
+    }
+}
+
+#[test]
+fn regex_extraction_parse_failure_refuses_admission() {
+    // regex_validation.py:58–70 formerly skipped SyntaxError and TokenError.
+    for (source, expected) in [
+        ("write_paths_match(,)", Failure::Syntax),
+        ("write_paths_match(", Failure::Tokenization),
+    ] {
+        check(
+            HelperCase::AdmitRegexes,
+            json!({"when": source}),
+            [],
+            Err(expected),
+        );
+    }
+    let source = "write_paths_match(event.data, tool_input, '/synthetic/.*')";
+    for failure in [Failure::Depth, Failure::Resource] {
+        check(
+            HelperCase::AdmitRegexes,
+            json!({"when": source}),
+            [(
+                Invocation::Parse(json!({"field": "when", "mode": "expression"})),
+                Err(failure),
+            )],
+            Err(failure),
+        );
+    }
+    check(
+        HelperCase::AdmitRegexes,
+        json!({"when": "assistant_response_matches_any(['[literal'])"}),
+        [],
+        Ok(json!([])),
+    );
+}
+
+#[test]
+fn regex_traversal_refuses_executable_or_unproved_parse_errors() {
+    let source = "assistant_response_matches_any([";
+    for definition in [
+        json!({"enabled": false, "when": source}),
+        json!({"effects": [{"type": "block", "when": source}]}),
+        json!({"effects": [{"type": "block", "recovery_when": source}]}),
+        json!({"attestation_shape": {"applies_when": source}}),
+        json!({"effects": [{"type": "set_variable", "variable": "synthetic", "value": source}]}),
+        json!({"unclassified": [{"text": source}]}),
+    ] {
+        check(
+            HelperCase::AdmitRegexes,
+            definition,
+            [],
+            Err(Failure::Tokenization),
+        );
+    }
+}
+
+#[test]
+fn regex_extraction_never_admits_verbose_flag() {
+    // Operator item 14 covers user-written verbose regex in every carrier.
+    for definition in [
+        json!({"when": "write_paths_match(event.data, tool_input, '(?x)/synthetic/.*')"}),
+        json!({"when": "assistant_response_matches_any(['(?x)word'], regex=True)"}),
+        json!({"regex": "(?x:word)"}),
+        json!({"effects": [{"type": "set_variable", "variable": "synthetic", "value": "{{ text | regex_search('(?x)word') }}"}]}),
+    ] {
+        check(
+            HelperCase::AdmitRegexes,
+            definition,
+            [],
+            Err(Failure::VerboseFlag),
+        );
+    }
+}
+
+#[test]
+fn regex_traversal_distinguishes_pattern_keys_and_jinja_filters() {
+    // regex_validation.py:20–55 treats patterns as terminal and preserves
+    // nested field indices. Jinja filter input never enters the Python parser.
+    let definition = json!({
+        "effects": [{
+            "type": "set_variable",
+            "variable": "synthetic",
+            "value": "{{ text | regex_replace(pattern='[a-z]+', replacement='z') }}",
+            // Valid regex with a literal opening parenthesis and a helper-name
+            // trigger. Sending this raw carrier through Python would refuse it.
+            "line_regex": ["write_paths_match[(]"],
+        }]
+    });
+    let raw = json!({"field": "effects[0].line_regex[0]", "pattern": "write_paths_match[(]", "mode": "search", "ignore_case": false});
+    let template = json!({"field": "effects[0].value", "pattern": "[a-z]+", "mode": "search", "ignore_case": false});
+    check(
+        HelperCase::AdmitRegexes,
+        definition,
+        [
+            (Invocation::Compile(raw.clone()), Ok(json!("raw"))),
+            (Invocation::Compile(template.clone()), Ok(json!("jinja"))),
+        ],
+        Ok(json!([raw, template])),
+    );
+}
+
+fn description_is_inert(site: DescriptionSite, input: Value) {
+    check(HelperCase::SyncDescription(site), input, [], Ok(json!([])));
+}
+
+#[test]
+fn regex_traversal_keeps_inert_prose_skip() {
+    description_is_inert(
+        DescriptionSite::Normalized,
+        json!({
+            "body": {"when": "True"},
+            "metadata": {"description": "Example write_paths_match( and {{ text | regex_search("}
+        }),
+    );
+}
+
+#[test]
+fn sync_rule_input_description_is_never_evaluated() {
+    // sync_rules.py:364 copies description from the flat YAML input.
+    description_is_inert(
+        DescriptionSite::Input,
+        json!({"rule_data": {
+            "when": "True",
+            "description": "write_paths_match(event.data, tool_input, '/synthetic/input/.+')"
+        }}),
+    );
+}
+
+#[test]
+fn sync_rule_normalized_description_is_never_evaluated() {
+    // sync_rules.py:397 reads description from extracted metadata.
+    description_is_inert(
+        DescriptionSite::Normalized,
+        json!({
+            "body": {"when": "False"},
+            "metadata": {"description": "Normalized example {{ term | regex_search('token') }}"}
+        }),
+    );
+}
+
+#[test]
+fn sync_rule_restore_description_is_never_evaluated() {
+    // sync_rules.py:417 passes description through the soft-delete restore.
+    description_is_inert(
+        DescriptionSite::Restore,
+        json!({
+            "existing": {
+                "deleted_at": "2026-01-01T00:00:00Z",
+                "definition_json": {"when": "False"},
+                "description": "Old description"
+            },
+            "update_fields": {
+                "definition_json": {"when": "True"},
+                "description": "assistant_response_matches_any(['restore'], regex=True)"
+            }
+        }),
+    );
+}
+
+#[test]
+fn sync_rule_update_description_is_never_evaluated() {
+    // sync_rules.py:440 refreshes an existing row. Only description changes.
+    description_is_inert(
+        DescriptionSite::Update,
+        json!({
+            "existing": {
+                "deleted_at": null,
+                "definition_json": {"when": "True"},
+                "description": "Current description"
+            },
+            "update_fields": {"description": "Documentation: write_paths_match("}
+        }),
+    );
+}
+
+#[test]
+fn sync_rule_create_description_is_never_evaluated() {
+    // sync_rules.py:460 supplies a separate description on a new row.
+    description_is_inert(
+        DescriptionSite::Create,
+        json!({
+            "existing": null,
+            "create_fields": {
+                "name": "synthetic-rule-1h-description",
+                "definition_json": {"when": "True"},
+                "description": "Create example {{ text | regex_replace('old', 'new') }}"
+            }
+        }),
+    );
+}

@@ -6,6 +6,7 @@ fn handler(entry: &str) -> Option<Handler> {
     super::patterns::HANDLERS
         .iter()
         .chain(super::python_source::HANDLERS)
+        .chain(super::interpreters::HANDLERS)
         .find_map(|&(name, run)| (entry == name).then_some(run))
 }
 
