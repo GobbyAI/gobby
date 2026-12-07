@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Request;
+use gobby_core::family::Extensions;
 use gobby_core::mcp::ToolRegistry;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
@@ -551,8 +552,10 @@ fn unconnected_registry() -> ToolRegistry {
         acquire_timeout: Duration::from_secs(1),
     };
     let pool = Pool::build("postgresql://test@127.0.0.1:1/test", settings).expect("a lazy pool");
-    production_registry(&ServeDeps {
+    let mut services = Extensions::new();
+    production_registry(&mut ServeDeps {
         pool: Arc::new(pool),
+        services: &mut services,
     })
     .expect("the production registry")
 }
