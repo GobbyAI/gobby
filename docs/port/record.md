@@ -7338,6 +7338,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 
 <!-- gport:kept found:OBS -->
 - OBS (registration): `crates/gdaemon/src/front_door/registry.rs` gains the `gobby_obs::OBS` import and one `FAMILIES` entry. The family defaults to Proxy with empty prefixes and no claim rows. All other frozen files are unchanged.
+- Unproven platform legs (post-port smoke test, ruling 31): Linux `/proc/self/statm` and `/proc/self/fd`, and Windows x64/arm64 `GetProcessMemoryInfo` and `GetFileInformationByHandle` in `crates/gcore/src/host_usage.rs` are desk-checked only; the native tests run on macOS. Owner: post-port smoke test.
 <!-- gport:end found:OBS -->
 
 ### PROJ-2
