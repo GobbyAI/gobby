@@ -7262,6 +7262,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### A1-SECRETS
 
 <!-- gport:kept found:A1-SECRETS -->
+- Found and fixed in this chunk, write fence: gobby-daemon `write_fence_scan::pooled_writes_run_inside_the_guarded_transaction` was red on 0.9.0 from train 8 on (the scan and crates/gruntime/src/prompts.rs are byte-identical at 7485680d, 213304d46f and 056f2c2662). prompts.rs `store` (PUT /api/config/prompts/{*path}) and `remove_override` (its DELETE) wrote on a raw pooled checkout outside `Pool::transaction`, so neither write took the write fence's prelude. The scan was outside the test selections of train 8 and of 213304d46f, so neither landing caught it. Red on exact 056f2c2662 (nextest run 7b3d3b62). The fix runs both inside `state.hub()?.transaction(None, ...)`, as config_write.rs does; the record reads they share with the detail route go through a private `RecordSource` read, on a pooled client for the read routes and on the guarded transaction for the writes. No allowlist entry and no scan change. Behavior is covered by the gruntime suite's DB-backed `prompts::` route tests.
 <!-- gport:end found:A1-SECRETS -->
 
 ### B0-READ
