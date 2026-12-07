@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{gzip_seek::GzipReader, reader::universal_line};
+use super::{gzip_seek::GzipReader, paths::find_supplemental_transcripts, reader::universal_line};
 use crate::model::SessionRow;
 
 pub const REVERSE_BLOCK_BYTES: usize = 65_536;
@@ -229,23 +229,135 @@ pub enum TranscriptReferenceError {
 }
 
 impl TranscriptReference {
+    /// Resolve a session's recorded transcript for this machine.
+    ///
+    /// Ownership is checked before any filesystem access. The recorded path and its
+    /// supplementals must resolve inside a transcript root. The archive candidate is
+    /// the session's own file in the archive directory. Falling back to discovery or
+    /// the archive when the recorded path is absent stays with the caller.
     pub fn from_session_row(
-        _row: &SessionRow,
-        _local_machine_id: Uuid,
-        _roots: &TranscriptRoots<'_>,
+        row: &SessionRow,
+        local_machine_id: Uuid,
+        roots: &TranscriptRoots<'_>,
     ) -> Result<Self, TranscriptReferenceError> {
-        Err(TranscriptReferenceError::Unreadable(unsupported()))
+        if local_machine_id.is_nil() || row.machine_id != local_machine_id {
+            return Err(TranscriptReferenceError::ForeignMachine);
+        }
+        let primary = match row.transcript_path.as_deref() {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => return Err(TranscriptReferenceError::NoTranscript),
+        };
+        let resolved_roots = roots
+            .transcript_roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .collect::<Vec<_>>();
+        let confine = |path: &Path| {
+            let resolved = resolve_path(path)?;
+            if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
+                Ok(())
+            } else {
+                Err(TranscriptReferenceError::OutsideRoots)
+            }
+        };
+        // Supplemental discovery reads the primary, so the primary is confined first.
+        confine(&primary)?;
+        let supplementals = find_supplemental_transcripts(&row.source, &primary);
+        for path in &supplementals {
+            confine(path)?;
+        }
+        let archive_candidate =
+            archive_file_name(&row.external_id).map(|name| roots.archive_dir.join(name));
+        let archive_mtime = match archive_candidate.as_deref().map(std::fs::metadata) {
+            Some(Ok(metadata)) if metadata.is_file() => Some(
+                metadata
+                    .modified()
+                    .map_err(TranscriptReferenceError::Unreadable)?,
+            ),
+            Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(TranscriptReferenceError::Unreadable(error));
+            }
+            _ => None,
+        };
+        Ok(Self {
+            primary,
+            supplementals,
+            archive_candidate,
+            archive_mtime,
+            local_machine_id,
+        })
     }
 
     pub fn open_primary(&self) -> Result<File, TranscriptReferenceError> {
-        Err(TranscriptReferenceError::Unreadable(unsupported()))
+        open_regular(&self.primary)
     }
 
     pub fn open_archive(&self) -> Result<File, TranscriptReferenceError> {
-        Err(TranscriptReferenceError::Unreadable(unsupported()))
+        self.archive_candidate
+            .as_deref()
+            .map_or(Err(TranscriptReferenceError::Missing), open_regular)
     }
 }
 
-fn unsupported() -> io::Error {
-    io::Error::from(io::ErrorKind::Unsupported)
+/// Resolve links in `path`. An absent entry resolves through its parent; a
+/// dangling link is refused because its target cannot be confined.
+fn resolve_path(path: &Path) -> Result<PathBuf, TranscriptReferenceError> {
+    let error = match path.canonicalize() {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) => error,
+    };
+    if error.kind() != io::ErrorKind::NotFound {
+        return Err(TranscriptReferenceError::Unreadable(error));
+    }
+    if path.symlink_metadata().is_ok() {
+        return Err(TranscriptReferenceError::OutsideRoots);
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(TranscriptReferenceError::OutsideRoots);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    match parent.canonicalize() {
+        Ok(resolved) => Ok(resolved.join(name)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(TranscriptReferenceError::Missing)
+        }
+        Err(error) => Err(TranscriptReferenceError::Unreadable(error)),
+    }
+}
+
+/// The archive file name for a session, when its external id names one file.
+fn archive_file_name(external_id: &str) -> Option<String> {
+    let admitted =
+        !matches!(external_id, "" | "." | "..") && !external_id.contains(['/', '\\', '\0']);
+    admitted.then(|| format!("{external_id}.jsonl.gz"))
+}
+
+/// Open a file for reading and admit it only when the handle is a regular file.
+fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError> {
+    let mut options = File::options();
+    options.read(true);
+    // A FIFO opened without O_NONBLOCK waits for a writer; the handle check below
+    // refuses it. Regular-file reads ignore the flag.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => TranscriptReferenceError::Missing,
+        _ => TranscriptReferenceError::Unreadable(error),
+    })?;
+    match file.metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(file),
+        Ok(_) => Err(TranscriptReferenceError::Unreadable(not_regular())),
+        Err(error) => Err(TranscriptReferenceError::Unreadable(error)),
+    }
+}
+
+fn not_regular() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "transcript is not a regular file",
+    )
 }
