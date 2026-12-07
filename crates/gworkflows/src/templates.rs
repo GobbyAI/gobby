@@ -507,4 +507,110 @@ mod tests {
             "{rendered:?}"
         );
     }
+
+    // D84 (lead ruling 9cad4ce7): native results that differ from Jinja2's. Each comment
+    // gives Jinja2's measured result.
+    fn rendered_in_both_modes(source: &str) -> [Result<String, super::RenderError>; 2] {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        [TemplateMode::Rule, TemplateMode::Prompt]
+            .map(|mode| templates.render(mode, source, &context))
+    }
+
+    #[test]
+    fn native_filesizeformat_keeps_a_fractional_byte_count() {
+        // Jinja2: '13 Bytes'.
+        let expected = Ok("13.5 Bytes".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ 13.5 | filesizeformat }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_filesizeformat_scales_a_negative_size() {
+        // Jinja2: '-2048 Bytes'.
+        let expected = Ok("-2.0 kB".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ -2048 | filesizeformat }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_filesizeformat_refuses_a_numeric_string() {
+        // Jinja2: '13 Bytes'.
+        let source = "{{ '13' | filesizeformat }}";
+        let [rule, prompt] = rendered_in_both_modes(source);
+        assert_eq!(rule, Ok(source.to_owned()));
+        assert!(
+            matches!(prompt, Err(super::RenderError::Template(_))),
+            "{prompt:?}"
+        );
+    }
+
+    #[test]
+    fn native_striptags_keeps_an_unknown_entity() {
+        // Jinja2: 'x © y'.
+        let expected = Ok("x &copy; y".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ 'x &copy; y' | striptags }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_urlencode_escapes_a_tilde() {
+        // Jinja2: 'a~b'.
+        let expected = Ok("a%7Eb".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ 'a~b' | urlencode }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_urlencode_keeps_mapping_slashes_and_spaces_as_percent() {
+        // Jinja2: 'q=my+search&p=a%2Fb'.
+        let expected = Ok("q=my%20search&p=a/b".to_owned());
+        assert_eq!(
+            rendered_in_both_modes("{{ {'q': 'my search', 'p': 'a/b'} | urlencode }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_urlencode_of_none_is_empty() {
+        // Jinja2: 'None'.
+        let expected = Ok(String::new());
+        assert_eq!(
+            rendered_in_both_modes("{{ none | urlencode }}"),
+            [expected.clone(), expected]
+        );
+    }
+
+    #[test]
+    fn native_random_of_an_empty_sequence_names_no_reason() {
+        // Jinja2 prompt mode: UndefinedError 'No random item, sequence was empty.'
+        let [_, prompt] = rendered_in_both_modes("{{ [] | random }}");
+        assert_eq!(
+            prompt,
+            Err(super::RenderError::Undefined("undefined value".to_owned()))
+        );
+    }
+
+    #[test]
+    fn native_random_is_seeded_by_a_rand_seed_variable() {
+        // Jinja2 ignores RAND_SEED and draws from Python's random module.
+        let templates = Templates::new();
+        let mut context = serde_json::Map::new();
+        context.insert("RAND_SEED".to_owned(), serde_json::json!(7));
+        let source = "{{ ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] | random }}";
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            for _ in 0..3 {
+                let rendered = templates.render(mode, source, &context);
+                assert_eq!(rendered.as_deref().ok(), Some("a"), "{mode:?}");
+            }
+        }
+    }
 }
