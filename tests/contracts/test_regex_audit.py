@@ -434,6 +434,7 @@ def _recomputed_stable(
 def test_recomputed_stability_expands_each_points_set_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _point_mask.cache_clear()
     traversals: Counter[RangeSet] = Counter()
 
     class CountedRanges(tuple[tuple[int, int], ...]):
