@@ -1,0 +1,50 @@
+{
+  "kind": "execute_markers",
+  "rows": {
+    "machine_mismatch": {
+      "status": 403,
+      "body": {"code": "hook_machine_mismatch"},
+      "adapter_calls": 0
+    },
+    "first_delivery": {
+      "status": 200,
+      "body": {"continue": true},
+      "adapter_calls": 1
+    },
+    "duplicate_terminal_response": {
+      "status": 200,
+      "body": {"continue": true},
+      "adapter_calls": 1
+    },
+    "processing": {
+      "status": 409,
+      "body": {"status": "processing", "reason": "duplicate envelope already processing"},
+      "adapter_calls": 1
+    },
+    "malformed_marker": {
+      "status": 409,
+      "body": {"status": "malformed_marker", "reason": "duplicate envelope marker malformed"},
+      "adapter_calls": 1
+    },
+    "processed_without_response": {
+      "status": 409,
+      "body": {"status": "processed", "reason": "duplicate envelope previously processed"},
+      "adapter_calls": 1
+    },
+    "stop_fresh": {
+      "status": 200,
+      "body": {"decision": "block", "reason": "synthetic stop hold"},
+      "adapter_calls": 1
+    },
+    "stop_grace_elapsed": {
+      "status": 200,
+      "body": {"continue": true},
+      "adapter_calls": 2
+    },
+    "stop_before_epoch": {
+      "status": 200,
+      "body": {"continue": true},
+      "adapter_calls": 3
+    }
+  }
+}
