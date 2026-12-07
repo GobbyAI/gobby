@@ -58,6 +58,16 @@ pub struct NativeRoute {
 pub const NATIVE_ROUTES: &[NativeRoute] = &[
     NativeRoute {
         method: Method::GET,
+        path: "/api/config/schema",
+        callers: &[
+            CallerClass::ApiKey,
+            CallerClass::BreakGlass,
+            CallerClass::Browser,
+        ],
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
         path: "/api/config/effective",
         callers: &[CallerClass::ApiKey],
         gate: None,
@@ -218,6 +228,7 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
     let filter = MethodFilter::try_from(row.method.clone())
         .expect("native routes use standard HTTP methods");
     match (&row.method, row.path) {
+        (&Method::GET, "/api/config/schema") => on(filter, config::schema),
         (_, "/api/config/effective") => on(filter, config::effective),
         (_, CONFIG_PATH) => on(filter, grant::runtime_config),
         (_, HANDSHAKE_PATH) => on(filter, handshake::handshake),

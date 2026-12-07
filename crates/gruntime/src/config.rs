@@ -1,4 +1,4 @@
-//! `GET /api/config/effective` over Python's published active configuration.
+//! Public config schema and effective reads over Python's published active configuration.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -154,6 +154,11 @@ fn is_unresolved(value: &str) -> bool {
                 .find(['{', '}'])
                 .is_some_and(|close| value.as_bytes()[index + 2 + close] == b'}')
         })
+}
+
+/// The public registry projection depends only on the compiled contract.
+pub(crate) async fn schema() -> Response<Body> {
+    json_response(StatusCode::OK, gobby_core::config::public_config_schema())
 }
 
 pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Response<Body> {

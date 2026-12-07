@@ -543,6 +543,12 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
         let route = format!("{} {}", row.method, row.path);
         // Written out here, so a widened manifest row fails this test.
         let callers: &[CallerClass] = match row.path {
+            // R23: confined browsers join with their project selector (row 14).
+            "/api/config/schema" => &[
+                CallerClass::ApiKey,
+                CallerClass::BreakGlass,
+                CallerClass::Browser,
+            ],
             "/api/config/effective" => &[CallerClass::ApiKey],
             "/api/runtime/config" => &[CallerClass::ApiKey, CallerClass::Agent],
             "/api/runtime/handshake" => &[
