@@ -81,11 +81,27 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "ai": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "ai-embedding-switch": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "providers": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "rules": {
       "parity": "proxy",
       "origin": "python"
     },
     "checkouts": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "source_control": {
       "parity": "proxy",
       "origin": "python"
     }

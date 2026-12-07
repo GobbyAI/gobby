@@ -171,13 +171,16 @@ fn done_run(evidence: fn(&str, &str, &str) -> String) -> Run {
     let repo = owning("None.");
     let base_sha = repo.git(&["rev-parse", "0.9.0"]);
     let (red, green) = red_and_green(&repo);
-    let text = evidence(&base_sha, &red, &green);
+    check_done(&repo, &evidence(&base_sha, &red, &green))
+}
+
+fn check_done(repo: &Repo, evidence: &str) -> Run {
     let rows = [
-        ("SURF-A-1", "done", text.as_str()),
+        ("SURF-A-1", "done", evidence),
         ("SURF-A-2", "partial", NOTE),
     ];
-    commit_status(&repo, &status(CHUNK, &rows));
-    check(&repo, CHUNK, &["12"])
+    commit_status(repo, &status(CHUNK, &rows));
+    check(repo, CHUNK, &["12"])
 }
 
 /// A status file for `id` with the given (row, status, evidence) rows.
@@ -501,20 +504,63 @@ fn done_row_without_green_is_refused() {
     assert_refused(&run, &[STATUS, "SURF-A-1"]);
 }
 
-/// Contract: a `done` row whose SHAs are outside the range is refused. The base commit `0.9.0`
-/// is outside `0.9.0..HEAD`.
+#[test]
+fn done_row_with_landed_red_and_green_passes() {
+    let repo = owning("None.");
+    let (red, green) = red_and_green(&repo);
+    repo.git(&["branch", "-f", "0.9.0", &green]);
+    assert_clean(&check_done(&repo, &done_evidence(short(&red), &green)));
+}
+
+#[test]
+fn done_row_with_landed_red_and_in_range_green_passes() {
+    assert_clean(&done_run(|base, _, green| done_evidence(base, green)));
+}
+
+/// The red commit is on a branch that neither `0.9.0` nor `slice` contains.
 #[test]
 fn done_row_sha_outside_range_is_refused() {
-    let run = done_run(|base, _, green| format!("red {base} green {green} test cargo test slice"));
-    assert_refused(&run, &[STATUS, "SURF-A-1"]);
+    let repo = owning("None.");
+    repo.git(&["checkout", "-q", "-b", "unrelated", "0.9.0"]);
+    let unrelated = touch(&repo, 2, "[gobby-#12] test: unrelated commit");
+    repo.git(&["checkout", "-q", "slice"]);
+    let (_, green) = red_and_green(&repo);
+    let run = check_done(&repo, &done_evidence(&unrelated, &green));
+    assert_refused(
+        &run,
+        &[&format!(
+            "{STATUS}: row SURF-A-1 evidence: red {unrelated} is not in 0.9.0..HEAD"
+        )],
+    );
 }
 
 /// Contract: a `done` row whose red commit is not an ancestor of its green commit is refused.
 /// Both SHAs are in the range; the evidence swaps them.
 #[test]
 fn done_row_red_not_ancestor_of_green_is_refused() {
-    let run = done_run(|_, red, green| format!("red {green} green {red} test cargo test slice"));
-    assert_refused(&run, &[STATUS, "SURF-A-1"]);
+    let repo = owning("None.");
+    let (red, green) = red_and_green(&repo);
+    assert_reversed_evidence_refused(&repo, &red, &green);
+}
+
+#[test]
+fn done_row_with_reversed_landed_commits_is_refused() {
+    let repo = owning("None.");
+    let (red, green) = red_and_green(&repo);
+    repo.git(&["branch", "-f", "0.9.0", &green]);
+    assert_reversed_evidence_refused(&repo, &red, &green);
+}
+
+fn assert_reversed_evidence_refused(repo: &Repo, red: &str, green: &str) {
+    let run = check_done(repo, &done_evidence(green, red));
+    assert_refused(
+        &run,
+        &[&format!(
+            "{STATUS}: row SURF-A-1 evidence: red {} is not an ancestor of green {}",
+            short(green),
+            short(red)
+        )],
+    );
 }
 
 /// Contract: `red <sha> green <sha> test <command>`, with both SHAs in the range and red an

@@ -407,6 +407,15 @@ class TestSecretStoreSet:
         with pytest.raises(ValueError, match="Invalid category"):
             store.set("KEY", "value", category="invalid")
 
+    def test_set_invalid_category_lists_categories_sorted(self, store: SecretStore) -> None:
+        # Set iteration order varies with PYTHONHASHSEED; the recorded 400 body must not.
+        with pytest.raises(ValueError) as excinfo:
+            store.set("KEY", "value", category="invalid")
+        assert str(excinfo.value) == (
+            "Invalid category 'invalid'. Must be one of: "
+            "['general', 'integration', 'llm', 'mcp_server', 'memory']"
+        )
+
     def test_set_all_valid_categories(self, store: SecretStore) -> None:
         for i, cat in enumerate(VALID_CATEGORIES):
             info = store.set(f"KEY_{cat}", f"val_{i}", category=cat)
