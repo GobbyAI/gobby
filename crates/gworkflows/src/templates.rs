@@ -295,6 +295,84 @@ impl Templates {
 mod tests {
     use super::{CompileError, TemplateMode, Templates};
 
+    #[test]
+    fn unused_filter_center_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | center }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'center'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_forceescape_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | forceescape }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'forceescape'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_urlize_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | urlize }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'urlize'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_xmlattr_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | xmlattr }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'xmlattr'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_wordcount_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | wordcount }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'wordcount'.".to_owned()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_filter_wordwrap_is_refused() {
+        let templates = Templates::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert_eq!(
+                templates.compile(mode, "{{ 'sample' | wordwrap }}"),
+                Err(CompileError::UnknownName(
+                    "No filter named 'wordwrap'.".to_owned()
+                ))
+            );
+        }
+    }
+
     // Jinja2 renders these as 'a\\/b', '\U0001f600', '\x07', 'ab' and 'ab' joined
     // before the regex runs; minijinja's value differs, so each is refused.
     #[test]
