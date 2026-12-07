@@ -2773,7 +2773,9 @@ dependencies = [
  "chrono",
  "gobby-core",
  "serde_json",
+ "sha2 0.11.0",
  "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]
