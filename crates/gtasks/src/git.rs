@@ -336,6 +336,16 @@ struct Identity(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
 /// `_stat_existing_dir` / `_open_dir_no_symlinks`: walk `path` one component at a time,
 /// refusing a symlink or non-directory component, and open each directory.
 fn stat_existing_dir(path: &Path, label: &str) -> Result<Identity, String> {
+    walk_existing_dir(path, label, |_| {})
+}
+
+/// The walk behind [`stat_existing_dir`]. `before_open` runs between a component's check
+/// and its open, where a test swaps the component for a symlink.
+fn walk_existing_dir(
+    path: &Path,
+    label: &str,
+    mut before_open: impl FnMut(&Path),
+) -> Result<Identity, String> {
     if !path.is_absolute() {
         return Err(format!(
             "{label} must be an absolute path: {}",
@@ -369,6 +379,7 @@ fn stat_existing_dir(path: &Path, label: &str) -> Result<Identity, String> {
         if !metadata.is_dir() {
             return Err(format!("{label} is not a directory: {}", path.display()));
         }
+        before_open(&current);
         // Python opens each directory, so an unreadable one is refused here too.
         #[cfg(unix)]
         std::fs::File::open(&current).map_err(|error| fail(&error))?;
@@ -424,4 +435,60 @@ fn is_same_or_descendant(candidate: &Path, candidate_identity: &Identity, root: 
         }
     }
     false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::walk_existing_dir;
+
+    /// A scratch tree under the real (symlink-free) temp directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical temp dir")
+                .join(format!("gtasks-{name}-{}", std::process::id()));
+            std::fs::create_dir(&base).expect("scratch dir");
+            Self(base)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `_open_dir_no_symlinks` opens each component relative to its parent with
+    /// `O_NOFOLLOW`, so a component swapped for a symlink after its check is refused by
+    /// the open itself (security review F2, ruling ccc0c1e8). The walk must never reach
+    /// the swapped-in directory.
+    #[test]
+    fn a_component_swapped_for_a_symlink_after_its_check_is_refused() {
+        let scratch = Scratch::new("swap");
+        let real = scratch.0.join("real");
+        let decoy = scratch.0.join("decoy");
+        std::fs::create_dir_all(real.join("inner")).expect("checked tree");
+        std::fs::create_dir_all(decoy.join("inner")).expect("decoy tree");
+        let target = real.join("inner");
+
+        let result = walk_existing_dir(&target, "project_path", |current: &Path| {
+            if current == real {
+                std::fs::rename(&real, scratch.0.join("moved")).expect("move the checked dir");
+                std::os::unix::fs::symlink(&decoy, &real).expect("swap in a symlink");
+            }
+        });
+
+        assert_eq!(
+            result.err(),
+            Some(format!(
+                "project_path contains symlink component: {}",
+                target.display()
+            ))
+        );
+    }
 }
