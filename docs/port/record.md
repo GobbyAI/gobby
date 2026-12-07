@@ -6798,6 +6798,7 @@ The exception covers the deletions and the rewrites they required, with no other
 <!-- gport:kept found:R-RETIRE -->
 - Windows daemon startup stops at R-RETIRE landing until S18 (#26175) boots the Python worker under `gdaemon`. Windows remains a 1.0 target under ruling 31.
 - The real-provider composer matrix in `tests/e2e/test_composer_live_proof.py` using the converted `gdaemon` launcher is owed at final validation (coordinator c0498caa).
+- The installed-wheel UI runtime smoke in `tests/packaging/test_installed_wheel_ui_smoke.py`, including the packaged index byte comparison, is owed at final validation; owner R-RETIRE lead gobby#23251. The exact catch-up `18d965c7fabc` wheel built offline, but installation failed before daemon startup because the offline cache could not resolve `psutil>=6.1.0`. A frozen lock-derived constraints resolution-only probe also failed for `psutil==6.1.1`; no fetch or cache preseeding was performed (coordinator 5a6ffca6).
 <!-- gport:end found:R-RETIRE -->
 
 ### PROJ-1
