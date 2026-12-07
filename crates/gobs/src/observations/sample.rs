@@ -129,12 +129,20 @@ impl Node {
                 )
             }
             Some(b'-' | b'0'..=b'9') if text.contains(['.', 'e', 'E']) => {
-                Self::Float(serde_json::from_str(text)?)
+                Self::Float(number_value(text, "<float>"))
             }
-            Some(b'-' | b'0'..=b'9') => Self::Int(serde_json::from_str(text)?),
+            Some(b'-' | b'0'..=b'9') => Self::Int(number_value(text, "<int>")),
             _ => Self::from_value(&serde_json::from_str(text)?),
         })
     }
+}
+
+/// The redacted view of a number. `RawValue` has already checked the JSON
+/// grammar, so a parse failure here means only that the number is outside
+/// what a `Value` holds (such as 401 digits or 1e400). Its class still feeds
+/// the hash, and the view shows its shape.
+fn number_value(text: &str, shape: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::from(shape))
 }
 
 /// The structure fed to the hash, serialized with sorted keys.

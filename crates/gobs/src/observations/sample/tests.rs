@@ -41,6 +41,17 @@ fn text_numbers_take_their_python_class_from_spelling() {
 }
 
 #[test]
+fn text_numbers_beyond_a_value_keep_their_class() {
+    let big_int = format!(r#"{{"n":1{}}}"#, "0".repeat(400));
+    let int_sample = RedactedSample::from_json_text(&big_int).expect("sample text");
+    assert_eq!(int_sample.hash(), INT_HASH);
+    assert_eq!(int_sample.redacted()["n"], "<int>");
+    let float_sample = RedactedSample::from_json_text(r#"{"n":1e400}"#).expect("sample text");
+    assert_eq!(float_sample.hash(), FLOAT_HASH);
+    assert_eq!(float_sample.redacted()["n"], "<float>");
+}
+
+#[test]
 fn text_and_value_constructors_agree() {
     let value = json!({
         "MiXeD_input_TOKENS": "synthetic-text-sentinel",
