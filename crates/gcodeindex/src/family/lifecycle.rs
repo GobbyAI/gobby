@@ -1,13 +1,12 @@
-use axum::Json;
 use axum::http::{StatusCode, request::Parts};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use gobby_code::node::hub::family_lifecycle;
 use gobby_core::admission;
 use gobby_core::family::FamilyContext;
 use serde_json::{Value, json};
 
 use super::graph::{falkor_config, graph_project, graph_state};
-use super::{grant_project, graph_failure};
+use super::{grant_project, graph_failure, json_response};
 
 pub(super) enum Action {
     Clear,
@@ -17,13 +16,12 @@ pub(super) enum Action {
 pub(super) async fn serve(context: &FamilyContext, parts: &Parts, action: Action) -> Response {
     match run(context, parts, action).await {
         Ok(body) if body.get("success").and_then(Value::as_bool) == Some(true) => {
-            Json(body).into_response()
+            json_response(StatusCode::OK, &body)
         }
-        Ok(body) => (
+        Ok(body) => json_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({"detail": body.get("error").cloned().unwrap_or_else(|| json!("Unknown error"))})),
-        )
-            .into_response(),
+            &json!({"detail": body.get("error").cloned().unwrap_or_else(|| json!("Unknown error"))}),
+        ),
         Err(response) => *response,
     }
 }

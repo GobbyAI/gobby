@@ -1,19 +1,18 @@
 use std::collections::BTreeMap;
 
-use axum::Json;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use gobby_code::node::hub::graph_views::{self, GraphPathResponse};
 use gobby_core::family::FamilyContext;
 use serde_json::{Value, json};
 
 use super::graph::{falkor_config, graph_project, graph_state, validate_value};
 use super::search::integer_text;
-use super::{detail, graph_failure};
+use super::{detail, graph_failure, json_response};
 
 pub(super) async fn serve(context: &FamilyContext, query: Option<&str>) -> Response {
     match read(context, query.unwrap_or_default()).await {
-        Ok(body) => Json(body).into_response(),
+        Ok(body) => json_response(StatusCode::OK, &body),
         Err(response) => *response,
     }
 }
@@ -101,11 +100,8 @@ fn max_depth(raw: Option<&str>, errors: &mut Vec<Value>) -> Option<usize> {
 }
 
 fn query_errors(errors: Vec<Value>) -> Box<Response> {
-    Box::new(
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"detail": errors})),
-        )
-            .into_response(),
-    )
+    Box::new(json_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &json!({"detail": errors}),
+    ))
 }

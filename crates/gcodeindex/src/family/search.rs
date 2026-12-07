@@ -1,8 +1,7 @@
 use std::path::Path;
 
-use axum::Json;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use gobby_code::node::{NodeScope, hub::HubScope, hub::family_search};
 use gobby_core::bootstrap::postgres_database_url_from_bootstrap_file;
 use gobby_core::family::FamilyContext;
@@ -11,11 +10,11 @@ use gobby_core::machine::read_machine_id_from_home;
 use serde_json::{Map, Value, json};
 use url::form_urlencoded;
 
-use super::{detail, graph_failure};
+use super::{detail, graph_failure, json_response};
 
 pub(super) async fn serve(context: &FamilyContext, query: Option<&str>) -> Response {
     match search(context, query).await {
-        Ok(body) => Json(body).into_response(),
+        Ok(body) => json_response(StatusCode::OK, &body),
         Err(response) => *response,
     }
 }
@@ -149,12 +148,10 @@ impl SearchArgs {
             },
         };
         if !errors.is_empty() {
-            return Err((
+            return Err(Box::new(json_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"detail": errors})),
-            )
-                .into_response()
-                .into());
+                &json!({"detail": errors}),
+            )));
         }
         Ok(Self {
             project_id,
