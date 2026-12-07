@@ -298,6 +298,9 @@ fn sweep_releases_stale_claims_without_touching_protected_or_historical_state() 
                 );
                 before["updated_at"] = after["updated_at"].clone();
                 before["claimed_by_session_id"] = Value::Null;
+                // The shared schema derives the bucket from the claim transition
+                // (migration 477, tasks_state_bucket_au), as it does in Python.
+                before["state_bucket"] = json!("open");
             }
             assert_eq!(after, before, "{}", case.name);
             let rows = expected_all.as_array_mut().expect("task snapshot array");
