@@ -539,6 +539,42 @@ fn interpreter_paths_retains_syntax_fallback_and_protects_resource_failures() {
 }
 
 #[test]
+fn credential_parser_dispositions_protect_with_fixed_causes() {
+    // Coordinator b8db7954: inject the typed production disposition rather than
+    // generating malformed source. The benign interpreter operand is data only.
+    for cause in ["unsupported", "decode", "value"] {
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": "node -e '42'", "home": "/synthetic/home", "parse_fixture": cause}),
+            [],
+            Ok(json!({"protected": true, "cause": cause})),
+        );
+    }
+}
+
+#[test]
+fn credential_fold_limit_disposition_protects_with_fixed_cause() {
+    // Coordinator b8db7954: typed fold-budget failure, no amplified expression.
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": "node -e '42'", "home": "/synthetic/home", "fold_fixture": "limit"}),
+        [],
+        Ok(json!({"protected": true, "cause": "fold"})),
+    );
+}
+
+#[test]
+fn credential_empty_root_set_protects_with_fixed_cause() {
+    // Coordinator b8db7954: absence of a trusted root must fail closed.
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": "node -e '42'", "home": "/synthetic/home", "roots": []}),
+        [],
+        Ok(json!({"protected": true, "cause": "roots"})),
+    );
+}
+
+#[test]
 fn definition_pin_parser_keeps_syntax_fallback_and_refuses_resource_failure() {
     // condition_helpers_definition_pins.py:194–211 checks YAML and regex after
     // SyntaxError. Use a single-word synthetic name to avoid the prose detector.
