@@ -1164,7 +1164,7 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
                     let mut groups = steps::groups();
                     groups.push(GroupSpec {
                         group: PARKS_ON_STOP.to_owned(),
-                        origin: GroupOrigin::GenerationNative,
+                        origin: GroupOrigin::LeaseNative,
                         segments: vec![SegmentSpec::Native {
                             step: PARKS_ON_STOP.to_owned(),
                             skip_rest_on_error: false,

@@ -147,8 +147,8 @@ async fn outlived_warn_names_each_task_still_running() {
     let stuck = ProbeNative::new("stuck-step", Duration::from_secs(86_400));
     let quick = ProbeNative::new("quick-step", SECOND);
     let registry = Arc::new(Registry::new(vec![
-        native_group("ticker", "stuck-step", 10 * SECOND),
-        native_group("sprinter", "quick-step", 10 * SECOND),
+        lease_group("ticker", "stuck-step", 10 * SECOND),
+        lease_group("sprinter", "quick-step", 10 * SECOND),
     ]));
     let _ = registry.bind_native("stuck-step", Arc::new(stuck.clone()));
     let _ = registry.bind_native("quick-step", Arc::new(quick.clone()));

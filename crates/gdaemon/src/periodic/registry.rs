@@ -39,7 +39,9 @@ pub enum GroupOrigin {
     /// A row of the worker's loop inventory. It starts only from an agreeing
     /// `periodic.schedule` reply, whatever its bound natives.
     WorkerRow,
-    /// A group a native owner declares. Until its readiness lands it starts at lease entry.
+    /// A group a native owner declares. It starts for each attached generation once that
+    /// generation's gate opens, its slots succeed and its owner's ready receipt holds; the
+    /// generation's replacement stops and joins it before the successor starts.
     GenerationNative,
     /// A lease-owned native group (the test-schema sweep, native cron). It starts at lease
     /// entry and never takes part in schedule agreement.
@@ -277,9 +279,12 @@ struct RegistryState {
     generation: Option<u64>,
     /// Groups whose interval and failure retry resolve from each attempt's captured epoch.
     cadences: BTreeMap<String, CapturedCadence>,
-    #[cfg(test)]
-    readiness: BTreeMap<String, fn(u64) -> bool>,
+    /// Generation-native groups whose owner must hold a ready receipt for the generation.
+    readiness: BTreeMap<String, ReadyReceipt>,
 }
+
+/// Whether a native owner holds its ready receipt for an admitted generation.
+pub type ReadyReceipt = fn(u64) -> bool;
 
 /// Resolves a group's interval and its declared failure retry from a captured epoch.
 pub type CapturedCadence = fn(&ConfigEpoch) -> (Duration, Option<Duration>);
@@ -305,7 +310,6 @@ impl Registry {
                 statuses,
                 generation: None,
                 cadences: BTreeMap::new(),
-                #[cfg(test)]
                 readiness: BTreeMap::new(),
             }),
             capture: None,
@@ -330,9 +334,19 @@ impl Registry {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_ready(self, group: &str, predicate: fn(u64) -> bool) -> Self {
-        self.state().readiness.insert(group.to_owned(), predicate);
+    pub(crate) fn with_ready(self, group: &str, predicate: ReadyReceipt) -> Self {
+        self.set_ready(group, predicate);
         self
+    }
+
+    /// Starts generation-native `group` only for a generation its owner reports ready.
+    pub(crate) fn set_ready(&self, group: &str, predicate: ReadyReceipt) {
+        self.state().readiness.insert(group.to_owned(), predicate);
+    }
+
+    /// The ready receipt of `group`, if its owner declared one.
+    pub(crate) fn ready(&self, group: &str) -> Option<ReadyReceipt> {
+        self.state().readiness.get(group).copied()
     }
 
     /// Times `group` from each attempt's captured epoch instead of its fixed cadence.
@@ -418,14 +432,14 @@ impl Registry {
         bound
     }
 
-    /// Sets the generation whose op-group results are recorded, and clears every op group's
-    /// admission state.
+    /// Sets the generation whose results are recorded, and clears the admission state of every
+    /// group that belongs to a generation: op groups and generation-native groups.
     pub(crate) fn set_generation(&self, generation: Option<u64>) {
         let mut guard = self.state();
         let state = &mut *guard;
         state.generation = generation;
         for (spec, status) in state.groups.iter().zip(state.statuses.iter_mut()) {
-            if spec.origin == GroupOrigin::WorkerRow {
+            if spec.origin != GroupOrigin::LeaseNative {
                 status.enabled = false;
                 status.withheld = None;
                 status.refused = None;

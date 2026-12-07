@@ -211,6 +211,9 @@ fn bind_natives(
                 if let Some(resolve) = entry.cadence {
                     registry.set_captured_cadence(entry.group, resolve);
                 }
+                if let Some(ready) = entry.ready {
+                    registry.set_ready(entry.group, ready);
+                }
             }
             Err(error) => tracing::warn!(
                 target: "gobby.lifecycle",

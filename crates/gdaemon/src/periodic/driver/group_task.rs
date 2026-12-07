@@ -152,19 +152,24 @@ pub(super) struct GroupTask {
     pub(super) index: usize,
     pub(super) spec: GroupSpec,
     pub(super) mode: watch::Receiver<Mode>,
+    /// Fires when the lease stops, or for a generation-native group when its generation is
+    /// replaced or detached.
     pub(super) native_stop: watch::Receiver<bool>,
+    /// The generation a generation-native group runs for; its results are fenced to it.
+    pub(super) generation: Option<u64>,
 }
 
 impl GroupTask {
     fn stopped(&self) -> bool {
-        *self.mode.borrow() != Mode::Run
+        *self.mode.borrow() != Mode::Run || *self.native_stop.borrow()
     }
 
-    /// Sleeps until `due`. False when the lease stopped first.
+    /// Sleeps until `due`. False when the lease or the group's generation stopped first.
     async fn sleep_until(&mut self, due: Instant) -> bool {
         tokio::select! {
             () = sleep_until(due) => true,
             _ = stopping(&mut self.mode) => false,
+            _ = self.native_stop.wait_for(|stopped| *stopped) => false,
         }
     }
 
@@ -199,7 +204,10 @@ impl GroupTask {
         first_run: Duration,
         plan: Vec<PlanSegment>,
     ) {
-        let generation = worker.as_ref().map(|worker| worker.generation);
+        let generation = worker
+            .as_ref()
+            .map(|worker| worker.generation)
+            .or(self.generation);
         let mut due = Instant::now() + first_run;
         let mut seq: u64 = 0;
         loop {
@@ -481,9 +489,11 @@ impl GroupTask {
                 ));
             }
             _ = stopping(&mut self.mode) => None,
+            _ = self.native_stop.wait_for(|stopped| *stopped) => None,
         };
         let Some(outcome) = outcome else {
-            // The step was told to stop with the lease; it gets a bounded time to do so.
+            // The step was told to stop with the lease or its generation; it gets a bounded
+            // time to do so.
             let _ = timeout(NATIVE_STOP_BOUND, run).await;
             return Err(Halt::Exit);
         };

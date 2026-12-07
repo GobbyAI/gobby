@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gobby_core::write_fence::WriteFence;
 
 use crate::periodic::agent_monitor;
-use crate::periodic::registry::{CapturedCadence, GroupSpec, NativeStep};
+use crate::periodic::registry::{CapturedCadence, GroupSpec, NativeStep, ReadyReceipt};
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 
@@ -41,8 +41,9 @@ pub struct NativeEntry {
     /// Resolves the group's interval and failure retry from each attempt's captured epoch.
     /// `None` keeps the group's fixed or worker-selected cadence.
     pub cadence: Option<CapturedCadence>,
-    /// Whether the owner has a ready receipt for the admitted generation.
-    pub ready: Option<fn(u64) -> bool>,
+    /// Whether the owner has a ready receipt for the admitted generation. `None` starts the
+    /// group for every admitted generation whose slots succeeded.
+    pub ready: Option<ReadyReceipt>,
 }
 
 impl NativeEntry {
@@ -97,7 +98,7 @@ impl NativeEntry {
     }
 
     /// Requires the owner's ready receipt for the admitted generation.
-    pub const fn ready(self, predicate: fn(u64) -> bool) -> Self {
+    pub const fn ready(self, predicate: ReadyReceipt) -> Self {
         Self {
             ready: Some(predicate),
             ..self

@@ -434,7 +434,7 @@ async fn stale_schedule_cannot_displace_the_active_generation() {
 async fn native_delay_anchors_at_finish() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let probe = ProbeNative::new("anchored-step", SECOND);
-    let registry = Arc::new(Registry::new(vec![native_group(
+    let registry = Arc::new(Registry::new(vec![lease_group(
         "anchored",
         "anchored-step",
         10 * SECOND,
@@ -612,8 +612,8 @@ async fn captured_native_interval_and_retry() {
     };
     let registry = Arc::new(
         Registry::new(vec![
-            native_group("dynamic", "dynamic-step", 60 * SECOND),
-            native_group("fixed", "fixed-step", 600 * SECOND),
+            lease_group("dynamic", "dynamic-step", 60 * SECOND),
+            lease_group("fixed", "fixed-step", 600 * SECOND),
         ])
         .with_attempt_capture(move || source.lock().unwrap().clone())
         .with_captured_cadence("dynamic", retry_cadence),

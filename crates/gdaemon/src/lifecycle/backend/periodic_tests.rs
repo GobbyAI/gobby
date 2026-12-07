@@ -125,10 +125,11 @@ fn python_group(name: &str, slots: Vec<RecoverySlot>) -> GroupSpec {
     }
 }
 
+/// A lease-owned native group: it runs under the lease lifetime, whatever its generations.
 fn native_group() -> GroupSpec {
     GroupSpec {
         group: NATIVE_GROUP.to_owned(),
-        origin: GroupOrigin::GenerationNative,
+        origin: GroupOrigin::LeaseNative,
         segments: vec![SegmentSpec::Native {
             step: NATIVE_STEP.to_owned(),
             skip_rest_on_error: false,

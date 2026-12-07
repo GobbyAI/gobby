@@ -456,6 +456,14 @@ fn native_group(name: &str, step: &str, next: Duration) -> GroupSpec {
     }
 }
 
+/// A native group the lease owns: it starts at lease entry, with no generation attached.
+fn lease_group(name: &str, step: &str, next: Duration) -> GroupSpec {
+    GroupSpec {
+        origin: GroupOrigin::LeaseNative,
+        ..native_group(name, step, next)
+    }
+}
+
 fn driver(registry: &Arc<Registry>) -> DriverHandle {
     start(
         RunnerMode::Rust,
@@ -1367,7 +1375,7 @@ impl NativeStep for VariableCadence {
 async fn native_delay_from_one_iteration_expires_at_the_next_finish() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let ticker = ProbeNative::new("variable-step", SECOND);
-    let registry = Arc::new(Registry::new(vec![native_group(
+    let registry = Arc::new(Registry::new(vec![lease_group(
         "variable",
         "variable-step",
         10 * SECOND,
@@ -1392,8 +1400,8 @@ async fn recovery_gates_both_native_groups_and_the_lease_retains_their_timers() 
     let tick = ProbeNative::new("gated-tick", Duration::ZERO);
     let cleanup = ProbeNative::new("gated-cleanup", Duration::ZERO);
     let mut groups = vec![
-        native_group("tick", "gated-tick", 10 * SECOND),
-        native_group("cleanup", "gated-cleanup", 10 * SECOND),
+        lease_group("tick", "gated-tick", 10 * SECOND),
+        lease_group("cleanup", "gated-cleanup", 10 * SECOND),
     ];
     for spec in &mut groups {
         spec.slots = vec![RecoverySlot::CronScheduler];
@@ -1448,8 +1456,8 @@ async fn native_binding_is_refused_after_start() {
     let early = ProbeNative::new("early-step", Duration::ZERO);
     let late = ProbeNative::new("late-step", Duration::ZERO);
     let registry = Arc::new(Registry::new(vec![
-        native_group("first", "early-step", 10 * SECOND),
-        native_group("second", "late-step", 10 * SECOND),
+        lease_group("first", "early-step", 10 * SECOND),
+        lease_group("second", "late-step", 10 * SECOND),
     ]));
     assert_eq!(
         registry.bind_native("early-step", Arc::new(early.clone())),
