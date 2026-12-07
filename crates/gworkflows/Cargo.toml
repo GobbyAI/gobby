@@ -40,8 +40,8 @@ toml = "1"
 toml_parser = { version = "1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-# `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`.
-nix = { version = "0.29", default-features = false, features = ["user"] }
+# `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`, and `os.access` for `cd` probes.
+nix = { version = "0.29", default-features = false, features = ["fs", "user"] }
 # `openat` with `O_NOFOLLOW` for the confined `git apply` patch read.
 rustix = { version = "1", features = ["fs"] }
 

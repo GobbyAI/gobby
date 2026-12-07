@@ -207,7 +207,7 @@ pub fn temp_write_admitted_dirs(variables: &Value) -> Result<Vec<String>, Helper
 
 /// A helper failure: a checkout read, kept apart so a helper can choose its own answer for an
 /// unavailable node, or any other refusal.
-enum Fault {
+pub(super) enum Fault {
     Read(CheckoutReadError),
     Helper(HelperError),
 }
@@ -287,7 +287,7 @@ fn current_project_root<B: NodeCheckoutBackend>(
 }
 
 /// `current_tool_cwd(data) or current_project_root(data)`: where relative paths resolve.
-fn tool_base<B: NodeCheckoutBackend>(
+pub(super) fn tool_base<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     event_data: &Value,
 ) -> Result<Option<PathBuf>, CheckoutReadError> {

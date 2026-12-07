@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_workflows::condition::helpers::read_path_patterns::{self, HostEnvironment};
+use gobby_workflows::condition::helpers::read_targets::ReadSeed;
 use gobby_workflows::condition::helpers::{self, paths::FileIdentities, paths::PathHost};
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError};
+use gobby_workflows::normalize::ShellParseError;
 use gobby_workflows::seams::{
     CheckoutFacts, CheckoutReadCode, CheckoutReads, LocalCheckout, NodeCheckoutBackend,
     NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
@@ -74,9 +76,8 @@ pub fn run(
     Some(call(helper, &args, &host, first))
 }
 
-/// `agent_workspace_write_violation` over a node delivery, or over the hub when `origin` is
-/// `"hub"`; `identities` lists each hub path's synthetic device and inode.
-/// The read-pattern helpers, called directly: none is a registered condition helper.
+/// The read-pattern and read-target helpers, called directly: none is a registered condition
+/// helper. `tool_read_targets` reads over the node unless `origin` is `"hub"`.
 fn patterns(helper: &str, input: &Value) -> Option<Result<Value, HelperError>> {
     let text = |key: &str| input[key].as_str().expect("synthetic text input");
     let strings = |key: &str| -> Vec<String> {
@@ -110,11 +111,61 @@ fn patterns(helper: &str, input: &Value) -> Option<Result<Value, HelperError>> {
                 Err(_) => return Some(Err(HelperError::Seam)),
             }
         }
+        "tool_read_targets" => {
+            let local = LocalCheckout::default();
+            let mut node = LexicalNode { first: None };
+            let machine = match input["origin"].as_str() {
+                Some("hub") => EpochScope::Local,
+                _ => EpochScope::Remote(Uuid::from_u128(0x5b)),
+            };
+            let mut reads = CheckoutReads::new(machine, NODE_CWD, &local, &mut node);
+            let native =
+                |key: &str| Native::from_json(&input[key]).expect("fixture JSON is shallow");
+            let targets = helpers::read_targets::tool_read_targets_seeded(
+                &mut reads,
+                &PathHost::default(),
+                &native("event_data"),
+                &native("tool_input"),
+                false,
+                seed(&input["read_parse_fixture"]),
+            );
+            match targets {
+                Ok(targets) => json!(targets.map(|found| {
+                    found
+                        .into_iter()
+                        .map(|(path, start)| json!([path, start]))
+                        .collect::<Vec<_>>()
+                })),
+                Err(error) => return Some(Err(error)),
+            }
+        }
         _ => return None,
     };
     Some(Ok(answer))
 }
 
+/// The walk's starting state from a `read_parse_fixture`: a body count, an entry depth or a
+/// named scan failure. An absent fixture is the production start.
+fn seed(fixture: &Value) -> ReadSeed {
+    let count = |key: &str| {
+        fixture[key].as_u64().map_or(0, |count| {
+            usize::try_from(count).expect("synthetic count fits")
+        })
+    };
+    let scan_failure = fixture["failure"].as_str().map(|failure| match failure {
+        "invalid_scalar" => ShellParseError::UnrepresentableAnsiScalar,
+        "regex_resource" => ShellParseError::PatternRuntime,
+        other => panic!("unknown synthetic scan failure {other:?}"),
+    });
+    ReadSeed {
+        bodies: count("body_count_before"),
+        depth: count("entry_depth"),
+        scan_failure,
+    }
+}
+
+/// `agent_workspace_write_violation` over a node delivery, or over the hub when `origin` is
+/// `"hub"`; `identities` lists each hub path's synthetic device and inode.
 fn workspace(input: &Value) -> Result<Value, HelperError> {
     let host = PathHost {
         workspaces_root: input["root"].as_str().map(PathBuf::from),

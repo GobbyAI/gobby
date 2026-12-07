@@ -216,3 +216,16 @@ fn dot_if_empty(path: &Path) -> &Path {
         path
     }
 }
+
+/// `os.path.isdir(path) and os.access(path, os.X_OK)`: `cd` into `path` certainly succeeds.
+#[cfg(unix)]
+pub(super) fn enterable(path: &Path) -> bool {
+    use nix::unistd::{AccessFlags, access};
+    path.is_dir() && access(path, AccessFlags::X_OK).is_ok()
+}
+
+/// `ntpath` grants `os.X_OK` to every existing path.
+#[cfg(windows)]
+pub(super) fn enterable(path: &Path) -> bool {
+    path.is_dir()
+}

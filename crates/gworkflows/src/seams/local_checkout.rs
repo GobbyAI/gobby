@@ -125,6 +125,10 @@ impl LocalCheckout {
         path.is_dir()
     }
 
+    pub(super) fn enterable(&self, path: &Path) -> bool {
+        probes::enterable(path)
+    }
+
     /// `Path(path).resolve()`, which is non-strict.
     pub(super) fn resolve(&self, path: &Path) -> PathBuf {
         probes::resolve_lenient(path)

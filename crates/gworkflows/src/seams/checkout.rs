@@ -239,6 +239,16 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         }
     }
 
+    /// `_enterable`'s probe (`workspace_read_targets.py:423-430`): `Some` on the hub, where it is
+    /// `os.path.isdir` plus `os.access(X_OK)`. `None` on a node, whose disk the hub cannot probe;
+    /// each caller decides which answer is the stricter one (coordinator ruling 83ad508f).
+    pub fn enterable(&self, path: &Path) -> Option<bool> {
+        match &self.checkout {
+            Checkout::Local(local) => Some(local.enterable(path)),
+            Checkout::Remote(_) => None,
+        }
+    }
+
     /// `checkout_reads.node_origin()`: the delivery's checkout is a node's.
     pub fn node_origin(&self) -> bool {
         matches!(self.checkout, Checkout::Remote(_))
