@@ -1557,6 +1557,858 @@
         "delta": {}
       },
       "node_frames": []
+    },
+    {
+      "identity": "MCP gobby-worktrees:merge_worktree",
+      "variant": "no-tracked-gobby",
+      "arguments": {
+        "worktree_id": "@worktree@",
+        "target_branch": "main"
+      },
+      "envelope": {
+        "result": {
+          "message": "Merged existing-worktree into local main",
+          "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+          "project_path": "<case>/checkout",
+          "target_worktree_path": "<case>/checkout",
+          "source_branch": "existing-worktree",
+          "target_branch": "main",
+          "landing": "merge",
+          "merged": true,
+          "pushed": false,
+          "merge_sha": "c582d24583bc43567265422c79976a0ad9fdffc9",
+          "target_head_sha": "c582d24583bc43567265422c79976a0ad9fdffc9",
+          "commit_sha": "c582d24583bc43567265422c79976a0ad9fdffc9",
+          "cutover_required": false
+        }
+      },
+      "git": {
+        "before": {
+          "source": {
+            "head": {
+              "ref": "refs/heads/main",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3",
+              ".gobby/synthetic-sync.txt": null
+            }
+          },
+          "gobby/worktrees/synthetic-launch-project/existing-worktree": {
+            "head": {
+              "ref": "refs/heads/existing-worktree",
+              "sha": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [
+              "ORIG_HEAD"
+            ],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa"
+            },
+            "project_metadata": null
+          },
+          "gobby/clones/synthetic-launch-project/existing-clone": {
+            "head": {
+              "ref": "refs/heads/existing-clone",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "refs": {
+              "refs/heads/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/HEAD": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [],
+            "worktrees": [],
+            "files": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3"
+            },
+            "project_metadata": null
+          },
+          "bare_refs": [
+            "refs/heads/existing-clone edfec7f859e31764b26adba1c5e8e917620b0a94",
+            "refs/heads/main edfec7f859e31764b26adba1c5e8e917620b0a94"
+          ]
+        },
+        "after": {
+          "source": {
+            "head": {
+              "ref": "refs/heads/main",
+              "sha": "c582d24583bc43567265422c79976a0ad9fdffc9"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "c582d24583bc43567265422c79976a0ad9fdffc9",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [
+              "ORIG_HEAD"
+            ],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa",
+              ".gobby/synthetic-sync.txt": null
+            }
+          },
+          "gobby/worktrees/synthetic-launch-project/existing-worktree": {
+            "head": {
+              "ref": "refs/heads/existing-worktree",
+              "sha": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "c582d24583bc43567265422c79976a0ad9fdffc9",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [
+              "ORIG_HEAD"
+            ],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa"
+            },
+            "project_metadata": null
+          },
+          "gobby/clones/synthetic-launch-project/existing-clone": {
+            "head": {
+              "ref": "refs/heads/existing-clone",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "refs": {
+              "refs/heads/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/HEAD": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [],
+            "worktrees": [],
+            "files": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3"
+            },
+            "project_metadata": null
+          },
+          "bare_refs": [
+            "refs/heads/existing-clone edfec7f859e31764b26adba1c5e8e917620b0a94",
+            "refs/heads/main edfec7f859e31764b26adba1c5e8e917620b0a94"
+          ]
+        },
+        "source_delta": {
+          "files": {
+            "before": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3",
+              ".gobby/synthetic-sync.txt": null
+            },
+            "after": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa",
+              ".gobby/synthetic-sync.txt": null
+            }
+          },
+          "head": {
+            "before": {
+              "ref": "refs/heads/main",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "after": {
+              "ref": "refs/heads/main",
+              "sha": "c582d24583bc43567265422c79976a0ad9fdffc9"
+            }
+          },
+          "markers": {
+            "before": [],
+            "after": [
+              "ORIG_HEAD"
+            ]
+          },
+          "refs": {
+            "changed": {
+              "refs/heads/main": {
+                "before": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+                "after": "c582d24583bc43567265422c79976a0ad9fdffc9"
+              }
+            }
+          }
+        }
+      },
+      "db": {
+        "before": {
+          "worktrees": [
+            {
+              "id": "@worktree@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "task_id": null,
+              "branch_name": "existing-worktree",
+              "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+              "base_branch": "main",
+              "agent_session_id": null,
+              "status": "active",
+              "merge_state": null,
+              "merged_at": null,
+              "cleanup_after": null,
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>",
+              "last_activity_at": "<datetime>"
+            }
+          ],
+          "clones": [
+            {
+              "id": "@clone@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "branch_name": "existing-clone",
+              "clone_path": "<case>/gobby/clones/synthetic-launch-project/existing-clone",
+              "base_branch": "main",
+              "task_id": null,
+              "agent_session_id": null,
+              "status": "active",
+              "remote_url": "file://<case>/remote.git",
+              "last_sync_at": null,
+              "cleanup_after": null,
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:agent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:ended@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "expired"
+            }
+          ],
+          "worktree_notes": [],
+          "tasks": [
+            {
+              "id": "@task:checkout@",
+              "state_bucket": "open",
+              "worktree_id": null,
+              "worktree_path": null,
+              "clone_id": null,
+              "clone_path": null,
+              "base_commit_sha": null,
+              "target_branch": null
+            }
+          ]
+        },
+        "after": {
+          "worktrees": [
+            {
+              "id": "@worktree@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "task_id": null,
+              "branch_name": "existing-worktree",
+              "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+              "base_branch": "main",
+              "agent_session_id": null,
+              "status": "merged",
+              "merge_state": null,
+              "merged_at": "<datetime>",
+              "cleanup_after": "<datetime>",
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>",
+              "last_activity_at": "<datetime>"
+            }
+          ],
+          "clones": [
+            {
+              "id": "@clone@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "branch_name": "existing-clone",
+              "clone_path": "<case>/gobby/clones/synthetic-launch-project/existing-clone",
+              "base_branch": "main",
+              "task_id": null,
+              "agent_session_id": null,
+              "status": "active",
+              "remote_url": "file://<case>/remote.git",
+              "last_sync_at": null,
+              "cleanup_after": null,
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:agent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:ended@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "expired"
+            }
+          ],
+          "worktree_notes": [],
+          "tasks": [
+            {
+              "id": "@task:checkout@",
+              "state_bucket": "open",
+              "worktree_id": null,
+              "worktree_path": null,
+              "clone_id": null,
+              "clone_path": null,
+              "base_commit_sha": null,
+              "target_branch": null
+            }
+          ]
+        },
+        "delta": {
+          "worktrees": {
+            "added": [],
+            "removed": [],
+            "changed": [
+              {
+                "before": {
+                  "id": "@worktree@",
+                  "project_id": "@project@",
+                  "machine_id": "@local-machine@",
+                  "task_id": null,
+                  "branch_name": "existing-worktree",
+                  "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+                  "base_branch": "main",
+                  "agent_session_id": null,
+                  "status": "active",
+                  "merge_state": null,
+                  "merged_at": null,
+                  "cleanup_after": null,
+                  "workspace_role": "task",
+                  "created_at": "<datetime>",
+                  "updated_at": "<datetime>",
+                  "last_activity_at": "<datetime>"
+                },
+                "after": {
+                  "id": "@worktree@",
+                  "project_id": "@project@",
+                  "machine_id": "@local-machine@",
+                  "task_id": null,
+                  "branch_name": "existing-worktree",
+                  "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+                  "base_branch": "main",
+                  "agent_session_id": null,
+                  "status": "merged",
+                  "merge_state": null,
+                  "merged_at": "<datetime>",
+                  "cleanup_after": "<datetime>",
+                  "workspace_role": "task",
+                  "created_at": "<datetime>",
+                  "updated_at": "<datetime>",
+                  "last_activity_at": "<datetime>"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "node_frames": []
+    },
+    {
+      "identity": "MCP gobby-worktrees:merge_worktree",
+      "variant": "untracked-gobby",
+      "arguments": {
+        "worktree_id": "@worktree@",
+        "target_branch": "main"
+      },
+      "envelope": {
+        "result": {
+          "message": "Merged existing-worktree into local main",
+          "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+          "project_path": "<case>/checkout",
+          "target_worktree_path": "<case>/checkout",
+          "source_branch": "existing-worktree",
+          "target_branch": "main",
+          "landing": "merge",
+          "merged": true,
+          "pushed": false,
+          "merge_sha": "c582d24583bc43567265422c79976a0ad9fdffc9",
+          "target_head_sha": "c582d24583bc43567265422c79976a0ad9fdffc9",
+          "commit_sha": "c582d24583bc43567265422c79976a0ad9fdffc9",
+          "cutover_required": false
+        }
+      },
+      "git": {
+        "before": {
+          "source": {
+            "head": {
+              "ref": "refs/heads/main",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [
+              "?? .gobby/synthetic-sync.txt"
+            ],
+            "unmerged": [],
+            "markers": [],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3",
+              ".gobby/synthetic-sync.txt": "08865895b17440090211922cac3fb01b861beed2456dab6bc30bec2079a5e0fa"
+            }
+          },
+          "gobby/worktrees/synthetic-launch-project/existing-worktree": {
+            "head": {
+              "ref": "refs/heads/existing-worktree",
+              "sha": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [
+              "ORIG_HEAD"
+            ],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa"
+            },
+            "project_metadata": null
+          },
+          "gobby/clones/synthetic-launch-project/existing-clone": {
+            "head": {
+              "ref": "refs/heads/existing-clone",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "refs": {
+              "refs/heads/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/HEAD": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [],
+            "worktrees": [],
+            "files": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3"
+            },
+            "project_metadata": null
+          },
+          "bare_refs": [
+            "refs/heads/existing-clone edfec7f859e31764b26adba1c5e8e917620b0a94",
+            "refs/heads/main edfec7f859e31764b26adba1c5e8e917620b0a94"
+          ]
+        },
+        "after": {
+          "source": {
+            "head": {
+              "ref": "refs/heads/main",
+              "sha": "c582d24583bc43567265422c79976a0ad9fdffc9"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "c582d24583bc43567265422c79976a0ad9fdffc9",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [
+              "?? .gobby/synthetic-sync.txt"
+            ],
+            "unmerged": [],
+            "markers": [
+              "ORIG_HEAD"
+            ],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa",
+              ".gobby/synthetic-sync.txt": "08865895b17440090211922cac3fb01b861beed2456dab6bc30bec2079a5e0fa"
+            }
+          },
+          "gobby/worktrees/synthetic-launch-project/existing-worktree": {
+            "head": {
+              "ref": "refs/heads/existing-worktree",
+              "sha": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f"
+            },
+            "refs": {
+              "refs/heads/existing-worktree": "35e047cd00c1beb41b6e63f64c2f7178a4c36b6f",
+              "refs/heads/main": "c582d24583bc43567265422c79976a0ad9fdffc9",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [
+              "ORIG_HEAD"
+            ],
+            "worktrees": [
+              {
+                "path": "gobby/worktrees/synthetic-launch-project/existing-worktree",
+                "branch": "refs/heads/existing-worktree"
+              }
+            ],
+            "files": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa"
+            },
+            "project_metadata": null
+          },
+          "gobby/clones/synthetic-launch-project/existing-clone": {
+            "head": {
+              "ref": "refs/heads/existing-clone",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "refs": {
+              "refs/heads/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/HEAD": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/existing-clone": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+              "refs/remotes/origin/main": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "status": [],
+            "unmerged": [],
+            "markers": [],
+            "worktrees": [],
+            "files": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3"
+            },
+            "project_metadata": null
+          },
+          "bare_refs": [
+            "refs/heads/existing-clone edfec7f859e31764b26adba1c5e8e917620b0a94",
+            "refs/heads/main edfec7f859e31764b26adba1c5e8e917620b0a94"
+          ]
+        },
+        "source_delta": {
+          "files": {
+            "before": {
+              "tracked.txt": "edc0e1676f0472a971362452c7c5852209dd41f2631cf212404e23f15ac37bd3",
+              ".gobby/synthetic-sync.txt": "08865895b17440090211922cac3fb01b861beed2456dab6bc30bec2079a5e0fa"
+            },
+            "after": {
+              "tracked.txt": "d8e28c64d82dad8414aacf849b8e20b29af598f0928c99dff8b88e0c7c270efa",
+              ".gobby/synthetic-sync.txt": "08865895b17440090211922cac3fb01b861beed2456dab6bc30bec2079a5e0fa"
+            }
+          },
+          "head": {
+            "before": {
+              "ref": "refs/heads/main",
+              "sha": "edfec7f859e31764b26adba1c5e8e917620b0a94"
+            },
+            "after": {
+              "ref": "refs/heads/main",
+              "sha": "c582d24583bc43567265422c79976a0ad9fdffc9"
+            }
+          },
+          "markers": {
+            "before": [],
+            "after": [
+              "ORIG_HEAD"
+            ]
+          },
+          "refs": {
+            "changed": {
+              "refs/heads/main": {
+                "before": "edfec7f859e31764b26adba1c5e8e917620b0a94",
+                "after": "c582d24583bc43567265422c79976a0ad9fdffc9"
+              }
+            }
+          }
+        }
+      },
+      "db": {
+        "before": {
+          "worktrees": [
+            {
+              "id": "@worktree@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "task_id": null,
+              "branch_name": "existing-worktree",
+              "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+              "base_branch": "main",
+              "agent_session_id": null,
+              "status": "active",
+              "merge_state": null,
+              "merged_at": null,
+              "cleanup_after": null,
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>",
+              "last_activity_at": "<datetime>"
+            }
+          ],
+          "clones": [
+            {
+              "id": "@clone@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "branch_name": "existing-clone",
+              "clone_path": "<case>/gobby/clones/synthetic-launch-project/existing-clone",
+              "base_branch": "main",
+              "task_id": null,
+              "agent_session_id": null,
+              "status": "active",
+              "remote_url": "file://<case>/remote.git",
+              "last_sync_at": null,
+              "cleanup_after": null,
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:agent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:ended@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "expired"
+            }
+          ],
+          "worktree_notes": [],
+          "tasks": [
+            {
+              "id": "@task:checkout@",
+              "state_bucket": "open",
+              "worktree_id": null,
+              "worktree_path": null,
+              "clone_id": null,
+              "clone_path": null,
+              "base_commit_sha": null,
+              "target_branch": null
+            }
+          ]
+        },
+        "after": {
+          "worktrees": [
+            {
+              "id": "@worktree@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "task_id": null,
+              "branch_name": "existing-worktree",
+              "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+              "base_branch": "main",
+              "agent_session_id": null,
+              "status": "merged",
+              "merge_state": null,
+              "merged_at": "<datetime>",
+              "cleanup_after": "<datetime>",
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>",
+              "last_activity_at": "<datetime>"
+            }
+          ],
+          "clones": [
+            {
+              "id": "@clone@",
+              "project_id": "@project@",
+              "machine_id": "@local-machine@",
+              "branch_name": "existing-clone",
+              "clone_path": "<case>/gobby/clones/synthetic-launch-project/existing-clone",
+              "base_branch": "main",
+              "task_id": null,
+              "agent_session_id": null,
+              "status": "active",
+              "remote_url": "file://<case>/remote.git",
+              "last_sync_at": null,
+              "cleanup_after": null,
+              "workspace_role": "task",
+              "created_at": "<datetime>",
+              "updated_at": "<datetime>"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:agent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "active"
+            },
+            {
+              "id": "@session:ended@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0,
+              "status": "expired"
+            }
+          ],
+          "worktree_notes": [],
+          "tasks": [
+            {
+              "id": "@task:checkout@",
+              "state_bucket": "open",
+              "worktree_id": null,
+              "worktree_path": null,
+              "clone_id": null,
+              "clone_path": null,
+              "base_commit_sha": null,
+              "target_branch": null
+            }
+          ]
+        },
+        "delta": {
+          "worktrees": {
+            "added": [],
+            "removed": [],
+            "changed": [
+              {
+                "before": {
+                  "id": "@worktree@",
+                  "project_id": "@project@",
+                  "machine_id": "@local-machine@",
+                  "task_id": null,
+                  "branch_name": "existing-worktree",
+                  "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+                  "base_branch": "main",
+                  "agent_session_id": null,
+                  "status": "active",
+                  "merge_state": null,
+                  "merged_at": null,
+                  "cleanup_after": null,
+                  "workspace_role": "task",
+                  "created_at": "<datetime>",
+                  "updated_at": "<datetime>",
+                  "last_activity_at": "<datetime>"
+                },
+                "after": {
+                  "id": "@worktree@",
+                  "project_id": "@project@",
+                  "machine_id": "@local-machine@",
+                  "task_id": null,
+                  "branch_name": "existing-worktree",
+                  "worktree_path": "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+                  "base_branch": "main",
+                  "agent_session_id": null,
+                  "status": "merged",
+                  "merge_state": null,
+                  "merged_at": "<datetime>",
+                  "cleanup_after": "<datetime>",
+                  "workspace_role": "task",
+                  "created_at": "<datetime>",
+                  "updated_at": "<datetime>",
+                  "last_activity_at": "<datetime>"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "node_frames": []
     }
   ]
 }
