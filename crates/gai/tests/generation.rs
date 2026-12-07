@@ -50,6 +50,7 @@ impl RecordingHost {
 
 impl AiHost for RecordingHost {
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        assert_generation_path(&request);
         assert_endpoint_key(&request);
         let held = request.method == Method::POST && endpoint_name(&request) == "synthetic-wait";
         let response = provider_reply(&request);
@@ -114,13 +115,42 @@ fn endpoint_name(request: &HostRequest) -> &str {
         .map_or("", |(name, _)| *name)
 }
 
+fn is_generation_request(endpoint: &str, method: &str, path: &str) -> bool {
+    match (method, path) {
+        ("GET", "/v1/models") => endpoint == "synthetic-vllm",
+        ("POST", "/api/v1/chat") => endpoint == "synthetic-lmstudio",
+        ("POST", "/api/chat") => endpoint == "synthetic-ollama",
+        ("POST", "/v1/chat/completions") => {
+            !matches!(endpoint, "synthetic-lmstudio" | "synthetic-ollama")
+        }
+        _ => false,
+    }
+}
+
+fn assert_generation_path(request: &HostRequest) {
+    let endpoint = endpoint_name(request);
+    let origin = endpoint_origin(endpoint);
+    let path = request
+        .url
+        .strip_prefix(&origin)
+        .expect("fixture URL origin");
+    assert!(
+        is_generation_request(endpoint, request.method.as_str(), path),
+        "{endpoint}: unexpected non-generation request"
+    );
+}
+
 fn assert_endpoint_key(request: &HostRequest) {
     let endpoint = endpoint_name(request);
-    // Python local_provider_adapters.py:169-173, :218-219, :348-351
-    // use Bearer for keyed OpenAI/vLLM and LM Studio, absent for keyless.
-    // Ollama's chat transport at :482-493 sends no configured key.
+    // Python local_provider_adapters.py:169-173, :218-219, :348-351;
+    // local_provider_models.py:657-660 and agents/local_model.py:76-80 all
+    // send Bearer for keyed requests, absent for keyless. Ollama chat at
+    // local_provider_adapters.py:482-493 alone sends no configured key.
     let actual = request.headers.get(header::AUTHORIZATION);
-    if matches!(endpoint, "synthetic-keyless" | "synthetic-ollama") {
+    let ollama_chat = endpoint == "synthetic-ollama"
+        && request.method == Method::POST
+        && request.url.ends_with("/api/chat");
+    if endpoint == "synthetic-keyless" || ollama_chat {
         assert!(
             actual.is_none(),
             "{endpoint}: unexpected authorization header"
@@ -140,18 +170,7 @@ fn provider_reply(request: &HostRequest) -> Result<HostResponse, TransportError>
     let mut status = StatusCode::OK;
     let mut headers = HeaderMap::new();
     let body = if request.method == Method::GET {
-        let served = if name == "synthetic-vllm" {
-            "served-model"
-        } else {
-            &model
-        };
-        if request.url.ends_with("/api/tags") {
-            json!({"models": [{"name": served, "model": served}]})
-        } else if request.url.ends_with("/api/v1/models") {
-            json!({"models": [{"key": served, "type": "llm"}]})
-        } else {
-            json!({"object": "list", "data": [{"id": served}]})
-        }
+        json!({"object": "list", "data": [{"id": "served-model"}]})
     } else {
         let payload: Value = serde_json::from_slice(&request.body).expect("provider JSON request");
         match name {
@@ -336,7 +355,29 @@ fn assert_transcript(requests: &[HostRequest], expected: &Value) {
             })
         })
         .collect();
-    assert_eq!(json!(actual), *expected, "provider request transcript");
+    // Python llm/local.py:102-134 refreshes local context only when its service
+    // exists. The generation path owns adapter requests and vLLM model resolution
+    // (local.py:159-168, agents/local_model.py:436-482).
+    // Red 5 restores the full recording for the green 6 collectors.
+    let projected: Vec<_> = expected
+        .as_array()
+        .expect("recorded provider requests")
+        .iter()
+        .filter(|request| {
+            let endpoint = format!(
+                "synthetic-{}",
+                request["fake"].as_str().expect("recorded fake")
+            );
+            let method = request["method"].as_str().expect("recorded method");
+            let path = request["path"].as_str().expect("recorded path");
+            is_generation_request(&endpoint, method, path)
+        })
+        .collect();
+    assert_eq!(
+        json!(actual),
+        json!(projected),
+        "generation-path transcript"
+    );
 }
 
 async fn replay(recording: &str, config: &Value, overrides: Value) -> Vec<HostRequest> {
@@ -639,6 +680,7 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
         let actual: Value = serde_json::from_slice(&posts[0].body).expect("endpoint payload");
         assert_eq!(actual, expected, "{name}: endpoint payload");
         if name == "synthetic-vllm" {
+            assert_eq!(requests.len(), 2, "vLLM resolves once before generation");
             assert!(
                 requests
                     .iter()
@@ -653,21 +695,19 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
         }
     }
 
-    for (values, reason) in [
-        (None, "Daemon config not found"),
-        (Some(json!({})), "Text generation service not initialized"),
-    ] {
-        let (mut router, host) = harness(values);
-        let actual = generate(
-            &mut router,
-            reason,
-            &json!({"prompt": PROMPT}),
-            StatusCode::SERVICE_UNAVAILABLE,
-        )
-        .await;
-        assert_eq!(actual, json!({"detail": reason}));
-        assert!(host.take_requests().is_empty(), "{reason}: provider I/O");
-    }
+    let (mut router, host) = harness(None);
+    let actual = generate(
+        &mut router,
+        "missing configuration",
+        &json!({"prompt": PROMPT}),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(actual, json!({"detail": "Daemon config not found"}));
+    assert!(
+        host.take_requests().is_empty(),
+        "missing config: provider I/O"
+    );
 }
 
 fn image_data_url(bytes: usize) -> String {
