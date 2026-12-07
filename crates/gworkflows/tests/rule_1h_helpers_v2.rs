@@ -1,4 +1,4 @@
-#[path = "rule_1h_support/helpers.rs"]
+#[path = "rule_1h_support/helpers_v2.rs"]
 mod helpers;
 
 use std::collections::VecDeque;
@@ -521,14 +521,11 @@ fn interpreter_paths_retains_syntax_fallback_and_protects_resource_failures() {
         [],
         Ok(json!({"protected": true, "cause": "nul"})),
     );
-    for (failure, cause) in [(Failure::Resource, "resource"), (Failure::Opaque, "opaque")] {
+    for cause in ["resource", "opaque"] {
         check(
             HelperCase::CredentialPaths,
-            json!({"command": "node -e '42'"}),
-            [(
-                Invocation::Parse(json!({"source": "42", "mode": "module"})),
-                Err(failure),
-            )],
+            json!({"command": "node -e '42'", "parse_fixture": cause}),
+            [],
             Ok(json!({"protected": true, "cause": cause})),
         );
     }
@@ -557,15 +554,16 @@ fn definition_pin_parser_keeps_syntax_fallback_and_refuses_resource_failure() {
             Ok(pins),
         );
     }
-    for failure in [Failure::Depth, Failure::Resource, Failure::Opaque] {
+    for (fixture, failure) in [
+        ("depth", Failure::Depth),
+        ("resource", Failure::Resource),
+        ("opaque", Failure::Opaque),
+    ] {
         let source = "agent: 'quartz'";
         check(
             HelperCase::DefinitionPins,
-            json!({"source": source, "names": ["quartz"]}),
-            [(
-                Invocation::Parse(json!({"source": source, "mode": "module"})),
-                Err(failure),
-            )],
+            json!({"source": source, "names": ["quartz"], "parse_fixture": fixture}),
+            [],
             Err(failure),
         );
     }
@@ -611,14 +609,11 @@ fn regex_extraction_parse_failure_refuses_admission() {
         );
     }
     let source = "write_paths_match(event.data, tool_input, '/synthetic/.*')";
-    for failure in [Failure::Depth, Failure::Resource] {
+    for (fixture, failure) in [("depth", Failure::Depth), ("resource", Failure::Resource)] {
         check(
             HelperCase::AdmitRegexes,
-            json!({"when": source}),
-            [(
-                Invocation::Parse(json!({"field": "when", "mode": "expression"})),
-                Err(failure),
-            )],
+            json!({"when": source, "parse_fixture": fixture}),
+            [],
             Err(failure),
         );
     }

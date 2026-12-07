@@ -54,7 +54,6 @@ pub enum Invocation {
     Definition(Value),
     HasPendingMessages(Value),
     PendingMessageCount(Value),
-    Parse(Value),
     Read(Value),
 }
 
