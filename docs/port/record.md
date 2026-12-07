@@ -4488,6 +4488,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 <!-- gport:kept debt:HOOK-3 -->
 - Documented limitation (coordinator ruling f9310963, gobby#23088): the native webhook transport (crates/gcore/src/webhook_transport/decode.rs) offers and decodes only gzip and deflate, because Cargo.lock holds no Brotli decoder. It never sends `br` in Accept-Encoding, and it fails a `br`-encoded response as terminal `DeliveryFailed`, where Python's httpx offers and decodes `br` when the brotli package is installed.
+- Documented difference (coordinator ruling adf440f3, gobby#23088): the native webhook transport (crates/gcore/src/webhook_transport/validate.rs) refuses a URL whose spelled authority holds a backslash before the first `/`, `?` or `#`, as `InvalidRequest`, before parsing or address lookup. Python's `urlsplit` keeps the backslash in the netloc while WHATWG parsing reads it as a path slash, so the two can name different hosts; the transport fails closed rather than pick one.
 <!-- gport:end debt:HOOK-3 -->
 
 ### PIPE-1: PIPE-1: pipeline definitions and the engine dry-run

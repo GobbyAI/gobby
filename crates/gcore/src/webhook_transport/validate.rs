@@ -119,8 +119,9 @@ pub(super) fn target(raw: &str) -> Result<Target, WebhookError> {
 /// The authority's host and port as Python `urlsplit` sees them, after its input cleanup
 /// (leading C0 controls and spaces stripped, tab, CR and LF removed), without userinfo.
 ///
-/// `None` when no `//` follows the scheme or the host is empty. A backslash also ends the
-/// authority here, since WHATWG reads it as a slash.
+/// `None` when no `//` follows the scheme, the host is empty, or the authority holds a
+/// backslash: Python keeps it in the netloc while WHATWG reads it as a slash, so the two
+/// would name different hosts, and the URL is refused rather than guessed.
 fn spelled_host_port(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim_start_matches(|c: char| c <= ' ')
@@ -128,10 +129,10 @@ fn spelled_host_port(raw: &str) -> Option<String> {
         .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
         .collect();
     let (_, rest) = cleaned.split_once(':')?;
-    let authority = rest
-        .strip_prefix("//")?
-        .split(['/', '\\', '?', '#'])
-        .next()?;
+    let authority = rest.strip_prefix("//")?.split(['/', '?', '#']).next()?;
+    if authority.contains('\\') {
+        return None;
+    }
     let host_port = authority.rsplit('@').next()?;
     (!host_port.is_empty() && !host_port.starts_with(':')).then(|| host_port.to_owned())
 }

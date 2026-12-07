@@ -107,7 +107,8 @@ impl From<DecodeError> for AttemptError {
 
 struct Reply {
     status: u16,
-    retry_after: Option<Duration>,
+    /// The raw Retry-After value, parsed only when the retry wait begins.
+    retry_after: Option<String>,
     body: Vec<u8>,
 }
 
@@ -174,13 +175,15 @@ async fn deliver(
     build: impl Fn(&Client) -> RequestBuilder,
     request: &WebhookRequest<'_>,
     deadline: Instant,
-    _wall_now: impl Fn() -> SystemTime,
+    wall_now: impl Fn() -> SystemTime,
 ) -> Result<WebhookResponse, WebhookError> {
-    let mut retry_after = None;
+    let mut retry_after: Option<String> = None;
     for attempt in 1..=request.max_attempts {
         if attempt > 1 {
+            // An HTTP-date counts from the moment of the wait, after the body was read.
             let delay = retry_after
                 .take()
+                .and_then(|raw| parse_retry_after(&raw, wall_now()))
                 .unwrap_or_else(|| backoff(request.retry_delay, attempt));
             if Instant::now() + delay >= deadline {
                 return Err(WebhookError::Timeout);
@@ -242,7 +245,7 @@ async fn read(mut response: Response, limit: usize) -> Result<Reply, AttemptErro
         .headers()
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| parse_retry_after(value, SystemTime::now()));
+        .map(str::to_owned);
     let mut decoder = Decoder::new(response.headers(), limit)?;
     while let Some(chunk) = response
         .chunk()
