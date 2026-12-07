@@ -950,10 +950,15 @@ fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
         ("arguments", json!("[1]")),
         ("args", json!([1])),
     ] {
-        let daemon = start_daemon(vec![Response::json(
+        // start_daemon prepends launch health; call_tool also fetches its budgets.
+        let mut responses = vec![Response::json(
             200,
-            json!({"success": false, "error": "fixture refusal"}),
-        )])?;
+            json!({"success": true, "tool_timeouts": {}}),
+        )];
+        responses.extend((0..8).map(|_| {
+            Response::json(200, json!({"success": false, "error": "fixture refusal"}))
+        }));
+        let daemon = start_daemon(responses)?;
         let home = tempfile::tempdir()?;
         let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
         daemon.wait_for_requests(1);
@@ -966,10 +971,13 @@ fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
             result["structuredContent"],
             json!({"success": false, "error": "fixture refusal"}),
         );
-        assert_eq!(request_targets(&daemon).len(), 1, "{field}");
-        let requests = daemon.requests();
-        let request = requests.last().context("one fixture request")?;
-        assert_eq!(request.body["arguments"], raw, "{field}");
+        let calls: Vec<_> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/mcp/tools/call")
+            .collect();
+        assert_eq!(calls.len(), 1, "{field}");
+        assert_eq!(calls[0].body["arguments"], raw, "{field}");
     }
     Ok(())
 }
