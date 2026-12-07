@@ -683,10 +683,10 @@ fn regex_traversal_distinguishes_pattern_keys_and_jinja_filters() {
         HelperCase::AdmitRegexes,
         definition,
         [
-            (Invocation::Compile(raw.clone()), Ok(json!("raw"))),
             (Invocation::Compile(template.clone()), Ok(json!("jinja"))),
+            (Invocation::Compile(raw.clone()), Ok(json!("raw"))),
         ],
-        Ok(json!([raw, template])),
+        Ok(json!([template, raw])),
     );
 }
 
