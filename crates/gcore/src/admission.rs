@@ -19,6 +19,7 @@ use crate::route_family::BoxFut;
 pub mod grant;
 mod json_body;
 mod node;
+mod peer;
 mod selectors;
 
 pub use json_body::{RepeatedJson, is_py_space, json_media_type, json_text, py_strip};
@@ -26,6 +27,10 @@ pub use node::{
     ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
     NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,
     NodeAdmitted, NodeCredential, NodeCredentialKind, NodeTransportError, browser_route_allowed,
+};
+pub use peer::{
+    PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe, VerifiedCredentialIssuer,
+    VerifiedSocketPeer, verified_credential_issuer, verified_socket_peer,
 };
 pub use selectors::{query_pairs, selectors_match};
 
