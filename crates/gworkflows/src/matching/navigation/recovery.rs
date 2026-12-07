@@ -10,8 +10,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use gobby_core::git_child::GitExit;
-use regex::Regex;
 use gobby_core::tool_outcomes::tool_outcome_from_data;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::MAX_NARROW_SOURCE_LINES;

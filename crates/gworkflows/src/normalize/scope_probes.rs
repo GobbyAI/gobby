@@ -15,12 +15,12 @@ use gobby_core::hook_ledger::EpochScope;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::canonical::Shell;
 use super::commands::{CommandInputs, classify_base_command};
 use super::execution::shell_execution;
 use super::interpreters::Interpreters;
 use super::path_scope::apply_path_scope_metadata;
-use super::segments::{SegmentKind, ShellSegmentMetadata};
-use super::shell::tokenize_shell_command;
+use super::segments::ShellSegmentMetadata;
 use super::shell_execution::{ScriptReads, ShellProgram, path_execution};
 use crate::matching::navigation::metadata::narrow_counts;
 use crate::matching::navigation::recovery::{
@@ -34,30 +34,28 @@ use crate::seams::{
 };
 
 /// The node every node-origin probe reads through.
-const MACHINE: Uuid = Uuid::from_u128(0x2601_8000);
+pub(super) const MACHINE: Uuid = Uuid::from_u128(0x2601_8000);
 /// The project root `{repo}` stands for in the Python oracle's path scope rows; it never
 /// exists, so a hub-local read of it resolves lexically.
-const ORACLE_REPO: &str = "/rule-n2-oracle/repo";
+pub(super) const ORACLE_REPO: &str = "/rule-n2-oracle/repo";
 /// How long a scripted hub prefix read may take.
 const PREFIX_TIMEOUT: Duration = Duration::from_secs(10);
-/// Unquoted words that end one simple command of a script body.
-const SEPARATORS: [&str; 6] = [";", "&&", "||", "|", "&", "\n"];
 
-type Reads<'a> = CheckoutReads<'a, ReplayBackend>;
+pub(super) type Reads<'a> = CheckoutReads<'a, ReplayBackend>;
 
 /// The scripted reads of one probe call, shared by the node backend and the hub's
 /// prefix and chunk readers.
 #[derive(Debug, Default)]
-struct Replay {
+pub(super) struct Replay {
     script: Vec<(Value, Value)>,
     next: usize,
     requests: Vec<Value>,
     mismatch: bool,
 }
 
-type Shared = Arc<Mutex<Replay>>;
+pub(super) type Shared = Arc<Mutex<Replay>>;
 
-fn answer(replay: &Shared, request: Value) -> Option<Value> {
+pub(super) fn answer(replay: &Shared, request: Value) -> Option<Value> {
     let mut replay = replay.lock().unwrap_or_else(PoisonError::into_inner);
     let expected = replay.script.get(replay.next).cloned();
     replay.requests.push(request.clone());
@@ -74,7 +72,7 @@ fn answer(replay: &Shared, request: Value) -> Option<Value> {
 }
 
 /// A node that answers each request from the script.
-struct ReplayBackend {
+pub(super) struct ReplayBackend {
     replay: Shared,
     checkout: String,
 }
@@ -230,6 +228,28 @@ fn replay(
     probe: impl FnOnce(&mut Reads<'_>, &Value, &Shared) -> Value,
 ) -> Value {
     let query = input.get("query").cloned().unwrap_or(Value::Null);
+    let checkout = ["checkout", "cwd"]
+        .into_iter()
+        .find_map(|key| query.get(key).and_then(Value::as_str))
+        .unwrap_or("/")
+        .to_owned();
+    let origin = if query.get("origin").and_then(Value::as_str) == Some("node") {
+        EpochScope::Remote(MACHINE)
+    } else {
+        EpochScope::Local
+    };
+    replay_in(input, origin, &checkout, local, probe)
+}
+
+/// [`replay`] from `origin`, with `checkout` as the delivery's checkout.
+pub(super) fn replay_in(
+    input: &Value,
+    origin: EpochScope,
+    checkout: &str,
+    local: impl FnOnce(&Shared) -> LocalCheckout,
+    probe: impl FnOnce(&mut Reads<'_>, &Value, &Shared) -> Value,
+) -> Value {
+    let query = input.get("query").cloned().unwrap_or(Value::Null);
     let script = input
         .get("script")
         .and_then(Value::as_array)
@@ -249,16 +269,7 @@ fn replay(
         script,
         ..Replay::default()
     }));
-    let checkout = ["checkout", "cwd"]
-        .into_iter()
-        .find_map(|key| query.get(key).and_then(Value::as_str))
-        .unwrap_or("/")
-        .to_owned();
-    let origin = if query.get("origin").and_then(Value::as_str) == Some("node") {
-        EpochScope::Remote(MACHINE)
-    } else {
-        EpochScope::Local
-    };
+    let checkout = checkout.to_owned();
     let local = local(&shared);
     let mut backend = ReplayBackend {
         replay: Arc::clone(&shared),
@@ -291,43 +302,32 @@ fn default_local(_: &Shared) -> LocalCheckout {
     LocalCheckout::default()
 }
 
-/// What a shell program writes, read through the stand-in body classifier.
+/// What a shell program writes, from its canonical classification.
 struct BodyScope {
-    kind: SegmentKind,
+    kind: String,
     read_only: bool,
     write_paths: Vec<String>,
 }
 
-/// Classify each simple command of `body` in `cwd`; `None` when any cannot be proved.
-///
-/// A stand-in for canonical compound classification until that port lands: it splits on
-/// unquoted separators and classifies each command as a plain command.
+/// Classify `body` in `cwd` through the canonical shell driver; `None` when its write
+/// scope cannot be proved.
 fn classify_body(reads: &mut Reads<'_>, body: &str, cwd: &str) -> Option<BodyScope> {
-    let tokens = tokenize_shell_command(body, None).ok()?;
-    let mut commands: Vec<Vec<String>> = vec![Vec::new()];
-    for token in tokens {
-        if !token.quoted && SEPARATORS.contains(&token.value.as_str()) {
-            commands.push(Vec::new());
-        } else if let Some(command) = commands.last_mut() {
-            command.push(token.value);
-        }
+    let (mut navigation, mut interpreters) = (CodeNavigation, Interpreters);
+    let metadata = Shell::new(reads, &mut navigation, &mut interpreters)
+        .normalize(body, Some(cwd), 0, Some(Path::new(cwd)), false, false)
+        .ok()?;
+    if metadata.contains_key("canonical_repo_mutation_scope_unknown") {
+        return None;
     }
-    let mut scope = BodyScope {
-        kind: SegmentKind::Read,
-        read_only: true,
-        write_paths: Vec::new(),
-    };
-    for words in commands.iter().filter(|words| !words.is_empty()) {
-        let metadata = classify_words(reads, words, cwd)?;
-        let read_only = metadata.read_only.unwrap_or(matches!(
-            metadata.kind,
-            SegmentKind::Read | SegmentKind::Search
-        ));
-        scope.read_only &= read_only;
-        scope.kind = strongest(scope.kind, metadata.kind);
-        scope.write_paths.extend(metadata.write_paths);
-    }
-    Some(scope)
+    Some(BodyScope {
+        kind: metadata.get("canonical_tool_kind")?.as_str()?.to_owned(),
+        read_only: metadata.get("canonical_read_only") == Some(&Value::Bool(true)),
+        write_paths: strings(
+            metadata
+                .get("canonical_write_file_paths")
+                .unwrap_or(&Value::Null),
+        ),
+    })
 }
 
 fn classify_words(
@@ -353,20 +353,6 @@ fn classify_words(
         &mut inputs,
     )
     .ok()
-}
-
-fn strongest(left: SegmentKind, right: SegmentKind) -> SegmentKind {
-    let rank = |kind| match kind {
-        SegmentKind::Read => 0,
-        SegmentKind::Search => 1,
-        SegmentKind::Execute => 2,
-        SegmentKind::Write => 3,
-    };
-    if rank(right) > rank(left) {
-        right
-    } else {
-        left
-    }
 }
 
 /// The program a shell invocation runs at `depth`, read under `budget`.
@@ -615,12 +601,22 @@ pub fn path_scope_metadata(input: &Value) -> Value {
 }
 
 fn substitute(value: &Value) -> Value {
+    replace_text(value, "{repo}", ORACLE_REPO)
+}
+
+/// `value` with every `from` in its strings replaced by `to`; keys are kept.
+pub fn replace_text(value: &Value, from: &str, to: &str) -> Value {
     match value {
-        Value::String(text) => Value::String(text.replace("{repo}", ORACLE_REPO)),
-        Value::Array(items) => Value::Array(items.iter().map(substitute).collect()),
+        Value::String(text) => Value::String(text.replace(from, to)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| replace_text(item, from, to))
+                .collect(),
+        ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(key, value)| (key.clone(), substitute(value)))
+                .map(|(key, value)| (key.clone(), replace_text(value, from, to)))
                 .collect(),
         ),
         other => other.clone(),

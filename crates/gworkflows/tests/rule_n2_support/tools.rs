@@ -9,7 +9,24 @@ use serde_json::{Value, json};
 use crate::rule_n2_support::Handler;
 use crate::scope::replay;
 
-const HANDLERS: &[(&str, Handler)] = &[];
+const HANDLERS: &[(&str, Handler)] = &[
+    (
+        "routed_normalization_rows",
+        gobby_workflows::normalize::tool_probes::routed_normalization_rows,
+    ),
+    (
+        "tool_fields_and_outcomes",
+        crate::tool_handlers::tool_fields_and_outcomes,
+    ),
+    (
+        "call_tool_arguments",
+        gobby_workflows::normalize::tool_probes::call_tool_arguments,
+    ),
+    (
+        "verified_apply",
+        gobby_workflows::normalize::tool_probes::verified_apply,
+    ),
+];
 
 fn require_tool_handler(entry: &str) -> Handler {
     HANDLERS

@@ -5,7 +5,13 @@ use serde_json::{Map, Value};
 
 use crate::normalize::mcp::canonical_call_tool_input;
 
-const FIELDS: [&str; 5] = ["server_name", "tool_name", "arguments", "project_id", "intent"];
+const FIELDS: [&str; 5] = [
+    "server_name",
+    "tool_name",
+    "arguments",
+    "project_id",
+    "intent",
+];
 
 /// Python's projection: input keys without `args`, each wrapper field set when present
 /// and popped when null; a refused input stays as given.

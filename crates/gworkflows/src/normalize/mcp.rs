@@ -5,7 +5,7 @@
 //! `Infinity`, lone surrogate escapes, nesting past 128 levels and integers beyond 64 bits
 //! exactly, which serde_json rejects or rounds.
 
-use gobby_core::mcp_canonical::canonicalize;
+use gobby_core::mcp_canonical::{WrapperRefusal, canonicalize, canonicalize_wrapper};
 use serde_json::{Map, Value};
 
 const MAX_UNWRAP_DEPTH: usize = 8;
@@ -228,13 +228,7 @@ fn canonicalize_call_tool_event(data: &mut Map<String, Value>, prefixed: bool) {
 /// `_call_tool_wrapper.canonical_call_tool_input` (:220), through the one shared
 /// canonicalizer in gobby-core.
 pub(crate) fn canonical_call_tool_input(tool_input: &Map<String, Value>) -> Map<String, Value> {
-    // `_non_object_argument_field` (:288): such input stays as given.
-    let non_object = ["arguments", "args"].iter().any(|field| {
-        tool_input
-            .get(*field)
-            .is_some_and(|value| !matches!(value, Value::Null | Value::String(_) | Value::Object(_)))
-    });
-    if non_object {
+    if non_object_argument_field(tool_input).is_some() {
         return tool_input.clone();
     }
     let Ok(Value::Object(wrapper)) = canonicalize(&Value::Object(tool_input.clone())) else {
@@ -254,4 +248,51 @@ pub(crate) fn canonical_call_tool_input(tool_input: &Map<String, Value>) -> Map<
         }
     }
     canonical
+}
+
+/// `_call_tool_wrapper._non_object_argument_field` (:288).
+fn non_object_argument_field(tool_input: &Map<String, Value>) -> Option<&'static str> {
+    ["arguments", "args"].into_iter().find(|field| {
+        tool_input
+            .get(*field)
+            .is_some_and(|value| !matches!(value, Value::Null | Value::String(_) | Value::Object(_)))
+    })
+}
+
+/// `_call_tool_wrapper._string_refusal_code` (:296).
+fn string_refusal_code(raw: &str) -> &'static str {
+    if serde_json::from_str::<Value>(raw).is_ok() {
+        "non_object_json"
+    } else {
+        "invalid_json"
+    }
+}
+
+/// `_call_tool_wrapper.call_tool_arguments_refusal` (:252): the field and code the proxy
+/// refuses this wrapper's target arguments with, or None when it would dispatch them.
+pub(crate) fn call_tool_arguments_refusal(
+    tool_input: &Map<String, Value>,
+) -> Option<(String, &'static str)> {
+    if let Some(field) = non_object_argument_field(tool_input) {
+        return Some((field.to_owned(), "non_object"));
+    }
+    let arguments = match canonicalize_wrapper(&Value::Object(tool_input.clone())) {
+        Ok(mut wrapper) => wrapper["arguments"].take(),
+        Err(WrapperRefusal::Ambiguous { field }) => return Some((field, "ambiguous_alias")),
+        Err(WrapperRefusal::Input { field, raw }) => {
+            // Python passes a string here; any other value is not a JSON document.
+            let code = raw.as_str().map_or("non_object", string_refusal_code);
+            return Some((field, code));
+        }
+    };
+    let field = if tool_input.get("arguments").is_some_and(|value| !value.is_null()) {
+        "arguments"
+    } else {
+        "args"
+    };
+    match arguments {
+        Value::Null | Value::Object(_) => None,
+        Value::String(raw) => Some((field.to_owned(), string_refusal_code(&raw))),
+        _ => Some((field.to_owned(), "non_object")),
+    }
 }

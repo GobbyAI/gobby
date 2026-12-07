@@ -15,6 +15,8 @@ mod python_source;
 mod rule_n2_support;
 #[path = "rule_n2_support/scope.rs"]
 mod scope;
+#[path = "rule_n2_support/tool_handlers.rs"]
+mod tool_handlers;
 #[path = "rule_n2_support/tools.rs"]
 mod tools;
 

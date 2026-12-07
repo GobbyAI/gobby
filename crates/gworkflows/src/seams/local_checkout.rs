@@ -48,8 +48,40 @@ pub struct LocalCheckout {
     prefix_reader: Option<(Duration, PrefixReader)>,
     #[cfg(any(test, feature = "test-support"))]
     git_runner: Option<GitRunner>,
+    #[cfg(any(test, feature = "test-support"))]
+    apply_reads: Option<ApplyReads>,
     #[cfg(test)]
     proofs: Option<TestProofs>,
+}
+
+/// Stand-ins for the two hub reads a checked `git apply` makes: the checkout root of a
+/// path, and the patch read `(root, operand, read limit, require single link)`.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub struct ApplyReads {
+    pub checkout_root: CheckoutRootRead,
+    pub patch_bytes: PatchBytesRead,
+}
+
+/// A stand-in for the checkout-root read of a path.
+#[cfg(any(test, feature = "test-support"))]
+pub type CheckoutRootRead = std::sync::Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
+
+/// A stand-in for the checked patch read: `(root, operand, read limit, single link)`.
+#[cfg(any(test, feature = "test-support"))]
+pub type PatchBytesRead =
+    std::sync::Arc<dyn Fn(&Path, &Path, usize, bool) -> LocalProof<Vec<u8>> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-support"))]
+impl LocalCheckout {
+    /// A checkout whose checkout-root and checked patch reads go to `reads`, given the
+    /// production read limit and link rule, so a test pins the exact read requested.
+    pub fn with_apply_reads(reads: ApplyReads) -> Self {
+        Self {
+            apply_reads: Some(reads),
+            ..Self::default()
+        }
+    }
 }
 
 /// A stand-in for the hub's prefix read body: `(word, base, limit)`.
@@ -131,6 +163,10 @@ impl LocalCheckout {
     }
 
     pub(super) fn checkout_root(&self, path: &Path) -> Option<PathBuf> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(reads) = &self.apply_reads {
+            return (reads.checkout_root)(path);
+        }
         probes::checkout_root(path)
     }
 
@@ -156,6 +192,14 @@ impl LocalCheckout {
         #[cfg(test)]
         if let Some(proofs) = &self.proofs {
             return (proofs._patch)(root, operand);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(reads) = &self.apply_reads {
+            let (limit, single_link) = (
+                validated_patch::READ_LIMIT,
+                validated_patch::REQUIRE_SINGLE_LINK,
+            );
+            return (reads.patch_bytes)(root, operand, limit, single_link);
         }
         validated_patch::validated_patch_bytes(root, operand)
     }

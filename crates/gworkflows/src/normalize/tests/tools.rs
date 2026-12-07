@@ -86,8 +86,14 @@ fn case_arm_boundary_preserves_write_scope() {
         ("case x in a) (rm -rf src);; esac", json!(["src"])),
         ("case x in (a)(touch a.py);; esac", json!(["a.py"])),
         ("case x in (a) (touch a.py);; esac", json!(["a.py"])),
-        ("case x in a)(touch a.py)&&(touch b.py);; esac", json!(["a.py", "b.py"])),
-        ("case x in a) (touch a.py)&&(touch b.py);; esac", json!(["a.py", "b.py"])),
+        (
+            "case x in a)(touch a.py)&&(touch b.py);; esac",
+            json!(["a.py", "b.py"]),
+        ),
+        (
+            "case x in a) (touch a.py)&&(touch b.py);; esac",
+            json!(["a.py", "b.py"]),
+        ),
         ("case x in ${x:-(})touch a.py;; esac", json!(["a.py"])),
         ("case x in ${x:-)})touch a.py;; esac", json!(["a.py"])),
     ] {

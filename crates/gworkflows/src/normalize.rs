@@ -49,8 +49,12 @@ pub mod scope_probes;
 pub use cwd::directory_segments as cwd_directory_segments;
 #[cfg(feature = "test-support")]
 pub mod interpreter_probes;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod probe_json;
 pub(crate) mod pyre;
 pub mod python_source;
+#[cfg(feature = "test-support")]
+pub mod tool_probes;
 // Segment and rule-normalization callers arrive in the next port pair.
 #[cfg_attr(
     not(test),
