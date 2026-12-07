@@ -83,6 +83,17 @@ async def staged_paths(runner: GitCommandRunner, cwd: str | Path) -> set[str]:
     return {path.strip() for path in result.stdout.splitlines() if path.strip()}
 
 
+async def gobby_stash_needed(runner: GitCommandRunner, cwd: str | Path) -> bool:
+    """A tracked-only stash needs at least one tracked .gobby path."""
+    args = ["ls-files", "--", ".gobby/"]
+    result = await runner.run_git_command(args, cwd=cwd, timeout=10)
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(
+            result.returncode, ["git", *args], output=result.stdout, stderr=result.stderr
+        )
+    return bool(result.stdout)
+
+
 def _qualified_branch_ref(ref: str, label: str) -> str:
     if not ref.startswith("refs/heads/"):
         raise ValueError(f"{label} must be a qualified local branch ref: {ref}")

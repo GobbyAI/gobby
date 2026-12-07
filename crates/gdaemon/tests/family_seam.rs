@@ -676,8 +676,11 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "ai-embedding-switch",
             "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
@@ -792,7 +795,16 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .collect();
     assert_eq!(
         scoped,
-        ["auth", "cron", "health", "projects", "source_control", "ui", "ws_native"]
+        [
+            "auth",
+            "cron",
+            "code_index",
+            "health",
+            "projects",
+            "source_control",
+            "ui",
+            "ws_native"
+        ]
     );
 }
 
@@ -806,8 +818,11 @@ fn families_list_holds_no_surface() {
             "ai-embedding-switch",
             "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
@@ -1307,8 +1322,11 @@ fn activation_plan_excludes_surfaces() {
             "ai-embedding-switch",
             "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
@@ -1356,8 +1374,11 @@ async fn composition_preserves_startup() {
             "ai-embedding-switch",
             "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
@@ -1390,8 +1411,11 @@ async fn composition_preserves_startup() {
                 "ai-embedding-switch",
                 "auth",
                 "admin_lifecycle",
+                "checkouts",
                 "cron",
+                "code_index",
                 "health",
+                "obs",
                 "projects",
                 "providers",
                 "rules",

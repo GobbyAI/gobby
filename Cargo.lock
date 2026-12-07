@@ -2511,6 +2511,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-agents"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-ai"
 version = "0.5.0"
 dependencies = [
@@ -2640,6 +2649,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-codeindex"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-code",
+ "gobby-core",
+ "gobby-runtime",
+ "gobby-test-support",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower-service",
+ "url",
+]
+
+[[package]]
 name = "gobby-core"
 version = "0.10.33"
 dependencies = [
@@ -2727,9 +2754,12 @@ dependencies = [
  "fancy-regex",
  "form_urlencoded",
  "futures-util",
+ "gobby-agents",
  "gobby-ai",
+ "gobby-codeindex",
  "gobby-core",
  "gobby-cron",
+ "gobby-obs",
  "gobby-projects",
  "gobby-runtime",
  "gobby-source",
@@ -2816,6 +2846,19 @@ dependencies = [
  "unicode_names2",
  "ureq",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-obs"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "gobby-core",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio-postgres",
  "uuid",
 ]
 
@@ -2992,11 +3035,18 @@ dependencies = [
  "gobby-core",
  "gobby-templates",
  "gobby-test-support",
+ "gobby-workflows",
+ "nix 0.29.0",
+ "rand 0.8.6",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
+ "toml",
+ "toml_parser",
  "tracing",
  "tracing-subscriber",
  "uuid",

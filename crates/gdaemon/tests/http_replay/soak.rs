@@ -522,8 +522,8 @@ fn excluded_cases_are_listed_with_their_reason() {
     let (_, excluded) = partition(&cases, FAMILIES);
     assert_eq!(
         excluded.len(),
-        19,
-        "22 v2 cases minus the three scored cases"
+        20,
+        "23 v2 cases minus the two health cases and cron_list_missing_auth"
     );
     let by_name: BTreeMap<&str, &Excluded> = excluded
         .iter()

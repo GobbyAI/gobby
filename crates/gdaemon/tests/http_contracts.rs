@@ -589,6 +589,301 @@ async fn cases_replay_in_declared_backend_state() {
     assert_eq!(failed, Vec::<String>::new(), "the failing cases");
 }
 
+const SEARCH_PROJECT: &str = "1135b833-e617-5e4c-b41d-f1198e9046e9";
+const SEARCH_NO_SELECTOR: &str = "b662b01f-07fd-4a9a-ada1-650603daa01e";
+const SEARCH_LOCAL: &str = "3b1bec02-2656-4b18-8c7f-054e6ab5faaa";
+const SEARCH_FOREIGN: &str = "8dc9096c-9402-4039-9b2b-37462dcb8144";
+
+fn search_run_database(
+    home: &Path,
+    disabled_home: &Path,
+) -> gobby_test_support::database::RunDatabase {
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+    let url = database_url_for_tests().expect("DATABASE_URL must name the isolated test hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("isolated test hub");
+    let run = gobby_test_support::database::start_run_database(&guard).expect("start run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect run database");
+    gobby_core::schema::SchemaRunner::new(&mut client, "public")
+        .expect("schema runner")
+        .apply()
+        .expect("apply schema");
+    for (home, active_values) in [
+        (home, json!({"code_index.graph_enabled": false})),
+        (disabled_home, json!({"code_index.enabled": false})),
+    ] {
+        let active = json!({
+            "desired_values": {}, "active_values": active_values,
+            "desired_overrides": {}, "pending_restart_keys": [], "failed_live_keys": {},
+            "desired_bindings": {}, "active_bindings": {}
+        });
+        client
+            .execute(
+                "INSERT INTO config_active_state (deployment_token, revision, state)
+                 VALUES ($1, 1, $2::text::jsonb)",
+                &[
+                    &gobby_core::grant::deployment_token(home),
+                    &active.to_string(),
+                ],
+            )
+            .expect("publish fixture config");
+    }
+    client
+        .execute(
+            "INSERT INTO code_indexed_projects (id) VALUES ($1::text::uuid), ($2::text::uuid)",
+            &[&SEARCH_PROJECT, &SEARCH_NO_SELECTOR],
+        )
+        .expect("seed project");
+    client
+        .batch_execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES (gen_random_uuid(), 'cix-search@example.invalid', 'Search fixture', 'unused')",
+        )
+        .expect("seed machine owner");
+    for machine in [SEARCH_LOCAL, SEARCH_FOREIGN] {
+        client
+            .execute(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 SELECT $1::text::uuid, $1::text, id FROM users
+                 WHERE email = 'cix-search@example.invalid'",
+                &[&machine],
+            )
+            .expect("seed fixture machine");
+        client
+            .execute(
+                "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[
+                    &machine,
+                    &SEARCH_PROJECT,
+                    &home.to_str().expect("fixture path"),
+                ],
+            )
+            .expect("seed machine selector");
+    }
+    for (id, file, name, qualified, machine) in [
+        (1, "z.rs", "Needle", "local::Needle", SEARCH_LOCAL),
+        (2, "b.rs", "Needle", "local::Needle", SEARCH_LOCAL),
+        (3, "c.rs", "Needlework", "local::Needlework", SEARCH_LOCAL),
+        (4, "a.rs", "Alpha", "Needle::Alpha", SEARCH_LOCAL),
+        (5, "s.rs", "Spaced", "local::a b", SEARCH_LOCAL),
+        (6, "f.rs", "Needle", "foreign::Needle", SEARCH_FOREIGN),
+    ] {
+        client
+            .execute(
+                "WITH file AS (
+                   INSERT INTO code_indexed_files
+                       (id, project_id, file_path, language, content_hash, symbol_count, byte_size)
+                   VALUES (gen_random_uuid(), $1::text::uuid, $2, 'rust', $2, 1, 19)
+                 )
+                 INSERT INTO code_symbols
+                     (id, project_id, file_path, name, qualified_name, kind, language,
+                      byte_start, byte_end, line_start, line_end, file_content_hash, content_hash)
+                 VALUES ($3::text::uuid, $1::text::uuid, $2, $4, $5, 'function', 'rust',
+                         0, 19, 1, 1, $2, $2)",
+                &[
+                    &SEARCH_PROJECT,
+                    &file,
+                    &format!("00000000-0000-0000-0000-{id:012}"),
+                    &name,
+                    &qualified,
+                ],
+            )
+            .expect("seed fixture symbol");
+        client
+            .execute(
+                "INSERT INTO code_indexed_file_states (machine_id, project_id, file_path, content_hash)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $3)",
+                &[&machine, &SEARCH_PROJECT, &file],
+            )
+            .expect("select file version");
+    }
+    // The Python FTS path treats an unavailable BM25 index as no results.
+    client
+        .batch_execute("DROP INDEX code_symbols_search_bm25")
+        .expect("force the name fallback on the isolated index");
+    run
+}
+
+#[test]
+fn code_index_search_fallback_matches_python() {
+    let home = tempfile::tempdir().expect("fixture home");
+    let disabled_home = tempfile::tempdir().expect("disabled fixture home");
+    let run = search_run_database(home.path(), disabled_home.path());
+    let mismatches = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+        .block_on(check_code_index_search_fallback(
+            run.url(),
+            home.path(),
+            disabled_home.path(),
+        ));
+    run.teardown().expect("drop run database");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+async fn check_code_index_search_fallback(
+    url: &str,
+    home: &Path,
+    disabled_home: &Path,
+) -> Vec<String> {
+    use super::front_door::{door_answer, forwarding_door_with_context, forwarding_request};
+    use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_daemon::front_door::proxy;
+    use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+    use hyper::StatusCode;
+
+    let pool = Arc::new(
+        Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-code-index-search-test".to_owned(),
+                acquire_timeout: TIMEOUT,
+            },
+        )
+        .expect("fixture pool"),
+    );
+    for home in [home, disabled_home] {
+        std::fs::write(home.join("machine_id"), SEARCH_LOCAL).expect("fixture machine");
+        std::fs::write(
+            home.join("bootstrap.yaml"),
+            format!("database_url: {url}\n"),
+        )
+        .expect("fixture bootstrap");
+    }
+    let make_context = |home: &Path| {
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        FamilyContext::new(ContextParts {
+            publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool.clone()),
+            config,
+            home: home.to_path_buf(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions: Default::default(),
+        })
+    };
+    let (target, _) = common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let door = forwarding_door_with_context(
+        target,
+        &[("code_index", RouteBackend::Native)],
+        proxy::client(),
+        make_context(home),
+    );
+    let disabled = forwarding_door_with_context(
+        target,
+        &[("code_index", RouteBackend::Native)],
+        proxy::client(),
+        make_context(disabled_home),
+    );
+    let path = "/api/code-index/graph/search";
+    for (query, expected) in [
+        ("q=Needle&limit=4", vec!["z.rs", "b.rs", "c.rs", "a.rs"]),
+        ("q=&limit=3", vec!["a.rs", "z.rs", "b.rs"]),
+        ("q=%20", vec!["s.rs"]),
+    ] {
+        let url = format!("{path}?project_id={SEARCH_PROJECT}&{query}");
+        let (status, _, body) = door_answer(&door, forwarding_request(&url, false)).await;
+        assert_eq!(status, StatusCode::OK);
+        let result: Value = serde_json::from_slice(&body).expect("native search response");
+        let rows = result["results"].as_array().expect("results array");
+        let files: Vec<_> = rows
+            .iter()
+            .map(|row| row["file_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, expected, "{query}");
+        assert!(rows.iter().all(|row| {
+            row.as_object().unwrap().len() == 7
+                && row["type"] == row["kind"]
+                && row["line_start"] == 1
+                && row.get("signature").is_some()
+                && row.get("id").is_some()
+                && row.get("name").is_some()
+        }));
+    }
+
+    let missing_query: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/code_index_graph_search_missing_query.json"
+    ))
+    .expect("REC missing-query case");
+    for (suffix, status, expected) in [
+        (
+            "?q=Needle".to_owned(),
+            StatusCode::BAD_REQUEST,
+            json!({"detail":"project_id is required"}),
+        ),
+        (
+            format!("?project_id={SEARCH_PROJECT}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            missing_query["response"]["body"].clone(),
+        ),
+        (
+            format!("?project_id={SEARCH_PROJECT}&q=Needle&limit=-1"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail":"Code graph request failed"}),
+        ),
+    ] {
+        let (actual, _, body) =
+            door_answer(&door, forwarding_request(&format!("{path}{suffix}"), false)).await;
+        assert_eq!(actual, status, "{suffix}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("native error"),
+            expected
+        );
+    }
+
+    let mut mismatches = Vec::new();
+    for (door, suffix, status, body) in [
+        (
+            &door,
+            "?project_id=not-a-uuid&q=Needle".to_owned(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail":"Code graph request failed"}),
+        ),
+        (
+            &disabled,
+            format!("?project_id={SEARCH_PROJECT}&q=Needle"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail":"Code indexer not available"}),
+        ),
+        (
+            &door,
+            format!("?project_id={SEARCH_PROJECT}&q=Needle&limit=abc"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"detail":[{
+                "type":"int_parsing", "loc":["query","limit"],
+                "msg":"Input should be a valid integer, unable to parse string as an integer",
+                "input":"abc",
+            }]}),
+        ),
+        (
+            &door,
+            format!("?project_id={SEARCH_NO_SELECTOR}&q=Needle"),
+            StatusCode::OK,
+            json!({"results": []}),
+        ),
+    ] {
+        let (actual_status, _, actual_body) =
+            door_answer(door, forwarding_request(&format!("{path}{suffix}"), false)).await;
+        let actual_body: Value = serde_json::from_slice(&actual_body).expect("native JSON");
+        if actual_status != status || actual_body != body {
+            mismatches.push(format!(
+                "{suffix}: expected {status} {body}, got {actual_status} {actual_body}"
+            ));
+        }
+    }
+    mismatches
+}
+
 #[tokio::test]
 async fn native_health_replays_equal_up_and_down() {
     let manifest = load_manifest();
