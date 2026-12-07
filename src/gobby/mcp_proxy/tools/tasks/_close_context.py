@@ -92,7 +92,7 @@ async def capture_attribution(
             root=checkout_root,
         ):
             logger.debug(
-                "Ignoring unregistered non-checkout root %s for %s", checkout_root, task.id
+                "Ignoring root %s for %s: it cannot hold task work", checkout_root, task.id
             )
             continue
         paths = frozenset(await committable_task_paths_async(checkout_paths, checkout_root))
