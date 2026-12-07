@@ -690,3 +690,310 @@ async fn native_steps_of_one_attempt_share_one_capture() {
         );
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GenerationEvent {
+    Started(Option<u64>),
+    Stopped(Option<u64>),
+    Finished(Option<u64>),
+}
+
+type GenerationTrace = Arc<Mutex<Vec<(Instant, GenerationEvent)>>>;
+
+#[derive(Clone)]
+struct GenerationProbe {
+    registry: std::sync::Weak<Registry>,
+    trace: GenerationTrace,
+    first_duration: Duration,
+}
+
+impl GenerationProbe {
+    fn new(registry: &Arc<Registry>, first_duration: Duration) -> Self {
+        Self {
+            registry: Arc::downgrade(registry),
+            trace: Arc::default(),
+            first_duration,
+        }
+    }
+
+    fn events(&self) -> Vec<GenerationEvent> {
+        self.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, event)| event.clone())
+            .collect()
+    }
+}
+
+impl NativeStep for GenerationProbe {
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
+        let probe = self.clone();
+        Box::pin(async move {
+            let generation = probe
+                .registry
+                .upgrade()
+                .and_then(|registry| registry.generation());
+            let first = {
+                let mut trace = probe.trace.lock().unwrap();
+                let first = trace.is_empty();
+                trace.push((Instant::now(), GenerationEvent::Started(generation)));
+                first
+            };
+            if first {
+                tokio::select! {
+                    _ = stop.stopped() => {
+                        probe.trace.lock().unwrap().push((Instant::now(), GenerationEvent::Stopped(generation)));
+                    }
+                    _ = sleep(probe.first_duration) => {}
+                }
+            } else {
+                sleep(2 * SECOND).await;
+            }
+            probe
+                .trace
+                .lock()
+                .unwrap()
+                .push((Instant::now(), GenerationEvent::Finished(generation)));
+            NativeOutcome {
+                ok: !first,
+                error: first.then(|| "outgoing synthetic result".to_owned()),
+                next_delay: None,
+            }
+        })
+    }
+}
+
+fn attach_with_slots(
+    handle: &DriverHandle,
+    generation: u64,
+    worker: &FakeWorker,
+    slots: &[RecoverySlot],
+) {
+    handle.attach(Attachment {
+        generation,
+        port: Arc::new(worker.clone()),
+        succeeded: slots.iter().copied().collect(),
+        held: BTreeMap::new(),
+    });
+}
+
+fn ready_spec() -> GroupSpec {
+    native_group("ready-generation", "ready-step", 60 * SECOND)
+}
+
+fn ready_constructor(_context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+    Ok(Arc::new(ProbeNative::new("ready-step", Duration::ZERO)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_group_requires_matching_slots_and_ready() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let entry = NativeEntry::generation(
+        "ready-generation",
+        "ready-step",
+        None,
+        false,
+        ready_spec,
+        ready_constructor,
+    )
+    .ready(|generation| generation > GENERATION);
+    // CONTROL: the fixture supplies a false receipt followed by true receipts.
+    let ready = entry.ready.expect("fixture readiness predicate");
+    assert_eq!((ready(GENERATION), ready(GENERATION + 1)), (false, true));
+    let mut lease_row = native_group("lease-timer", "lease-timer-step", 10 * SECOND);
+    lease_row.origin = GroupOrigin::LeaseNative;
+    lease_row.slots = vec![RecoverySlot::CronScheduler];
+    let registry = Arc::new(Registry::new(vec![(entry.spec.unwrap())(), lease_row]));
+    let probe = GenerationProbe::new(&registry, 6 * SECOND);
+    let lease = ProbeNative::new("lease-timer-step", Duration::ZERO);
+    registry
+        .bind_native(entry.step, Arc::new(probe.clone()))
+        .unwrap();
+    registry
+        .bind_native("lease-timer-step", Arc::new(lease.clone()))
+        .unwrap();
+    let worker = FakeWorker::scheduling(&[]);
+    let handle = driver(&registry);
+    sleep(SECOND).await;
+    let pre_attach = probe.events();
+    let withheld_slot = registry
+        .statuses()
+        .group("lease-timer")
+        .unwrap()
+        .withheld
+        .clone();
+    let slots = [RecoverySlot::CronScheduler];
+    attach_with_slots(&handle, GENERATION, &worker, &slots);
+    sleep(SECOND).await;
+    let unready = (
+        probe.events(),
+        registry
+            .statuses()
+            .group(entry.group)
+            .unwrap()
+            .withheld
+            .clone(),
+    );
+    let lease_first = lease.run_count();
+    attach_with_slots(&handle, GENERATION + 1, &worker, &slots);
+    sleep(SECOND).await;
+    let outgoing = probe.events();
+    attach_with_slots(&handle, GENERATION + 2, &worker, &slots);
+    sleep(SECOND).await;
+    let replacement_pending = last_result(&registry, entry.group);
+    let lease_after_replace = lease.run_count();
+    sleep(10 * SECOND).await;
+    let replacement = (
+        registry.generation(),
+        last_result(&registry, entry.group).map(|result| result.ok),
+        probe.events(),
+    );
+    let lease_after_due = lease.run_count();
+    handle.drain().await;
+
+    // CONTROL: a missing recovery slot withholds the lease-native fixture.
+    assert_eq!(withheld_slot.as_deref(), Some("withheld:CronScheduler"));
+    // CONTROL: the lease-native timer survives generation replacement without resetting.
+    assert_eq!(
+        (lease_first, lease_after_replace, lease_after_due),
+        (1, 1, 2)
+    );
+    // CONTROL: a node uses its own slot and never starts the hub-only row.
+    node_role_controls().await;
+    // RED: no pre-attach run; no false-ready run and a fixed reason; an admitted successor
+    // starts once after the old attempt ends, owns the new status, and never records old failure.
+    assert_eq!(
+        (
+            pre_attach,
+            unready,
+            outgoing,
+            replacement_pending,
+            replacement
+        ),
+        (
+            vec![],
+            (vec![], Some("withheld:not_ready".to_owned())),
+            vec![GenerationEvent::Started(Some(GENERATION + 1))],
+            None,
+            (
+                Some(GENERATION + 2),
+                Some(true),
+                vec![
+                    GenerationEvent::Started(Some(GENERATION + 1)),
+                    GenerationEvent::Stopped(Some(GENERATION + 1)),
+                    GenerationEvent::Finished(Some(GENERATION + 1)),
+                    GenerationEvent::Started(Some(GENERATION + 2)),
+                    GenerationEvent::Finished(Some(GENERATION + 2)),
+                ],
+            ),
+        ),
+        "RED i: preattach; ii: readiness; iii: generation replacement and result ownership"
+    );
+}
+
+async fn node_role_controls() {
+    // test-quality: allow SLEEP_IN_TEST -- caller uses a start_paused clock
+    let mut node_row = native_group("node-row", "node-step", 60 * SECOND);
+    node_row.slots = vec![RecoverySlot::CronScheduler];
+    node_row.node_slots = Some(vec![RecoverySlot::NodeMachineLocalLifecycle]);
+    let mut hub_row = native_group("hub-row", "hub-step", 60 * SECOND);
+    hub_row.hub_only = true;
+    let registry = Arc::new(Registry::new(vec![node_row, hub_row]));
+    let node = ProbeNative::new("node-step", Duration::ZERO);
+    let hub = ProbeNative::new("hub-step", Duration::ZERO);
+    registry
+        .bind_native("node-step", Arc::new(node.clone()))
+        .unwrap();
+    registry
+        .bind_native("hub-step", Arc::new(hub.clone()))
+        .unwrap();
+    let handle = start(
+        RunnerMode::Rust,
+        Arc::clone(&registry),
+        AdmissionDeps { hub: false },
+    )
+    .unwrap();
+    let worker = FakeWorker::scheduling(&[]);
+    attach_with_slots(&handle, GENERATION, &worker, &[RecoverySlot::CronScheduler]);
+    sleep(SECOND).await;
+    let withheld = registry
+        .statuses()
+        .group("node-row")
+        .unwrap()
+        .withheld
+        .clone();
+    let wrong_slots = node.run_count();
+    attach_with_slots(
+        &handle,
+        GENERATION + 1,
+        &worker,
+        &[RecoverySlot::NodeMachineLocalLifecycle],
+    );
+    sleep(SECOND).await;
+    handle.drain().await;
+    // CONTROL: a hub receipt does not satisfy the node slot.
+    assert_eq!(
+        (wrong_slots, withheld.as_deref()),
+        (0, Some("withheld:NodeMachineLocalLifecycle"))
+    );
+    // CONTROL: matching node slot permits one run, but a hub-only row stays skipped.
+    assert_eq!((node.run_count(), hub.run_count()), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_generation_drain_joins() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let mut row = native_group("generation-drain", "generation-drain-step", 60 * SECOND);
+    row.slots = vec![RecoverySlot::CronScheduler];
+    let registry = Arc::new(Registry::new(vec![row]));
+    let probe = GenerationProbe::new(&registry, 30 * SECOND);
+    registry
+        .bind_native("generation-drain-step", Arc::new(probe.clone()))
+        .unwrap();
+    let worker = FakeWorker::scheduling(&[]);
+    let handle = driver(&registry);
+    let slots = [RecoverySlot::CronScheduler];
+    attach_with_slots(&handle, GENERATION, &worker, &slots);
+    sleep(SECOND).await;
+    let before_detach = probe.events();
+    let detached_at = Instant::now();
+    handle.detach(GENERATION);
+    attach_with_slots(&handle, GENERATION + 1, &worker, &slots);
+    sleep(6 * SECOND).await;
+    let after = probe.trace.lock().unwrap().clone();
+    let elapsed = after.iter().find_map(|(at, event)| {
+        matches!(event, GenerationEvent::Finished(Some(GENERATION))).then(|| *at - detached_at)
+    });
+    let events = after
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect::<Vec<_>>();
+    let successor_result = last_result(&registry, "generation-drain").map(|result| result.ok);
+    let drain_at = Instant::now();
+    handle.lease_lost().await;
+    // CONTROL: full lease loss remains bounded.
+    assert!(drain_at.elapsed() <= crate::periodic::driver::LEASE_LOSS_BOUND);
+    // RED: detach signals and joins the old attempt within the bound before a successor starts.
+    assert_eq!(
+        (
+            before_detach,
+            events,
+            elapsed.is_some_and(|elapsed| elapsed <= crate::periodic::driver::NATIVE_STOP_BOUND),
+            successor_result
+        ),
+        (
+            vec![GenerationEvent::Started(Some(GENERATION))],
+            vec![
+                GenerationEvent::Started(Some(GENERATION)),
+                GenerationEvent::Stopped(Some(GENERATION)),
+                GenerationEvent::Finished(Some(GENERATION)),
+                GenerationEvent::Started(Some(GENERATION + 1)),
+                GenerationEvent::Finished(Some(GENERATION + 1)),
+            ],
+            true,
+            Some(true),
+        ),
+        "detach joins generation-native work in order within its stop bound"
+    );
+}

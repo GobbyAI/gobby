@@ -41,6 +41,8 @@ pub struct NativeEntry {
     /// Resolves the group's interval and failure retry from each attempt's captured epoch.
     /// `None` keeps the group's fixed or worker-selected cadence.
     pub cadence: Option<CapturedCadence>,
+    /// Whether the owner has a ready receipt for the admitted generation.
+    pub ready: Option<fn(u64) -> bool>,
 }
 
 impl NativeEntry {
@@ -61,6 +63,7 @@ impl NativeEntry {
             spec: None,
             construct,
             cadence: None,
+            ready: None,
         }
     }
 
@@ -81,6 +84,7 @@ impl NativeEntry {
             spec: Some(spec),
             construct,
             cadence: None,
+            ready: None,
         }
     }
 
@@ -88,6 +92,14 @@ impl NativeEntry {
     pub const fn cadence(self, resolve: CapturedCadence) -> Self {
         Self {
             cadence: Some(resolve),
+            ..self
+        }
+    }
+
+    /// Requires the owner's ready receipt for the admitted generation.
+    pub const fn ready(self, predicate: fn(u64) -> bool) -> Self {
+        Self {
+            ready: Some(predicate),
             ..self
         }
     }
