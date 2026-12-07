@@ -12,4 +12,5 @@ pub trait ComposerRelease: Send + Sync {
     ) -> BoxFut<'a, Result<String, DomainError>>;
 }
 
+#[derive(Clone)]
 pub struct ComposerReleasePort(pub Arc<dyn ComposerRelease>);

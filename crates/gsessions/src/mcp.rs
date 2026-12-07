@@ -21,6 +21,7 @@ use crate::refs::{SessionReference, resolve_session_ref};
 use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
 
+mod control;
 mod handoff;
 mod writes;
 
@@ -42,7 +43,7 @@ pub struct SessionsTools {
     pool: Arc<Pool>,
     tasks: Arc<dyn TaskRead>,
     flusher: Arc<TranscriptFlusher>,
-    _composer_release: Option<ComposerReleasePort>,
+    composer_release: Option<ComposerReleasePort>,
 }
 
 impl SessionsTools {
@@ -51,12 +52,12 @@ impl SessionsTools {
             pool,
             tasks,
             flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
-            _composer_release: None,
+            composer_release: None,
         }
     }
 
     pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
-        self._composer_release = Some(port);
+        self.composer_release = Some(port);
         self
     }
 
@@ -96,6 +97,7 @@ impl ToolFamily for SessionsTools {
         let mut tools = vec![get_session, get_current_session];
         tools.extend(writes::tools(&self.pool, &self.flusher));
         tools.extend(handoff::tools(&self.pool));
+        tools.extend(control::tools(&self.pool, self.composer_release.as_ref()));
         ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }
