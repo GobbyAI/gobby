@@ -21,6 +21,8 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger",
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"
+toml = "1"
+toml_parser = { version = "1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`.

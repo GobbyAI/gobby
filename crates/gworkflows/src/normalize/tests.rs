@@ -19,6 +19,8 @@ mod normalize_pair6;
 mod pair6;
 #[path = "tests/pair6_hand.rs"]
 mod pair6_hand;
+#[path = "tests/pair8_hand.rs"]
+mod pair8_hand;
 
 use normalize_support::fixture::{self, Call, Route};
 
@@ -242,6 +244,7 @@ fn git_probes_pass_python_hardening() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn uv_does_not_prove_node_or_ancestor_workspace() -> std::io::Result<()> {
     let root = tempfile::tempdir()?;
@@ -261,6 +264,7 @@ fn uv_does_not_prove_node_or_ancestor_workspace() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn uv_toml_and_newline_rules_match_python() -> std::io::Result<()> {
     let root = tempfile::tempdir()?;

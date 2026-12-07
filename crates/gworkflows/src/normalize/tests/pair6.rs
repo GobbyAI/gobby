@@ -325,6 +325,9 @@ impl Navigation for ReplayNavigation {
     fn source_read(&mut self, _paths: &[String], _read: SourceRead) -> Map<String, Value> {
         Map::new()
     }
+    fn search(&mut self, _paths: &[String]) -> Map<String, Value> {
+        Map::new()
+    }
     fn find(&mut self, _parts: &[String], _paths: &[String]) -> Map<String, Value> {
         Map::new()
     }
@@ -443,6 +446,8 @@ fn pair6_entry(entry_name: &str, call: &Call) -> Outcome {
         "operands._git_add_positional_args_after"
         | "operands._git_restore_positional_args_after" => {
             let parts = strings(call, 0)?;
+            // The corpus `required-` rows pass `start=None` with empty parts; Python
+            // returns [] there without reading `start`.
             let start = decode::<Option<usize>>(arg(call, 1)?)?.unwrap_or_default();
             if name == "operands._git_add_positional_args_after" {
                 json!(super::git::git_add_positional_args_after(&parts, start))

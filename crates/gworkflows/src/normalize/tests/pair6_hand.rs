@@ -6,7 +6,6 @@ use crate::normalize::archives::classify_archive_command;
 use crate::normalize::commands::{
     CommandInputs, LeadingLiteralBindings, classify_base_command, literal_assignment_values,
     plain_loop_binding_reference, shell_segment_preserves_loop_binding,
-    unresolved_execution_metadata, unwrap_execution_command,
 };
 use crate::normalize::compound::{scan_function_program, shell_function_bodies};
 use crate::normalize::interpreter_segments::{
@@ -541,6 +540,10 @@ impl Navigation for RecordingNavigation {
         self.reads.push((paths.to_vec(), read));
         Map::from_iter([("recorded_scope".to_owned(), json!(read.read_scope.as_str()))])
     }
+    fn search(&mut self, paths: &[String]) -> Map<String, Value> {
+        self.calls.push(format!("search {paths:?}"));
+        Map::from_iter([("recorded_search".to_owned(), json!(paths))])
+    }
     fn find(&mut self, parts: &[String], _paths: &[String]) -> Map<String, Value> {
         self.calls.push(format!("find {parts:?}"));
         Map::new()
@@ -681,53 +684,4 @@ fn python_verdicts_come_from_the_interpreter_source() {
     assert_eq!(unscoped.kind, SegmentKind::Write);
     assert!(unscoped.paths.is_empty() && unscoped.write_paths.is_empty());
     assert!(unscoped.repo_mutation && !unscoped.unverified_write_scope);
-}
-
-#[test]
-fn git_search_and_uv_stay_unresolved_until_pair_8() {
-    // Pair 8 ports Git, ripgrep, grep and uv. Until then each fails closed: an
-    // unresolved execution, never a proven read or a scoped write.
-    let unresolved = unresolved_execution_metadata(
-        &ShellSegmentMetadata::new(SegmentKind::Execute),
-        Some("/repo"),
-        &[],
-        false,
-    );
-    assert_ne!(unresolved.read_only, Some(true));
-    for parts in [
-        &["git", "status"][..],
-        &["git", "push", "origin"],
-        &["rg", "needle", "src"],
-        &["grep", "-r", "needle", "src"],
-        &["uv", "run", "pytest"],
-    ] {
-        let metadata = base_command(parts, &mut ReplayNavigation, &mut ReplayInterpreters);
-        assert_eq!(
-            metadata_json(&metadata),
-            metadata_json(&unresolved),
-            "{parts:?}"
-        );
-    }
-    // Positive control: a command pair 6 owns is proven read-only.
-    let listing = base_command(
-        &["ls", "src"],
-        &mut ReplayNavigation,
-        &mut ReplayInterpreters,
-    );
-    assert_eq!(listing.read_only, Some(true));
-
-    for parts in [
-        &["uv", "run", "ruff", "check"][..],
-        &["rtk", "uv", "run", "pytest"],
-    ] {
-        let command = unwrap_execution_command(&words(parts), Some("/repo"));
-        assert_eq!(command.parts, None, "{parts:?}");
-        assert!(!command.read_only && !command.directory_proven);
-        assert_eq!(command.cwd.as_deref(), Some("/repo"));
-    }
-    // Positive control: a node runner unwraps to its tool argv.
-    let command =
-        unwrap_execution_command(&words(&["npx", "prettier", "--check", "x"]), Some("/repo"));
-    assert_eq!(command.parts, Some(words(&["prettier", "--check", "x"])));
-    assert!(command.read_only && command.directory_proven);
 }

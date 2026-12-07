@@ -839,21 +839,6 @@ pub(crate) fn find_has_mutation_predicate(parts: &[String]) -> bool {
     false
 }
 
-/// Whether git grep names a revision before its path separator.
-fn git_grep_is_revision_scoped(parts: &[String]) -> bool {
-    let before_paths = match parts.iter().position(|part| part == "--") {
-        Some(separator) => &parts[..separator],
-        None => parts,
-    };
-    let pattern_from_option = search_has_pattern_option(before_paths, 2, "git");
-    let positional = shell_positional_args_after(before_paths, 2, "git", None, None);
-    if pattern_from_option {
-        !positional.is_empty()
-    } else {
-        positional.len() > 1
-    }
-}
-
 /// Recognize grep recursion flags without treating option operands as flags.
 pub(crate) fn grep_is_recursive(parts: &[String]) -> bool {
     let mut recursive = false;
@@ -951,7 +936,7 @@ pub(crate) fn search_command_paths(cmd: &str, parts: &[String]) -> Vec<String> {
             if let Some(separator) = parts.iter().position(|part| part == "--") {
                 return keep(&parts[separator + 1..]);
             }
-            if git_grep_is_revision_scoped(parts) {
+            if super::git::git_grep_is_revision_scoped(parts) {
                 return Vec::new();
             }
             let positional = shell_positional_args_after(parts, 2, cmd, None, None);

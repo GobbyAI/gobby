@@ -2,6 +2,7 @@
 
 mod prefix;
 mod probes;
+mod uv;
 
 use super::checkout::LocalProof;
 use gobby_core::git_child::{self, GitChildError, GitOutput};
@@ -21,10 +22,21 @@ impl LocalCheckout {
         + Sync
         + 'static,
     ) -> Self {
-        let _ = run;
-        Self::default()
+        Self {
+            git_runner: Some(std::sync::Arc::new(run)),
+            ..Self::default()
+        }
     }
 }
+
+/// A stand-in for `git_child::run_git`: `(cwd, args, stdin, timeout)`.
+#[cfg(any(test, feature = "test-support"))]
+type GitRunner = std::sync::Arc<
+    dyn Fn(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Reads of the hub's checkout. One value serves the process, so prefix reads parked
 /// by an earlier delivery still count against later ones.
@@ -33,6 +45,8 @@ pub struct LocalCheckout {
     prefix_reads: PrefixReads,
     #[cfg(any(test, feature = "test-support"))]
     prefix_reader: Option<(Duration, PrefixReader)>,
+    #[cfg(any(test, feature = "test-support"))]
+    git_runner: Option<GitRunner>,
     #[cfg(test)]
     proofs: Option<TestProofs>,
 }
@@ -110,6 +124,11 @@ impl LocalCheckout {
         path.is_dir()
     }
 
+    /// `Path(path).resolve()`, which is non-strict.
+    pub(super) fn resolve(&self, path: &Path) -> PathBuf {
+        probes::resolve_lenient(path)
+    }
+
     pub(super) fn checkout_root(&self, path: &Path) -> Option<PathBuf> {
         probes::checkout_root(path)
     }
@@ -125,6 +144,10 @@ impl LocalCheckout {
         stdin: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<GitOutput, GitChildError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(run) = &self.git_runner {
+            return run(cwd, args, stdin, timeout);
+        }
         git_child::run_git(cwd, args, stdin, timeout)
     }
 
@@ -142,7 +165,6 @@ impl LocalCheckout {
         if let Some(proofs) = &self.proofs {
             return (proofs._uv)(directory);
         }
-        let _ = directory;
-        LocalProof::Unproven
+        uv::standalone_proof(directory)
     }
 }

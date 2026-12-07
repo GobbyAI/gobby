@@ -226,6 +226,20 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         }
     }
 
+    /// `checkout_reads.node_origin()`: the delivery's checkout is a node's.
+    pub fn node_origin(&self) -> bool {
+        matches!(self.checkout, Checkout::Remote(_))
+    }
+
+    /// `_checkout_probe` (`_normalization_git.py:338-340`): a hub-local Git cwd resolves
+    /// leniently; a node cwd stays as given, since the node resolves its own root.
+    pub fn checkout_probe(&self, git_cwd: &str) -> PathBuf {
+        match &self.checkout {
+            Checkout::Local(local) => local.resolve(Path::new(git_cwd)),
+            Checkout::Remote(_) => PathBuf::from(git_cwd),
+        }
+    }
+
     /// Proof that `directory` is a standalone UV project; never for a node.
     pub fn uv_standalone_proof(&self, directory: &Path) -> LocalProof<()> {
         match &self.checkout {
