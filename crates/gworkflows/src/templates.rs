@@ -329,6 +329,54 @@ mod tests {
         assert_eq!(rendered.as_deref().ok(), Some("x\\d\n"));
     }
 
+    fn refused_literal_rule_render(source: &str) -> Result<String, super::RenderError> {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+            assert!(
+                matches!(
+                    templates.compile(mode, source),
+                    Err(CompileError::Literal { .. })
+                ),
+                "{source:?} in {mode:?}"
+            );
+        }
+        assert!(
+            templates
+                .render(TemplateMode::Prompt, source, &context)
+                .is_err()
+        );
+        templates.render(TemplateMode::Rule, source, &context)
+    }
+
+    #[test]
+    fn python_vertical_tab_escape_is_refused() {
+        // Jinja2 renders U+000B; the native literal decoder differs.
+        let source = r"{{ '\v' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
+    #[test]
+    fn python_adjacent_string_literals_are_refused() {
+        // Jinja2 joins these literals to "leftright".
+        let source = "{{ 'left' 'right' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
+    #[test]
+    fn python_named_unicode_escape_is_refused() {
+        // Jinja2 resolves the Unicode name to "A".
+        let source = r"{{ '\N{LATIN CAPITAL LETTER A}' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
+    #[test]
+    fn python_crlf_in_string_literal_is_refused() {
+        // Jinja2 normalizes the literal to "a\nb".
+        let source = "{{ 'a\r\nb' }}";
+        assert_eq!(refused_literal_rule_render(source), Ok(source.to_owned()));
+    }
+
     // Jinja2's output: template-built dicts keep insertion order.
     #[test]
     fn template_dicts_keep_insertion_order() {
