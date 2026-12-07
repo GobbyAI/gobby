@@ -4,6 +4,7 @@
 
 pub mod assistant_response;
 pub mod message_delivery;
+pub mod paths;
 pub mod posix_glob;
 pub mod seats;
 pub mod sessions;
@@ -17,8 +18,11 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 
+use super::regex_specs::PatternCompiler;
 use super::value::Value;
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
+use crate::seams::{CheckoutReads, NodeCheckoutBackend};
+use paths::PathHost;
 use sessions::{HelperQueries, Reads};
 
 /// Every helper name a condition may call, sorted.
@@ -360,6 +364,53 @@ async fn call_authority_helper(
                 .map(Value::Bool),
             Err(error) => Err(error),
         },
+        _ => return None,
+    })
+}
+
+/// The path helpers (`PATH_CONDITION_HELPERS`) bound so far, reading through the delivery's
+/// checkout. `None` for any other name.
+pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
+    reads: &mut CheckoutReads<'_, B>,
+    host: &PathHost,
+    compiler: &mut C,
+    name: &str,
+    args: &Args,
+) -> Option<Result<Value, HelperError>> {
+    let event_tool = ["event_data", "tool_input"];
+    let directories = |dirs: Vec<String>| {
+        Value::List(
+            dirs.into_iter()
+                .map(|dir| Value::Str(Arc::from(dir)))
+                .collect(),
+        )
+    };
+    Some(match name {
+        "touches_docker_policy_path" => bind(args, &event_tool)
+            .map(|[event, tool]| Value::Bool(paths::touches_docker_policy_path(&event, &tool))),
+        "write_paths_within" => {
+            bind(args, &["event_data", "tool_input", "dirs"]).and_then(|[event, tool, dirs]| {
+                paths::write_paths_within(reads, &event, &tool, &dirs).map(Value::Bool)
+            })
+        }
+        "write_paths_match" => bind(args, &["event_data", "tool_input", "pattern"]).and_then(
+            |[event, tool, pattern]| {
+                paths::write_paths_match(reads, host, compiler, &event, &tool, &pattern)
+                    .map(Value::Bool)
+            },
+        ),
+        "agent_workspace_write_dirs" => bind(args, &["variables"])
+            .and_then(|[variables]| paths::agent_workspace_write_dirs(&variables))
+            .map(directories),
+        "temp_write_admitted_dirs" => bind(args, &["variables"])
+            .and_then(|[variables]| paths::temp_write_admitted_dirs(&variables))
+            .map(directories),
+        "temp_scratchpad_write" => bind(args, &event_tool).and_then(|[event, tool]| {
+            paths::temp_scratchpad_write(reads, host, &event, &tool).map(Value::Bool)
+        }),
+        "session_transcript_write" => bind(args, &event_tool).and_then(|[event, _tool]| {
+            paths::session_transcript_write(reads, host, &event).map(Value::Bool)
+        }),
         _ => return None,
     })
 }

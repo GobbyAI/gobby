@@ -3037,6 +3037,7 @@ dependencies = [
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
+ "icu_casemap",
  "minijinja",
  "nix 0.29.0",
  "num-bigint",

@@ -433,6 +433,65 @@ fn bounded_prefix_timeout_does_not_hide_later_reads() -> std::io::Result<()> {
 }
 
 #[test]
+fn project_root_resolves_then_finds_only_project_json() -> std::io::Result<()> {
+    // utils/project_context.py:67-86: `cwd.resolve()`, then the first `.gobby/project.json`.
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    for directory in [
+        ".gobby",
+        "project/.gobby",
+        "project/src",
+        "tool/.gobby",
+        "tool/sub",
+    ] {
+        fs::create_dir_all(root.join(directory))?;
+    }
+    fs::write(root.join(".gobby/project.json"), "{}")?;
+    fs::write(root.join("project/.gobby/project.json"), "{}")?;
+    fs::write(root.join("tool/.gobby/gcode.json"), "{}")?;
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut reads = CheckoutReads::new(EpochScope::Local, CWD, &local, &mut backend);
+    assert_eq!(
+        reads.project_root(&root.join("project/src")),
+        Ok(Some(root.join("project")))
+    );
+    assert_eq!(
+        reads.project_root(&root.join("tool/sub")),
+        Ok(Some(root.clone()))
+    );
+    #[cfg(unix)]
+    {
+        // A lexical walk from the link would stop at `root`; the resolved walk does not.
+        std::os::unix::fs::symlink(root.join("project/src"), root.join("link"))?;
+        assert_eq!(
+            reads.project_root(&root.join("link")),
+            Ok(Some(root.join("project")))
+        );
+    }
+    assert!(backend.is_complete(), "{backend:?}");
+    Ok(())
+}
+
+#[test]
+fn node_project_root_is_the_budgeted_header_root() {
+    let request = NodeRequest::Files {
+        cwd: format!("{CWD}/sub"),
+        paths: Vec::new(),
+        read_limit: None,
+    };
+    let local = LocalCheckout::default();
+    let mut backend =
+        ScriptedCheckout::new([step(request, Ok(NodeReply::Files(facts(Vec::new()))))]);
+    let mut reads = remote(&local, &mut backend);
+    let cwd = Path::new(CWD).join("sub");
+    assert_eq!(reads.project_root(&cwd), Ok(Some(PathBuf::from(CWD))));
+    // The header is memoized per directory: a second ask reads nothing.
+    assert_eq!(reads.project_root(&cwd), Ok(Some(PathBuf::from(CWD))));
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
 fn git_common_dir_reads_first_line_like_python() -> std::io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

@@ -27,13 +27,18 @@ dormant_modules!(
     navigation,
     operands,
     patch,
-    paths,
     perl,
     pipeline,
     redirects,
     sed,
     segments,
 );
+// Condition path helpers use `pure_path` and `join`; the classifiers arrive with RULE-N2.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "segment classifiers are wired in by RULE-N2")
+)]
+pub(crate) mod paths;
 pub(crate) mod pyre;
 // Segment and rule-normalization callers arrive in the next port pair.
 #[cfg_attr(

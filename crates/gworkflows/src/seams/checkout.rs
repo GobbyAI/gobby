@@ -210,6 +210,19 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         }
     }
 
+    /// `current_project_root`'s fallback from a tool directory (`_path_scope.py:125-139`): the
+    /// node's root for a node delivery, else the nearest hub `.gobby/project.json` directory.
+    pub fn project_root(&mut self, cwd: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
+        match &mut self.checkout {
+            Checkout::Local(local) => Ok(local.project_root(cwd)),
+            Checkout::Remote(node) => {
+                let cwd = node_path(node, cwd)?;
+                let facts = node.path_facts(Some(&cwd), &[], None)?;
+                Ok(Some(PathBuf::from(facts.root)))
+            }
+        }
+    }
+
     /// The checkout's Git common dir (`_path_scope._git_common_dir`).
     pub fn git_common_dir(&mut self, path: &Path) -> Result<Option<PathBuf>, CheckoutReadError> {
         match &mut self.checkout {

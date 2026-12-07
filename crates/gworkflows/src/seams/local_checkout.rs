@@ -134,6 +134,10 @@ impl LocalCheckout {
         probes::checkout_root(path)
     }
 
+    pub(super) fn project_root(&self, cwd: &Path) -> Option<PathBuf> {
+        probes::project_root(cwd)
+    }
+
     pub(super) fn git_common_dir(&self, path: &Path) -> Option<PathBuf> {
         probes::git_common_dir(path)
     }

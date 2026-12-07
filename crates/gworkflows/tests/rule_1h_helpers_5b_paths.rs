@@ -9,8 +9,14 @@ type Outcome = Result<Value, Failure>;
 
 // Green supplies a lexical synthetic path-fact adapter. The strings in these
 // fixtures name no real files and shell-tool inputs are classified, never run.
-fn run(_helper: &str, _input: &Value) -> Outcome {
-    Err(Failure::Unavailable)
+#[path = "rule_1h_support/paths_native.rs"]
+mod native;
+
+fn run(helper: &str, input: &Value) -> Outcome {
+    match native::run(helper, input, None) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(_)) | None => Err(Failure::Unavailable),
+    }
 }
 
 fn check(helper: &str, input: Value, expected: Value) {

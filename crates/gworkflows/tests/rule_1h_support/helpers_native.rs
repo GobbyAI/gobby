@@ -26,6 +26,30 @@ use serde_json::{Value, json};
 
 use super::{DescriptionSite, Failure, HelperCase, Invocation, Outcome, Seam};
 
+#[path = "paths_native.rs"]
+mod paths;
+
+/// `write_paths_within` over a checkout query; the case scripts the delivery's first read.
+fn write_scope(input: &Value, seam: Seam<'_>) -> Outcome {
+    let query = input["query"].clone();
+    let case = json!({
+        "project": query["checkout"], "tool_input": query["tool_input"], "dirs": input["dirs"],
+    });
+    let first: paths::FirstRead<'_> = Box::new(move |_requested: &[String]| {
+        let reply = seam(Invocation::CheckoutPaths(query.clone())).map_err(|_| ())?;
+        Ok(reply
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect())
+    });
+    paths::run("write_paths_within", &case, Some(first))
+        .expect("write_paths_within is bound")
+        .map_err(failure)
+}
+
 /// The production answer for a bound case, or `None` for a case no green has bound yet.
 pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -36,6 +60,7 @@ pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome>
         HelperCase::AdmitRegexes => return Some(admit_regexes(input, seam)),
         HelperCase::AssistantResponse => return Some(assistant_response(input)),
         HelperCase::SyncDescription(site) => return Some(sync_description(site, input, seam)),
+        HelperCase::WriteScope => return Some(write_scope(input, seam)),
         _ => {}
     }
     let bound = matches!(
