@@ -44,6 +44,12 @@ def test_checkout_corpus_covers_every_selected_ledger_row() -> None:
     ]
     document["cases"] = [case for case_file in case_files for case in case_file["cases"]]
     cases = document.get("cases", [])
+    assert len(cases) == 123
+    assert {
+        (f"MCP gobby-{kind}s:merge_{kind}", variant)
+        for kind in ("worktree", "clone")
+        for variant in ("no-tracked-gobby", "untracked-gobby")
+    } <= {(case["identity"], case["variant"]) for case in cases}
     recorded = {case["identity"] for case in cases}
     missing = sorted(selected - recorded)
     assert not missing, "Missing checkout oracle identities:\n" + "\n".join(missing)

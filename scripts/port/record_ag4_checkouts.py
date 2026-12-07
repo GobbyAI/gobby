@@ -375,6 +375,12 @@ def vectors() -> Iterator[Vector]:
                 {f"{kind}_id": ref, "target_branch": value},
                 variant=label,
             )
+        for variant in ("no-tracked-gobby", "untracked-gobby"):
+            yield Vector(
+                f"MCP gobby-{kind}s:merge_{kind}",
+                {f"{kind}_id": ref, "target_branch": "main"},
+                variant=variant,
+            )
         yield Vector(
             f"MCP gobby-{kind}s:delete_{kind}", {f"{kind}_id": REFUSED}, variant="unknown-id"
         )
@@ -496,8 +502,10 @@ def seed_checkouts(
     )
 
 
-def git_snapshot(root: Path, repo: Path, bare: Path) -> dict[str, Any]:
-    state: dict[str, Any] = {"source": git_state(repo, run_root=root, paths=("tracked.txt",))}
+def git_snapshot(
+    root: Path, repo: Path, bare: Path, *, source_paths: tuple[str, ...] = ("tracked.txt",)
+) -> dict[str, Any]:
+    state: dict[str, Any] = {"source": git_state(repo, run_root=root, paths=source_paths)}
     for kind in ("worktrees", "clones"):
         for checkout in sorted((root / "gobby" / kind).glob("*/*")):
             if checkout.is_dir() and (checkout / ".git").exists():
@@ -663,8 +671,15 @@ async def observe(
         },
     )
     repo, bare = Path(seeded.checkout), root / "remote.git"
-    init_git(repo, bare, track_sync_file=":merge_" in vector.identity)
+    stash_variant = vector.variant in {"no-tracked-gobby", "untracked-gobby"}
+    init_git(repo, bare, track_sync_file=":merge_" in vector.identity and not stash_variant)
     world = seed_checkouts(vector, db, seeded, repo, bare, root)
+    if vector.variant == "untracked-gobby":
+        (repo / ".git/info/exclude").write_text(".gobby/project.json\n", encoding="utf-8")
+        (repo / ".gobby/synthetic-sync.txt").write_bytes(b"synthetic untracked sync file\n")
+    source_paths = (
+        ("tracked.txt", ".gobby/synthetic-sync.txt") if stash_variant else ("tracked.txt",)
+    )
     regs = registries(db, seeded)
     caller = seeded.parent_session_id
     if vector.identity.endswith(":set_worktree_note") and vector.variant != "without-capability":
@@ -675,13 +690,13 @@ async def observe(
         seeded.alias(caller, "note-writer")
     node = NodeDouble()
     with node.installed():
-        before_git = git_snapshot(root, repo, bare)
+        before_git = git_snapshot(root, repo, bare, source_paths=source_paths)
         before_db = db_snapshot(world)
         if vector.caller is None:
             envelope = await mcp_envelope(vector, world, regs, caller)
         else:
             envelope = await http_envelope(vector, world, root, now)
-        after_git = git_snapshot(root, repo, bare)
+        after_git = git_snapshot(root, repo, bare, source_paths=source_paths)
         after_db = db_snapshot(world)
     observed = {
         "identity": vector.identity,
