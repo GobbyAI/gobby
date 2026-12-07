@@ -60,7 +60,13 @@ const COOKIE_B: &str = "fixture-cookie-b";
 const BEARER: &str = "Bearer fixture-bearer";
 /// Larger than any reply a wrapper would inline, so a truncated or offloaded result shows.
 const WHOLE_BYTES: usize = 256 * 1024;
-const REMOTE_REPLY: &str = r#"{"remote":"whole","items":[1,2,3]}"#;
+/// The compatibility endpoint's reply: its envelope around the tool result `remote_result`.
+const REMOTE_REPLY: &str = r#"{"compat":1,"dispatched":true,"outcome_class":"executed","result_type":"dict","result":{"remote":"whole","items":[1,2,3]},"server_name":"fixture-remote","tool_name":"remote","arguments":{},"effective_session_id":"5e000000-0000-4000-8000-0000000000a1","project_id":"5e000000-0000-4000-8000-0000000000b1"}"#;
+
+/// The tool result inside `REMOTE_REPLY`.
+fn remote_result() -> Value {
+    json!({"remote": "whole", "items": [1, 2, 3]})
+}
 
 /// What the inner family's handler saw on one call.
 #[derive(Clone, Debug)]
@@ -742,7 +748,7 @@ async fn internal_backend_selection_bypasses_policy_and_offload() {
         .await;
     assert_eq!(
         proxied,
-        Ok(serde_json::from_str::<Value>(REMOTE_REPLY).expect("reply")),
+        Ok(remote_result()),
         "the Proxy leg returns the worker's whole result"
     );
     let sent = received(&fixture.inbox);
@@ -890,7 +896,7 @@ async fn arguments_do_not_establish_context_or_grant_ownership() {
             .await;
         assert_eq!(
             proxied,
-            Ok(serde_json::from_str::<Value>(REMOTE_REPLY).expect("reply")),
+            Ok(remote_result()),
             "{caller:?}: the Proxy leg answers the worker's result"
         );
         let sent = received(&fixture.inbox);
