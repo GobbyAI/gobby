@@ -20,7 +20,9 @@ pub use common::{
 };
 pub use content::search_content_visible;
 pub use counts::{count_content_visible, count_text_visible};
+pub(crate) use graph::resolve_graph_path_endpoint;
 pub use graph::{resolve_graph_symbol, resolve_graph_symbol_by_id};
+pub(crate) use symbols::search_graph_symbols_by_name;
 pub use symbols::{
     search_symbols_by_name_visible, search_symbols_exact_first_visible, search_symbols_fts_visible,
     search_text_visible,

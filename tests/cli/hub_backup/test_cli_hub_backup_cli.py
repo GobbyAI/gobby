@@ -1575,3 +1575,34 @@ def test_a_restart_without_a_service_runs_gobby_start_and_reports_a_failure(
     assert "start-progress" in captured.err
     assert ("exited with code 3" in captured.err) is (exit_code == 3)
     assert ("Run `gobby start`" in captured.err) is (exit_code == 3)
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_a_restart_through_the_service_reports_a_service_start_that_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    started: bool,
+) -> None:
+    """An installed service's start answer is read, never dropped."""
+    answer: dict[str, object] = (
+        {"success": True} if started else {"success": False, "error": "bootstrap refused"}
+    )
+    calls: list[str] = []
+
+    def service_start() -> dict[str, object]:
+        calls.append("service_start")
+        return answer
+
+    monkeypatch.setattr(hub_cli, "load_rehearsal_profile", lambda: None)
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": True}
+    )
+    monkeypatch.setattr("gobby.cli.installers.service.service_start", service_start)
+
+    hub_cli._start_daemon()
+
+    captured = capfd.readouterr()
+    assert calls == ["service_start"]
+    assert captured.out == "", "a --json backup keeps stdout for its result"
+    assert ("bootstrap refused" in captured.err) is not started
+    assert ("Run `gobby start`" in captured.err) is not started

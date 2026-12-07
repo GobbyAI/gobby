@@ -13,6 +13,7 @@ pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
 pub mod domain_error;
+pub mod git_child;
 pub mod process_identity;
 pub mod project;
 
@@ -45,6 +46,8 @@ pub mod machine;
 pub mod markdown;
 pub mod mcp;
 pub mod mermaid;
+#[cfg(all(test, unix))]
+pub(crate) mod mid_spawn;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
@@ -56,6 +59,7 @@ pub mod token_budget;
 pub mod tool_error_text;
 pub mod tool_outcomes;
 pub mod tool_results;
+mod workflow_export;
 pub mod write_fence;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.

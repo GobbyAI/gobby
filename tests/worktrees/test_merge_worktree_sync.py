@@ -131,6 +131,8 @@ def _local_merge_side_effect(
             return _make_git_result(0)
         if args == ["show-ref", "--verify", "--quiet", f"refs/heads/{source}"]:
             return _make_git_result(0)
+        if args == ["ls-files", "--", ".gobby/"]:
+            return _make_git_result(0, stdout=".gobby/project.json\n")
         if args == ["status", "--porcelain"]:
             return _make_git_result(0, stdout=status_stdout)
         if args == ["diff", "--name-only", "--cached"]:

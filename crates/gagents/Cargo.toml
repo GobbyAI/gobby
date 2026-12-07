@@ -1,0 +1,17 @@
+[package]
+name = "gobby-agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon agents and checkouts families"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+gobby-core = { path = "../gcore", features = ["route-family"] }
+uuid = "1"
