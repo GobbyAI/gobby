@@ -1,0 +1,51 @@
+{
+  "python_sha": "0eaf280a68e6061152973e45f57b311bbc555035",
+  "capture_command": "uv run --no-sync python -c '\nimport json\nfrom gobby.mcp_proxy.schema_hash import compute_schema_hash\nfrom gobby.mcp_proxy.services.argument_validation import check_arguments\nfrom gobby.mcp_proxy.tools.internal import InternalToolRegistry\nfrom pydantic import BaseModel\n\nname = \"observe_field_presence\"\ndescription = \"Report field presence.\"\nvectors = {\"absent\": {}, \"null\": {\"x\": None}, \"string\": {\"x\": \"value\"}, \"integer\": {\"x\": 1}}\n\ndef explicit_registry(field_type):\n    registry = InternalToolRegistry(\"presence-specimen\")\n    schema = {\"type\": \"object\", \"properties\": {\"x\": {\"type\": [field_type, \"null\"]}}}\n    registry.register(name, description, schema, specimen)\n    return registry\n\ndef capture(registry):\n    tool = registry.get_schema(name)\n    schema = tool[\"inputSchema\"]\n    return {\"schema\": schema, \"hash\": compute_schema_hash(schema, tool[\"description\"]),\n            \"check\": {key: check_arguments(args, schema) for key, args in vectors.items()}}\n\ninferred = InternalToolRegistry(\"presence-specimen\")\n@inferred.tool(name=name, description=description)\ndef specimen(x: str | None = None):\n    return x\n\nclass RestPatch(BaseModel):\n    x: int | None = None\n\nwire = {\"absent\": {}, \"null\": {\"x\": None}, \"value\": {\"x\": 1}}\ninteger_schema = explicit_registry(\"integer\").get_schema(name)[\"inputSchema\"]\nprint(json.dumps({\n    \"python_sha\": \"0eaf280a68e6061152973e45f57b311bbc555035\",\n    \"description\": description,\n    \"inferred\": capture(inferred),\n    \"explicit\": capture(explicit_registry(\"string\")),\n    \"explicit_nullable_integer\": {\"schema\": integer_schema,\n                                  \"check\": {\"quoted_integer\": check_arguments({\"x\": \"1\"}, integer_schema)}},\n    \"rest\": {key: RestPatch(**args).model_dump_json(exclude_unset=True) for key, args in wire.items()},\n    \"node\": {key: json.dumps(args, separators=(\",\", \":\")) for key, args in wire.items()},\n}, indent=2))\n'",
+  "description": "Report field presence.",
+  "inferred": {
+    "schema": {
+      "type": "object",
+      "properties": { "x": { "type": "string" } },
+      "required": []
+    },
+    "hash": "69be9bdb5768a01e",
+    "check": {
+      "absent": [],
+      "null": ["Invalid type for parameter 'x': expected string, got null"],
+      "string": [],
+      "integer": ["Invalid type for parameter 'x': expected string, got integer"]
+    }
+  },
+  "explicit": {
+    "schema": {
+      "type": "object",
+      "properties": { "x": { "type": ["string", "null"] } }
+    },
+    "hash": "661288c63d9ddb2c",
+    "check": {
+      "absent": [],
+      "null": [],
+      "string": [],
+      "integer": ["Invalid type for parameter 'x': expected string or null, got integer"]
+    }
+  },
+  "explicit_nullable_integer": {
+    "schema": {
+      "type": "object",
+      "properties": { "x": { "type": ["integer", "null"] } }
+    },
+    "check": {
+      "quoted_integer": ["Invalid type for parameter 'x': expected integer or null, got string"]
+    }
+  },
+  "rest": {
+    "absent": "{}",
+    "null": "{\"x\":null}",
+    "value": "{\"x\":1}"
+  },
+  "node": {
+    "absent": "{}",
+    "null": "{\"x\":null}",
+    "value": "{\"x\":1}"
+  }
+}

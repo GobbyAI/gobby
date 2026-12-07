@@ -1435,6 +1435,7 @@ async fn the_compare_shadow_carries_the_callers_principal() {
             Some(ToolCaller::Session {
                 session_id: AGENT_SESSION.into(),
                 user_id: None,
+                project_id: CALLER_PROJECT.into(),
             }),
         ],
     );
