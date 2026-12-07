@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::thread;
 
@@ -104,7 +104,7 @@ pub(super) fn stream_worker(plan: &SpawnPlan, control: &Arc<Control>) -> Report<
     control.begin_spawn();
     let spooled =
         tempfile::tempfile().and_then(|out| Ok((out.try_clone()?, out, tempfile::tempfile()?)));
-    let (stdout_handle, mut stdout, mut stderr_file) = match spooled {
+    let (stdout_handle, stdout, stderr_file) = match spooled {
         Ok(files) => files,
         Err(error) => {
             control.mark_finished();
@@ -132,7 +132,19 @@ pub(super) fn stream_worker(plan: &SpawnPlan, control: &Arc<Control>) -> Report<
     };
     control.attach(child.id());
     // Python's stream worker waits on the leader alone; its output goes to files.
-    let outcome = control.supervise(&mut child, || true).and_then(|status| {
+    let supervised = control.supervise(&mut child, || true);
+    finish_stream(control, &mut child, supervised, stdout, stderr_file)
+}
+
+/// Read back the capped stderr spool and rewind stdout once supervision ends, then report.
+pub(super) fn finish_stream(
+    control: &Control,
+    child: &mut Child,
+    supervised: std::io::Result<ExitStatus>,
+    mut stdout: File,
+    mut stderr_file: File,
+) -> Report<File> {
+    let outcome = supervised.and_then(|status| {
         stderr_file.seek(SeekFrom::Start(0))?;
         let mut stderr = Vec::new();
         (&mut stderr_file)
@@ -148,7 +160,7 @@ pub(super) fn stream_worker(plan: &SpawnPlan, control: &Arc<Control>) -> Report<
             output: stdout,
             stderr,
         },
-        Err(error) => Report::SpawnFailed(abandon(&mut child, &error)),
+        Err(error) => Report::SpawnFailed(abandon(child, &error)),
     }
 }
 
