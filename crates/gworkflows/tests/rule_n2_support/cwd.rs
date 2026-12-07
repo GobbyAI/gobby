@@ -26,6 +26,17 @@ fn cwd_vectors_equal() {
     }
 }
 
+/// The top-level shell's directory facts alone: subshell re-entry, write paths and
+/// scope pair with the canonical driver (coordinator rulings 2c0d61a9 and e5a44bb8).
+#[test]
+fn cwd_top_level_directories_equal() {
+    let (run, rows) = cwd_vectors("cwd_directory_segments", "top_level");
+    assert_eq!(rows.len(), 5);
+    for row in rows {
+        assert_eq!(run(&row["input"]), row["expected"], "{}", row["id"]);
+    }
+}
+
 #[test]
 fn cwd_unknown_has_no_external_write_proof() {
     let (run, rows) = cwd_vectors("cwd_scoped_segments", "unknown_then_reset");
