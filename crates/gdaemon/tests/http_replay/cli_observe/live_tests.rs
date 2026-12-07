@@ -383,7 +383,7 @@ async fn live_cli_captures_file_and_row_changes_from_one_child() {
 #[test]
 fn live_file_capture_requires_an_observed_slot() {
     let case = quiet_case(json!([]), probe_effects(json!([])));
-    let result = super::live::side_effects(&case, &[], &open_window());
+    let result = super::live::side_effects(&case, &[], &[]);
     assert!(
         matches!(result, Err(DriverError::Shape(ref detail)) if detail.contains("cli_files_write"))
     );

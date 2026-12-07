@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::cli_native::{NativeCliTarget, NativeRun, launch_native_cli, observe_native_cli};
 use super::cli_observe::observe_cli;
 use super::corpus::{Case, parse_case};
 use super::corpus_pilot::V3_KEY_ORDER;
@@ -29,29 +30,45 @@ struct TestTarget {
     fixture_key: &'static str,
 }
 
+impl TestTarget {
+    fn native(&self) -> NativeCliTarget {
+        NativeCliTarget::new(
+            self.binary.clone(),
+            &self.endpoint,
+            &self.database,
+            self.fixture_key,
+        )
+    }
+}
+
 struct Run {
     observation: Observation,
     witness: Option<PathBuf>,
     sealed_home: Option<PathBuf>,
 }
 
-// The red exercises the actual existing observer. Its response and captures
-// are observations, and the legacy transport has no native launch witness.
-fn run_legacy(
+// With no target this is the recorded self-response, which has no native launch witness. With
+// one it is the native observer's launch, whose witnessed observation must pass its check.
+fn run_native(
     case: &Case,
     window: &Window,
     target: Option<&TestTarget>,
 ) -> Result<Run, DriverError> {
-    let mut transports = Transports::recorded();
-    if let Some(target) = target {
-        transports.gobby = target.binary.clone();
-        transports.cli_daemon_url = Some(target.endpoint.clone());
-        transports.cli_database_url = Some(target.database.clone());
-    }
+    let Some(target) = target else {
+        return Ok(Run {
+            observation: observe_cli(case, window, &Transports::recorded())?,
+            witness: None,
+            sealed_home: None,
+        });
+    };
+    let native = target.native();
+    let launched = launch_native_cli(case, window, &native)?;
+    let witness = launched.witness().map(|w| w.binary().to_owned());
+    let sealed_home = launched.witness().map(|w| w.sealed_home().to_owned());
     Ok(Run {
-        observation: observe_cli(case, window, &transports)?,
-        witness: None,
-        sealed_home: None,
+        observation: launched.into_native(case, &native)?,
+        witness,
+        sealed_home,
     })
 }
 
@@ -150,10 +167,18 @@ fn assert_sealed_launch(run: &Run, target: &TestTarget) {
     fixture_key_is_private(run, target);
 }
 
-// Red adapter for the future native admission path. Legacy classification
-// accepts the observed values alone, so the matching self-replay gets through.
-fn classify_candidate(case: &Case, run: &Run, window: &Window) -> Result<Replay, DriverError> {
-    classify(case, &no_waivers(), &run.observation, window)
+// Native classification of an observation no native child produced: the witness check must
+// refuse it before classification.
+fn classify_candidate(
+    case: &Case,
+    run: &Run,
+    window: &Window,
+    target: &TestTarget,
+) -> Result<Replay, DriverError> {
+    assert!(run.witness.is_none(), "only unwitnessed runs reach here");
+    let observation =
+        NativeRun::unwitnessed(run.observation.clone()).into_native(case, &target.native())?;
+    classify(case, &no_waivers(), &observation, window)
 }
 
 #[test]
@@ -165,7 +190,7 @@ fn native_cli_requires_a_run_witness() {
         json!([file_slot(json!([{"change": "created", "path": FILE}]))]),
     );
     let window = open_window();
-    let recorded = run_legacy(&case, &window, None).expect("recorded self-replay");
+    let recorded = run_native(&case, &window, None).expect("recorded self-replay");
     assert!(recorded.witness.is_none());
     assert!(
         matches!(
@@ -174,10 +199,16 @@ fn native_cli_requires_a_run_witness() {
         ),
         "the self-response is deliberately a perfect fixture match",
     );
-    let native = classify_candidate(&case, &recorded, &window);
+    let dir = tempfile::tempdir().expect("artifact directory");
+    let target = make_target(
+        &dir.path().join("unbuilt-gclient"),
+        LOOPBACK_TARGET,
+        PROBE_RUN_DATABASE_URL,
+    );
+    let native = classify_candidate(&case, &recorded, &window, &target);
     assert!(
-        !matches!(native, Ok(Replay::Match)),
-        "recorded self-response cannot be a native match"
+        matches!(&native, Err(DriverError::Shape(detail)) if detail.contains("witness")),
+        "recorded self-response cannot be a native match: {native:?}"
     );
 }
 
@@ -195,8 +226,12 @@ fn native_cli_runs_checkout_gclient() {
         fixture_key: FIXTURE_KEY,
     };
     let case = cli_case(&["help", "send-keys"], output(""), json!([]), json!([]));
-    let run = run_legacy(&case, &open_window(), Some(&target)).expect("launch candidate gclient");
+    let window = open_window();
+    let run = run_native(&case, &window, Some(&target)).expect("launch candidate gclient");
     assert_eq!(run.observation.response["exit"], 0);
+    let observed =
+        observe_native_cli(&case, &window, &target.native()).expect("observe candidate gclient");
+    assert_eq!(observed.response, run.observation.response);
     assert!(
         run.observation.response["stdout"]
             .as_str()
@@ -215,7 +250,7 @@ fn native_cli_does_not_fallback_when_artifact_is_missing() {
         fixture_key: FIXTURE_KEY,
     };
     let case = cli_case(&["help", "send-keys"], output(""), json!([]), json!([]));
-    let result = run_legacy(&case, &open_window(), Some(&target));
+    let result = run_native(&case, &open_window(), Some(&target));
     assert!(
         matches!(
             result,
@@ -249,7 +284,7 @@ fn native_cli_rejects_foreign_endpoint_and_authority_overrides() {
     let help = cli_case(&["help", "send-keys"], output(""), json!([]), json!([]));
     let mut failures = Vec::new();
     let mut check = |label, case: &Case, target: &TestTarget, required_text: &str| {
-        let result = run_legacy(case, &window, Some(target));
+        let result = run_native(case, &window, Some(target));
         let refused = match result {
             Err(DriverError::Shape(detail)) => {
                 detail.contains(required_text) && !detail.contains(FIXTURE_KEY)
@@ -341,7 +376,7 @@ fn native_cli_does_not_echo_expected_file_or_row_changes() {
     let target = make_target(&binary, LOOPBACK_TARGET, db.url());
     let window = open_window();
     let bare = cli_case(&["help", "send-keys"], output(""), json!([]), json!([]));
-    let baseline = run_legacy(&bare, &window, Some(&target)).expect("unmodified help observation");
+    let baseline = run_native(&bare, &window, Some(&target)).expect("unmodified help observation");
     assert_eq!(baseline.observation.response["exit"], 0);
     let stdout = baseline.observation.response["stdout"]
         .as_str()
@@ -362,7 +397,7 @@ fn native_cli_does_not_echo_expected_file_or_row_changes() {
             json!([row_slot(row)]),
             json!([file_slot(file)]),
         );
-        let run = run_legacy(&case, &window, Some(&target)).expect("observe real help output");
+        let run = run_native(&case, &window, Some(&target)).expect("observe real help output");
         assert_eq!(run.observation.response, baseline.observation.response);
         assert_eq!(
             run.observation.db_delta,
@@ -396,12 +431,10 @@ fn native_cli_declared_channel_without_live_collector_fails_closed() {
         }]),
     );
     assert!(matches!(
-        run_legacy(&case, &open_window(), Some(&target)),
+        run_native(&case, &open_window(), Some(&target)),
         Err(DriverError::Shape(ref detail)) if detail.contains("no live capture") && detail.contains("stub_calls")
     ));
 }
-const WORKSPACE_SNAPSHOT: &str =
-    include_str!("../../../../tests/fixtures/terminal_ws_golden/workspace_snapshot.json");
 type FixtureSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
 async fn receive_fixture_message(socket: &mut FixtureSocket) -> Value {
@@ -496,14 +529,19 @@ async fn fixture_peer(listener: tokio::net::TcpListener, database: String) -> us
         })
         .await
         .expect("fixture WebSocket upgrade");
-    let attach = receive_fixture_message(&mut socket).await;
-    assert_eq!(attach["type"], "workspace_attach");
-    let mut snapshot: Value = serde_json::from_str(WORKSPACE_SNAPSHOT).expect("workspace fixture");
-    snapshot["request_id"] = attach["request_id"].clone();
+    // A connecting gclient subscribes to its gated events and waits for the confirmation. A numeric
+    // pane reference needs no workspace snapshot, so its one request follows.
+    let subscribe = receive_fixture_message(&mut socket).await;
+    assert_eq!(subscribe["type"], "subscribe");
+    let confirmed = json!({
+        "type": "subscribe_success",
+        "request_id": subscribe["request_id"],
+        "events": subscribe["events"],
+    });
     socket
-        .send(Message::Text(snapshot.to_string().into()))
+        .send(Message::Text(confirmed.to_string().into()))
         .await
-        .expect("fixture snapshot");
+        .expect("fixture subscribe confirmation");
 
     let request = receive_fixture_message(&mut socket).await;
     assert_eq!(request["type"], "workspace_op");
@@ -565,7 +603,8 @@ fn run_connected(binary: &Path, false_argv: bool) {
         }
         let case = cli_case(
             &["title", "0:0:0", "@root:cwd@"],
-            output(""),
+            // gclient prints the op's JSON result, which the fixture peer replies as null.
+            output("null\n"),
             json!([row_slot(json!([{"id": 2, "name": "fixture"}]))]),
             json!(effects),
         );
@@ -580,7 +619,7 @@ fn run_connected(binary: &Path, false_argv: bool) {
         });
         let (run, case, target, window) = tokio::task::spawn_blocking(move || {
             let run =
-                run_legacy(&case, &window, Some(&target)).expect("launch gclient title fixture");
+                run_native(&case, &window, Some(&target)).expect("launch gclient title fixture");
             (run, case, target, window)
         })
         .await
