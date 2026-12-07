@@ -6,12 +6,12 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, RETRY_AFTER};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller as Admitted, Refusal};
 use gobby_core::{break_glass, session_credential};
-use gobby_daemon::admin_lifecycle::admission::{Caller, admit, session_cookie};
+use gobby_daemon::admin_lifecycle::admission::{Caller, admit};
 use gobby_daemon::admin_lifecycle::bodies::{LOGIN_GUIDANCE, MANAGED_ACTIVATION_REFUSED};
 use gobby_daemon::admin_lifecycle::ports::{AdminLifecyclePorts, ManagedVerdict, SignedHeaders};
 use gobby_daemon::admin_lifecycle::{LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use gobby_daemon::front_door::FrontDoorState;
-use gobby_daemon::front_door::admission::cookie::bearer_token;
+use gobby_daemon::front_door::admission::cookie::{bearer_token, session_cookie};
 use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use serde_json::{Value, json};
@@ -165,7 +165,6 @@ impl Case {
 
     fn assert_no_port_call(&self) {
         assert!(self.script.managed_requests.lock().unwrap().is_empty());
-        assert!(self.script.cookies.lock().unwrap().is_empty());
     }
 }
 
@@ -312,7 +311,6 @@ async fn assert_managed(path: &str, scheme: &str) {
         observed.identity["x-gobby-managed-execution-id"],
         "fixture-execution"
     );
-    assert!(case.script.cookies.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -365,25 +363,12 @@ async fn rejected_bearer_answers_port_401_verbatim() {
     .await;
 }
 
-async fn port_unavailability(failure: Failure, managed: bool) {
-    let (script, builder) = if managed {
-        (
-            Script {
-                managed: Err(failure),
-                ..Script::default()
-            },
-            bearer(RESTART_PATH, AGENT, "Bearer"),
-        )
-    } else {
-        (
-            Script {
-                cookie: Err(failure),
-                ..Script::default()
-            },
-            request(RESTART_PATH).header(COOKIE, "gobby_session=fixture"),
-        )
-    };
-    let case = Case::new(script);
+async fn port_unavailability(failure: Failure) {
+    let case = Case::new(Script {
+        managed: Err(failure),
+        ..Script::default()
+    });
+    let builder = bearer(RESTART_PATH, AGENT, "Bearer");
     let response = case
         .admit(builder.body(Body::empty()).unwrap(), peer())
         .await
@@ -394,41 +379,19 @@ async fn port_unavailability(failure: Failure, managed: bool) {
         response_json(response).await,
         json!({"status":"unavailable","backend":{"state":"down","target":peer().to_string()}})
     );
-    assert_eq!(
-        case.script.cookies.lock().unwrap().len(),
-        usize::from(!managed)
-    );
-    assert_eq!(
-        case.script.managed_requests.lock().unwrap().len(),
-        usize::from(managed)
-    );
+    assert_eq!(case.script.managed_requests.lock().unwrap().len(), 1);
     assert!(!case.ports.stop.in_progress());
     case.assert_no_marker();
 }
 
 #[tokio::test]
 async fn managed_port_unavailable_answers_typed_503() {
-    port_unavailability(Failure::Unreachable, true).await;
+    port_unavailability(Failure::Unreachable).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn managed_port_deadline_answers_typed_503() {
-    port_unavailability(Failure::Deadline, true).await;
-}
-
-#[tokio::test]
-async fn cookie_port_unreachable_answers_typed_503() {
-    port_unavailability(Failure::Unreachable, false).await;
-}
-
-#[tokio::test]
-async fn cookie_port_odd_answer_answers_typed_503() {
-    port_unavailability(Failure::OddAnswer, false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn cookie_port_deadline_answers_typed_503() {
-    port_unavailability(Failure::Deadline, false).await;
+    port_unavailability(Failure::Deadline).await;
 }
 
 async fn browser_refusal(case: &Case, builder: axum::http::request::Builder) {
@@ -482,10 +445,7 @@ async fn second_authorization_header_with_agent_bearer_refused() {
 
 #[tokio::test]
 async fn dead_browser_cookie_refused_403() {
-    let case = Case::new(Script {
-        cookie: Ok(false),
-        ..Script::default()
-    });
+    let case = Case::new(Script::default());
     for path in ROWS {
         browser_refusal(&case, request(path).header(COOKIE, browser_cookie("dead"))).await;
     }
@@ -637,7 +597,6 @@ async fn worker_receives_only_normalized_cookie() {
         case.admit(request, peer()).await.ok(),
         Some(Caller::Cookie("test-token".into()))
     );
-    assert_eq!(*case.script.cookies.lock().unwrap(), ["test-token"]);
 }
 
 #[tokio::test]
@@ -803,7 +762,6 @@ async fn a_valid_break_glass_header_under_a_browser_verdict_stays_the_cookie() {
         case.admit_with(request, verdict).await.ok(),
         Some(Caller::Cookie("test-token".into()))
     );
-    assert_eq!(*case.script.cookies.lock().unwrap(), ["test-token"]);
 }
 
 /// The claim's refusal of an agent bearer on restart under `verdict`, with no port call.

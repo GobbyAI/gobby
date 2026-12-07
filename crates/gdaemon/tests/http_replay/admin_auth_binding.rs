@@ -12,8 +12,6 @@ use axum::http::header::COOKIE;
 use axum::http::{Method, Request, Response, StatusCode};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::admin_lifecycle::admission::admit;
-use gobby_daemon::admin_lifecycle::bindings::SessionCookies;
-use gobby_daemon::admin_lifecycle::ports::AdminLifecyclePorts;
 use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
 use gobby_daemon::front_door::proxy::client_for;
 use gobby_daemon::front_door::registry::FAMILIES;
@@ -38,8 +36,8 @@ fn runtime() -> Runtime {
         .unwrap()
 }
 
-/// A run database with a live class A session `live`, and the one verifier both the front door
-/// and R6 read through. The verifier's clock is read once per session row a lookup finds, so
+/// A run database with a live class A session `live`, and the front door's verifier, the one
+/// session lookup R6's rows rely on. The verifier's clock is read once per session row a lookup finds, so
 /// its reads count the lookups of a live cookie. Fields drop in order: every connection
 /// closes before the run database is dropped.
 struct Rig {
@@ -83,8 +81,8 @@ impl Rig {
         })
     }
 
-    /// The door with R6's rows on `script` in `form`, both admissions reading this rig's
-    /// verifier, with `backend` as the worker.
+    /// The door with R6's rows on `script` in `form`, admission reading this rig's verifier,
+    /// with `backend` as the worker.
     fn door(
         &self,
         home: &Path,
@@ -93,7 +91,7 @@ impl Rig {
         form: StartForm,
         backend: std::net::SocketAddr,
     ) -> FrontDoor {
-        let ports = admin_ports(script, stop, &self.verifier);
+        let ports = ports(script, stop);
         let mut state = state(backend, context(home, RunnerMode::Rust, Some(ports)));
         state.client = client_for(form);
         native_door(
@@ -111,17 +109,6 @@ impl Rig {
         let _entered = self.runtime.enter();
         self.runtime.block_on(door.handle(request, peer(), false))
     }
-}
-
-/// R6's ports on `script`, with the class A cookie read through `verifier`.
-fn admin_ports(
-    script: Arc<Script>,
-    stop: StopControl,
-    verifier: &Arc<SessionCookieVerifier>,
-) -> AdminLifecyclePorts {
-    let mut ports = ports(script, stop);
-    ports.cookie = Arc::new(SessionCookies::new(Some(Arc::clone(verifier))));
-    ports
 }
 
 /// A script whose every post-admission read is unreachable, so an admitted caller is answered
@@ -230,7 +217,7 @@ fn verifier_down_503() {
     let home = tempfile::tempdir().unwrap();
     let script = unreachable_script();
     let (stop, _requests) = StopControl::new();
-    let ports = admin_ports(Arc::clone(&script), stop.clone(), &verifier);
+    let ports = ports(Arc::clone(&script), stop.clone());
     let mut state = state(peer(), context(home.path(), RunnerMode::Rust, Some(ports)));
     state.client = client_for(StartForm::NoWorker);
     let door = native_door(state.with_session_cookies(verifier), FAMILIES);

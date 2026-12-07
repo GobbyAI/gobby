@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use axum::body::{Body, to_bytes};
-use axum::http::header::{AUTHORIZATION, COOKIE};
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderName, Response, StatusCode, request::Parts};
 use bytes::Bytes;
 use gobby_core::admission::{Admission, Caller as Admitted, is_py_space};
@@ -15,13 +15,13 @@ use super::handlers::RESTART_FLAGS;
 use super::ports::{AdminLifecyclePorts, ManagedRequest, ManagedVerdict, SignedHeaders};
 use super::{LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use crate::front_door::FrontDoorState;
-use crate::front_door::admission::cookie::bearer_token;
+use crate::front_door::admission::cookie::{
+    BROWSER_COOKIE_PREFIX, bearer_token, class_a_candidate, session_cookie,
+};
 use crate::front_door::admission::{SIGNED_HEADERS, is_signed_restart};
 use crate::front_door::auth::authenticated_headers;
 use crate::front_door::pre_proof::within_pre_proof_deadline;
 
-const SESSION_COOKIE: &str = "gobby_session";
-const BROWSER_COOKIE_PREFIX: &str = concat!("browser-", "testing.");
 const MANAGED_IDENTITY_HEADERS: [&str; 5] = [
     "x-gobby-caller-project-id",
     "x-gobby-project-id",
@@ -60,9 +60,9 @@ impl fmt::Debug for Caller {
 ///
 /// The principal is the one shared admission verified and attached to the request: this
 /// claim never re-reads a credential admission already decided, so a managed bearer is never
-/// replaced by a cookie beside it and the break-glass file is read once, by admission. A
-/// request with no attached verdict is refused as unauthenticated. The signed restart is the
-/// one credential admission defers, and this claim verifies it.
+/// replaced by a cookie beside it, the break-glass file is read once and the session row is
+/// looked up once, both by admission. A request with no attached verdict answers the typed 503.
+/// The signed restart is the one credential admission defers, and this claim verifies it.
 pub async fn admit(
     state: &FrontDoorState,
     ports: &AdminLifecyclePorts,
@@ -88,7 +88,7 @@ pub async fn admit(
     let browser_cookie = cookie
         .as_deref()
         .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
-    let principal = principal(parts).map_err(|refusal| *refusal)?;
+    let principal = principal(state, parts).map_err(|refusal| *refusal)?;
     let break_glass = match principal {
         Some(Principal::BreakGlass) => headers
             .get(break_glass::HEADER)
@@ -141,7 +141,10 @@ pub async fn admit(
             .map(|credential| Caller::BreakGlass(credential.to_owned()))
             .ok_or_else(missing_auth),
         Some(Principal::Browser) => {
-            let Some(cookie) = cookie else {
+            // Shared admission verified this token once; reading the session row again would
+            // be a second lookup. The protected-run read sends it on as a header, so it keeps
+            // only the bytes a minted token has.
+            let Some(cookie) = class_a_candidate(headers) else {
                 return Err(missing_auth());
             };
             if !cookie.is_empty()
@@ -149,11 +152,7 @@ pub async fn admit(
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
             {
-                match ports.cookie.session_live(&cookie).await {
-                    Ok(true) => return Ok(Caller::Cookie(cookie)),
-                    Ok(false) => {}
-                    Err(_) => return Err(unavailable(state)),
-                }
+                return Ok(Caller::Cookie(cookie));
             }
             Err(refusal(
                 StatusCode::UNAUTHORIZED,
@@ -175,13 +174,18 @@ enum Principal {
     Agent,
 }
 
-/// The served principal shared admission attached to the request, `None` when it attached
-/// none or did not admit the request. Every caller class the rows do not serve is refused
-/// here, each by its own arm.
-fn principal(parts: &Parts) -> Result<Option<Principal>, Box<Response<Body>>> {
+/// The served principal shared admission attached to the request, `None` when admission did
+/// not admit it. A request with no attached verdict never passed admission, so it is the
+/// typed 503 and never a credential refusal. Every caller class the rows do not serve is
+/// refused here, each by its own arm.
+fn principal(
+    state: &FrontDoorState,
+    parts: &Parts,
+) -> Result<Option<Principal>, Box<Response<Body>>> {
     let caller = match parts.extensions.get::<Admission>() {
         Some(Admission::Admitted(caller)) => caller,
-        Some(Admission::Unauthenticated | Admission::Rejected(_)) | None => return Ok(None),
+        Some(Admission::Unauthenticated | Admission::Rejected(_)) => return Ok(None),
+        None => return Err(Box::new(unavailable(state))),
     };
     match caller {
         Admitted::ApiKey { .. } => Ok(Some(Principal::ApiKey)),
@@ -374,45 +378,4 @@ pub(crate) fn bool_value(value: &str) -> Option<bool> {
         "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
         _ => None,
     }
-}
-
-/// Parse the session value with Starlette's ordered header and cookie-pair rules.
-pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
-    let mut session = None;
-    for header in headers.get_all(COOKIE) {
-        // ASGI exposes header values as bytes. Starlette decodes them as Latin-1.
-        let latin1: String = header.as_bytes().iter().copied().map(char::from).collect();
-        for chunk in latin1.split(';') {
-            if let Some((key, value)) = chunk.split_once('=')
-                && key.trim() == SESSION_COOKIE
-            {
-                session = Some(unquote_cookie(value.trim()));
-            }
-        }
-    }
-    session
-}
-
-fn unquote_cookie(value: &str) -> String {
-    let Some(quoted) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return value.to_owned();
-    };
-    let mut result = String::with_capacity(quoted.len());
-    let mut chars = quoted.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            result.push(ch);
-            continue;
-        }
-        let mut lookahead = chars.clone();
-        let triplet = (lookahead.next(), lookahead.next(), lookahead.next());
-        if let (Some(a @ '0'..='3'), Some(b @ '0'..='7'), Some(c @ '0'..='7')) = triplet {
-            let octal = ((a as u8 - b'0') << 6) | ((b as u8 - b'0') << 3) | (c as u8 - b'0');
-            result.push(char::from(octal));
-            chars = lookahead;
-        } else {
-            result.push(chars.next().unwrap_or('\\'));
-        }
-    }
-    result
 }
