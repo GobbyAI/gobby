@@ -15,7 +15,8 @@
 //!
 //! An observation is native only with the runner's [`RunWitness`] for the target's binary: a
 //! recorded self-response or a fixture process has none. The key never appears in `Debug`, an
-//! error or the observation: an observation that carries it fails the case.
+//! error or the observation: an observation that carries it in any decoded string fails the case.
+//! `Debug` hides the run database URL too, since it holds the database's credentials.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -62,7 +63,7 @@ impl fmt::Debug for NativeCliTarget {
         f.debug_struct("NativeCliTarget")
             .field("binary", &self.binary)
             .field("endpoint", &self.endpoint)
-            .field("database_url", &self.database_url)
+            .field("database_url", &"[REDACTED]")
             .field("operator_key", &"[REDACTED]")
             .finish()
     }
@@ -185,12 +186,22 @@ fn refuse_target_overrides(case: &Case) -> Result<(), DriverError> {
     Ok(())
 }
 
-fn carries(observation: &Observation, key: &str) -> bool {
-    [
-        &observation.response,
-        &Value::Array(observation.db_delta.clone()),
-        &Value::Array(observation.side_effects.clone()),
-    ]
-    .iter()
-    .any(|value| value.to_string().contains(key))
+/// Whether any decoded string in the observation, an object key included, contains `key`. The
+/// check reads values rather than serialized text, so JSON escaping cannot hide the key.
+pub(super) fn carries(observation: &Observation, key: &str) -> bool {
+    std::iter::once(&observation.response)
+        .chain(&observation.db_delta)
+        .chain(&observation.side_effects)
+        .any(|value| value_carries(value, key))
+}
+
+fn value_carries(value: &Value, key: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(key),
+        Value::Array(items) => items.iter().any(|item| value_carries(item, key)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(name, item)| name.contains(key) || value_carries(item, key)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }

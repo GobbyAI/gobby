@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::cli_native::{NativeCliTarget, NativeRun, launch_native_cli, observe_native_cli};
+use super::cli_native::{
+    NativeCliTarget, NativeRun, carries, launch_native_cli, observe_native_cli,
+};
 use super::cli_observe::observe_cli;
 use super::corpus::{Case, parse_case};
 use super::corpus_pilot::V3_KEY_ORDER;
@@ -670,4 +672,45 @@ fn native_external_argv_is_observed_from_the_child_stub_log() {
         return;
     };
     run_connected(&binary, true);
+}
+
+#[test]
+fn native_target_debug_shows_neither_its_key_nor_its_database_credentials() {
+    let target = NativeCliTarget::new(
+        PathBuf::from("gclient"),
+        LOOPBACK_TARGET,
+        PROBE_RUN_DATABASE_URL,
+        FIXTURE_KEY,
+    );
+    let shown = format!("{target:?}");
+    assert!(!shown.contains(FIXTURE_KEY), "{shown}");
+    assert!(!shown.contains("gobby_test:gobby_test"), "{shown}");
+    assert!(!shown.contains("gobby_harness_"), "{shown}");
+}
+
+#[test]
+fn an_observation_carries_a_key_that_json_would_escape_in_any_decoded_string() {
+    let key = "s5\"quoted\\key";
+    let observation = |response: Value, db_delta: Value, side_effects: Value| Observation {
+        response,
+        db_delta: vec![db_delta],
+        side_effects: vec![side_effects],
+    };
+    let clean = observation(json!({"stdout": "ok"}), json!({"added": []}), json!([]));
+    assert!(!carries(&clean, key));
+    for leaked in [
+        observation(
+            json!({"stdout": format!("token {key}")}),
+            json!({}),
+            json!([]),
+        ),
+        observation(
+            json!({}),
+            json!({"added": [Map::from_iter([(key.to_owned(), json!(1))])]}),
+            json!([]),
+        ),
+        observation(json!({}), json!({}), json!([{"argv": ["x", key]}])),
+    ] {
+        assert!(carries(&leaked, key), "{leaked:?}");
+    }
 }
