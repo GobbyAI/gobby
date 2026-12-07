@@ -9,6 +9,35 @@ const SOURCE: &str = "/navigation-fixture/repo/source.rs";
 const SIBLING: &str = "/navigation-fixture/repo/sibling.rs";
 const CONFIG: &str = "/navigation-fixture/repo/.gobby/gcode.json";
 
+pub(super) fn count_only_reader_mismatches() -> Vec<String> {
+    const ENTRY: &str = "gobby.hooks._normalization_base_commands._count_only_reader";
+    const IDS: [&str; 2] = [
+        "realistic-hooks._normalization_base_commands._count_only_reader",
+        "contrast-_normalization_base_commands._count_only_reader",
+    ];
+    let run = require_scope_handler(ENTRY);
+    let oracle = super::normalization_oracle();
+    let rows: Vec<_> = oracle["vectors"]
+        .as_array()
+        .expect("normalization vectors")
+        .iter()
+        .filter(|row| row["entry"] == ENTRY)
+        .collect();
+    assert_eq!(rows.len(), IDS.len(), "oracle row count for {ENTRY}");
+    IDS.into_iter()
+        .filter_map(|id| {
+            let row = rows.iter().find(|row| row["id"] == id).expect(id);
+            let actual = run(&json!({
+                "input": row["input"],
+                "construct": row["construct"],
+                "setup": row["setup"],
+            }));
+            let expected = row.get("expect").expect("recorded return value");
+            (&actual != expected).then(|| format!("{id}: expected {expected}, got {actual}"))
+        })
+        .collect()
+}
+
 fn path_request(path: &str, limit: Option<usize>) -> Value {
     json!({"op":"paths", "paths":[path], "cwd":ROOT, "read_limit":limit})
 }

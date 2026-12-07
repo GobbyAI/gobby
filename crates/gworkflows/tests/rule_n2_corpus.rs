@@ -24,3 +24,9 @@ const NORMALIZE_VECTORS: &str =
 fn normalization_oracle() -> serde_json::Value {
     serde_json::from_str(NORMALIZE_VECTORS).expect("Python normalization oracle")
 }
+
+#[test]
+fn count_only_reader_replays_exact_oracle_rows() {
+    let mismatches = navigation::count_only_reader_mismatches();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
