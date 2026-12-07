@@ -919,38 +919,57 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
     }
     assert!(request_targets(&daemon).is_empty());
 
-    // Wrapper input errors are ordinary unsuccessful tool results in Python,
-    // unlike schema-validation errors. The fixture daemon must receive nothing.
-    for (arguments, error) in [
-        (
-            json!({
-                "server_name": "fixture-server", "tool_name": "fixture_tool",
-                "arguments": {}, "args": {"attempt": true},
-            }),
-            "Ambiguous call_tool input in 'arguments,args': both 'arguments' and 'args' were provided; pass exactly one.",
-        ),
-        (
-            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "{"}),
-            "Invalid JSON in 'arguments' parameter: {",
-        ),
-        (
-            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "[1]"}),
-            "Invalid JSON in 'arguments' parameter: [1]",
-        ),
-        (
-            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": [1]}),
-            "Invalid JSON in 'args' parameter: [1]",
-        ),
+    // Ambiguity is a wrapper-level refusal with an ordinary unsuccessful result.
+    let result = gmcp.call_tool(
+        "call_tool",
+        json!({
+            "server_name": "fixture-server", "tool_name": "fixture_tool",
+            "arguments": {}, "args": {"attempt": true},
+        }),
+    )?;
+    let expected = json!({
+        "success": false,
+        "error": "Ambiguous call_tool input in 'arguments,args': both 'arguments' and 'args' were provided; pass exactly one.",
+    });
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["structuredContent"], expected);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .context("wrapper refusal text")?;
+    assert_eq!(serde_json::from_str::<Value>(text)?, expected);
+    assert!(request_targets(&daemon).is_empty());
+    Ok(())
+}
+
+#[test]
+fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
+    // Python _call_tool_wrapper.py:119-128 preserves raw arguments for a complete
+    // route. The daemon owns pre-dispatch validation; this stub is transport only.
+    for (field, raw) in [
+        ("arguments", json!("{")),
+        ("arguments", json!("[1]")),
+        ("args", json!([1])),
     ] {
-        let result = gmcp.call_tool("call_tool", arguments.clone())?;
-        let expected = json!({"success": false, "error": error});
-        assert_eq!(result["isError"], false, "{arguments}");
-        assert_eq!(result["structuredContent"], expected, "{arguments}");
-        let text = result["content"][0]["text"]
-            .as_str()
-            .context("wrapper refusal text")?;
-        assert_eq!(serde_json::from_str::<Value>(text)?, expected, "{arguments}");
-        assert!(request_targets(&daemon).is_empty(), "{arguments}");
+        let daemon = start_daemon(vec![Response::json(
+            200,
+            json!({"success": false, "error": "fixture refusal"}),
+        )])?;
+        let home = tempfile::tempdir()?;
+        let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
+        daemon.wait_for_requests(1);
+        gmcp.initialize()?;
+        let mut arguments = json!({"server_name": "fixture-server", "tool_name": "fixture_tool"});
+        arguments[field] = raw.clone();
+        let result = gmcp.call_tool("call_tool", arguments)?;
+        assert_eq!(result["isError"], false);
+        assert_eq!(
+            result["structuredContent"],
+            json!({"success": false, "error": "fixture refusal"}),
+        );
+        assert_eq!(request_targets(&daemon).len(), 1, "{field}");
+        let requests = daemon.requests();
+        let request = requests.last().context("one fixture request")?;
+        assert_eq!(request.body["arguments"], raw, "{field}");
     }
     Ok(())
 }
