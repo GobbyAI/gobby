@@ -75,6 +75,7 @@ EXPECTED_HTTP: tuple[tuple[str, str, int, bool], ...] = (
 )
 EXPECTED_HTTP_NAMES = tuple(name for name, _, _, _ in EXPECTED_HTTP)
 GIT_DELTA_NAMES = tuple(name for name, _, _, delta in EXPECTED_HTTP if delta)
+INVENTORY_PREFIXES = (f"{FAMILY}_admission_", f"{FAMILY}_confined_")
 
 
 MERGE_SERVER = "gobby-merge"
@@ -309,7 +310,12 @@ def test_http_case_is_recorded(name: str, ledger_key: str, status: int, delta: b
 
 
 def test_recorded_http_cases_are_exactly_the_named_cases() -> None:
-    recorded = sorted(name for name, case in CASES.items() if case.get("kind") == "http")
+    # test_src_recording.py holds the admission and confined-caller inventories exactly.
+    recorded = sorted(
+        name
+        for name, case in CASES.items()
+        if case.get("kind") == "http" and not name.startswith(INVENTORY_PREFIXES)
+    )
     assert recorded == sorted(EXPECTED_HTTP_NAMES), "the recorded HTTP cases differ from the list"
 
 

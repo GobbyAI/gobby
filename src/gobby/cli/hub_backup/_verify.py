@@ -20,7 +20,8 @@ import tarfile
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,7 +70,9 @@ _DOCKER_TIMEOUT_SECONDS = 600
 _DOCKER_RM_TIMEOUT_SECONDS = 60
 _PROBE_TIMEOUT_SECONDS = 30
 _PG_READY_TIMEOUT_SECONDS = 120
-_FALKOR_READY_TIMEOUT_SECONDS = 60
+_FALKOR_READY_TIMEOUT_SECONDS = 180
+_FALKOR_LOG_TAIL_LINES = 20
+_FALKOR_LOG_TAIL_CHARS = 4000
 _POLL_INTERVAL_SECONDS = 1.0
 
 _ROLE_QUERY = "SELECT rolname, rolsuper, rolcanlogin FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'"
@@ -503,20 +506,7 @@ def verify_falkordb_restore(
     """Boot a scratch FalkorDB and compare each graph's node and edge counts."""
     _require_file(rdb_path, "FalkorDB RDB")
 
-    container = f"gobby-hub-verify-falkor-{uuid.uuid4().hex[:8]}"
-    disposable: DisposableContainer | None = None
-    scratch_dir = Path(tempfile.mkdtemp(prefix="gobby-hub-verify-falkor-")).resolve(strict=True)
-    try:
-        scratch_dir.chmod(0o700)
-        # FalkorDB loads its RDB at startup only, so the copy must be in place first.
-        with open_regular_binary(rdb_path, label="FalkorDB RDB") as source:
-            with open_exclusive_binary(
-                scratch_dir / "dump.rdb", label="FalkorDB scratch RDB"
-            ) as destination:
-                while chunk := source.read(1024 * 1024):
-                    destination.write(chunk)
-        disposable = _start_scratch_falkordb(container, scratch_dir)
-        _wait_for_falkordb(container)
+    with _ready_scratch_falkordb(rdb_path) as container:
         actual = set(_list_graphs(container))
         expected = set(expected_inventory)
         if actual != expected:
@@ -536,11 +526,6 @@ def verify_falkordb_restore(
             raise click.ClickException(
                 "FalkorDB restore content verification failed: " + "; ".join(mismatches)
             )
-    finally:
-        if disposable is not None:
-            _remove_container(disposable)
-        shutil.rmtree(scratch_dir, ignore_errors=True)
-
     details: dict[str, object] = {
         "graphs_verified": len(expected_inventory),
         "graph_inventory_verified": expected_inventory,
@@ -548,11 +533,46 @@ def verify_falkordb_restore(
     return _verified(_FALKOR_METHOD), details
 
 
+@contextmanager
+def _ready_scratch_falkordb(rdb_path: Path) -> Iterator[str]:
+    for attempt in range(2):
+        container = f"gobby-hub-verify-falkor-{uuid.uuid4().hex[:8]}"
+        password = secrets.token_urlsafe(24)
+        with tempfile.TemporaryDirectory(
+            prefix="gobby-hub-verify-falkor-", ignore_cleanup_errors=True
+        ) as scratch:
+            scratch_dir = Path(scratch).resolve(strict=True)
+            # FalkorDB loads the RDB at startup. Seed each attempt from the staged RDB.
+            with (
+                open_regular_binary(rdb_path, label="FalkorDB RDB") as source,
+                open_exclusive_binary(
+                    scratch_dir / "dump.rdb", label="FalkorDB scratch RDB"
+                ) as destination,
+            ):
+                shutil.copyfileobj(source, destination, length=1024 * 1024)
+
+            disposable = _start_scratch_falkordb(container, scratch_dir, password)
+            try:
+                try:
+                    _wait_for_falkordb(container)
+                except click.ClickException as exc:
+                    if attempt == 0:
+                        continue
+                    tail = _falkordb_log_tail(disposable.container_id, password)
+                    raise click.ClickException(
+                        f"{exc.format_message()} after retry.\nScratch FalkorDB log tail:\n{tail}"
+                    ) from exc
+                yield container
+                return
+            finally:
+                _remove_container(disposable)
+
+
 def _start_scratch_falkordb(
     container: str,
     scratch_dir: Path,
+    password: str,
 ) -> DisposableContainer:
-    password = secrets.token_urlsafe(24)
     run_id = uuid.uuid4().hex
     result = _docker(
         "run",
@@ -580,8 +600,18 @@ def _start_scratch_falkordb(
 
 
 def _wait_for_falkordb(container: str) -> None:
+    deadline = time.monotonic() + _FALKOR_READY_TIMEOUT_SECONDS
+
     def _ready() -> bool:
-        result = _redis_cli(container, "PING", timeout=_PROBE_TIMEOUT_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            result = _redis_cli(container, "PING", timeout=min(_PROBE_TIMEOUT_SECONDS, remaining))
+        except click.ClickException as exc:
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                return False
+            raise
         return result.returncode == 0 and _process_output(result.stdout).upper() == "PONG"
 
     if not _poll(_ready, timeout=_FALKOR_READY_TIMEOUT_SECONDS):
@@ -589,6 +619,18 @@ def _wait_for_falkordb(container: str) -> None:
             f"Scratch FalkorDB container {container} never became ready "
             f"within {_FALKOR_READY_TIMEOUT_SECONDS}s; restore verification failed"
         )
+
+
+def _falkordb_log_tail(container_id: str, password: str) -> str:
+    try:
+        result = _docker("logs", "--tail", str(_FALKOR_LOG_TAIL_LINES), container_id, timeout=10)
+    except click.ClickException as exc:
+        return f"Logs unavailable: {exc.format_message()}"
+    output = "\n".join(
+        filter(None, (_process_output(result.stdout), _process_output(result.stderr)))
+    )
+    tail = output.replace(password, "[redacted]")[-_FALKOR_LOG_TAIL_CHARS:]
+    return tail or f"No container log output (docker logs exit {result.returncode})"
 
 
 def _list_graphs(container: str) -> list[str]:
@@ -628,7 +670,9 @@ def _graph_count_query(
     raise click.ClickException(f"Scratch GRAPH.QUERY returned no {metric} count for {graph}")
 
 
-def _redis_cli(container: str, command: str, *, timeout: int) -> subprocess.CompletedProcess[bytes]:
+def _redis_cli(
+    container: str, command: str, *, timeout: float
+) -> subprocess.CompletedProcess[bytes]:
     # `sh -c` so the password expands from the container environment; it is never
     # resolved into argv on this side.
     return _docker(
@@ -721,7 +765,7 @@ def _expected_content_inventory(
 
 def _docker(
     *argv: str,
-    timeout: int,
+    timeout: float,
     stdin: IO[bytes] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     command = ["docker", *argv]
@@ -733,7 +777,11 @@ def _docker(
             capture_output=True,
             timeout=timeout,
         )
-    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        raise click.ClickException(
+            f"docker {' '.join(argv[:3])} timed out after {timeout:g}s"
+        ) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
         raise click.ClickException(f"docker {' '.join(argv[:3])} failed: {exc}") from exc
 
 

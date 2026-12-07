@@ -8,11 +8,12 @@ denyRead are default-allowed). It resolves path names only, opens no candidate
 file and calls no daemon. compute_sandbox_paths runs one read-only
 `git rev-parse --git-dir --git-common-dir` in the temporary workspace per
 provider (sandbox.py:371-389); the workspace is not a repository, so that
-adds no paths. It also matches the bundled
-no-secret-read rule pattern against command strings.
-Run: uv run python <this file>
+adds no paths. It also matches the selected read rule's pattern against
+command strings.
+Run: uv run python <this file> <rule-file> <rule-name>
 """
 
+import argparse
 import asyncio
 import os
 import re
@@ -23,6 +24,11 @@ import yaml
 
 from gobby.agents.sandbox import SandboxConfig, compute_sandbox_paths, web_chat_sandbox_config
 from gobby.agents.srt_settings import render_srt_settings
+
+parser = argparse.ArgumentParser(description="Inspect credential path policy boundaries.")
+parser.add_argument("rule_file", type=Path)
+parser.add_argument("rule_name")
+args = parser.parse_args()
 
 CANDIDATES = (
     "~/.ssh/id_ed25519",
@@ -88,11 +94,10 @@ print(
     f"allow_network={web_chat.allow_network} extra_deny_read={web_chat.extra_deny_read_paths}"
 )
 
-rule_file = Path("src/gobby/install/shared/workflows/rules/worker-safety/no-data-exfiltration.yaml")
-rule = yaml.safe_load(rule_file.read_text())["rules"]["no-secret-read"]
+rule = yaml.safe_load(args.rule_file.read_text())["rules"][args.rule_name]
 effect = rule["effects"][0]
 pattern = re.compile(effect["command_pattern"])
-print(f"== no-secret-read: when={rule['when']!r} tools={effect['tools']}")
+print(f"== selected read rule: when={rule['when']!r} tools={effect['tools']}")
 for command in (
     "cat ~/.ssh/id_ed25519",
     "cat ~/.s''sh/id_ed25519",

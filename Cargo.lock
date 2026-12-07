@@ -2491,10 +2491,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-ai"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "gobby-core",
+ "gobby-runtime",
+ "gobby-test-support",
+ "serde_json",
+ "tokio",
+ "winapi-util",
+]
+
+[[package]]
 name = "gobby-assets"
 version = "0.5.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "gobby-chat"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]
@@ -2676,10 +2706,12 @@ dependencies = [
  "fancy-regex",
  "form_urlencoded",
  "futures-util",
+ "gobby-ai",
  "gobby-core",
  "gobby-cron",
  "gobby-projects",
  "gobby-runtime",
+ "gobby-source",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2807,12 +2839,16 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "log",
+ "nix 0.29.0",
  "num-bigint",
  "openssl",
+ "png",
  "postgres",
  "rand 0.8.6",
  "regex",
+ "reqwest",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -2821,9 +2857,18 @@ dependencies = [
  "tokio-postgres",
  "tower-service",
  "tracing",
+ "unicode-properties",
  "url",
  "uuid",
  "yaml_serde",
+]
+
+[[package]]
+name = "gobby-source"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
 ]
 
 [[package]]
