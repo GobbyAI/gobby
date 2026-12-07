@@ -4304,6 +4304,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-N1 -->
+- Until 0d lands, the dormant shared Git runner kills and reaps only the direct child on timeout. CP-WAVE4-CUT gates all consumers on 0d's child-tree containment.
 <!-- gport:end debt:RULE-N1 -->
 
 ### RULE-N2: RULE-N2: paths, cwd scoping, interpreter classifiers and matching
