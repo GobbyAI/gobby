@@ -1,9 +1,25 @@
+use gobby_workflows::normalize::scope_probes as probes;
 use serde_json::{Value, json};
 
 use super::rule_n2_support::Handler;
 use super::scope::{replay, require_scope_handler};
 
-pub(super) const HANDLERS: &[(&str, Handler)] = &[];
+pub(super) const HANDLERS: &[(&str, Handler)] = &[
+    ("navigation_ignore", probes::navigation_ignore),
+    (
+        "navigation_full_file_scope",
+        probes::navigation_full_file_scope,
+    ),
+    (
+        "navigation_recovery_scope",
+        probes::navigation_recovery_scope,
+    ),
+    ("navigation_read_limits", probes::navigation_read_limits),
+    (
+        "gobby.hooks._normalization_base_commands._count_only_reader",
+        probes::count_only_reader,
+    ),
+];
 const ROOT: &str = "/navigation-fixture/repo";
 const SOURCE: &str = "/navigation-fixture/repo/source.rs";
 const SIBLING: &str = "/navigation-fixture/repo/sibling.rs";

@@ -3,13 +3,13 @@
 mod ansi_c;
 // Segment classification is wired into canonical normalization by RULE-N2.
 macro_rules! dormant_modules {
-    ($($name:ident),* $(,)?) => {
+    ($($vis:vis $name:ident),* $(,)?) => {
         $(
             #[cfg_attr(
                 not(test),
                 allow(dead_code, reason = "segment classifiers are wired in by RULE-N2")
             )]
-            mod $name;
+            $vis mod $name;
         )*
     };
 }
@@ -17,23 +17,27 @@ dormant_modules!(
     archives,
     commands,
     compound,
-    cwd,
+    pub(crate) cwd,
     env,
     execution,
     git,
     interpreter_segments,
     interpreters,
     metadata,
-    navigation,
+    pub(crate) navigation,
     operands,
     patch,
-    paths,
+    pub(crate) path_scope,
+    pub(crate) paths,
     perl,
     pipeline,
     redirects,
     sed,
-    segments,
+    pub(crate) segments,
+    shell_execution,
 );
+#[cfg(feature = "test-support")]
+pub mod scope_probes;
 #[cfg(feature = "test-support")]
 pub use cwd::directory_segments as cwd_directory_segments;
 #[cfg(feature = "test-support")]

@@ -2,11 +2,21 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gobby_workflows::normalize::scope_probes as probes;
 use serde_json::{Value, json};
 
 use super::rule_n2_support::Handler;
 
-const HANDLERS: &[(&str, Handler)] = &[];
+const HANDLERS: &[(&str, Handler)] = &[
+    ("path_scope_metadata", probes::path_scope_metadata),
+    ("shell_body_scope", probes::shell_body_scope),
+    ("node_write_path_scope", probes::node_write_path_scope),
+    (
+        "node_script_or_transfer_scope",
+        probes::node_script_or_transfer_scope,
+    ),
+    ("script_read_limits", probes::script_read_limits),
+];
 const ROOT: &str = "/scope-fixture/repo";
 const SCRIPT: &str = "/scope-fixture/repo/sample.sh";
 
