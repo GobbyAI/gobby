@@ -1,8 +1,10 @@
+use std::fmt;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method, StatusCode};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
+use gobby_core::admission::AgentClaims;
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -30,14 +32,23 @@ pub trait CookiePort: Send + Sync {
     fn session_live(&self, cookie: &str) -> BoxFuture<'_, Result<bool, PortUnavailable>>;
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// The signed restart's three headers. Its `Debug` renders none of them.
+#[derive(PartialEq, Eq)]
 pub struct SignedHeaders {
     pub payload: String,
     pub nonce: String,
     pub mac: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+impl fmt::Debug for SignedHeaders {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SignedHeaders(..)")
+    }
+}
+
+/// A request the worker's managed activation decides. Its `Debug` names the method and the
+/// route and renders no credential, query or body.
+#[derive(PartialEq, Eq)]
 pub struct ManagedRequest {
     pub method: Method,
     pub raw_path: String,
@@ -46,6 +57,21 @@ pub struct ManagedRequest {
     pub signed: Option<SignedHeaders>,
     pub bearer: Option<String>,
     pub identity: HeaderMap,
+}
+
+impl fmt::Debug for ManagedRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ManagedRequest")
+            .field("method", &self.method)
+            .field("raw_path", &self.raw_path)
+            .field("raw_query_len", &self.raw_query.len())
+            .field("body_len", &self.body.len())
+            .field("signed", &self.signed.is_some())
+            .field("bearer", &self.bearer.is_some())
+            .field("identity", &self.identity.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +85,49 @@ pub trait ManagedActivationPort: Send + Sync {
         &self,
         request: ManagedRequest,
     ) -> BoxFuture<'_, Result<ManagedVerdict, PortUnavailable>>;
+}
+
+/// A signed activation whose proof verified and whose nonce is spent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedActivation {
+    /// The capability's verified claims.
+    pub claims: AgentClaims,
+    /// The signed operation, Python's `signed_route_operation` value.
+    pub operation: &'static str,
+    /// The token verification already accepted, as the agent bearer it encodes; never caller
+    /// input. Only the interim worker binding reads it, and refuses without it. The
+    /// CP-WAVE4-CUT rebind deletes this field with that binding (ruling 3e30e13f).
+    pub bearer: Option<String>,
+}
+
+impl std::fmt::Debug for VerifiedActivation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VerifiedActivation")
+            .field("claims", &self.claims)
+            .field("operation", &self.operation)
+            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The capability decision for a verified activation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CapabilityDecision {
+    Allowed,
+    Refused { status: StatusCode, body: Value },
+}
+
+/// Whether a verified managed caller may activate the daemon (Python's `claims_may_activate`).
+/// Its owner is the AgentDefinitions seam (RULE-1H defines, AG-2 implements, HOOK-2 binds);
+/// until HOOK-2 binds it, the decision is the worker op's, in bearer form, over identity headers
+/// synthesized only from the verified claims (map-v2.md:2197-2212). A caller with no bound
+/// port refuses: the decision never defaults to allowed.
+pub trait ActivationCapabilityPort: Send + Sync {
+    fn decide<'a>(
+        &'a self,
+        activation: &'a VerifiedActivation,
+    ) -> BoxFuture<'a, Result<CapabilityDecision, PortUnavailable>>;
 }
 
 pub trait ProtectedRunsPort: Send + Sync {

@@ -17,6 +17,7 @@ from gobby.hub.remote_workspaces import route_node_workspace_tools
 from gobby.mcp_proxy.registries import setup_internal_registries
 from gobby.mcp_proxy.services.argument_validation import check_arguments
 from gobby.mcp_proxy.tools.clones import create_clones_registry
+from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.worktrees import create_worktrees_registry
 from gobby.storage.clones import LocalCloneManager
 from gobby.storage.hub.protocol import HubDatabase
@@ -136,6 +137,29 @@ def _registries(
         route_node_workspace_tools(worktrees, kind="worktree", db=temp_db)
         route_node_workspace_tools(clones, kind="clone", db=temp_db)
     return worktrees, clones
+
+
+def test_workspace_routing_preserves_terminal_control_metadata(temp_db: HubDatabase) -> None:
+    registry = InternalToolRegistry(name="fixture-workspaces", description="Fixture tools")
+
+    def handle() -> dict[str, bool]:
+        return {"success": True}
+
+    for operation in ("get", "merge", "delete"):
+        registry.register(f"{operation}_worktree", "Fixture tool", {"type": "object"}, handle)
+    registry.register(
+        "fixture_control", "Fixture control", {"type": "object"}, handle, terminal_control=True
+    )
+
+    route_node_workspace_tools(registry, kind="worktree", db=temp_db)
+
+    flagged = set()
+    for entry in registry.list_tools():
+        tool = registry.get_tool_metadata(entry["name"])
+        assert tool is not None
+        if tool.terminal_control:
+            flagged.add(tool.name)
+    assert flagged == {"fixture_control"}
 
 
 def _outcome(outcome: str, **fields: Any) -> dict[str, Any]:

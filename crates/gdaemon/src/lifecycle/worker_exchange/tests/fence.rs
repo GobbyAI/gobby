@@ -495,7 +495,10 @@ fn a_poll_that_outlives_the_abandon_cannot_reopen_or_retire_the_generation_again
         ExchangeState::Retired,
         "the drain write after the abandon leaves the generation Retired"
     );
-    assert_eq!(core.retire_generation(), ExchangeState::Retired);
+    assert_eq!(
+        core.retire_generation(None, "ambiguous outcome"),
+        ExchangeState::Retired
+    );
     assert!(
         own.try_recv().is_err(),
         "the abandon's Retire stays the generation's only one"
