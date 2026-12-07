@@ -3023,6 +3023,7 @@ dependencies = [
  "ruff_python_parser",
  "serde",
  "serde_json",
+ "stacker",
  "time",
  "tokio",
  "tracing",
