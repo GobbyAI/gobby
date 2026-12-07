@@ -54,14 +54,24 @@ def create_config_registry(
         values: dict[str, object] | None = None,
         unset: list[str] | None = None,
     ) -> dict[str, object]:
+        # Only a seeded request whose caller resolved to the operator (None) may write: an
+        # unseeded call has no authority, and a rejected credential (False) never reads as
+        # the operator.
         try:
             principal = await get_request_principal()
         except LookupError:
-            principal = None
+            principal = False
         if isinstance(principal, AgentApiTokenClaims):
             return ConfigValuesError(
                 "forbidden",
                 "Agent API tokens cannot modify daemon configuration",
+                (),
+                status_code=403,
+            ).public_body()
+        if principal is not None:
+            return ConfigValuesError(
+                "forbidden",
+                "Daemon configuration changes require operator authority",
                 (),
                 status_code=403,
             ).public_body()

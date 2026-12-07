@@ -1,0 +1,387 @@
+{
+  "cases": [
+    {
+      "id": "project_scope_and_custom_shadow",
+      "kwargs": {
+        "tree": {
+          "shared/workflows/agents/a.yaml": "{\"name\": \"synth-scoped\", \"description\": \"synthetic\", \"prompts\": {\"agent\": \"synthetic prompt\"}, \"workflows\": {\"rule_selectors\": {}}}",
+          "shared/workflows/agents/b.yaml": "{\"name\": \"synth-shadow\", \"description\": \"synthetic\", \"prompts\": {\"agent\": \"synthetic prompt\"}, \"workflows\": {\"rule_selectors\": {}}}"
+        },
+        "tables": [
+          "agent_definitions",
+          "agent_step_workflows"
+        ],
+        "steps": [
+          {
+            "call": {
+              "registry": "agents",
+              "method": "create",
+              "kwargs": {
+                "name": "synth-scoped",
+                "source": "project",
+                "project_id": "<project>",
+                "definition_json": {
+                  "name": "synth-scoped",
+                  "description": "outside the bundle",
+                  "prompts": {
+                    "agent": "synthetic prompt"
+                  },
+                  "workflows": {
+                    "rule_selectors": {}
+                  }
+                },
+                "tags": [
+                  "gobby"
+                ]
+              }
+            }
+          },
+          {
+            "call": {
+              "registry": "agents",
+              "method": "create",
+              "kwargs": {
+                "name": "synth-shadow",
+                "source": "custom",
+                "project_id": null,
+                "definition_json": {
+                  "name": "synth-shadow",
+                  "description": "outside the bundle",
+                  "prompts": {
+                    "agent": "synthetic prompt"
+                  },
+                  "workflows": {
+                    "rule_selectors": {}
+                  }
+                },
+                "tags": [
+                  "gobby"
+                ]
+              }
+            }
+          },
+          {
+            "run": "agents"
+          },
+          {
+            "run": "agents"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            "call",
+            "call",
+            {
+              "result": {
+                "success": false,
+                "synced": 1,
+                "updated": 0,
+                "skipped": 1,
+                "shadowed": 1,
+                "errors": [
+                  "Bundled agent 'synth-shadow' is shadowed by an unmanaged row (source=custom, project_id=None, tags=['gobby']); bundled template changes will not sync. Rename or delete the row to restore sync management."
+                ],
+                "orphaned": 0
+              }
+            },
+            {
+              "result": {
+                "success": false,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 2,
+                "shadowed": 1,
+                "errors": [
+                  "Bundled agent 'synth-shadow' is shadowed by an unmanaged row (source=custom, project_id=None, tags=['gobby']); bundled template changes will not sync. Rename or delete the row to restore sync management."
+                ],
+                "orphaned": 0
+              }
+            }
+          ],
+          "rows": {
+            "agent_definitions": [
+              {
+                "id": "<id:1>",
+                "project_id": "<project>",
+                "name": "synth-scoped",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "definition_json": "{\"description\":\"outside the bundle\",\"enabled\":true,\"name\":\"synth-scoped\",\"prompts\":{\"agent\":\"synthetic prompt\"},\"workflows\":{\"rule_selectors\":{}}}",
+                "source": "project",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:2>",
+                "project_id": null,
+                "name": "synth-scoped",
+                "description": "synthetic",
+                "enabled": true,
+                "enabled_pinned": false,
+                "definition_json": "{\"api_base\":null,\"api_token\":null,\"base_branch\":\"inherit\",\"blocked_mcp_tools\":[],\"blocked_tools\":[],\"capabilities\":[],\"checkout_mode\":\"inherit\",\"communications_admin\":false,\"description\":\"synthetic\",\"direct_integration_commit_paths\":[],\"enabled\":true,\"execution_mode\":\"one_shot\",\"fallback_agent\":null,\"fallbacks\":[],\"idle_ttl_seconds\":null,\"implementation_domains\":[],\"message_sender_capabilities\":[],\"model\":null,\"monitor_report_recipients\":[],\"name\":\"synth-scoped\",\"network\":\"none\",\"operator_messaging\":false,\"persistent_workspace\":false,\"prewarm_pre_commit_store\":true,\"prompts\":{\"agent\":\"synthetic prompt\",\"persona\":null},\"provider\":\"inherit\",\"read_all_agent_workspaces\":false,\"reasoning_effort\":null,\"reasoning_required\":null,\"respect_task_protections\":false,\"resumable_team_agents\":[],\"reviews\":[],\"send_message_targets\":[\"parent\"],\"sources\":null,\"spawnable_agents\":[],\"spawner_capabilities\":[],\"supplemental_review\":false,\"surfaces\":[\"spawn\"],\"task_attestation_kinds\":{},\"task_attestation_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"task_attestation_writes\":[],\"task_categories\":[],\"task_claim_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"task_close_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"task_land_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"timeout\":0.0,\"version\":null,\"workflows\":{\"pipeline\":null,\"rule_selectors\":{\"exclude\":[],\"include\":[\"*\"]},\"rules\":[],\"skill_format\":null,\"skill_selectors\":null,\"variable_selectors\":null,\"variables\":{}}}",
+                "source": "installed",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:3>",
+                "project_id": null,
+                "name": "synth-shadow",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "definition_json": "{\"description\":\"outside the bundle\",\"enabled\":true,\"name\":\"synth-shadow\",\"prompts\":{\"agent\":\"synthetic prompt\"},\"workflows\":{\"rule_selectors\":{}}}",
+                "source": "custom",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              }
+            ],
+            "agent_step_workflows": []
+          }
+        }
+      }
+    },
+    {
+      "id": "manual_delete_stays_until_parent_drift",
+      "kwargs": {
+        "tree": {
+          "shared/workflows/agents/a.yaml": "{\"name\": \"synth-sticky\", \"description\": \"synthetic\", \"prompts\": {\"agent\": \"synthetic prompt\"}, \"workflows\": {\"rule_selectors\": {}}}"
+        },
+        "tables": [
+          "agent_definitions",
+          "agent_step_workflows"
+        ],
+        "steps": [
+          {
+            "run": "agents"
+          },
+          {
+            "call": {
+              "registry": "agents",
+              "method": "delete",
+              "row": "synth-sticky"
+            }
+          },
+          {
+            "run": "agents"
+          },
+          {
+            "files": {
+              "shared/workflows/agents/a.yaml": "{\"name\": \"synth-sticky\", \"description\": \"revised\", \"prompts\": {\"agent\": \"synthetic prompt\"}, \"workflows\": {\"rule_selectors\": {}}}"
+            }
+          },
+          {
+            "run": "agents"
+          },
+          {
+            "run": "agents"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "result": {
+                "success": true,
+                "synced": 1,
+                "updated": 0,
+                "skipped": 0,
+                "shadowed": 0,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            "call",
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 1,
+                "shadowed": 0,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            "files",
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 1,
+                "skipped": 0,
+                "shadowed": 0,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 1,
+                "shadowed": 0,
+                "errors": [],
+                "orphaned": 0
+              }
+            }
+          ],
+          "rows": {
+            "agent_definitions": [
+              {
+                "id": "<id:1>",
+                "project_id": null,
+                "name": "synth-sticky",
+                "description": "revised",
+                "enabled": true,
+                "enabled_pinned": false,
+                "definition_json": "{\"api_base\":null,\"api_token\":null,\"base_branch\":\"inherit\",\"blocked_mcp_tools\":[],\"blocked_tools\":[],\"capabilities\":[],\"checkout_mode\":\"inherit\",\"communications_admin\":false,\"description\":\"revised\",\"direct_integration_commit_paths\":[],\"enabled\":true,\"execution_mode\":\"one_shot\",\"fallback_agent\":null,\"fallbacks\":[],\"idle_ttl_seconds\":null,\"implementation_domains\":[],\"message_sender_capabilities\":[],\"model\":null,\"monitor_report_recipients\":[],\"name\":\"synth-sticky\",\"network\":\"none\",\"operator_messaging\":false,\"persistent_workspace\":false,\"prewarm_pre_commit_store\":true,\"prompts\":{\"agent\":\"synthetic prompt\",\"persona\":null},\"provider\":\"inherit\",\"read_all_agent_workspaces\":false,\"reasoning_effort\":null,\"reasoning_required\":null,\"respect_task_protections\":false,\"resumable_team_agents\":[],\"reviews\":[],\"send_message_targets\":[\"parent\"],\"sources\":null,\"spawnable_agents\":[],\"spawner_capabilities\":[],\"supplemental_review\":false,\"surfaces\":[\"spawn\"],\"task_attestation_kinds\":{},\"task_attestation_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"task_attestation_writes\":[],\"task_categories\":[],\"task_claim_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"task_close_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"task_land_scope\":{\"assigned_only\":false,\"categories\":null,\"own_claim_only\":false,\"task_types\":null},\"timeout\":0.0,\"version\":null,\"workflows\":{\"pipeline\":null,\"rule_selectors\":{\"exclude\":[],\"include\":[\"*\"]},\"rules\":[],\"skill_format\":null,\"skill_selectors\":null,\"variable_selectors\":null,\"variables\":{}}}",
+                "source": "installed",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              }
+            ],
+            "agent_step_workflows": []
+          }
+        }
+      }
+    }
+  ],
+  "revisions": {
+    "sync_agents_first_with_step_workflow": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      }
+    ],
+    "sync_agents_repeat_no_write": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      }
+    ],
+    "sync_agents_step_workflow_changed": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 2,
+        "agent_step_workflows": 2
+      }
+    ],
+    "sync_agents_step_workflow_removed": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 1,
+        "agent_step_workflows": 1
+      }
+    ],
+    "sync_agents_swept_row_restored": [
+      {
+        "agents": 2,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 2,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 3,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 3,
+        "agent_step_workflows": 1
+      },
+      {
+        "agents": 4,
+        "agent_step_workflows": 1
+      }
+    ],
+    "sync_agents_invalid_body": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 0
+      }
+    ],
+    "sync_agents_enabled_excluded_from_drift": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 1,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 2,
+        "agent_step_workflows": 0
+      }
+    ],
+    "project_scope_and_custom_shadow": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 2,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 3,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 3,
+        "agent_step_workflows": 0
+      }
+    ],
+    "manual_delete_stays_until_parent_drift": [
+      {
+        "agents": 1,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 2,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 2,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 2,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 3,
+        "agent_step_workflows": 0
+      },
+      {
+        "agents": 3,
+        "agent_step_workflows": 0
+      }
+    ]
+  }
+}

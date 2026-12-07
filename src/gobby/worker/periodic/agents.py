@@ -6,7 +6,11 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, cast
 
-from gobby import runner_lifecycle_callbacks, runner_lifecycle_reconcile
+from gobby import (
+    runner_lifecycle_agents,
+    runner_lifecycle_callbacks,
+    runner_lifecycle_reconcile,
+)
 from gobby.worker.periodic.runtime import GroupDef, StepContext, StepDef
 from gobby.worker.periodic.schedule import FixedDelay
 
@@ -39,12 +43,7 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
         await runner_lifecycle_callbacks._tear_down_closed_teams(runner)
 
     async def resume_non_task() -> None:
-        callback = monitor._non_task_resume_callback
-        if callback is not None:
-            try:
-                await callback()
-            except Exception as exc:
-                logger.warning("Non-task resume callback failed: %s", exc)
+        await runner_lifecycle_agents._retry_parked_non_task_resumes(runner)
 
     async def check_attention() -> None:
         await monitor.check_attention_agents(reuse_for_idle=True)

@@ -45,8 +45,7 @@
           }
         ]
       },
-      "isError": false,
-      "resultType": "complete"
+      "isError": false
     },
     "daemon_unavailable": {
       "content": [
@@ -60,8 +59,7 @@
         "error": "Gobby daemon HTTP control plane is unavailable at localhost:61040: connection failed. Check `gobby status` or restart with `gobby restart --verbose`.",
         "error_code": "DAEMON_UNAVAILABLE"
       },
-      "isError": false,
-      "resultType": "complete"
+      "isError": false
     },
     "init_project": {
       "content": [
@@ -74,8 +72,7 @@
         "success": false,
         "error": "Project initialization requires CLI access. Use 'gobby init' command instead."
       },
-      "isError": false,
-      "resultType": "complete"
+      "isError": false
     }
   },
   "forwarded": [

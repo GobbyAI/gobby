@@ -1,0 +1,246 @@
+use std::fs;
+use std::io::ErrorKind;
+
+use gobby_core::capabilities::{
+    ALL_CAPABILITIES, MERGE_BASE_COMMITS, capabilities_contain, holds_capability,
+};
+use gobby_templates::agent_model::{
+    AgentDefinitionBody, FileCheckError, InputMode, ValidationIssue, check_file,
+};
+use serde_json::{Value, json};
+
+const BEHAVIOR_FLAG: &str = "synthetic_behavior";
+
+fn definition(fields: Value) -> Value {
+    let mut raw = json!({
+        "name": "synthetic-tpl-seat",
+        "prompts": {"agent": "Synthetic instructions"},
+        "workflows": {"rule_selectors": {}},
+    });
+    raw.as_object_mut()
+        .expect("fixture object")
+        .extend(fields.as_object().expect("fixture fields").clone());
+    raw
+}
+
+fn issue(location: &[&str], message: &str) -> ValidationIssue {
+    ValidationIssue {
+        location: location.iter().map(|part| (*part).to_owned()).collect(),
+        message: message.to_owned(),
+    }
+}
+
+#[test]
+fn wildcard_grants_authority_without_enabling_behavior_flags() {
+    assert_eq!(ALL_CAPABILITIES, "*");
+    let wildcard = vec![ALL_CAPABILITIES.to_owned()];
+    let required = vec![BEHAVIOR_FLAG.to_owned(), "synthetic_permission".to_owned()];
+    assert!(holds_capability(&wildcard, BEHAVIOR_FLAG));
+    assert!(capabilities_contain(&wildcard, &required));
+    assert!(capabilities_contain(&required, &[]));
+    assert!(!capabilities_contain(&required, &wildcard));
+    assert!(!holds_capability(&required[..1], "synthetic_permission"));
+
+    let body = AgentDefinitionBody::validate(
+        definition(json!({"capabilities": ["*"]})),
+        InputMode::IgnoreExtras,
+    )
+    .expect("exclusive wildcard is valid");
+    assert!(body.holds(BEHAVIOR_FLAG));
+    assert!(!body.declares(BEHAVIOR_FLAG));
+    let literal = AgentDefinitionBody::validate(
+        definition(json!({"capabilities": [BEHAVIOR_FLAG]})),
+        InputMode::IgnoreExtras,
+    )
+    .expect("literal behavior flag is valid");
+    assert!(literal.declares(BEHAVIOR_FLAG));
+}
+
+#[test]
+fn merge_base_commits_capability_has_one_shared_spelling() {
+    assert_eq!(MERGE_BASE_COMMITS, "merge_base_commits");
+}
+
+#[test]
+fn wildcard_capability_cannot_accompany_another_grant() {
+    let error = AgentDefinitionBody::validate(
+        definition(json!({"capabilities": ["*", "synthetic_read"]})),
+        InputMode::IgnoreExtras,
+    )
+    .expect_err("wildcard with another grant must be refused");
+    assert_eq!(
+        error,
+        [issue(
+            &["capabilities"],
+            "Value error, capabilities is ['*'] for every permission capability, or a list of capability names, never both",
+        )]
+    );
+}
+
+#[test]
+fn normalizes_defaults_and_aliases_and_preserves_declared_collection_shapes() {
+    let body = AgentDefinitionBody::validate(
+        definition(json!({
+            "provider": "",
+            "checkout_mode": "",
+            "surfaces": ["spawn", "spawn"],
+            "reasoning_effort": " XHIGH ",
+            "workflows": {
+                "rule_selectors": {},
+                "variables": {"synthetic_value": [null, true, {"weight": 2}]},
+            },
+        })),
+        InputMode::IgnoreExtras,
+    )
+    .expect("valid normalized agent body");
+    let json = body.normalized();
+    assert_eq!(json["provider"], "inherit");
+    assert_eq!(json["checkout_mode"], "inherit");
+    assert_eq!(json["surfaces"], json!(["spawn"]));
+    assert_eq!(json["reasoning_effort"], "xhigh");
+    assert_eq!(json["execution_mode"], "one_shot");
+    assert_eq!(json["timeout"], json!(0.0));
+    assert_eq!(json["enabled"], true);
+    assert_eq!(json["send_message_targets"], json!(["parent"]));
+    assert_eq!(
+        json["workflows"]["rule_selectors"],
+        json!({"include": ["*"], "exclude": []}),
+    );
+    assert_eq!(
+        json["workflows"]["variables"],
+        json!({"synthetic_value": [null, true, {"weight": 2}]}),
+    );
+}
+
+#[test]
+fn stored_body_ignores_extras_and_generic_crud_refuses_them() {
+    let raw = definition(json!({"synthetic_unknown": 1}));
+    let body = AgentDefinitionBody::validate(raw.clone(), InputMode::IgnoreExtras)
+        .expect("stored bodies tolerate unknown fields");
+    assert!(body.normalized().get("synthetic_unknown").is_none());
+    assert_eq!(
+        AgentDefinitionBody::validate(raw, InputMode::RejectExtras)
+            .expect_err("generic CRUD must reject the unknown field"),
+        [issue(
+            &["synthetic_unknown"],
+            "Extra inputs are not permitted"
+        )],
+    );
+}
+
+#[test]
+fn refuses_legacy_step_fields_before_dropping_extras() {
+    let error = AgentDefinitionBody::validate(
+        definition(json!({"exit_condition": "true", "step_variables": {}, "steps": []})),
+        InputMode::IgnoreExtras,
+    )
+    .expect_err("legacy step fields are recognized and refused");
+    assert_eq!(
+        error,
+        [issue(
+            &[],
+            "Value error, top-level step fields are no longer accepted: steps (use step_workflow.steps), step_variables (use step_workflow.variables), exit_condition (use step_workflow.exit_condition)",
+        )],
+    );
+}
+
+#[test]
+fn multiple_field_diagnostics_follow_python_model_order() {
+    let error = AgentDefinitionBody::validate(
+        definition(json!({
+            "send_message_targets": ["synthetic"],
+            "prewarm_pre_commit_store": 0,
+            "reasoning_required": "yes",
+            "version": 3,
+            "name": 7,
+        })),
+        InputMode::IgnoreExtras,
+    )
+    .expect_err("strict fields reject coercion");
+    assert_eq!(
+        error,
+        [
+            issue(&["name"], "Input should be a valid string"),
+            issue(&["version"], "Input should be a valid string"),
+            issue(&["reasoning_required"], "Input should be a valid boolean"),
+            issue(
+                &["prewarm_pre_commit_store"],
+                "Input should be a valid boolean"
+            ),
+            issue(
+                &["send_message_targets", "0"],
+                "Input should be 'global', 'project', 'parent', 'session' or 'agent'",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn validates_the_nested_step_workflow_and_keeps_its_body() {
+    for (steps, expected) in [
+        (
+            json!([{}]),
+            issue(&["step_workflow", "steps", "0", "name"], "Field required"),
+        ),
+        (
+            json!([]),
+            issue(
+                &["step_workflow", "steps"],
+                "List should have at least 1 item after validation, not 0",
+            ),
+        ),
+    ] {
+        assert_eq!(
+            AgentDefinitionBody::validate(
+                definition(json!({"step_workflow": {"steps": steps}})),
+                InputMode::IgnoreExtras,
+            )
+            .expect_err("invalid nested step workflow"),
+            [expected],
+        );
+    }
+    let body = AgentDefinitionBody::validate(
+        definition(json!({
+            "step_workflow": {
+                "variables": {"synthetic_setting": [true, 2]},
+                "steps": [{"name": "synthetic_stage"}],
+            },
+        })),
+        InputMode::IgnoreExtras,
+    )
+    .expect("valid nested workflow");
+    let nested = &body.normalized()["step_workflow"];
+    assert_eq!(nested["variables"], json!({"synthetic_setting": [true, 2]}));
+    assert_eq!(nested["steps"][0]["name"], "synthetic_stage");
+}
+
+#[test]
+fn file_check_uses_the_shared_body_and_reports_validation_issues() {
+    let temp = tempfile::tempdir().expect("isolated agent definition");
+    let path = temp.path().join("synthetic-seat.yaml");
+    fs::write(
+        &path,
+        "name: synthetic-tpl-seat\nprompts:\n  agent: Synthetic instructions\nworkflows:\n  rule_selectors: {}\n",
+    )
+    .expect("write valid file");
+    let checked = check_file(&path).expect("file check accepts a valid YAML body");
+    let expected = AgentDefinitionBody::validate(definition(json!({})), InputMode::IgnoreExtras)
+        .expect("the stored body has the same model");
+    assert_eq!(checked.normalized(), expected.normalized());
+
+    fs::write(
+        &path,
+        "name: synthetic-tpl-seat\nstep_workflow: {steps: []}\n",
+    )
+    .expect("write invalid body");
+    assert!(
+        matches!(check_file(&path), Err(FileCheckError::Invalid(issues)) if !issues.is_empty())
+    );
+}
+
+#[test]
+fn file_check_distinguishes_an_absent_path_from_an_invalid_body() {
+    let temp = tempfile::tempdir().expect("isolated missing agent file");
+    let error = check_file(&temp.path().join("missing.yaml")).expect_err("file is absent");
+    assert!(matches!(error, FileCheckError::Read(source) if source.kind() == ErrorKind::NotFound));
+}

@@ -227,10 +227,9 @@ fn resolve_logged(pool_url: Option<&str>, rows: &[Row]) -> (Resolved, Resolved, 
     let wanted = rows
         .iter()
         .map(|row| {
-            let context = row.want.map(|(session, project)| CallContext {
-                session_id: session.to_owned(),
-                project_id: Some(project.to_owned()),
-            });
+            let context = row
+                .want
+                .map(|(session, project)| CallContext::new(session, Some(project.to_owned())));
             (row.label, context)
         })
         .collect();

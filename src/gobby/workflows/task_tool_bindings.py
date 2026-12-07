@@ -431,6 +431,29 @@ class TaskToolBindings:
             ),
         )
 
+    def isolated_shell_call(self, event: HookEvent, root: str) -> tuple[float, bool] | None:
+        """Return the call's start and attribution permission for a registered checkout."""
+        if _call_key(event) is None:
+            return None
+        variables = self.manager.get_variable_subset(
+            self.session_id, ("task_tool_bindings", "claimed_tasks")
+        )
+        key = _matching_key(event, variables)
+        call = _bindings(variables).get(key or "", {})
+        selections = call.get("checkout_tasks")
+        started = call.get("started_at")
+        if (
+            not isinstance(selections, dict)
+            or root not in selections
+            or not isinstance(started, (int, float))
+            or isinstance(started, bool)
+        ):
+            return None
+        target = selections[root]
+        return float(started), isinstance(target, str) and target in variables.get(
+            "claimed_tasks", {}
+        )
+
     def started_at(self, event: HookEvent) -> float | None:
         variables = self.manager.get_variable_subset(
             self.session_id,

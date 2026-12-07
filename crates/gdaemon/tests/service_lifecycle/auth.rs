@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use super::wakes::{envelope_id, now_ms, pre_tool_use};
 use super::{
     BOOTED, BOOTSTRAP, Case, GDAEMON, REPO_ROOT, WAIT, admission_state, boots, checkout_python,
-    gated, get, held, home_of, json_lines, release, run_wake_seed, rust_serve, seed, test_hub,
-    wait_open, wait_until,
+    gated, get, held, home_of, json_lines, python_serve, release, run_wake_seed, rust_serve, seed,
+    test_hub, wait_open, wait_until,
 };
 
 /// The Rust leg's backend script: the lifecycle bootstrap plus an in-worker browser-session mint.
@@ -460,6 +460,7 @@ fn python_leg(cases: &[AuthCase]) -> PythonLeg {
     let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
+        .serve_binary(&python_serve())
         .seed(seed(Case {
             python_leg: true,
             ..Case::default()

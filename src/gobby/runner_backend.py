@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import threading
 from collections.abc import Callable
@@ -130,11 +131,16 @@ def supervisor_write_token() -> str | None:
     return _token.value
 
 
-async def watch_supervisor(on_eof: Callable[[], None]) -> None:
+async def read_supervisor_pipe() -> bool:
+    """Hold the write token from the supervisor pipe until the pipe ends or this is cancelled.
+
+    True when the pipe ended, which means gdaemon is gone; False when there is no pipe. The
+    token is dropped and the pipe closed either way.
+    """
     _token.reset()
     fd = supervisor_fd()
     if fd is None:
-        return
+        return False
     if os.name == "nt":
         import msvcrt
 
@@ -172,10 +178,19 @@ async def watch_supervisor(on_eof: Callable[[], None]) -> None:
         loop.add_reader(fd, read_ready)
     try:
         await gone
-        write_shutdown_intent("supervisor_liveness_eof", ShutdownIntent.STOP)
-        on_eof()
+        return True
     finally:
         _token.reset()
         if os.name != "nt":
             loop.remove_reader(fd)
         os.close(fd)
+
+
+async def watch_supervisor(on_eof: Callable[[], None]) -> None:
+    """Stop the Python-mode daemon when the supervisor pipe ends."""
+    if not await read_supervisor_pipe():
+        return
+    # The writer logs its own failure; the daemon drains with or without the marker.
+    with contextlib.suppress(OSError):
+        write_shutdown_intent("supervisor_liveness_eof", ShutdownIntent.STOP)
+    on_eof()

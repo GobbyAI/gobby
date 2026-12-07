@@ -8,6 +8,7 @@
 // Always available - existing modules.
 pub mod api_key_format;
 pub mod bootstrap;
+pub mod capabilities;
 pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
@@ -16,10 +17,14 @@ pub mod process_identity;
 pub mod project;
 
 // Always available - lightweight foundation modules.
+#[cfg(feature = "acp-client")]
+pub mod acp;
+pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
 pub mod config;
 pub mod degradation;
+pub mod deployment;
 #[cfg(unix)]
 pub mod descriptor_seal;
 pub mod durable_file;
@@ -29,6 +34,7 @@ pub mod files_home;
 pub mod grant;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
+pub mod installed_set;
 pub mod json;
 #[cfg(feature = "postgres")]
 mod libpq;
@@ -40,6 +46,9 @@ pub mod machine;
 pub mod markdown;
 pub mod mcp;
 pub mod mermaid;
+#[cfg(all(test, unix))]
+pub(crate) mod mid_spawn;
+pub mod presence;
 pub mod progress;
 pub mod project_metadata;
 pub mod session_credential;
@@ -47,7 +56,10 @@ pub mod startup_step;
 pub mod tailscale;
 pub mod telemetry;
 pub mod token_budget;
+pub mod tool_error_text;
 pub mod tool_outcomes;
+pub mod tool_results;
+pub mod write_fence;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
 pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
@@ -62,6 +74,12 @@ pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
 // Feature-gated modules.
 #[cfg(feature = "ai")]
 pub mod ai;
+
+#[cfg(feature = "break-glass")]
+pub mod break_glass;
+
+#[cfg(feature = "hook-ledger")]
+pub mod hook_ledger;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;

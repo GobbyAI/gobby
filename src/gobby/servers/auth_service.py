@@ -123,6 +123,12 @@ _AGENT_CAPABILITY_MATRIX: tuple[_AgentRoute, ...] = (
     _AgentRoute("POST", "/api/mcp/*/tools/*", True),
     _AgentRoute("POST", "/api/mcp/bridge/ready", True),
     _AgentRoute("GET", "/api/mcp/bridge/tool-timeouts", False),
+    # The loopback compatibility endpoint, which gdaemon calls with the caller's own
+    # credential and identity headers after its MCP routes admitted them.
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/context", True),
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/list", True),
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/schema", True),
+    _AgentRoute("POST", "/api/internal/mcp-compat/tools/call", True),
     # Session-scoped variables (stdio proxy get/set_variable).
     _AgentRoute("POST", "/api/sessions/*/variables/get", True),
     _AgentRoute("POST", "/api/sessions/*/variables/set", True),
@@ -497,6 +503,8 @@ class AuthService:
 
         The route names the operation, so a MAC made for one operation never verifies on another.
         Verification runs before the nonce is spent, so a forged request cannot burn a seat's nonce.
+        The database is asked whether the run is live only after the MAC verifies and the nonce is
+        spent, so a forged or replayed request costs no database read.
         """
         method = str(request.scope.get("method", "GET"))
         path = request_path(request)
@@ -507,11 +515,10 @@ class AuthService:
         nonce = request.headers.get(SIGNED_NONCE_HEADER, "")
         mac = request.headers.get(SIGNED_MAC_HEADER, "")
         verified = verify_managed_payload(payload, self.managed_signing_key()) if payload else None
-        if not (nonce and mac and verified is not None):
+        # compare_digest refuses non-ASCII text by raising, so such a MAC is refused here.
+        if not (nonce and mac and mac.isascii() and verified is not None):
             return AuthDecision(allowed=False, code="signed_request_rejected", status_code=401)
         claims, signature = verified
-        if not self._managed_capability_is_live(claims):
-            return AuthDecision(allowed=False, code="run_inactive", status_code=401)
         expected = signed_request_mac(
             derive_signed_request_key(signature),
             operation=operation,
@@ -526,6 +533,8 @@ class AuthService:
             nonce, payload
         ):
             return AuthDecision(allowed=False, code="signed_request_rejected", status_code=401)
+        if not self._managed_capability_is_live(claims):
+            return AuthDecision(allowed=False, code="run_inactive", status_code=401)
         request.state.managed_signed_claims = claims
         return AuthDecision(
             allowed=True,

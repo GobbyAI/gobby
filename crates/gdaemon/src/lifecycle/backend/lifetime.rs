@@ -1,0 +1,212 @@
+//! One ownership lifetime of the backend supervisor: the lease, the startup gate, the
+//! admission under the lifetime's write fence, the supervision and the release.
+
+use anyhow::{Context, Result};
+use gobby_core::write_fence::WriteFence;
+use tokio::sync::watch;
+
+use super::monitor::Pulse;
+use super::{BackendStatus, BackendSupervisor, SupervisorExit, shutdown_signal};
+use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::startup::gate::GateError;
+use crate::startup::progress::shared;
+
+impl BackendSupervisor {
+    /// Run one ownership lifetime. Refused instances never acquire or spawn again.
+    /// Dropping/cancelling this future kills its child and closes the liveness writer.
+    ///
+    /// With a startup gate and a held lease, the gate runs after the entry heartbeat, on the
+    /// lease's own session, then a second heartbeat runs before the lease's work starts. A
+    /// lease lost in either is standby; a gate failure starts nothing and is the lifetime's
+    /// error; a stop during the gate is a stop.
+    ///
+    /// The lifetime's start and end each retire the stop control's admission, so a lifecycle
+    /// claim admitted under another lifetime commits nothing in this one, and its end drops
+    /// an admitted stop it left queued.
+    pub async fn run(&mut self, shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
+        self.run_admitting(shutdown, async |_| Ok(())).await
+    }
+
+    /// [`Self::run`] with the lifetime's admission: `admit` starts the lease's services under
+    /// the write fence the lifetime holds, once the gate and the lease recheck pass and before
+    /// the lease work. A failed admission is the lifetime's error and still releases the lease.
+    pub async fn run_admitting(
+        &mut self,
+        shutdown: watch::Receiver<bool>,
+        admit: impl AsyncFnOnce(Option<WriteFence>) -> Result<()>,
+    ) -> Result<SupervisorExit> {
+        self.stop.retire_admission();
+        let exit = self.run_lifetime(shutdown, admit).await;
+        match self.stop_requests.try_lock() {
+            Ok(mut requests) => requests.end_lifetime(),
+            Err(_) => self.stop.retire_admission(),
+        }
+        exit
+    }
+
+    async fn run_lifetime(
+        &mut self,
+        mut shutdown: watch::Receiver<bool>,
+        admit: impl AsyncFnOnce(Option<WriteFence>) -> Result<()>,
+    ) -> Result<SupervisorExit> {
+        if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
+            return Ok(SupervisorExit::Refused);
+        }
+        if self.pid_claim.is_none() {
+            return Ok(SupervisorExit::Stopped);
+        }
+        // A lifetime the gate ended before any lease work started: its exit, which skips the
+        // supervision and the lease work's end and goes straight to the release below.
+        let mut gated: Option<Result<SupervisorExit>> = None;
+        let mut gate_stop = None;
+        if let Some(lease) = &self.lease {
+            let mut guard = self.lock_lease(lease, self.config.lease_lock_limit).await?;
+            if let Err(error) = guard.heartbeat().await {
+                tracing::warn!(
+                    target: "gobby.lifecycle",
+                    "backend lease not held at lifetime start: {error:#}"
+                );
+                let standby = Ok(SupervisorExit::Standby);
+                if let Some(driver) = self.recovery_driver() {
+                    driver.after_lifetime(&standby, &**shared());
+                }
+                return standby;
+            }
+            let loss = guard.loss();
+            self.stop.bind_lease(loss.watch());
+            if let Some(gate) = self.gate.clone() {
+                let mut requests = self
+                    .stop_requests
+                    .try_lock()
+                    .context("another supervise loop holds the stop requests")?;
+                // A stop drops the gate, which ends its transaction and the lease session together.
+                let ran = tokio::select! { biased;
+                    Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
+                        gate_stop = Some(stop);
+                        None
+                    }
+                    _ = shutdown_signal(&mut shutdown) => {
+                        if self.mode == RunnerMode::Rust {
+                            gate_stop = Some(self.signal_stop(&mut requests).await);
+                        }
+                        None
+                    }
+                    ran = gate.run(&mut guard) => Some(ran),
+                };
+                match ran {
+                    None => gated = Some(Ok(SupervisorExit::Stopped)),
+                    Some(Err(GateError::LeaseLost(reason))) => {
+                        tracing::warn!(
+                            target: "gobby.lifecycle",
+                            "backend lease lost during the startup gate: {reason}"
+                        );
+                        return Ok(SupervisorExit::Standby);
+                    }
+                    Some(Err(GateError::Failed(reason))) => {
+                        gated = Some(Err(anyhow::Error::msg(reason)));
+                    }
+                    Some(Ok(())) => {
+                        // The lease must still be held after the gate commits, before admission.
+                        if let Err(error) = guard.heartbeat().await {
+                            tracing::warn!(
+                                target: "gobby.lifecycle",
+                                "backend lease lost after the startup gate: {error:#}"
+                            );
+                            return Ok(SupervisorExit::Standby);
+                        }
+                    }
+                }
+            }
+            let fence = guard.write_fence();
+            // A held lease admits only under its fence; a gated lifetime admits nothing.
+            if fence.is_none() && gated.is_none() {
+                tracing::warn!(
+                    target: "gobby.lifecycle",
+                    "backend lease holds no authority at admission"
+                );
+                return Ok(SupervisorExit::Standby);
+            }
+            drop(guard);
+            self.fence = fence;
+            self.loss = Some(loss);
+        } else {
+            self.fence = None;
+        }
+        if gated.is_none() {
+            // Either failure is the lifetime's error and still reaches the release below.
+            let admitted = match admit(self.fence.clone()).await {
+                Ok(()) => self.start_lease_work(),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = admitted {
+                gated = Some(Err(error));
+            }
+        }
+        let result = if let Some(result) = gated {
+            if let Some(stop) = gate_stop {
+                let mut pulse = Pulse::new(self);
+                let exit = self.end_without_worker(stop, &mut pulse).await;
+                self.settle_pulse(&mut pulse, None).await;
+                Ok(exit)
+            } else {
+                result
+            }
+        } else {
+            let mut pulse = Pulse::new(self);
+            let result = self.supervise(&mut shutdown, &mut pulse).await;
+            let exit = result.as_ref().ok().copied();
+            // A committed stop that did not respawn cuts the periodic work under its budget,
+            // before any teardown is awaited.
+            self.cut_on_exit(exit);
+            // Clear the worker's readiness before draining the lease's periodic and exchange work.
+            if let Some(driver) = self.recovery_driver() {
+                driver.note_child_exited(&**shared());
+            }
+            // The lease keeps its heartbeat through the end, so a loss during the end is published.
+            let cut_end = pulse.through(exit, self.end_lease_work(exit)).await;
+            // No heartbeat is left in flight past this point, on any exit; a cut's T1 end
+            // bounds the settle as it bounded the join.
+            self.settle_pulse(&mut pulse, cut_end).await;
+            result
+        };
+        if let Some(driver) = self.recovery_driver() {
+            driver.after_lifetime(&result, &**shared());
+        }
+        // Nothing verifies the lease from here to its release, so the watch must not read Active
+        // through the release's lock wait. A terminal restart keeps the lease, and its watch.
+        if !matches!(result, Ok(SupervisorExit::RestartTerminals))
+            && let Some(loss) = &self.loss
+        {
+            loss.publish();
+        }
+        // release takes the dedicated connection before awaiting, so failures and
+        // cancellation cannot retain the advisory lock. Keep the machine claim
+        // through lease loss and sticky refusal; release it on stop or error.
+        if !matches!(
+            result,
+            Ok(SupervisorExit::Refused
+                | SupervisorExit::LeaseLost
+                | SupervisorExit::RestartTerminals)
+        ) {
+            self.release_machine_claim();
+            self.state.send_replace(BackendStatus::Stopped);
+        }
+        let release = match result {
+            Ok(SupervisorExit::RestartTerminals) => Ok(()),
+            _ => self.release_lease().await,
+        };
+        self.release_parked_handoff_guard().await;
+        match result {
+            Err(error) => {
+                if let Err(release_error) = release {
+                    tracing::warn!(target: "gobby.lifecycle", "lease release: {release_error:#}");
+                }
+                Err(error)
+            }
+            Ok(outcome) => {
+                release?;
+                Ok(outcome)
+            }
+        }
+    }
+}

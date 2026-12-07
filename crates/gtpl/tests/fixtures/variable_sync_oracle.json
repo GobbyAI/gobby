@@ -1,0 +1,231 @@
+{
+  "cases": [
+    {
+      "id": "scope_typed_values_and_restore",
+      "kwargs": {
+        "tree": {
+          "shared/workflows/variables/fixture.yaml": "{\"tags\": [\"first\"], \"variables\": {\"synth_shared\": {\"value\": {\"nested\": [false, \"false\", null, 42]}, \"description\": \"original\"}, \"synth_custom\": {\"value\": \"from bundle\"}, \"synth_text\": {\"value\": \"true\"}, \"synth_null\": {}, \"synth_restore\": {\"value\": [true, \"true\", null, 3.5]}}}"
+        },
+        "tables": [
+          "session_variable_defaults"
+        ],
+        "steps": [
+          {
+            "call": {
+              "registry": "variables",
+              "method": "create",
+              "kwargs": {
+                "name": "synth_shared",
+                "default_value": "project value",
+                "source": "project",
+                "tags": [
+                  "gobby"
+                ],
+                "project_id": "<project>"
+              }
+            }
+          },
+          {
+            "call": {
+              "registry": "variables",
+              "method": "create",
+              "kwargs": {
+                "name": "synth_custom",
+                "default_value": "custom value",
+                "source": "custom",
+                "tags": [
+                  "gobby"
+                ],
+                "project_id": null
+              }
+            }
+          },
+          {
+            "run": "variables"
+          },
+          {
+            "call": {
+              "registry": "variables",
+              "method": "toggle_enabled",
+              "row": "synth_restore"
+            }
+          },
+          {
+            "files": {
+              "shared/workflows/variables/fixture.yaml": "{\"tags\": [\"z\", \"a\"], \"variables\": {\"synth_shared\": {\"value\": {\"nested\": [true, \"false\", null, 43]}, \"description\": \"revised\"}, \"synth_custom\": {\"value\": \"from bundle\"}, \"synth_text\": {\"value\": \"true\"}, \"synth_null\": {}}}"
+            }
+          },
+          {
+            "run": "variables"
+          },
+          {
+            "files": {
+              "shared/workflows/variables/fixture.yaml": "{\"tags\": [\"z\", \"a\"], \"variables\": {\"synth_shared\": {\"value\": {\"nested\": [true, \"false\", null, 43]}, \"description\": \"revised\"}, \"synth_custom\": {\"value\": \"from bundle\"}, \"synth_text\": {\"value\": \"true\"}, \"synth_null\": {}, \"synth_restore\": {\"value\": [true, \"true\", null, 3.5]}}}"
+            }
+          },
+          {
+            "run": "variables"
+          },
+          {
+            "run": "variables"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            "call",
+            "call",
+            {
+              "result": {
+                "success": true,
+                "synced": 4,
+                "updated": 0,
+                "skipped": 1,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            "call",
+            "files",
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 3,
+                "skipped": 1,
+                "errors": [],
+                "orphaned": 1
+              }
+            },
+            "files",
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 1,
+                "skipped": 4,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 5,
+                "errors": [],
+                "orphaned": 0
+              }
+            }
+          ],
+          "rows": {
+            "session_variable_defaults": [
+              {
+                "id": "<id:1>",
+                "project_id": null,
+                "name": "synth_custom",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "default_value": "custom value",
+                "source": "custom",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:2>",
+                "project_id": null,
+                "name": "synth_null",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "default_value": null,
+                "source": "installed",
+                "tags": "[\"z\",\"a\",\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:3>",
+                "project_id": null,
+                "name": "synth_restore",
+                "description": null,
+                "enabled": false,
+                "enabled_pinned": true,
+                "default_value": "[true,\"true\",null,3.5]",
+                "source": "installed",
+                "tags": "[\"z\",\"a\",\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:4>",
+                "project_id": "<project>",
+                "name": "synth_shared",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "default_value": "project value",
+                "source": "project",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:5>",
+                "project_id": null,
+                "name": "synth_shared",
+                "description": "revised",
+                "enabled": true,
+                "enabled_pinned": false,
+                "default_value": "{\"nested\":[true,\"false\",null,43]}",
+                "source": "installed",
+                "tags": "[\"z\",\"a\",\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:6>",
+                "project_id": null,
+                "name": "synth_text",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "default_value": "true",
+                "source": "installed",
+                "tags": "[\"z\",\"a\",\"gobby\"]",
+                "deleted_at": null
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "revisions": {
+    "sync_variables_first": [
+      1
+    ],
+    "sync_variables_repeat_no_write": [
+      1,
+      1
+    ],
+    "sync_variables_value_changed": [
+      1,
+      1,
+      2
+    ],
+    "sync_variables_invalid_value": [
+      1
+    ],
+    "scope_typed_values_and_restore": [
+      1,
+      2,
+      6,
+      7,
+      7,
+      11,
+      11,
+      13,
+      13
+    ]
+  }
+}

@@ -22,8 +22,7 @@ use uuid::Uuid;
 
 const VECTOR: &str = include_str!("fixtures/secret_seal_vector.json");
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
-const DAEMON_ROLE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0));
+const DAEMON_ROLE: &str = "LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE;
 DO $roles$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN
@@ -449,6 +448,69 @@ async fn missing_envelope_with_existing_secrets_fails_closed() -> Result<()> {
         ensure!(
             stored == text(&vector, "encrypted_secret")?,
             "the stored secret must be unchanged"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A pool with no admitted lease lifetime, as the daemon's serve pool is while it starts.
+fn revoked_pool(url: &str) -> Result<Arc<Pool>> {
+    let pool = pool(url)?;
+    pool.revoke_fence();
+    Ok(pool)
+}
+
+#[tokio::test]
+async fn stored_secret_opens_before_a_lease_lifetime() -> Result<()> {
+    let vector = vector()?;
+    database_case(async |db| {
+        let home = TempDir::new()?;
+        write_kek(home.path(), text(&vector, "kek")?)?;
+        db.seed_key_file_row(text(&vector, "wrapped_dek")?).await?;
+        db.seed_secret("fixture", text(&vector, "encrypted_secret")?)
+            .await?;
+        let store = SecretStore::new(revoked_pool(&db.url)?, home.path().to_path_buf());
+
+        let opened = store.secret("fixture").await;
+
+        assert_eq!(
+            opened.ok().flatten().as_deref(),
+            Some(text(&vector, "secret_plaintext")?),
+            "a read of existing key material needs no lease lifetime"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn no_key_material_is_created_before_a_lease_lifetime() -> Result<()> {
+    let vector = vector()?;
+    database_case(async |db| {
+        let home = TempDir::new()?;
+        let store = SecretStore::new(revoked_pool(&db.url)?, home.path().to_path_buf());
+
+        let empty_hub = store.ensure_ready().await;
+        db.seed_secret("fixture", text(&vector, "encrypted_secret")?)
+            .await?;
+        let missing_envelope = store.secret("fixture").await;
+
+        assert!(
+            matches!(empty_hub, Err(SecretError::Database(_))),
+            "creating key material is refused without a lease lifetime: {empty_hub:?}"
+        );
+        assert!(
+            matches!(missing_envelope, Err(SecretError::Unavailable)),
+            "a missing envelope beside a stored secret is refused"
+        );
+        ensure!(
+            !home.path().join(".secret_kek").exists(),
+            "neither call may create a KEK file"
+        );
+        ensure!(
+            db.count("secret_key_material").await? == 0,
+            "neither call may insert key material"
         );
         Ok(())
     })

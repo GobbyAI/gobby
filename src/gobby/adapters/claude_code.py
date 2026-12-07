@@ -420,12 +420,9 @@ class ClaudeCodeAdapter(BaseAdapter):
                 if response.modified_input is not None and permission_decision != "deny":
                     hook_output["updatedInput"] = response.modified_input
         elif decision_style == ClaudeDecisionStyle.PERMISSION_REQUEST:
-            behavior = response.permission_decision
-            if not behavior:
-                if is_denied:
-                    behavior = "deny"
-                elif response.auto_approve:
-                    behavior = "allow"
+            behavior = "deny" if is_denied else response.permission_decision
+            if not behavior and response.auto_approve:
+                behavior = "allow"
 
             if behavior:
                 decision_payload: dict[str, Any] = {"behavior": behavior}

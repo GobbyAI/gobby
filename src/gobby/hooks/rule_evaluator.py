@@ -7,7 +7,13 @@ from collections.abc import Callable
 from typing import Any
 
 from gobby.hooks.effect_deadline import BlockingEffectDeadline
-from gobby.hooks.events import ContextPart, HookEvent, HookEventType, HookResponse
+from gobby.hooks.events import (
+    TOOL_DECISION_EVENTS,
+    ContextPart,
+    HookEvent,
+    HookEventType,
+    HookResponse,
+)
 from gobby.skills.capability_routing import gobby_help_prefix
 from gobby.telemetry.tracing import create_span
 from gobby.workflows.block_audit import audit_source_block_sync
@@ -183,7 +189,7 @@ class WorkflowRuleEvaluator:
             }:
                 raise
             self.logger.exception("Workflow evaluation failed: %s", exc)
-            if event.event_type == HookEventType.BEFORE_TOOL:
+            if event.event_type in TOOL_DECISION_EVENTS:
                 response = HookResponse(
                     decision="block",
                     reason=(

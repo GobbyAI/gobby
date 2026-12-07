@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_nonce_missing_payload",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:3f2f689355a30012c874d5415756e2164836db39"
+  ],
+  "ledger_key": "HTTP POST /api/runtime/signed-request/nonce",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/signed-request/nonce",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "payload"
+          ],
+          "msg": "Field required",
+          "input": {}
+        }
+      ]
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

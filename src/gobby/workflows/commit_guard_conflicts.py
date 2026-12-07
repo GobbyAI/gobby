@@ -1,6 +1,7 @@
 """Ownership conflict scope and actionable diagnostics, independent of I/O."""
 
-from collections.abc import Mapping, Set
+from collections import defaultdict
+from collections.abc import Iterator, Mapping, Set
 from dataclasses import dataclass, replace
 
 from gobby.workflows.task_claim_state import task_edit_path_covers
@@ -18,6 +19,40 @@ class ForeignPathOwner:
     # The task whose live or historical edit ledger holds the path, claimed or not.
     ledger_task_id: str | None = None
     edited_at: float | None = None
+
+
+def _parents(path: str) -> Iterator[str]:
+    while "/" in path:
+        path = path.rpartition("/")[0]
+        yield path
+
+
+class HeldPaths:
+    """Match a ledger entry against normalized held paths without scanning the other entries."""
+
+    def __init__(self, paths: Set[str]) -> None:
+        self.paths = paths
+        self.children: dict[str, list[str]] = defaultdict(list)
+        for path in paths:
+            for parent in _parents(path):
+                self.children[parent].append(path)
+
+    def covered_by(self, entry: str) -> Iterator[str]:
+        if entry == ".":
+            yield from self.paths
+            return
+        if entry in self.paths:
+            yield entry
+        yield from self.children.get(entry.rstrip("/"), ())
+
+    def overlapping(self, entry: str) -> Iterator[str]:
+        yield from self.covered_by(entry)
+        if entry != ".":
+            if "." in self.paths:
+                yield "."
+            for parent in _parents(entry):
+                if parent in self.paths and parent != ".":
+                    yield parent
 
 
 def scope_foreign_owners(

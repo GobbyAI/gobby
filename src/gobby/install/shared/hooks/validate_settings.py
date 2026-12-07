@@ -142,8 +142,6 @@ CLI_VALIDATION_CONFIGS: dict[str, ValidationConfig] = {
             "UserPromptSubmit",
             "SubagentStop",
             "Stop",
-            "PreModelRequest",
-            "PostModelRequest",
         ),
         nested=True,
     ),

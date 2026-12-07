@@ -13,14 +13,22 @@ from typing import Any, cast
 from mcp.types import CallToolResult
 
 from gobby.hooks.tool_error_tracker import track_proxy_outcome
-from gobby.mcp_proxy.models import MCPConnectFailed, MCPError, ToolProxyErrorCode
+from gobby.mcp_proxy.models import (
+    MCPConnectFailed,
+    MCPError,
+    MCPServerConfig,
+    ToolProxyErrorCode,
+)
 from gobby.mcp_proxy.services.output_repair import maybe_repair_output
 from gobby.mcp_proxy.services.result_handling import build_after_tool_event
 from gobby.mcp_proxy.services.server_resolution import (
     caller_project_id,
     resolve_server,
 )
-from gobby.mcp_proxy.tools.internal import normalize_internal_success_result
+from gobby.mcp_proxy.tools.internal import (
+    InternalToolRegistry,
+    normalize_internal_success_result,
+)
 from gobby.prompts.rendering import (
     clean_untrusted_value,
     log_invisible_counts,
@@ -138,6 +146,22 @@ def _unknown_server_result(
         "server_name": server_name,
         "tool_name": tool_name,
     }
+
+
+def is_internal_server(service: Any, server_name: str) -> bool:
+    """Whether ``server_name`` names one of the service's internal registries."""
+    return bool(service._internal_manager and service._internal_manager.is_internal(server_name))
+
+
+def resolve_dispatch_server(
+    service: Any, server_name: str, tool_name: str, *, project_id: str
+) -> MCPServerConfig | dict[str, Any]:
+    """The external config a call to ``server_name`` dispatches to in ``project_id``, or the
+    unknown-server result when none resolves."""
+    config = resolve_server(service, server_name, project_id=project_id)
+    if config is None:
+        return _unknown_server_result(service, server_name, tool_name, project_id=project_id)
+    return config
 
 
 def _schema_requires_session_id(input_schema: dict[str, Any]) -> bool:
@@ -369,9 +393,7 @@ async def _call_tool_impl(
             arguments,
         )
 
-    internal = bool(
-        service._internal_manager and service._internal_manager.is_internal(server_name)
-    )
+    internal = is_internal_server(service, server_name)
     if internal and not _server_is_dispatchable(service, server_name):
         return _CallToolOutcome(
             _unknown_server_result(service, server_name, tool_name, project_id=context_project_id),
@@ -417,18 +439,18 @@ async def _call_tool_impl(
     )
     dispatch_id: str | None = None
     if not internal:
-        config = resolve_server(service, server_name, project_id=project_id)
-        if config is None:
+        dispatch = resolve_dispatch_server(service, server_name, tool_name, project_id=project_id)
+        if isinstance(dispatch, dict):
             return _CallToolOutcome(
-                _unknown_server_result(service, server_name, tool_name, project_id=project_id),
+                dispatch,
                 ProxyOutcomeClass.INVALID_CALL,
                 effective_session_id,
                 server_name,
                 tool_name,
                 arguments,
             )
-        dispatch_id = config.id
-        server_name = config.name
+        dispatch_id = dispatch.id
+        server_name = dispatch.name
 
     if enforce_workflow:
         (
@@ -603,6 +625,7 @@ async def _execute_tool_dispatch(
     dispatch_id: str | None = None,
     completion_input: dict[str, Any] | None = None,
     connect_failure: MCPConnectFailed | None = None,
+    registry: InternalToolRegistry | None = None,
 ) -> Any:
     completion_event = None
     if emit_after_workflow and effective_session_id:
@@ -627,6 +650,7 @@ async def _execute_tool_dispatch(
         timeout=timeout,
         dispatch_id=dispatch_id,
         connect_failure=connect_failure,
+        registry=registry,
     )
     result = await maybe_repair_output(
         service=service,
@@ -707,8 +731,10 @@ async def _execute_tool(
     timeout: float | None,
     dispatch_id: str | None = None,
     connect_failure: MCPConnectFailed | None = None,
+    registry: InternalToolRegistry | None = None,
 ) -> Any:
-    is_internal = bool(
+    # A caller that already checked the registry object passes it; others look it up by name.
+    is_internal = registry is not None or bool(
         service._internal_manager and service._internal_manager.is_internal(server_name)
     )
     try:
@@ -716,7 +742,9 @@ async def _execute_tool(
             start_time = time.perf_counter()
             success = False
             try:
-                registry = service._internal_manager.get_registry(server_name)
+                prepared = registry is not None
+                if registry is None:
+                    registry = service._internal_manager.get_registry(server_name)
                 if registry:
                     _inject_agent_parent_session_argument(
                         server_name,
@@ -724,7 +752,11 @@ async def _execute_tool(
                         arguments,
                         effective_session_id,
                     )
-                    result = await registry.call(tool_name, arguments)
+                    # A prepared call's reply names the arguments it was sent with, so a
+                    # handler that changes a nested one changes its own copy.
+                    result = await registry.call(
+                        tool_name, deepcopy(arguments) if prepared else arguments
+                    )
                     normalized_result = normalize_internal_success_result(result)
                     success = True
                     return normalized_result

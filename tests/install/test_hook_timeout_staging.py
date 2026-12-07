@@ -72,13 +72,9 @@ def test_codex_template_keeps_session_end_enqueue_only() -> None:
 
 
 @pytest.mark.parametrize("event", ["PreModelRequest", "PostModelRequest"])
-def test_codex_model_request_hooks_are_enqueue_only(event: str) -> None:
+def test_codex_model_reporting_uses_transcript_without_hook(event: str) -> None:
     template = json.loads(Path("src/gobby/install/codex/hooks-template.json").read_text())
-    handler = template["hooks"][event][0]["hooks"][0]
-
-    # Observe-only events add no daemon round trip to each model request.
-    assert handler["command"].endswith(f"--type={event} --enqueue-only")
-    assert handler["timeout"] == 3
+    assert event not in template["hooks"]
 
 
 def test_claude_model_switch_timeout_outlasts_ghook_window() -> None:

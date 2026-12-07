@@ -1,10 +1,12 @@
 //! The descriptor-relative system calls files_home and the personal marker are built on. Each
 //! wrapper owns any descriptor it returns, so a refusal closes what it opened when it drops.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::ptr::NonNull;
 
 use uuid::Uuid;
 
@@ -173,6 +175,18 @@ pub(crate) fn rename_no_replace(
     Err(io::Error::from(ErrorKind::Unsupported))
 }
 
+/// `linkat(from_dir, from, to_dir, to)`, which refuses with `EEXIST` when `to` is taken and never
+/// follows a symlink. Its one caller is the capability signing key, which builds with
+/// `route-family`.
+#[cfg(feature = "route-family")]
+pub(crate) fn link_at(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
+    // SAFETY: both names are NUL-terminated and both descriptors are open directories.
+    match unsafe { libc::linkat(from_dir, from.as_ptr(), to_dir, to.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// `unlinkat(directory, name, flags)`.
 pub(crate) fn unlink_at(directory: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     // SAFETY: `name` is NUL-terminated and `directory` is an open directory descriptor.
@@ -187,11 +201,88 @@ pub(crate) fn sync_directory(directory: &OwnedFd) -> io::Result<()> {
     File::from(directory.try_clone()?).sync_all()
 }
 
+pub(super) struct DirectoryStream {
+    stream: NonNull<libc::DIR>,
+    done: bool,
+}
+
+// SAFETY: the stream has one owner, and only exclusive access can read or close it.
+unsafe impl Send for DirectoryStream {}
+
+impl DirectoryStream {
+    pub(super) fn open(directory: OwnedFd) -> io::Result<Self> {
+        let fd = directory.into_raw_fd();
+        // SAFETY: `fd` is an owned directory descriptor. `fdopendir` takes ownership on success.
+        let stream = unsafe { libc::fdopendir(fd) };
+        let Some(stream) = NonNull::new(stream) else {
+            let error = io::Error::last_os_error();
+            // SAFETY: on failure the descriptor remains ours, and this closes it once.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            return Err(error);
+        };
+        Ok(Self {
+            stream,
+            done: false,
+        })
+    }
+
+    pub(super) fn next_name(&mut self) -> io::Result<Option<OsString>> {
+        while !self.done {
+            // SAFETY: errno is thread-local. This stream is valid and accessed exclusively.
+            let entry = unsafe {
+                *errno_location() = 0;
+                libc::readdir(self.stream.as_ptr())
+            };
+            if entry.is_null() {
+                self.done = true;
+                let error = io::Error::last_os_error();
+                return match error.raw_os_error() {
+                    Some(0) | None => Ok(None),
+                    Some(_) => Err(error),
+                };
+            }
+            // SAFETY: the returned entry has a NUL-terminated name valid until the next read.
+            let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if bytes != b"." && bytes != b".." {
+                return Ok(Some(OsStr::from_bytes(bytes).to_os_string()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        // SAFETY: the stream owns its descriptor, and only this Drop closes it.
+        unsafe { libc::closedir(self.stream.as_ptr()) };
+    }
+}
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
+unsafe fn errno_location() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno location.
+    unsafe { libc::__error() }
+}
+
+#[cfg(any(target_os = "linux", target_os = "redox", target_os = "fuchsia"))]
+unsafe fn errno_location() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno location.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+unsafe fn errno_location() -> *mut libc::c_int {
+    // SAFETY: returns this thread's errno location.
+    unsafe { libc::__errno() }
+}
+
 /// The entry names in `directory`, read through a duplicate of its descriptor; `.` and `..` are
 /// left out.
 pub(crate) fn list_directory(directory: &OwnedFd) -> io::Result<Vec<String>> {
-    use std::os::fd::IntoRawFd as _;
-
     let duplicate = directory.try_clone()?.into_raw_fd();
     // SAFETY: `duplicate` is an open directory descriptor this function owns; `fdopendir` takes
     // ownership of it on success.

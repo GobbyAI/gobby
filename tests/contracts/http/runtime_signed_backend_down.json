@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "name": "runtime_signed_backend_down",
+  "family": "runtime_signed",
+  "backend": "down",
+  "credential": "none",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/signed-request/nonce",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1"
+    },
+    "body": {
+      "status": "unavailable",
+      "backend": {
+        "state": "down",
+        "target": "@mask@"
+      }
+    }
+  },
+  "mask": ["/response/body/backend/target"]
+}

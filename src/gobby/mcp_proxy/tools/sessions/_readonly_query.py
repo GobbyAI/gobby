@@ -86,9 +86,11 @@ SQL_FROM_TEXT_FUNCTIONS = frozenset(
         "ts_stat",
     }
 )
-# Catalogs that expose password hashes or host files, plus every SQL-from-text built-in.
+# Catalogs that expose password hashes or host files, every SQL-from-text built-in, and
+# pg_notify: READ ONLY admits a notification, which wakes listeners outside the query.
 DENIED_NAMES = SQL_FROM_TEXT_FUNCTIONS | frozenset(
     {
+        "pg_notify",
         "pg_authid",
         "pg_shadow",
         "pg_user_mapping",
@@ -96,9 +98,13 @@ DENIED_NAMES = SQL_FROM_TEXT_FUNCTIONS | frozenset(
         "pg_stat_file",
     }
 )
-# Functions that read files, signal backends, or execute SQL held in text.
+# Functions that read files, signal backends, execute SQL held in text, or take advisory
+# locks. READ ONLY admits every advisory-lock call, session and transaction, shared and
+# exclusive, blocking and try, and one can hold the deployment write fence against its gate.
 DENIED_PREFIXES = (
     "dblink",
+    "pg_advisory_",
+    "pg_try_advisory_",
     "lo_",
     "pg_ls_",
     "pg_read_",
@@ -344,7 +350,10 @@ def _name_refusal(
         )
     for name in names:
         if name.startswith(DENIED_PREFIXES) or any(f in name for f in DENIED_FRAGMENTS):
-            return f"{name} reads files, signals backends, or runs SQL from text; it is refused."
+            return (
+                f"{name} reads files, signals backends, runs SQL from text, or takes an "
+                "advisory lock; it is refused."
+            )
     return None
 
 

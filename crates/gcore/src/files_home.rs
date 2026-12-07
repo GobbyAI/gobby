@@ -18,8 +18,10 @@
 //! Native Windows has no descriptor-relative I/O here: every operation returns
 //! [`FilesHomeError::Unsupported`], the WSL 2 refusal Python's `require_files_home` gives.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +31,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
+}
+
+/// Continues enumeration of one admitted directory.
+pub struct DirectoryScan {
+    #[cfg(unix)]
+    state: unix::DirectoryScanState,
+    #[cfg(not(unix))]
+    _private: (),
+}
+
+/// One bounded page of descendant names in filesystem order.
+pub struct DirectoryPage {
+    pub names: Vec<OsString>,
+    pub complete: bool,
 }
 
 /// A relative descendant path: no absolute path, no empty path or component, no `.` or `..`
@@ -265,6 +281,8 @@ macro_rules! pause {
 pub(crate) mod sys;
 #[cfg(unix)]
 mod unix;
+#[cfg(all(unix, feature = "route-family"))]
+pub(crate) use unix::check_ancestor;
 
 /// A held files_home root, owned per operation.
 pub struct FilesHome {
@@ -364,6 +382,30 @@ impl FilesHome {
         }
     }
 
+    /// Streams to a private file and syncs it before calling `before_publish` with its identity.
+    ///
+    /// Use the callback to persist metadata needed to recover the published file. If the
+    /// callback fails, publication stops and its error is returned. The callback must sync
+    /// any metadata it needs to survive an interruption.
+    pub fn write_stream_before_publish(
+        &self,
+        rel: &RelPath,
+        src: impl Read,
+        limit: u64,
+        cancel: &Cancel,
+        before_publish: impl FnOnce(Identity) -> Result<(), FilesHomeError>,
+    ) -> Result<Published, FilesHomeError> {
+        #[cfg(unix)]
+        {
+            self.write_stream_impl(rel, src, limit, cancel, Some(before_publish))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel, src, limit, cancel, before_publish);
+            Err(FilesHomeError::Unsupported)
+        }
+    }
+
     /// Unlinks `rel` only when it still names the object `expected` identifies.
     pub fn unlink_if(&self, rel: &RelPath, expected: Identity) -> Result<Unlinked, FilesHomeError> {
         #[cfg(unix)]
@@ -389,6 +431,65 @@ impl FilesHome {
             Err(FilesHomeError::Unsupported)
         }
     }
+
+    /// Opens a descendant directory without following symlinks.
+    pub fn scan_directory(&self, rel: &RelPath) -> Result<DirectoryScan, FilesHomeError> {
+        #[cfg(unix)]
+        {
+            self.scan_directory_unix(rel)
+                .map(|state| DirectoryScan { state })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel;
+            Err(FilesHomeError::Unsupported)
+        }
+    }
+
+    /// Reads at most `limit` names. A full page may require a further read to confirm EOF.
+    /// Discard the scan after an error. Entries can change between calls.
+    pub fn next_directory_page(
+        &self,
+        scan: &mut DirectoryScan,
+        limit: NonZeroUsize,
+    ) -> Result<DirectoryPage, FilesHomeError> {
+        #[cfg(unix)]
+        {
+            self.next_directory_page_unix(&mut scan.state, limit)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (scan, limit);
+            Err(FilesHomeError::Unsupported)
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn directory_scan_is_unsupported_on_native_windows() {
+    let home = FilesHome { parked: Vec::new() };
+    let rel = RelPath::new("cron/active").expect("valid descendant");
+    assert!(matches!(
+        home.scan_directory(&rel),
+        Err(FilesHomeError::Unsupported)
+    ));
+    let mut scan = DirectoryScan { _private: () };
+    assert!(matches!(
+        home.next_directory_page(&mut scan, NonZeroUsize::MIN),
+        Err(FilesHomeError::Unsupported)
+    ));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn prepublication_callback_is_not_called_on_native_windows() {
+    let home = FilesHome { parked: Vec::new() };
+    let raw = RelPath::new("output.raw").expect("valid descendant");
+    let result = home.write_stream_before_publish(&raw, &b""[..], 0, &Cancel::new(), |_| {
+        panic!("unsupported platform must refuse without recording metadata");
+    });
+    assert!(matches!(result, Err(FilesHomeError::Unsupported)));
 }
 
 /// Test-only fault and swap points, set per held instance.

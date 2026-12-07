@@ -32,6 +32,7 @@ from tests.contracts.http_corpus import (
     MANIFEST_NAME,
     ORIGIN_VALUES,
     PARITY_VALUES,
+    RECORDER_CREDENTIALS,
     SCHEMA_VERSIONS,
     CorpusError,
     check_multipart,
@@ -47,6 +48,7 @@ V3_DIR = Path(__file__).resolve().parent / "v3"
 # JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them.
 V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
+# ``shutdown_marker`` captures the shutdown source marker a request writes under the run home.
 CHANNELS = frozenset(
     {
         "pg_notify",
@@ -60,8 +62,11 @@ CHANNELS = frozenset(
         "qdrant_state",
         "git_delta",
         STUB_CALLS_CHANNEL,
+        "shutdown_marker",
     }
 )
+# A seed step that names one recorder fixture (recorder_admin.FIXTURES) by a non-empty string.
+FIXTURE_SEED_KIND = "fixture"
 # The roots a cli case's cli_files_write side effect may snapshot: the CLI home or its cwd.
 CLI_FILES_ROOTS = frozenset({"home", "cwd"})
 # The run home directories a files_home_write capture may snapshot; a match without a root names
@@ -323,10 +328,12 @@ def _validate_case(
         raise CorpusError(
             f"{file_name}: backend {case.get('backend')!r} is neither 'up' nor 'down'"
         )
+    # Schema 3 takes the recipe grammar, and the admin lifecycle recipes the recorder materializes.
     known = (
         case.get("credential") in CREDENTIALS
         if version == 2
-        else is_known_credential(case.get("credential"))
+        else case.get("credential") in RECORDER_CREDENTIALS
+        or is_known_credential(case.get("credential"))
     )
     if not known:
         raise CorpusError(f"{file_name}: credential {case.get('credential')!r} is unknown")
@@ -448,7 +455,9 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         _check_pointer_keys(value, file_name)
     elif name == "seed":
         if not isinstance(value, list) or not all(_is_seed_step(step) for step in value):
-            raise CorpusError(f"{file_name}: each seed step is one http or sql object")
+            raise CorpusError(
+                f"{file_name}: each seed step is one http, sql, fixture or pilot seed object"
+            )
         bound: set[str] = set()
         for step in value:
             _check_seed_expect(step, file_name)
@@ -468,11 +477,17 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
 
 
 def _is_seed_step(step: Any) -> bool:
+    """One key of a known kind, or a git step's keys; a fixture step names its fixture."""
     if not isinstance(step, dict):
         return False
     if "git" in step:
         return set(step) <= GIT_STEP_KEYS
-    return len(step) == 1 and next(iter(step)) in SEED_KINDS | {RESTART_KEY}
+    if len(step) != 1:
+        return False
+    if FIXTURE_SEED_KIND in step:
+        fixture = step[FIXTURE_SEED_KIND]
+        return isinstance(fixture, str) and bool(fixture)
+    return next(iter(step)) in SEED_KINDS | {RESTART_KEY}
 
 
 def _check_seed_expect(step: Mapping[str, Any], file_name: str) -> None:

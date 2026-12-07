@@ -1,6 +1,7 @@
 //! Interactive nonce proofs are answered before any credential is forwarded.
 
 use super::auth::rejection;
+use super::pre_proof::within_pre_proof_deadline;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderValue, Request, Response, StatusCode};
 use base64::Engine;
@@ -50,10 +51,10 @@ pub(super) async fn answer(
     let (parts, body) = request.into_parts();
     // Public proof requests carry only a nonce and caller claims. Bound both
     // allocation and body-read time before examining the unauthenticated JSON.
-    let bytes = tokio::time::timeout(Duration::from_secs(10), to_bytes(body, 64 * 1024))
+    let bytes = within_pre_proof_deadline(to_bytes(body, 64 * 1024))
         .await
-        .map_err(|_| invalid_request())?
-        .map_err(|_| invalid_request())?;
+        .and_then(Result::ok)
+        .ok_or_else(invalid_request)?;
     let body: ChallengeRequest = serde_json::from_slice(&bytes).map_err(|_| invalid_request())?;
     if body.nonce.len() > 44 {
         return Err(invalid_nonce());

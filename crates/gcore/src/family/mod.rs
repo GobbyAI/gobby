@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod logger;
 pub mod publisher;
 pub mod status;
+pub mod websocket;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,16 @@ pub use identity::{CallerIdentity, IDENTITY_ENTRY_HEADERS, strip_identity_entry_
 pub use logger::FamilyLogger;
 pub use publisher::{FramePublisher, PublishRefused};
 pub use status::{BackendStatus, LeaseState};
+
+/// How `gdaemon serve` starts the daemon's runtime. The daemon puts the form it runs in the
+/// context's extensions before any family hook; a context built any other way holds none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartForm {
+    /// The supervisor starts the worker process and initializes it phase by phase.
+    Worker,
+    /// The daemon runs readiness and the hub step itself and starts no worker.
+    NoWorker,
+}
 
 /// Records the steps of the daemon's startup sequence.
 pub trait StartupRecorder: Send + Sync {

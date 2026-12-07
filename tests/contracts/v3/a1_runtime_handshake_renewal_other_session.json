@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_handshake_renewal_other_session",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "agent_run_expired:seat",
+  "tags": [
+    "head:3f2f689355a30012c874d5415756e2164836db39"
+  ],
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "a1a1a1a1-0000-4000-8000-00000000c001"
+    },
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "e11ec06b-a018-5261-b16c-ccf81e4db6d9"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "capability_expired"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "message_type"
+      ],
+      "columns": [
+        "message_type",
+        "from_session",
+        "to_session",
+        "priority"
+      ],
+      "order": "set",
+      "normalizers": {
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

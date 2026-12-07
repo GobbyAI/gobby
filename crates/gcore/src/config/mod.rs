@@ -5,6 +5,7 @@
 //! focused follow-up modules so this baseline crate remains small.
 
 mod daemon_source;
+mod effective_value;
 mod machine_config;
 mod resolve;
 mod runtime_contract;
@@ -14,6 +15,10 @@ mod types;
 pub const CODE_GRAPH_NAME: &str = "gobby_code";
 
 pub use daemon_source::{DaemonOrPrimary, DaemonServedConfig};
+pub use effective_value::{
+    CapturedConfig, CapturedConfigRow, EffectiveValue, EffectiveValueError,
+    classify_effective_values,
+};
 pub use machine_config::{MachineConfig, RUNTIME_CONFIG_PATH, fetch_machine_config};
 pub use resolve::{
     ConfigSource, EnvOnlySource, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY,
@@ -25,9 +30,11 @@ pub use resolve::{
     secret_marker_prefix,
 };
 pub use runtime_contract::{
-    CodecVector, DynamicSegmentError, decode_dynamic_segment, encode_dynamic_segment,
-    invalid_dynamic_segments, is_machine_config_key, is_registered_runtime_key,
-    is_secret_reference_key, runtime_contract_codec_vectors,
+    Activation, CodecVector, DynamicSegmentError, ValuePolicy, activation_of,
+    decode_dynamic_segment, encode_dynamic_segment, exact_key_default, export_policy,
+    invalid_dynamic_segments, is_machine_config_key, is_registered_runtime_key, is_removed_key,
+    is_secret_reference_key, public_config_schema, public_policy, runtime_contract_codec_vectors,
+    structured_identity_field,
 };
 pub use types::{
     AiCapability, AiRouting, AiTuning, CapabilityBinding, EmbeddingConfig,

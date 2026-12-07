@@ -445,15 +445,15 @@
   },
   "HTTP POST /api/admin/lease/handoff": {
     "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/admin/_lease.py::register_lease_routes.<locals>.handoff (line 35)`; blocked on native Rust handler for `HTTP POST /api/admin/lease/handoff`. Owner: #21568 Remaining route families."
+    "note": "Native in Rust mode, the default: `crates/gdaemon/src/admin_lifecycle/handlers.rs` (`lease_handoff`). Its blocker counts are hub reads, and it asks the Python worker nothing itself. Python `src/gobby/servers/routes/admin/_lease.py::register_lease_routes.<locals>.handoff (line 35)` serves the row in Python mode only. Owner: #21568 Remaining route families."
   },
   "HTTP POST /api/admin/restart": {
     "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.restart (line 173)`; blocked on native Rust handler for `HTTP POST /api/admin/restart`. Owner: #21568 Remaining route families."
+    "note": "Native in Rust mode, the default: `crates/gdaemon/src/admin_lifecycle/handlers.rs` (`restart`). It still asks the Python worker for managed activation, the protected cron runs and the start proof. Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.restart (line 173)` serves the row in Python mode only. Owner: #21568 Remaining route families."
   },
   "HTTP POST /api/admin/shutdown": {
     "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.shutdown (line 90)`; blocked on native Rust handler for `HTTP POST /api/admin/shutdown`. Owner: #21568 Remaining route families."
+    "note": "Native in Rust mode, the default: `crates/gdaemon/src/admin_lifecycle/handlers.rs` (`shutdown`). It still asks the Python worker for the protected cron runs, and for managed activation when a `restart_supervisor` request carries an agent bearer. Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.shutdown (line 90)` serves the row in Python mode only. Owner: #21568 Remaining route families."
   },
   "HTTP POST /api/admin/test/register-agent": {
     "status": "proxied",
@@ -502,6 +502,22 @@
   "HTTP POST /api/config/validation-detection/preview": {
     "status": "proxied",
     "note": "Python `src/gobby/servers/routes/configuration_validation_detection.py::register_validation_detection_routes.<locals>.preview_validation_detection (line 34)`; blocked on Rust config/runtime family handler for `HTTP POST /api/config/validation-detection/preview` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+  },
+  "HTTP POST /api/internal/mcp-compat/tools/call": {
+    "status": "delegated",
+    "note": "Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE."
+  },
+  "HTTP POST /api/internal/mcp-compat/tools/context": {
+    "status": "delegated",
+    "note": "Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE."
+  },
+  "HTTP POST /api/internal/mcp-compat/tools/list": {
+    "status": "delegated",
+    "note": "Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE."
+  },
+  "HTTP POST /api/internal/mcp-compat/tools/schema": {
+    "status": "delegated",
+    "note": "Internal leg, not a public surface: gdaemon answers the prefix natively with an empty 404 (`crates/gdaemon/src/front_door/mod.rs`; proof `crates/gdaemon/tests/front_door.rs`). Python `src/gobby/servers/routes/mcp/endpoints/compat.py::create_compat_router` serves only gdaemon's loopback calls behind `CompatGate` (per-boot secret). Owner: #25964 GW-2; deleted with Python at S3-DELETE."
   },
   "HTTP POST /api/mcp/bridge/ready": {
     "status": "proxied",

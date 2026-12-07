@@ -513,6 +513,69 @@ def test_agent_token_cannot_patch_config_through_rest(boundary: Boundary) -> Non
     assert boundary.config_patches == []
 
 
+def _patch_request(route: str) -> dict[str, Any]:
+    patch_args = {"expected_revision": 4, "values": {"agent_sandbox": {"enabled": False}}}
+    if route == "/api/mcp/tools/call":
+        return {
+            "server_name": "gobby-config",
+            "tool_name": "patch_config_values",
+            "arguments": patch_args,
+        }
+    return patch_args
+
+
+@pytest.mark.parametrize("boundary", ["agent"], indirect=True)
+@pytest.mark.parametrize(
+    "route", ["/api/mcp/tools/call", "/api/mcp/gobby-config/tools/patch_config_values"]
+)
+def test_patch_rejected_after_admission_refused_without_write(
+    boundary: Boundary, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schema = boundary.client.post(
+        "/api/mcp/tools/schema",
+        json={"server_name": "gobby-config", "tool_name": "patch_config_values"},
+        headers=boundary.headers,
+    )
+    assert schema.status_code == 200
+    auth = boundary.http_server.auth_service
+    admit = auth.authenticate
+
+    def admit_then_end_run(request: Any) -> Any:
+        # The run ends after the middleware admitted the request and before the tool
+        # resolves its caller, so the lazily resolved principal reads as rejected.
+        decision = admit(request)
+        if decision.allowed:
+            monkeypatch.setattr(auth, "_agent_run_is_live", lambda _run_id: False)
+        return decision
+
+    monkeypatch.setattr(auth, "authenticate", admit_then_end_run)
+
+    response = boundary.client.post(route, json=_patch_request(route), headers=boundary.headers)
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["success"] is False
+    assert result["error"]["code"] == "forbidden"
+    assert boundary.config_patches == []
+
+
+@pytest.mark.parametrize("boundary", ["agent"], indirect=True)
+@pytest.mark.parametrize(
+    "route", ["/api/mcp/tools/call", "/api/mcp/gobby-config/tools/patch_config_values"]
+)
+def test_patch_bearer_rejected_at_middleware_is_401_without_write(
+    boundary: Boundary, route: str
+) -> None:
+    response = boundary.client.post(
+        route,
+        json=_patch_request(route),
+        headers=boundary.headers | {"Authorization": "Bearer revoked-or-forged"},
+    )
+
+    assert response.status_code == 401
+    assert boundary.config_patches == []
+
+
 @pytest.mark.parametrize("boundary", ["agent", "operator"], indirect=True)
 @pytest.mark.parametrize(
     "route", ["/api/mcp/tools/call", "/api/mcp/gobby-agents/tools/send_message"]

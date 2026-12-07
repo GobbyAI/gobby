@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from gobby.agents.cargo_target import checkout_cargo_target_dir
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.worktrees import create_worktrees_registry
 from gobby.storage.worktrees import Worktree
@@ -291,26 +292,31 @@ async def test_missing_detached_checkout_with_pruned_registration_is_retired(
 
 
 @pytest.mark.asyncio
-async def test_missing_detached_checkout_with_pruned_registration_refuses_without_source_branch(
+@pytest.mark.parametrize("prune_registration", [True, False], ids=["absent", "present"])
+async def test_missing_branchless_checkout_with_pruned_registration_is_retired(
     landed_worktree: tuple[Path, Worktree],
     deletion_registry: tuple[InternalToolRegistry, MagicMock],
+    prune_registration: bool,
 ) -> None:
     repo, worktree = landed_worktree
     registry, storage = deletion_registry
     _git(Path(worktree.worktree_path), "checkout", "--detach")
     worktree.branch_name = None
     shutil.rmtree(worktree.worktree_path)
-    _git(repo, "worktree", "prune")
+    if prune_registration:
+        _git(repo, "worktree", "prune")
     delete = registry.get_tool("delete_worktree")
     assert delete is not None
 
     result = await delete(worktree_id=worktree.id, merged_into=None)
 
-    # The probe refuses before the deleting mark, so the row keeps its status with no write.
-    assert result["success"] is False
-    assert result["error"] == "Cannot verify missing worktree without its source branch"
-    storage.update.assert_not_called()
-    storage.delete.assert_not_called()
+    assert result["success"] is prune_registration, result
+    if prune_registration:
+        storage.delete.assert_called_once_with(worktree.id)
+    else:
+        storage.update.assert_not_called()
+        storage.delete.assert_not_called()
+        assert worktree.worktree_path in _git(repo, "worktree", "list", "--porcelain")
     assert _git(repo, "branch", "--list", "child") == "child"
 
 
@@ -495,6 +501,42 @@ async def test_missing_checkout_deletion_reaches_cargo_target_cleanup(
     assert result["success"] is True
     cleanup.assert_called_once_with(Path(worktree.worktree_path), worktree.project_id)
     storage.delete.assert_called_once_with(worktree.id)
+
+
+@pytest.mark.asyncio
+async def test_delete_worktree_removes_read_only_cargo_target(
+    landed_worktree: tuple[Path, Worktree],
+    deletion_registry: tuple[InternalToolRegistry, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo, worktree = landed_worktree
+    registry, storage = deletion_registry
+    _git(repo, "branch", "-f", "main", "0.5.0")
+    checkout = Path(worktree.worktree_path)
+    monkeypatch.setattr("gobby.agents.cargo_target.agent_build_root", lambda: tmp_path / "cache")
+    target = checkout_cargo_target_dir(checkout, worktree.project_id)
+    read_only = target / "sandbox" / "read-only"
+    read_only.mkdir(parents=True)
+    (read_only / "artifact").touch()
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o555)
+    (read_only / "outside").symlink_to(outside, target_is_directory=True)
+    read_only.chmod(0o555)
+    delete = registry.get_tool("delete_worktree")
+    assert delete is not None
+
+    try:
+        result = await delete(worktree_id=worktree.id, merged_into="main")
+
+        assert result["success"] is True, result
+        assert not target.exists()
+        assert outside.stat().st_mode & 0o777 == 0o555
+        storage.delete.assert_called_once_with(worktree.id)
+    finally:
+        if read_only.exists():
+            read_only.chmod(0o755)
+        outside.chmod(0o755)
 
 
 @pytest.mark.asyncio

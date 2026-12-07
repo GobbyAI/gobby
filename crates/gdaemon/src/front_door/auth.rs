@@ -12,10 +12,11 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use gobby_core::api_key_format;
 use gobby_core::family::IDENTITY_ENTRY_HEADERS;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
+use super::admission::is_signed;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -59,6 +60,8 @@ impl KeyResolver for PostgresKeyResolver {
                 ),
             )
             .await??;
+            // The read's checkout goes back before the touch takes its own.
+            drop(client);
             let Some(row) = row else { return Ok(None) };
             let identity = KeyIdentity {
                 user_id: row.try_get(0)?,
@@ -84,10 +87,25 @@ impl KeyResolver for PostgresKeyResolver {
                 }
             };
             if touch {
-                tokio::time::timeout(Duration::from_secs(5), client.execute(
-                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = $1::text::uuid AND revoked_at IS NULL",
-                    &[&identity.key_id],
-                )).await??;
+                let touched = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.pool.transaction(None, async |txn| {
+                        txn.execute(
+                            "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP \
+                             WHERE id = $1::text::uuid AND revoked_at IS NULL",
+                            &[&identity.key_id],
+                        )
+                        .await
+                        .map(drop)
+                    }),
+                )
+                .await?;
+                match touched {
+                    // A standby or superseded daemon still authenticates; only the touch,
+                    // a write, waits for the lease.
+                    Ok(()) | Err(TransactionError::Stale(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             Ok(Some(identity))
         })
@@ -147,6 +165,11 @@ impl AuthState {
     /// it looks at Authorization, so only the stamped headers are stripped, and
     /// Authorization reaches Python, or the native class B decision, unchanged.
     ///
+    /// A signed restart skips it too, for a request that is not a class B candidate: Python
+    /// hands any request on the signed restart route with any signed header to its signed
+    /// verifier in place of `authenticate`, so no ordinary credential, and no resolver
+    /// outage, answers it before the signed decision.
+    ///
     /// On a public path a plain request is never refused for its credential: one that does
     /// not resolve goes on with no identity and its `Authorization` unchanged, as Python's
     /// middleware passes public paths before it examines a credential.
@@ -168,10 +191,12 @@ impl AuthState {
         &self,
         request: &mut Request<B>,
     ) -> Result<(), Box<Response<Body>>> {
-        let candidate = class_b_candidate(request.headers(), &super::request_path::of(request));
+        let path = super::request_path::of(request);
+        let candidate = class_b_candidate(request.headers(), &path);
+        let signed = is_signed(request.method(), &path, request.headers());
         let headers = request.headers_mut();
         strip_authenticated(headers);
-        if candidate {
+        if candidate || signed {
             return Ok(());
         }
         let Some(authorization) = headers.get("authorization") else {
@@ -222,7 +247,11 @@ impl AuthState {
             self.secret.as_str(),
         ]) {
             match HeaderValue::from_str(value) {
-                Ok(value) if !value.is_empty() => stamped.push((name, value)),
+                Ok(mut value) if !value.is_empty() => {
+                    // The proof is the per-boot secret: no Debug of the headers renders it.
+                    value.set_sensitive(name == FRONT_DOOR_PROOF_HEADER);
+                    stamped.push((name, value));
+                }
                 _ => return false,
             }
         }
@@ -230,6 +259,16 @@ impl AuthState {
             headers.insert(name, value);
         }
         true
+    }
+
+    /// Writes the per-boot secret into `headers` as the internal-call proof, which only
+    /// gdaemon's own outbound client presents to the backend.
+    pub(crate) fn stamp_internal_call(&self, headers: &mut HeaderMap) {
+        // `new` refuses a secret that is not a valid header value, so this always writes.
+        if let Ok(mut value) = HeaderValue::from_str(&self.secret) {
+            value.set_sensitive(true);
+            headers.insert(INTERNAL_CALL_HEADER, value);
+        }
     }
 }
 
@@ -268,9 +307,20 @@ pub(crate) struct ResolvedKey(pub(crate) KeyIdentity);
 /// removes a client's value and writes its own only for a resolved API key.
 pub const FRONT_DOOR_PROOF_HEADER: &str = "x-gobby-front-door";
 
-/// Removes every header authentication writes, so only authentication can supply them.
+/// The internal-call headers only gdaemon's own outbound client presents to the backend.
+/// Authentication removes them from every inbound request and never writes them.
+pub const INBOUND_STRIPPED_ONLY: [&str; 2] = [INTERNAL_CALL_HEADER, CALLER_CLASS_HEADER];
+
+/// The internal-call proof header: the per-boot secret, on compatibility requests only.
+pub const INTERNAL_CALL_HEADER: &str = "x-gobby-internal-call";
+
+/// The caller-class header the daemon-owned forward alone writes.
+pub const CALLER_CLASS_HEADER: &str = "x-gobby-caller-class";
+
+/// Removes every header authentication writes, so only authentication can supply them,
+/// and the internal-call headers, which no inbound request may carry.
 pub fn strip_authenticated(headers: &mut HeaderMap) {
-    for name in authenticated_headers() {
+    for name in authenticated_headers().chain(INBOUND_STRIPPED_ONLY) {
         headers.remove(name);
     }
 }
@@ -307,4 +357,46 @@ pub(super) fn rejection(status: StatusCode, code: &str, message: &str) -> Respon
         .headers_mut()
         .insert("content-type", HeaderValue::from_static("application/json"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "boot-secret";
+
+    fn auth() -> AuthState {
+        AuthState::new(SECRET.to_owned(), None, PathBuf::new()).expect("auth state")
+    }
+
+    fn assert_sensitive(headers: &HeaderMap, name: &str) {
+        let value = headers.get(name).expect("the proof is stamped");
+        assert!(
+            value.is_sensitive(),
+            "the stamped proof is marked sensitive"
+        );
+        assert!(
+            !format!("{headers:?}").contains(SECRET),
+            "Debug output carries the per-boot secret"
+        );
+    }
+
+    #[test]
+    fn the_stamped_front_door_proof_is_sensitive() {
+        let identity = KeyIdentity {
+            user_id: "user".to_owned(),
+            machine_id: "machine".to_owned(),
+            key_id: "key".to_owned(),
+        };
+        let mut headers = HeaderMap::new();
+        assert!(auth().stamp_key(&mut headers, &identity));
+        assert_sensitive(&headers, FRONT_DOOR_PROOF_HEADER);
+    }
+
+    #[test]
+    fn the_stamped_internal_call_proof_is_sensitive() {
+        let mut headers = HeaderMap::new();
+        auth().stamp_internal_call(&mut headers);
+        assert_sensitive(&headers, INTERNAL_CALL_HEADER);
+    }
 }

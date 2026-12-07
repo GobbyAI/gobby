@@ -1,17 +1,20 @@
-//! Ownership of the supervised backend process and its inherited descriptors.
+//! The backend child process: its spawn, stderr capture and process-group signalling, and the
+//! supervisor's reporting wait on the lease lock.
 
 use super::{
-    BackendConfig, group_exit,
+    BackendConfig,
+    group_exit::{self, GROUP_EXIT_WAIT, end_group_blocking, end_group_then_reap},
     spawn::{SPAWN_DEADLINE, seal_inherited_descriptors, seal_plan, spawn_bounded},
 };
+use crate::lease::{NamedGuard, NamedLock};
 use crate::lifecycle::{
     worker_channel::{
-        WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV, WorkerAttachment,
-        WorkerSpawn, attach,
+        WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_FENCING_EPOCH_ENV,
+        WORKER_MARKER_ENV, WorkerAttachment, WorkerSpawn, attach,
     },
     worker_handshake::{GenerationSource, WorkerSession},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gobby_terminals::write_api::TokenLease;
 use rand::RngCore;
@@ -29,12 +32,21 @@ use tokio::{
     process::{Child, Command},
     sync::watch,
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-pub(super) struct BackendChild {
+use crate::lifecycle::stop::budget::KILL_REAP;
+
+/// How often the Rust-mode drain checks whether the group leader has exited.
+const LEADER_POLL: Duration = Duration::from_millis(50);
+/// How long `finish_stderr` waits for the output pipe to close after the reap.
+const STDERR_SETTLE: Duration = Duration::from_millis(250);
+
+pub(crate) struct BackendChild {
     pub(super) child: Child,
     pub(super) group: Option<i32>,
+    /// When the supervisor observed this child spawn successfully.
+    pub(super) spawned_at: Instant,
     _liveness: std::io::PipeWriter,
     _write_token: TokenLease,
     stderr: JoinHandle<io::Result<()>>,
@@ -43,20 +55,35 @@ pub(super) struct BackendChild {
     pub(super) worker: Option<WorkerAttachment>,
     /// The generation of that worker's session, kept after the attachment moves to its exchange.
     generation: Option<u64>,
+    /// Whether the leader was still unreaped at the last group sweep.
+    #[cfg(test)]
+    pub(super) leader_unreaped_at_sweep: Option<bool>,
 }
 
 /// How a drained child ended: its status, and whether the drain sent the SIGKILL that ended a
 /// leader still alive at the grace's end. A leader that exited on its own reads false even when
 /// the drain then killed descendants it left in the group.
+#[derive(Debug)]
 pub(super) struct Drained {
     pub(super) status: ExitStatus,
     pub(super) leader_killed: bool,
 }
 
 impl BackendChild {
+    /// [`Self::spawn_fenced`] outside any lifetime's fence: the tests' spawns.
+    #[cfg(test)]
     pub(super) async fn spawn(
         config: &BackendConfig,
         generations: Option<&GenerationSource>,
+    ) -> Result<Self> {
+        Self::spawn_fenced(config, generations, None).await
+    }
+
+    /// [`Self::spawn`] for a lifetime that holds the lease at `fencing_epoch`.
+    pub(super) async fn spawn_fenced(
+        config: &BackendConfig,
+        generations: Option<&GenerationSource>,
+        fencing_epoch: Option<i64>,
     ) -> Result<Self> {
         // A Rust-mode spawn draws its generation once, here, and the attachment serves that
         // session. A source that yields no session is a spawn failure.
@@ -118,6 +145,9 @@ impl BackendChild {
                 .env(WORKER_MARKER_ENV, "1")
                 .env(WORKER_CHANNEL_FD_ENV, channel_fd.to_string())
                 .env(WORKER_CREDENTIAL_FD_ENV, credential_fd.to_string());
+            if let Some(epoch) = fencing_epoch {
+                command.env(WORKER_FENCING_EPOCH_ENV, epoch.to_string());
+            }
         }
         // The raw numbers the child must keep, captured as plain integers so that pre_exec
         // allocates nothing.
@@ -151,6 +181,7 @@ impl BackendChild {
         read_ends.extend(secret.map(OwnedFd::from));
         read_ends.extend(worker_fds);
         let mut child = spawn_bounded(read_ends, move || command.spawn(), SPAWN_DEADLINE).await?;
+        let spawned_at = Instant::now();
         let group = i32::try_from(child.id().context("spawned backend has no PID")?)?;
         let mut token = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut token);
@@ -191,12 +222,15 @@ impl BackendChild {
         Ok(Self {
             child,
             group: Some(group),
+            spawned_at,
             _liveness: writer,
             _write_token: write_token,
             stderr,
             last_line,
             generation: worker.as_ref().map(|worker| worker.session.generation()),
             worker,
+            #[cfg(test)]
+            leader_unreaped_at_sweep: None,
         })
     }
 
@@ -206,7 +240,7 @@ impl BackendChild {
     }
 
     pub(super) async fn finish_stderr(&mut self) {
-        match timeout(Duration::from_millis(250), &mut self.stderr).await {
+        match timeout(STDERR_SETTLE, &mut self.stderr).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(error))) => {
                 tracing::warn!(target: "gobby.lifecycle", "backend stderr read: {error}");
@@ -293,6 +327,100 @@ impl BackendChild {
         })
     }
 
+    /// The Rust-mode drain: SIGTERM to the owned group and a wait for the leader until
+    /// `worker_deadline(sigterm_at)`. A leader that exits by then runs `on_exit` at once, and its
+    /// group gets the bounded wait of `wait_sweep_and_reap`. A leader still alive is killed with
+    /// its group at the deadline, `on_exit` runs once it is reaped, and the reap and the stderr
+    /// settle end inside `KILL_REAP` of the kill (W3).
+    pub(super) async fn drain_until(
+        &mut self,
+        worker_deadline: impl FnOnce(Instant) -> Instant,
+        on_exit: impl FnOnce(),
+    ) -> Result<Drained> {
+        let signalled = self.signal_owned_group(libc::SIGTERM)?;
+        let grouped = signalled && self.group.is_some();
+        let deadline = worker_deadline(Instant::now());
+        if self.await_leader(signalled, deadline).await? {
+            on_exit();
+            let status = self
+                .wait_sweep_and_reap(deadline, deadline + KILL_REAP)
+                .await?;
+            return Ok(Drained {
+                status,
+                leader_killed: false,
+            });
+        }
+        let reap_end = Instant::now() + KILL_REAP;
+        // A leader alive at the deadline was killed by the sweep, or alone by `await_leader`.
+        let swept = self.kill_group()?;
+        let status = timeout_at(reap_end - STDERR_SETTLE, self.child.wait()).await??;
+        on_exit();
+        self.finish_stderr().await;
+        Ok(Drained {
+            status,
+            leader_killed: swept || !grouped,
+        })
+    }
+
+    /// The drain's end for a leader that exited inside its wait (E5): the rest of the group gets
+    /// `GROUP_EXIT_WAIT`, cut at the worker `deadline`, to leave on its own; a member alive then
+    /// is killed, and only then is the leader reaped. The reap and the stderr settle end by
+    /// `reap_end`, so W3 keeps its bound.
+    pub(super) async fn wait_sweep_and_reap(
+        &mut self,
+        deadline: Instant,
+        reap_end: Instant,
+    ) -> Result<ExitStatus> {
+        #[cfg(test)]
+        if self.group.is_some() {
+            self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
+        }
+        let within = GROUP_EXIT_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+        let end = end_group_then_reap(&mut self.child, &mut self.group, within);
+        let status = timeout_at(reap_end - STDERR_SETTLE, end).await??;
+        self.finish_stderr().await;
+        Ok(status)
+    }
+
+    /// The drain's wait (W2), after a SIGTERM that `signalled` the owned group: the leader is
+    /// polled until it exits or `deadline` passes. With no owned group the leader alone is
+    /// waited for, then killed at the deadline. Returns whether the leader exited by then.
+    pub(super) async fn await_leader(
+        &mut self,
+        signalled: bool,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let Some(leader) = self.group.filter(|_| signalled) else {
+            self.group = None;
+            return match timeout_at(deadline, self.child.wait()).await {
+                Ok(status) => status.map(|_| true).map_err(Into::into),
+                Err(_) => {
+                    self.child.start_kill()?;
+                    Ok(false)
+                }
+            };
+        };
+        // Poll the leader without reaping it, so its PID still names the group at the sweep: a
+        // descendant it leaves behind dies with the group even when the leader exits first.
+        loop {
+            if leader_has_exited(leader) {
+                return Ok(true);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            sleep_until(deadline.min(now + LEADER_POLL)).await;
+        }
+    }
+
+    /// The drain's end (W3): always a sweep of the owned group, then the reap and the stderr
+    /// settle by `reap_end`.
+    pub(super) async fn sweep_and_reap(&mut self, reap_end: Instant) -> Result<ExitStatus> {
+        self.kill_group()?;
+        self.reap_by(reap_end).await
+    }
+
     /// Signals the owned group. Returns whether the signal was delivered. Once the leader is no
     /// longer this process's unreaped child, its PID and the group ID may name an unrelated
     /// process, so ownership ends there and nothing is signalled.
@@ -305,25 +433,55 @@ impl BackendChild {
             return Ok(false);
         }
         match signal_group(group, signal) {
-            // Darwin reports EPERM when every group member is a zombie. Accept
-            // that completion only when the leader is reaped or has exited;
-            // a live leader keeps its permission error.
+            // Darwin reports EPERM when every group member is a zombie, and also when a live
+            // member refuses the signal. Accept that completion only when the leader has exited
+            // and no live member remains; otherwise the permission error stands. Both checks
+            // leave the leader unreaped, so its PID pins the group ID throughout, and a group
+            // taken for complete is disowned before any caller reaps the leader.
             Err(error)
                 if cfg!(target_os = "macos")
                     && error.raw_os_error() == Some(libc::EPERM)
-                    && (self.child.try_wait()?.is_some() || leader_has_exited(group)) =>
+                    && leader_has_exited(group)
+                    && group_is_complete(group) =>
             {
+                self.group = None;
                 Ok(false)
             }
             result => result,
         }
     }
 
+    /// Ends the group of a leader seen exiting on its own: the rest of the group gets
+    /// `GROUP_EXIT_WAIT` to leave, a member still alive then is killed, and only then is the
+    /// leader reaped, so its PID still names the group throughout (E5).
+    pub(super) async fn wait_and_sweep(&mut self) -> Result<ExitStatus> {
+        #[cfg(test)]
+        if self.group.is_some() {
+            self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
+        }
+        let end = end_group_then_reap(&mut self.child, &mut self.group, GROUP_EXIT_WAIT);
+        Ok(timeout(GROUP_EXIT_WAIT + KILL_REAP, end).await??)
+    }
+
+    /// Reaps the swept leader and settles stderr inside one window that ends at `reap_end`: the
+    /// reap gets all but `finish_stderr`'s bound, and the settle gets that bound.
+    async fn reap_by(&mut self, reap_end: Instant) -> Result<ExitStatus> {
+        let status = timeout_at(reap_end - STDERR_SETTLE, self.child.wait()).await??;
+        self.finish_stderr().await;
+        Ok(status)
+    }
+
     /// Kills the owned group. Returns whether SIGKILL was delivered to it.
     pub(super) fn kill_group(&mut self) -> io::Result<bool> {
-        let sent = self.signal_owned_group(libc::SIGKILL)?;
+        #[cfg(test)]
+        if self.group.is_some() {
+            self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
+        }
+        // The group is disowned even when the signal fails, so nothing signals its ID again,
+        // Drop included, once a caller may have reaped the leader.
+        let signalled = self.signal_owned_group(libc::SIGKILL);
         self.group = None;
-        Ok(sent)
+        signalled
     }
 }
 
@@ -341,7 +499,7 @@ impl Drop for BackendChild {
         // A supervisor that leaves early (an error, a panic, a cancelled future) still owns the
         // group here, so the group gets the same bounded wait as after a leader's own exit.
         if let Some(group) = self.group.take()
-            && let Err(error) = group_exit::end_group_blocking(group, group_exit::GROUP_EXIT_WAIT)
+            && let Err(error) = end_group_blocking(group, GROUP_EXIT_WAIT)
         {
             tracing::warn!(target: "gobby.lifecycle", "backend group cleanup: {error}");
         }
@@ -352,7 +510,7 @@ impl Drop for BackendChild {
 /// Darwin hides an exited leader from `proc_pidinfo` (ESRCH) before `waitpid` reports it, and a
 /// live leader is always visible to it, so this identifies a leader that has finished exiting.
 #[cfg(target_os = "macos")]
-fn leader_has_exited(pid: i32) -> bool {
+pub(super) fn leader_has_exited(pid: i32) -> bool {
     // SAFETY: proc_bsdinfo is a C POD struct; proc_pidinfo receives its exact size
     // and a writable pointer that lives through the call.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -362,9 +520,80 @@ fn leader_has_exited(pid: i32) -> bool {
     read <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Whether process group `group` holds only its exited, unreaped leader. Darwin's group kill
+/// reports EPERM both for an all-zombie group and for a live member that refuses the signal, so
+/// only this listing tells them apart.
+#[cfg(target_os = "macos")]
+pub(super) fn group_is_complete(group: i32) -> bool {
+    group_is_complete_from(group, || list_group(group))
+}
+
+/// The completion rule over an injected group `list`: one readable listing that names the
+/// exited leader and nothing else.
+///
+/// - The caller has seen the leader exit and holds it unreaped, so its PID is the only identity
+///   this code pins. Any other listed PID could name a process other than the one probed, so
+///   no probe of it can prove the group complete.
+/// - The unreaped leader is always listed, so a listing without it is unreadable. That covers
+///   libproc's zero, which it returns both for a failed call and for an empty group.
+/// - With only the exited leader listed, no live member exists to fork a new one, so the
+///   listing stays true after it is taken.
+#[cfg(target_os = "macos")]
+pub(super) fn group_is_complete_from(
+    leader: i32,
+    list: impl FnOnce() -> Option<Vec<libc::pid_t>>,
+) -> bool {
+    list().is_some_and(|members| members == [leader])
+}
+
+/// The positive PIDs `proc_listpgrppids` lists for `group`, or `None` for a negative return or
+/// a full buffer. libproc returns the member count, not a byte count, and returns zero for a
+/// failed call; `group_is_complete_from` rejects that empty listing by its leader rule.
+#[cfg(target_os = "macos")]
+fn list_group(group: i32) -> Option<Vec<libc::pid_t>> {
+    const SLOTS: usize = 256;
+    let mut members = [0 as libc::pid_t; SLOTS];
+    let size = libc::c_int::try_from(std::mem::size_of_val(&members)).ok()?;
+    // SAFETY: the buffer is writable for `size` bytes and lives through the call.
+    let read = unsafe { libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), size) };
+    let listed = usize::try_from(read)
+        .ok()
+        .filter(|&listed| listed < SLOTS)?;
+    Some(
+        members[..listed]
+            .iter()
+            .copied()
+            .filter(|&member| member > 0)
+            .collect(),
+    )
+}
+
+/// Only Darwin's EPERM branch asks; elsewhere a group is never taken for complete.
 #[cfg(not(target_os = "macos"))]
-fn leader_has_exited(_pid: i32) -> bool {
+fn group_is_complete(_group: i32) -> bool {
     false
+}
+
+/// Whether `pid` has exited, read with `WNOWAIT` so the zombie stays unreaped and its PID
+/// keeps naming the group.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn leader_has_exited(pid: i32) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: siginfo_t is a C POD struct; waitid receives a writable pointer that lives
+    // through the call, and WNOWAIT leaves the child waitable for its reap.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: waitid filled `info`; with WNOHANG an unexited child leaves si_pid zero.
+    waited == 0 && unsafe { info.si_pid() } != 0
 }
 
 fn signal_group(group: i32, signal: i32) -> io::Result<bool> {
@@ -388,4 +617,34 @@ fn publish_line(line: &mut Vec<u8>, last: &watch::Sender<String>) {
         last.send_replace(text);
     }
     line.clear();
+}
+
+/// Takes `lock` for the supervisor. While another task holds it, reports through `reporter` at
+/// each `interval`, and gives up once `limit` has passed, naming the holder.
+pub(super) async fn lock_reporting<'a, T>(
+    lock: &'a NamedLock<T>,
+    interval: Duration,
+    limit: Duration,
+    reporter: &(dyn Fn(&str) + Send + Sync),
+) -> Result<NamedGuard<'a, T>> {
+    let started = Instant::now();
+    loop {
+        let remaining = limit.saturating_sub(started.elapsed());
+        if let Ok(guard) =
+            timeout(interval.min(remaining), lock.lock_as("backend supervisor")).await
+        {
+            return Ok(guard);
+        }
+        // The attempt that ran out the remaining budget is the last one.
+        if remaining <= interval {
+            bail!(
+                "backend supervisor gave up after {limit:?} waiting on the lease lock, held by {}",
+                lock.holder()
+            );
+        }
+        reporter(&format!(
+            "backend supervisor waiting on the lease lock held by {}",
+            lock.holder()
+        ));
+    }
 }

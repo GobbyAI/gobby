@@ -1,0 +1,412 @@
+{
+  "cases": [
+    {
+      "id": "scope_and_source_ownership",
+      "kwargs": {
+        "tree": {
+          "shared/workflows/pipelines/main.yaml": "{\"name\": \"synth-shared\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"one\", \"exec\": \"true\"}]}",
+          "shared/workflows/pipelines/custom.yaml": "{\"name\": \"synth-custom\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"one\", \"exec\": \"true\"}]}"
+        },
+        "tables": [
+          "pipeline_definitions"
+        ],
+        "steps": [
+          {
+            "call": {
+              "registry": "pipelines",
+              "method": "create",
+              "kwargs": {
+                "name": "synth-shared",
+                "definition_json": {
+                  "name": "synth-shared",
+                  "type": "pipeline",
+                  "steps": [
+                    {
+                      "id": "one",
+                      "exec": "true"
+                    }
+                  ]
+                },
+                "source": "project",
+                "tags": [
+                  "gobby"
+                ],
+                "project_id": "<project>"
+              }
+            }
+          },
+          {
+            "call": {
+              "registry": "pipelines",
+              "method": "create",
+              "kwargs": {
+                "name": "synth-custom",
+                "definition_json": {
+                  "name": "synth-custom",
+                  "type": "pipeline",
+                  "steps": [
+                    {
+                      "id": "one",
+                      "exec": "true"
+                    }
+                  ]
+                },
+                "source": "custom",
+                "tags": [
+                  "gobby"
+                ],
+                "project_id": null
+              }
+            }
+          },
+          {
+            "call": {
+              "registry": "pipelines",
+              "method": "create",
+              "kwargs": {
+                "name": "synth-other",
+                "definition_json": {
+                  "name": "synth-other",
+                  "type": "pipeline",
+                  "steps": [
+                    {
+                      "id": "one",
+                      "exec": "true"
+                    }
+                  ]
+                },
+                "source": "installed",
+                "tags": [
+                  "synth-other-source"
+                ],
+                "project_id": null
+              }
+            }
+          },
+          {
+            "call": {
+              "registry": "pipelines",
+              "method": "create",
+              "kwargs": {
+                "name": "synth-removed",
+                "definition_json": {
+                  "name": "synth-removed",
+                  "type": "pipeline",
+                  "steps": [
+                    {
+                      "id": "one",
+                      "exec": "true"
+                    }
+                  ]
+                },
+                "source": "installed",
+                "tags": [
+                  "gobby"
+                ],
+                "project_id": null
+              }
+            }
+          },
+          {
+            "run": "pipelines"
+          },
+          {
+            "run": "pipelines"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            "call",
+            "call",
+            "call",
+            "call",
+            {
+              "result": {
+                "success": true,
+                "synced": 1,
+                "updated": 0,
+                "skipped": 1,
+                "errors": [],
+                "orphaned": 1
+              }
+            },
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 2,
+                "errors": [],
+                "orphaned": 0
+              }
+            }
+          ],
+          "rows": {
+            "pipeline_definitions": [
+              {
+                "id": "<id:1>",
+                "project_id": null,
+                "name": "synth-custom",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "version": "1.0",
+                "definition_json": "{\"name\":\"synth-custom\",\"steps\":[{\"exec\":\"true\",\"id\":\"one\"}],\"type\":\"pipeline\"}",
+                "canvas_json": null,
+                "source": "custom",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:2>",
+                "project_id": null,
+                "name": "synth-other",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "version": "1.0",
+                "definition_json": "{\"name\":\"synth-other\",\"steps\":[{\"exec\":\"true\",\"id\":\"one\"}],\"type\":\"pipeline\"}",
+                "canvas_json": null,
+                "source": "installed",
+                "tags": "[\"synth-other-source\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:3>",
+                "project_id": null,
+                "name": "synth-removed",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "version": "1.0",
+                "definition_json": "{\"name\":\"synth-removed\",\"steps\":[{\"exec\":\"true\",\"id\":\"one\"}],\"type\":\"pipeline\"}",
+                "canvas_json": null,
+                "source": "installed",
+                "tags": "[\"gobby\"]",
+                "deleted_at": "<ts>"
+              },
+              {
+                "id": "<id:4>",
+                "project_id": "<project>",
+                "name": "synth-shared",
+                "description": null,
+                "enabled": true,
+                "enabled_pinned": false,
+                "version": "1.0",
+                "definition_json": "{\"name\":\"synth-shared\",\"steps\":[{\"exec\":\"true\",\"id\":\"one\"}],\"type\":\"pipeline\"}",
+                "canvas_json": null,
+                "source": "project",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:5>",
+                "project_id": null,
+                "name": "synth-shared",
+                "description": "",
+                "enabled": true,
+                "enabled_pinned": false,
+                "version": "1.0",
+                "definition_json": "{\"name\":\"synth-shared\",\"steps\":[{\"exec\":\"true\",\"id\":\"one\"}],\"type\":\"pipeline\"}",
+                "canvas_json": null,
+                "source": "installed",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "changed_body_restores_pinned_row",
+      "kwargs": {
+        "tree": {
+          "shared/workflows/pipelines/main.yaml": "{\"name\": \"synth-kept\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"one\", \"exec\": \"true\"}]}",
+          "shared/workflows/pipelines/restore.yaml": "{\"name\": \"synth-restore\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"one\", \"exec\": \"true\"}]}"
+        },
+        "tables": [
+          "pipeline_definitions"
+        ],
+        "steps": [
+          {
+            "run": "pipelines"
+          },
+          {
+            "call": {
+              "registry": "pipelines",
+              "method": "toggle_enabled",
+              "row": "synth-restore"
+            }
+          },
+          {
+            "files": {
+              "shared/workflows/pipelines/restore.yaml": null
+            }
+          },
+          {
+            "run": "pipelines"
+          },
+          {
+            "files": {
+              "shared/workflows/pipelines/restore.yaml": "{\"name\": \"synth-restore\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"one\", \"exec\": \"true\"}]}"
+            }
+          },
+          {
+            "run": "pipelines"
+          },
+          {
+            "files": {
+              "shared/workflows/pipelines/restore.yaml": "{\"name\": \"synth-restore\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"one\", \"exec\": \"true\"}], \"description\": \"Changed body\", \"version\": 2, \"enabled\": true, \"tags\": [\"beta\", \"alpha\", \"beta\"]}"
+            }
+          },
+          {
+            "run": "pipelines"
+          },
+          {
+            "run": "pipelines"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "result": {
+                "success": true,
+                "synced": 2,
+                "updated": 0,
+                "skipped": 0,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            "call",
+            "files",
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 1,
+                "errors": [],
+                "orphaned": 1
+              }
+            },
+            "files",
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 2,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            "files",
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 1,
+                "skipped": 1,
+                "errors": [],
+                "orphaned": 0
+              }
+            },
+            {
+              "result": {
+                "success": true,
+                "synced": 0,
+                "updated": 0,
+                "skipped": 2,
+                "errors": [],
+                "orphaned": 0
+              }
+            }
+          ],
+          "rows": {
+            "pipeline_definitions": [
+              {
+                "id": "<id:1>",
+                "project_id": null,
+                "name": "synth-kept",
+                "description": "",
+                "enabled": true,
+                "enabled_pinned": false,
+                "version": "1.0",
+                "definition_json": "{\"name\":\"synth-kept\",\"steps\":[{\"exec\":\"true\",\"id\":\"one\"}],\"type\":\"pipeline\"}",
+                "canvas_json": null,
+                "source": "installed",
+                "tags": "[\"gobby\"]",
+                "deleted_at": null
+              },
+              {
+                "id": "<id:2>",
+                "project_id": null,
+                "name": "synth-restore",
+                "description": "Changed body",
+                "enabled": false,
+                "enabled_pinned": true,
+                "version": "2",
+                "definition_json": "{\"description\":\"Changed body\",\"enabled\":true,\"name\":\"synth-restore\",\"steps\":[{\"exec\":\"true\",\"id\":\"one\"}],\"tags\":[\"beta\",\"alpha\",\"beta\"],\"type\":\"pipeline\",\"version\":2}",
+                "canvas_json": null,
+                "source": "installed",
+                "tags": "[\"alpha\",\"beta\",\"gobby\"]",
+                "deleted_at": null
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "revisions": {
+    "sync_pipelines_first": [
+      1
+    ],
+    "sync_pipelines_repeat_no_write": [
+      1,
+      1
+    ],
+    "sync_pipelines_removed_file_soft_deleted": [
+      2,
+      2,
+      3
+    ],
+    "sync_pipelines_invalid_definition": [
+      1
+    ],
+    "sync_pipelines_incomplete_scan_keeps_orphans": [
+      2,
+      2,
+      2,
+      2
+    ],
+    "sync_pipelines_workflows_root_yaml": [
+      2
+    ],
+    "scope_and_source_ownership": [
+      1,
+      2,
+      3,
+      4,
+      6,
+      6
+    ],
+    "changed_body_restores_pinned_row": [
+      2,
+      3,
+      3,
+      4,
+      4,
+      4,
+      4,
+      6,
+      6
+    ]
+  }
+}

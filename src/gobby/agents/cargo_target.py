@@ -27,8 +27,10 @@ import logging
 import os
 import re
 import shutil
+import stat
 import uuid
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 
 from gobby.agents.build_root import agent_build_root
@@ -171,14 +173,36 @@ def cleanup_checkout_cargo_target_dir(checkout: Path, project_id: str) -> str | 
 
 
 def _remove_target_dir(cache_root: Path, target_dir: Path) -> str | None:
-    if target_dir.parent != cache_root or target_dir == cache_root:
+    build_root = agent_build_root()
+    if (
+        target_dir.parent != cache_root
+        or cache_root == build_root
+        or not cache_root.is_relative_to(build_root)
+    ):
         return f"Refusing to remove unguarded Cargo target path: {target_dir}"
     if cache_root.is_symlink():
         return f"Refusing to remove Cargo target below symlinked project cache: {cache_root}"
     try:
         if target_dir.is_symlink():
             return f"Refusing to remove symlinked Cargo target path: {target_dir}"
-        shutil.rmtree(target_dir)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as opened:
+            parent_fd = os.open(build_root, flags)
+            opened.callback(os.close, parent_fd)
+            for part in cache_root.relative_to(build_root).parts:
+                parent_fd = os.open(part, flags, dir_fd=parent_fd)
+                opened.callback(os.close, parent_fd)
+            try:
+                shutil.rmtree(target_dir.name, dir_fd=parent_fd)
+            except PermissionError:
+                # Unlinking files needs write access to their directories only.
+                for _, _, _, directory_fd in os.fwalk(
+                    target_dir.name, dir_fd=parent_fd, follow_symlinks=False
+                ):
+                    mode = stat.S_IMODE(os.fstat(directory_fd).st_mode)
+                    if not mode & stat.S_IWUSR:
+                        os.fchmod(directory_fd, mode | stat.S_IWUSR)
+                shutil.rmtree(target_dir.name, dir_fd=parent_fd)
     except FileNotFoundError:
         return None
     except OSError as exc:
