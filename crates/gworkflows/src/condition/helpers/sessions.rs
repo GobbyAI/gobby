@@ -8,8 +8,11 @@ use gobby_core::capabilities::holds_capability;
 use super::posix_glob::full_match;
 use crate::condition::HelperError;
 use crate::condition::rule_queries::{
-    AgentDefinitions, DefinitionRecord, SessionQueries, SessionRecord,
+    AgentDefinitions, DefinitionRecord, InvalidDefinition, SessionQueries, SessionRecord,
 };
+
+/// A named definition read: the row, its invalid body, or `None` for no row.
+pub type NamedDefinition = Option<Result<DefinitionRecord, InvalidDefinition>>;
 
 /// The capability that lets a definition commit declared paths straight to the integration
 /// branch (`agent_models.py:29`).
@@ -24,6 +27,8 @@ pub struct Reads<'q, Q: ?Sized> {
     queries: &'q mut Q,
     session_memo: HashMap<(String, Option<String>), Option<SessionRecord>>,
     definition_memo: HashMap<String, Option<DefinitionRecord>>,
+    named_memo: HashMap<(String, Option<String>), NamedDefinition>,
+    role_memo: HashMap<String, Option<serde_json::Value>>,
 }
 
 /// The reads one delivery's helpers need.
@@ -37,6 +42,8 @@ impl<'q, Q: HelperQueries + ?Sized> Reads<'q, Q> {
             queries,
             session_memo: HashMap::new(),
             definition_memo: HashMap::new(),
+            named_memo: HashMap::new(),
+            role_memo: HashMap::new(),
         }
     }
 
@@ -57,9 +64,14 @@ impl<'q, Q: HelperQueries + ?Sized> Reads<'q, Q> {
         }
         let found = self.queries.session(reference, project_id).await?;
         if let Some(record) = &found {
-            // A record read through any reference is also the answer for its id.
+            // A record read through any reference is also the answer for its id, unscoped and
+            // within its own project.
             self.session_memo
                 .insert((record.id.clone(), None), found.clone());
+            if project_id.is_some() && record.project_id.as_deref() == project_id {
+                self.session_memo
+                    .insert((record.id.clone(), key.1.clone()), found.clone());
+            }
         }
         self.session_memo.insert(key, found.clone());
         Ok(found)
@@ -86,6 +98,42 @@ impl<'q, Q: HelperQueries + ?Sized> Reads<'q, Q> {
 
     /// Whether `ancestor` is in `descendant`'s parent chain; a session is not its own ancestor
     /// and a cycle ends the walk (`_lineage_discovery.py:107-135`).
+    /// The session's stored `_agent_type`.
+    pub async fn role(
+        &mut self,
+        session_id: &str,
+    ) -> Result<Option<serde_json::Value>, HelperError> {
+        if let Some(found) = self.role_memo.get(session_id) {
+            return Ok(found.clone());
+        }
+        let found = self.queries.role(session_id).await?;
+        self.role_memo.insert(session_id.to_owned(), found.clone());
+        Ok(found)
+    }
+
+    /// The row `name` resolves to in `project_id`, disabled rows included.
+    pub async fn named_definition(
+        &mut self,
+        name: &str,
+        project_id: Option<&str>,
+    ) -> Result<NamedDefinition, HelperError> {
+        let key = (name.to_owned(), project_id.map(str::to_owned));
+        if let Some(found) = self.named_memo.get(&key) {
+            return Ok(found.clone());
+        }
+        let found = self.queries.named_definition(name, project_id).await?;
+        self.named_memo.insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// Record `definition`, read as a session's own, as the row its name resolves to in that
+    /// session's project: both reads take the same row (`agent_resolver.py:36`, `agents.py:395`).
+    pub fn seed_named_definition(&mut self, definition: &DefinitionRecord, project_id: &str) {
+        self.named_memo
+            .entry((definition.name.clone(), Some(project_id.to_owned())))
+            .or_insert_with(|| Some(Ok(definition.clone())));
+    }
+
     async fn is_ancestor(&mut self, ancestor: &str, descendant: &str) -> Result<bool, HelperError> {
         let mut current = descendant.to_owned();
         let mut seen = HashSet::new();

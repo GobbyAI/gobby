@@ -5,7 +5,13 @@
 pub mod assistant_response;
 pub mod message_delivery;
 pub mod posix_glob;
+pub mod seats;
 pub mod sessions;
+pub mod spawn;
+
+#[cfg(test)]
+#[path = "helpers/tests.rs"]
+mod tests;
 
 use std::sync::Arc;
 
@@ -264,14 +270,112 @@ pub async fn call_session_helper(
             },
             Err(error) => Err(error),
         },
-        _ => return None,
+        _ => return call_authority_helper(reads, name, args).await,
     };
     Some(result)
+}
+
+/// The identity, composer, readiness, spawn and messaging helpers
+/// (`condition_helpers_sessions.py:543-621`).
+async fn call_authority_helper(
+    reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
+    name: &str,
+    args: &Args,
+) -> Option<Result<Value, HelperError>> {
+    let answer = |result: Result<bool, spawn::SpawnError>| {
+        result.map(Value::Bool).map_err(HelperError::from)
+    };
+    Some(match name {
+        "operator_session" => match bind(args, &["caller_id"]) {
+            Ok([caller]) => answer(spawn::operator_session(reads, &caller).await),
+            Err(error) => Err(error),
+        },
+        "network_override_allowed" => match bind(args, &["caller_ref"]) {
+            Ok([caller]) => answer(spawn::network_override_allowed(reads, &caller).await),
+            Err(error) => Err(error),
+        },
+        "send_message_target_allowed" => {
+            match bind(args, &["caller_ref", "agent_type", "target"]) {
+                Ok([caller, agent_type, target]) => answer(
+                    spawn::send_message_target_allowed(reads, &caller, &agent_type, &target).await,
+                ),
+                Err(error) => Err(error),
+            }
+        }
+        // `resume_session_id` serves only the unported manager resume, which admits more.
+        "spawn_target_allowed" => match bind_with(
+            args,
+            &["caller_ref", "tool_name", "agent", "resume_session_id"],
+            3,
+        ) {
+            Ok([caller, tool, agent, _resume]) => {
+                answer(spawn::spawn_target_allowed(reads, &caller, &tool, &agent, None).await)
+            }
+            Err(error) => Err(error),
+        },
+        "spawn_capabilities_allowed" => match bind_with(
+            args,
+            &[
+                "caller_id",
+                "agent",
+                "project_path",
+                "parent_session_id",
+                "authority_capability",
+            ],
+            2,
+        ) {
+            Ok([caller, agent, path, parent, authority]) => answer(
+                spawn::spawn_capabilities_allowed(
+                    reads, &caller, &agent, &path, &parent, &authority,
+                )
+                .await,
+            ),
+            Err(error) => Err(error),
+        },
+        "spawner_admitted" => match bind_with(
+            args,
+            &["caller_id", "agent", "project_path", "parent_session_id"],
+            2,
+        ) {
+            Ok([caller, agent, path, parent]) => {
+                answer(spawn::spawner_admitted(reads, &caller, &agent, &path, &parent).await)
+            }
+            Err(error) => Err(error),
+        },
+        "session_refs_equal" => match bind(args, &["caller_ref", "left_ref", "right_ref"]) {
+            Ok([caller, left, right]) => seats::session_refs_equal(reads, &caller, &left, &right)
+                .await
+                .map(Value::Bool),
+            Err(error) => Err(error),
+        },
+        "session_composer_state" => match bind(args, &["caller_ref", "target_ref"]) {
+            Ok([caller, target]) => seats::session_composer_state(reads, &caller, &target)
+                .await
+                .map(|state| Value::Str(Arc::from(state))),
+            Err(error) => Err(error),
+        },
+        "seat_readiness_completed" => match bind(args, &["caller_id", "output"]) {
+            Ok([caller, output]) => seats::seat_readiness_completed(reads, &caller, &output)
+                .await
+                .map(Value::Bool),
+            Err(error) => Err(error),
+        },
+        _ => return None,
+    })
 }
 
 /// Bind positional and keyword arguments to a lambda's parameters; a missing, repeated or
 /// unknown argument is Python's `TypeError`.
 fn bind<const N: usize>(args: &Args, params: &[&str; N]) -> Result<[Value; N], HelperError> {
+    bind_with(args, params, N)
+}
+
+/// [`bind`] for a lambda whose parameters past the first `required` default to `None`.
+fn bind_with<const N: usize>(
+    args: &Args,
+    params: &[&str; N],
+    required: usize,
+) -> Result<[Value; N], HelperError> {
     if args.positional.len() > N {
         return Err(HelperError::Exception);
     }
@@ -289,8 +393,12 @@ fn bind<const N: usize>(args: &Args, params: &[&str; N]) -> Result<[Value; N], H
         }
     }
     let mut values = Vec::with_capacity(N);
-    for slot in bound {
-        values.push(slot.ok_or(HelperError::Exception)?);
+    for (index, slot) in bound.into_iter().enumerate() {
+        values.push(match slot {
+            Some(value) => value,
+            None if index >= required => Value::None,
+            None => return Err(HelperError::Exception),
+        });
     }
     values.try_into().map_err(|_| HelperError::Exception)
 }

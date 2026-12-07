@@ -5,6 +5,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use serde_json::{Map, Value as Json};
+
 use super::HelperError;
 
 /// A pending read: the owner's answer or its typed failure.
@@ -18,14 +20,48 @@ pub struct SessionRecord {
     pub parent_id: Option<String>,
     pub source: Option<String>,
     pub agent_run_id: Option<String>,
+    pub agent_depth: i64,
 }
 
-/// A session's installed agent definition, as resolved for that session.
+/// An installed agent definition row and its validated body (`agent_models.py`), with the
+/// body's defaults applied: `send_message_targets` defaults to `["parent"]`, every other list
+/// to empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefinitionRecord {
+    /// The row's name.
+    pub name: String,
     pub enabled: bool,
+    /// Whether the stored body names a `terminal_backend` (`agents.py:111-114`), which no
+    /// body validation rejects.
+    pub terminal_backend: bool,
     pub capabilities: Vec<String>,
     pub direct_integration_commit_paths: Vec<String>,
+    pub spawnable_agents: Vec<String>,
+    pub spawner_capabilities: Vec<String>,
+    pub fallback_agent: Option<String>,
+    pub send_message_targets: Vec<String>,
+}
+
+/// A stored definition row whose body fails `AgentDefinitionBody` validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidDefinition {
+    /// Whether the stored body also names a `terminal_backend`.
+    pub terminal_backend: bool,
+}
+
+/// The agent run that started a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentRunRecord {
+    pub agent_name: Option<String>,
+    pub child_session_id: Option<String>,
+}
+
+/// A stored inter-session message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageRecord {
+    pub from_session: String,
+    pub to_session: String,
+    pub content: String,
 }
 
 /// Session reads scoped to the delivering event's project and machine.
@@ -43,13 +79,46 @@ pub trait SessionQueries {
 
     /// How many undelivered messages wait for the session.
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64>;
+
+    /// The session's stored `_agent_type` variable; `None` when unset.
+    fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<Json>>;
+
+    /// The id of the session's live terminal, `None` when it has none
+    /// (`TerminalManager.resolve_live_for_session_id`).
+    fn live_terminal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<String>>;
+
+    /// The keystroke ledger's composer state for a terminal (`read_composer(id).state`).
+    fn composer<'a>(&'a mut self, terminal_id: &'a str) -> QueryFuture<'a, String>;
+
+    /// The agent run record, `None` when there is none.
+    fn agent_run<'a>(&'a mut self, run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>>;
+
+    /// The stored message, `None` when there is none.
+    fn message<'a>(&'a mut self, message_id: &'a str) -> QueryFuture<'a, Option<MessageRecord>>;
+
+    /// `get_project_context(Path(path).expanduser())`: the project context found from `path`,
+    /// `None` when there is none.
+    fn project_context<'a>(
+        &'a mut self,
+        path: &'a str,
+    ) -> QueryFuture<'a, Option<Map<String, Json>>>;
 }
 
 /// Agent definition reads scoped like [`SessionQueries`].
 pub trait AgentDefinitions {
-    /// The definition the session runs, `None` when the session or its definition is unknown.
+    /// The enabled definition the session runs (`session_agent_definition`): `None` when the
+    /// session, its role, its project or its definition is unknown, or the body is invalid.
     fn session_definition<'a>(
         &'a mut self,
         session_id: &'a str,
     ) -> QueryFuture<'a, Option<DefinitionRecord>>;
+
+    /// The row `name` resolves to in `project_id`, a project row shadowing the global one
+    /// (`AgentDefinitionManager.get_by_name`). Disabled rows are returned with `enabled` false;
+    /// `None` when no row exists.
+    fn named_definition<'a>(
+        &'a mut self,
+        name: &'a str,
+        project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<Result<DefinitionRecord, InvalidDefinition>>>;
 }

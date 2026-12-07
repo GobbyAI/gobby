@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gobby_workflows::condition::helpers::sessions::{
-    LaunchError, Reads, session_declares_capability, spawn_authority_session,
+    LaunchError, NamedDefinition, Reads, session_declares_capability, spawn_authority_session,
 };
 use gobby_workflows::condition::helpers::{self, INVENTORY};
 use gobby_workflows::condition::regex_specs::{
@@ -14,7 +14,8 @@ use gobby_workflows::condition::regex_specs::{
     admit_definition_regexes, fullmatches_any,
 };
 use gobby_workflows::condition::rule_queries::{
-    AgentDefinitions, DefinitionRecord, QueryFuture, SessionQueries, SessionRecord,
+    AgentDefinitions, AgentRunRecord, DefinitionRecord, MessageRecord, QueryFuture, SessionQueries,
+    SessionRecord,
 };
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, ParseCause, Parser};
@@ -195,6 +196,7 @@ impl SessionQueries for Scripted<'_> {
                 parent_id: field(&record, "parent_id"),
                 source: field(&record, "source"),
                 agent_run_id: field(&record, "agent_run_id"),
+                agent_depth: record["agent_depth"].as_i64().unwrap_or(0),
             })
         })
     }
@@ -212,6 +214,38 @@ impl SessionQueries for Scripted<'_> {
             |answer| answer.as_u64().expect("scripted count"),
         )
     }
+
+    fn role<'a>(&'a mut self, _session_id: &'a str) -> QueryFuture<'a, Option<Value>> {
+        unscripted()
+    }
+
+    fn live_terminal<'a>(&'a mut self, _session_id: &'a str) -> QueryFuture<'a, Option<String>> {
+        unscripted()
+    }
+
+    fn composer<'a>(&'a mut self, _terminal_id: &'a str) -> QueryFuture<'a, String> {
+        unscripted()
+    }
+
+    fn agent_run<'a>(&'a mut self, _run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
+        unscripted()
+    }
+
+    fn message<'a>(&'a mut self, _message_id: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
+        unscripted()
+    }
+
+    fn project_context<'a>(
+        &'a mut self,
+        _path: &'a str,
+    ) -> QueryFuture<'a, Option<serde_json::Map<String, Value>>> {
+        unscripted()
+    }
+}
+
+/// A read these cases never script: it fails as a seam fault.
+fn unscripted<T: Send + 'static>() -> QueryFuture<'static, T> {
+    Box::pin(ready(Err(HelperError::Seam)))
 }
 
 impl AgentDefinitions for Scripted<'_> {
@@ -236,8 +270,17 @@ impl AgentDefinitions for Scripted<'_> {
                 enabled: record["enabled"].as_bool().unwrap_or(false),
                 capabilities: strings("capabilities"),
                 direct_integration_commit_paths: strings("direct_integration_commit_paths"),
+                ..DefinitionRecord::default()
             })
         })
+    }
+
+    fn named_definition<'a>(
+        &'a mut self,
+        _name: &'a str,
+        _project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, NamedDefinition> {
+        unscripted()
     }
 }
 

@@ -23,8 +23,11 @@ type Seam<'a> = &'a mut dyn FnMut(&str, Value) -> Outcome;
 
 // Green binds to the production helper and typed query adapters. The stub never
 // returns a fixture reply as a result and never dispatches a real query.
-fn run(_helper: &str, _input: Value, _seam: Seam<'_>) -> Outcome {
-    Err(Failure::Unavailable)
+#[path = "rule_1h_support/helpers_5a_v2.rs"]
+mod native;
+
+fn run(helper: &str, input: Value, seam: Seam<'_>) -> Outcome {
+    native::run(helper, input, seam)
 }
 
 fn check(helper: &str, input: Value, reads: impl IntoIterator<Item = Read>, expected: Outcome) {
