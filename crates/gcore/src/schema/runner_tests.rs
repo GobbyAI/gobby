@@ -446,6 +446,42 @@ pub(super) fn scratch_database() -> anyhow::Result<Option<(ScratchDatabase, Clie
     ScratchDatabase::create(&database_url).map(Some)
 }
 
+#[test]
+fn scratch_drop_reaps_the_principal_roles_its_database_marked() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((mut database, client)) = scratch_database()? else {
+        return Ok(());
+    };
+    // The auth schema marks each role it issues with `<database>:<schema>`; plant one so.
+    let role = format!("gobby_agent_{}_1", Uuid::new_v4().simple());
+    database.admin.batch_execute(&format!(
+        "CREATE ROLE {role} NOLOGIN; COMMENT ON ROLE {role} IS '{}:gobby_agent_auth'",
+        database.name
+    ))?;
+    let mut probe_config = database.config.clone();
+    probe_config.dbname("postgres");
+    drop(client);
+    drop(database);
+
+    let mut probe = probe_config.connect(NoTls)?;
+    let survived: bool = probe
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+            &[&role],
+        )?
+        .get(0);
+    if survived {
+        probe.batch_execute(&format!("DROP ROLE IF EXISTS {role}"))?;
+    }
+    assert!(
+        !survived,
+        "a principal role the scratch database marked outlived it"
+    );
+    Ok(())
+}
+
 fn install_baseline(client: &mut Client) -> anyhow::Result<()> {
     SchemaRunner::new(client, "public")?.apply()?;
     Ok(())
