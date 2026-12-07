@@ -804,7 +804,9 @@ async fn native_group_requires_matching_slots_and_ready() {
     let mut lease_row = native_group("lease-timer", "lease-timer-step", 10 * SECOND);
     lease_row.origin = GroupOrigin::LeaseNative;
     lease_row.slots = vec![RecoverySlot::CronScheduler];
-    let registry = Arc::new(Registry::new(vec![(entry.spec.unwrap())(), lease_row]));
+    let registry = Arc::new(
+        Registry::new(vec![(entry.spec.unwrap())(), lease_row]).with_ready(entry.group, ready),
+    );
     let probe = GenerationProbe::new(&registry, 6 * SECOND);
     let lease = ProbeNative::new("lease-timer-step", Duration::ZERO);
     registry
@@ -843,7 +845,7 @@ async fn native_group_requires_matching_slots_and_ready() {
     sleep(SECOND).await;
     let replacement_pending = last_result(&registry, entry.group);
     let lease_after_replace = lease.run_count();
-    sleep(10 * SECOND).await;
+    sleep(8 * SECOND).await;
     let replacement = (
         registry.generation(),
         last_result(&registry, entry.group).map(|result| result.ok),

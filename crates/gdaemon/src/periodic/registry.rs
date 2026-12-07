@@ -277,6 +277,8 @@ struct RegistryState {
     generation: Option<u64>,
     /// Groups whose interval and failure retry resolve from each attempt's captured epoch.
     cadences: BTreeMap<String, CapturedCadence>,
+    #[cfg(test)]
+    readiness: BTreeMap<String, fn(u64) -> bool>,
 }
 
 /// Resolves a group's interval and its declared failure retry from a captured epoch.
@@ -303,6 +305,8 @@ impl Registry {
                 statuses,
                 generation: None,
                 cadences: BTreeMap::new(),
+                #[cfg(test)]
+                readiness: BTreeMap::new(),
             }),
             capture: None,
         }
@@ -322,6 +326,12 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn with_captured_cadence(self, group: &str, resolve: CapturedCadence) -> Self {
         self.set_captured_cadence(group, resolve);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ready(self, group: &str, predicate: fn(u64) -> bool) -> Self {
+        self.state().readiness.insert(group.to_owned(), predicate);
         self
     }
 
