@@ -20,6 +20,7 @@ dormant_modules!(
     env,
     execution,
     interpreter_segments,
+    interpreters,
     metadata,
     navigation,
     operands,
@@ -31,6 +32,8 @@ dormant_modules!(
     sed,
     segments,
 );
+#[cfg(feature = "test-support")]
+pub mod interpreter_probes;
 pub(crate) mod pyre;
 pub mod python_source;
 // Segment and rule-normalization callers arrive in the next port pair.

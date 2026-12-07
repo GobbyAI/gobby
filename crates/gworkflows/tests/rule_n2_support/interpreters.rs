@@ -1,8 +1,26 @@
+use gobby_workflows::normalize::interpreter_probes as probes;
 use serde_json::{Value, json};
 
 use super::rule_n2_support::{Handler, require_handler};
 
-pub(super) const HANDLERS: &[(&str, Handler)] = &[];
+pub(super) const HANDLERS: &[(&str, Handler)] = &[
+    (
+        "gobby.hooks._normalization_interpreter_segments._classify_stdin_python",
+        |call| probes::classify_stdin(call).expect("recorded stdin call"),
+    ),
+    ("python_pipeline_evidence", |input| {
+        probes::python_pipeline_evidence(input).expect("python argv row")
+    }),
+    ("python_syntax_policy", |input| {
+        probes::python_pipeline_evidence(input).expect("python argv row")
+    }),
+    ("inline_node", |input| {
+        probes::inline_program(input).expect("inline program row")
+    }),
+    ("inline_shell_dispatch", |input| {
+        probes::inline_shell_dispatch(input).expect("shell argv row")
+    }),
+];
 
 #[test]
 fn stdin_python_replays_exact_oracle_rows() {
