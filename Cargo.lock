@@ -2770,7 +2770,10 @@ name = "gobby-obs"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "chrono",
  "gobby-core",
+ "serde_json",
+ "tokio-postgres",
 ]
 
 [[package]]

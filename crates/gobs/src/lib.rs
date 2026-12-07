@@ -4,6 +4,9 @@ use axum::Router;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
 
+pub mod maintenance;
+pub mod resources;
+
 pub struct ObsFamily;
 
 pub static OBS: ObsFamily = ObsFamily;

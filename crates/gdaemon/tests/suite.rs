@@ -240,6 +240,9 @@ mod nodes;
 #[path = "obs_family.rs"]
 mod obs_family;
 
+#[path = "obs_periodic.rs"]
+mod obs_periodic;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 
