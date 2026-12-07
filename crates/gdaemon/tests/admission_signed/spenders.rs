@@ -34,6 +34,7 @@ use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavai
 use gobby_daemon::front_door::admission::attach;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::front_door::pre_proof::PRE_PROOF_DEADLINE;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
@@ -60,6 +61,9 @@ const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
 /// What the spender family saw: the caller's class, the proved operation and the body it read.
 type Served = Arc<Mutex<Vec<(String, Option<&'static str>, Bytes)>>>;
 
+/// The credential each request the spender family served carried in its extensions.
+type Credentials = Arc<Mutex<Vec<Option<VerifiedCredential>>>>;
+
 /// The signed admission boundary's body bound, R6's `MAX_MANAGED_BODY`.
 const BODY_BOUND: usize = 1024 * 1024;
 
@@ -69,6 +73,7 @@ const BODY_BOUND: usize = 1024 * 1024;
 /// is forwarded.
 struct Spender {
     served: Served,
+    credentials: Credentials,
     claimed: bool,
 }
 
@@ -83,12 +88,16 @@ impl RouteFamily<FrontDoorState> for Spender {
 
     fn router(&self) -> Router<FrontDoorState> {
         let served = Arc::clone(&self.served);
+        let credentials = Arc::clone(&self.credentials);
         Router::new().route(
             PROTECTED_RUNS,
             get(move |request: Request<Body>| {
                 let served = Arc::clone(&served);
+                let credentials = Arc::clone(&credentials);
                 async move {
                     let (parts, body) = request.into_parts();
+                    let credential = parts.extensions.get::<VerifiedCredential>().cloned();
+                    credentials.lock().unwrap().push(credential);
                     let class = match admission::of(&parts) {
                         admission::Admission::Admitted(caller) => format!("{:?}", caller.class()),
                         other => format!("{other:?}"),
@@ -143,6 +152,7 @@ struct Routed {
     door: FrontDoor,
     state: FrontDoorState,
     served: Served,
+    credentials: Credentials,
 }
 
 async fn routed_door(
@@ -164,8 +174,10 @@ async fn routed_door(
         .with_credential_home(home.path().to_path_buf())
         .with_agent_authority(Arc::new(Live));
     let served = Served::default();
+    let credentials = Credentials::default();
     let spender: &'static Spender = Box::leak(Box::new(Spender {
         served: Arc::clone(&served),
+        credentials: Arc::clone(&credentials),
         claimed,
     }));
     let families: [&'static dyn RouteFamily<FrontDoorState>; 2] = [&RUNTIME_SIGNED, spender];
@@ -178,6 +190,7 @@ async fn routed_door(
         door: FrontDoor::new(state.clone(), table),
         state,
         served,
+        credentials,
     }
 }
 
@@ -397,6 +410,39 @@ async fn signed_protected_runs_attaches_agent_and_operation_after_proof() {
         rejected()
     );
     assert_eq!(served.lock().unwrap().len(), 1);
+}
+
+/// The signed proof reads no `Authorization` header, so it attaches no credential: a bearer the
+/// request also carries was never verified and must not reach a family as a verified Bearer,
+/// which an outbound forward would send on. A bearer-admitted agent keeps its verified Bearer
+/// (`admission_grant::runtime_grant_caller_forwards_by_bearer`).
+#[tokio::test]
+async fn signed_protected_runs_attaches_no_unproven_bearer() {
+    let home = home();
+    let (target, _seen) = recording_backend().await;
+    let routed = routed_door(&home, target, RouteBackend::Native, true).await;
+    let capability = Capability::new();
+    let nonce = capability.nonce(&routed.door).await;
+    let mac = capability.mac("protected-runs", &Method::GET, PROTECTED_RUNS, &nonce);
+    let mut request = capability.protected_runs(&nonce, &mac);
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_static("Bearer unproven-signed-bearer"),
+    );
+    assert_eq!(
+        answer(&routed.door, request).await,
+        (200, Value::String("spent".into()))
+    );
+    assert_eq!(
+        *routed.served.lock().unwrap(),
+        vec![("Agent".to_owned(), Some("protected-runs"), Bytes::new())],
+        "the signed proof admits the agent caller"
+    );
+    assert_eq!(
+        *routed.credentials.lock().unwrap(),
+        vec![None],
+        "the signed proof attaches no credential from the unread Authorization header"
+    );
 }
 
 #[tokio::test]
