@@ -6790,6 +6790,8 @@ The exception covers the deletions and the rewrites they required, with no other
 ### R-RETIRE
 
 <!-- gport:kept found:R-RETIRE -->
+- Windows daemon startup stops at R-RETIRE landing until S18 (#26175) boots the Python worker under `gdaemon`. Windows remains a 1.0 target under ruling 31.
+- The real-provider composer matrix in `tests/e2e/test_composer_live_proof.py` using the converted `gdaemon` launcher is owed at final validation (coordinator c0498caa).
 <!-- gport:end found:R-RETIRE -->
 
 ### PROJ-1

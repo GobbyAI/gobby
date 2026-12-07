@@ -48,6 +48,7 @@ from gobby.runner_pid_file import (
 )
 from gobby.runner_pid_record import decode_record, encode_record, next_generation
 from gobby.utils import spawn
+from gobby.worker.channel import WorkerBoot
 from tests.runner_helpers import create_base_patches
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("fast_stop_hook_grace_window")]
@@ -522,17 +523,21 @@ def test_main_preserves_native_pid_claim(tmp_path: Path) -> None:
     claim = claim_pid_file(pid_file)
     assert claim is not None
     original = pid_file.read_bytes()
-    observed: list[tuple[Path | None, bool]] = []
+    worker_boot = WorkerBoot(channel_fd=3, fencing_epoch=1, credential="test-worker")
+    observed: list[tuple[Path | None, bool, WorkerBoot | None]] = []
 
     async def record_start(
-        config_path: Path | None = None, verbose: bool = False, worker: object | None = None
+        config_path: Path | None = None, verbose: bool = False, worker: WorkerBoot | None = None
     ) -> None:
-        observed.append((config_path, verbose))
+        observed.append((config_path, verbose, worker))
 
     try:
-        with patch("gobby.runner.run_gobby", new=record_start):
+        with (
+            patch("gobby.worker.channel.take_worker_boot", return_value=worker_boot),
+            patch("gobby.runner.run_gobby", new=record_start),
+        ):
             main()
-        assert observed == [(None, False)]
+        assert observed == [(None, False, worker_boot)]
         assert pid_file.read_bytes() == original
         assert probe_daemon_lock(pid_file).state is ProbeState.DAEMON
         assert claim_pid_file(pid_file) is None

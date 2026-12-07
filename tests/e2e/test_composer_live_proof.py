@@ -43,6 +43,7 @@ from tests.e2e.conftest import (
     DaemonInstance,
     copy_daemon_api_key,
     link_spawning_operator_srt,
+    native_daemon_command,
     prepare_daemon_env,
     terminate_process_tree,
     wait_for_daemon_health,
@@ -190,7 +191,7 @@ async def composer_fixture(
     readback: list[dict[str, object]] = []
     log = home / "logs" / "composer-daemon.log"
     errors = home / "logs" / "composer-daemon-error.log"
-    command = [sys.executable, "-m", "tests.e2e.composer_proof_runner"]
+    command = native_daemon_command(env, [sys.executable, "-m", "tests.e2e.composer_proof_runner"])
     process: subprocess.Popen[bytes] | None = None
     proof: LiveProof | None = None
     clean = False

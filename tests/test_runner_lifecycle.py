@@ -41,12 +41,14 @@ from gobby.storage.hub.protocol import HubDatabase
 from gobby.terminals import composer_ledger
 from gobby.terminals.composer_ledger import ComposerLedger
 from gobby.utils.machine_id import require_machine_id
+from gobby.worker.channel import WorkerBoot
 from gobby.workflows.pipeline_heartbeat import PipelineHeartbeat
 from tests._timing import wait_for_async_condition
 from tests.config_runtime_helpers import static_runtime_capture
 from tests.runner_helpers import create_base_patches, serve_until_should_exit
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("fast_stop_hook_grace_window")]
+_WORKER_BOOT = WorkerBoot(channel_fd=3, fencing_epoch=1, credential="test-worker")
 
 
 @pytest.fixture(autouse=True)
@@ -62,6 +64,7 @@ def _isolate_supervisor_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # Tests of main() consume the environment; run_gobby() consumes captured state.
     monkeypatch.delenv("GOBBY_SUPERVISOR_FD", raising=False)
     monkeypatch.setattr("gobby.runner_backend._supervisor_fd", None)
+    monkeypatch.setattr("gobby.worker.channel.take_worker_boot", lambda: _WORKER_BOOT)
 
 
 def _runner_with_static_runtime() -> GobbyRunner:
@@ -3394,7 +3397,7 @@ class TestMainFunction:
 
                 assert exc_info.value.code == 1
 
-    def test_main_exits_cleanly_when_daemon_already_running(
+    def test_contained_run_exits_cleanly_when_daemon_already_running(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A contained backend returns cleanly when the native owner holds the PID lock."""
@@ -3404,7 +3407,7 @@ class TestMainFunction:
             patch("gobby.runner_pid_file.probe_daemon_lock", return_value="daemon") as probe,
             patch("gobby.config.bootstrap.load_bootstrap") as load_bootstrap,
         ):
-            main()
+            asyncio.run(run_gobby())
 
         assert "Contained runner blocked by daemon; exiting cleanly" in caplog.text
         claim.assert_called_once()
@@ -5000,7 +5003,9 @@ class TestMainFunctionExtended:
             mock_asyncio_run.assert_called_once()
         assert mock_asyncio_run.call_count == 1
 
-    def test_main_exits_when_daemon_running(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_contained_run_exits_when_daemon_running(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """PID ownership, rather than a public health probe, blocks duplicate backends."""
         caplog.set_level(logging.INFO, logger="gobby.runner")
         with (
@@ -5008,7 +5013,7 @@ class TestMainFunctionExtended:
             patch("gobby.runner_pid_file.probe_daemon_lock", return_value="daemon") as probe,
             patch("gobby.config.bootstrap.load_bootstrap") as load_bootstrap,
         ):
-            main()
+            asyncio.run(run_gobby())
         assert "Contained runner blocked by daemon; exiting cleanly" in caplog.text
         claim.assert_called_once()
         probe.assert_called_once_with(claim.call_args.args[0])
@@ -6119,7 +6124,7 @@ def test_main_override_env_lets_a_worktree_package_start(
     ):
         main()
 
-    start_backend.assert_awaited_once_with(config_path=None, verbose=False, worker=None)
+    start_backend.assert_awaited_once_with(config_path=None, verbose=False, worker=_WORKER_BOOT)
     assert capsys.readouterr().err == ""
     load_bootstrap.assert_not_called()
 

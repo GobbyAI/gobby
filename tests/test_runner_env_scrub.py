@@ -16,14 +16,17 @@ from gobby.runner_backend import FRONT_DOOR_SECRET_FD_ENV, front_door_secret, su
 from gobby.runner_init import StartRefusal
 from gobby.runner_pid_file import SERVICE_LAUNCH_ENV, SERVICE_NONCE_ENV
 from gobby.utils import spawn
+from gobby.worker.channel import WorkerBoot
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
-def _isolate_supervisor_fd(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_worker_boot(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("gobby.runner_backend._supervisor_fd", None)
     monkeypatch.delenv("GOBBY_SUPERVISOR_FD", raising=False)
+    worker = WorkerBoot(channel_fd=3, fencing_epoch=1, credential="test-worker")
+    monkeypatch.setattr("gobby.worker.channel.take_worker_boot", lambda: worker)
 
 
 @pytest.mark.parametrize(
