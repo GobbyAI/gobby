@@ -311,13 +311,25 @@ fn framed(body: &Value) -> Vec<u8> {
 fn watchdog_rejects_unknown_version_without_launch() {
     let home = tempfile::tempdir().expect("isolated home");
     let scratch = tempfile::tempdir().expect("provider scratch");
-    let (mut owner, endpoint) = UnixStream::pair().expect("watchdog channel");
-    let child = spawn_inheriting(
-        watchdog_command(home.path(), &endpoint.as_raw_fd().to_string()),
-        &[endpoint.as_raw_fd()],
-    );
-    drop(endpoint);
-    // A request the current wire accepts in every field, at a version no watchdog speaks.
+    let marker = scratch.path().join("provider-ran");
+    // Sends `body` to a fresh watchdog: its reply bytes and its output.
+    let exchange = |body: &Value| {
+        let (mut owner, endpoint) = UnixStream::pair().expect("watchdog channel");
+        let child = spawn_inheriting(
+            watchdog_command(home.path(), &endpoint.as_raw_fd().to_string()),
+            &[endpoint.as_raw_fd()],
+        );
+        drop(endpoint);
+        owner
+            .write_all(&framed(body))
+            .expect("send the launch request");
+        owner
+            .set_read_timeout(Some(HANG_GUARD))
+            .expect("bound the reply read");
+        let mut reply = Vec::new();
+        let _ = owner.read_to_end(&mut reply);
+        (reply, child.finish())
+    };
     let mut body: Value = serde_json::from_slice(
         &frame(
             std::process::id(),
@@ -326,16 +338,19 @@ fn watchdog_rejects_unknown_version_without_launch() {
         )[8..],
     )
     .expect("decode the launch request");
+
+    // Control: the request as the current wire writes it launches its provider.
+    let (_, control) = exchange(&body);
+    assert!(
+        marker.exists(),
+        "control: the current wire's request must launch its provider (status {:?})",
+        control.status
+    );
+    std::fs::remove_file(&marker).expect("clear the control's marker");
+
+    // The identical request at a version no watchdog speaks.
     body["v"] = json!(2);
-    owner
-        .write_all(&framed(&body))
-        .expect("send the launch request");
-    owner
-        .set_read_timeout(Some(HANG_GUARD))
-        .expect("bound the reply read");
-    let mut reply = Vec::new();
-    let _ = owner.read_to_end(&mut reply);
-    let output = child.finish();
+    let (reply, output) = exchange(&body);
     assert_refused(&output, "an unknown protocol version");
     assert!(
         reply.is_empty(),

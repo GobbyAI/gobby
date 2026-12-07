@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -45,10 +45,55 @@ fn echo(reports: &Reports, code: &str) -> ChildSpec<'static> {
 }
 
 /// `--tree <dir> 0`: a leader and a grandchild, both reported, writing nothing.
-fn quiet_tree(reports: &Reports) -> ChildSpec<'static> {
-    provider(reports.path(), ["--tree".into(), reports.arg(), "0".into()])
-        .stdout(StdioSpec::Null)
-        .stderr(StdioSpec::Null)
+fn quiet_tree(dir: &Path) -> ChildSpec<'static> {
+    provider(
+        dir,
+        ["--tree".into(), dir.as_os_str().to_owned(), "0".into()],
+    )
+    .stdout(StdioSpec::Null)
+    .stderr(StdioSpec::Null)
+}
+
+/// This process's children, without reaping any: `None` when it has none left, live or
+/// unreaped, else what remains.
+fn children_left() -> Option<String> {
+    // SAFETY: `siginfo_t` is plain data, valid when zeroed; `waitid` only writes into it, and
+    // `WNOWAIT` leaves any exited child waitable for its own reaper.
+    let (found, info) = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let found = libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        (found, info)
+    };
+    if found == -1 {
+        let error = std::io::Error::last_os_error();
+        return (error.raw_os_error() != Some(libc::ECHILD)).then(|| format!("waitid: {error}"));
+    }
+    // `si_pid` is zero when only live children remain.
+    // SAFETY: `waitid` filled `info` for a child-state query.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let pid = unsafe { info.si_pid() };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let pid = info.si_pid;
+    match pid {
+        0 => Some("a live child".into()),
+        pid => Some(format!("an unreaped child {pid}")),
+    }
+}
+
+/// Waits `GONE_LIMIT` for this process to have no children, then reports in `dir/children`.
+fn report_children(dir: &Path) {
+    let mut left = children_left();
+    within(GONE_LIMIT, || {
+        left = children_left();
+        left.is_none()
+    });
+    std::fs::write(dir.join("children"), left.as_deref().unwrap_or("none"))
+        .expect("report the owner's children");
 }
 
 /// The watchdog that started `leader`, read before anything is stopped.
@@ -95,6 +140,16 @@ impl Owner {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+
+    /// Waits up to `READY_LIMIT` for the owner to exit by itself: whether it succeeded.
+    fn succeeded(&mut self) -> bool {
+        let mut status = None;
+        within(READY_LIMIT, || {
+            status = self.0.try_wait().ok().flatten();
+            status.is_some()
+        });
+        status.is_some_and(|status| status.success())
+    }
 }
 
 impl Drop for Owner {
@@ -105,17 +160,38 @@ impl Drop for Owner {
 
 /// Not a test: the owner `Owner` starts. It does nothing unless its environment names a mode.
 #[tokio::test]
-#[ignore = "re-entered as a child owner by the owner-loss and inherit tests"]
+#[ignore = "re-entered as a child owner by the owner-loss, inherit and reap tests"]
 async fn owner_process() {
     let (Ok(mode), Some(dir)) = (std::env::var(OWNER_MODE), std::env::var_os(OWNER_DIR)) else {
         return;
     };
     let dir = PathBuf::from(dir);
+    // The two reap modes start nothing but the launch, so any child left is its watchdog.
+    if mode == "cancel" {
+        let launch = OwnedChild::spawn(quiet_tree(&dir), reap_tree());
+        assert!(
+            tokio::time::timeout(Duration::ZERO, launch).await.is_err(),
+            "the launch finished within a single poll"
+        );
+        tokio::time::sleep(OWNER_POLL + GONE_LIMIT).await;
+        report_children(&dir);
+        return;
+    }
+    if mode == "missing" {
+        let missing = OwnedChild::spawn(
+            ChildSpec::new(dir.join("missing-program"), &dir),
+            reap_tree(),
+        )
+        .await;
+        assert!(missing.is_err(), "a missing provider launched");
+        report_children(&dir);
+        return;
+    }
     if mode == "inherit" {
         let spec = provider(&dir, ["--stdio-echo".into(), "0".into()])
             .stdin(StdioSpec::Inherit)
             .stdout(StdioSpec::Inherit)
-            .stderr(StdioSpec::Null);
+            .stderr(StdioSpec::Inherit);
         let mut child = OwnedChild::spawn(spec, reap_tree())
             .await
             .unwrap_or_else(|error| panic!("inherit launch failed: {error}"));
@@ -227,11 +303,11 @@ async fn owned_stdio_and_wait_preserve_bytes_and_status() {
     assert_eq!(err, b"err:xyz", "a file stdin reaches the provider");
     assert_eq!(status.code(), Some(0), "the provider's exit code");
 
-    // Inherited stdin and stdout are the owner's own streams.
+    // Inherited stdin, stdout and stderr are the owner's own streams.
     let mut helper = owner_command("inherit", &reports)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("inherit owner starts");
     helper
@@ -246,6 +322,10 @@ async fn owned_stdio_and_wait_preserve_bytes_and_status() {
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("out:inh"),
         "an inherited stdin and stdout must be the owner's own streams"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("err:inh"),
+        "an inherited stderr must be the owner's own stream"
     );
     assert!(output.status.success(), "the inherit owner failed");
 
@@ -283,7 +363,7 @@ fn owned_drop_and_failed_launch_reap() {
     };
     let first = runtime();
     let child = first.block_on(async {
-        let child = OwnedChild::spawn(quiet_tree(&reports), reap_tree())
+        let child = OwnedChild::spawn(quiet_tree(reports.path()), reap_tree())
             .await
             .unwrap_or_else(|error| panic!("tree launch failed: {error}"));
         reports.ready().await;
@@ -313,28 +393,40 @@ fn owned_drop_and_failed_launch_reap() {
         "a missing provider must be ExecutableNotFound, got {:?}",
         missing.err()
     );
+    // In an owner with no other child, the failed launch's watchdog is reaped.
+    let failed = Reports::new();
+    let mut owner = Owner::start("missing", &failed);
+    assert!(owner.succeeded(), "the failed-launch owner failed");
+    assert_eq!(
+        failed.read("children").as_deref(),
+        Some("none"),
+        "a failed launch left its watchdog unreaped"
+    );
 }
 
 /// Red: the prior launch finishes its exchange after the launch is dropped, so the provider
 /// still starts.
 #[tokio::test]
 async fn cancel_during_spawn_and_handshake_reaps() {
-    // Before the reply: one poll starts the launch, then it is dropped.
+    // Before the reply, in an owner with no other child: one poll starts the launch, then it is
+    // dropped. No provider starts and the already-started watchdog is reaped.
     let early = Reports::new();
-    let launch = OwnedChild::spawn(quiet_tree(&early), reap_tree());
-    assert!(
-        tokio::time::timeout(Duration::ZERO, launch).await.is_err(),
-        "the launch finished within a single poll"
-    );
-    tokio::time::sleep(OWNER_POLL + GONE_LIMIT).await;
+    let mut owner = Owner::start("cancel", &early);
+    let finished = owner.succeeded();
     assert!(
         !early.path().join("leader.pid").exists(),
         "a provider started after its launch was dropped"
     );
+    assert!(finished, "the cancelling owner failed");
+    assert_eq!(
+        early.read("children").as_deref(),
+        Some("none"),
+        "a launch dropped before its reply left its watchdog unreaped"
+    );
 
     // After acquisition: dropping the handle reaps the tree and the watchdog.
     let late = Reports::new();
-    let child = OwnedChild::spawn(quiet_tree(&late), reap_tree())
+    let child = OwnedChild::spawn(quiet_tree(late.path()), reap_tree())
         .await
         .unwrap_or_else(|error| panic!("tree launch failed: {error}"));
     late.ready().await;
