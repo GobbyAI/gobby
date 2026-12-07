@@ -886,6 +886,11 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
         ("call_tool", json!({"arguments": [1]}), "arguments"),
         (
             "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": [1]}),
+            "args",
+        ),
+        (
+            "call_tool",
             json!({"server_name": "a", "tool_name": "b", "preflight_enabled": null}),
             "preflight_enabled",
         ),
@@ -947,19 +952,17 @@ fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
     // route. Python stdio_proxy.py:553-568 and gmcp send the ordinary tool's
     // arguments as the JSON body. The stub decodes that body as a JSON Value.
     // The daemon owns pre-dispatch validation; this stub is transport only.
-    for (field, raw) in [
-        ("arguments", json!("{")),
-        ("arguments", json!("[1]")),
-        ("args", json!([1])),
-    ] {
+    for (field, raw) in [("arguments", json!("{")), ("arguments", json!("[1]"))] {
         // start_daemon prepends launch health; call_tool also fetches its budgets.
         let mut responses = vec![Response::json(
             200,
             json!({"success": true, "tool_timeouts": {}}),
         )];
-        responses.extend((0..8).map(|_| {
-            Response::json(200, json!({"success": false, "error": "fixture refusal"}))
-        }));
+        responses.extend(
+            (0..8).map(|_| {
+                Response::json(200, json!({"success": false, "error": "fixture refusal"}))
+            }),
+        );
         let daemon = start_daemon(responses)?;
         let home = tempfile::tempdir()?;
         let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
@@ -968,10 +971,11 @@ fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
         let mut arguments = json!({"server_name": "fixture-server", "tool_name": "fixture_tool"});
         arguments[field] = raw.clone();
         let result = gmcp.call_tool("call_tool", arguments)?;
-        assert_eq!(result["isError"], false);
+        assert_eq!(result["isError"], false, "{field} {raw}");
         assert_eq!(
             result["structuredContent"],
             json!({"success": false, "error": "fixture refusal"}),
+            "{field} {raw}",
         );
         let calls: Vec<_> = daemon
             .requests()
