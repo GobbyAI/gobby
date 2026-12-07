@@ -22,6 +22,317 @@ mod pair6_hand;
 
 use normalize_support::fixture::{self, Call, Route};
 
+use crate::normalize::{commands::uv, git};
+use crate::seams::memory::{ScriptedCheckout, ScriptedRead};
+use crate::seams::{
+    CheckoutFacts, CheckoutReads, LocalCheckout, NodeGitResult, NodeReply, NodeRequest, PathFact,
+    PathKind,
+};
+use gobby_core::git_child::{GitExit, GitOutput};
+use gobby_core::hook_ledger::EpochScope;
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use uuid::Uuid;
+
+fn uv_targets(directory: &str, origin: EpochScope) -> Option<Vec<String>> {
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::new([]);
+    let targets = {
+        let reads = CheckoutReads::new(origin, directory, &local, &mut backend);
+        uv::uv_lockfile_targets(&["uv".into(), "lock".into()], Some(directory), &reads)
+    };
+    assert!(backend.is_complete(), "UV proof must not query the node");
+    targets
+}
+
+fn uv_project(root: &Path) -> std::io::Result<std::path::PathBuf> {
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    fs::write(
+        project.join("pyproject.toml"),
+        "[project]\nname = 'sample'\n",
+    )?;
+    Ok(project)
+}
+
+fn expected_lock(directory: &str) -> Option<Vec<String>> {
+    Some(vec![format!("{directory}/uv.lock")])
+}
+
+#[test]
+fn git_and_uv_vectors_replay_equal() {
+    let corpus = fixture::load();
+    normalize_pair6::verify_pair6_inventory(&corpus);
+    let rows: Vec<_> = corpus
+        .vectors
+        .iter()
+        .filter(|vector| {
+            normalize_pair6::pair6_route(vector) == Some(normalize_pair6::Pair6Route::Pair8)
+        })
+        .collect();
+    assert_eq!(rows.len(), 15);
+    let mut differences = Vec::new();
+    for row in rows {
+        match normalize_pair6::replay_pair6(row, &pair6::dispatch) {
+            Ok(true) => {}
+            Ok(false) => differences.push(format!("{}: result differs from Python", row.id)),
+            Err(error) => differences.push(format!("{}: {error}", row.id)),
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+const PAIR8_MACHINE: Uuid = Uuid::from_u128(23);
+const PAIR8_CWD: &str = "/project";
+
+fn pair8_file_reply(path: &str, kind: PathKind) -> ScriptedRead {
+    let inside = kind != PathKind::Outside;
+    ScriptedRead {
+        machine_id: PAIR8_MACHINE,
+        request: NodeRequest::Files {
+            cwd: PAIR8_CWD.into(),
+            paths: vec![path.into()],
+            read_limit: None,
+        },
+        reply: Ok(NodeReply::Files(CheckoutFacts {
+            root: PAIR8_CWD.into(),
+            project_id: "sample".into(),
+            home: "/home/sample".into(),
+            temp_dir: "/tmp".into(),
+            files: vec![PathFact {
+                path: path.into(),
+                resolved: format!("{}/{path}", if inside { PAIR8_CWD } else { "/other" }),
+                kind,
+                checkout_root: inside.then(|| PAIR8_CWD.into()),
+                git_common_dir: None,
+                project_root: inside.then(|| PAIR8_CWD.into()),
+                project_id: inside.then(|| "sample".into()),
+                data: None,
+                truncated: false,
+            }],
+        })),
+    }
+}
+
+#[test]
+fn site_row_5_checkout_operand_degrades_to_unknown() {
+    let local = LocalCheckout::default();
+    let outcomes = [PathKind::Outside, PathKind::File].map(|kind| {
+        let mut backend = ScriptedCheckout::new([pair8_file_reply("sample.txt", kind)]);
+        let result = {
+            let mut reads = CheckoutReads::new(
+                EpochScope::Remote(PAIR8_MACHINE),
+                PAIR8_CWD,
+                &local,
+                &mut backend,
+            );
+            git::positional_checkout_is_path(&["sample.txt".into()], PAIR8_CWD, None, &mut reads)
+        };
+        (result.ok(), backend.is_complete())
+    });
+    assert_eq!(outcomes, [(Some(None), true), (Some(Some(true)), true)]);
+}
+
+fn git_args(parts: &[&str]) -> Vec<OsString> {
+    parts.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn git_probes_pass_python_hardening() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let rev = git_args(&[
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        "sample.txt^{commit}",
+    ]);
+    let index = git_args(&[
+        "-c",
+        "core.fsmonitor=false",
+        "--literal-pathspecs",
+        "ls-files",
+        "--cached",
+        "-z",
+        "--",
+        "sample.txt",
+    ]);
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::clone(&observed);
+    let local = LocalCheckout::with_git_runner(move |cwd, args, stdin, timeout| {
+        let mut calls = calls.lock().expect("fixture mutex");
+        calls.push((
+            cwd.to_path_buf(),
+            args.to_vec(),
+            stdin.map(<[u8]>::to_vec),
+            timeout,
+        ));
+        Ok(GitOutput {
+            status: GitExit::Code(if calls.len() == 1 { 1 } else { 0 }),
+            stdout: if calls.len() == 1 {
+                vec![]
+            } else {
+                b"sample.txt\0".to_vec()
+            },
+            stderr: vec![],
+        })
+    });
+    let mut backend = ScriptedCheckout::new([]);
+    let cwd = root.path().to_string_lossy();
+    let result = {
+        let mut reads = CheckoutReads::new(EpochScope::Local, &cwd, &local, &mut backend);
+        git::positional_checkout_is_path(
+            &["sample.txt".into()],
+            &cwd,
+            Some("sample.txt"),
+            &mut reads,
+        )
+    };
+    let timeout = Duration::from_secs(1);
+    let expected = vec![
+        (root.path().to_path_buf(), rev.clone(), None, timeout),
+        (root.path().to_path_buf(), index.clone(), None, timeout),
+    ];
+    let record = |args, exit_code, stdout| ScriptedRead {
+        machine_id: PAIR8_MACHINE,
+        request: NodeRequest::Git {
+            cwd: PAIR8_CWD.into(),
+            args,
+            stdin: None,
+            timeout_ms: 1000,
+        },
+        reply: Ok(NodeReply::Git(NodeGitResult {
+            exit_code: Some(exit_code),
+            timed_out: false,
+            stdout,
+            stderr: String::new(),
+            truncated: false,
+        })),
+    };
+    let mut node = ScriptedCheckout::new([
+        record(rev, 1, vec![]),
+        pair8_file_reply("sample.txt", PathKind::Missing),
+        record(index, 0, b"sample.txt\0".to_vec()),
+    ]);
+    let node_result = {
+        let mut reads = CheckoutReads::new(
+            EpochScope::Remote(PAIR8_MACHINE),
+            PAIR8_CWD,
+            &local,
+            &mut node,
+        );
+        git::positional_checkout_is_path(
+            &["sample.txt".into()],
+            PAIR8_CWD,
+            Some("sample.txt"),
+            &mut reads,
+        )
+    };
+    assert_eq!(
+        (result.ok(), node_result.ok()),
+        (Some(Some(true)), Some(Some(true)))
+    );
+    assert_eq!(*observed.lock().expect("fixture mutex"), expected);
+    assert!(node.is_complete());
+    Ok(())
+}
+
+#[test]
+fn uv_does_not_prove_node_or_ancestor_workspace() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = uv_project(root.path())?;
+    let directory = project.to_string_lossy();
+    let local = uv_targets(&directory, EpochScope::Local);
+    let remote = uv_targets(&directory, EpochScope::Remote(Uuid::from_u128(23)));
+    fs::write(
+        root.path().join("pyproject.toml"),
+        "[tool.uv.workspace]\nmembers = ['project']\n",
+    )?;
+    let workspace = uv_targets(&directory, EpochScope::Local);
+    assert_eq!(
+        (local, remote, workspace),
+        (expected_lock(&directory), None, None)
+    );
+    Ok(())
+}
+
+#[test]
+fn uv_toml_and_newline_rules_match_python() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = uv_project(root.path())?;
+    let directory = project.to_string_lossy();
+    let ancestor = root.path().join("pyproject.toml");
+    let cases: &[(&[u8], bool)] = &[
+        (b"value = \"\\e\"\n", false),
+        (b"value = \"\\x41\"\n", false),
+        (b"value = { a = 1, }\n", false),
+        (b"value = {\na = 1\n}\n", false),
+        (b"value = 07:32\n", false),
+        (b"value = 2026-12-06T07:32\n", false),
+        (b"[tool.uv]\nworkspace = 1\n", false),
+        (b"[tool.uv]\rfoo = 1\r", true),
+        (b"value = '\xff'\n", false),
+        (
+            b"value = '\\e \\x41 {a = 1,} 07:32'\n# \\e \\x41 {a = 1,} 07:32\n",
+            true,
+        ),
+    ];
+    let outcomes = cases
+        .iter()
+        .map(|(bytes, _)| {
+            fs::write(&ancestor, bytes)?;
+            Ok(uv_targets(&directory, EpochScope::Local))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|(_, proven)| {
+            if *proven {
+                expected_lock(&directory)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(outcomes, expected);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn uv_symlinked_project_emits_lexical_targets() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = uv_project(root.path())?;
+    let link = root.path().join("linked");
+    std::os::unix::fs::symlink(&project, &link)?;
+    let directory = link.to_string_lossy();
+    assert_eq!(
+        uv_targets(&directory, EpochScope::Local),
+        expected_lock(&directory)
+    );
+    Ok(())
+}
+
+#[test]
+fn uv_drive_rooted_directory_is_unproven() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = uv_project(root.path())?;
+    let directory = project.to_string_lossy();
+    #[cfg(not(windows))]
+    let positive = uv_targets(&directory, EpochScope::Local);
+    #[cfg(not(windows))]
+    assert_eq!(positive, expected_lock(&directory));
+    #[cfg(windows)]
+    assert_eq!(uv_targets(&directory, EpochScope::Local), None);
+    assert_eq!(uv_targets("C:/project", EpochScope::Local), None);
+    Ok(())
+}
+
 #[test]
 fn shell_scan_oracle_restarts_the_nesting_counter_for_each_scan() {
     let nested = format!("{}a\nb{}", "$(".repeat(24), ")".repeat(24));

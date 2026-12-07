@@ -12,6 +12,20 @@ use std::time::Duration;
 
 pub(super) use prefix::PrefixRead;
 
+#[cfg(any(test, feature = "test-support"))]
+impl LocalCheckout {
+    /// A checkout whose Git calls go to `run` in place of `git_child::run_git`.
+    pub fn with_git_runner(
+        run: impl Fn(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let _ = run;
+        Self::default()
+    }
+}
+
 /// Reads of the hub's checkout. One value serves the process, so prefix reads parked
 /// by an earlier delivery still count against later ones.
 #[derive(Default)]

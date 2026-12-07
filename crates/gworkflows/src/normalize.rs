@@ -19,6 +19,7 @@ dormant_modules!(
     compound,
     env,
     execution,
+    git,
     interpreter_segments,
     metadata,
     navigation,

@@ -6,6 +6,7 @@
 
 mod bindings;
 mod files;
+pub(crate) mod uv;
 
 pub(crate) use bindings::*;
 pub(crate) use files::classify_file_command;
