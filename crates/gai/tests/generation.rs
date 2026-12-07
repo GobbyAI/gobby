@@ -1,0 +1,680 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use bytes::Bytes;
+use gobby_ai::AiState;
+use gobby_ai::config::{AiConfigSnapshot, SecretSource};
+use gobby_ai::handlers::handlers;
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, HostTimeouts, TransportError,
+};
+use gobby_core::route_family::BoxFut;
+use gobby_runtime::config::ActiveState;
+use gobby_runtime::secrets::SecretError;
+use http_body_util::BodyExt;
+use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+use tower_service::Service;
+
+const PROMPT: &str = "Describe the synthetic fixture.";
+const ANSWER: &str = "The synthetic fixture is ready.";
+const ENDPOINT_KEY: &str = "synthetic-generation-key-sentinel";
+const ENDPOINTS: [(&str, &str); 9] = [
+    ("synthetic-answer", "openai-compatible"),
+    ("synthetic-bad", "openai-compatible"),
+    ("synthetic-echo", "openai-compatible"),
+    ("synthetic-held", "openai-compatible"),
+    ("synthetic-wait", "openai-compatible"),
+    ("synthetic-rate", "openai-compatible"),
+    ("synthetic-vllm", "vllm"),
+    ("synthetic-lmstudio", "lmstudio"),
+    ("synthetic-ollama", "ollama"),
+];
+
+#[derive(Default)]
+struct RecordingHost {
+    requests: Mutex<Vec<HostRequest>>,
+}
+
+impl RecordingHost {
+    fn take_requests(&self) -> Vec<HostRequest> {
+        std::mem::take(&mut *self.requests.lock().expect("request recording lock"))
+    }
+}
+
+impl AiHost for RecordingHost {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        let held = request.method == Method::POST && endpoint_name(&request) == "synthetic-wait";
+        let response = provider_reply(&request);
+        self.requests
+            .lock()
+            .expect("request recording lock")
+            .push(request);
+        Box::pin(async move {
+            if held {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                return Err(TransportError::Timeout);
+            }
+            response
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        Box::pin(async { Err(CommandError::NotFound) })
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+struct NoSecrets;
+
+impl SecretSource for NoSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        unreachable!("fixture uses a synthetic plaintext endpoint key")
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+fn endpoint_origin(name: &str) -> String {
+    let index = ENDPOINTS
+        .iter()
+        .position(|(endpoint, _)| *endpoint == name)
+        .expect("fixture endpoint");
+    format!("http://127.0.0.1:{}", 18080 + index)
+}
+
+fn endpoint_name(request: &HostRequest) -> &str {
+    request
+        .url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|url| url.split_once('/'))
+        .and_then(|(port, _)| port.parse::<usize>().ok())
+        .and_then(|port| port.checked_sub(18080))
+        .and_then(|index| ENDPOINTS.get(index))
+        .map_or("", |(name, _)| *name)
+}
+
+fn provider_reply(request: &HostRequest) -> Result<HostResponse, TransportError> {
+    let name = endpoint_name(request);
+    let model = format!("{name}-model");
+    let mut status = StatusCode::OK;
+    let mut headers = HeaderMap::new();
+    let body = if request.method == Method::GET {
+        let served = if name == "synthetic-vllm" {
+            "served-model"
+        } else {
+            &model
+        };
+        if request.url.ends_with("/api/tags") {
+            json!({"models": [{"name": served, "model": served}]})
+        } else if request.url.ends_with("/api/v1/models") {
+            json!({"models": [{"key": served, "type": "llm"}]})
+        } else {
+            json!({"object": "list", "data": [{"id": served}]})
+        }
+    } else {
+        let payload: Value = serde_json::from_slice(&request.body).expect("provider JSON request");
+        match name {
+            "synthetic-held" => return Err(TransportError::Timeout),
+            "synthetic-bad" => {
+                status = StatusCode::INTERNAL_SERVER_ERROR;
+                json!({"error": {"message": format!("provider rejected {ENDPOINT_KEY}")}})
+            }
+            "synthetic-rate" if payload["model"] == model => {
+                status = StatusCode::TOO_MANY_REQUESTS;
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+                json!({"error": {"message": "synthetic rate limit"}})
+            }
+            "synthetic-lmstudio" => json!({
+                "output": [{"type": "message", "content": ANSWER}],
+                "stats": {"input_tokens": 7, "total_output_tokens": 6}
+            }),
+            "synthetic-ollama" => json!({
+                "message": {"content": ANSWER},
+                "prompt_eval_count": 7,
+                "eval_count": 6
+            }),
+            _ => {
+                let text = if name == "synthetic-echo" {
+                    PROMPT
+                } else {
+                    ANSWER
+                };
+                json!({
+                    "choices": [{"message": {"content": text}}],
+                    "usage": {"completion_tokens": 6, "prompt_tokens": 7, "total_tokens": 13},
+                })
+            }
+        }
+    };
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(HostResponse {
+        status,
+        headers,
+        body: Bytes::from(serde_json::to_vec(&body).expect("synthetic provider response JSON")),
+    })
+}
+
+fn generation_values(profile: &[&str]) -> Value {
+    let mut values = Map::new();
+    for (name, protocol) in ENDPOINTS {
+        let prefix = format!("ai.generation.endpoints.{name}");
+        let openai = matches!(protocol, "openai-compatible" | "vllm");
+        let origin = endpoint_origin(name);
+        let base = if openai {
+            format!("{origin}/v1")
+        } else {
+            origin
+        };
+        let model = if protocol == "vllm" {
+            "auto".into()
+        } else {
+            format!("{name}-model")
+        };
+        values.insert(format!("{prefix}.api_base"), json!(base));
+        values.insert(format!("{prefix}.model"), json!(model));
+        values.insert(format!("{prefix}.protocol"), json!(protocol));
+        values.insert(format!("{prefix}.api_key"), json!(ENDPOINT_KEY));
+    }
+    values.insert(
+        "ai.generation.profile_defaults.feature_low".into(),
+        json!(profile),
+    );
+    Value::Object(values)
+}
+
+fn router(state: Arc<AiState>) -> Router {
+    handlers(state)
+}
+
+fn harness(values: Option<Value>) -> (Router, Arc<RecordingHost>) {
+    let snapshot = values.map(|active_values| {
+        let document = serde_json::from_value(json!({
+            "desired_values": {},
+            "active_values": active_values,
+            "desired_overrides": {},
+            "pending_restart_keys": [],
+            "failed_live_keys": {},
+            "desired_bindings": {},
+            "active_bindings": {},
+        }))
+        .expect("active state document");
+        Arc::new(
+            AiConfigSnapshot::from_active(
+                ActiveState {
+                    revision: 41,
+                    document,
+                },
+                "generation-fixture",
+            )
+            .expect("generation config snapshot"),
+        )
+    });
+    let (_, config) = watch::channel(snapshot);
+    let host = Arc::new(RecordingHost::default());
+    (
+        router(AiState::new(config, Arc::new(NoSecrets), host.clone())),
+        host,
+    )
+}
+
+async fn generate(
+    router: &mut Router,
+    label: &str,
+    payload: &Value,
+    expected: StatusCode,
+) -> Value {
+    let request = Request::post("/api/llm/generate")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(payload).expect("generation request JSON"),
+        ))
+        .expect("generation request");
+    let response = router
+        .call(request)
+        .await
+        .expect("generation router response");
+    assert_eq!(
+        response.status(),
+        expected,
+        "{label}: generation HTTP status"
+    );
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("generation response body")
+        .to_bytes();
+    assert!(
+        !String::from_utf8_lossy(&body).contains(ENDPOINT_KEY),
+        "{label}: leaked synthetic endpoint key in response"
+    );
+    serde_json::from_slice(&body).expect("generation response JSON")
+}
+
+macro_rules! catalog {
+    ($case:literal) => {
+        include_str!(concat!(
+            "../../../tests/contracts/v3/catalog_ai_generate_",
+            $case,
+            ".json"
+        ))
+    };
+}
+
+fn assert_transcript(requests: &[HostRequest], expected: &Value) {
+    let actual: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let origin = endpoint_origin(endpoint_name(request));
+            let path = request
+                .url
+                .strip_prefix(&origin)
+                .expect("fixture URL origin");
+            let body = String::from_utf8_lossy(&request.body);
+            assert!(
+                !body.contains(ENDPOINT_KEY),
+                "endpoint key in provider payload"
+            );
+            json!({
+                "fake": endpoint_name(request).trim_start_matches("synthetic-"),
+                "method": request.method.as_str(),
+                "path": path,
+                "query": {},
+                "content_type": request.headers.get(header::CONTENT_TYPE)
+                    .map(|value| value.to_str().expect("content type")),
+                "body": if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str::<Value>(&body).expect("provider request body")
+                },
+            })
+        })
+        .collect();
+    assert_eq!(json!(actual), *expected, "provider request transcript");
+}
+
+async fn replay(recording: &str, config: &Value, overrides: Value) -> Vec<HostRequest> {
+    let fixture: Value = serde_json::from_str(recording).expect("Python generation recording");
+    let label = fixture["name"].as_str().expect("recorded case name");
+    let mut payload = fixture["request"]["body"].clone();
+    payload
+        .as_object_mut()
+        .expect("recorded request object")
+        .extend(
+            overrides
+                .as_object()
+                .expect("request overrides object")
+                .clone(),
+        );
+    let expected = fixture["response"]["status"]
+        .as_u64()
+        .expect("recorded HTTP status");
+    let expected = StatusCode::from_u16(u16::try_from(expected).expect("HTTP status width"))
+        .expect("valid recorded HTTP status");
+    let (mut router, host) = harness(Some(config.clone()));
+    let actual = generate(&mut router, label, &payload, expected).await;
+    assert_eq!(
+        actual, fixture["response"]["body"],
+        "{label}: response body"
+    );
+    let requests = host.take_requests();
+    if let Some(effects) = fixture["side_effects"].as_array() {
+        assert_transcript(&requests, &effects[0]["recorded"]);
+    } else {
+        assert!(requests.is_empty(), "{label}: unexpected provider traffic");
+    }
+    requests
+}
+
+fn post_models(requests: &[HostRequest]) -> Vec<String> {
+    requests
+        .iter()
+        .filter(|request| request.method == Method::POST)
+        .map(|request| {
+            let payload: Value = serde_json::from_slice(&request.body).expect("provider payload");
+            payload["model"]
+                .as_str()
+                .expect("provider model")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn candidate_order_and_failure_gate_match_python() {
+    let config = generation_values(&["endpoint:synthetic-answer/synthetic-answer-model"]);
+    replay(
+        catalog!("profile_candidate_combinations"),
+        &config,
+        json!({"provider": "endpoint:synthetic-absent", "model": "masked-by-candidates"}),
+    )
+    .await;
+    replay(catalog!("candidate_fallback"), &config, json!({})).await;
+    replay(
+        catalog!("explicit_binding"),
+        &config,
+        json!({"profile": "feature_high"}),
+    )
+    .await;
+    replay(catalog!("system_alias_default_profile"), &config, json!({})).await;
+    replay(catalog!("partial_routing"), &config, json!({})).await;
+    replay(catalog!("prompt_echo_fallback"), &config, json!({})).await;
+    replay(catalog!("all_unavailable"), &config, json!({})).await;
+
+    let (mut router, host) = harness(Some(config));
+    let payload = json!({
+        "prompt": PROMPT,
+        "candidates": [
+            "endpoint:synthetic-rate/synthetic-rate-model",
+            "endpoint:synthetic-rate/healthy-model"
+        ],
+    });
+    let response = generate(&mut router, "first rate limit", &payload, StatusCode::OK).await;
+    assert_eq!(response["provider"], "endpoint:synthetic-rate");
+    assert_eq!(response["model"], "healthy-model");
+    assert_eq!(
+        post_models(&host.take_requests()),
+        ["synthetic-rate-model", "healthy-model"]
+    );
+
+    let response = generate(&mut router, "open model breaker", &payload, StatusCode::OK).await;
+    assert_eq!(response["model"], "healthy-model");
+    assert_eq!(post_models(&host.take_requests()), ["healthy-model"]);
+}
+
+fn assert_transport_timeouts(requests: &[HostRequest], connect: u64, read: u64) {
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == Method::POST)
+        .map(|request| request.timeouts)
+        .collect();
+    assert_eq!(
+        posts,
+        [HostTimeouts {
+            connect: Duration::from_secs(connect),
+            read: Duration::from_secs(read),
+        }],
+        "endpoint transport timeouts",
+    );
+}
+
+async fn assert_generation_budgets(config: &Value) {
+    let mut config = config.clone();
+    config["ai.generation.timeout_seconds"] = json!(10);
+    config["ai.generation.candidate_timeout_seconds"] = json!(4);
+    config["ai.generation.cli_candidate_timeout_seconds"] = json!(9);
+
+    let (mut router, host) = harness(Some(config.clone()));
+    let started = tokio::time::Instant::now();
+    let response = generate(
+        &mut router,
+        "fast candidate override before fallback",
+        &json!({
+            "prompt": PROMPT,
+            "candidates": [
+                "endpoint:synthetic-wait/first-model",
+                "endpoint:synthetic-answer/synthetic-answer-model",
+            ],
+            "candidate_timeout_seconds": 6,
+            "cli_candidate_timeout_seconds": 2,
+            "total_timeout_seconds": 10,
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(response["provider"], "endpoint:synthetic-answer");
+    assert_eq!(
+        started.elapsed().as_secs(),
+        6,
+        "fast override under the paused clock"
+    );
+    assert_eq!(
+        post_models(&host.take_requests()),
+        ["first-model", "synthetic-answer-model"],
+        "one fast timeout precedes fallback"
+    );
+
+    let (mut router, host) = harness(Some(config));
+    let started = tokio::time::Instant::now();
+    let response = generate(
+        &mut router,
+        "configured total cap covers all attempts",
+        &json!({
+            "prompt": PROMPT,
+            "candidates": [
+                "endpoint:synthetic-wait/first-model",
+                "endpoint:synthetic-wait/second-model",
+                "endpoint:synthetic-answer/synthetic-answer-model",
+            ],
+            "candidate_timeout_seconds": 6,
+            "cli_candidate_timeout_seconds": 20,
+            "total_timeout_seconds": 30,
+        }),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(response, json!({"detail": "Text generation failed"}));
+    assert_eq!(
+        started.elapsed().as_secs(),
+        10,
+        "total override clamps to config"
+    );
+    assert_eq!(
+        post_models(&host.take_requests()),
+        ["first-model", "second-model"],
+        "aggregate deadline cancels the second attempt before fallback"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_payloads_and_generation_errors_match_python() {
+    let config = generation_values(&["endpoint:synthetic-answer/synthetic-answer-model"]);
+    let requests = replay(catalog!("candidate_list"), &config, json!({})).await;
+    assert_transport_timeouts(&requests, 5, 120);
+    replay(catalog!("usage"), &config, json!({})).await;
+    replay(catalog!("structured_reasoning"), &config, json!({})).await;
+    replay(catalog!("cwd_validation"), &config, json!({})).await;
+    replay(catalog!("unknown_binding"), &config, json!({})).await;
+    let requests = replay(catalog!("provider_failure"), &config, json!({})).await;
+    for request in requests {
+        assert!(
+            !format!("{request:?}").contains(ENDPOINT_KEY),
+            "endpoint key in request diagnostics"
+        );
+    }
+    replay(catalog!("timeout_caps"), &config, json!({})).await;
+    replay(
+        catalog!("timeout_caps"),
+        &config,
+        json!({"total_timeout_seconds": 25, "candidate_timeout_seconds": 15, "cli_candidate_timeout_seconds": 30}),
+    )
+    .await;
+    assert_generation_budgets(&config).await;
+    replay(
+        catalog!("usage"),
+        &config,
+        json!({"provider": "codex", "model": "endpoint:synthetic-answer/synthetic-answer-model"}),
+    )
+    .await;
+
+    for (name, model, path, expected) in [
+        (
+            "synthetic-vllm",
+            "auto",
+            "/v1/chat/completions",
+            json!({
+                "model": "served-model",
+                "messages": [
+                    {"role": "system", "content": "Use the fixture."},
+                    {"role": "user", "content": PROMPT},
+                ],
+                "max_tokens": 17,
+            }),
+        ),
+        (
+            "synthetic-lmstudio",
+            "synthetic-lmstudio-model",
+            "/api/v1/chat",
+            json!({
+                "model": "synthetic-lmstudio-model",
+                "input": PROMPT,
+                "system_prompt": "Use the fixture.",
+                "stream": false,
+                "store": false,
+                "max_output_tokens": 17,
+            }),
+        ),
+        (
+            "synthetic-ollama",
+            "synthetic-ollama-model",
+            "/api/chat",
+            json!({
+                "model": "synthetic-ollama-model",
+                "messages": [
+                    {"role": "system", "content": "Use the fixture."},
+                    {"role": "user", "content": PROMPT},
+                ],
+                "stream": false,
+                "keep_alive": -1,
+                "options": {"num_predict": 17},
+            }),
+        ),
+    ] {
+        let (mut router, host) = harness(Some(config.clone()));
+        let payload = json!({
+            "prompt": PROMPT,
+            "provider": format!("endpoint:{name}"),
+            "model": model,
+            "system_prompt": "Use the fixture.",
+            "max_tokens": 17,
+        });
+        let response = generate(&mut router, name, &payload, StatusCode::OK).await;
+        assert_eq!(response["text"], ANSWER, "{name}: generated text");
+        assert_eq!(
+            response["usage"],
+            json!({"prompt_tokens": 7, "completion_tokens": 6, "total_tokens": 13})
+        );
+        let requests = host.take_requests();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method == Method::POST)
+            .collect();
+        assert_eq!(posts.len(), 1, "{name}: provider POST count");
+        assert_eq!(posts[0].url, format!("{}{path}", endpoint_origin(name)));
+        let actual: Value = serde_json::from_slice(&posts[0].body).expect("endpoint payload");
+        assert_eq!(actual, expected, "{name}: endpoint payload");
+        if name == "synthetic-vllm" {
+            assert!(
+                requests
+                    .iter()
+                    .take_while(|request| request.method != Method::POST)
+                    .any(|request| request.method == Method::GET
+                        && request.url == format!("{}{}/models", endpoint_origin(name), "/v1")),
+                "vLLM auto uses a model-list result before POST",
+            );
+            assert_transport_timeouts(&requests, 5, 120);
+        } else {
+            assert_transport_timeouts(&requests, 300, 300);
+        }
+    }
+
+    for (values, reason) in [
+        (None, "Daemon config not found"),
+        (Some(json!({})), "Text generation service not initialized"),
+    ] {
+        let (mut router, host) = harness(values);
+        let actual = generate(
+            &mut router,
+            reason,
+            &json!({"prompt": PROMPT}),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        assert_eq!(actual, json!({"detail": reason}));
+        assert!(host.take_requests().is_empty(), "{reason}: provider I/O");
+    }
+}
+
+fn image_data_url(bytes: usize) -> String {
+    let mut data_url = "data:image/png;base64,".to_owned();
+    data_url.push_str(&"AAAA".repeat(bytes / 3));
+    data_url.push_str(match bytes % 3 {
+        0 => "",
+        1 => "AA==",
+        _ => "AAA=",
+    });
+    data_url
+}
+
+#[tokio::test]
+async fn generation_image_bounds_precede_provider_io() {
+    const MIB: usize = 1024 * 1024;
+    let (mut router, host) = harness(Some(generation_values(&[])));
+    let cases = [
+        (
+            "malformed",
+            vec!["data:image/png;base64,%%%".into()],
+            "Invalid image base64:",
+        ),
+        (
+            "count",
+            vec![image_data_url(1); 9],
+            "Too many images (max 8):",
+        ),
+        (
+            "single byte limit",
+            vec![image_data_url(5 * MIB + 1)],
+            "Image exceeds 5242880 byte limit:",
+        ),
+        (
+            "aggregate byte limit",
+            vec![image_data_url(5 * MIB); 5],
+            "Images exceed 25165824 byte aggregate limit:",
+        ),
+    ];
+    for (label, images, detail) in cases {
+        let response = generate(
+            &mut router,
+            label,
+            &json!({
+                "prompt": PROMPT,
+                "images": images,
+                "provider": "endpoint:synthetic-answer",
+                "model": "synthetic-answer-model",
+            }),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(
+            response["detail"]
+                .as_str()
+                .is_some_and(|actual| actual.starts_with(detail)),
+            "{label}: Python image error detail",
+        );
+        assert!(
+            host.take_requests().is_empty(),
+            "{label}: provider I/O before validation"
+        );
+    }
+}

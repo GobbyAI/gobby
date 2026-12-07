@@ -2499,8 +2499,10 @@ dependencies = [
  "gobby-core",
  "gobby-runtime",
  "gobby-test-support",
+ "http-body-util",
  "serde_json",
  "tokio",
+ "tower-service",
 ]
 
 [[package]]
