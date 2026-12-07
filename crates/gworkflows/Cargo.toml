@@ -16,8 +16,8 @@ axum = { version = "0.8", default-features = false }
 # Exact pin: attestation value_pattern falls back to it (coordinator ruling, RULE-1A commit 2).
 fancy-regex = "=0.11.0"
 # D76 exact pins (coordinator release b2846986, RULE-1B commit 2).
-minijinja = { version = "=3.1.0", features = ["preserve_order", "unstable_machinery"] }
-minijinja-contrib = { version = "=3.1.0", features = ["pycompat"] }
+minijinja = { version = "=3.1.0", features = ["preserve_order", "unstable_machinery", "urlencode"] }
+minijinja-contrib = { version = "=3.1.0", features = ["pycompat", "rand"] }
 regex = "1"
 # Exact pin (D76). A re-pin must re-check the doc(hidden) lexer::lex entry and the OtherError mapping.
 ruff_python_ast = "=0.0.23"

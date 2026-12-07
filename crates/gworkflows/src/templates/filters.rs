@@ -12,10 +12,14 @@ use serde_json::{Map, Value as Json};
 use super::sandbox::py_str;
 use crate::matching::patterns;
 
-/// Jinja2 builtin filters minijinja lacks, which bundled templates use.
+/// Jinja2 builtin filters minijinja lacks: two ports, and three the contrib crate ships
+/// (lead ruling d2ab9d3d).
 pub(super) fn register_jinja_filters(env: &mut Environment<'static>) {
     env.add_filter("tojson", tojson);
     env.add_filter("truncate", truncate);
+    env.add_filter("filesizeformat", minijinja_contrib::filters::filesizeformat);
+    env.add_filter("random", minijinja_contrib::filters::random);
+    env.add_filter("striptags", minijinja_contrib::filters::striptags);
 }
 
 fn int_arg(filter: &str, value: &Value) -> Result<i64, Error> {

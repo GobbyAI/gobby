@@ -469,4 +469,42 @@ mod tests {
             assert_eq!(rendered.as_deref().ok(), Some(expected), "{source}");
         }
     }
+
+    // Jinja2's output in both environments (ImmutableSandboxedEnvironment, measured).
+    #[test]
+    fn contrib_filters_match_jinja2() {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        for (source, expected) in [
+            ("{{ 4100000 | filesizeformat }}", "4.1 MB"),
+            (
+                "{{ '<b>Hello</b>  <!-- note -->world &amp; you' | striptags }}",
+                "Hello world & you",
+            ),
+            ("{{ 'my search/path' | urlencode }}", "my%20search/path"),
+            ("{{ ['only'] | random }}", "only"),
+        ] {
+            for mode in [TemplateMode::Rule, TemplateMode::Prompt] {
+                assert_eq!(templates.compile(mode, source), Ok(()), "{source}");
+                let rendered = templates.render(mode, source, &context);
+                assert_eq!(rendered.as_deref().ok(), Some(expected), "{source}");
+            }
+        }
+    }
+
+    // Jinja2 returns an undefined for an empty sequence: '[]' in the rule environment,
+    // UndefinedError in the strict prompt environment.
+    #[test]
+    fn random_of_an_empty_sequence_is_undefined() {
+        let templates = Templates::new();
+        let context = serde_json::Map::new();
+        let source = "[{{ [] | random }}]";
+        let rendered = templates.render(TemplateMode::Rule, source, &context);
+        assert_eq!(rendered.as_deref().ok(), Some("[]"));
+        let rendered = templates.render(TemplateMode::Prompt, source, &context);
+        assert!(
+            matches!(rendered, Err(super::RenderError::Undefined(_))),
+            "{rendered:?}"
+        );
+    }
 }

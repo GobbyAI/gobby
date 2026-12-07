@@ -35,6 +35,7 @@ pub(super) const JINJA_FILTERS: &[&str] = &[
     "dictsort",
     "e",
     "escape",
+    "filesizeformat",
     "first",
     "float",
     "format",
@@ -51,6 +52,7 @@ pub(super) const JINJA_FILTERS: &[&str] = &[
     "max",
     "min",
     "pprint",
+    "random",
     "reject",
     "rejectattr",
     "replace",
@@ -62,6 +64,7 @@ pub(super) const JINJA_FILTERS: &[&str] = &[
     "slice",
     "sort",
     "string",
+    "striptags",
     "sum",
     "title",
     "tojson",
@@ -69,6 +72,7 @@ pub(super) const JINJA_FILTERS: &[&str] = &[
     "truncate",
     "unique",
     "upper",
+    "urlencode",
 ];
 /// Filters Python adds to the workflow renderer (`templates.py:87-89`).
 pub(super) const RULE_FILTERS: &[&str] = &["regex_replace", "regex_search", "shlex_quote"];
