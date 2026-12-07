@@ -233,6 +233,7 @@ async def stop_restart_recovery(runner: GobbyRunner) -> None:
         "_startup_recovery_task",
         "_worktree_recovery_task",
         "_hook_inbox_task",
+        "_skill_prewarm_task",
     ):
 
         async def cancel_owned_task(attr: str = attr) -> None:
@@ -292,6 +293,7 @@ async def _cancel_periodic_tasks(runner: GobbyRunner) -> None:
         "_metric_snapshot_task",
         "_resource_monitor_task",
         "_hook_inbox_task",
+        "_skill_prewarm_task",
         "_hook_quarantine_retention_task",
         "_hook_receipt_retention_task",
         "_bin_freshness_task",

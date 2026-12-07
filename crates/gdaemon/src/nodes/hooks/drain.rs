@@ -13,6 +13,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use gobby_core::durable_file::FileLock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -130,7 +131,7 @@ struct SpoolIdentity {
     // Keep the inode alive so an atomic replacement cannot reuse its identity.
     file: Arc<File>,
     // A cancelled async pass must not let recovery steal a blocking worker's claim.
-    _drain_lock: Option<Arc<File>>,
+    _drain_lock: Option<Arc<FileLock>>,
 }
 
 impl SpoolIdentity {
@@ -187,7 +188,7 @@ async fn drain_file(
     node: &NodeServices,
     ledger: &Ledger,
     path: &Path,
-    lock: Arc<File>,
+    lock: Arc<FileLock>,
 ) -> Result<()> {
     let owned_path = path.to_owned();
     let (envelope, age, mut identity) =
@@ -546,7 +547,7 @@ impl Drop for DrainClaim {
     }
 }
 
-fn prepare_drain(inbox: &Path) -> io::Result<Option<File>> {
+fn prepare_drain(inbox: &Path) -> io::Result<Option<FileLock>> {
     fs::create_dir_all(inbox)?;
     let lock = OpenOptions::new()
         .read(true)
@@ -564,6 +565,7 @@ fn prepare_drain(inbox: &Path) -> io::Result<Option<File>> {
             Err(error)
         };
     }
+    let lock = FileLock::from_locked(lock);
     for entry in directory(&inbox.join(DRAIN_CLAIMS))? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
