@@ -11,7 +11,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_disabled_voice_imports_do_not_load_torch_or_chatterbox() -> None:
+def test_disabled_voice_imports_do_not_load_whisper_runtime() -> None:
     script = textwrap.dedent(
         """
         import importlib
@@ -31,7 +31,6 @@ def test_disabled_voice_imports_do_not_load_torch_or_chatterbox() -> None:
             "gobby.voice.providers",
             "gobby.voice.stt",
             "gobby.voice.tts",
-            "gobby.voice.tts_chatterbox",
         )
         for module in modules:
             importlib.import_module(module)
@@ -39,10 +38,7 @@ def test_disabled_voice_imports_do_not_load_torch_or_chatterbox() -> None:
         heavy_imports = sorted(
             name
             for name in sys.modules
-            if name == "torch"
-            or name.startswith("torch.")
-            or name == "chatterbox"
-            or name.startswith("chatterbox.")
+            if name.split(".", 1)[0] in {"faster_whisper", "ctranslate2", "onnxruntime"}
         )
         assert heavy_imports == []
         """

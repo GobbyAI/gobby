@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_admission_get_source_control_branches_branch_name_path_commits_api_key_selector",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "api_key:caller",
+  "ledger_key": "HTTP GET /api/source-control/branches/{branch_name:path}/commits",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches/trunk/commits",
+    "query": {
+      "project_id": "780a4eaf-afba-5d8c-9ddd-9f57f68236ce"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "730ffaea-7628-5aeb-8c6b-5277df4c24a2"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

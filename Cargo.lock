@@ -2491,6 +2491,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-agents"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-ai"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "gobby-core",
+ "gobby-runtime",
+ "gobby-test-support",
+ "serde_json",
+ "tokio",
+ "winapi-util",
+]
+
+[[package]]
 name = "gobby-assets"
 version = "0.5.0"
 dependencies = [
@@ -2692,10 +2715,13 @@ dependencies = [
  "fancy-regex",
  "form_urlencoded",
  "futures-util",
+ "gobby-agents",
+ "gobby-ai",
  "gobby-core",
  "gobby-cron",
  "gobby-projects",
  "gobby-runtime",
+ "gobby-source",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2848,6 +2874,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-source"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
+]
+
+[[package]]
 name = "gobby-templates"
 version = "0.5.0"
 dependencies = [
@@ -2945,11 +2979,18 @@ dependencies = [
  "gobby-core",
  "gobby-templates",
  "gobby-test-support",
+ "gobby-workflows",
+ "nix 0.29.0",
+ "rand 0.8.6",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
+ "toml",
+ "toml_parser",
  "tracing",
  "tracing-subscriber",
  "uuid",
