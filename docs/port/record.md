@@ -7474,6 +7474,12 @@ Native errors keep the top-level `detail` key. The web create and update handler
   - `crates/gcore/src/route_family.rs` and `crates/gdaemon/src/front_door/routes.rs`: a fallback claim could win over a route table entry for the same path. A family now opts in through `RouteFamily::claims_yield_to_route_table`, and the ui family's claims yield to any route table entry (548aba9c0b, ruling df459aac of gobby#23088).
   - `crates/gdaemon/tests/admission_isolation.rs`: the confined caller walker read reach from the route table alone; it now follows the claim owner (7d040bc8df). A confined OPTIONS on UI paths is refused, as Python serves only GET and HEAD there (609b8d961a).
   - Service units: a unit that lacked the optional `GOBBY_PACKAGE_WEB_DIR` key was marked stale (29d99ab8f6).
+- Frozen seam and Python paths this chunk changes outside its slice:
+  - `crates/gdaemon/src/front_door/registry.rs`: `FAMILIES` registers the auth family (ea205cdf8d) and the ui family (112833a7ba), one alphabetical line each.
+  - `crates/gdaemon/src/logging/settings.rs`: `expand_user` becomes `pub(crate)` so UI serving resolves a `~` web directory as Python's `Path.expanduser` does (112833a7ba).
+  - `src/gobby/cli/daemon_start.py`: the direct runner passes `GOBBY_PACKAGE_WEB_DIR`, the packaged web UI path, to gdaemon (a999b8a4b3).
+  - `src/gobby/cli/installers/service_common.py`: rendered service units carry `GOBBY_PACKAGE_WEB_DIR` (a999b8a4b3), and that key stays out of the launch keys whose absence marks a unit stale (29d99ab8f6).
+  - `src/gobby/config/bootstrap.py`: a loopback `bind_host` is stored as the loopback literal it was classified as, so a resolver cannot answer its raw spelling with another address (d2337f31d8).
 <!-- gport:end found:AUTH -->
 
 ### CP-WAVE1-REVIEW
