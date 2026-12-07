@@ -329,6 +329,35 @@ async fn spa_fallback_index_must_resolve_inside_dist() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+/// Python resolves an SPA path as `realpath` does: a `..` after a missing segment removes
+/// that segment, and the symlink that follows is resolved before containment is checked, so
+/// a link out of `dist` answers 404 (`src/gobby/servers/_app_ui.py`, `Path.resolve`).
+#[cfg(unix)]
+#[tokio::test]
+async fn spa_dot_segments_cannot_reach_through_an_outside_link() {
+    let site = production_site();
+    let web = site.web();
+    let dist = web.join("dist");
+    let outside = web.join("outside");
+    fs::create_dir(&outside).expect("create outside directory");
+    fs::write(outside.join("secret"), "outside fixture").expect("write outside fixture");
+    std::os::unix::fs::symlink("../outside", dist.join("link"))
+        .expect("link dist/link to the outside directory");
+    let (state, calls) = site.state("production", StartForm::Worker).await;
+    let app = door(state, &[], RouteBackend::Native).await;
+
+    for path in [
+        "/link/secret",
+        "/missing/../link/secret",
+        "/missing/%2e%2e/link/secret",
+    ] {
+        let answer = send(&app, request(Method::GET, path)).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer.body.as_ref(), br#"{"detail":"Not Found"}"#, "{path}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn file_ranges_are_served_by_both_production_mounts() {
     let site = production_site();
