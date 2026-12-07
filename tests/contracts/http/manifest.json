@@ -105,6 +105,10 @@
     "source_control": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "code_index": {
+      "parity": "native",
+      "origin": "python"
     }
   }
 }
