@@ -410,6 +410,14 @@ fn errors_carry_no_expression_text() {
     }
     let condition = Condition::prepare("'synthetic-sentinel-7f3a'", &helpers).expect("prepare");
     assert!(!format!("{condition:?}").contains(sentinel));
+    let args = Args {
+        positional: Vec::new(),
+        keywords: vec![(
+            Arc::from(sentinel),
+            Value::Opaque(super::value::OpaqueKind::generator()),
+        )],
+    };
+    assert_eq!(format!("{args:?}"), "Args { positional: 0, keywords: 1 }");
     assert!(truthy(
         &Value::Opaque(super::value::OpaqueKind::generator())
     ));

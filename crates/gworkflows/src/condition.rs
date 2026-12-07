@@ -22,10 +22,21 @@ use value::Value;
 pub const EVALUATION_DEPTH_LIMIT: u32 = 400;
 
 /// Positional and keyword arguments passed to a host helper, in source order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Args {
     pub positional: Vec<Value>,
     pub keywords: Vec<(Arc<str>, Value)>,
+}
+
+/// Counts only: keyword names come from the expression text.
+impl std::fmt::Debug for Args {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Args")
+            .field("positional", &self.positional.len())
+            .field("keywords", &self.keywords.len())
+            .finish()
+    }
 }
 
 /// How a host helper failed.
