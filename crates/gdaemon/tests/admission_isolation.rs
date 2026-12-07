@@ -767,17 +767,22 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
 /// takes a class B upgrade. Under `/api/auth/` its allowlist names status and logout alone
-/// (`src/gobby/servers/browser_sessions.py:81-84`). Python's web UI serves GET on every
-/// other path, its SPA in production and its Vite proxy in development, and HEAD in
-/// development and under its `/assets` mount; no mode serves OPTIONS
+/// (`src/gobby/servers/browser_sessions.py:81-84`). Python's source-control GET routes
+/// serve a confined caller its own project. Python's web UI serves GET on every other
+/// path, its SPA in production and its Vite proxy in development, and HEAD in development
+/// and under its `/assets` mount; no mode serves OPTIONS
 /// (`src/gobby/servers/_app_ui.py:274-285,313-316`). Every other registered route a
 /// confined caller reaches is one Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 10] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 14] = [
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
     ("mcp_gateway", "GET", "/api/mcp/tools"),
     ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
+    ("source_control", "GET", "/api/source-control/status"),
+    ("source_control", "GET", "/api/source-control/branches"),
+    ("source_control", "GET", "/api/source-control/branches/"),
+    ("source_control", "GET", "/api/source-control/diff"),
     ("ui", "GET", "/"),
     ("ui", "HEAD", "/"),
     ("ui", "GET", "/assets/"),

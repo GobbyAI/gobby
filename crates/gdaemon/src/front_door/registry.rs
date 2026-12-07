@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::postgres_pool::Pool;
@@ -15,6 +16,7 @@ use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
+use gobby_source::SOURCE_CONTROL;
 use gobby_workflows::RULES;
 
 #[cfg(unix)]
@@ -32,13 +34,17 @@ use crate::ui_serving::UI;
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
+    &AI,
+    &AI_EMBEDDING_SWITCH,
     &AUTH,
     &AdminLifecycleFamily,
     &CRON,
     &HealthFamily,
     &PROJECTS,
+    &PROVIDERS,
     &RULES,
     &RUNTIME_SIGNED,
+    &SOURCE_CONTROL,
     &StartupProgressFamily,
     &TerminalFamily,
     &UI,

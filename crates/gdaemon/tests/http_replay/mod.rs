@@ -39,6 +39,9 @@ mod cited_fixture_tests;
 mod cli_files_tests;
 #[cfg(test)]
 mod cli_key_tests;
+mod cli_native;
+#[cfg(test)]
+mod cli_native_tests;
 mod cli_observe;
 #[cfg(test)]
 mod cli_replay_tests;

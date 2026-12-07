@@ -176,15 +176,12 @@ impl RouteTable {
         // Under the Python owner the step declines every candidate, which is forwarded.
         let request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
-            Step::Decline(request) => return unclaimed(state, request).await,
+            Step::Decline(request) => return unclaimed(state, request, false).await,
             Step::Answer(response) => return response,
         };
-        let Some(entry) = entry else {
-            return unclaimed(state, request).await;
+        let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
+            return unclaimed(state, request, entry.is_some()).await;
         };
-        if entry.backend == RouteBackend::Proxy {
-            return proxy::forward(state, request).await;
-        }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
         // unchanged, since the proxy forwards no extension. The family and its router see
@@ -208,7 +205,7 @@ impl RouteTable {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
             (RouteBackend::Native, true, None) => call(&entry.router, request).await,
             (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
-            _ => unclaimed(state, request).await,
+            _ => unclaimed(state, request, false).await,
         }
     }
 
@@ -390,17 +387,19 @@ fn claims(prefix: &str, path: &str) -> bool {
 }
 
 async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
-    unclaimed(&state, request).await
+    unclaimed(&state, request, false).await
 }
 
-/// A request no route claims: the worker form proxies it, and the no-worker form, which has
-/// no backend to dial, answers Python's 404, after refusing a credential the request
-/// presents that admission refuses, as Python's middleware refuses it before routing.
-async fn unclaimed(state: &FrontDoorState, mut request: Request) -> Response<Body> {
+/// A request no route claims, or one a Proxy row claims (`matched`): the worker form proxies it.
+/// The no-worker form first refuses a presented credential admission refuses, as Python's
+/// middleware does before routing, then answers Python's 404, or the forward's 503 if `matched`.
+async fn unclaimed(state: &FrontDoorState, mut request: Request, matched: bool) -> Response<Body> {
     if state.client.forwards() {
         proxy::forward(state, request).await
     } else if let Some(refusal) = admission::presented_refusal(state, &mut request).await {
         refusal.into_response()
+    } else if matched {
+        proxy::forward(state, request).await
     } else {
         super::health::not_found(&request)
     }
