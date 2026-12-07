@@ -495,6 +495,128 @@ fn workspace_predecessor_lookup_uses_verified_canonical_folder() {
 }
 
 #[test]
+fn workspace_globs_judge_the_literal_prefix_boundary() {
+    // condition_helpers_sessions.py:469-514; workspace_read_targets.py:688-724.
+    let root = "/synthetic/workspaces";
+    let own = "/synthetic/workspaces/synthetic-project/quartz/session-2";
+    for (command, violation) in [
+        (
+            "cat /synthetic/workspaces/synthetic-project/quartz/session-2/*.md",
+            false,
+        ),
+        (
+            "cat /synthetic/work*/synthetic-project/quartz/session-2/note.md",
+            true,
+        ),
+    ] {
+        check(
+            "agent_workspace_read_violation",
+            json!({
+                "caller": CALLER, "root": root, "event_data": {"tool_name": "Bash", "cwd": "/synthetic"},
+                "tool_input": {"command": command},
+                "variables": {"_agent_workspace_dir": own},
+            }),
+            [read(
+                "assigned_checkout",
+                json!({"session_id": CALLER}),
+                Value::Null,
+            )],
+            Ok(json!(violation)),
+        );
+    }
+}
+
+#[test]
+fn workspace_placeholder_and_assigned_checkout_have_separate_admission() {
+    // condition_helpers_sessions.py:495-504; workspace_read_targets.py:725-732.
+    let root = "/synthetic/workspaces";
+    let own = "/synthetic/workspaces/synthetic-project/quartz/session-2";
+    let checkout = "/synthetic/workspaces/synthetic-project/quartz/task-one/checkout";
+    for (path, assigned) in [
+        (format!("{root}/<synthetic>/note.md"), Value::Null),
+        (format!("{checkout}/note.md"), json!(checkout)),
+    ] {
+        check(
+            "agent_workspace_read_violation",
+            json!({
+                "caller": CALLER, "root": root, "event_data": {"tool_name": "Read"},
+                "tool_input": {"file_path": path}, "variables": {"_agent_workspace_dir": own},
+            }),
+            [read(
+                "assigned_checkout",
+                json!({"session_id": CALLER}),
+                assigned,
+            )],
+            Ok(json!(false)),
+        );
+    }
+}
+
+#[test]
+fn workspace_read_node_refuses_unverified_root_alias() {
+    // condition_helpers_sessions.py:495-504; coordinator same-file ruling.
+    check(
+        "agent_workspace_read_violation",
+        json!({
+            "caller": CALLER, "root": "/synthetic/workspaces", "origin": "node",
+            "event_data": {"tool_name": "Read"},
+            "tool_input": {"file_path": "/synthetic/Workspaces/synthetic-project/quartz/session-2/note.md"},
+            "variables": {"_agent_workspace_dir": "/synthetic/workspaces/synthetic-project/quartz/session-2"},
+        }),
+        [read(
+            "assigned_checkout",
+            json!({"session_id": CALLER}),
+            Value::Null,
+        )],
+        Ok(json!(true)),
+    );
+}
+
+#[test]
+fn workspace_epic_only_predecessor_lookup_preserves_the_folder_spelling() {
+    // condition_helpers_sessions.py:435-466,487-492. Without own, no casefold.
+    let root = "/synthetic/workspaces";
+    let epic = "/synthetic/workspaces/synthetic-project/quartz/epic-one";
+    let predecessor = "/synthetic/workspaces/synthetic-project/quartz/Session-1";
+    check(
+        "agent_workspace_read_violation",
+        json!({
+            "caller": CALLER, "root": root, "event_data": {"tool_name": "Read"},
+            "tool_input": {"file_path": format!("{predecessor}/note.md")},
+            "variables": {"_agent_workspace_epic_dir": epic},
+        }),
+        [
+            read(
+                "assigned_checkout",
+                json!({"session_id": CALLER}),
+                Value::Null,
+            ),
+            read(
+                "predecessor_folder",
+                json!({"session_id": CALLER, "folder": predecessor}),
+                json!(false),
+            ),
+        ],
+        Ok(json!(true)),
+    );
+}
+
+#[test]
+fn workspace_bound_folder_requires_a_two_parent_anchor() {
+    // condition_helpers_sessions.py:487-492. parents[1] fails before any query.
+    check(
+        "agent_workspace_read_violation",
+        json!({
+            "caller": CALLER, "root": "/synthetic/workspaces", "event_data": {"tool_name": "Read"},
+            "tool_input": {"file_path": "/synthetic/workspaces/synthetic-project/note.md"},
+            "variables": {"_agent_workspace_dir": "/synthetic"},
+        }),
+        [],
+        Err(Failure::Invalid),
+    );
+}
+
+#[test]
 fn seat_readiness_requires_a_persisted_send_from_the_caller() {
     // engine/idle_declaration.py:118-132; engine/seat_messages.py:19-46.
     for (from, to, content, ready) in [
