@@ -223,6 +223,32 @@ async fn json_body(response: Response<Body>) -> Value {
 }
 
 #[tokio::test]
+async fn schema_serves_the_public_contract_projection() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
+    let response = call(
+        &family,
+        request(
+            Method::GET,
+            "/api/config/schema",
+            Some(caller_of(CallerClass::ApiKey)),
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+    let body = json_body(response).await;
+    assert_eq!(body, gobby_core::config::public_config_schema());
+    assert_eq!(body.as_object().map(serde_json::Map::len), Some(4));
+    assert_eq!(
+        body["properties"].as_object().map(serde_json::Map::len),
+        Some(518)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn effective_config_matches_python_projection() -> Result<()> {
     database_case(async |db| {
         let home = tempfile::tempdir()?;
@@ -375,6 +401,13 @@ async fn missing_row_is_unavailable_and_database_failure_fails() -> Result<()> {
 async fn claims_follow_the_route_table() -> Result<()> {
     let home = tempfile::tempdir()?;
     let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
+
+    assert!(
+        NATIVE_ROUTES
+            .iter()
+            .any(|row| row.method == Method::GET && row.path == "/api/config/schema"),
+        "the public schema route must be in the native table"
+    );
 
     for row in NATIVE_ROUTES {
         let path = concrete(row.path);

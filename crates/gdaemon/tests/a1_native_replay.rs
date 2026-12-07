@@ -1973,6 +1973,17 @@ fn native_leg_config() {
     );
 }
 
+/// The registry's public schema is served without consulting the worker.
+#[test]
+fn native_leg_config_schema() {
+    let outcomes = replay_group(Group::ConfigSchema, None);
+    assert_native(
+        Group::ConfigSchema,
+        &outcomes,
+        "the public config schema is still proxied",
+    );
+}
+
 /// The runtime-grant routes, through the test claimant binding every grant row (R38.6). The
 /// listed successes compare without their bodies while the claimant serves them. The class B
 /// case (callers_browser_embeddings_status) is proven under the test-only native class B owner;
