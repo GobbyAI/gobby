@@ -58,3 +58,7 @@ path = "tests/write_core.rs"
 [[test]]
 name = "write_relations"
 path = "tests/write_relations.rs"
+
+[[test]]
+name = "write_claims"
+path = "tests/write_claims.rs"
