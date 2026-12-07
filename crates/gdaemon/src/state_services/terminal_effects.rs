@@ -158,7 +158,8 @@ impl TerminalWsEffects {
                 OpError::NotServing
                 | OpError::UnknownCommand
                 | OpError::Unwritten
-                | OpError::Channel => "the worker is unavailable".to_owned(),
+                | OpError::Channel
+                | OpError::Inadmissible => "the worker is unavailable".to_owned(),
             })
     }
 }
@@ -210,7 +211,13 @@ pub(super) async fn operator<C: WorkerChannel + Send + 'static>(
             }
             _ => unknown(),
         },
-        Err(OpError::NotServing | OpError::UnknownCommand | OpError::Unwritten) => unavailable(),
+        // Each of these wrote nothing, so the write is refused, not indeterminate.
+        Err(
+            OpError::NotServing
+            | OpError::UnknownCommand
+            | OpError::Unwritten
+            | OpError::Inadmissible,
+        ) => unavailable(),
         Err(OpError::Deadline | OpError::Channel | OpError::OpFailed(_)) => unknown(),
     }
 }
