@@ -3535,6 +3535,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:AI-2 -->
+- The `ai.http-embeddings-switch-resume.provider-api-model-setup` and `ai.http-embeddings-switch-status.provider-api-model-setup` inventory waivers were not needed: the 30-case audit on 1680edb6 found no recorded resume or status case reaching LM Studio or Ollama setup; add the corresponding entry if a later recorded case reaches it.
 <!-- gport:end debt:AI-2 -->
 
 ### OBS: Admin, metrics, traces, feedback and observations
@@ -7378,6 +7379,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### AI-2
 
 <!-- gport:kept found:AI-2 -->
+- The gcore Qdrant redirect pair (262c5e25ee, bc5a19af4d, task #26160) remains with AI-2 and lands with task #25988; coordinator ruling 55bcc46e excluded it from the separate redirect car because CIX-1 does not require it and its tests depend on the AI-2 alias API.
 <!-- gport:end found:AI-2 -->
 
 ### OBS
