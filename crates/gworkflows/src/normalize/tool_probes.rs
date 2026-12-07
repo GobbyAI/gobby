@@ -163,17 +163,18 @@ fn call_routed(entry: &str, args: &mut [Value], kwargs: &Value) -> Result<Value,
         "_build_canonical_tool_metadata" => {
             let extra = kwargs.get("extra").and_then(Value::as_object).cloned();
             let confidence = kwargs["confidence"].as_str().unwrap_or("high");
-            let mut built = build_canonical_tool_metadata(
-                arg(args, 0).as_str().unwrap_or_default(),
+            // The native kind is a string; any other kind has no native call to observe.
+            let Some(kind) = arg(args, 0).as_str() else {
+                return Ok(json!({"unrepresentable": "canonical_tool_kind"}));
+            };
+            Value::Object(build_canonical_tool_metadata(
+                kind,
                 &strings(&kwargs["paths"])?,
                 &strings(&kwargs["write_paths"])?,
                 kwargs["repo_mutation"].as_bool().unwrap_or(false),
                 confidence,
                 extra,
-            );
-            // Python's kind is untyped; every Rust caller passes a string.
-            built.insert("canonical_tool_kind".into(), arg(args, 0).clone());
-            Value::Object(built)
+            ))
         }
         "_gate_rewritable_scripts" => {
             let gated = gate_rewritable_scripts(metadata_list(arg(args, 0))?);
@@ -205,10 +206,6 @@ fn call_routed(entry: &str, args: &mut [Value], kwargs: &Value) -> Result<Value,
         }
         "_pipeline_filter_output_line_bound" => {
             let parts = strings(arg(args, 0))?;
-            // Python indexes `parts[0]`; the Rust port answers None for an empty list.
-            if parts.is_empty() {
-                return Ok(json!({"raised": "IndexError"}));
-            }
             json!(pipeline_filter_output_line_bound(&parts, &mut navigation))
         }
         "_compact_tool_name" => json!(compact_tool_name(Some(arg(args, 0)))),
@@ -322,40 +319,14 @@ fn call_tool_entry(
     }
 }
 
-/// The `call_tool` wrapper over its input: the canonical input, the refusal, and the
-/// dispatches made (none when refused).
+/// The `call_tool` wrapper over its input: the canonical input and the refusal. Whether
+/// a refused call dispatches is a property of the `gobby-mcp` server, tested there.
 pub fn call_tool_arguments(input: &Value) -> Value {
     let input = object(input);
-    let canonical = canonical_call_tool_input(&input);
     let refusal = call_tool_arguments_refusal(&input);
-    let dispatches = if refusal.is_some() {
-        Vec::new()
-    } else {
-        let mut dispatch = Map::new();
-        for field in ["server_name", "tool_name"] {
-            dispatch.insert(
-                field.into(),
-                canonical.get(field).cloned().unwrap_or(Value::Null),
-            );
-        }
-        let arguments = canonical
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        dispatch.insert("arguments".into(), arguments);
-        for field in ["project_id", "intent"] {
-            if let Some(Value::String(text)) = canonical.get(field)
-                && !text.is_empty()
-            {
-                dispatch.insert(field.into(), Value::String(text.clone()));
-            }
-        }
-        vec![Value::Object(dispatch)]
-    };
     json!({
-        "canonical_input": canonical,
+        "canonical_input": canonical_call_tool_input(&input),
         "refusal": refusal.map(|(field, code)| json!({"field": field, "code": code})),
-        "dispatches": dispatches,
     })
 }
 
