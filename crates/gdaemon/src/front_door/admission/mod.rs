@@ -219,8 +219,12 @@ async fn record(
     let (refusal, credential, proof) = match &admission {
         Admission::Rejected(refusal) => (Some(refusal.clone()), None, None),
         Admission::Admitted(caller) => {
-            let credential =
-                VerifiedCredential::of(caller, request.headers(), request.extensions());
+            // A signed capability is proved without reading `Authorization`, so a header the
+            // request also carries is unverified and never attaches as a credential.
+            let credential = operation
+                .is_none()
+                .then(|| VerifiedCredential::of(caller, request.headers(), request.extensions()))
+                .flatten();
             let proof = if signed_proof {
                 matches!(caller, Caller::Agent(_))
                     .then_some(CallerProof::SignedCapability(Sealed(())))
