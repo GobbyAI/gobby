@@ -944,7 +944,9 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
 #[test]
 fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
     // Python _call_tool_wrapper.py:119-128 preserves raw arguments for a complete
-    // route. The daemon owns pre-dispatch validation; this stub is transport only.
+    // route. Python stdio_proxy.py:553-568 and gmcp send the ordinary tool's
+    // arguments as the JSON body. The stub decodes that body as a JSON Value.
+    // The daemon owns pre-dispatch validation; this stub is transport only.
     for (field, raw) in [
         ("arguments", json!("{")),
         ("arguments", json!("[1]")),
@@ -974,10 +976,10 @@ fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
         let calls: Vec<_> = daemon
             .requests()
             .into_iter()
-            .filter(|request| request.path == "/api/mcp/tools/call")
+            .filter(|request| request.path == "/api/mcp/fixture-server/tools/fixture_tool")
             .collect();
         assert_eq!(calls.len(), 1, "{field}");
-        assert_eq!(calls[0].body["arguments"], raw, "{field}");
+        assert_eq!(calls[0].body, raw, "{field}");
     }
     Ok(())
 }
