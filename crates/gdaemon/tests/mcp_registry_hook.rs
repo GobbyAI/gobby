@@ -61,6 +61,7 @@ impl ToolFamily for Family {
 fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_proxy() {
     let mut services = Extensions::new();
     let mut deps = ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services: &mut services,
     };
@@ -87,11 +88,13 @@ fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_pr
                 "feedback",
                 "get_handoff",
                 "set_handoff",
+                "release_composer",
+                "mark_loop_complete",
             ]
         )]
     );
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(table.entries().count(), 9);
+    assert_eq!(table.entries().count(), 11);
     assert!(
         table
             .entries()
@@ -125,6 +128,7 @@ fn a_service_a_family_shares_reaches_its_routes_context() {
 
     let mut services = Extensions::new();
     let mut deps = ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services: &mut services,
     };
@@ -163,6 +167,7 @@ fn native_tools(registry: ToolRegistry) -> NativeTools {
 fn a_family_reaches_the_native_tools_serve_builds_after_it() {
     let mut services = Extensions::new();
     let registry = production_registry(&mut ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services: &mut services,
     })

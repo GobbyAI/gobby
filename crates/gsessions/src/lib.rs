@@ -26,6 +26,7 @@ pub mod refs;
 pub mod register;
 pub mod status_line;
 pub mod stop;
+mod stop_ws;
 pub mod store;
 pub mod terminal_kill;
 pub mod variables;

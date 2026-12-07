@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::composer::ComposerReleasePort;
 
 use crate::front_door::sessions;
 use crate::mcp::intercept::NativeTools;
@@ -65,11 +66,17 @@ pub struct ServeDeps<'a> {
     /// only be built after the registry (one that needs the registry itself) goes in as a
     /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
     pub services: &'a mut Extensions,
+    /// The terminal owner shared with the Sessions HTTP routes.
+    pub composer_release: Option<ComposerReleasePort>,
 }
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    vec![Box::new(sessions::tools(&deps.pool))]
+    let mut tools = sessions::tools(&deps.pool);
+    if let Some(port) = deps.composer_release.clone() {
+        tools = tools.with_composer_release(port);
+    }
+    vec![Box::new(tools)]
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then

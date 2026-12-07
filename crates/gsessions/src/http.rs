@@ -25,6 +25,7 @@ use crate::model::{McpSession, SessionRow, TaskRefs};
 
 use crate::family::SessionsHost;
 
+mod control;
 mod dirty_paths;
 pub(crate) mod mutations;
 mod terminal_binding;
