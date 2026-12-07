@@ -14,6 +14,8 @@
 
 mod adapters;
 #[cfg(unix)]
+mod admin_auth_binding;
+#[cfg(unix)]
 mod admin_lifecycle;
 #[cfg(test)]
 mod auth_bootstrap;
