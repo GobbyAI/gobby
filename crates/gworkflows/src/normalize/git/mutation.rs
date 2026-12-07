@@ -224,13 +224,20 @@ pub(crate) fn classify_git_mutation<B: NodeCheckoutBackend>(
     if operation == "apply" {
         // The patch-read grant comes from the Bash tool layer together with the rewrite
         // that consumes the checked text, so segment classification alone never reads it.
-        let root = proven_root(git_cwd, unknown, reads)?;
+        let scope = super::apply::ApplyRewriteScope::Denied;
+        // The root serves only the patch proof, so a denied scope or a node origin
+        // makes no root lookup and no backend I/O.
+        let root = if scope == super::apply::ApplyRewriteScope::Granted && !reads.node_origin() {
+            proven_root(git_cwd, unknown, reads)?
+        } else {
+            None
+        };
         return Ok(Some(super::apply::classify_git_apply(
             arguments,
             unknown,
             git_cwd,
             root.as_deref(),
-            super::apply::ApplyRewriteScope::Denied,
+            scope,
             reads,
         )));
     }

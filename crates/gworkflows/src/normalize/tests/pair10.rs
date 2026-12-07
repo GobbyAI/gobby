@@ -374,6 +374,32 @@ fn git_apply_vectors_replay_equal() {
 }
 
 #[test]
+fn node_git_apply_makes_no_root_lookup() {
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let observed = {
+        let mut reads = CheckoutReads::new(
+            EpochScope::Remote(Uuid::from_u128(19)),
+            "/project",
+            &local,
+            &mut backend,
+        );
+        git::classify_git_mutation(
+            &words(&["git", "apply", "sample.patch"]),
+            Some("/project"),
+            None,
+            &mut reads,
+        )
+    };
+    let metadata = observed
+        .expect("no backend read")
+        .expect("git apply metadata");
+    assert_eq!(metadata.kind, SegmentKind::Write);
+    assert!(metadata.repo_mutation && metadata.paths.is_empty() && metadata.extra.is_none());
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
 fn apply_rewrite_delimiter_is_fresh_lowercase_hex() {
     use crate::normalize::git::rewrite::new_delimiter;
     let delimiters: BTreeSet<String> = (0..16).map(|_| new_delimiter()).collect();
