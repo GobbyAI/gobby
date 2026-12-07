@@ -2,16 +2,31 @@
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
+use axum::http::request::Parts;
 use axum::http::{Response, StatusCode};
 use chrono::Utc;
-use gobby_core::admission;
+use gobby_core::admission::{self, Refusal};
 use gobby_core::domain_error::DomainErrorClass;
 use serde_json::{Value, json};
 
-use super::{detail, internal_error, json_response, mutations::refusal};
+use super::{admit, detail, internal_error, json_response};
+use crate::composer::{SELF_RELEASE, is_self_release};
 use crate::family::SessionsHost;
 use crate::model::isoformat;
 use crate::stop;
+
+/// The refusal for any caller but the unconfined ones `admit` passes. Election hands a
+/// confined browser to Python, which serves it no control route, so one that reaches a
+/// handler is refused here.
+fn refused(parts: &Parts) -> Option<Response<Body>> {
+    match admit(admission::of(parts)) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(
+            Refusal::new(StatusCode::FORBIDDEN, Some("browser_authority_refused")).into_response(),
+        ),
+        Err(refusal) => Some(refusal.into_response()),
+    }
+}
 
 fn stop_unavailable() -> Response<Body> {
     detail(
@@ -26,7 +41,7 @@ pub(super) async fn post_stop<S: SessionsHost>(
     request: Request,
 ) -> Response<Body> {
     let (parts, body) = request.into_parts();
-    if let Some(refused) = refusal(admission::of(&parts)) {
+    if let Some(refused) = refused(&parts) {
         return refused;
     }
     let Some(services) = host.session_services() else {
@@ -78,7 +93,7 @@ pub(super) async fn get_stop<S: SessionsHost>(
     request: Request,
 ) -> Response<Body> {
     let (parts, _) = request.into_parts();
-    if let Some(refused) = refusal(admission::of(&parts)) {
+    if let Some(refused) = refused(&parts) {
         return refused;
     }
     let Some(services) = host.session_services() else {
@@ -106,7 +121,7 @@ pub(super) async fn delete_stop<S: SessionsHost>(
     request: Request,
 ) -> Response<Body> {
     let (parts, _) = request.into_parts();
-    if let Some(refused) = refusal(admission::of(&parts)) {
+    if let Some(refused) = refused(&parts) {
         return refused;
     }
     let Some(services) = host.session_services() else {
@@ -136,7 +151,7 @@ pub(super) async fn release_composer<S: SessionsHost>(
     request: Request,
 ) -> Response<Body> {
     let (parts, _) = request.into_parts();
-    if let Some(refused) = refusal(admission::of(&parts)) {
+    if let Some(refused) = refused(&parts) {
         return refused;
     }
     let services = host.session_services();
@@ -149,7 +164,17 @@ pub(super) async fn release_composer<S: SessionsHost>(
             "Terminal manager not available",
         );
     };
-    match owner.0.release(&session_id, None).await {
+    // Python reads the caller from this header, stripped, before the ledger sees it.
+    let caller = parts
+        .headers
+        .get("x-gobby-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|caller| !caller.is_empty());
+    if is_self_release(caller, &session_id) {
+        return detail(StatusCode::FORBIDDEN, SELF_RELEASE);
+    }
+    match owner.0.release(&session_id, caller).await {
         Ok(terminal_id) => json_response(
             StatusCode::OK,
             &json!({
@@ -157,10 +182,10 @@ pub(super) async fn release_composer<S: SessionsHost>(
             }),
         ),
         Err(error) => {
-            let status = if error.class() == DomainErrorClass::Missing {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
+            let status = match error.class() {
+                DomainErrorClass::Forbidden => StatusCode::FORBIDDEN,
+                DomainErrorClass::Missing => StatusCode::NOT_FOUND,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
             };
             detail(status, error.message())
         }

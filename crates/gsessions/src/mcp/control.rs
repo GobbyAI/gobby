@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{context_project, failed};
-use crate::composer::ComposerReleasePort;
+use crate::composer::{ComposerReleasePort, SELF_RELEASE, is_self_release};
 use crate::refs::resolve_session_ref;
 
 const RELEASE_COMPOSER: &str = "Vouch that another session's composer is empty so automatic writes resume. Use after confirming the pane holds no draft or limit menu: a seat spawned before the composer ledger, or one held after a provider usage limit. A session cannot release its own composer.";
@@ -72,7 +72,19 @@ async fn release_composer(
             );
         }
     };
-    match owner.0.release(&session_id, None).await {
+    let caller = ctx
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|caller| !caller.is_empty());
+    if is_self_release(caller, &session_id) {
+        return Ok(json!({
+            "success": false,
+            "error": SELF_RELEASE,
+            "error_code": "self_release",
+        }));
+    }
+    match owner.0.release(&session_id, caller).await {
         Ok(terminal_id) => {
             Ok(json!({"success": true, "session_id": session_id, "terminal_id": terminal_id}))
         }

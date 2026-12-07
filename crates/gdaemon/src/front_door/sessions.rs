@@ -285,6 +285,7 @@ impl ComposerRelease for WorkerComposer {
                 WorkerComposerResult::Released(terminal) => Ok(terminal),
                 WorkerComposerResult::Refused { error_code, error } => {
                     let class = match error_code.as_str() {
+                        "self_release" => DomainErrorClass::Forbidden,
                         "no_live_terminal" => DomainErrorClass::Missing,
                         "ledger_unavailable" => DomainErrorClass::Unavailable,
                         _ => DomainErrorClass::Internal,
