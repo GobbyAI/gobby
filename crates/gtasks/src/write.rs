@@ -1,5 +1,5 @@
-//! Native task writes: create, update, delete, the dependency graph, comments and
-//! task annotations.
+//! Native task writes: create, update, delete, the dependency graph, comments, task
+//! annotations, claims and lifecycle transitions.
 //!
 //! Every entry point runs inside the shared fenced transaction
 //! (`Pool::transaction`), so a write under a revoked lease refuses before any
@@ -13,10 +13,12 @@ use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
 pub mod annotations;
+pub mod claims;
 pub mod comments;
 pub mod create;
 pub mod crud;
 pub mod dependencies;
+pub mod transitions;
 
 pub(crate) use crate::model::isoformat;
 pub use crate::policy::{ProtectionRefusal, protection_refusal};
@@ -54,6 +56,20 @@ pub enum WriteError {
     Protection(ProtectionRefusal),
     /// The protection policy could not be read for a project with a checkout.
     PolicyUnavailable(String),
+    /// A claim of a closed task (`TaskClosedError`, HTTP 400).
+    TaskClosed(String),
+    /// Another session holds the claim (`TaskAlreadyClaimedError`, HTTP 400).
+    AlreadyClaimed { task_id: String, claimed_by: String },
+    /// The claim matched no row yet no owner conflicts (Python's `RuntimeError`, HTTP 500).
+    ClaimUnresolved(String),
+    /// The task is already escalated (`TaskAlreadyEscalatedError`, HTTP 400).
+    AlreadyEscalated(String),
+    /// The claimant's seat lineage reaches a pipeline session, so team claim rules would
+    /// apply; they are not ported (task 26195). Nothing is written.
+    TeamScopeUnported { session_id: String },
+    /// The claimant has unclaimed edits a claim would adopt; adoption is not ported (S8).
+    /// Nothing is written.
+    UnadoptedEdits { session_id: String },
     /// The transaction itself failed, including a stale write fence.
     Transaction(TransactionError),
 }
@@ -88,6 +104,37 @@ impl fmt::Display for WriteError {
             Self::PolicyUnavailable(cause) => {
                 write!(f, "Task protection policy unavailable: {cause}")
             }
+            // src/gobby/storage/tasks/_transitions.py:159
+            Self::TaskClosed(task_id) => {
+                write!(f, "Cannot claim task {task_id}: task is closed")
+            }
+            // src/gobby/storage/tasks/_models.py:185-191
+            Self::AlreadyClaimed {
+                task_id,
+                claimed_by,
+            } => write!(
+                f,
+                "Task {task_id} is already claimed by session '{claimed_by}'"
+            ),
+            // src/gobby/storage/tasks/_transitions.py:229
+            Self::ClaimUnresolved(task_id) => {
+                write!(f, "Task {task_id} claim failed without a conflicting owner")
+            }
+            // src/gobby/storage/tasks/_models.py:71-77
+            Self::AlreadyEscalated(task_id) => write!(
+                f,
+                "Cannot escalate task {task_id}: task is already escalated."
+            ),
+            Self::TeamScopeUnported { session_id } => write!(
+                f,
+                "Session {session_id} runs under a pipeline team; native claims for team \
+                 seats wait on task 26195"
+            ),
+            Self::UnadoptedEdits { session_id } => write!(
+                f,
+                "Session {session_id} has unclaimed edits; native claims cannot adopt them \
+                 until the shared edit ledger lands"
+            ),
             Self::Transaction(error) => error.fmt(f),
         }
     }
