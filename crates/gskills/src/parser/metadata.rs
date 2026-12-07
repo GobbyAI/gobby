@@ -114,7 +114,7 @@ pub(super) fn parse(mut fields: Map<String, Value>, body: &str) -> Result<Parsed
     })
 }
 
-fn validate_runtime(runtime: Option<&Value>) -> Result<(), ParseError> {
+pub(super) fn validate_runtime(runtime: Option<&Value>) -> Result<(), ParseError> {
     let Some(runtime) = runtime else {
         return Ok(());
     };

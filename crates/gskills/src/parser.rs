@@ -62,6 +62,12 @@ pub struct ParsedSkill {
     pub warnings: Vec<String>,
 }
 
+/// Python `parser.validate_runtime_metadata`: check `metadata.gobby.runtime` when the
+/// metadata names one.
+pub fn validate_runtime_metadata(metadata: &Map<String, Value>) -> Result<(), ParseError> {
+    metadata::validate_runtime(metadata.get("gobby").and_then(|gobby| gobby.get("runtime")))
+}
+
 pub fn parse_skill(input: &[u8]) -> Result<ParsedSkill, ParseError> {
     if input.len() > MAX_SKILL_MD_BYTES {
         return Err(ParseError::SkillSize);

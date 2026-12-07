@@ -1,51 +1,210 @@
-use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::Pool;
+//! Skill registry operations: one transaction each, events only after commit.
+
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::presence::Presence;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::model::{RegistryEvent, SkillDetails, SkillStats, SkillSummary, SkillUpdate};
+use crate::parser::validate_runtime_metadata;
+use crate::repo::{self, Changes};
+
+/// PostgreSQL `unique_violation`, raised by migration 499's live-name slot.
+const UNIQUE_VIOLATION: &str = "23505";
 
 /// The dormant registry surface used by the storage contract tests.
 pub struct Registry {
-    _pool: Pool,
-    _publish: Box<dyn Fn(RegistryEvent) + Send + Sync>,
+    pool: Pool,
+    publish: Box<dyn Fn(RegistryEvent) + Send + Sync>,
+}
+
+/// A transaction closure's failure: a domain refusal it chose, or a database error.
+enum Failure {
+    Domain(DomainError),
+    Database(TransactionError),
+}
+
+impl From<TransactionError> for Failure {
+    fn from(error: TransactionError) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<DomainError> for Failure {
+    fn from(error: DomainError) -> Self {
+        Self::Domain(error)
+    }
+}
+
+impl From<Failure> for DomainError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Domain(error) => error,
+            Failure::Database(TransactionError::Server(error))
+                if error.code().map(|state| state.code()) == Some(UNIQUE_VIOLATION) =>
+            {
+                DomainError::new(
+                    DomainErrorClass::Conflict,
+                    "a live skill already holds this name in this scope",
+                )
+            }
+            Failure::Database(TransactionError::Pool(_) | TransactionError::Stale(_)) => {
+                DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "the skill registry is unavailable",
+                )
+            }
+            Failure::Database(error) => DomainError::internal(error),
+        }
+    }
+}
+
+fn missing(id: Uuid) -> Failure {
+    // Python's ValueError text: `Skill {skill_id} not found`.
+    Failure::Domain(DomainError::new(
+        DomainErrorClass::Missing,
+        format!("Skill {id} not found"),
+    ))
 }
 
 impl Registry {
     pub fn new(pool: Pool, publish: impl Fn(RegistryEvent) + Send + Sync + 'static) -> Self {
         Self {
-            _pool: pool,
-            _publish: Box::new(publish),
+            pool,
+            publish: Box::new(publish),
         }
     }
 
-    pub async fn list(&self, _project: Option<Uuid>) -> Result<Vec<SkillSummary>, DomainError> {
-        Ok(Vec::new())
+    /// Python `list_skills` with its default page.
+    pub async fn list(&self, project: Option<Uuid>) -> Result<Vec<SkillSummary>, DomainError> {
+        let rows = self
+            .pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                Ok(repo::list(tx, project, repo::LIST_LIMIT).await?)
+            })
+            .await?;
+        Ok(rows)
     }
 
-    pub async fn stats(&self, _project: Option<Uuid>) -> Result<SkillStats, DomainError> {
-        Ok(SkillStats::default())
+    /// Python `count_skills` for the scope, as `/api/skills/stats` reports `total`.
+    pub async fn stats(&self, project: Option<Uuid>) -> Result<SkillStats, DomainError> {
+        let total = self
+            .pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                Ok(repo::count(tx, project).await?)
+            })
+            .await?;
+        Ok(SkillStats {
+            total: u64::try_from(total).map_err(DomainError::internal)?,
+        })
     }
 
-    pub async fn delete(&self, _id: Uuid) -> Result<(), DomainError> {
+    /// Soft-delete a live skill and its files in one transaction, then publish one
+    /// `Deleted` event.
+    pub async fn delete(&self, id: Uuid) -> Result<(), DomainError> {
+        self.pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                if repo::soft_delete(tx, id).await? {
+                    Ok(())
+                } else {
+                    Err(missing(id))
+                }
+            })
+            .await?;
+        (self.publish)(RegistryEvent::Deleted { skill_id: id });
         Ok(())
     }
 
-    pub async fn restore(&self, _id: Uuid) -> Result<(), DomainError> {
+    /// Clear a skill's deletion and its files' deletions. A live row holding the name
+    /// in the same scope refuses with `Conflict` and nothing changes.
+    pub async fn restore(&self, id: Uuid) -> Result<(), DomainError> {
+        self.pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                if repo::restore(tx, id).await? {
+                    Ok(())
+                } else {
+                    Err(missing(id))
+                }
+            })
+            .await?;
         Ok(())
     }
 
-    pub async fn create_installed(&self, _id: Uuid, _name: &str) -> Result<(), DomainError> {
+    /// Insert an installed (global) skill. A live global row with the name refuses with
+    /// `Conflict`.
+    pub async fn create_installed(&self, id: Uuid, name: &str) -> Result<(), DomainError> {
+        self.pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                Ok(repo::insert_installed(tx, id, name).await?)
+            })
+            .await?;
         Ok(())
     }
 
+    /// Python `update_skill` from the HTTP body. Metadata is validated before any write.
     pub async fn update(
         &self,
-        _id: Uuid,
+        id: Uuid,
         request: SkillUpdate,
     ) -> Result<SkillDetails, DomainError> {
+        let changes = changes(request)?;
+        let (description, metadata) = self
+            .pool
+            .transaction(None, async |tx| -> Result<_, Failure> {
+                if !changes.is_empty() && !repo::update(tx, id, &changes).await? {
+                    return Err(missing(id));
+                }
+                repo::details(tx, id).await?.ok_or_else(|| missing(id))
+            })
+            .await?;
+        let metadata = metadata
+            .map(|text| serde_json::from_str::<Value>(&text))
+            .transpose()
+            .map_err(DomainError::internal)?;
         Ok(SkillDetails {
-            description: request.description.unwrap_or_default(),
-            metadata: request.metadata,
+            description,
+            metadata,
         })
+    }
+}
+
+/// Resolve presence into column changes. Python stores an empty `allowed_tools` list or
+/// an empty `metadata` mapping as NULL, and so does this.
+fn changes(request: SkillUpdate) -> Result<Changes, DomainError> {
+    if let Presence::Value(metadata) = &request.metadata {
+        validate_runtime_metadata(metadata)
+            .map_err(|error| DomainError::new(DomainErrorClass::Validation, error.to_string()))?;
+    }
+    let allowed_tools = nullable(request.allowed_tools, |tools| {
+        (!tools.is_empty()).then(|| Value::from(tools).to_string())
+    });
+    let metadata = nullable(request.metadata, |metadata: Map<String, Value>| {
+        (!metadata.is_empty()).then(|| Value::Object(metadata).to_string())
+    });
+    Ok(Changes {
+        name: request.name,
+        description: request.description,
+        content: request.content,
+        version: nullable(request.version, Some),
+        license: nullable(request.license, Some),
+        compatibility: nullable(request.compatibility, Some),
+        allowed_tools,
+        metadata,
+        enabled: request.enabled,
+        always_apply: request.always_apply,
+        injection_format: request.injection_format,
+    })
+}
+
+/// Absent keeps the column, null clears it, a value sets what `store` makes of it.
+fn nullable<T>(
+    field: Presence<T>,
+    store: impl FnOnce(T) -> Option<String>,
+) -> Option<Option<String>> {
+    match field {
+        Presence::Absent => None,
+        Presence::Null => Some(None),
+        Presence::Value(value) => Some(store(value)),
     }
 }

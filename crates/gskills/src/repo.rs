@@ -1,0 +1,206 @@
+//! Skills SQL over one open transaction. Every statement mirrors Python's
+//! `storage/skills/_metadata.py` and `_files.py`; the registry owns transaction
+//! boundaries and events.
+
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use uuid::Uuid;
+
+use crate::model::SkillSummary;
+
+/// Python `list_skills`'s default page (`limit: int = 50`).
+pub const LIST_LIMIT: i64 = 50;
+
+/// Live rows a scope sees: its own project's rows and global rows for a project,
+/// global rows only without one (Python `list_skills` and `count_skills`).
+const VISIBLE: &str = "deleted_at IS NULL
+    AND (project_id IS NULL OR ($1::uuid IS NOT NULL AND project_id = $1::uuid))";
+
+/// Python `list_skills`: with a project, one row per name, the project row ahead of a
+/// global one; ordered by name.
+pub async fn list(
+    tx: &Transaction<'_>,
+    project: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<SkillSummary>, TransactionError> {
+    let sql = format!(
+        "SELECT id, name FROM (
+             SELECT DISTINCT ON (name) id, name FROM skills
+              WHERE {VISIBLE}
+              ORDER BY name, (project_id IS NOT NULL) DESC
+         ) AS visible ORDER BY name ASC LIMIT $2"
+    );
+    let rows = tx.query(&sql, &[&project, &limit]).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| SkillSummary {
+            id: row.get(0),
+            name: row.get(1),
+        })
+        .collect())
+}
+
+/// Python `count_skills`: distinct names with a project, every row without one.
+/// Without a project, global names are unique among live rows (migration 499), so the
+/// distinct count equals Python's `COUNT(*)`.
+pub async fn count(tx: &Transaction<'_>, project: Option<Uuid>) -> Result<i64, TransactionError> {
+    let sql = format!(
+        "SELECT CASE WHEN $1::uuid IS NULL THEN COUNT(*) ELSE COUNT(DISTINCT name) END
+           FROM skills WHERE {VISIBLE}"
+    );
+    Ok(tx.query_one(&sql, &[&project]).await?.get(0))
+}
+
+/// Python `delete_skill` and `delete_skill_files`: soft-delete a live row and its live
+/// files. Returns false when no live row has `id`.
+pub async fn soft_delete(tx: &Transaction<'_>, id: Uuid) -> Result<bool, TransactionError> {
+    let deleted = tx
+        .execute(
+            "UPDATE skills SET deleted_at = now(), updated_at = now()
+              WHERE id = $1 AND deleted_at IS NULL",
+            &[&id],
+        )
+        .await?;
+    if deleted == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE skill_files SET deleted_at = now(), updated_at = now()
+          WHERE skill_id = $1 AND deleted_at IS NULL",
+        &[&id],
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Python `restore` and `_restore_skill_files`: clear `deleted_at` on the row, in any
+/// state, and on its deleted files. Returns false when no row has `id`.
+pub async fn restore(tx: &Transaction<'_>, id: Uuid) -> Result<bool, TransactionError> {
+    let restored = tx
+        .execute(
+            "UPDATE skills SET deleted_at = NULL, updated_at = now() WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+    if restored == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE skill_files SET deleted_at = NULL, updated_at = now()
+          WHERE skill_id = $1 AND deleted_at IS NOT NULL",
+        &[&id],
+    )
+    .await?;
+    Ok(true)
+}
+
+/// An installed (global) row with empty description and content.
+pub async fn insert_installed(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    name: &str,
+) -> Result<(), TransactionError> {
+    tx.execute(
+        "INSERT INTO skills (id, name, description, content, source)
+         VALUES ($1, $2, '', '', 'installed')",
+        &[&id, &name],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The columns one update sets, after the registry resolved presence. `None` keeps a
+/// column; for a nullable column `Some(None)` clears it. JSON columns carry their text.
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub content: Option<String>,
+    pub version: Option<Option<String>>,
+    pub license: Option<Option<String>>,
+    pub compatibility: Option<Option<String>>,
+    pub allowed_tools: Option<Option<String>>,
+    pub metadata: Option<Option<String>>,
+    pub enabled: Option<bool>,
+    pub always_apply: Option<bool>,
+    pub injection_format: Option<String>,
+}
+
+impl Changes {
+    /// Python's `update_skill` returns the row untouched when nothing is set.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.description.is_none()
+            && self.content.is_none()
+            && self.version.is_none()
+            && self.license.is_none()
+            && self.compatibility.is_none()
+            && self.allowed_tools.is_none()
+            && self.metadata.is_none()
+            && self.enabled.is_none()
+            && self.always_apply.is_none()
+            && self.injection_format.is_none()
+    }
+}
+
+/// Python `update_skill` on a live row: set `changes` and stamp `updated_at`. Returns
+/// false when no live row has `id`.
+pub async fn update(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    changes: &Changes,
+) -> Result<bool, TransactionError> {
+    let updated = tx
+        .execute(
+            "UPDATE skills SET
+                 name = COALESCE($2::text, name),
+                 description = COALESCE($3::text, description),
+                 content = COALESCE($4::text, content),
+                 version = CASE WHEN $5::bool THEN $6::text ELSE version END,
+                 license = CASE WHEN $7::bool THEN $8::text ELSE license END,
+                 compatibility = CASE WHEN $9::bool THEN $10::text ELSE compatibility END,
+                 allowed_tools =
+                     CASE WHEN $11::bool THEN $12::text::jsonb ELSE allowed_tools END,
+                 metadata = CASE WHEN $13::bool THEN $14::text::jsonb ELSE metadata END,
+                 enabled = COALESCE($15::bool, enabled),
+                 always_apply = COALESCE($16::bool, always_apply),
+                 injection_format = COALESCE($17::text, injection_format),
+                 updated_at = now()
+              WHERE id = $1 AND deleted_at IS NULL",
+            &[
+                &id,
+                &changes.name,
+                &changes.description,
+                &changes.content,
+                &changes.version.is_some(),
+                &changes.version.as_ref().and_then(Option::as_deref),
+                &changes.license.is_some(),
+                &changes.license.as_ref().and_then(Option::as_deref),
+                &changes.compatibility.is_some(),
+                &changes.compatibility.as_ref().and_then(Option::as_deref),
+                &changes.allowed_tools.is_some(),
+                &changes.allowed_tools.as_ref().and_then(Option::as_deref),
+                &changes.metadata.is_some(),
+                &changes.metadata.as_ref().and_then(Option::as_deref),
+                &changes.enabled,
+                &changes.always_apply,
+                &changes.injection_format,
+            ],
+        )
+        .await?;
+    Ok(updated == 1)
+}
+
+/// A live row's description and metadata text, as Python's `get_skill` serves them.
+pub async fn details(
+    tx: &Transaction<'_>,
+    id: Uuid,
+) -> Result<Option<(String, Option<String>)>, TransactionError> {
+    let row = tx
+        .query_opt(
+            "SELECT description, metadata::text FROM skills
+              WHERE id = $1 AND deleted_at IS NULL",
+            &[&id],
+        )
+        .await?;
+    Ok(row.map(|row| (row.get(0), row.get(1))))
+}
