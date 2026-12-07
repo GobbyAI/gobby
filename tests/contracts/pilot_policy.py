@@ -828,8 +828,11 @@ WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 MULTIPART_TYPE = "multipart/form-data"
 
 
-def _write_body(request: httpx.Request, case: Mapping[str, Any], run_root: Path) -> Any:
-    """A write request's JSON body; a multipart/form-data body is checked part by part instead.
+def _write_body(
+    request: httpx.Request, case: Mapping[str, Any], run_root: Path, policy: Mapping[str, Any]
+) -> Any:
+    """A write request's JSON body; a multipart/form-data body is checked part by part instead,
+    with the policy's reviewed part exemptions.
 
     The body is parsed as JSON only under a JSON content type, and any other content type is
     refused. ``read`` keeps a streamed body replayable, so the transport sends the same bytes.
@@ -845,11 +848,16 @@ def _write_body(request: httpx.Request, case: Mapping[str, Any], run_root: Path)
         return _json_body(request)
     if media == MULTIPART_TYPE:
         # Imported here: the multipart check imports this module's refusal type.
-        from tests.contracts.pilot_policy_multipart import check_multipart_body
+        from tests.contracts.pilot_policy_multipart import check_multipart_body, load_part_allowed
 
         operator = _operator_key(run_root)
         check_multipart_body(
-            request.content, params, case=case, run_root=run_root, operator=operator
+            request.content,
+            params,
+            case=case,
+            run_root=run_root,
+            operator=operator,
+            allowed=load_part_allowed(policy),
         )
         return None
     raise _refuse(
@@ -1131,7 +1139,7 @@ def check_send(
         if header
     )
     _check_headers(request, case, policy, landed, signed)
-    body = _write_body(request, case, run_root) if method in WRITE_METHODS else None
+    body = _write_body(request, case, run_root, policy) if method in WRITE_METHODS else None
     if landed and _landed_pairs(policy, method, path):
         tools = {(str(t["server"]), str(t["tool"])) for t in policy["landed"].get("tools", [])}
         for server, tool, _arguments in _inner_calls(path, route_shape(path), body):
