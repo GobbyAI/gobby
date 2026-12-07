@@ -1,11 +1,16 @@
-use gobby_workflows::normalize::cwd_directory_segments;
+use gobby_workflows::normalize::{cwd_directory_segments, cwd_scoped_segments};
 use serde_json::Value;
 
 use super::rule_n2_support::Handler;
 
-const HANDLERS: &[(&str, Handler)] = &[("cwd_directory_segments", |input| {
-    cwd_directory_segments(input).expect("cwd row")
-})];
+const HANDLERS: &[(&str, Handler)] = &[
+    ("cwd_directory_segments", |input| {
+        cwd_directory_segments(input).expect("cwd row")
+    }),
+    ("cwd_scoped_segments", |input| {
+        cwd_scoped_segments(input).expect("cwd row")
+    }),
+];
 
 fn cwd_vectors(entry: &str, group: &str) -> (Handler, Vec<Value>) {
     let run = HANDLERS

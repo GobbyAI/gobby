@@ -1,14 +1,16 @@
 //! Path- and operation-scoped filesystem fallback for indexed navigation
-//! (`code_navigation_recovery.py:155-624`).
+//! (`code_navigation_recovery.py:96-152,155-624`).
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gobby_core::git_child::GitExit;
+use regex::Regex;
 use gobby_core::tool_outcomes::tool_outcome_from_data;
 use serde_json::{Map, Value, json};
 
@@ -220,6 +222,82 @@ fn git_ignored<B: NodeCheckoutBackend>(
         .filter(|path| echoed.contains(&pure(path)))
         .cloned()
         .collect()
+}
+
+/// A `symbol-at` operand's trailing `:line` or `:line:column`, before an optional
+/// final newline as Python's `$` allows.
+static SYMBOL_AT_POSITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r":\d+(?::\d+)?(\n?)\z").expect("symbol-at position pattern"));
+
+/// `gcode_targets`: a gcode command's path operands, never a search query or an
+/// option value.
+pub(crate) fn gcode_targets(parts: &[String], command: &str) -> Vec<String> {
+    const VALUE_OPTIONS: [&str; 14] = [
+        "--project",
+        "--format",
+        "--limit",
+        "--offset",
+        "--token-budget",
+        "--language",
+        "--kind",
+        "-m",
+        "--max-count",
+        "-g",
+        "--glob",
+        "-A",
+        "-B",
+        "-C",
+    ];
+    let subcommand = command.strip_prefix("gcode ").unwrap_or(command);
+    let searches = matches!(
+        subcommand,
+        "grep" | "search" | "search-symbol" | "search-text" | "search-content"
+    );
+    if !searches && !matches!(subcommand, "outline" | "symbol-at" | "tree") {
+        return Vec::new();
+    }
+    let mut start = 1;
+    while let Some(part) = parts.get(start) {
+        if matches!(part.as_str(), "--project" | "--format") {
+            start += 2;
+        } else if part.starts_with('-') {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    let mut operands: Vec<String> = Vec::new();
+    let mut index = start + 1;
+    while let Some(token) = parts.get(index) {
+        if token == "--" {
+            operands.extend(parts[index + 1..].iter().cloned());
+            break;
+        }
+        if VALUE_OPTIONS.contains(&token.as_str()) {
+            index += 2;
+            continue;
+        }
+        if !token.starts_with('-') {
+            operands.push(token.clone());
+        }
+        index += 1;
+    }
+    if searches {
+        return match operands.get(1..) {
+            Some(paths) if !paths.is_empty() => paths.to_vec(),
+            _ => vec![".".to_owned()],
+        };
+    }
+    if subcommand == "symbol-at" {
+        return operands
+            .iter()
+            .map(|operand| SYMBOL_AT_POSITION.replace(operand, "${1}").into_owned())
+            .collect();
+    }
+    if operands.is_empty() && subcommand == "tree" {
+        return vec![".".to_owned()];
+    }
+    operands
 }
 
 /// The excluded paths, asking Git once per repository per call. Nothing carries across

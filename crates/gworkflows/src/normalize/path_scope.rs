@@ -12,7 +12,7 @@ use super::pyre::py_strip;
 use super::segments::truthy;
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend, PathKind};
 
-const READ_OPERAND_PATHS: &str = "_canonical_read_operand_paths";
+pub(crate) const READ_OPERAND_PATHS: &str = "_canonical_read_operand_paths";
 const SCRATCHPAD_MARKERS: [&str; 6] = [
     "agent-scratchpad",
     "agent-scratchpads",

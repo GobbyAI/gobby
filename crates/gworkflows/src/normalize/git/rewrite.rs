@@ -12,6 +12,8 @@ use std::sync::LazyLock;
 
 /// Internal channel from the git classifier to the Bash normalizer. Never event data.
 pub(crate) const VALIDATED_APPLY_TEXT: &str = "_validated_apply_text";
+/// The event field that carries the validated `git apply` rewrite to the rule layer.
+pub(crate) const APPLY_REWRITE_KEY: &str = "_validated_apply_command";
 /// The patch file the hook read, published so read rules see the read.
 pub(crate) const APPLY_READ_PATHS_KEY: &str = "canonical_read_file_paths";
 

@@ -130,7 +130,7 @@ pub(crate) enum ShellProgram {
 /// The script-body reads one top-level shell command may make (`_script_reads_left`).
 ///
 /// A top-level command grants the budget; nested programs share it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ScriptReads {
     left: usize,
 }

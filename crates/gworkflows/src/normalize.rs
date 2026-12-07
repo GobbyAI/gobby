@@ -15,6 +15,7 @@ macro_rules! dormant_modules {
 }
 dormant_modules!(
     archives,
+    canonical,
     commands,
     compound,
     pub(crate) cwd,
@@ -23,8 +24,10 @@ dormant_modules!(
     git,
     interpreter_segments,
     interpreters,
+    mcp,
     metadata,
     pub(crate) navigation,
+    notifications,
     operands,
     patch,
     pub(crate) path_scope,
@@ -35,7 +38,11 @@ dormant_modules!(
     sed,
     pub(crate) segments,
     shell_execution,
+    tool_input,
+    tools,
 );
+#[cfg(feature = "test-support")]
+pub use canonical::cwd_scoped_segments;
 #[cfg(feature = "test-support")]
 pub mod scope_probes;
 #[cfg(feature = "test-support")]
