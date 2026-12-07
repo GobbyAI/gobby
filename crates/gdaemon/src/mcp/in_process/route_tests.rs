@@ -4,8 +4,12 @@
 
 use std::path::PathBuf;
 
-use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
-use tokio::sync::Notify;
+use axum::http::Response;
+use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use gobby_core::family::{
+    BackendStatus, ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
+};
+use tokio::sync::{Notify, watch};
 
 use super::*;
 use crate::mcp::in_process::shared_dispatch;
@@ -220,11 +224,28 @@ impl CallerSessions for Verified {
     }
 }
 
-fn context(extensions: Extensions) -> FamilyContext {
+/// The internal-call leg the runtime needs before it builds its session table; no test here
+/// forwards through it.
+struct NoBackend;
+
+impl InternalCall for NoBackend {
+    fn forward<'a>(
+        &'a self,
+        _: &'a Parts,
+        _: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async { Err(InternalCallError::Unavailable) })
+    }
+}
+
+fn context(
+    extensions: Extensions,
+    backend: Option<watch::Receiver<BackendStatus>>,
+) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
-        backend: None,
+        backend,
         lease: None,
         budget: None,
         serve_pool: None,
@@ -243,6 +264,8 @@ struct Gateway {
     probe: Arc<Probe>,
     ctx: FamilyContext,
     runtime: Arc<NativeRuntime>,
+    /// Keeps the backend watch the runtime's session table follows open.
+    _status: watch::Sender<BackendStatus>,
 }
 
 impl Gateway {
@@ -262,7 +285,9 @@ impl Gateway {
         let mut extensions = Extensions::new();
         extensions.insert(tools);
         extensions.insert(probe.slot.clone());
-        let started = context(extensions.clone());
+        extensions.insert(Arc::new(NoBackend) as Arc<dyn InternalCall>);
+        let (status, backend) = watch::channel(BackendStatus::Starting { pid: 100 });
+        let started = context(extensions.clone(), Some(backend.clone()));
         let runtime = runtime::start(
             &started,
             "127.0.0.1",
@@ -271,7 +296,7 @@ impl Gateway {
         )
         .await;
         extensions.insert(runtime);
-        let ctx = context(extensions);
+        let ctx = context(extensions, Some(backend));
         fill_native_tools(&ctx);
         let runtime = ctx
             .extension::<NativeRuntime>()
@@ -283,6 +308,7 @@ impl Gateway {
             probe,
             ctx,
             runtime,
+            _status: status,
         }
     }
 
@@ -421,7 +447,7 @@ async fn the_shared_dispatcher_reads_the_bags_filled_slot() {
     );
     assert_eq!(gateway.probe.handled(), [handled("echo")]);
     assert!(
-        shared_dispatch(&context(Extensions::new())).is_none(),
+        shared_dispatch(&context(Extensions::new(), None)).is_none(),
         "a composition with no slot has no dispatcher"
     );
 }
