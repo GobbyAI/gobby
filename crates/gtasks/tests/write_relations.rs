@@ -236,7 +236,9 @@ fn comments_keep_thread_and_evidence_integrity() -> Result<()> {
             let kind = body["author_type"]
                 .as_str()
                 .context("recorded protected kind")?;
-            let author = body["author"].as_str().context("recorded protected author")?;
+            let author = body["author"]
+                .as_str()
+                .context("recorded protected author")?;
             client
                 .execute(
                     "UPDATE task_comments SET author_type = $1, author = $2 WHERE id = $3::text::uuid",
@@ -475,6 +477,94 @@ async fn declared_files(client: &Client, pool: &Pool) -> Result<()> {
 }
 
 #[test]
+fn concurrent_declared_replacements_leave_one_complete_set() -> Result<()> {
+    with_relations(async |mut client, pool, _| {
+        let gate = client.transaction().await?;
+        gate.query_one(
+            "SELECT id FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+            &[&ROOT],
+        )
+        .await?;
+        let open_gate = async {
+            // Before serialization, each writer passes DELETE and waits on the FK check.
+            // Once serialized, they wait here before DELETE. Include indirect blockers.
+            let blocked = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let row = gate
+                        .query_one(
+                            "WITH RECURSIVE waiting(pid) AS (
+                             SELECT pg_backend_pid()
+                             UNION
+                             SELECT pending.pid FROM waiting
+                             JOIN pg_locks AS pending ON NOT pending.granted
+                             WHERE waiting.pid = ANY(pg_blocking_pids(pending.pid))
+                         )
+                         SELECT count(*) FROM waiting WHERE pid <> pg_backend_pid()",
+                            &[],
+                        )
+                        .await?;
+                    if row.get::<_, i64>(0) == 2 {
+                        return Ok::<_, tokio_postgres::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            gate.commit().await?;
+            blocked.context("both declared-file writers must reach the held task lock")??;
+            Ok::<_, anyhow::Error>(())
+        };
+        let first = ["first-a.rs".to_owned(), "first-b.rs".to_owned()];
+        let second = ["second-a.rs".to_owned(), "second-b.rs".to_owned()];
+        let (opened, first_result, second_result) = tokio::join!(
+            open_gate,
+            replace_declared_files(&pool, ROOT, &first),
+            replace_declared_files(&pool, ROOT, &second),
+        );
+        opened?;
+        ensure!(first_result? == first && second_result? == second);
+        let stored = declared_rows(&client).await?;
+        ensure!(
+            stored == json!({"first-a.rs": "manual", "first-b.rs": "manual"})
+                || stored == json!({"second-a.rs": "manual", "second-b.rs": "manual"}),
+            "concurrent replacements stored {stored}; expected one complete submitted set",
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn description_heading_matches_python_whitespace() -> Result<()> {
+    with_relations(async |client, pool, _| {
+        let description = "Existing\n\n##\u{1c}First\u{1f}\nOriginal body";
+        client
+            .execute(
+                "UPDATE tasks SET description = $2 WHERE id = $1::text::uuid",
+                &[&ROOT, &description],
+            )
+            .await?;
+        let appended =
+            append_description_section(&pool, ROOT, "\u{1d}First\u{1e}", "Duplicate").await?;
+        ensure!(
+            !appended,
+            "append duplicated a heading padded with Python whitespace"
+        );
+        let actual: String = client
+            .query_one(
+                "SELECT description FROM tasks WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?
+            .get(0);
+        ensure!(
+            actual == description,
+            "duplicate append changed the description"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn annotations_and_artifacts_keep_atomic_rows() -> Result<()> {
     // S1 gates native caller-facing annotations. S8 also gates observed files. The Python
     // TestUpdateObservedFiles exercises no linked commits and Git failure without replacement.
@@ -581,6 +671,15 @@ fn events_follow_commit_only() -> Result<()> {
                 status == StatusCode::OK,
                 "comment creation returned {status} {inserted}"
             );
+            for field in ["created_at", "updated_at"] {
+                ensure!(
+                    inserted[field]
+                        .as_str()
+                        .is_some_and(|time| time.ends_with('Z')),
+                    "HTTP {field} is not UTC Z: {}",
+                    inserted[field]
+                );
+            }
             ids.push(
                 inserted["id"]
                     .as_str()
@@ -620,12 +719,20 @@ fn events_follow_commit_only() -> Result<()> {
             );
             ensure!(publication.event["task_id"] == id && publication.event["task"]["id"] == id);
             ensure!(publication.event["task"]["task_id"] == ROOT);
-            ensure!(
-                publication
-                    .frames
-                    .iter()
-                    .any(|frame| frame["event"] == expected["event"] && frame["task_id"] == id)
-            );
+            let frame = publication
+                .frames
+                .iter()
+                .find(|frame| frame["event"] == expected["event"] && frame["task_id"] == id)
+                .context("committed comment WebSocket frame")?;
+            for field in ["created_at", "updated_at"] {
+                ensure!(
+                    frame["task"][field]
+                        .as_str()
+                        .is_some_and(|time| time.ends_with("+00:00")),
+                    "WebSocket {field} is not isoformat UTC: {}",
+                    frame["task"][field]
+                );
+            }
         }
         Ok(())
     })
