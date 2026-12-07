@@ -202,7 +202,7 @@ async fn replay_context(
     };
     let mut request = request
         .header("authorization", format!("Bearer {token}"))
-        .body(())?;
+        .body(axum::body::Body::empty())?;
     state
         .auth
         .authenticate(&mut request)

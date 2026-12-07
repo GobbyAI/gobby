@@ -152,7 +152,7 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
     let state = FrontDoorState::new("127.0.0.1:1".parse()?, BackendState::Down, Arc::new(auth));
     let mut request = Request::post("/mcp")
         .header("authorization", format!("Bearer {key}"))
-        .body(())?;
+        .body(axum::body::Body::empty())?;
     state
         .auth
         .authenticate(&mut request)
