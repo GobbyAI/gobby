@@ -801,7 +801,7 @@ async fn drain_holds_a_periodic_request_only_to_its_own_deadline() {
     let origin = Instant::now();
     let in_flight = spawn_reply(accept(&rig.client, poll("7:alpha:1"), "the in-flight poll"));
     assert!(began(&worker, 1).await, "the poll is in flight");
-    sleep(20 * SECOND).await;
+    sleep(100 * SECOND).await;
 
     let state = timeout(SETTLE, rig.driver.drain())
         .await
@@ -814,7 +814,7 @@ async fn drain_holds_a_periodic_request_only_to_its_own_deadline() {
     assert_eq!(
         Instant::now() - origin,
         PERIODIC_DEADLINE,
-        "the poll is cut at its own 30 s deadline, 10 s after the drain began"
+        "the poll is cut at its own 120 s deadline, 20 s after the drain began"
     );
     let (outcome, at) = settled(in_flight).await;
     assert_eq!(outcome.err(), Some(ExchangeError::Unknown));
@@ -823,7 +823,7 @@ async fn drain_holds_a_periodic_request_only_to_its_own_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wedged_periodic_request_is_unknown_at_thirty_seconds_then_retires() {
+async fn wedged_periodic_request_is_unknown_at_its_deadline_then_retires() {
     let worker = FakeWorker::new(GENERATION);
     worker.script(POLL, &[Answer::Wedged]);
     let mut rig = rig(&worker);
@@ -837,11 +837,7 @@ async fn wedged_periodic_request_is_unknown_at_thirty_seconds_then_retires() {
         Some(ExchangeError::Unknown),
         "a wedged periodic request is Unknown"
     );
-    assert_eq!(
-        at - origin,
-        PERIODIC_DEADLINE,
-        "at the 30 s periodic deadline"
-    );
+    assert_eq!(at - origin, PERIODIC_DEADLINE, "at the periodic deadline");
     run_ready().await;
     assert_eq!(retires(&mut rig.retires), [retire(GENERATION)]);
     assert_eq!(rig.driver.state(), ExchangeState::Retired);
@@ -1757,3 +1753,34 @@ async fn client_reports_the_generation_its_exchange_serves() {
 
 #[path = "tests/fence.rs"]
 mod fence;
+
+/// A written periodic op whose worker stalls 35 s is still in flight, retires nothing and keeps
+/// the generation open; only a stall past 120 s cuts it and retires the generation.
+#[tokio::test(start_paused = true)]
+async fn a_written_periodic_op_stalled_35_s_retires_nothing_and_is_cut_at_120_s() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let worker = FakeWorker::new(GENERATION);
+    worker.script(POLL, &[Answer::Wedged]);
+    let mut rig = rig(&worker);
+    let origin = Instant::now();
+    let in_flight = spawn_reply(accept(&rig.client, poll("7:alpha:1"), "the poll"));
+    assert!(began(&worker, 1).await, "the poll is in flight");
+
+    sleep(35 * SECOND).await;
+    run_ready().await;
+    assert!(
+        retires(&mut rig.retires).is_empty(),
+        "a 35 s stall retires nothing"
+    );
+    assert_eq!(rig.driver.state(), ExchangeState::Open);
+    assert!(
+        !in_flight.is_finished(),
+        "the poll is still in flight at 35 s"
+    );
+
+    let (outcome, at) = settled(in_flight).await;
+    assert_eq!(outcome.err(), Some(ExchangeError::Unknown));
+    assert_eq!(at - origin, 120 * SECOND, "the poll is cut at 120 s");
+    run_ready().await;
+    assert_eq!(retires(&mut rig.retires), [retire(GENERATION)]);
+}
