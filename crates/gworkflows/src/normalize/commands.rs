@@ -127,15 +127,14 @@ pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> E
     let mut directory_proven = true;
     while let Some(first) = parts.first() {
         let command = shell_command_name(first);
-        let index;
-        if command == "rtk"
+        let index = if command == "rtk"
             && parts.get(1).is_some_and(|next| {
                 matches!(next.as_str(), "uv" | "ruff" | "npx" | "bunx" | "prettier")
             })
         {
             // These RTK routes preserve the runner/formatter argv. Other RTK
             // subcommands (e.g. format, read, recall) have their own semantics.
-            index = 1;
+            1
         } else if command == "uv" || command == "uvx" {
             let uv_command = command == "uv";
             let mut tool_run = !uv_command;
@@ -178,7 +177,7 @@ pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> E
                 let name = tool.split_once('@').map_or(tool.as_str(), |(name, _)| name);
                 *tool = name.to_owned();
             }
-            index = end;
+            end
         } else if command == "npx" || command == "bunx" {
             let end = wrapper_options_end(&parts, 1, &["--package", "-p"]);
             read_only &= parts
@@ -218,10 +217,10 @@ pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> E
             if parts.get(end).map(String::as_str) != Some("-m") {
                 break;
             }
-            index = end + 1;
+            end + 1
         } else {
             break;
-        }
+        };
         parts = parts.get(index..).unwrap_or_default().to_vec();
     }
     ExecutionCommand {
