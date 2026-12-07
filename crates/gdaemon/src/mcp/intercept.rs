@@ -800,7 +800,7 @@ async fn dispatched(
             if let Some(object) = result.as_object_mut()
                 && object.get("success") == Some(&Value::Bool(true))
             {
-                object.remove("success");
+                object.shift_remove("success");
             }
             result
         }
