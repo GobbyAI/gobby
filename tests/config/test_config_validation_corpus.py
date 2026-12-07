@@ -87,6 +87,7 @@ from gobby.config.ui import UIConfig
 from gobby.config.validation_detection import ValidationCommandWrapper
 from gobby.config.validation_matchers import ValidationCommandMatcher
 from gobby.config.voice import OpenAICompatibleAudioBindingConfig, VoiceConfig
+from gobby.llm.sdk_utils import minimum_additional_context_limit
 from gobby.storage.config_mutations import ConfigMutations, ConfigValidationError
 from gobby.telemetry.config import TelemetrySettings
 
@@ -320,11 +321,14 @@ PORT_FUNCTIONS: dict[str, tuple[str, ...]] = {
         "gobby.telemetry.config.TelemetrySettings.validate_sample_rate",
         PATH_VALIDATOR,
     ),
-    # V43, the context-limit floor, lands at pair 43-44; no case here goes below it.
     "hooks": ("gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits",),
     "code_index": (
         "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_cron",
         "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone",
+    ),
+    "hooks_floor": (
+        "gobby.config.hooks.HookTimeoutConfig.require_context_limit_floor",
+        "gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits",
     ),
 }
 # Validators that never raise: their cases show the effect instead of a refusal.
@@ -1620,6 +1624,28 @@ def _hooks_cases() -> list[PortCase]:
     ]
 
 
+def _hooks_floor_cases() -> list[PortCase]:
+    floor = "gobby.config.hooks.HookTimeoutConfig.require_context_limit_floor"
+    normalize = "gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits"
+    default = "additional_context_limit"
+    overrides = "additional_context_limits"
+    minimum = minimum_additional_context_limit()
+    below = minimum - 1
+    providers = ("claude", "grok", "codex", "droid", "agy")
+    rows: list[tuple[str, Expectation, dict[str, object]]] = [
+        (floor, "accept", {default: minimum}),
+        (floor, "reject", {default: below}),
+        (normalize, "accept", {overrides: dict.fromkeys(providers, minimum)}),
+        (normalize, "reject", {overrides: {"": below}}),
+        (normalize, "reject", {overrides: {"claude": minimum, " Claude ": below}}),
+    ]
+    rows.extend((normalize, "reject", {overrides: {p: below}}) for p in providers)
+    return [
+        PortCase("hooks_floor", function, expect, value, HookTimeoutConfig)
+        for function, expect, value in rows
+    ]
+
+
 def _code_index_cases() -> list[PortCase]:
     """Names every host answers alike.
 
@@ -1723,6 +1749,7 @@ PORT_CASES: tuple[PortCase, ...] = (
     *_daemon_cases(),
     *_misc_model_cases(),
     *_hooks_cases(),
+    *_hooks_floor_cases(),
     *_code_index_cases(),
 )
 

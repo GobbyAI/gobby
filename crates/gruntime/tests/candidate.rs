@@ -17,6 +17,7 @@ const CORPUS: &str = include_str!("fixtures/candidate_validation_corpus.json");
 #[serde(rename_all = "camelCase")]
 struct Corpus {
     candidates: Vec<CandidateCase>,
+    floor_rows: Vec<CandidateCase>,
     lax_only: Vec<LaxOnlyCase>,
     mutations: Vec<MutationCase>,
     #[cfg(unix)]
@@ -128,10 +129,10 @@ fn tree_difference(
     Ok((expected.as_ref() != Some(&actual)).then(|| format!("{}: {actual}", case.name)))
 }
 
-#[test]
-fn candidates_match_python() -> Result<()> {
+fn check_candidates(cases: Vec<CandidateCase>) -> Result<()> {
+    ensure!(!cases.is_empty(), "no candidates recorded");
     let mut differences = Vec::new();
-    for case in corpus()?.candidates {
+    for case in cases {
         let stored = StoredConfig {
             overrides: pairs(&case.values)?,
             bindings: bindings(&case.bindings),
@@ -140,6 +141,16 @@ fn candidates_match_python() -> Result<()> {
     }
     ensure!(differences.is_empty(), "{}", differences.join("\n"));
     Ok(())
+}
+
+#[test]
+fn candidates_match_python() -> Result<()> {
+    check_candidates(corpus()?.candidates)
+}
+
+#[test]
+fn floor_rows_match_python() -> Result<()> {
+    check_candidates(corpus()?.floor_rows)
 }
 
 #[test]

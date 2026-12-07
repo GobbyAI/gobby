@@ -173,6 +173,11 @@ fn provider_key_rules_in_python_order() -> Result<()> {
     port_cases_match("hooks", port_is("hooks"))
 }
 
+#[test]
+fn context_limit_floor_uses_ingress_minimum() -> Result<()> {
+    port_cases_match("hooks_floor", port_is("hooks_floor"))
+}
+
 /// V74 never runs its own message: the Literal check refuses first.
 #[test]
 fn injection_format_answers_the_literal_message() -> Result<()> {
