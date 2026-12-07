@@ -6,6 +6,8 @@ mod class_b;
 pub(crate) mod fixture;
 #[path = "ui_dispatch/production.rs"]
 mod production;
+#[path = "ui_dispatch/scope.rs"]
+mod scope;
 
 mod preflight {
     use std::collections::BTreeMap;
