@@ -30,7 +30,5 @@
       }
     }
   ],
-  "mask": [
-    "/response/body/repo_path"
-  ]
+  "mask": []
 }
