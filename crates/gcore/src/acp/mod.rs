@@ -154,7 +154,7 @@ pub use session::extract_session_infos;
 pub struct AcpClient {
     conn: Arc<protocol::Connection>,
     #[cfg(any(unix, windows))]
-    process: crate::child::Supervised,
+    process: crate::child::OwnedChild,
     sandbox_cleanup: launch::SandboxCleanup,
     session_id: Option<SessionId>,
     cwd: PathBuf,

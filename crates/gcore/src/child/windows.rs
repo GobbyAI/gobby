@@ -1,6 +1,6 @@
-//! Windows watchdog (`child_supervisor.py`): the watchdog joins a kill-on-close job before it
-//! starts the provider, so the provider and every descendant are in the job before any provider
-//! code runs. Cleanup is forced platform termination of the job.
+//! Windows watchdog (`child_supervisor.py`): the watchdog starts the provider suspended inside a
+//! kill-on-close job of its own, so the provider and every descendant are in the job before any
+//! provider code runs. The watchdog stays outside the job so it can report the stop it ran.
 //!
 //! Admission comes from launch and kernel identity, never from a request field: the expected
 //! owner is the watchdog's parent at entry, pinned by a process handle whose creation time
@@ -11,13 +11,14 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
-use std::path::Path;
-use std::process::Stdio;
-use std::sync::Arc;
+use std::os::windows::io::{
+    AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle,
+};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
@@ -34,9 +35,8 @@ use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
@@ -48,22 +48,21 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
+use super::ProviderEnvironment;
+use super::run::{ChildError, StopLadder};
 use super::watchdog::{
-    LaunchReply, LaunchRequest, WATCHDOG_REFUSED, read_frame, read_reply, write_frame, write_reply,
+    FailClass, LaunchReply, StdioMode, StopRequest, WATCHDOG_REFUSED, decode_request, read_frame,
+    write_reply,
 };
 pub(super) use super::windows_spawn::OneShot;
-use super::{LaunchError, ProviderEnvironment};
+use super::windows_spawn::{attach_to_job, null_device};
+
+mod owned;
+pub(super) use owned::Watched;
 
 const PIPE_PREFIX: &str = r"\\.\pipe\gobby-child-";
 const POLL_INTERVAL_MS: u32 = 1000;
 const CONNECT_POLL: Duration = Duration::from_millis(10);
-
-/// A watched provider: the watchdog child plus the owner end of its liveness channel.
-pub struct Supervised {
-    /// The watchdog; the provider inherits its standard streams.
-    pub watchdog: tokio::process::Child,
-    _channel: File,
-}
 
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().collect()
@@ -184,101 +183,6 @@ fn blocking_mode(pipe: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
-/// Starts the watchdog `executable` with argv `[executable, dispatch_arg, pipe]`, accepts only
-/// that watchdog on an owner-only pipe, sends the launch request and waits for its reply. The
-/// provider runs with exactly `env`, in `cwd`.
-pub async fn launch_watched(
-    executable: &Path,
-    dispatch_arg: &OsStr,
-    argv: &[OsString],
-    env: &ProviderEnvironment,
-    cwd: &Path,
-) -> Result<Supervised, LaunchError> {
-    let name = format!("{PIPE_PREFIX}{}", uuid::Uuid::new_v4().simple());
-    let pipe = create_pipe(&name).map_err(LaunchError::Channel)?;
-    let mut watchdog = tokio::process::Command::new(executable);
-    watchdog
-        .arg(dispatch_arg)
-        .arg(&name)
-        .env_clear()
-        .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = watchdog.spawn().map_err(LaunchError::Start)?;
-    drop(watchdog);
-    loop {
-        match connected(&pipe) {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(error) => {
-                let _ = child.kill().await;
-                return Err(LaunchError::Channel(error));
-            }
-        }
-        if !matches!(child.try_wait(), Ok(None)) {
-            return Err(LaunchError::Exited);
-        }
-        tokio::time::sleep(CONNECT_POLL).await;
-    }
-    let expected = child.id();
-    if expected.is_none() || client_pid(&pipe) != expected {
-        let _ = child.kill().await;
-        return Err(LaunchError::Refused);
-    }
-    if let Err(error) = blocking_mode(&pipe) {
-        let _ = child.kill().await;
-        return Err(LaunchError::Channel(error));
-    }
-    let channel = File::from(pipe);
-
-    let request = LaunchRequest {
-        owner: std::process::id(),
-        argv: argv.iter().map(|arg| wide(arg)).collect(),
-        env: env
-            .iter()
-            .map(|(key, value)| (wide(key), wide(value)))
-            .collect(),
-        cwd: wide(cwd.as_os_str()),
-    };
-    let exchange = tokio::task::spawn_blocking(move || -> io::Result<(File, Vec<u8>)> {
-        let mut channel = channel;
-        write_frame(&mut channel, &serde_json::to_vec(&request)?)?;
-        let reply = read_reply(&mut channel)?;
-        Ok((channel, reply))
-    })
-    .await
-    .map_err(|error| LaunchError::Exchange(io::Error::other(error.to_string())))?;
-    let failure = match exchange {
-        Ok((channel, reply)) => match serde_json::from_slice::<LaunchReply>(&reply) {
-            Ok(LaunchReply::Spawned { .. }) => {
-                return Ok(Supervised {
-                    watchdog: child,
-                    _channel: channel,
-                });
-            }
-            Ok(LaunchReply::Failed { error }) => LaunchError::Provider(error),
-            Err(_) => LaunchError::Exited,
-        },
-        Err(error) => LaunchError::Exchange(error),
-    };
-    let _ = child.wait().await;
-    Err(failure)
-}
-
-impl Supervised {
-    /// Ends the watchdog; its kill-on-close job then terminates the provider tree, as Python's
-    /// `Popen.terminate` is TerminateProcess on Windows.
-    pub fn terminate(&mut self) {
-        let _ = self.watchdog.start_kill();
-    }
-
-    /// Ends the watchdog and, through its job, the provider tree.
-    pub fn kill(&mut self) {
-        let _ = self.watchdog.start_kill();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Watchdog process
 // ---------------------------------------------------------------------------
@@ -369,17 +273,6 @@ pub(super) fn kill_on_close_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-/// A kill-on-close job holding this watchdog, so every provider it starts is a member before
-/// any provider code runs.
-fn watchdog_job() -> io::Result<OwnedHandle> {
-    let job = kill_on_close_job()?;
-    // SAFETY: placing this watchdog in its own job; children inherit membership.
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(job)
-}
-
 /// Point the standard handles at NUL and close the inherited provider pipes, so the owner sees
 /// EOF once the provider's own copies close.
 fn detach_stdio() {
@@ -417,8 +310,9 @@ fn valid_endpoint(endpoint: &OsStr) -> Option<&str> {
 }
 
 /// The watchdog process. `endpoint` is the owner's pipe name. Returns the process exit status:
-/// the provider's own status, 0 when the owner went away first, or [`WATCHDOG_REFUSED`] for a
-/// refused invocation, which launches nothing and writes nothing.
+/// the provider's own status once it started, however it ended; 0 when the owner went away
+/// before the launch; 1 when the launch failed; or [`WATCHDOG_REFUSED`] for a refused
+/// invocation, which launches nothing and writes nothing.
 pub fn watchdog_main(endpoint: &OsStr) -> i32 {
     let Some(name) = valid_endpoint(endpoint) else {
         return WATCHDOG_REFUSED;
@@ -441,73 +335,107 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
         Ok(None) => return 0,
         Err(_) => return WATCHDOG_REFUSED,
     };
-    let Ok(request) = serde_json::from_slice::<LaunchRequest<u16>>(&body) else {
+    let Some(request) = decode_request::<u16>(&body) else {
         return WATCHDOG_REFUSED;
     };
-    if request.owner != owner_pid {
-        return WATCHDOG_REFUSED;
-    }
     if !alive(&owner) {
         return 0;
     }
-    let failed = |channel: &mut File, error: String| {
-        write_reply(channel, &LaunchReply::Failed { error });
-        1
-    };
-    let job = match watchdog_job() {
-        Ok(job) => job,
-        Err(error) => return failed(&mut channel, error.to_string()),
-    };
     let Some((program, args)) = request.argv.split_first() else {
-        return failed(&mut channel, "empty provider argv".into());
+        return WATCHDOG_REFUSED;
     };
-    let mut command = std::process::Command::new(OsString::from_wide(program));
-    command
-        .args(args.iter().map(|arg| OsString::from_wide(arg)))
-        .env_clear()
-        .envs(
-            request
-                .env
-                .iter()
-                .map(|(key, value)| (OsString::from_wide(key), OsString::from_wide(value))),
+    let args: Vec<OsString> = args.iter().map(|arg| OsString::from_wide(arg)).collect();
+    let env: ProviderEnvironment = request
+        .env
+        .iter()
+        .map(|(key, value)| (OsString::from_wide(key), OsString::from_wide(value)))
+        .collect();
+    let cwd = PathBuf::from(OsString::from_wide(&request.cwd));
+    let launched = provider_stdio(request.stdio).and_then(|stdio| {
+        // The owner may have died while the command was built.
+        if !alive(&owner) {
+            return Err(None);
+        }
+        OneShot::contained(
+            &OsString::from_wide(program),
+            &args,
+            &cwd,
+            &env,
+            stdio,
+            attach_to_job,
         )
-        .current_dir(OsString::from_wide(&request.cwd));
-    // The owner may have died while the job and the command were built.
-    if !alive(&owner) {
-        return 0;
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return failed(&mut channel, error.to_string()),
+        .map_err(Some)
+    });
+    let mut tree = match launched {
+        Ok(tree) => tree,
+        Err(None) => return 0,
+        Err(Some(error)) => {
+            write_reply(
+                &mut channel,
+                &LaunchReply::Failed {
+                    class: FailClass::from(error),
+                },
+            );
+            return 1;
+        }
     };
-    let provider = i32::try_from(child.id()).unwrap_or(0);
-    write_reply(&mut channel, &LaunchReply::Spawned { pid: provider });
+    write_reply(&mut channel, &LaunchReply::Spawned { pid: tree.pid() });
     detach_stdio();
 
+    // One frame may follow the launch, a stop request; the reader ends after it or at the end
+    // of the channel, so the reply below never waits on a pending read of the same pipe.
     let closed = Arc::new(AtomicBool::new(false));
-    if let Ok(mut reader) = channel.try_clone() {
-        let closed = closed.clone();
-        std::thread::spawn(move || {
-            let mut byte = [0_u8; 1];
-            while matches!(reader.read(&mut byte), Ok(n) if n > 0) {}
-            closed.store(true, Ordering::SeqCst);
-        });
-    } else {
-        closed.store(true, Ordering::SeqCst);
+    let asked: Arc<Mutex<Option<StopLadder>>> = Arc::new(Mutex::new(None));
+    match channel.try_clone() {
+        Ok(mut reader) => {
+            let (closed, asked) = (closed.clone(), asked.clone());
+            std::thread::spawn(move || {
+                if let Ok(Some(frame)) = read_frame(&mut reader)
+                    && let Ok(stop) = serde_json::from_slice::<StopRequest>(&frame)
+                    && let Ok(mut asked) = asked.lock()
+                {
+                    *asked = Some(stop.ladder.into());
+                }
+                closed.store(true, Ordering::SeqCst);
+            });
+        }
+        Err(_) => closed.store(true, Ordering::SeqCst),
     }
-    let exit = loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            break status.code();
+    while !tree.root_exited_within(POLL_INTERVAL_MS)
+        && !closed.load(Ordering::SeqCst)
+        && alive(&owner)
+    {}
+    let asked = asked.lock().ok().and_then(|mut asked| asked.take());
+    let confirmed = tree.stop(asked.unwrap_or_else(|| request.ladder.into()));
+    if asked.is_some() {
+        write_reply(&mut channel, &LaunchReply::Stopped { confirmed });
+    }
+    let status = tree.reap();
+    if !confirmed {
+        tree.finish();
+    }
+    // The provider's own exit code, so the owner's wait reports it; 1 when it is unknown.
+    status.and_then(|status| status.code()).unwrap_or(1)
+}
+
+/// The provider's three standard handles: this watchdog's own, which the owner installed, or
+/// the null device for a `Null` stream.
+fn provider_stdio(modes: [StdioMode; 3]) -> Result<[OwnedHandle; 3], Option<ChildError>> {
+    let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let handle = |index: usize| -> io::Result<OwnedHandle> {
+        if modes[index] == StdioMode::Null {
+            return null_device();
         }
-        if closed.load(Ordering::SeqCst) || !alive(&owner) {
-            break None;
+        // SAFETY: reading this process's standard handle; it is duplicated, not taken.
+        let raw = unsafe { GetStdHandle(ids[index]) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return null_device();
         }
-        // SAFETY: the provider's process handle stays valid while `child` lives.
-        unsafe { WaitForSingleObject(child.as_raw_handle(), POLL_INTERVAL_MS) };
+        // SAFETY: the standard handle stays open for this borrow.
+        unsafe { BorrowedHandle::borrow_raw(raw) }.try_clone_to_owned()
     };
-    let code = exit.unwrap_or(0);
-    // Forced platform termination of the provider tree; this watchdog is in the job too.
-    // SAFETY: a valid job handle owned by this process.
-    unsafe { TerminateJobObject(job.as_raw_handle(), code as u32) };
-    code
+    match (handle(0), handle(1), handle(2)) {
+        (Ok(stdin), Ok(stdout), Ok(stderr)) => Ok([stdin, stdout, stderr]),
+        _ => Err(Some(ChildError::IoFailed)),
+    }
 }

@@ -7,8 +7,11 @@
 //! A request header over the bound is refused before any body byte is read or allocated.
 
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use super::run::{ChildError, StopLadder};
 
 /// The argument that selects the private watchdog dispatch in the host binary.
 pub const WATCHDOG_ARG: &str = "--child-watchdog";
@@ -37,20 +40,150 @@ pub fn dispatch_watchdog() -> Option<i32> {
     })
 }
 
-/// One launch request. `U` is the native string unit: bytes on Unix, UTF-16 code units on
-/// Windows.
+/// The only protocol version this build speaks.
+pub(super) const WIRE_VERSION: u32 = 1;
+
+/// The version field alone, decoded before anything else so an unknown version is refused
+/// without reading the rest of the body.
+#[derive(Deserialize)]
+struct VersionProbe {
+    v: u32,
+}
+
+/// One v1 launch request. `U` is the native string unit: bytes on Unix, UTF-16 code units on
+/// Windows. The owner is never a request field: it comes from the watchdog's admission.
 #[derive(Serialize, Deserialize)]
 pub(super) struct LaunchRequest<U> {
-    pub(super) owner: u32,
+    pub(super) v: u32,
+    /// The program first; never empty.
     pub(super) argv: Vec<Vec<U>>,
     pub(super) env: Vec<(Vec<U>, Vec<U>)>,
     pub(super) cwd: Vec<U>,
+    /// Standard input, output and error, in that order.
+    pub(super) stdio: [StdioMode; 3],
+    pub(super) ladder: WireLadder,
+}
+
+/// How one provider stream is wired. The owner installs the real stream as the watchdog's own;
+/// the wire never carries a path or a handle.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum StdioMode {
+    Pipe,
+    Inherit,
+    Null,
+    File,
+}
+
+/// A stop ladder: its preset and explicit durations, in milliseconds.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum WireLadder {
+    ImmediateForce { reap_ms: u64 },
+    Graceful { term_ms: u64, force_ms: u64 },
+}
+
+impl From<StopLadder> for WireLadder {
+    fn from(ladder: StopLadder) -> Self {
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        match ladder.term_grace {
+            None => Self::ImmediateForce {
+                reap_ms: millis(ladder.force_grace),
+            },
+            Some(term_grace) => Self::Graceful {
+                term_ms: millis(term_grace),
+                force_ms: millis(ladder.force_grace),
+            },
+        }
+    }
+}
+
+impl From<WireLadder> for StopLadder {
+    fn from(ladder: WireLadder) -> Self {
+        match ladder {
+            WireLadder::ImmediateForce { reap_ms } => {
+                Self::immediate_force(Duration::from_millis(reap_ms))
+            }
+            WireLadder::Graceful { term_ms, force_ms } => Self::graceful(
+                Duration::from_millis(term_ms),
+                Duration::from_millis(force_ms),
+            ),
+        }
+    }
+}
+
+/// Why a provider was not started: a fixed class, never raw text.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum FailClass {
+    InvalidSpec,
+    ExecutableNotFound,
+    CwdNotFound,
+    LaunchFailed,
+}
+
+impl From<FailClass> for ChildError {
+    fn from(class: FailClass) -> Self {
+        match class {
+            FailClass::InvalidSpec => Self::InvalidSpec,
+            FailClass::ExecutableNotFound => Self::ExecutableNotFound,
+            FailClass::CwdNotFound => Self::CwdNotFound,
+            FailClass::LaunchFailed => Self::LaunchFailed,
+        }
+    }
+}
+
+impl From<ChildError> for FailClass {
+    fn from(error: ChildError) -> Self {
+        match error {
+            ChildError::InvalidSpec => Self::InvalidSpec,
+            ChildError::ExecutableNotFound => Self::ExecutableNotFound,
+            ChildError::CwdNotFound => Self::CwdNotFound,
+            _ => Self::LaunchFailed,
+        }
+    }
+}
+
+impl FailClass {
+    /// The class of a failed provider spawn.
+    #[cfg(unix)]
+    pub(super) fn of(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::ExecutableNotFound,
+            io::ErrorKind::InvalidInput => Self::InvalidSpec,
+            _ => Self::LaunchFailed,
+        }
+    }
+}
+
+/// A frame from the owner after the launch: stop the tree with this ladder.
+#[derive(Serialize, Deserialize)]
+pub(super) struct StopRequest {
+    pub(super) ladder: WireLadder,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum LaunchReply {
-    Spawned { pid: i32 },
-    Failed { error: String },
+    Spawned {
+        pid: i32,
+    },
+    Failed {
+        class: FailClass,
+    },
+    /// The answer to a [`StopRequest`]: whether the tree was confirmed gone within the ladder.
+    Stopped {
+        confirmed: bool,
+    },
+}
+
+/// Decodes a request body: `None` for a missing or unknown version, checked before any other
+/// field, and for a malformed body.
+pub(super) fn decode_request<U: serde::de::DeserializeOwned>(
+    body: &[u8],
+) -> Option<LaunchRequest<U>> {
+    let probe: VersionProbe = serde_json::from_slice(body).ok()?;
+    if probe.v != WIRE_VERSION {
+        return None;
+    }
+    let request: LaunchRequest<U> = serde_json::from_slice(body).ok()?;
+    (!request.argv.is_empty() && !request.argv[0].is_empty()).then_some(request)
 }
 
 /// Why a request frame was not read.
@@ -96,6 +229,7 @@ pub(super) fn write_frame(channel: &mut impl Write, body: &[u8]) -> io::Result<(
 
 /// Reads one reply line, without its newline, up to the end of the channel. A line longer than
 /// [`FRAME_LIMIT`] is refused once the bound is passed, without reading further.
+#[cfg(any(windows, test))]
 pub(super) fn read_reply(channel: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut reply = Vec::new();
     let mut byte = [0_u8; 1];

@@ -229,36 +229,47 @@ pub(crate) fn provider_cwd(options: &AcpLaunchOptions) -> PathBuf {
     }
 }
 
-/// Starts the provider under the shared watchdog and keeps ACP's launch error wording.
+/// The landed provider ladder: TERM, two seconds, KILL, two seconds.
+pub(crate) const PROVIDER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Starts the provider under the shared watchdog with exactly `env`, every stream piped and the
+/// landed ladder, and keeps ACP's launch error wording.
 #[cfg(any(unix, windows))]
 pub(crate) async fn launch_supervised(
     command: &super::SupervisorCommand,
     argv: &[OsString],
     env: &ChildEnvironment,
     cwd: &Path,
-) -> Result<crate::child::Supervised, ClientError> {
-    use crate::child::LaunchError;
-    crate::child::launch_watched(&command.executable, &command.dispatch_arg, argv, env, cwd)
+) -> Result<crate::child::OwnedChild, ClientError> {
+    use crate::child::{
+        ChildError, ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog,
+    };
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ClientError::Launch("empty provider argv".into()));
+    };
+    let spec = ChildSpec::new(program, cwd)
+        .args(args)
+        .env(
+            ChildEnvironment::new(),
+            EnvPolicy::Clear {
+                allow: &[],
+                overlay: env.clone(),
+            },
+        )
+        .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
+        .stdin(StdioSpec::Piped)
+        .stdout(StdioSpec::Piped)
+        .stderr(StdioSpec::Piped);
+    let loss = OwnerLoss::ReapTree {
+        watchdog: Watchdog::new(&command.executable).dispatch_arg(&command.dispatch_arg),
+    };
+    OwnedChild::spawn(spec, loss)
         .await
         .map_err(|error| match error {
-            LaunchError::Channel(error) => {
-                ClientError::Launch(format!("ACP supervisor channel: {error}"))
-            }
-            LaunchError::Start(error) => {
-                ClientError::Launch(format!("failed to start the ACP supervisor: {error}"))
-            }
-            LaunchError::Exchange(error) => {
-                ClientError::Launch(format!("ACP supervisor exchange: {error}"))
-            }
-            LaunchError::Provider(error) => {
-                ClientError::Launch(format!("failed to start the ACP provider: {error}"))
-            }
-            LaunchError::Exited => ClientError::Launch(
-                "ACP supervisor exited before reporting the provider launch".into(),
-            ),
-            LaunchError::Refused => {
+            ChildError::AdmissionRefused => {
                 ClientError::Refused("ACP supervisor channel was opened by another process".into())
             }
+            error => ClientError::Launch(format!("failed to start the ACP provider: {error}")),
         })
 }
 

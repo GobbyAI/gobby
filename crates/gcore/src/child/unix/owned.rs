@@ -1,0 +1,192 @@
+//! The owner's side of a watched launch: the watchdog child, its parent-side reap duty and the
+//! control channel that carries the launch, the stop request and owner liveness.
+
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::ExitStatus;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::{launch_request, set_cloexec};
+use crate::child::owned::{Pipes, ReapDuty, Watchdog, framed, stdio};
+use crate::child::run::{ChildError, ChildSpec, StopLadder};
+use crate::child::watchdog::{FRAME_LIMIT, LaunchReply, StopRequest};
+
+/// A watched provider: the control channel and the watchdog's reap duty.
+pub(in crate::child) struct Watched {
+    /// Closing it is the owner-loss signal; `None` once the watchdog has confirmed a stop.
+    channel: Option<tokio::net::UnixStream>,
+    duty: ReapDuty,
+    provider: Option<u32>,
+    stop: StopState,
+}
+
+impl Watched {
+    pub(in crate::child) async fn launch(
+        spec: ChildSpec<'_>,
+        watchdog: Watchdog,
+    ) -> Result<(Self, Pipes), ChildError> {
+        if spec.program.is_empty() {
+            return Err(ChildError::InvalidSpec);
+        }
+        let env = spec.environment();
+        let mut argv = vec![spec.program.clone()];
+        argv.extend(spec.args.iter().cloned());
+        let [stdin, stdout, stderr] = spec.stdio;
+        let modes = [stdin.mode(), stdout.mode(), stderr.mode()];
+        let request = launch_request(&argv, &env, &spec.cwd, modes, spec.ladder);
+        let frame = serde_json::to_vec(&request)
+            .map_err(io::Error::from)
+            .and_then(|body| framed(&body))
+            .map_err(|_| ChildError::FrameTooLarge)?;
+
+        let (channel, endpoint) = UnixStream::pair().map_err(|_| ChildError::LaunchFailed)?;
+        let fd = endpoint.as_raw_fd();
+        let mut command = std::process::Command::new(&watchdog.executable);
+        command
+            .arg(&watchdog.dispatch_arg)
+            .arg(fd.to_string())
+            .env_clear()
+            .stdin(stdio(stdin))
+            .stdout(stdio(stdout))
+            .stderr(stdio(stderr));
+        // SAFETY: the hook runs between fork and exec and only calls fcntl, which is
+        // async-signal-safe, on the descriptor the watchdog must inherit.
+        unsafe {
+            command.pre_exec(move || set_cloexec(fd, false));
+        }
+        let mut child = command.spawn().map_err(|_| ChildError::LaunchFailed)?;
+        drop(command);
+        drop(endpoint);
+        let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let duty = ReapDuty::start(child);
+
+        let mut channel = channel
+            .set_nonblocking(true)
+            .and_then(|()| tokio::net::UnixStream::from_std(channel))
+            .ok();
+        let reply = match channel.as_mut() {
+            Some(channel) => match channel.write_all(&frame).await {
+                Ok(()) => read_reply(channel, &mut Vec::new()).await,
+                Err(_) => Err(ChildError::LaunchFailed),
+            },
+            None => Err(ChildError::IoFailed),
+        };
+        let mut watched = Self {
+            channel,
+            duty,
+            provider: None,
+            stop: StopState::Unsent,
+        };
+        match reply {
+            Ok(LaunchReply::Spawned { pid }) => {
+                watched.provider = u32::try_from(pid).ok();
+                Ok((watched, pipes))
+            }
+            failure => {
+                // Closing the channel tells a watchdog that has not launched to launch nothing.
+                watched.channel = None;
+                let _ = watched.duty.wait().await;
+                Err(match failure {
+                    Ok(LaunchReply::Failed { class }) => class.into(),
+                    Err(error) => error,
+                    Ok(_) => ChildError::LaunchFailed,
+                })
+            }
+        }
+    }
+
+    pub(in crate::child) fn provider(&self) -> Option<u32> {
+        self.provider
+    }
+
+    pub(in crate::child) fn try_wait(&mut self) -> Result<Option<ExitStatus>, ChildError> {
+        self.duty.try_wait()
+    }
+
+    pub(in crate::child) async fn wait(&mut self) -> Result<ExitStatus, ChildError> {
+        self.duty.wait().await
+    }
+
+    /// Cancel-safe: a dropped call keeps the request bytes written and the reply bytes read so
+    /// far, and the next call resumes the same exchange; its ladder is the first call's.
+    pub(in crate::child) async fn stop(&mut self, ladder: StopLadder) -> Result<(), ChildError> {
+        if let Some(channel) = self.channel.as_mut() {
+            if matches!(self.stop, StopState::Unsent) {
+                let frame = serde_json::to_vec(&StopRequest {
+                    ladder: ladder.into(),
+                })
+                .map_err(io::Error::from)
+                .and_then(|body| framed(&body));
+                self.stop = match frame {
+                    Ok(frame) => StopState::Writing(frame, 0),
+                    Err(_) => StopState::Failed,
+                };
+            }
+            let reply = loop {
+                match &mut self.stop {
+                    StopState::Writing(frame, written) => {
+                        match channel.write(&frame[*written..]).await {
+                            Ok(0) | Err(_) => break Err(ChildError::IoFailed),
+                            Ok(count) => *written += count,
+                        }
+                        if *written == frame.len() {
+                            self.stop = StopState::Reading(Vec::new());
+                        }
+                    }
+                    StopState::Reading(line) => break read_reply(channel, line).await,
+                    _ => break Err(ChildError::IoFailed),
+                }
+            };
+            // Closing the channel ends the exchange. Without a reply the watchdog sees owner
+            // loss, and it stops the tree with the spec's ladder.
+            self.channel = None;
+            match reply {
+                Ok(LaunchReply::Stopped { confirmed: true }) => return Ok(()),
+                Ok(LaunchReply::Stopped { confirmed: false }) => {
+                    self.stop = StopState::Unconfirmed;
+                    return Err(ChildError::CleanupFailed);
+                }
+                _ => {}
+            }
+        }
+        // The watchdog settles the tree before it exits.
+        self.duty.wait().await?;
+        match self.stop {
+            StopState::Unconfirmed => Err(ChildError::CleanupFailed),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Where a stop request stands on the channel.
+enum StopState {
+    Unsent,
+    /// The request frame and how much of it is written.
+    Writing(Vec<u8>, usize),
+    /// The reply bytes read so far.
+    Reading(Vec<u8>),
+    /// The request could not be built.
+    Failed,
+    /// The watchdog reported that it could not confirm the tree gone.
+    Unconfirmed,
+}
+
+/// Reads one reply line into `line`, bounded at [`FRAME_LIMIT`]. Cancel-safe: every byte read
+/// stays in `line`, so a later call continues the same reply.
+async fn read_reply(
+    channel: &mut tokio::net::UnixStream,
+    line: &mut Vec<u8>,
+) -> Result<LaunchReply, ChildError> {
+    loop {
+        match channel.read_u8().await {
+            Ok(b'\n') => break,
+            Ok(_) if line.len() as u64 >= FRAME_LIMIT => return Err(ChildError::FrameTooLarge),
+            Ok(byte) => line.push(byte),
+            Err(_) => return Err(ChildError::LaunchFailed),
+        }
+    }
+    serde_json::from_slice(line).map_err(|_| ChildError::MalformedFrame)
+}

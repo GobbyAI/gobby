@@ -16,25 +16,17 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use super::ProviderEnvironment;
+use super::run::StopLadder;
 use super::watchdog::{
-    LaunchReply, LaunchRequest, WATCHDOG_REFUSED, read_frame, read_reply, write_frame, write_reply,
+    FailClass, LaunchReply, LaunchRequest, StdioMode, StopRequest, WATCHDOG_REFUSED, WIRE_VERSION,
+    decode_request, read_frame, write_reply,
 };
-use super::{LaunchError, ProviderEnvironment};
 
 const POLL_INTERVAL_MS: libc::c_int = 1000;
 const CLEANUP_POLL: Duration = Duration::from_millis(50);
-const GROUP_GRACE: Duration = Duration::from_secs(2);
-const ROOT_GRACE: Duration = Duration::from_secs(1);
-
-/// A watched provider: the watchdog child plus the owner end of its liveness channel.
-pub struct Supervised {
-    /// The watchdog; the provider inherits its standard streams.
-    pub watchdog: tokio::process::Child,
-    _channel: UnixStream,
-    provider: i32,
-}
 
 fn set_cloexec(fd: RawFd, enabled: bool) -> io::Result<()> {
     // SAFETY: F_GETFD/F_SETFD only read and write descriptor flags of `fd`.
@@ -55,85 +47,24 @@ fn set_cloexec(fd: RawFd, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Starts the watchdog `executable` with argv `[executable, dispatch_arg, fd]`, sends it the
-/// launch request and waits for its reply. The provider runs with exactly `env`, in `cwd`.
-pub async fn launch_watched(
-    executable: &Path,
-    dispatch_arg: &OsStr,
+/// One v1 launch request in native bytes.
+pub(super) fn launch_request(
     argv: &[OsString],
     env: &ProviderEnvironment,
     cwd: &Path,
-) -> Result<Supervised, LaunchError> {
-    let (channel, endpoint) = UnixStream::pair().map_err(LaunchError::Channel)?;
-    let fd = endpoint.as_raw_fd();
-    let mut watchdog = tokio::process::Command::new(executable);
-    watchdog
-        .arg(dispatch_arg)
-        .arg(fd.to_string())
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: the hook runs between fork and exec and only calls fcntl, which is
-    // async-signal-safe, on the descriptor the watchdog must inherit.
-    unsafe {
-        watchdog.pre_exec(move || set_cloexec(fd, false));
-    }
-    let mut child = watchdog.spawn().map_err(LaunchError::Start)?;
-    drop(watchdog);
-    drop(endpoint);
-
-    let request = LaunchRequest {
-        owner: std::process::id(),
+    stdio: [StdioMode; 3],
+    ladder: StopLadder,
+) -> LaunchRequest<u8> {
+    LaunchRequest {
+        v: WIRE_VERSION,
         argv: argv.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
         env: env
             .iter()
             .map(|(key, value)| (key.as_bytes().to_vec(), value.as_bytes().to_vec()))
             .collect(),
         cwd: cwd.as_os_str().as_bytes().to_vec(),
-    };
-    let exchange = tokio::task::spawn_blocking(move || -> io::Result<(UnixStream, Vec<u8>)> {
-        let mut channel = channel;
-        write_frame(&mut channel, &serde_json::to_vec(&request)?)?;
-        let reply = read_reply(&mut channel)?;
-        Ok((channel, reply))
-    })
-    .await
-    .map_err(|error| LaunchError::Exchange(io::Error::other(error.to_string())))?;
-    let failure = match exchange {
-        Ok((channel, reply)) => match serde_json::from_slice::<LaunchReply>(&reply) {
-            Ok(LaunchReply::Spawned { pid }) => {
-                return Ok(Supervised {
-                    watchdog: child,
-                    _channel: channel,
-                    provider: pid,
-                });
-            }
-            Ok(LaunchReply::Failed { error }) => LaunchError::Provider(error),
-            Err(_) => LaunchError::Exited,
-        },
-        Err(error) => LaunchError::Exchange(error),
-    };
-    let _ = child.wait().await;
-    Err(failure)
-}
-
-impl Supervised {
-    /// Asks the watchdog to run its cleanup ladder.
-    pub fn terminate(&self) {
-        if let Some(pid) = self.watchdog.id().and_then(|pid| i32::try_from(pid).ok()) {
-            // SAFETY: signalling our own unreaped watchdog child; the PID cannot be reused.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
-    }
-
-    /// Kills the provider group and the watchdog.
-    pub fn kill(&mut self) {
-        if self.provider > 0 {
-            // SAFETY: the provider leads its own group, so this signals only that group.
-            unsafe { libc::killpg(self.provider, libc::SIGKILL) };
-        }
-        let _ = self.watchdog.start_kill();
+        stdio,
+        ladder: ladder.into(),
     }
 }
 
@@ -169,11 +100,17 @@ fn parent() -> Option<u32> {
         .filter(|&pid| pid > 1)
 }
 
-/// True while `owner` is still this process's parent and has not closed its channel end.
-fn owner_alive(channel: &UnixStream, owner: u32) -> bool {
-    if parent() != Some(owner) {
-        return false;
-    }
+/// What the owner's end of the channel holds right now.
+enum Peek {
+    /// The owner closed its end, or the channel failed.
+    Closed,
+    /// A frame is waiting.
+    Data,
+    /// Open and quiet.
+    Empty,
+}
+
+fn peek(channel: &UnixStream) -> Peek {
     let mut byte = 0_u8;
     // SAFETY: a one-byte peek into a valid local buffer on an owned socket.
     let peeked = unsafe {
@@ -184,14 +121,19 @@ fn owner_alive(channel: &UnixStream, owner: u32) -> bool {
             libc::MSG_PEEK | libc::MSG_DONTWAIT,
         )
     };
-    peeked != 0
-        && (peeked > 0 || {
-            let error = io::Error::last_os_error().kind();
-            matches!(
-                error,
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            )
-        })
+    match peeked {
+        0 => Peek::Closed,
+        1.. => Peek::Data,
+        _ => match io::Error::last_os_error().kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Peek::Empty,
+            _ => Peek::Closed,
+        },
+    }
+}
+
+/// True while `owner` is still this process's parent and has not closed its channel end.
+fn owner_alive(channel: &UnixStream, owner: u32) -> bool {
+    parent() == Some(owner) && !matches!(peek(channel), Peek::Closed)
 }
 
 /// True when `fd` is a Unix-domain stream socket.
@@ -298,7 +240,8 @@ fn detach_stdio() {
 }
 
 /// The watchdog process. `endpoint` is the inherited channel's descriptor number. Returns the
-/// process exit status: the provider's own status, 0 when the owner went away first, or
+/// process exit status: once the provider started, its own status however it ended (see
+/// [`mirror`]); 0 when the owner went away before the launch; 1 when the launch failed; or
 /// [`WATCHDOG_REFUSED`] for a refused invocation, which launches nothing and writes nothing.
 pub fn watchdog_main(endpoint: &OsStr) -> i32 {
     let Some(fd) = endpoint
@@ -325,24 +268,121 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
         Ok(None) => return 0,
         Err(_) => return WATCHDOG_REFUSED,
     };
-    let Ok(request) = serde_json::from_slice::<LaunchRequest<u8>>(&body) else {
+    let Some(request) = decode_request::<u8>(&body) else {
         return WATCHDOG_REFUSED;
     };
-    if request.owner != owner {
-        return WATCHDOG_REFUSED;
-    }
     if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, owner) {
         return 0;
     }
-    let Some((program, args)) = request.argv.split_first() else {
+    let Some(mut command) = provider_command(&request) else {
+        return WATCHDOG_REFUSED;
+    };
+    if !std::fs::metadata(OsStr::from_bytes(&request.cwd)).is_ok_and(|meta| meta.is_dir()) {
         write_reply(
             &mut channel,
             &LaunchReply::Failed {
-                error: "empty provider argv".into(),
+                class: FailClass::CwdNotFound,
             },
         );
         return 1;
+    }
+    // The owner may have died while the command was built.
+    if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, owner) {
+        return 0;
+    }
+    let spawned = command
+        .spawn()
+        .map_err(|error| FailClass::of(&error))
+        .and_then(|child| OneShot::adopt(child).ok_or(FailClass::LaunchFailed));
+    let mut tree = match spawned {
+        Ok(tree) => tree,
+        Err(class) => {
+            write_reply(&mut channel, &LaunchReply::Failed { class });
+            return 1;
+        }
     };
+    write_reply(&mut channel, &LaunchReply::Spawned { pid: tree.pid() });
+    detach_stdio();
+
+    let mut ladder = StopLadder::from(request.ladder);
+    let mut asked = false;
+    loop {
+        if tree.leader_exited() || STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        match peek(&channel) {
+            Peek::Closed => break,
+            Peek::Data => {
+                // The only frame after the launch is a stop request; anything else, or a
+                // broken frame, is treated as owner loss.
+                if let Ok(Some(frame)) = read_frame(&mut channel)
+                    && let Ok(stop) = serde_json::from_slice::<StopRequest>(&frame)
+                {
+                    ladder = stop.ladder.into();
+                    asked = true;
+                }
+                break;
+            }
+            Peek::Empty if parent() != Some(owner) => break,
+            Peek::Empty => {}
+        }
+        tree.observe();
+        let mut poll = libc::pollfd {
+            fd: channel.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; EINTR from SIGCHLD or SIGTERM simply loops.
+        unsafe { libc::poll(&raw mut poll, 1, POLL_INTERVAL_MS) };
+    }
+    let confirmed = tree.stop(ladder);
+    if asked {
+        write_reply(&mut channel, &LaunchReply::Stopped { confirmed });
+    }
+    let status = tree.reap();
+    if !confirmed {
+        tree.finish();
+    }
+    mirror(status)
+}
+
+/// Ends the watchdog with the provider's own status, so the owner's wait reports it: the exit
+/// code, or the signal that ended the provider, raised here with core dumps off. 1 when the
+/// provider's status is unknown.
+fn mirror(status: Option<std::process::ExitStatus>) -> i32 {
+    let Some(status) = status else {
+        return 1;
+    };
+    if let Some(code) = status.code() {
+        return code;
+    }
+    let Some(signal) = status.signal() else {
+        return 1;
+    };
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: lowering this process's own core limit, restoring the default action for
+    // `signal`, unblocking it and raising it on this single-threaded watchdog.
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core);
+        libc::signal(signal, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, signal);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        libc::raise(signal);
+    }
+    // A signal whose default action does not end a process.
+    128 + signal
+}
+
+/// The provider command: the request's literal argv, exactly its environment, its directory,
+/// a fresh process group, SIGXFSZ restored to its default and the watchdog's own streams, or
+/// the null device for a `Null` stream.
+fn provider_command(request: &LaunchRequest<u8>) -> Option<std::process::Command> {
+    let (program, args) = request.argv.split_first()?;
     let mut command = std::process::Command::new(OsStr::from_bytes(program));
     command
         .args(args.iter().map(|arg| OsString::from_vec(arg.clone())))
@@ -355,50 +395,24 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
         )
         .current_dir(OsStr::from_bytes(&request.cwd))
         .process_group(0);
-    // The owner may have died while the command was built.
-    if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, owner) {
-        return 0;
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            write_reply(
-                &mut channel,
-                &LaunchReply::Failed {
-                    error: error.to_string(),
-                },
-            );
-            return 1;
-        }
+    let stream = |mode: StdioMode| match mode {
+        StdioMode::Null => Stdio::null(),
+        StdioMode::Pipe | StdioMode::Inherit | StdioMode::File => Stdio::inherit(),
     };
-    let provider = i32::try_from(child.id()).unwrap_or(0);
-    write_reply(&mut channel, &LaunchReply::Spawned { pid: provider });
-    detach_stdio();
-
-    let mut tracked = Vec::new();
-    let exit = loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            break Some(status);
-        }
-        if STOP.load(Ordering::SeqCst) || !owner_alive(&channel, owner) {
-            break None;
-        }
-        descendants::track(provider, &mut tracked);
-        let mut poll = libc::pollfd {
-            fd: channel.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd; EINTR from SIGCHLD or SIGTERM simply loops.
-        unsafe { libc::poll(&raw mut poll, 1, POLL_INTERVAL_MS) };
-    };
-    match cleanup(&mut child, provider, &mut tracked, exit) {
-        Some(status) if !STOP.load(Ordering::SeqCst) => status
-            .code()
-            .or_else(|| status.signal().map(|signal| 128 + signal))
-            .unwrap_or(1),
-        _ => 0,
+    let [stdin, stdout, stderr] = request.stdio;
+    command
+        .stdin(stream(stdin))
+        .stdout(stream(stdout))
+        .stderr(stream(stderr));
+    // SAFETY: the hook runs between fork and exec and only calls signal(2), which is
+    // async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+            Ok(())
+        });
     }
+    Some(command)
 }
 
 fn signal_tree(provider: i32, tracked: &[descendants::Tracked], signal: libc::c_int) {
@@ -417,60 +431,10 @@ fn group_alive(provider: i32) -> bool {
     unsafe { libc::killpg(provider, 0) == 0 }
 }
 
-fn settle(
-    child: &mut std::process::Child,
-    exit: &mut Option<std::process::ExitStatus>,
-    provider: i32,
-    tracked: &[descendants::Tracked],
-    limit: Duration,
-) -> bool {
-    let deadline = Instant::now() + limit;
-    loop {
-        if exit.is_none() {
-            *exit = child.try_wait().ok().flatten();
-        }
-        let quiet = exit.is_some()
-            && !group_alive(provider)
-            && !tracked.iter().any(descendants::Tracked::is_alive);
-        if quiet || Instant::now() >= deadline {
-            return quiet;
-        }
-        std::thread::sleep(CLEANUP_POLL);
-    }
-}
-
-fn cleanup(
-    child: &mut std::process::Child,
-    provider: i32,
-    tracked: &mut Vec<descendants::Tracked>,
-    mut exit: Option<std::process::ExitStatus>,
-) -> Option<std::process::ExitStatus> {
-    descendants::track(provider, tracked);
-    signal_tree(provider, tracked, libc::SIGTERM);
-    if !settle(child, &mut exit, provider, tracked, GROUP_GRACE) {
-        signal_tree(provider, tracked, libc::SIGKILL);
-        settle(child, &mut exit, provider, tracked, GROUP_GRACE);
-    }
-    if exit.is_none() {
-        let deadline = Instant::now() + ROOT_GRACE;
-        while exit.is_none() && Instant::now() < deadline {
-            exit = child.try_wait().ok().flatten();
-            std::thread::sleep(CLEANUP_POLL);
-        }
-        if exit.is_none() {
-            let _ = child.kill();
-            let deadline = Instant::now() + ROOT_GRACE;
-            while exit.is_none() && Instant::now() < deadline {
-                exit = child.try_wait().ok().flatten();
-                std::thread::sleep(CLEANUP_POLL);
-            }
-        }
-    }
-    exit
-}
-
 mod oneshot;
 pub(super) use oneshot::OneShot;
+mod owned;
+pub(super) use owned::Watched;
 
 mod descendants {
     #[cfg(test)]

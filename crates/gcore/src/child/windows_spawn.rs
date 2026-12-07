@@ -30,8 +30,8 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId,
+    INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
@@ -48,7 +48,7 @@ const ROOT_DISPOSAL_MS: u32 = 5_000;
 /// Attaches a suspended process to its job; replaced only by the attachment-failure test.
 pub(super) type Attach = fn(&OwnedHandle, &OwnedHandle) -> io::Result<()>;
 
-fn attach_to_job(job: &OwnedHandle, process: &OwnedHandle) -> io::Result<()> {
+pub(super) fn attach_to_job(job: &OwnedHandle, process: &OwnedHandle) -> io::Result<()> {
     // SAFETY: both handles are owned and open.
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());
@@ -89,17 +89,6 @@ impl OneShot {
         attach: Attach,
     ) -> Result<(Self, Streams), ChildError> {
         let child = &spec.child;
-        if !std::fs::metadata(&child.cwd).is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(ChildError::CwdNotFound);
-        }
-        let env = child.environment();
-        let program = program_path(&child.program, &child.cwd, &env)?;
-        let mut command_line = command_line(&program, &child.args)?;
-        let block = environment_block(&env)?;
-        let application = wide_z(program.as_os_str())?;
-        let cwd = wide_z(child.cwd.as_os_str())?;
-        let job = kill_on_close_job().map_err(|_| ChildError::ContainmentFailed)?;
-
         let (child_stdin, parent_stdin) = if spec.stdin.is_some() {
             let (read, write) = pipe().map_err(|_| ChildError::IoFailed)?;
             (read, Some(write))
@@ -108,13 +97,51 @@ impl OneShot {
         };
         let (parent_stdout, child_stdout) = pipe().map_err(|_| ChildError::IoFailed)?;
         let (parent_stderr, child_stderr) = pipe().map_err(|_| ChildError::IoFailed)?;
-        for handle in [&child_stdin, &child_stdout, &child_stderr] {
+        let tree = Self::contained(
+            &child.program,
+            &child.args,
+            &child.cwd,
+            &child.environment(),
+            [child_stdin, child_stdout, child_stderr],
+            attach,
+        )?;
+        let file = |handle: OwnedHandle| File::from(handle);
+        let streams = Streams {
+            stdin: parent_stdin.map(file),
+            stdout: Output::Pipe(file(parent_stdout)),
+            stderr: Output::Pipe(file(parent_stderr)),
+        };
+        Ok((tree, streams))
+    }
+
+    /// Starts `program` suspended in a new process group with exactly `env`, in `cwd`,
+    /// inheriting exactly `stdio` (input, output, error) and nothing else, attaches it to a
+    /// fresh kill-on-close job, then resumes it. The caller is never a member of the job. A
+    /// root that cannot be contained is disposed of before any of its code runs.
+    pub(super) fn contained(
+        program: &OsStr,
+        args: &[OsString],
+        cwd: &Path,
+        env: &ProviderEnvironment,
+        stdio: [OwnedHandle; 3],
+        attach: Attach,
+    ) -> Result<Self, ChildError> {
+        if !std::fs::metadata(cwd).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(ChildError::CwdNotFound);
+        }
+        let program = program_path(program, cwd, env)?;
+        let mut command_line = command_line(&program, args)?;
+        let block = environment_block(env)?;
+        let application = wide_z(program.as_os_str())?;
+        let cwd = wide_z(cwd.as_os_str())?;
+        let job = kill_on_close_job().map_err(|_| ChildError::ContainmentFailed)?;
+        for handle in &stdio {
             inheritable(handle).map_err(|_| ChildError::IoFailed)?;
         }
         let inherited: [HANDLE; 3] = [
-            child_stdin.as_raw_handle(),
-            child_stdout.as_raw_handle(),
-            child_stderr.as_raw_handle(),
+            stdio[0].as_raw_handle(),
+            stdio[1].as_raw_handle(),
+            stdio[2].as_raw_handle(),
         ];
         let attributes = HandleList::new(&inherited).map_err(|_| ChildError::LaunchFailed)?;
 
@@ -156,7 +183,7 @@ impl OneShot {
             )
         };
         drop(attributes);
-        drop((child_stdin, child_stdout, child_stderr));
+        drop(stdio);
 
         // The root has run no code yet: contain it, or dispose of it unrun.
         let contained = attach(&job, &process).is_ok()
@@ -171,18 +198,23 @@ impl OneShot {
             }
             return Err(ChildError::ContainmentFailed);
         }
-        let file = |handle: OwnedHandle| File::from(handle);
-        let streams = Streams {
-            stdin: parent_stdin.map(file),
-            stdout: Output::Pipe(file(parent_stdout)),
-            stderr: Output::Pipe(file(parent_stderr)),
-        };
-        let tree = Self {
+        Ok(Self {
             process,
             job,
             status: None,
-        };
-        Ok((tree, streams))
+        })
+    }
+
+    /// The root's pid, informational only.
+    pub(super) fn pid(&self) -> i32 {
+        // SAFETY: the process handle is owned and open.
+        i32::try_from(unsafe { GetProcessId(self.process.as_raw_handle()) }).unwrap_or(0)
+    }
+
+    /// Waits up to `millis` for the root to exit.
+    pub(super) fn root_exited_within(&self, millis: u32) -> bool {
+        // SAFETY: the process handle is owned and open.
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), millis) == WAIT_OBJECT_0 }
     }
 
     pub(super) fn exit_waiter(&self) -> ExitWaiter {
@@ -333,7 +365,7 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     }
 }
 
-fn null_device() -> io::Result<OwnedHandle> {
+pub(super) fn null_device() -> io::Result<OwnedHandle> {
     let name: Vec<u16> = "NUL\0".encode_utf16().collect();
     let attributes = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
@@ -359,7 +391,7 @@ fn null_device() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn inheritable(handle: &OwnedHandle) -> io::Result<()> {
+pub(super) fn inheritable(handle: &OwnedHandle) -> io::Result<()> {
     // SAFETY: the handle is owned and open.
     if unsafe {
         SetHandleInformation(

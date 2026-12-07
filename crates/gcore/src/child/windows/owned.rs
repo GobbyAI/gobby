@@ -1,0 +1,180 @@
+//! The owner's side of a watched launch on Windows: the watchdog child, its parent-side reap
+//! duty and the owner-only pipe that carries the launch, the stop request and owner liveness.
+//!
+//! NEVER COMPILED on any Windows target (rulings §10, ruling 31); see the record.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::process::ExitStatus;
+
+use super::{CONNECT_POLL, PIPE_PREFIX, blocking_mode, client_pid, connected, create_pipe, wide};
+use crate::child::owned::{Pipes, ReapDuty, Watchdog, framed, stdio};
+use crate::child::run::{ChildError, ChildSpec, StopLadder};
+use crate::child::watchdog::{LaunchReply, LaunchRequest, StopRequest, WIRE_VERSION, read_reply};
+
+/// A watched provider: the control pipe and the watchdog's reap duty.
+pub(in crate::child) struct Watched {
+    /// Closing it is the owner-loss signal; `None` once the watchdog has confirmed a stop, or
+    /// while a stop exchange holds it.
+    channel: Option<File>,
+    duty: ReapDuty,
+    provider: Option<u32>,
+    /// The stop exchange in flight, kept across a dropped `stop` call.
+    stopping: Option<tokio::task::JoinHandle<Option<(File, LaunchReply)>>>,
+    /// The watchdog reported that it could not confirm the tree gone.
+    unconfirmed: bool,
+}
+
+impl Watched {
+    pub(in crate::child) async fn launch(
+        spec: ChildSpec<'_>,
+        watchdog: Watchdog,
+    ) -> Result<(Self, Pipes), ChildError> {
+        if spec.program.is_empty() {
+            return Err(ChildError::InvalidSpec);
+        }
+        let env = spec.environment();
+        let [stdin, stdout, stderr] = spec.stdio;
+        let request = LaunchRequest {
+            v: WIRE_VERSION,
+            argv: std::iter::once(&spec.program)
+                .chain(&spec.args)
+                .map(|arg| wide(arg))
+                .collect(),
+            env: env
+                .iter()
+                .map(|(key, value)| (wide(key), wide(value)))
+                .collect(),
+            cwd: wide(spec.cwd.as_os_str()),
+            stdio: [stdin.mode(), stdout.mode(), stderr.mode()],
+            ladder: spec.ladder.into(),
+        };
+        let frame = serde_json::to_vec(&request)
+            .map_err(io::Error::from)
+            .and_then(|body| framed(&body))
+            .map_err(|_| ChildError::FrameTooLarge)?;
+
+        let name = format!("{PIPE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let pipe = create_pipe(&name).map_err(|_| ChildError::LaunchFailed)?;
+        let mut command = std::process::Command::new(&watchdog.executable);
+        command
+            .arg(&watchdog.dispatch_arg)
+            .arg(&name)
+            .env_clear()
+            .envs(std::env::var_os("SystemRoot").map(|root| (OsString::from("SystemRoot"), root)))
+            .stdin(stdio(stdin))
+            .stdout(stdio(stdout))
+            .stderr(stdio(stderr));
+        let mut child = command.spawn().map_err(|_| ChildError::LaunchFailed)?;
+        drop(command);
+        let expected = child.id();
+        let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let mut watched = Self {
+            channel: None,
+            duty: ReapDuty::start(child),
+            provider: None,
+            stopping: None,
+            unconfirmed: false,
+        };
+        // Every early return drops the pipe, so a watchdog that has not connected is refused
+        // and one that has connected sees its owner go away; the duty reaps it either way.
+        let admitted = loop {
+            match connected(&pipe) {
+                Ok(true) => break client_pid(&pipe) == Some(expected),
+                Ok(false) => {}
+                Err(_) => break false,
+            }
+            if !matches!(watched.duty.try_wait(), Ok(None)) {
+                break false;
+            }
+            tokio::time::sleep(CONNECT_POLL).await;
+        };
+        if !admitted || blocking_mode(&pipe).is_err() {
+            drop(pipe);
+            let _ = watched.duty.wait().await;
+            return Err(ChildError::AdmissionRefused);
+        }
+        let channel = File::from(pipe);
+        let reply = tokio::task::spawn_blocking(move || exchange(channel, &frame))
+            .await
+            .ok()
+            .flatten();
+        match reply {
+            Some((channel, LaunchReply::Spawned { pid })) => {
+                watched.channel = Some(channel);
+                watched.provider = u32::try_from(pid).ok();
+                Ok((watched, pipes))
+            }
+            failure => {
+                let _ = watched.duty.wait().await;
+                Err(match failure {
+                    Some((_, LaunchReply::Failed { class })) => class.into(),
+                    _ => ChildError::LaunchFailed,
+                })
+            }
+        }
+    }
+
+    pub(in crate::child) fn provider(&self) -> Option<u32> {
+        self.provider
+    }
+
+    pub(in crate::child) fn try_wait(&mut self) -> Result<Option<ExitStatus>, ChildError> {
+        self.duty.try_wait()
+    }
+
+    pub(in crate::child) async fn wait(&mut self) -> Result<ExitStatus, ChildError> {
+        self.duty.wait().await
+    }
+
+    /// Cancel-safe: the exchange runs on a blocking thread whose handle is kept, so a dropped
+    /// call leaves it running and the next call awaits the same reply; its ladder is the first
+    /// call's.
+    pub(in crate::child) async fn stop(&mut self, ladder: StopLadder) -> Result<(), ChildError> {
+        if let Some(channel) = self.channel.take() {
+            let frame = serde_json::to_vec(&StopRequest {
+                ladder: ladder.into(),
+            })
+            .map_err(io::Error::from)
+            .and_then(|body| framed(&body));
+            // Without a request the dropped pipe is owner loss, and the watchdog stops the tree
+            // with the spec's ladder.
+            if let Ok(frame) = frame {
+                self.stopping = Some(tokio::task::spawn_blocking(move || {
+                    exchange(channel, &frame)
+                }));
+            }
+        }
+        if let Some(stopping) = self.stopping.as_mut() {
+            let reply = stopping.await.ok().flatten();
+            // The pipe closes with the reply; the watchdog has left its loop either way.
+            self.stopping = None;
+            match reply {
+                Some((_, LaunchReply::Stopped { confirmed: true })) => return Ok(()),
+                Some((_, LaunchReply::Stopped { confirmed: false })) => {
+                    self.unconfirmed = true;
+                    return Err(ChildError::CleanupFailed);
+                }
+                _ => {}
+            }
+        }
+        // The watchdog settles the tree before it exits.
+        self.duty.wait().await?;
+        if self.unconfirmed {
+            Err(ChildError::CleanupFailed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Sends one frame and reads one reply, blocking. Run on a blocking thread: if its caller is
+/// dropped first, the thread still finishes and then closes the pipe, which the watchdog treats
+/// as owner loss.
+fn exchange(mut channel: File, frame: &[u8]) -> Option<(File, LaunchReply)> {
+    channel.write_all(frame).ok()?;
+    let reply = read_reply(&mut channel).ok()?;
+    let reply = serde_json::from_slice::<LaunchReply>(&reply).ok()?;
+    Some((channel, reply))
+}

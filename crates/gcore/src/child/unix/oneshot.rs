@@ -159,6 +159,34 @@ impl OneShot {
         ))
     }
 
+    /// Take charge of a child the caller started as the leader of a fresh process group. A pid
+    /// that cannot name a group is killed and reaped, and `None` returned.
+    pub(in crate::child) fn adopt(mut child: Child) -> Option<Self> {
+        let Ok(group) = i32::try_from(child.id()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        Some(Self {
+            child,
+            group,
+            tracked: Vec::new(),
+            status: None,
+        })
+    }
+
+    /// The leader's pid, informational only.
+    pub(in crate::child) fn pid(&self) -> i32 {
+        self.group
+    }
+
+    /// Record the leader's current descendants while it still holds the group id.
+    pub(in crate::child) fn observe(&mut self) {
+        if !self.leader_exited() {
+            descendants::track(self.group, &mut self.tracked);
+        }
+    }
+
     pub(in crate::child) fn exit_waiter(&self) -> ExitWaiter {
         ExitWaiter(self.group)
     }
@@ -179,7 +207,7 @@ impl OneShot {
     }
 
     /// Observed-exit check that does not reap, so the group id stays held.
-    fn leader_exited(&self) -> bool {
+    pub(in crate::child) fn leader_exited(&self) -> bool {
         self.status.is_some() || matches!(exit_observed(self.group, libc::WNOHANG), Ok(true))
     }
 

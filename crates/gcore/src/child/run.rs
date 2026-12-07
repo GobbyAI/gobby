@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
 
 use super::cleanup::{Duty, Retained, Streams, finish_readers};
+use super::owned::StdioSpec;
 use super::platform::OneShot;
 use super::{EnvPolicy, ProviderEnvironment, compose_env};
 
@@ -30,10 +31,13 @@ pub struct ChildSpec<'a> {
     base: ProviderEnvironment,
     policy: EnvPolicy<'a>,
     pub(super) ladder: StopLadder,
+    /// Standard input, output and error of an owned child; `run` keeps its own streams.
+    pub(super) stdio: [StdioSpec; 3],
 }
 
 impl<'a> ChildSpec<'a> {
-    /// A child with no arguments, an empty environment and [`StopLadder::immediate_force`].
+    /// A child with no arguments, an empty environment, [`StopLadder::immediate_force`] and null
+    /// streams.
     pub fn new(program: impl Into<OsString>, cwd: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
@@ -45,6 +49,7 @@ impl<'a> ChildSpec<'a> {
                 overlay: ProviderEnvironment::new(),
             },
             ladder: StopLadder::immediate_force(DEFAULT_REAP),
+            stdio: [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
         }
     }
 
@@ -69,6 +74,27 @@ impl<'a> ChildSpec<'a> {
     #[must_use]
     pub fn stop(mut self, ladder: StopLadder) -> Self {
         self.ladder = ladder;
+        self
+    }
+
+    /// An owned child's standard input.
+    #[must_use]
+    pub fn stdin(mut self, mode: StdioSpec) -> Self {
+        self.stdio[0] = mode;
+        self
+    }
+
+    /// An owned child's standard output.
+    #[must_use]
+    pub fn stdout(mut self, mode: StdioSpec) -> Self {
+        self.stdio[1] = mode;
+        self
+    }
+
+    /// An owned child's standard error.
+    #[must_use]
+    pub fn stderr(mut self, mode: StdioSpec) -> Self {
+        self.stdio[2] = mode;
         self
     }
 

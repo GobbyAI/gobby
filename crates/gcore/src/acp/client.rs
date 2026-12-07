@@ -11,6 +11,8 @@ use super::diagnostics::{
     credential_values, diagnostic_excerpt, initialize_diagnostic, redacted_repr,
 };
 use super::filesystem::{Root, admit_root};
+#[cfg(any(unix, windows))]
+use super::launch::PROVIDER_GRACE;
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
 use super::session::accepted_directories;
@@ -19,6 +21,8 @@ use super::{
     AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
     PromptInput, SessionId,
 };
+#[cfg(any(unix, windows))]
+use crate::child::StopLadder;
 
 const PROMPT_TIMEOUT_ENV_GROK: &str = "GOBBY_GROK_ACP_PROMPT_TIMEOUT_SECONDS";
 
@@ -73,9 +77,9 @@ impl AcpClient {
             )
             .await?;
             let (Some(stdin), Some(stdout), Some(stderr)) = (
-                process.watchdog.stdin.take(),
-                process.watchdog.stdout.take(),
-                process.watchdog.stderr.take(),
+                process.take_stdin(),
+                process.take_stdout(),
+                process.take_stderr(),
             ) else {
                 return Err(ClientError::Launch(
                     "ACP provider stdio is unavailable".into(),
@@ -119,7 +123,12 @@ impl AcpClient {
                 stopped: false,
             };
             if let Err(error) = client.handshake(&options, &callbacks).await {
-                client.process.terminate();
+                // The landed path signalled TERM before the stop ladder; a graceful stop is
+                // that TERM, now confirmed across the whole tree.
+                let _ = client
+                    .process
+                    .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
+                    .await;
                 client.stop().await;
                 return Err(error);
             }
@@ -356,7 +365,7 @@ impl AcpClient {
         pre_tool: Option<PreToolCallback>,
     ) -> Result<AcpPrompt, ClientError> {
         #[cfg(any(unix, windows))]
-        if let Ok(Some(status)) = self.process.watchdog.try_wait() {
+        if let Ok(Some(status)) = self.process.try_wait() {
             return Err(ClientError::Refused(format!(
                 "{} ACP process has exited ({status})",
                 self.conn.display_name
@@ -433,27 +442,31 @@ impl AcpClient {
         #[cfg(any(unix, windows))]
         {
             let process = &mut self.process;
-            if matches!(process.watchdog.try_wait(), Ok(None)) {
+            if matches!(process.try_wait(), Ok(None)) {
+                // Each stop step settles the whole tree before the next wait observes the
+                // provider's exit; a cancelled stop resumes its own exchange.
                 stop_ladder(async |step| match step {
                     ShutdownStep::CloseStdin => {
                         conn.writer.close().await;
                         false
                     }
                     ShutdownStep::Wait(Some(limit)) => {
-                        tokio::time::timeout(limit, process.watchdog.wait())
-                            .await
-                            .is_ok()
+                        tokio::time::timeout(limit, process.wait()).await.is_ok()
                     }
                     ShutdownStep::Wait(None) => {
-                        let _ = process.watchdog.wait().await;
+                        let _ = process.wait().await;
                         true
                     }
                     ShutdownStep::Terminate => {
-                        process.terminate();
+                        let _ = process
+                            .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
+                            .await;
                         false
                     }
                     ShutdownStep::Kill => {
-                        process.kill();
+                        let _ = process
+                            .stop(StopLadder::immediate_force(PROVIDER_GRACE))
+                            .await;
                         false
                     }
                 })

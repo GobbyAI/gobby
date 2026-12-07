@@ -35,13 +35,15 @@ fn clear_cloexec(fd: RawFd) -> std::io::Result<()> {
 }
 
 /// One launch request on the current wire: an eight-byte big-endian length, then the body.
-fn frame(owner: u32, script: &str, cwd: &Path) -> Vec<u8> {
+fn frame(script: &str, cwd: &Path) -> Vec<u8> {
     let bytes = |text: &str| Value::from(text.as_bytes().to_vec());
     let body = serde_json::to_vec(&json!({
-        "owner": owner,
+        "v": 1,
         "argv": [bytes("/bin/sh"), bytes("-c"), bytes(script)],
         "env": [[bytes("PATH"), bytes("/usr/bin:/bin")]],
         "cwd": Value::from(cwd.as_os_str().as_encoded_bytes().to_vec()),
+        "stdio": ["Null", "Null", "Null"],
+        "ladder": {"Graceful": {"term_ms": 2000, "force_ms": 2000}},
     }))
     .expect("encode the launch request");
     let mut frame = (body.len() as u64).to_be_bytes().to_vec();
@@ -55,10 +57,6 @@ fn frame(owner: u32, script: &str, cwd: &Path) -> Vec<u8> {
 struct Fixture(Option<Child>);
 
 impl Fixture {
-    fn id(&self) -> u32 {
-        self.0.as_ref().map_or(0, Child::id)
-    }
-
     /// Waits for the leader within the hang guard, killing its group if the guard passes.
     fn finish(mut self) -> Output {
         let mut child = self.0.take().expect("an unfinished fixture");
@@ -156,11 +154,7 @@ fn watchdog_dispatch_precedes_daemon_startup() {
     );
     drop(endpoint);
     owner
-        .write_all(&frame(
-            std::process::id(),
-            "printf ran > provider-ran; exit 7",
-            scratch.path(),
-        ))
+        .write_all(&frame("printf ran > provider-ran; exit 7", scratch.path()))
         .expect("send the launch request");
     owner
         .set_read_timeout(Some(HANG_GUARD))
@@ -280,11 +274,7 @@ fn watchdog_rejects_bad_or_foreign_endpoint() {
         .arg(endpoint.as_raw_fd().to_string());
     let shell = spawn_inheriting(command, &[endpoint.as_raw_fd()]);
     foreign
-        .write_all(&frame(
-            shell.id(),
-            "printf ran > provider-ran",
-            scratch.path(),
-        ))
+        .write_all(&frame("printf ran > provider-ran", scratch.path()))
         .expect("send the foreign request");
     let output = shell.finish();
     assert!(
@@ -330,14 +320,9 @@ fn watchdog_rejects_unknown_version_without_launch() {
         let _ = owner.read_to_end(&mut reply);
         (reply, child.finish())
     };
-    let mut body: Value = serde_json::from_slice(
-        &frame(
-            std::process::id(),
-            "printf ran > provider-ran",
-            scratch.path(),
-        )[8..],
-    )
-    .expect("decode the launch request");
+    let mut body: Value =
+        serde_json::from_slice(&frame("printf ran > provider-ran", scratch.path())[8..])
+            .expect("decode the launch request");
 
     // Control: the request as the current wire writes it launches its provider.
     let (_, control) = exchange(&body);
