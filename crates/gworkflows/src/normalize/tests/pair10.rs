@@ -372,3 +372,20 @@ fn git_apply_vectors_replay_equal() {
     );
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+#[test]
+fn apply_rewrite_delimiter_is_fresh_lowercase_hex() {
+    use crate::normalize::git::rewrite::new_delimiter;
+    let delimiters: BTreeSet<String> = (0..16).map(|_| new_delimiter()).collect();
+    // 64 random bits each: a repeat among 16 draws is a broken source, not chance.
+    assert_eq!(delimiters.len(), 16);
+    for delimiter in &delimiters {
+        assert_eq!(delimiter.len(), 16, "{delimiter}");
+        assert!(
+            delimiter
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{delimiter}"
+        );
+    }
+}

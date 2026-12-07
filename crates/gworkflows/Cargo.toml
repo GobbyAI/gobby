@@ -15,6 +15,8 @@ workspace = true
 axum = { version = "0.8", default-features = false }
 # Exact pin: attestation value_pattern falls back to it (coordinator ruling, RULE-1A commit 2).
 fancy-regex = "=0.11.0"
+# `OsRng` for the `git apply` rewrite's heredoc delimiter (`secrets.token_hex(8)`).
+rand = "0.8"
 regex = "1"
 serde_json = "1"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger", "postgres-pool", "route-family"] }
@@ -27,6 +29,8 @@ toml_parser = { version = "1", default-features = false }
 [target.'cfg(unix)'.dependencies]
 # `~user` expansion for hub-local paths, as Python's `pwd.getpwnam`.
 nix = { version = "0.29", default-features = false, features = ["user"] }
+# `openat` with `O_NOFOLLOW` for the confined `git apply` patch read.
+rustix = { version = "1", features = ["fs"] }
 
 [features]
 # Test-only seams for integration tests: never enabled by a production build.

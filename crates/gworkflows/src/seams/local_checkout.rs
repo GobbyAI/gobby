@@ -3,6 +3,7 @@
 mod prefix;
 mod probes;
 mod uv;
+mod validated_patch;
 
 use super::checkout::LocalProof;
 use gobby_core::git_child::{self, GitChildError, GitOutput};
@@ -72,7 +73,7 @@ impl LocalCheckout {
     }
 }
 
-/// Stand-ins for the checked patch read and the UV proof until their pairs land.
+/// Stand-ins for the checked patch read and the UV proof.
 #[cfg(test)]
 pub(crate) struct TestProofs {
     pub(crate) _patch: fn(&Path, &Path) -> LocalProof<Vec<u8>>,
@@ -156,8 +157,7 @@ impl LocalCheckout {
         if let Some(proofs) = &self.proofs {
             return (proofs._patch)(root, operand);
         }
-        let _ = (root, operand);
-        LocalProof::Unproven
+        validated_patch::validated_patch_bytes(root, operand)
     }
 
     pub(super) fn uv_standalone_proof(&self, directory: &Path) -> LocalProof<()> {

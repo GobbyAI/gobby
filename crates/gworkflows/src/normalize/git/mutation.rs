@@ -222,10 +222,17 @@ pub(crate) fn classify_git_mutation<B: NodeCheckoutBackend>(
         return Ok(Some(metadata(SegmentKind::Execute, Vec::new(), true)));
     }
     if operation == "apply" {
-        // Python reads the root here for `classify_git_apply`, which pair 10 ports. Until
-        // then the apply is an unscoped repository write.
-        proven_root(git_cwd, unknown, reads)?;
-        return Ok(Some(unscoped_write()));
+        // The patch-read grant comes from the Bash tool layer together with the rewrite
+        // that consumes the checked text, so segment classification alone never reads it.
+        let root = proven_root(git_cwd, unknown, reads)?;
+        return Ok(Some(super::apply::classify_git_apply(
+            arguments,
+            unknown,
+            git_cwd,
+            root.as_deref(),
+            super::apply::ApplyRewriteScope::Denied,
+            reads,
+        )));
     }
     if matches!(operation, "add" | "checkout" | "restore" | "rm" | "mv") {
         return classify_path_operation(&parts, operation, git_cwd, unknown, &restore_flags, reads)
