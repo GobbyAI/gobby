@@ -341,6 +341,7 @@ fn classify_words(
         navigation: &mut CodeNavigation,
         interpreters: &mut Interpreters,
         bindings: &bindings,
+        apply_scope: super::git::apply::ApplyRewriteScope::Denied,
     };
     classify_base_command(
         words,
