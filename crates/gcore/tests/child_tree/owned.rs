@@ -1,0 +1,454 @@
+//! Owned streaming children under a watchdog: per-stream modes and status, drop and cancelled
+//! launches, and the ladder a watched child gets when its owner dies. The fixture binary is also
+//! the watchdog host, entered through `--child-watchdog`. An owner that must die is this test
+//! binary re-entered through the ignored `owner_process` test, leading its own process group.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::adapter::owned::{
+    ChildError, ChildSpec, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog,
+};
+use super::fixture;
+use super::one_shot::{
+    GONE_LIMIT, READY_LIMIT, REAP_BUDGET, Reports, alive, ps_field, reaped, within,
+};
+
+const OWNER_MODE: &str = "GOBBY_TEST_CHILD_OWNER";
+const OWNER_DIR: &str = "GOBBY_TEST_CHILD_OWNER_DIR";
+/// A watchdog checks its owner at least this often.
+const OWNER_POLL: Duration = Duration::from_secs(1);
+/// Longer than the landed watchdog's fixed two-second TERM grace.
+const TERM_GRACE: Duration = Duration::from_secs(3);
+/// One fixture beat (20 ms) plus scheduling slack.
+const BEAT_SLACK_MS: u128 = 100;
+
+fn reap_tree() -> OwnerLoss {
+    OwnerLoss::ReapTree {
+        watchdog: Watchdog::new(fixture()),
+    }
+}
+
+fn provider<const N: usize>(dir: &std::path::Path, args: [OsString; N]) -> ChildSpec<'static> {
+    ChildSpec::new(fixture(), dir).args(args)
+}
+
+/// `--stdio-echo <code>`: copies stdin to stdout behind `out:` and to stderr behind `err:`.
+fn echo(reports: &Reports, code: &str) -> ChildSpec<'static> {
+    provider(reports.path(), ["--stdio-echo".into(), code.into()])
+}
+
+/// `--tree <dir> 0`: a leader and a grandchild, both reported, writing nothing.
+fn quiet_tree(reports: &Reports) -> ChildSpec<'static> {
+    provider(reports.path(), ["--tree".into(), reports.arg(), "0".into()])
+        .stdout(StdioSpec::Null)
+        .stderr(StdioSpec::Null)
+}
+
+/// The watchdog that started `leader`, read before anything is stopped.
+fn watchdog_of(leader: i32) -> i32 {
+    ps_field(leader, "ppid")
+        .and_then(|ppid| ppid.parse().ok())
+        .expect("the provider's watchdog")
+}
+
+fn owner_command(mode: &str, reports: &Reports) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+    command
+        .args([
+            "owned::owner_process",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(OWNER_MODE, mode)
+        .env(OWNER_DIR, reports.path());
+    command
+}
+
+/// An owner process leading its own group. Dropping it kills and reaps it.
+struct Owner(Child);
+
+impl Owner {
+    fn start(mode: &str, reports: &Reports) -> Self {
+        let child = owner_command(mode, reports)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("owner starts");
+        Self(child)
+    }
+
+    fn pid(&self) -> i32 {
+        i32::try_from(self.0.id()).expect("owner pid")
+    }
+
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Not a test: the owner `Owner` starts. It does nothing unless its environment names a mode.
+#[tokio::test]
+#[ignore = "re-entered as a child owner by the owner-loss and inherit tests"]
+async fn owner_process() {
+    let (Ok(mode), Some(dir)) = (std::env::var(OWNER_MODE), std::env::var_os(OWNER_DIR)) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    if mode == "inherit" {
+        let spec = provider(&dir, ["--stdio-echo".into(), "0".into()])
+            .stdin(StdioSpec::Inherit)
+            .stdout(StdioSpec::Inherit)
+            .stderr(StdioSpec::Null);
+        let mut child = OwnedChild::spawn(spec, reap_tree())
+            .await
+            .unwrap_or_else(|error| panic!("inherit launch failed: {error}"));
+        let status = tokio::time::timeout(READY_LIMIT, child.wait())
+            .await
+            .expect("the inheriting provider never exited")
+            .expect("the inheriting provider's status");
+        assert_eq!(status.code(), Some(0), "the inheriting provider failed");
+        return;
+    }
+    let ladder = if mode == "immediate" {
+        StopLadder::immediate_force(REAP_BUDGET)
+    } else {
+        StopLadder::graceful(TERM_GRACE, REAP_BUDGET)
+    };
+    let spec = provider(
+        &dir,
+        [
+            "--term-log".into(),
+            dir.clone().into_os_string(),
+            "ignore".into(),
+        ],
+    )
+    .stop(ladder)
+    .stdout(StdioSpec::Null)
+    .stderr(StdioSpec::Null);
+    let _child = OwnedChild::spawn(spec, reap_tree())
+        .await
+        .unwrap_or_else(|error| panic!("owned launch failed: {error}"));
+    std::future::pending::<()>().await;
+}
+
+async fn read_all(mut stream: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    stream
+        .read_to_end(&mut bytes)
+        .await
+        .expect("read a piped stream");
+    bytes
+}
+
+/// Red: the prior launch ignores the stream modes, so a file or null stream still hands the
+/// parent a pipe and a file receives nothing.
+#[tokio::test]
+async fn owned_stdio_and_wait_preserve_bytes_and_status() {
+    let reports = Reports::new();
+
+    // Control: every stream piped, bytes and status both ways.
+    let spec = echo(&reports, "3")
+        .stdin(StdioSpec::Piped)
+        .stdout(StdioSpec::Piped)
+        .stderr(StdioSpec::Piped);
+    let mut piped = OwnedChild::spawn(spec, reap_tree())
+        .await
+        .unwrap_or_else(|error| panic!("piped launch failed: {error}"));
+    let mut stdin = piped.take_stdin().expect("a piped stdin");
+    let stdout = piped.take_stdout().expect("a piped stdout");
+    let stderr = piped.take_stderr().expect("a piped stderr");
+    stdin.write_all(b"abc").await.expect("write stdin");
+    drop(stdin);
+    let (out, err) = tokio::join!(read_all(stdout), read_all(stderr));
+    let status = piped.wait().await.expect("the piped status");
+    assert_eq!(out, b"out:abc", "piped stdout");
+    assert_eq!(err, b"err:abc", "piped stderr");
+    assert_eq!(status.code(), Some(3), "the provider's exit code");
+
+    // Null stdin and file outputs: no parent ends, the files hold the bytes.
+    let out_path = reports.path().join("stdout.file");
+    let err_path = reports.path().join("stderr.file");
+    let spec = echo(&reports, "4")
+        .stdin(StdioSpec::Null)
+        .stdout(StdioSpec::File(
+            std::fs::File::create(&out_path).expect("stdout file"),
+        ))
+        .stderr(StdioSpec::File(
+            std::fs::File::create(&err_path).expect("stderr file"),
+        ));
+    let mut files = OwnedChild::spawn(spec, reap_tree())
+        .await
+        .unwrap_or_else(|error| panic!("file launch failed: {error}"));
+    assert!(
+        files.take_stdin().is_none()
+            && files.take_stdout().is_none()
+            && files.take_stderr().is_none(),
+        "only a piped stream may hand the parent an end"
+    );
+    let status = tokio::time::timeout(READY_LIMIT, files.wait())
+        .await
+        .expect("the file provider never exited")
+        .expect("the file status");
+    assert_eq!(status.code(), Some(4), "the provider's exit code");
+    assert_eq!(std::fs::read(&out_path).ok(), Some(b"out:".to_vec()));
+    assert_eq!(std::fs::read(&err_path).ok(), Some(b"err:".to_vec()));
+
+    // A file stdin and a null stdout beside a piped stderr.
+    let in_path = reports.path().join("stdin.file");
+    std::fs::write(&in_path, b"xyz").expect("stdin file");
+    let spec = echo(&reports, "0")
+        .stdin(StdioSpec::File(
+            std::fs::File::open(&in_path).expect("open stdin file"),
+        ))
+        .stdout(StdioSpec::Null)
+        .stderr(StdioSpec::Piped);
+    let mut from_file = OwnedChild::spawn(spec, reap_tree())
+        .await
+        .unwrap_or_else(|error| panic!("file-stdin launch failed: {error}"));
+    let err = read_all(from_file.take_stderr().expect("a piped stderr")).await;
+    let status = from_file.wait().await.expect("the file-stdin status");
+    assert_eq!(err, b"err:xyz", "a file stdin reaches the provider");
+    assert_eq!(status.code(), Some(0), "the provider's exit code");
+
+    // Inherited stdin and stdout are the owner's own streams.
+    let mut helper = owner_command("inherit", &reports)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("inherit owner starts");
+    helper
+        .stdin
+        .take()
+        .expect("owner stdin")
+        .write_all(b"inh")
+        .expect("write the owner's stdin");
+    let output = helper
+        .wait_with_output()
+        .expect("the inherit owner's output");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("out:inh"),
+        "an inherited stdin and stdout must be the owner's own streams"
+    );
+    assert!(output.status.success(), "the inherit owner failed");
+
+    // A stopped provider reports the signal that ended it, not its watchdog's own status.
+    let spec = echo(&reports, "0").stdin(StdioSpec::Piped);
+    let mut stopped = OwnedChild::spawn(spec, reap_tree())
+        .await
+        .unwrap_or_else(|error| panic!("stop launch failed: {error}"));
+    let _held_open = stopped.take_stdin().expect("a piped stdin");
+    stopped
+        .stop(StopLadder::graceful(TERM_GRACE, REAP_BUDGET))
+        .await
+        .unwrap_or_else(|error| panic!("the stop was not confirmed: {error}"));
+    let status = tokio::time::timeout(READY_LIMIT, stopped.wait())
+        .await
+        .expect("the stopped provider's watchdog never exited")
+        .expect("the stopped status");
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "a stopped provider's status is the signal that ended it, got {status:?}"
+    );
+}
+
+/// Red: the prior launch maps every launch failure to `LaunchFailed`, and a dropped handle
+/// leaves its watchdog for the runtime to reap.
+#[test]
+fn owned_drop_and_failed_launch_reap() {
+    let reports = Reports::new();
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    };
+    let first = runtime();
+    let child = first.block_on(async {
+        let child = OwnedChild::spawn(quiet_tree(&reports), reap_tree())
+            .await
+            .unwrap_or_else(|error| panic!("tree launch failed: {error}"));
+        reports.ready().await;
+        child
+    });
+    let leader = reports.pid("leader.pid");
+    let grandchild = reports.pid("grandchild.pid");
+    let watchdog = watchdog_of(leader);
+    drop(first);
+    drop(child);
+    assert!(
+        within(OWNER_POLL + GONE_LIMIT * 2, || !alive(leader)
+            && !alive(grandchild)),
+        "a handle dropped after its runtime shut down left the tree running"
+    );
+    assert!(
+        within(GONE_LIMIT, || reaped(watchdog)),
+        "a dropped handle left its watchdog unreaped"
+    );
+
+    let missing = runtime().block_on(OwnedChild::spawn(
+        ChildSpec::new(reports.path().join("missing-program"), reports.path()),
+        reap_tree(),
+    ));
+    assert!(
+        matches!(missing, Err(ChildError::ExecutableNotFound)),
+        "a missing provider must be ExecutableNotFound, got {:?}",
+        missing.err()
+    );
+}
+
+/// Red: the prior launch finishes its exchange after the launch is dropped, so the provider
+/// still starts.
+#[tokio::test]
+async fn cancel_during_spawn_and_handshake_reaps() {
+    // Before the reply: one poll starts the launch, then it is dropped.
+    let early = Reports::new();
+    let launch = OwnedChild::spawn(quiet_tree(&early), reap_tree());
+    assert!(
+        tokio::time::timeout(Duration::ZERO, launch).await.is_err(),
+        "the launch finished within a single poll"
+    );
+    tokio::time::sleep(OWNER_POLL + GONE_LIMIT).await;
+    assert!(
+        !early.path().join("leader.pid").exists(),
+        "a provider started after its launch was dropped"
+    );
+
+    // After acquisition: dropping the handle reaps the tree and the watchdog.
+    let late = Reports::new();
+    let child = OwnedChild::spawn(quiet_tree(&late), reap_tree())
+        .await
+        .unwrap_or_else(|error| panic!("tree launch failed: {error}"));
+    late.ready().await;
+    let leader = late.pid("leader.pid");
+    let grandchild = late.pid("grandchild.pid");
+    let watchdog = watchdog_of(leader);
+    drop(child);
+    assert!(
+        within(OWNER_POLL + GONE_LIMIT * 2, || !alive(leader)
+            && !alive(grandchild)),
+        "a dropped handle left the tree running"
+    );
+    assert!(
+        within(GONE_LIMIT, || reaped(watchdog)),
+        "a dropped handle left its watchdog unreaped"
+    );
+}
+
+/// Red: the landed watchdog runs a fixed TERM, two seconds, KILL whatever ladder was chosen.
+#[tokio::test]
+async fn watched_owner_loss_stops_with_selected_ladder() {
+    // Immediate force: the provider never sees TERM.
+    let reports = Reports::new();
+    let mut owner = Owner::start("immediate", &reports);
+    reports.ready().await;
+    let leader = reports.pid("leader.pid");
+    owner.kill();
+    assert!(
+        within(OWNER_POLL + REAP_BUDGET + GONE_LIMIT, || !alive(leader)),
+        "the watchdog never stopped its provider after the owner died"
+    );
+    assert!(
+        reports.read("term.log").is_none(),
+        "an immediate-force ladder sent TERM after owner loss"
+    );
+
+    // Graceful: TERM first, then the full grace before the force.
+    let reports = Reports::new();
+    let mut owner = Owner::start("graceful", &reports);
+    reports.ready().await;
+    let leader = reports.pid("leader.pid");
+    owner.kill();
+    assert!(
+        within(OWNER_POLL + GONE_LIMIT, || reports
+            .read("term.log")
+            .is_some()),
+        "a graceful ladder sent no TERM after owner loss"
+    );
+    assert!(
+        within(TERM_GRACE + REAP_BUDGET + GONE_LIMIT, || !alive(leader)),
+        "a graceful ladder never forced the TERM-ignoring provider"
+    );
+    let termed = reports.stamps("term.log")[0];
+    let last_beat = reports
+        .stamps("beat.log")
+        .last()
+        .copied()
+        .expect("the provider beat");
+    assert!(
+        last_beat + BEAT_SLACK_MS >= termed + TERM_GRACE.as_millis(),
+        "the provider was forced {} ms after TERM, before its {} ms grace",
+        last_beat.saturating_sub(termed),
+        TERM_GRACE.as_millis()
+    );
+}
+
+/// Regression control, passing at red: the landed watchdog already starts its provider in a
+/// fresh group. A Python stdio server without a stop file shares its owner's group, so the
+/// control below (a child in the interrupted group) shows the interrupt it would receive.
+#[tokio::test]
+async fn watched_child_owns_its_group() {
+    let control = Reports::new();
+    let mut same_group = Command::new(fixture())
+        .args([
+            OsString::from("--term-log"),
+            control.arg(),
+            OsString::from("ignore"),
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("control starts");
+    control.ready().await;
+    let group = i32::try_from(same_group.id()).expect("control pid");
+    // SAFETY: the control leads its own group, created just above.
+    unsafe {
+        libc::killpg(group, libc::SIGINT);
+    }
+    let observable = within(GONE_LIMIT, || control.read("int.log").is_some());
+    let _ = same_group.kill();
+    let _ = same_group.wait();
+    assert!(observable, "control: a group interrupt was not observable");
+
+    let reports = Reports::new();
+    let owner = Owner::start("immediate", &reports);
+    reports.ready().await;
+    let leader = reports.pid("leader.pid");
+    assert_ne!(
+        ps_field(leader, "pgid"),
+        Some(owner.pid().to_string()),
+        "the provider shares its owner's process group"
+    );
+    // SAFETY: the owner leads its own group, created by `Owner::start`.
+    unsafe {
+        libc::killpg(owner.pid(), libc::SIGINT);
+    }
+    assert!(
+        within(OWNER_POLL + REAP_BUDGET + GONE_LIMIT, || !alive(leader)),
+        "the provider outlived its interrupted owner"
+    );
+    assert!(
+        reports.read("int.log").is_none(),
+        "the owner's terminal interrupt reached the provider"
+    );
+}

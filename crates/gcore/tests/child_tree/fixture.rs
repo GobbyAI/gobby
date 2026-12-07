@@ -9,9 +9,12 @@
 //!   `ready`, then sleeps.
 //! - `--escapee <dir>`: reports `leader.pid`, starts a grandchild that leaves the group with
 //!   `setsid` and reports `escapee.pid`, reports `ready`, then sleeps.
-//! - `--term-log <dir> <ignore|exit>`: installs a TERM handler, reports `leader.pid` and `ready`,
-//!   then every 20 ms appends a beat to `beat.log`; the first TERM appends to `term.log` and, in
-//!   `exit` mode, exits 0.
+//! - `--child-watchdog <endpoint>`: the shared watchdog, so the fixture can host owned children.
+//! - `--stdio-echo <code>`: reads stdin to its end, writes `out:` and the input to stdout and
+//!   `err:` and the input to stderr, then exits `<code>`.
+//! - `--term-log <dir> <ignore|exit>`: installs TERM and INT handlers, reports `leader.pid` and
+//!   `ready`, then every 20 ms appends a beat to `beat.log`; the first TERM appends to `term.log`
+//!   and, in `exit` mode, exits 0; the first INT appends to `int.log`.
 //! - `--exit-holding <dir> <bytes>`: starts a grandchild (`--sleep`) that holds stdout, reports
 //!   `grandchild.pid`, writes `<bytes>` bytes to stdout and exits 0.
 //! - `--self-kill`: sends itself SIGKILL (Unix) or exits 9 (elsewhere).
@@ -29,8 +32,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static TERMED: AtomicBool = AtomicBool::new(false);
+static INTED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
+    if let Some(code) = gobby_core::child::dispatch_watchdog() {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |index: usize| args.get(index).map(String::as_str);
     match (arg(0), arg(1), arg(2)) {
@@ -44,6 +51,7 @@ fn main() -> ExitCode {
             exit_holding(Path::new(dir), count(bytes))
         }
         (Some("--self-kill"), None, None) => self_kill(),
+        (Some("--stdio-echo"), Some(code), None) => stdio_echo(code.parse().unwrap_or(1)),
         (Some("--overfill"), Some(bytes), Some(code)) => {
             overfill(count(bytes), code.parse().unwrap_or(1))
         }
@@ -178,17 +186,28 @@ extern "C" fn on_term(_: libc::c_int) {
     TERMED.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
+extern "C" fn on_int(_: libc::c_int) {
+    INTED.store(true, Ordering::SeqCst);
+}
+
 fn term_log(dir: &Path, exit_on_term: bool) -> ExitCode {
     #[cfg(unix)]
-    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    // SAFETY: the handlers only store to atomics, which is async-signal-safe.
     unsafe {
         libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_int as *const () as libc::sighandler_t);
     }
     report(dir, "leader.pid", &std::process::id().to_string());
     report(dir, "ready", "");
     let mut logged = false;
+    let mut int_logged = false;
     loop {
         append(&dir.join("beat.log"), &now_ms().to_string());
+        if !int_logged && INTED.load(Ordering::SeqCst) {
+            int_logged = true;
+            append(&dir.join("int.log"), &now_ms().to_string());
+        }
         if !logged && TERMED.load(Ordering::SeqCst) {
             logged = true;
             append(&dir.join("term.log"), &now_ms().to_string());
@@ -206,6 +225,18 @@ fn exit_holding(dir: &Path, bytes: usize) -> ExitCode {
     }
     write_bytes(&mut std::io::stdout().lock(), b'o', bytes);
     ExitCode::SUCCESS
+}
+
+fn stdio_echo(code: u8) -> ExitCode {
+    let mut input = Vec::new();
+    let _ = std::io::stdin().lock().read_to_end(&mut input);
+    let mut out = b"out:".to_vec();
+    out.extend(&input);
+    let mut err = b"err:".to_vec();
+    err.extend(&input);
+    let _ = std::io::stdout().lock().write_all(&out);
+    let _ = std::io::stderr().lock().write_all(&err);
+    ExitCode::from(code)
 }
 
 fn self_kill() -> ExitCode {

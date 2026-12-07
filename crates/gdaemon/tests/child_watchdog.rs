@@ -298,3 +298,52 @@ fn watchdog_rejects_bad_or_foreign_endpoint() {
         "no refusal may start the daemon"
     );
 }
+
+/// `body` with its length prefix.
+fn framed(body: &Value) -> Vec<u8> {
+    let body = serde_json::to_vec(body).expect("encode the launch request");
+    let mut frame = (body.len() as u64).to_be_bytes().to_vec();
+    frame.extend(body);
+    frame
+}
+
+#[test]
+fn watchdog_rejects_unknown_version_without_launch() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let scratch = tempfile::tempdir().expect("provider scratch");
+    let (mut owner, endpoint) = UnixStream::pair().expect("watchdog channel");
+    let child = spawn_inheriting(
+        watchdog_command(home.path(), &endpoint.as_raw_fd().to_string()),
+        &[endpoint.as_raw_fd()],
+    );
+    drop(endpoint);
+    // A request the current wire accepts in every field, at a version no watchdog speaks.
+    let mut body: Value = serde_json::from_slice(
+        &frame(
+            std::process::id(),
+            "printf ran > provider-ran",
+            scratch.path(),
+        )[8..],
+    )
+    .expect("decode the launch request");
+    body["v"] = json!(2);
+    owner
+        .write_all(&framed(&body))
+        .expect("send the launch request");
+    owner
+        .set_read_timeout(Some(HANG_GUARD))
+        .expect("bound the reply read");
+    let mut reply = Vec::new();
+    let _ = owner.read_to_end(&mut reply);
+    let output = child.finish();
+    assert_refused(&output, "an unknown protocol version");
+    assert!(
+        reply.is_empty(),
+        "an unknown version must get no reply, got {} bytes",
+        reply.len()
+    );
+    assert!(
+        !scratch.path().join("provider-ran").exists(),
+        "a request of an unknown version launched its provider"
+    );
+}

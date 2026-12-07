@@ -15,33 +15,33 @@ use super::adapter::{
 };
 use super::fixture;
 
-const READY_LIMIT: Duration = Duration::from_secs(15);
-const GONE_LIMIT: Duration = Duration::from_secs(2);
-const REAP_BUDGET: Duration = Duration::from_secs(1);
+pub(super) const READY_LIMIT: Duration = Duration::from_secs(15);
+pub(super) const GONE_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const REAP_BUDGET: Duration = Duration::from_secs(1);
 const FAR: Duration = Duration::from_secs(60);
 
 /// The fixture's report directory. Dropping it force-stops every reported fixture process
 /// that is still alive, so a failing assertion never leaks a tree.
-struct Reports(tempfile::TempDir);
+pub(super) struct Reports(tempfile::TempDir);
 
 impl Reports {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(tempfile::tempdir().expect("report directory"))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         self.0.path()
     }
 
-    fn arg(&self) -> OsString {
+    pub(super) fn arg(&self) -> OsString {
         self.path().as_os_str().to_owned()
     }
 
-    fn read(&self, name: &str) -> Option<String> {
+    pub(super) fn read(&self, name: &str) -> Option<String> {
         std::fs::read_to_string(self.path().join(name)).ok()
     }
 
-    fn stamps(&self, name: &str) -> Vec<u128> {
+    pub(super) fn stamps(&self, name: &str) -> Vec<u128> {
         self.read(name)
             .unwrap_or_default()
             .lines()
@@ -49,7 +49,7 @@ impl Reports {
             .collect()
     }
 
-    fn pid(&self, name: &str) -> i32 {
+    pub(super) fn pid(&self, name: &str) -> i32 {
         let path = self.path().join(name);
         assert!(
             within(READY_LIMIT, || path.exists()),
@@ -60,7 +60,7 @@ impl Reports {
             .expect("a reported pid")
     }
 
-    async fn ready(&self) {
+    pub(super) async fn ready(&self) {
         let started = Instant::now();
         while !self.path().join("ready").exists() {
             assert!(
@@ -153,7 +153,7 @@ impl Drop for SigxfszIgnored {
     }
 }
 
-fn within(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+pub(super) fn within(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
     let started = Instant::now();
     loop {
         if check() {
@@ -166,7 +166,7 @@ fn within(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
     }
 }
 
-fn ps_field(pid: i32, field: &str) -> Option<String> {
+pub(super) fn ps_field(pid: i32, field: &str) -> Option<String> {
     let output = Command::new("ps")
         .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
         .output()
@@ -176,7 +176,7 @@ fn ps_field(pid: i32, field: &str) -> Option<String> {
 }
 
 /// Whether `pid` runs and is not a zombie.
-fn alive(pid: i32) -> bool {
+pub(super) fn alive(pid: i32) -> bool {
     // SAFETY: signal zero only probes for existence.
     let exists = unsafe { libc::kill(pid, 0) == 0 };
     exists && ps_field(pid, "stat").is_some_and(|stat| !stat.starts_with('Z'))
@@ -187,7 +187,7 @@ fn is_fixture(pid: i32) -> bool {
 }
 
 /// Whether this process's child `pid` has been reaped: neither running nor a zombie.
-fn reaped(pid: i32) -> bool {
+pub(super) fn reaped(pid: i32) -> bool {
     // SAFETY: WNOWAIT leaves any zombie in place; `info` is a valid out-parameter.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
