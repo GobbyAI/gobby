@@ -24,7 +24,7 @@ use axum::http::response::Parts as ResponseParts;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
 use bytes::Bytes;
 use futures_util::FutureExt;
-use gobby_core::admission::{Admission, Refusal};
+use gobby_core::admission::{Admission, Refusal, SignedOperation};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{Credential, Gate, PathMatch, ProxiedCheck, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
@@ -450,6 +450,9 @@ async fn compare(
         }
         if let Some(credential) = parts.extensions.get::<VerifiedCredential>() {
             native_request.extensions_mut().insert(credential.clone());
+        }
+        if let Some(operation) = parts.extensions.get::<SignedOperation>() {
+            native_request.extensions_mut().insert(*operation);
         }
         // Only an admitted caller with no scope refusal reaches the read-point probe.
         let admitted = matches!(gobby_core::admission::of(&parts), Admission::Admitted(_));

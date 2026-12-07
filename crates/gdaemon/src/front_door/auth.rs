@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
-use super::admission::is_signed_restart;
+use super::admission::is_signed;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -190,7 +190,7 @@ impl AuthState {
     ) -> Result<(), Box<Response<Body>>> {
         let path = super::request_path::of(request);
         let candidate = class_b_candidate(request.headers(), &path);
-        let signed = is_signed_restart(request.method(), &path, request.headers());
+        let signed = is_signed(request.method(), &path, request.headers());
         let headers = request.headers_mut();
         strip_authenticated(headers);
         if candidate || signed {

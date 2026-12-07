@@ -13,7 +13,11 @@ use crate::admin_lifecycle::bindings::{
 use crate::admin_lifecycle::blockers::PgBlockerCounts;
 use crate::admin_lifecycle::handlers::RestartGate;
 use crate::admin_lifecycle::handoff_guard::PgHandoffGuard;
+use crate::admin_lifecycle::native_activation::{
+    NativeManagedActivation, SignedProof, WorkerActivationCapability,
+};
 use crate::admin_lifecycle::ports::{AdminLifecyclePorts, StartProofPort};
+use crate::front_door::admission::agent::HubAgentAuthority;
 use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::start_proof::RustStartProof;
@@ -88,7 +92,18 @@ pub(super) fn build(
     };
     Some(AdminLifecyclePorts {
         cookie: Arc::new(SessionCookies::new(Some(Arc::new(cookies)))),
-        managed: Arc::new(WorkerManagedActivation::new(ops.clone())),
+        // Dormant until the runtime-signed family owns the signed-request store: every
+        // request takes the worker's decision until then (rulings 5c164d9d, 105a24b3).
+        managed: Arc::new(NativeManagedActivation::new(
+            WorkerManagedActivation::new(ops.clone()),
+            Some(Arc::new(WorkerActivationCapability::new(
+                WorkerManagedActivation::new(ops.clone()),
+            ))),
+            SignedProof::runtime(
+                home.to_owned(),
+                Some(Arc::new(HubAgentAuthority::new(Arc::clone(pool)))),
+            ),
+        )),
         protected_runs: Arc::new(WorkerProtectedRuns::new(worker, home.to_owned())),
         start_proof,
         notices: Arc::new(WorkerNotices::new(ops)),
