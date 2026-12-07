@@ -41,7 +41,7 @@ pub(super) async fn asset(
 
 async fn spa_file(dist: &Path, path: &str) -> io::Result<PathBuf> {
     let root = fs::canonicalize(dist).await?;
-    let selected = resolve_spa_path(&root.join(path)).await?;
+    let selected = realpath(&root, path).await?;
     contained(&root, &selected)?;
     if !path.is_empty() {
         match fs::metadata(&selected).await {
@@ -54,6 +54,26 @@ async fn spa_file(dist: &Path, path: &str) -> io::Result<PathBuf> {
     let index = fs::canonicalize(root.join("index.html")).await?;
     contained(&root, &index)?;
     Ok(index)
+}
+
+/// `path` under `root` resolved as Python's `Path.resolve()` (`realpath`) does: segment by
+/// segment, so a `..` drops the segment already resolved before it, symlinks included, and
+/// never cancels a raw segment that a link would have replaced.
+async fn realpath(root: &Path, path: &str) -> io::Result<PathBuf> {
+    let mut resolved = root.to_owned();
+    for part in Path::new(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved = resolve_spa_path(&resolved.join(name)).await?;
+            }
+            Component::RootDir | Component::Prefix(_) => resolved.push(part),
+        }
+    }
+    Ok(resolved)
 }
 
 // Python resolves SPA paths even when the leaf is missing. Keep the resolved parent so
