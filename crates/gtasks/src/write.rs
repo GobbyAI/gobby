@@ -1,5 +1,5 @@
 //! Native task writes: create, update, delete, the dependency graph, comments, task
-//! annotations, claims and lifecycle transitions.
+//! annotations, claims, lifecycle transitions and the stale claim sweep.
 //!
 //! Every entry point runs inside the shared fenced transaction
 //! (`Pool::transaction`), so a write under a revoked lease refuses before any
@@ -20,6 +20,7 @@ pub mod comments;
 pub mod create;
 pub mod crud;
 pub mod dependencies;
+pub mod sweep;
 pub mod transitions;
 
 pub(crate) use crate::model::isoformat;
