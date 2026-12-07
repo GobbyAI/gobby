@@ -24,7 +24,10 @@ fn malformed_template_refuses_executable_carrier_but_not_description() {
     }]});
     let error = extract_regex_specs(&definition, &parse_expression).unwrap_err();
     assert_eq!(error.field, "effects[0].value");
-    assert_eq!(error.refusal, RegexRefusal::Template(TemplateRefusal::Syntax));
+    assert_eq!(
+        error.refusal,
+        RegexRefusal::Template(TemplateRefusal::Syntax)
+    );
 
     let input = json!({"rule_data": {"when": "True", "description": malformed}});
     let actual = support::run(
@@ -77,8 +80,14 @@ fn unbound_inventory_helpers_cannot_read_as_false_in_a_real_condition() {
             "{name}: {result:?}"
         );
     }
-    assert!(count > 0, "expected at least the dormant helper until its owner binds");
-    assert_eq!(scope.calls, 0, "unbound owners must never dispatch to the host");
+    assert!(
+        count > 0,
+        "expected at least the dormant helper until its owner binds"
+    );
+    assert_eq!(
+        scope.calls, 0,
+        "unbound owners must never dispatch to the host"
+    );
 }
 
 #[test]

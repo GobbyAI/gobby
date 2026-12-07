@@ -165,7 +165,10 @@ fn unbound(name: &str) -> Option<Failure> {
 #[test]
 fn deferred_helpers_fail_closed_with_owner() {
     for &(name, commit, owner) in DEFERRED {
-        assert!(PYTHON_HELPERS.contains(&name), "unknown inventory name: {name}");
+        assert!(
+            PYTHON_HELPERS.contains(&name),
+            "unknown inventory name: {name}"
+        );
         assert_eq!(
             unbound(name),
             Some(Failure::Unbound(owner)),
@@ -177,7 +180,10 @@ fn deferred_helpers_fail_closed_with_owner() {
 #[test]
 fn dormant_helpers_fail_closed_separately() {
     for &name in DORMANT {
-        assert!(PYTHON_HELPERS.contains(&name), "unknown inventory name: {name}");
+        assert!(
+            PYTHON_HELPERS.contains(&name),
+            "unknown inventory name: {name}"
+        );
         assert_eq!(
             unbound(name),
             Some(Failure::Unbound(Owner::Ag5)),

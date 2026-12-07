@@ -29,7 +29,10 @@ fn check(helper: &str, input: Value, reads: impl IntoIterator<Item = Read>, expe
     };
     let actual = run(helper, input.clone(), &mut seam);
     assert_eq!(actual, Ok(expected), "{helper}: {input}");
-    assert!(unexpected.is_empty(), "{helper}: unexpected reads {unexpected:?}");
+    assert!(
+        unexpected.is_empty(),
+        "{helper}: unexpected reads {unexpected:?}"
+    );
     assert!(remaining.is_empty(), "{helper}: unused reads {remaining:?}");
 }
 
@@ -177,6 +180,10 @@ fn catalog_cache_keeps_four_snapshot_keys() {
 fn distinctive_pattern_cache_keeps_four_name_sets() {
     // condition_helpers_definition_pins.py:169-172: maxsize=4.
     for (keys, misses) in [(&[0, 1, 2, 3, 0][..], 4), (&[0, 1, 2, 3, 4, 0][..], 6)] {
-        assert_eq!(distinctive_pattern_misses(keys), Some(misses), "pattern keys {keys:?}");
+        assert_eq!(
+            distinctive_pattern_misses(keys),
+            Some(misses),
+            "pattern keys {keys:?}"
+        );
     }
 }

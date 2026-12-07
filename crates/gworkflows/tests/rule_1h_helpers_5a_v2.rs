@@ -42,7 +42,10 @@ fn check(helper: &str, input: Value, reads: impl IntoIterator<Item = Read>, expe
     };
     let actual = run(helper, input.clone(), &mut seam);
     assert_eq!(actual, expected, "{helper} {input}");
-    assert!(unexpected.is_empty(), "{helper}: unexpected reads {unexpected:?}");
+    assert!(
+        unexpected.is_empty(),
+        "{helper}: unexpected reads {unexpected:?}"
+    );
     assert!(remaining.is_empty(), "{helper}: unused reads {remaining:?}");
 }
 
@@ -65,7 +68,11 @@ fn spawned() -> Value {
 }
 
 fn session(reference: &str, project: Option<&str>, record: Value) -> Read {
-    read("session", json!({"ref": reference, "project_id": project}), record)
+    read(
+        "session",
+        json!({"ref": reference, "project_id": project}),
+        record,
+    )
 }
 
 fn role(value: Value) -> Read {
@@ -77,7 +84,11 @@ fn session_definition(body: Value) -> Read {
 }
 
 fn named_definition(name: &str, body: Value) -> Read {
-    read("named_definition", json!({"name": name, "project_id": PROJECT}), body)
+    read(
+        "named_definition",
+        json!({"name": name, "project_id": PROJECT}),
+        body,
+    )
 }
 
 fn definition(name: &str, capabilities: Value, scope: Value, fallback: Option<&str>) -> Value {
@@ -97,7 +108,11 @@ fn message_target_modes_follow_the_stored_definition() {
         Ok(json!(true)),
     );
     let body = json!({"name": "quartz", "enabled": true, "send_message_targets": ["parent"]});
-    for (target, permitted) in [(None, true), (Some("parent"), true), (Some("session"), false)] {
+    for (target, permitted) in [
+        (None, true),
+        (Some("parent"), true),
+        (Some("session"), false),
+    ] {
         check(
             "send_message_target_allowed",
             json!({"caller": CALLER, "agent_type": "quartz", "target": target}),
@@ -159,8 +174,16 @@ fn composer_state_reports_each_ledger_state_and_no_terminal() {
             [
                 session(CALLER, None, root(CALLER)),
                 session("#42", Some(PROJECT), root(TARGET)),
-                read("live_terminal", json!({"session_id": TARGET}), json!("synthetic-tty")),
-                read("composer", json!({"terminal_id": "synthetic-tty"}), json!(state)),
+                read(
+                    "live_terminal",
+                    json!({"session_id": TARGET}),
+                    json!("synthetic-tty"),
+                ),
+                read(
+                    "composer",
+                    json!({"terminal_id": "synthetic-tty"}),
+                    json!(state),
+                ),
             ],
             Ok(json!(state)),
         );
@@ -223,7 +246,10 @@ fn fallback_reads(hops: usize) -> impl Iterator<Item = Read> {
     (0..=5).map(move |index| {
         let name = format!("quartz-{index}");
         let next = (index < hops).then(|| format!("quartz-{}", index + 1));
-        named_definition(&name, definition(&name, json!([]), json!([]), next.as_deref()))
+        named_definition(
+            &name,
+            definition(&name, json!([]), json!([]), next.as_deref()),
+        )
     })
 }
 
@@ -298,8 +324,16 @@ fn capability_comparison_requires_containment_for_unbounded_scope() {
 #[test]
 fn spawner_admission_uses_the_targets_declared_capabilities() {
     // condition_helpers_spawn.py:130-173; agent_models.py:424-429.
-    let caller = definition("quartz-caller", json!(["quartz.read"]), json!(["quartz"]), None);
-    for (required, allowed) in [(json!(["quartz.read"]), true), (json!(["quartz.write"]), false)] {
+    let caller = definition(
+        "quartz-caller",
+        json!(["quartz.read"]),
+        json!(["quartz"]),
+        None,
+    );
+    for (required, allowed) in [
+        (json!(["quartz.read"]), true),
+        (json!(["quartz.write"]), false),
+    ] {
         let mut target = definition("quartz", json!([]), json!([]), None);
         target["spawner_capabilities"] = required;
         check(
@@ -335,7 +369,10 @@ fn network_override_uses_operator_or_stored_capability() {
         [session(CALLER, None, root(CALLER)), role(Value::Null)],
         Ok(json!(true)),
     );
-    for (caps, allowed) in [(json!(["override_spawn_network"]), true), (json!([]), false)] {
+    for (caps, allowed) in [
+        (json!(["override_spawn_network"]), true),
+        (json!([]), false),
+    ] {
         let caller = definition("quartz-caller", caps, json!([]), None);
         check(
             "network_override_allowed",
@@ -357,10 +394,19 @@ fn workspace_reads_include_own_epic_and_project_readme_only() {
     let own = "/synthetic/workspaces/synthetic-project/quartz/session-one";
     let epic = "/synthetic/workspaces/synthetic-project/quartz/epic-one";
     for (path, violation) in [
-        ("/synthetic/workspaces/synthetic-project/quartz/session-one/note.md", false),
-        ("/synthetic/workspaces/synthetic-project/quartz/epic-one/note.md", false),
+        (
+            "/synthetic/workspaces/synthetic-project/quartz/session-one/note.md",
+            false,
+        ),
+        (
+            "/synthetic/workspaces/synthetic-project/quartz/epic-one/note.md",
+            false,
+        ),
         ("/synthetic/workspaces/synthetic-project/README.md", false),
-        ("/synthetic/workspaces/synthetic-other/quartz/session-two/note.md", true),
+        (
+            "/synthetic/workspaces/synthetic-other/quartz/session-two/note.md",
+            true,
+        ),
         ("/synthetic/project/note.md", false),
     ] {
         check(
@@ -370,7 +416,11 @@ fn workspace_reads_include_own_epic_and_project_readme_only() {
                 "tool_input": {"file_path": path},
                 "variables": {"_agent_workspace_dir": own, "_agent_workspace_epic_dir": epic},
             }),
-            [read("assigned_checkout", json!({"session_id": CALLER}), Value::Null)],
+            [read(
+                "assigned_checkout",
+                json!({"session_id": CALLER}),
+                Value::Null,
+            )],
             Ok(json!(violation)),
         );
     }
@@ -381,7 +431,12 @@ fn seat_readiness_requires_a_persisted_send_from_the_caller() {
     // engine/idle_declaration.py:118-132; engine/seat_messages.py:19-46.
     for (from, to, content, ready) in [
         (CALLER, TARGET, "EVENT=SEAT_READY NOTE=idle", true),
-        (CALLER, TARGET, "LANE=quartz EVENT=SEAT_READY RUN=synthetic NOTE=idle\nDetails", true),
+        (
+            CALLER,
+            TARGET,
+            "LANE=quartz EVENT=SEAT_READY RUN=synthetic NOTE=idle\nDetails",
+            true,
+        ),
         (CALLER, TARGET, "EVENT=SEAT_READY NOTE=busy", false),
         (TARGET, CALLER, "EVENT=SEAT_READY NOTE=idle", false),
         (CALLER, CALLER, "EVENT=SEAT_READY NOTE=idle", false),

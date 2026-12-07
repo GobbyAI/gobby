@@ -39,13 +39,22 @@ fn input(command: &str) -> Value {
 fn workspace_git_query_requires_the_parser_owner() {
     // condition_helpers_paths.py:212-288. Slice 5 reserves the typed failure
     // until slice 9 binds the complete parser (coordinator ruling b908a1b7).
-    for command in ["git commit -m synthetic -- note.md", "\"git\" commit -m synthetic"] {
-        assert_eq!(run("agent_workspace_write_violation", &input(command)), Err(Failure::Unavailable));
+    for command in [
+        "git commit -m synthetic -- note.md",
+        "\"git\" commit -m synthetic",
+    ] {
+        assert_eq!(
+            run("agent_workspace_write_violation", &input(command)),
+            Err(Failure::Unavailable)
+        );
     }
 }
 
 #[test]
 fn ordinary_listing_does_not_require_the_git_parser() {
     // condition_helpers_paths.py:212-288. An ordinary listing has no Git write.
-    assert_eq!(run("agent_workspace_write_violation", &input("ls synthetic")), Ok(json!(false)));
+    assert_eq!(
+        run("agent_workspace_write_violation", &input("ls synthetic")),
+        Ok(json!(false))
+    );
 }

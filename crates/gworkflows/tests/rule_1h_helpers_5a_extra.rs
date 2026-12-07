@@ -35,7 +35,10 @@ fn check(helper: &str, input: Value, reads: impl IntoIterator<Item = Read>, expe
     };
     let actual = native::run(helper, input.clone(), &mut seam);
     assert_eq!(actual, Ok(json!(expected)), "{helper} {input}");
-    assert!(unexpected.is_empty(), "{helper}: unexpected reads {unexpected:?}");
+    assert!(
+        unexpected.is_empty(),
+        "{helper}: unexpected reads {unexpected:?}"
+    );
     assert!(remaining.is_empty(), "{helper}: unused reads {remaining:?}");
 }
 
@@ -64,7 +67,11 @@ fn definition(name: &str, capabilities: Value, scope: Value) -> Value {
 }
 
 fn named(name: &str, project: &str, body: Value) -> Read {
-    read("named_definition", json!({"name": name, "project_id": project}), body)
+    read(
+        "named_definition",
+        json!({"name": name, "project_id": project}),
+        body,
+    )
 }
 
 fn stored(body: Value) -> Read {
@@ -117,8 +124,16 @@ fn explicit_project_and_parent_resolve_the_target_catalog() {
         for project_context in [json!({"id": TARGET_PROJECT}), Value::Null] {
             let mut reads = vec![
                 session(CALLER, PROJECT, false),
-                stored(definition("synthetic-quartz", json!(["quartz.read"]), json!(["*"]))),
-                read("project_context", json!({"path": "/synthetic/catalog"}), project_context.clone()),
+                stored(definition(
+                    "synthetic-quartz",
+                    json!(["quartz.read"]),
+                    json!(["*"]),
+                )),
+                read(
+                    "project_context",
+                    json!({"path": "/synthetic/catalog"}),
+                    project_context.clone(),
+                ),
             ];
             if project_context.is_null() {
                 reads.push(session(PARENT, TARGET_PROJECT, false));
@@ -148,7 +163,11 @@ fn explicit_authority_does_not_remove_target_admission_requirement() {
     check(
         "spawn_capabilities_allowed",
         json!({"caller": CALLER, "agent": "synthetic-ruby", "authority_capability": "quartz.launch"}),
-        [session(CALLER, PROJECT, false), stored(caller), named("synthetic-ruby", PROJECT, target)],
+        [
+            session(CALLER, PROJECT, false),
+            stored(caller),
+            named("synthetic-ruby", PROJECT, target),
+        ],
         false,
     );
 }
@@ -163,7 +182,11 @@ fn disabled_definition_retains_its_admission_requirement() {
     check(
         "spawner_admitted",
         json!({"caller": CALLER, "agent": "synthetic-ruby"}),
-        [session(CALLER, PROJECT, false), stored(caller), named("synthetic-ruby", PROJECT, target)],
+        [
+            session(CALLER, PROJECT, false),
+            stored(caller),
+            named("synthetic-ruby", PROJECT, target),
+        ],
         false,
     );
 }

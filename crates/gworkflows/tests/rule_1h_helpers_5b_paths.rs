@@ -27,8 +27,20 @@ fn check(helper: &str, input: Value, expected: Value) {
 fn write_scope_checks_all_resolved_paths() {
     // condition_helpers_paths.py:29-71; directories are project-relative.
     for (paths, allowed) in [
-        (json!(["/synthetic/project/docs/a.md", "/synthetic/project/docs/b.md"]), true),
-        (json!(["/synthetic/project/docs/a.md", "/synthetic/project/other/b.md"]), false),
+        (
+            json!([
+                "/synthetic/project/docs/a.md",
+                "/synthetic/project/docs/b.md"
+            ]),
+            true,
+        ),
+        (
+            json!([
+                "/synthetic/project/docs/a.md",
+                "/synthetic/project/other/b.md"
+            ]),
+            false,
+        ),
         (json!([]), false),
     ] {
         check(
@@ -45,16 +57,26 @@ fn write_path_patterns_anchor_at_project_or_home() {
     for (pattern, paths, matched) in [
         (
             "./docs/.*[.]md",
-            json!(["/synthetic/project/docs/a.md", "/synthetic/project/docs/b.md"]),
+            json!([
+                "/synthetic/project/docs/a.md",
+                "/synthetic/project/docs/b.md"
+            ]),
             true,
         ),
         (
             "./docs/.*[.]md",
-            json!(["/synthetic/project/docs/a.md", "/synthetic/project/docs/b.txt"]),
+            json!([
+                "/synthetic/project/docs/a.md",
+                "/synthetic/project/docs/b.txt"
+            ]),
             false,
         ),
         ("./docs/.*[.]md", json!([]), false),
-        ("~/notes/.*[.]md", json!(["/synthetic/home/notes/a.md"]), true),
+        (
+            "~/notes/.*[.]md",
+            json!(["/synthetic/home/notes/a.md"]),
+            true,
+        ),
     ] {
         check(
             "write_paths_match",
@@ -80,8 +102,16 @@ fn workspace_and_temp_admission_directories_keep_distinct_lists() {
         "_agent_workspace_dir": OWN, "_agent_workspace_epic_dir": EPIC,
         "_agent_srt_socket_root": SOCKET,
     });
-    check("agent_workspace_write_dirs", variables.clone(), json!([OWN, EPIC]));
-    check("temp_write_admitted_dirs", variables, json!([OWN, EPIC, SOCKET]));
+    check(
+        "agent_workspace_write_dirs",
+        variables.clone(),
+        json!([OWN, EPIC]),
+    );
+    check(
+        "temp_write_admitted_dirs",
+        variables,
+        json!([OWN, EPIC, SOCKET]),
+    );
     let partial = json!({"_agent_workspace_dir": "", "_agent_workspace_epic_dir": EPIC});
     check("agent_workspace_write_dirs", partial.clone(), json!([EPIC]));
     check("temp_write_admitted_dirs", partial, json!([EPIC]));
@@ -95,7 +125,10 @@ fn workspace_write_policy_covers_own_epic_and_assigned_checkout() {
         (format!("{OWN}/note.md"), false),
         (format!("{EPIC}/note.md"), false),
         (format!("{checkout}/note.md"), false),
-        ("/synthetic/workspaces/project/quartz/session-two/note.md".to_owned(), true),
+        (
+            "/synthetic/workspaces/project/quartz/session-two/note.md".to_owned(),
+            true,
+        ),
         ("/synthetic/project/note.md".to_owned(), false),
     ] {
         check(
@@ -133,9 +166,21 @@ fn any_temporary_write_target_is_enough() {
 fn transcript_classification_requires_write_kind_and_jsonl_under_projects() {
     // condition_helpers_paths.py:343-371. Synthetic configuration roots only.
     for (kind, path, expected) in [
-        ("write", "/synthetic/config/projects/quartz/session.jsonl", true),
-        ("read", "/synthetic/config/projects/quartz/session.jsonl", false),
-        ("write", "/synthetic/config/projects/quartz/session.txt", false),
+        (
+            "write",
+            "/synthetic/config/projects/quartz/session.jsonl",
+            true,
+        ),
+        (
+            "read",
+            "/synthetic/config/projects/quartz/session.jsonl",
+            false,
+        ),
+        (
+            "write",
+            "/synthetic/config/projects/quartz/session.txt",
+            false,
+        ),
         ("write", "/synthetic/project/session.jsonl", false),
     ] {
         check(
@@ -198,7 +243,13 @@ fn read_brace_expansion_counts_the_root_word_in_its_budget() {
         let names: Vec<_> = (0..alternatives).map(|i| format!("row{i}")).collect();
         let word = format!("/synthetic/docs/{{{}}}.md", names.join(","));
         let expected = if alternatives == 255 {
-            json!(names.iter().rev().map(|name| format!("/synthetic/docs/{name}.md")).collect::<Vec<_>>())
+            json!(
+                names
+                    .iter()
+                    .rev()
+                    .map(|name| format!("/synthetic/docs/{name}.md"))
+                    .collect::<Vec<_>>()
+            )
         } else {
             Value::Null
         };
