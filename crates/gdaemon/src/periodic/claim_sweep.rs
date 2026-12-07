@@ -46,3 +46,7 @@ pub fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
         config: context.config.cloned(),
     }))
 }
+
+#[cfg(test)]
+#[path = "claim_sweep/tests.rs"]
+mod tests;

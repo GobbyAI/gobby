@@ -2220,3 +2220,83 @@ fn native_context_carries_lease_fence() {
     );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }
+
+#[test]
+fn claim_sweep_binds_only_for_native_tasks_on_hub() {
+    use crate::periodic::claim_sweep::{CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+    use gobby_core::bootstrap::RouteBackend;
+
+    static TASKS_FAMILY: NamedFamily = NamedFamily("tasks");
+    for (mode, backend, hub, bound) in [
+        (HUB_BOOTSTRAP, RouteBackend::Native, true, true),
+        (HUB_BOOTSTRAP, RouteBackend::Proxy, true, false),
+        (HUB_BOOTSTRAP, RouteBackend::Compare, true, false),
+        (NODE_BOOTSTRAP, RouteBackend::Native, false, false),
+    ] {
+        let home = lease_home(mode);
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &TASKS_FAMILY,
+            backend,
+        }]);
+        let (registry, deps) =
+            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
+        assert_eq!(deps.hub, hub);
+        assert_eq!(
+            registry
+                .bound_natives()
+                .iter()
+                .any(|name| name == CLAIM_SWEEP_STEP),
+            bound
+        );
+        let spec = registry
+            .groups()
+            .iter()
+            .find(|spec| spec.group == CLAIM_SWEEP_GROUP)
+            .expect("system automation group");
+        assert_eq!(
+            spec.native_error_rule(CLAIM_SWEEP_STEP),
+            Some((true, "tick"))
+        );
+    }
+}
+
+#[test]
+fn native_context_carries_lease_config_epoch() {
+    use gobby_core::family::ConfigEpoch;
+
+    static SEEN: Mutex<Option<(i64, Option<Value>)>> = Mutex::new(None);
+    fn recording(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        *lock(&SEEN) = context.config.map(|receiver| {
+            let config = receiver.borrow();
+            (
+                config.revision,
+                config.active_values.get("synthetic.flag").cloned(),
+            )
+        });
+        probe_native(context)
+    }
+    let home = lease_home(HUB_BOOTSTRAP);
+    let entries = [NativeEntry {
+        step: NATIVE_STEP,
+        group: NATIVE_GROUP,
+        family: None,
+        hub_only: false,
+        construct: recording,
+    }];
+    let (_publisher, config) = watch::channel(ConfigEpoch {
+        revision: 42,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "synthetic.flag".to_owned(),
+            json!(false),
+        )])),
+    });
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        None,
+        Some(&config),
+        false,
+    );
+    assert_eq!(lock(&SEEN).take(), Some((42, Some(json!(false)))));
+}
