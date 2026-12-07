@@ -4332,6 +4332,10 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-1B -->
+- D84 documented limitation (coordinator gobby#23088, ruling aa917305): literals whose escape decoding differs between Python Jinja2 and MiniJinja are refused rather than evaluated with different bytes. Python renders `{{ '\v' }}` as U+000B; native compile reports `CompileError::Literal` in both modes, rule rendering preserves the source, and prompt rendering errors. The slash, long Unicode and bell escape cases remain pinned by `literals_python_decodes_differently_are_refused`; vertical tab by `python_vertical_tab_escape_is_refused` in `crates/gworkflows/src/templates.rs` at `5edcd9873ce5639f2df45dd3045d571fbc85e679`.
+- D84 documented limitation (ruling aa917305): Python concatenates adjacent strings, rendering `{{ 'left' 'right' }}` as `leftright`. Native compilation refuses the literal, with the same rule-source fallback and prompt error. Pinned by `python_adjacent_string_literals_are_refused` in the same module and commit.
+- D84 documented limitation (ruling aa917305): Python resolves named Unicode escapes, rendering `{{ '\N{LATIN CAPITAL LETTER A}' }}` as `A`. Native compilation refuses the literal, with the same rule-source fallback and prompt error. Pinned by `python_named_unicode_escape_is_refused` in the same module and commit.
+- D84 documented limitation (ruling aa917305): Python normalizes CRLF inside string literals, rendering a literal containing `a`, CRLF, `b` as `a\nb` (one LF). Native compilation refuses the literal, with the same rule-source fallback and prompt error. Pinned by `python_crlf_in_string_literal_is_refused` in the same module and commit. All four tests passed in nextest `21c23aa8-7fd9-430c-a00e-4c6200f746a3` at the committed source blob.
 <!-- gport:end debt:RULE-1B -->
 
 ### RULE-2: RULE-2: rule CRUD, variables and agent evaluation
