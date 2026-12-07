@@ -74,14 +74,14 @@ impl LocalCheckout {
 
 /// Stand-ins for the checked patch read and the UV proof until their pairs land.
 #[cfg(test)]
-pub(super) struct TestProofs {
-    pub(super) _patch: fn(&Path, &Path) -> LocalProof<Vec<u8>>,
-    pub(super) _uv: fn(&Path) -> LocalProof<()>,
+pub(crate) struct TestProofs {
+    pub(crate) _patch: fn(&Path, &Path) -> LocalProof<Vec<u8>>,
+    pub(crate) _uv: fn(&Path) -> LocalProof<()>,
 }
 
 #[cfg(test)]
 impl LocalCheckout {
-    pub(super) fn with_test_proofs(proofs: TestProofs) -> Self {
+    pub(crate) fn with_test_proofs(proofs: TestProofs) -> Self {
         Self {
             proofs: Some(proofs),
             ..Self::default()

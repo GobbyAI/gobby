@@ -1,6 +1,8 @@
 //! Git command operands and repository selection (`_normalization_git.py`).
 
+pub(crate) mod apply;
 mod mutation;
+pub(crate) mod rewrite;
 
 pub(crate) use mutation::classify_git_mutation;
 #[cfg(test)]

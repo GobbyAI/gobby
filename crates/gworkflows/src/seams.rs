@@ -11,6 +11,8 @@ pub use checkout::{
 };
 pub use latch::{CheckoutReadCode, CheckoutReadError, CheckoutReadUnavailable};
 pub use local_checkout::LocalCheckout;
+#[cfg(test)]
+pub(crate) use local_checkout::TestProofs;
 
 #[cfg(test)]
 #[path = "seams/checkout_tests.rs"]

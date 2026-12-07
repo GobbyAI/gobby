@@ -15,6 +15,8 @@ mod normalize_support;
 // the pair 6 support here keeps it out of the integration target, which cannot use it.
 #[path = "../../tests/normalize_support/pair6.rs"]
 mod normalize_pair6;
+#[path = "tests/pair10.rs"]
+mod pair10;
 #[path = "tests/pair6.rs"]
 mod pair6;
 #[path = "tests/pair6_hand.rs"]

@@ -684,6 +684,8 @@ struct Setup {
     #[serde(default)]
     git_repo: bool,
     files: BTreeMap<String, Value>,
+    #[serde(default)]
+    symlinks: BTreeMap<String, String>,
 }
 
 fn checkout(vector: &Vector) -> Result<Checkout, String> {
@@ -725,6 +727,32 @@ fn checkout(vector: &Vector) -> Result<Checkout, String> {
         }
         fs::write(&path, text).map_err(|err| err.to_string())?;
     }
+    #[cfg(not(unix))]
+    if !setup.symlinks.is_empty() {
+        return Err("fixture symlinks require Unix".into());
+    }
+    #[cfg(unix)]
+    for (name, target) in &setup.symlinks {
+        let name = Path::new(name);
+        let target = Path::new(target);
+        let strictly_relative = |path: &Path| {
+            !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        };
+        if !strictly_relative(name) || !strictly_relative(target) {
+            return Err("fixture link names and targets must remain inside the checkout".into());
+        }
+        let link = root.join(name);
+        let parent = link.parent().ok_or("fixture link has no parent")?;
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        let destination = fs::canonicalize(parent.join(target)).map_err(|err| err.to_string())?;
+        if !destination.starts_with(&root) {
+            return Err("fixture link resolves outside the checkout".into());
+        }
+        std::os::unix::fs::symlink(target, link).map_err(|err| err.to_string())?;
+    }
     let root = root
         .to_str()
         .ok_or("temporary root is not UTF-8")?
@@ -733,6 +761,19 @@ fn checkout(vector: &Vector) -> Result<Checkout, String> {
         _temp: Some(temp),
         root: Some(root),
     })
+}
+
+#[cfg(unix)]
+#[test]
+fn fixture_symlink_rejects_outside_target() {
+    let vector: Vector = serde_json::from_value(json!({
+        "id": "synthetic-link-fixture",
+        "entry": "synthetic.fixture",
+        "expect": null,
+        "setup": {"files": {}, "symlinks": {"file.link": "../unrelated"}},
+    }))
+    .expect("valid fixture schema");
+    assert!(checkout(&vector).is_err());
 }
 
 /// Absolute directories that rows with a checkout name outside it. Each is rebased under

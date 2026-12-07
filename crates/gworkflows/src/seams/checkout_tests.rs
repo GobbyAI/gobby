@@ -283,6 +283,104 @@ fn local_only_operations_refuse_node_without_io() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn validated_patch_bytes_confined_fixture_contract() -> std::io::Result<()> {
+    const MAX: usize = 1024 * 1024;
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let regular = root.join("sample.patch");
+    let bounded = root.join("bounded.patch");
+    let oversized = root.join("oversized.patch");
+    let invalid = root.join("invalid.patch");
+    let nul = root.join("nul.patch");
+    let truncated = root.join("truncated.patch");
+    let symlink = root.join("symlink.patch");
+    let linked = root.join("linked.patch");
+    let linked_peer = root.join("linked-peer.patch");
+    let directory = root.join("directory.patch");
+    let unreadable = root.join("unreadable.patch");
+    fs::write(&regular, b"ordinary patch\n")?;
+    fs::write(&unreadable, b"ordinary patch\n")?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+    let mut maximum = vec![b'x'; MAX];
+    maximum[MAX - 1] = b'\n';
+    fs::write(&bounded, &maximum)?;
+    let mut too_large = maximum.clone();
+    too_large.push(b'\n');
+    fs::write(&oversized, too_large)?;
+    fs::write(&invalid, b"\xff\n")?;
+    fs::write(&nul, b"x\0\n")?;
+    fs::write(&truncated, b"no final newline")?;
+    std::os::unix::fs::symlink(&regular, &symlink)?;
+    fs::write(&linked, b"linked patch\n")?;
+    fs::hard_link(&linked, &linked_peer)?;
+    fs::create_dir(&directory)?;
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let cwd = root.to_string_lossy();
+    let reads = CheckoutReads::new(EpochScope::Local, &cwd, &local, &mut backend);
+    for path in [
+        &oversized,
+        &invalid,
+        &nul,
+        &truncated,
+        &symlink,
+        &linked,
+        &directory,
+        &root.join("missing.patch"),
+    ] {
+        assert_eq!(
+            reads.validated_patch_bytes(&root, path),
+            LocalProof::Unproven,
+            "{}",
+            path.display()
+        );
+    }
+    // The OS decides readability. A privileged test process may still read mode 000.
+    let unreadable_expected = if fs::File::open(&unreadable).is_err() {
+        LocalProof::Unproven
+    } else {
+        LocalProof::Proven(b"ordinary patch\n".to_vec())
+    };
+    assert_eq!(
+        reads.validated_patch_bytes(&root, &unreadable),
+        unreadable_expected
+    );
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))?;
+    let positive = reads.validated_patch_bytes(&root, &regular);
+    let at_limit = reads.validated_patch_bytes(&root, &bounded);
+    let mut remote_backend = ScriptedCheckout::default();
+    let remote = remote(&local, &mut remote_backend);
+    assert_eq!(
+        remote.validated_patch_bytes(&root, &regular),
+        LocalProof::Unproven
+    );
+    assert!(remote_backend.is_complete());
+    assert_eq!(positive, LocalProof::Proven(b"ordinary patch\n".to_vec()));
+    assert_eq!(at_limit, LocalProof::Proven(maximum));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn validated_patch_bytes_refuses_windows_without_required_proof() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let patch = root.join("sample.patch");
+    fs::write(&patch, b"ordinary patch\n")?;
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let cwd = root.to_string_lossy();
+    let reads = CheckoutReads::new(EpochScope::Local, &cwd, &local, &mut backend);
+    assert_eq!(
+        reads.validated_patch_bytes(&root, &patch),
+        LocalProof::Unproven
+    );
+    Ok(())
+}
+
 #[test]
 fn bounded_prefix_timeout_does_not_hide_later_reads() -> std::io::Result<()> {
     let temp = tempfile::tempdir()?;
