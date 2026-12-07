@@ -2,15 +2,158 @@
 //! unescalated claim whose owner session is no longer live and may not resume. The periodic
 //! step that runs it stays on Python until its cut binds the native one.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 use gobby_core::postgres_pool::Pool;
+use uuid::Uuid;
 
-use super::WriteError;
+use super::{WriteError, column, isoformat};
+
+/// `LIVE_SESSION_STATUS_ORDER` (src/gobby/storage/sessions/_constants.py:43-52).
+const LIVE_STATUSES: &[&str] = &[
+    "active",
+    "paused",
+    "waiting",
+    "idle",
+    "interrupted",
+    "awaiting_input",
+    "awaiting_approval",
+    "awaiting_handoff",
+];
+
+/// `CONTESTED_EXPIRY_CAUSES` (src/gobby/sessions/contested_expiry.py:39-44), sorted.
+const CONTESTED_CAUSES: &[&str] = &["context_reuse", "parent_registration", "terminal_drain"];
+
+/// `CONTESTED_EXPIRY_STAMP_PATTERN` (src/gobby/sessions/contested_expiry.py:55-58).
+const STAMP_PATTERN: &str =
+    r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{6}\+00:00$";
+
+/// `HANDOFF_COMPACT_CONTINUE_FRESH_SECONDS` (src/gobby/sessions/compact_markers.py:6).
+const COMPACT_FRESH_SECONDS: i64 = 600;
+
+/// `SESSION_REVIVAL_HORIZON_HOURS` (src/gobby/storage/sessions/_constants.py:82).
+const REVIVAL_HORIZON_HOURS: i64 = 24;
+
+/// The candidate read of `sweep_stale_claims` (_automation.py:107-125).
+const CANDIDATES: &str = "SELECT tasks.id, tasks.claimed_by_session_id, owner.status
+     FROM tasks
+     LEFT JOIN sessions owner ON owner.id = tasks.claimed_by_session_id
+     WHERE tasks.closed_at IS NULL
+       AND tasks.escalated_at IS NULL
+       AND COALESCE(tasks.is_escalated, FALSE) IS FALSE
+       AND tasks.claimed_by_session_id IS NOT NULL
+       AND NOT COALESCE((tasks.labels @> '[\"live-session\"]'::jsonb), FALSE)
+       AND NOT EXISTS (SELECT 1 FROM sessions s
+                       WHERE s.id = tasks.claimed_by_session_id AND s.status = ANY($1))";
+
+/// `release_task_claim` (_automation.py:59-75) with `OWNER_MAY_RESUME_GUARD_SQL`
+/// (src/gobby/storage/tasks/_owner_shield.py:27-77) and its stamp conditions
+/// (src/gobby/storage/sessions/_operator_claim_hold.py:32-44), predicates verbatim.
+const RELEASE: &str = "UPDATE tasks SET claimed_by_session_id = NULL, updated_at = $1
+     WHERE id = $2 AND claimed_by_session_id = $3
+       AND closed_at IS NULL AND escalated_at IS NULL
+       AND COALESCE(is_escalated, FALSE) IS FALSE
+       AND NOT COALESCE((tasks.labels @> '[\"live-session\"]'::jsonb), FALSE)
+       AND NOT EXISTS (SELECT 1 FROM sessions s
+                       WHERE s.id = tasks.claimed_by_session_id AND s.status = ANY($4))
+       AND NOT EXISTS (
+           SELECT 1 FROM session_variables sv
+           WHERE sv.session_id = tasks.claimed_by_session_id
+             AND jsonb_typeof(sv.variables -> 'handoff_compact_continue_pending') = 'object'
+             AND jsonb_typeof(sv.variables -> 'handoff_compact_continue_pending' -> 'created_at') = 'string'
+             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' >= $5
+             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' <= $6)
+       AND NOT EXISTS (
+           SELECT 1 FROM sessions s JOIN session_variables sv ON sv.session_id = s.id
+           WHERE s.id = tasks.claimed_by_session_id
+             AND s.session_type = 'terminal' AND s.status = 'expired'
+             AND jsonb_typeof(sv.variables -> 'contested_terminal_expiry') = 'object'
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'cause' = ANY($7)
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' ~ $8
+             AND pg_input_is_valid(sv.variables -> 'contested_terminal_expiry' ->> 'created_at', 'timestamptz')
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' >= $9
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' <= $10)
+       AND NOT EXISTS (
+           SELECT 1 FROM session_variables sv
+           WHERE sv.session_id = tasks.claimed_by_session_id
+             AND jsonb_typeof(sv.variables -> 'operator_claim_hold') = 'object'
+             AND jsonb_typeof(sv.variables -> 'operator_claim_hold' -> 'actor_session_id') = 'string'
+             AND sv.variables -> 'operator_claim_hold' ->> 'actor_session_id' <> ''
+             AND jsonb_typeof(sv.variables -> 'operator_claim_hold' -> 'reason') = 'string'
+             AND sv.variables -> 'operator_claim_hold' ->> 'reason' <> ''
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' ~ $8
+             AND pg_input_is_valid(sv.variables -> 'operator_claim_hold' ->> 'created_at', 'timestamptz')
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' >= $9
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' <= $10)";
+
+/// `contested_expiry_stamp` (src/gobby/sessions/contested_expiry.py:60-66).
+fn stamp(moment: DateTime<Utc>) -> String {
+    moment.to_rfc3339_opts(SecondsFormat::Micros, false)
+}
 
 /// Release every stale claim as of `now` and return how many were released. Each release is
 /// its own guarded transaction that clears only the task's claim: no session projection,
 /// session link or lifecycle event changes, as in Python.
 pub async fn sweep_stale_claims(pool: &Pool, now: DateTime<Utc>) -> Result<u64, WriteError> {
-    let _ = (pool, now);
-    Err(WriteError::NotImplemented("sweep_stale_claims"))
+    // Python's clock has microsecond precision; isoformat drops a zero fraction.
+    let now = now
+        .with_nanosecond(now.timestamp_subsec_micros() * 1_000)
+        .unwrap_or(now);
+    let candidates = pool
+        .transaction(None, async |tx| {
+            tx.query(CANDIDATES, &[&LIVE_STATUSES])
+                .await?
+                .iter()
+                .map(|row| {
+                    Ok((
+                        column::<Uuid>(row, 0)?,
+                        column::<Uuid>(row, 1)?,
+                        column::<Option<String>>(row, 2)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, WriteError>>()
+        })
+        .await?;
+    let compact_from = isoformat(now - Duration::seconds(COMPACT_FRESH_SECONDS));
+    let compact_to = isoformat(now);
+    let earliest = stamp(now - Duration::hours(REVIVAL_HORIZON_HOURS));
+    let latest = stamp(now);
+    let mut released = 0;
+    for (task_id, owner, status) in candidates {
+        let updated = pool
+            .transaction(None, async |tx| {
+                Ok::<_, WriteError>(
+                    tx.execute(
+                        RELEASE,
+                        &[
+                            &now,
+                            &task_id,
+                            &owner,
+                            &LIVE_STATUSES,
+                            &compact_from,
+                            &compact_to,
+                            &CONTESTED_CAUSES,
+                            &STAMP_PATTERN,
+                            &earliest,
+                            &latest,
+                        ],
+                    )
+                    .await?,
+                )
+            })
+            .await?;
+        if updated != 1 {
+            continue;
+        }
+        released += 1;
+        let reason = match status {
+            None => "owner session is missing".to_owned(),
+            Some(status) => format!("owner session status is {status}"),
+        };
+        tracing::info!(
+            target: "gobby.tasks",
+            "Released task claim task_id={task_id} owner_session_id={owner} \
+             actor=sweep_stale_claims reason={reason}"
+        );
+    }
+    Ok(released)
 }
