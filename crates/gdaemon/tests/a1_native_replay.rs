@@ -330,17 +330,27 @@ enum Group {
     Renewal,
     Maintenance,
     Config,
+    ConfigSchema,
+    ConfigReads,
+    ConfigExport,
+    ConfigPatch,
+    ConfigDocuments,
     GrantRoutes,
     Nonce,
 }
 
 /// Every group, in the order the case map pins them.
-const GROUPS: [Group; 7] = [
+const GROUPS: [Group; 12] = [
     Group::Challenge,
     Group::HandshakeManaged,
     Group::Renewal,
     Group::Maintenance,
     Group::Config,
+    Group::ConfigSchema,
+    Group::ConfigReads,
+    Group::ConfigExport,
+    Group::ConfigPatch,
+    Group::ConfigDocuments,
     Group::GrantRoutes,
     Group::Nonce,
 ];
@@ -349,6 +359,7 @@ const GROUPS: [Group; 7] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     In(Group),
+    Deferred(&'static str),
     Excluded(&'static str),
 }
 
@@ -362,9 +373,12 @@ fn owned_cases() -> Vec<Case> {
     corpus::load_manifest(&v3_manifest())
         .expect("v3 manifest")
         .into_iter()
-        .filter(|case| case.kind == Kind::Http)
         .filter(|case| {
-            case.family == "a1_runtime" || (case.family == "callers" && callers_owned(case))
+            case.family == "a1_config"
+                || case.name == "config_values_patch"
+                || (case.kind == Kind::Http
+                    && (case.family == "a1_runtime"
+                        || (case.family == "callers" && callers_owned(case))))
         })
         .collect()
 }
@@ -398,13 +412,65 @@ fn signed_credential(case: &Case) -> bool {
     credential.starts_with("signed:") || credential.starts_with("invalid:signed_")
 }
 
+fn config_placement(case: &Case) -> Placement {
+    use Group::*;
+    use Placement::{Deferred, Excluded, In};
+
+    if case.name == "a1_config_build_root_refused" {
+        return Deferred("build-root refusal");
+    }
+    match case.ledger_key.as_deref() {
+        Some("HTTP GET /api/config/schema") => In(ConfigSchema),
+        Some(
+            "HTTP GET /api/config/values"
+            | "HTTP GET /api/config/ui-settings"
+            | "HTTP GET /api/config/tool-approvals/global"
+            | "HTTP GET /api/config/effective",
+        ) => In(ConfigReads),
+        Some("HTTP GET /api/config/template" | "HTTP POST /api/config/export") => In(ConfigExport),
+        Some("HTTP PATCH /api/config/values") => In(ConfigPatch),
+        Some("HTTP PUT /api/config/template" | "HTTP POST /api/config/import") => {
+            In(ConfigDocuments)
+        }
+        Some(
+            "HTTP GET /api/config/prompts"
+            | "HTTP GET /api/config/prompts/{path:path}"
+            | "HTTP PUT /api/config/prompts/{path:path}"
+            | "HTTP DELETE /api/config/prompts/{path:path}",
+        ) => Excluded("prompt routes belong to their own family"),
+        Some(
+            "HTTP GET /api/config/secrets"
+            | "HTTP POST /api/config/secrets"
+            | "HTTP DELETE /api/config/secrets/{name}",
+        ) => Excluded("secret routes belong to their own family"),
+        Some("HTTP POST /api/config/validation-detection/preview") => {
+            Excluded("validation preview belongs to its own family")
+        }
+        Some("HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate") => {
+            Excluded("generation routes belong to their own family")
+        }
+        Some(
+            "MCP gobby-config:get_config_schema"
+            | "MCP gobby-config:get_config_values"
+            | "MCP gobby-hub:get_machine_id",
+        ) => Excluded("MCP config and hub tools belong to the tool port"),
+        _ => panic!("{} has no config group: {:?}", case.name, case.ledger_key),
+    }
+}
+
 fn placement(case: &Case) -> Placement {
     if case.target == "backend" {
         return Placement::Excluded(
             "sent to the Python listener directly, never through the front door",
         );
     }
+    if case.family == "a1_config" || case.name == "config_values_patch" {
+        return config_placement(case);
+    }
     let (method, path) = method_and_path(case);
+    if path.starts_with("/api/config/") {
+        return config_placement(case);
+    }
     let group = match path.as_str() {
         "/api/runtime/handshake/challenge" => Group::Challenge,
         HANDSHAKE_PATH if case.name.starts_with(RENEWAL_PREFIX) => Group::Renewal,
@@ -1659,6 +1725,7 @@ fn case_map_places_every_case_once() {
         );
         let key = match placement(case) {
             Placement::In(group) => format!("{group:?}"),
+            Placement::Deferred(reason) => format!("deferred: {reason}"),
             Placement::Excluded(reason) => format!("excluded: {reason}"),
         };
         *counts.entry(key).or_default() += 1;
@@ -1669,7 +1736,7 @@ fn case_map_places_every_case_once() {
         .sum();
     let placed_elsewhere = counts
         .iter()
-        .filter(|(key, _)| key.starts_with("excluded"))
+        .filter(|(key, _)| key.starts_with("excluded:") || key.starts_with("deferred:"))
         .map(|(_, count)| count)
         .sum::<usize>();
     assert_eq!(
@@ -1680,11 +1747,25 @@ fn case_map_places_every_case_once() {
     let expected: BTreeMap<String, usize> = [
         ("Challenge", 3),
         ("Config", 13),
+        ("ConfigSchema", 1),
+        ("ConfigReads", 4),
+        ("ConfigExport", 3),
+        ("ConfigPatch", 9),
+        ("ConfigDocuments", 10),
         ("GrantRoutes", 70),
         ("HandshakeManaged", 10),
         ("Maintenance", 1),
         ("Nonce", 10),
         ("Renewal", 6),
+        ("deferred: build-root refusal", 1),
+        ("excluded: prompt routes belong to their own family", 5),
+        ("excluded: secret routes belong to their own family", 5),
+        ("excluded: validation preview belongs to its own family", 4),
+        ("excluded: generation routes belong to their own family", 3),
+        (
+            "excluded: MCP config and hub tools belong to the tool port",
+            3,
+        ),
         (
             "excluded: sent to the Python listener directly, never through the front door",
             6,
@@ -1694,6 +1775,52 @@ fn case_map_places_every_case_once() {
     .map(|(key, count)| (key.to_owned(), count))
     .collect();
     assert_eq!(counts, expected, "the pinned case map");
+}
+
+#[test]
+fn config_waivers_and_known_bad_rows_parse() {
+    use gobby_daemon::front_door::waivers::WaiverManifest;
+
+    let source = include_str!("../../../tests/contracts/a1_config_parity_waivers.json");
+    let waivers = WaiverManifest::parse(source).expect("config waiver manifest");
+    let raw: Value = serde_json::from_str(source).expect("config waiver JSON");
+    let entries = raw["waivers"].as_array().expect("waiver entries");
+    assert_eq!(entries.len(), 24);
+    let surfaces: BTreeSet<String> = owned_cases()
+        .into_iter()
+        .filter_map(|case| case.ledger_key)
+        .collect();
+    for entry in entries {
+        let id = entry["id"].as_str().expect("waiver id");
+        let waiver = waivers.get(id).expect("parsed waiver");
+        assert!(surfaces.contains(&waiver.surface), "{}", waiver.surface);
+        assert_eq!(waiver.decision, "#25968");
+    }
+
+    let known_bad: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/config_known_bad.json"
+    ))
+    .expect("config known-bad JSON");
+    let rows = known_bad["rows"].as_array().expect("known-bad rows");
+    assert_eq!(known_bad["schema_version"], 1);
+    assert_eq!(rows.len(), 28);
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        let id = row["id"].as_str().expect("known-bad id");
+        assert!(ids.insert(id), "duplicate known-bad row {id}");
+        assert_eq!(row["ref"], "#25968");
+        assert_eq!(row["entry"], "yaml.safe_load");
+        assert_eq!(row["field"], "result");
+        assert!(row["input"].is_string(), "{id}");
+        assert!(row["dependent_paths"].is_array(), "{id}");
+        assert!(row["control"]["input"].is_string(), "{id}");
+        assert!(row["control"].get("python_observed").is_some(), "{id}");
+        assert!(
+            row.get("python_observed").is_some() && row.get("correct").is_some(),
+            "{id}"
+        );
+        assert_ne!(row["python_observed"], row["correct"], "{id}");
+    }
 }
 
 /// The handshake challenge: the managed proof is answered by gruntime once the challenge
