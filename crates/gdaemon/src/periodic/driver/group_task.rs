@@ -439,10 +439,7 @@ impl GroupTask {
             return Err(Halt::Exit);
         }
         let stop = NativeStop(self.native_stop.clone());
-        let mut run = match worker {
-            Some(worker) => native.run_for_worker(stop, worker),
-            None => native.run(stop),
-        };
+        let mut run = native.run_attempt(stop, None, worker);
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,

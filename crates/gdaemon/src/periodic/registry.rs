@@ -147,9 +147,28 @@ impl NativeStop {
 /// One run of a native step.
 pub type NativeFuture = Pin<Box<dyn Future<Output = NativeOutcome> + Send>>;
 
+/// Configuration and UTC time captured once for an attempt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttemptContext {
+    pub epoch: gobby_core::family::ConfigEpoch,
+    pub utc_anchor: chrono::DateTime<chrono::Utc>,
+}
+
 /// A Rust step the driver runs as its own task, timed by the driver.
 pub trait NativeStep: Send + Sync {
     fn run(&self, stop: NativeStop) -> NativeFuture;
+
+    fn run_attempt(
+        &self,
+        stop: NativeStop,
+        _context: Option<&AttemptContext>,
+        worker: Option<&dyn super::WorkerPort>,
+    ) -> NativeFuture {
+        match worker {
+            Some(worker) => self.run_for_worker(stop, worker),
+            None => self.run(stop),
+        }
+    }
 
     /// Run within a worker attempt using the exchange that owns that generation.
     fn run_for_worker(&self, stop: NativeStop, _worker: &dyn super::WorkerPort) -> NativeFuture {
@@ -272,6 +291,23 @@ impl Registry {
                 generation: None,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_attempt_capture(
+        self,
+        _capture: impl Fn() -> AttemptContext + Send + Sync + 'static,
+    ) -> Self {
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_captured_cadence(
+        self,
+        _group: &str,
+        _resolve: fn(&gobby_core::family::ConfigEpoch) -> (Duration, Option<Duration>),
+    ) -> Self {
+        self
     }
 
     fn state(&self) -> MutexGuard<'_, RegistryState> {

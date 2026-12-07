@@ -500,3 +500,193 @@ async fn mixed_native_explicit_delay_keeps_worker_order() {
          {python_starts:?}, native ended {native_ended:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn fully_native_worker_row_keeps_startup_offset() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let row = &vector("memory_offset")["schedule"]["reply"]["groups"][0];
+    let first_run_ms = row["first_run_ms"].as_u64().expect("recorded first due");
+    assert_eq!(first_run_ms, 221_000);
+    let name = recorded_string(&row["group"]);
+    let probe = ProbeNative::new(name, Duration::ZERO);
+    let registry = Arc::new(Registry::new(vec![worker_singleton(name, name)]));
+    registry.bind_native(name, Arc::new(probe.clone())).unwrap();
+    let worker = worker_with_reply(json!({"groups": [{
+        "group": name, "first_run_ms": first_run_ms,
+        "segments": [{"segment": 0, "kind": "native", "step": name}]
+    }]}));
+    let handle = driver(&registry);
+    let origin = Instant::now();
+    attach(&handle, GENERATION, &worker);
+    sleep(220 * SECOND).await;
+    assert_eq!(probe.run_count(), 0);
+    sleep(2 * SECOND).await;
+    handle.drain().await;
+    assert_eq!(probe.began(), [origin + 221 * SECOND]);
+    assert!(worker.starts(name).is_empty());
+}
+
+use crate::periodic::registry::AttemptContext;
+use gobby_core::family::ConfigEpoch;
+
+fn capture(revision: i64, interval: u64, utc_seconds: i64) -> AttemptContext {
+    AttemptContext {
+        epoch: ConfigEpoch {
+            revision,
+            active_values: Arc::new(
+                json!({"synthetic_interval": interval})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        },
+        utc_anchor: chrono::DateTime::from_timestamp(utc_seconds, 0).unwrap(),
+    }
+}
+
+fn retry_cadence(epoch: &ConfigEpoch) -> (Duration, Option<Duration>) {
+    let interval = epoch.active_values["synthetic_interval"].as_u64().unwrap();
+    (Duration::from_secs(interval), Some(300 * SECOND))
+}
+
+type CaptureSource = Arc<Mutex<AttemptContext>>;
+type Captures = Arc<Mutex<Vec<(Instant, Option<AttemptContext>)>>>;
+
+#[derive(Clone, Default)]
+struct CaptureProbe {
+    seen: Captures,
+    publish_after_first: Option<(CaptureSource, AttemptContext)>,
+    outcomes: Vec<NativeOutcome>,
+}
+
+impl NativeStep for CaptureProbe {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
+        self.run_attempt(stop, None, None)
+    }
+
+    fn run_attempt(
+        &self,
+        _stop: NativeStop,
+        context: Option<&AttemptContext>,
+        _worker: Option<&dyn WorkerPort>,
+    ) -> NativeFuture {
+        let mut seen = self.seen.lock().unwrap();
+        let index = seen.len();
+        seen.push((Instant::now(), context.cloned()));
+        if index == 0
+            && let Some((source, next)) = &self.publish_after_first
+        {
+            *source.lock().unwrap() = next.clone();
+        }
+        let outcome = self.outcomes.get(index).cloned().unwrap_or(NativeOutcome {
+            ok: true,
+            error: None,
+            next_delay: None,
+        });
+        Box::pin(async move { outcome })
+    }
+}
+
+fn failure(error: &str) -> NativeOutcome {
+    NativeOutcome {
+        ok: false,
+        error: Some(error.to_owned()),
+        next_delay: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn captured_native_interval_and_retry() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let first = capture(1, 120, 1_700_000_000);
+    let second = capture(2, 600, 1_700_000_120);
+    let source = Arc::new(Mutex::new(first));
+    let probe = CaptureProbe {
+        publish_after_first: Some((Arc::clone(&source), second)),
+        outcomes: vec![failure("explicit failure"), failure("soft report failure")],
+        ..CaptureProbe::default()
+    };
+    let fixed = CaptureProbe {
+        outcomes: vec![failure("fixed-cadence failure")],
+        ..CaptureProbe::default()
+    };
+    let registry = Arc::new(
+        Registry::new(vec![
+            native_group("dynamic", "dynamic-step", 60 * SECOND),
+            native_group("fixed", "fixed-step", 600 * SECOND),
+        ])
+        .with_attempt_capture(move || source.lock().unwrap().clone())
+        .with_captured_cadence("dynamic", retry_cadence),
+    );
+    registry
+        .bind_native("dynamic-step", Arc::new(probe.clone()))
+        .unwrap();
+    registry
+        .bind_native("fixed-step", Arc::new(fixed.clone()))
+        .unwrap();
+    let origin = Instant::now();
+    let handle = driver(&registry);
+    sleep(1021 * SECOND).await;
+    handle.drain().await;
+    let starts = |probe: &CaptureProbe| {
+        probe
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(at, _)| *at - origin)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(&fixed), [Duration::ZERO, 600 * SECOND]);
+    assert_eq!(
+        starts(&probe),
+        [Duration::ZERO, 120 * SECOND, 420 * SECOND, 1020 * SECOND],
+        "retry is capped at the captured interval, then the successful run resumes that interval"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_steps_of_one_attempt_share_one_capture() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let first = capture(1, 120, 1_700_000_000);
+    let second = capture(2, 600, 1_700_000_120);
+    let source = Arc::new(Mutex::new(first.clone()));
+    let a = CaptureProbe {
+        publish_after_first: Some((Arc::clone(&source), second.clone())),
+        ..CaptureProbe::default()
+    };
+    let b = CaptureProbe::default();
+    let registry = Arc::new(
+        Registry::new(vec![group(
+            "capture",
+            vec![native("capture-a", false), native("capture-b", false)],
+        )])
+        .with_attempt_capture(move || source.lock().unwrap().clone()),
+    );
+    registry
+        .bind_native("capture-a", Arc::new(a.clone()))
+        .unwrap();
+    registry
+        .bind_native("capture-b", Arc::new(b.clone()))
+        .unwrap();
+    let worker =
+        FakeWorker::scheduling(&[("capture", 0, &["native:capture-a", "native:capture-b"])]);
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(61 * SECOND).await;
+    handle.drain().await;
+    let expected = vec![Some(first), Some(second)];
+    for probe in [&a, &b] {
+        let captures = probe
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, context)| context.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            captures, expected,
+            "all steps of an attempt share the original epoch and UTC anchor"
+        );
+    }
+}
