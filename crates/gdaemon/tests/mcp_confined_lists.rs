@@ -405,6 +405,16 @@ fn the_tool_lists_create_no_other_confined_admission() {
                 "{method} {path}: {}",
                 String::from_utf8_lossy(&body)
             );
+            if matches!(
+                path,
+                "/api/mcp/tools/call" | "/api/mcp/fixture-internal/tools/measured"
+            ) {
+                assert_eq!(
+                    body.as_slice(),
+                    br#"{"error":"Request rejected","code":"browser_authority_refused"}"#,
+                    "{method} {path}"
+                );
+            }
         }
     });
 }

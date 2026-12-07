@@ -343,6 +343,26 @@ fn shown(
     })
 }
 
+/// The native signed-restart refusal goes on the wire `error` then `code`, as Python's does.
+/// `Value` equality ignores key order, so only the response bytes pin it.
+#[tokio::test]
+async fn signed_refusal_body_is_error_then_code_on_the_wire() {
+    let ManagedVerdict::Refused { status, body } = super::rejected("signed_request_rejected")
+    else {
+        panic!("a signed refusal refuses");
+    };
+    let response = crate::admin_lifecycle::bodies::response(status, body);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let bytes = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .expect("the body")
+        .to_bytes();
+    assert_eq!(
+        &bytes[..],
+        br#"{"error":"Request rejected","code":"signed_request_rejected"}"#
+    );
+}
+
 #[tokio::test]
 async fn signed_owner_unset_delegates_to_the_worker_unchanged() {
     let decide = Decide::answering(Ok(CapabilityDecision::Allowed));

@@ -29,7 +29,7 @@ use axum::http::header::CONTENT_LENGTH;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, response};
 use bytes::Bytes;
-use gobby_core::admission::{self, Admission};
+use gobby_core::admission::{self, Admission, Refusal};
 use gobby_core::config::exact_key_default;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
@@ -179,13 +179,19 @@ enum Outcome {
 }
 
 /// Answers one request a REST row claimed: the rows claim a list route only by `GET` and
-/// every other route only by `POST`. Every request relays whole when the native runtime
-/// cannot serve it.
+/// every other route only by `POST`. Apart from a confined caller's, every request relays
+/// whole when the native runtime cannot serve it.
 pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     // A confined caller reaches only the lists (the surface's browser scope), and no
-    // Python serves it, so its list is answered natively and never relayed.
-    if request.method() == Method::GET && confined_lists::is_confined(&request) {
-        return confined_lists::serve(state, request).await;
+    // Python serves it, so its list is answered natively and never relayed. Every other
+    // row is a write it holds no authority for: it gets Python's class B refusal before
+    // the body is read or anything is dispatched or relayed.
+    if confined_lists::is_confined(&request) {
+        if request.method() == Method::GET {
+            return confined_lists::serve(state, request).await;
+        }
+        return Refusal::new(StatusCode::FORBIDDEN, Some("browser_authority_refused"))
+            .into_response();
     }
     let runtime = state.context.extension::<NativeRuntime>();
     let Some(ready) = runtime.as_deref().and_then(Ready::of) else {

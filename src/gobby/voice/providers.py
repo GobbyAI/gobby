@@ -16,7 +16,6 @@ ProviderFactory = Callable[["VoiceConfig"], TTSProvider]
 logger = logging.getLogger(__name__)
 
 _PROVIDER_CLASSES: dict[str, tuple[str, str]] = {
-    "chatterbox": ("gobby.voice.tts_chatterbox", "ChatterboxTurboProvider"),
     "crane": ("gobby.voice.tts_crane", "CraneTTSProvider"),
 }
 
@@ -52,7 +51,7 @@ def _load_provider_factory(provider: str) -> tuple[ProviderFactory | None, str |
 
 
 def _create_tts_provider(config: VoiceConfig) -> tuple[TTSProvider | None, str | None]:
-    provider_name = getattr(config, "tts_provider", "chatterbox")
+    provider_name = getattr(config, "tts_provider", "crane")
     factory, failure_reason = _load_provider_factory(provider_name)
     if factory is None:
         return None, failure_reason
@@ -71,7 +70,7 @@ def create_tts_provider(config: VoiceConfig) -> TTSProvider | None:
 
 def get_tts_provider_status(config: VoiceConfig) -> TTSProviderStatus:
     """Return provider status without making callers branch on provider type."""
-    provider_name = getattr(config, "tts_provider", "chatterbox")
+    provider_name = getattr(config, "tts_provider", "crane")
     provider, failure_reason = _create_tts_provider(config)
     if provider is None:
         return TTSProviderStatus(
@@ -86,7 +85,7 @@ def get_tts_provider_status(config: VoiceConfig) -> TTSProviderStatus:
 
 def get_tts_status_for_config(config: VoiceConfig) -> TTSProviderStatus:
     """Return the public provider status for the current voice config."""
-    provider_name = getattr(config, "tts_provider", "chatterbox")
+    provider_name = getattr(config, "tts_provider", "crane")
     if not config.enabled:
         return TTSProviderStatus(
             provider=provider_name,
