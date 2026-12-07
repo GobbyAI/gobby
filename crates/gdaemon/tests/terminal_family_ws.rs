@@ -254,7 +254,7 @@ mod effects {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{collections::BTreeMap, sync::Arc};
 
-    use gobby_core::admission::{AgentClaims, Caller};
+    use gobby_core::admission::{AgentClaims, Caller, Confinement};
     use gobby_core::bootstrap::RouteBackend;
     use gobby_core::family::websocket::{
         WsConnection, WsConnectionId, WsDisconnectPhase, WsDisconnectReason, WsFrame,
@@ -859,6 +859,69 @@ mod effects {
         connection.caller = Caller::BreakGlass;
         attach_direct(&table, &connection, &mut frames).await;
         assert_eq!(effects.locates.load(Ordering::Relaxed), 1);
+    }
+
+    /// D106: attach reaches only a terminal the caller could list. The fixture terminal
+    /// belongs to project 4 on a machine the caller's user owns; each caller is held to
+    /// project 9.
+    #[tokio::test]
+    async fn terminal_attach_refuses_a_confined_caller_outside_the_terminals_project() {
+        let other = Uuid::from_u128(9).to_string();
+        let agent = Caller::Agent(AgentClaims {
+            kind: "agent_run".into(),
+            session_id: "terminal-fixture-session".into(),
+            project_id: other.clone(),
+            machine_id: MACHINE.to_string(),
+            agent_run_id: Some("terminal-fixture-run".into()),
+            managed_execution_id: None,
+            iat: 0,
+            exp: 0,
+        });
+        let browser = Caller::BrowserConfined(Confinement {
+            user_id: OWNER.to_string(),
+            project_id: other,
+            session_id: None,
+            run_id: None,
+            expires_at: 0,
+        });
+        for (class, caller) in [("agent", agent), ("confined browser", browser)] {
+            let effects = Arc::new(FixtureEffects::new(Ok(Some(OWNER))));
+            let table = native_table(fixture_context(Arc::clone(&effects)));
+            let (mut connection, mut frames) = fixture_connection(1);
+            connection.caller = caller;
+            connect_terminal(&table, &connection).await;
+            dispatch_claim(
+                &table,
+                &connection,
+                "terminal_attach",
+                json!({
+                    "type": "terminal_attach",
+                    "request_id": "out-of-scope",
+                    "terminal_id": TERMINAL.to_string(),
+                    "frame_delivery": "direct",
+                }),
+            )
+            .await;
+            let reply = next_result(&mut frames).await;
+            assert_eq!(
+                (
+                    &reply["type"],
+                    &reply["request_id"],
+                    &reply["success"],
+                    &reply["code"],
+                    &reply["terminal_id"],
+                ),
+                (
+                    &json!("terminal_attach_result"),
+                    &json!("out-of-scope"),
+                    &json!(false),
+                    &json!("terminal_out_of_scope"),
+                    &json!(TERMINAL.to_string()),
+                ),
+                "{class}",
+            );
+            assert_eq!(effects.locates.load(Ordering::Relaxed), 0, "{class}");
+        }
     }
 
     #[tokio::test]
