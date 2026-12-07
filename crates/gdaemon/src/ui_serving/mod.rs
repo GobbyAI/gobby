@@ -182,9 +182,9 @@ impl RouteFamily<FrontDoorState> for UiFamily {
 
 impl BrowserScope for UiFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        if dispatch::daemon_owned(path)
-            || matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-        {
+        // Python's UI serves GET and HEAD and no OPTIONS; a daemon-owned path is handed
+        // back to the relay unserved.
+        if dispatch::daemon_owned(path) || matches!(*method, Method::GET | Method::HEAD) {
             Some(ObjectScope::ProjectSelector)
         } else {
             None
