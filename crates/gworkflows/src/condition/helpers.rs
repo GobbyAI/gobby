@@ -1,0 +1,315 @@
+//! The closed helper inventory and the helpers bound so far. The inventory is the union of the
+//! Python builders (`safe_evaluator.py`, `condition_helpers*.py`, `engine/templating.py`); a
+//! name outside it is no helper.
+
+pub mod message_delivery;
+pub mod posix_glob;
+pub mod sessions;
+
+use std::sync::Arc;
+
+use num_bigint::BigInt;
+
+use super::value::Value;
+use super::{Args, Cause, ConditionError, HelperError, deterministic};
+use sessions::{HelperQueries, Reads};
+
+/// Every helper name a condition may call, sorted.
+pub const INVENTORY: &[&str] = &[
+    "agent_workspace_read_violation",
+    "agent_workspace_write_dirs",
+    "agent_workspace_write_violation",
+    "all",
+    "all_tasks_have_label",
+    "any",
+    "approval_command_word_expansion",
+    "assistant_response_matches_any",
+    "blocks_direct_provider_launch",
+    "bool",
+    "claimed_task_source_code_write",
+    "claims_without_edit_target",
+    "command_sets_environment",
+    "context_instructions",
+    "credential_file_access",
+    "dev_pod_launch_refusal",
+    "dict",
+    "first_unloaded_instruction",
+    "get_touched_file_paths",
+    "git_mutating_mcp_call",
+    "has_active_agent_wait",
+    "has_active_coordination_wait",
+    "has_durable_stop_wait",
+    "has_open_tool_error",
+    "has_pending_messages",
+    "has_stop_signal",
+    "int",
+    "is_argumentless_proxy_tool",
+    "is_current_plan_artifact",
+    "is_discovery_tool",
+    "is_message_delivery_tool",
+    "is_operator_tool",
+    "is_plan_file",
+    "is_tool_unlocked",
+    "is_validation_command",
+    "isinstance",
+    "len",
+    "list",
+    "mcp_called",
+    "mcp_failed",
+    "mcp_result_has",
+    "mcp_result_is_null",
+    "missing_claimed_task_extra_skills",
+    "navigation_requires_index",
+    "network_override_allowed",
+    "normalize_path",
+    "operator_session",
+    "outstanding_monolith_paths",
+    "paths_written_this_turn",
+    "pending_message_count",
+    "pending_selection_fence_calls",
+    "plan_write_paths_allowed",
+    "projected_definition_pins",
+    "projected_monolith_paths",
+    "remote_fetch_execution",
+    "requires_task_for_any_touched_file",
+    "schema_lease_key",
+    "seat_readiness_completed",
+    "send_keys_target_in_scope",
+    "send_message_target_allowed",
+    "session_composer_state",
+    "session_declared_paths_cover",
+    "session_has_capability",
+    "session_refs_equal",
+    "session_transcript_write",
+    "shell_command_consumes_code_review",
+    "shell_command_invokes_gcode",
+    "shell_command_runs_ocr_review",
+    "skill_fetch_batch_directive",
+    "skill_fetch_directive",
+    "skill_loaded",
+    "spawn_capabilities_allowed",
+    "spawn_target_allowed",
+    "spawner_admitted",
+    "str",
+    "task_commit_project_path_allowlist_violation",
+    "task_has_no_commits",
+    "task_label_update_allowed",
+    "task_mutation_requires_tasks_skill",
+    "task_needs_human_review",
+    "task_state_in",
+    "task_type_in",
+    "temp_scratchpad_write",
+    "temp_write_admitted_dirs",
+    "time_in_windows",
+    "tool_call_failed",
+    "tool_call_succeeded",
+    "touches_claude_memory_path",
+    "touches_docker_policy_path",
+    "touches_ui_design_path",
+    "wrapped_validation_command",
+    "write_paths_match",
+    "write_paths_within",
+];
+
+/// Whether `name` is in the closed inventory.
+pub fn is_helper(name: &str) -> bool {
+    INVENTORY.binary_search(&name).is_ok()
+}
+
+/// The module that owns a helper not bound yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnboundOwner {
+    /// Transcript evidence.
+    Evidence,
+    /// Task claims.
+    Claims,
+    /// Gates.
+    Gates,
+    /// Served by Python until its team binding.
+    Dormant,
+}
+
+impl UnboundOwner {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Evidence => "helper owned by the transcript evidence module is not bound",
+            Self::Claims => "helper owned by the task claim module is not bound",
+            Self::Gates => "helper owned by the gate module is not bound",
+            Self::Dormant => "helper served by Python until its team binding",
+        }
+    }
+}
+
+/// Helpers whose owning module is not bound yet; a call fails closed.
+const UNBOUND: &[(&str, UnboundOwner)] = {
+    use UnboundOwner::{Claims, Dormant, Evidence, Gates};
+    &[
+        ("all_tasks_have_label", Claims),
+        ("claimed_task_source_code_write", Claims),
+        ("claims_without_edit_target", Claims),
+        ("context_instructions", Claims),
+        ("dev_pod_launch_refusal", Dormant),
+        ("first_unloaded_instruction", Claims),
+        ("has_open_tool_error", Evidence),
+        ("has_stop_signal", Gates),
+        ("is_validation_command", Evidence),
+        ("missing_claimed_task_extra_skills", Claims),
+        ("outstanding_monolith_paths", Gates),
+        ("projected_monolith_paths", Gates),
+        ("requires_task_for_any_touched_file", Claims),
+        ("skill_fetch_batch_directive", Claims),
+        ("skill_fetch_directive", Claims),
+        ("task_has_no_commits", Claims),
+        ("task_label_update_allowed", Claims),
+        ("task_needs_human_review", Claims),
+        ("task_state_in", Claims),
+        ("task_type_in", Claims),
+        ("wrapped_validation_command", Gates),
+    ]
+};
+
+/// The owner of a helper not bound yet, or `None` when `name` is bound or no helper.
+pub fn unbound_owner(name: &str) -> Option<UnboundOwner> {
+    UNBOUND
+        .iter()
+        .find(|(unbound, _)| *unbound == name)
+        .map(|(_, owner)| *owner)
+}
+
+/// The deterministic failure of a call to a helper whose owner is not bound, or `None` when
+/// `name` is bound or no helper. Never a default answer.
+pub fn unbound(name: &str) -> Option<ConditionError> {
+    unbound_owner(name).map(|owner| deterministic(Cause::Helper, owner.reason()))
+}
+
+/// Call a bound session-backed helper; `None` when `name` is not one of them.
+pub async fn call_session_helper(
+    reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
+    name: &str,
+    args: &Args,
+) -> Option<Result<Value, HelperError>> {
+    let result = match name {
+        "has_pending_messages" => match bind(args, &["session_id"]) {
+            Ok([session]) => {
+                let session = uuid_candidate(&session);
+                message_delivery::has_pending_messages(reads.queries(), &session)
+                    .await
+                    .map(Value::Bool)
+            }
+            Err(error) => Err(error),
+        },
+        "pending_message_count" => match bind(args, &["session_id"]) {
+            Ok([session]) => {
+                let session = uuid_candidate(&session);
+                message_delivery::pending_message_count(reads.queries(), &session)
+                    .await
+                    .map(|count| Value::Int(BigInt::from(count)))
+            }
+            Err(error) => Err(error),
+        },
+        "is_message_delivery_tool" => bind(args, &["tool_name"]).and_then(|[tool]| {
+            delivery_tool(&tool).map(Value::Bool)
+        }),
+        "send_keys_target_in_scope" => match bind(args, &["caller_ref", "target_ref"]) {
+            Ok([caller, target]) => {
+                sessions::send_keys_target_in_scope(reads, text(&caller), text(&target))
+                    .await
+                    .map(Value::Bool)
+            }
+            Err(error) => Err(error),
+        },
+        "session_has_capability" => match bind(args, &["caller_id", "capability"]) {
+            Ok([caller, capability]) => match (text(&caller), text(&capability)) {
+                (Some(caller), Some(capability))
+                    if message_delivery::is_session_uuid(caller) =>
+                {
+                    sessions::session_has_capability(reads, caller, capability)
+                        .await
+                        .map(Value::Bool)
+                }
+                _ => Ok(Value::Bool(false)),
+            },
+            Err(error) => Err(error),
+        },
+        "session_declared_paths_cover" => match bind(args, &["caller_id", "paths"]) {
+            Ok([caller, paths]) => match (text(&caller), string_list(&paths)) {
+                (Some(caller), Some(paths)) if message_delivery::is_session_uuid(caller) => {
+                    sessions::session_declared_paths_cover(reads, caller, &paths)
+                        .await
+                        .map(Value::Bool)
+                }
+                _ => Ok(Value::Bool(false)),
+            },
+            Err(error) => Err(error),
+        },
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Bind positional and keyword arguments to a lambda's parameters; a missing, repeated or
+/// unknown argument is Python's `TypeError`.
+fn bind<const N: usize>(args: &Args, params: &[&str; N]) -> Result<[Value; N], HelperError> {
+    if args.positional.len() > N {
+        return Err(HelperError::Exception);
+    }
+    let mut bound: [Option<Value>; N] = std::array::from_fn(|_| None);
+    for (slot, value) in bound.iter_mut().zip(&args.positional) {
+        *slot = Some(value.clone());
+    }
+    for (name, value) in &args.keywords {
+        let index = params
+            .iter()
+            .position(|param| **param == **name)
+            .ok_or(HelperError::Exception)?;
+        if bound[index].replace(value.clone()).is_some() {
+            return Err(HelperError::Exception);
+        }
+    }
+    let mut values = Vec::with_capacity(N);
+    for slot in bound {
+        values.push(slot.ok_or(HelperError::Exception)?);
+    }
+    values.try_into().map_err(|_| HelperError::Exception)
+}
+
+fn text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Str(text) => Some(&**text),
+        _ => None,
+    }
+}
+
+fn string_list(value: &Value) -> Option<Vec<String>> {
+    match value {
+        Value::List(items) => items
+            .iter()
+            .map(|item| text(item).map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
+}
+
+/// `str(value)` for the values `uuid.UUID(str(value))` could accept; anything else reads as the
+/// empty reference, which is not a UUID.
+fn uuid_candidate(value: &Value) -> Arc<str> {
+    match value {
+        Value::Str(text) => text.clone(),
+        Value::Int(int) => Arc::from(int.to_string()),
+        _ => Arc::from(""),
+    }
+}
+
+/// `tool_name in MESSAGE_DELIVERY_TOOLS if tool_name else False`: a falsy value is false and an
+/// unhashable one raises.
+fn delivery_tool(tool: &Value) -> Result<bool, HelperError> {
+    match tool {
+        Value::Str(name) => Ok(message_delivery::is_message_delivery_tool(Some(&**name))),
+        Value::List(_) | Value::Dict(_) | Value::View(_)
+            if crate::condition::value::truthy(tool) =>
+        {
+            Err(HelperError::Exception)
+        }
+        _ => Ok(false),
+    }
+}

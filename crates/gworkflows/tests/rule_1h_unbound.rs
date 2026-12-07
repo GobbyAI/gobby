@@ -147,8 +147,19 @@ const DORMANT: &[&str] = &["dev_pod_launch_refusal"];
 
 // Green binds this driver to the production unbound-owner check, preserving
 // the error's deterministic cause and owner rather than a false/zero value.
-fn unbound(_name: &str) -> Option<Failure> {
-    None
+fn unbound(name: &str) -> Option<Failure> {
+    use gobby_workflows::condition::helpers::{UnboundOwner, unbound_owner};
+    let owner = unbound_owner(name)?;
+    assert!(
+        gobby_workflows::condition::helpers::unbound(name).is_some(),
+        "{name}: owner without a fail-closed error",
+    );
+    Some(Failure::Unbound(match owner {
+        UnboundOwner::Evidence => Owner::Evidence,
+        UnboundOwner::Claims => Owner::Claims,
+        UnboundOwner::Gates => Owner::Gates,
+        UnboundOwner::Dormant => Owner::Ag5,
+    }))
 }
 
 #[test]

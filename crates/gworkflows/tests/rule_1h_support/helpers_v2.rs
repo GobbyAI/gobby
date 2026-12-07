@@ -1,3 +1,6 @@
+#[path = "helpers_native.rs"]
+mod native;
+
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,6 @@ pub type Evaluator<'a> = &'a mut dyn FnMut(&str) -> Outcome;
 
 // Green binds each case to its production entry point. Scripted seam replies
 // are inputs to that implementation, and never serve as driver outputs.
-pub fn run(_case: HelperCase, _input: Value, _seam: Seam<'_>, _evaluate: Evaluator<'_>) -> Outcome {
-    Err(Failure::Unavailable)
+pub fn run(case: HelperCase, input: Value, seam: Seam<'_>, _evaluate: Evaluator<'_>) -> Outcome {
+    native::bound(case, &input, seam).unwrap_or(Err(Failure::Unavailable))
 }

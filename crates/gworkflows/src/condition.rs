@@ -5,7 +5,9 @@
 //! expression text.
 
 mod eval;
+pub mod helpers;
 mod parse;
+pub mod rule_queries;
 pub mod value;
 
 use std::future::Future;
