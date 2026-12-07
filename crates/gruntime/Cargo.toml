@@ -41,6 +41,7 @@ tracing = "0.1.44"
 axum = { version = "0.8", default-features = false }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres", "postgres-pool", "route-family"] }
 gobby-cron = { path = "../gcron" }
+gobby-ingress = { path = "../gingress" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }

@@ -1,6 +1,9 @@
-//! `gobby.config.hooks.HookTimeoutConfig` validators. The context-limit floor
-//! (`_require_context_limit_floor`) lands with its own pair: until then the key rules
-//! run without it, and `require_context_limit_floor` stays unported.
+//! `gobby.config.hooks.HookTimeoutConfig` validators, using the ingress context-limit floor.
+
+use gobby_ingress::adapters::context_delivery::{
+    MAX_CONTEXT_LABEL_CHARS, minimum_additional_context_limit,
+};
+use num_bigint::BigInt;
 
 use super::Port;
 use crate::json::Json;
@@ -8,11 +11,36 @@ use crate::pystr::{casefold, strip};
 
 pub(super) fn lookup(name: &str) -> Option<Port> {
     match name {
+        "gobby.config.hooks.HookTimeoutConfig.require_context_limit_floor" => {
+            Some(require_context_limit_floor)
+        }
         "gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits" => {
             Some(normalize_additional_context_limits)
         }
         _ => None,
     }
+}
+
+fn check_context_limit_floor(limit: &Json) -> Result<(), String> {
+    let Json::Int(digits) = limit else {
+        return Ok(());
+    };
+    let minimum = minimum_additional_context_limit();
+    if digits
+        .parse::<BigInt>()
+        .is_ok_and(|value| value < BigInt::from(minimum))
+    {
+        return Err(format!(
+            "additional context limit {digits} is below the minimum {minimum}, derived from \
+             the {MAX_CONTEXT_LABEL_CHARS}-character context label bound"
+        ));
+    }
+    Ok(())
+}
+
+fn require_context_limit_floor(limit: &Json) -> Result<Json, String> {
+    check_context_limit_floor(limit)?;
+    Ok(limit.clone())
 }
 
 /// `HookTimeoutConfig.normalize_additional_context_limits`: provider keys stripped and
@@ -27,6 +55,7 @@ fn normalize_additional_context_limits(limits: &Json) -> Result<Json, String> {
         if key.is_empty() {
             return Err("provider key must be non-empty".to_string());
         }
+        check_context_limit_floor(limit)?;
         if normalized.iter().any(|(seen, _)| *seen == key) {
             return Err(format!("duplicate provider key after normalization: {key}"));
         }

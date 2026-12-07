@@ -2818,6 +2818,7 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "gobby-cron",
+ "gobby-ingress",
  "http-body-util",
  "icu_casemap",
  "icu_locale_core",
