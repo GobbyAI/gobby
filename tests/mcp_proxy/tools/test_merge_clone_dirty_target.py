@@ -191,7 +191,8 @@ async def test_merge_clone_clean_target_without_gobby_path(tmp_path: Path) -> No
 
     assert result["success"] is True, result
     assert result["landing"] == "merge"
-    assert len(_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 3
+    assert _git(repo, "rev-parse", "HEAD") == _git(clone_path, "rev-parse", "feature/path")
+    assert len(_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 2
     assert (repo / "feature.txt").read_text(encoding="utf-8") == "feature\n"
     assert _git(repo, "stash", "list") == ""
     clone_storage.mark_merged.assert_called_once()
