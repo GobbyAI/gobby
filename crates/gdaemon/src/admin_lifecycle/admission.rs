@@ -29,7 +29,9 @@ const MANAGED_IDENTITY_HEADERS: [&str; 5] = [
     "x-gobby-agent-run-id",
     "x-gobby-managed-execution-id",
 ];
-const MAX_MANAGED_BODY: usize = 1024 * 1024;
+/// The bound on a signed request's body, which its MAC binds; a larger body is refused 401
+/// `signed_request_rejected` (R6, D124 (3)).
+pub(crate) const MAX_MANAGED_BODY: usize = 1024 * 1024;
 
 /// The authenticated principal and the reusable credential, if any, for the protected-run read.
 /// Its `Debug` names the variant and never the credential.

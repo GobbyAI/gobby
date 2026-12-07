@@ -375,6 +375,22 @@ pub fn of(parts: &Parts) -> &Admission {
     parts.extensions.get::<Admission>().unwrap_or(&UNAVAILABLE)
 }
 
+/// The signed operation a request proved, attached by the front door beside an admitted
+/// [`Caller::Agent`] only after the signed-request store verified the proof and spent its
+/// nonce. The value is Python's `signed_route_operation` (`restart` or `protected-runs`).
+/// A family that admits a signed caller reads it with [`signed_operation`]; an agent bearer
+/// carries none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedOperation(pub &'static str);
+
+/// The operation a verified signed request proved, or `None` for any other request.
+pub fn signed_operation(parts: &Parts) -> Option<&'static str> {
+    parts
+        .extensions
+        .get::<SignedOperation>()
+        .map(|operation| operation.0)
+}
+
 impl Admission {
     /// The admitted caller's class, or `None` when the request was not admitted.
     pub fn class(&self) -> Option<CallerClass> {
