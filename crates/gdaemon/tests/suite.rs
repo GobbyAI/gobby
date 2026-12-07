@@ -167,6 +167,9 @@ mod mcp_gw2_agent;
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
 
+#[path = "mcp_gw2_native.rs"]
+mod mcp_gw2_native;
+
 #[path = "mcp_gw2_replay.rs"]
 mod mcp_gw2_replay;
 
