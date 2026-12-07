@@ -54,7 +54,7 @@ import httpx
 import pytest
 
 from gobby.config.app import DaemonConfig
-from gobby.config.bootstrap import load_bootstrap
+from gobby.config.bootstrap import BACKEND_PORT_OFFSET, load_bootstrap
 from gobby.runner_init.storage import bootstrap_overlaid_config
 from gobby.runtime_grants.signed_request import (
     SIGNED_MAC_HEADER,
@@ -2380,3 +2380,24 @@ def test_own_daemon_startup_applies_case_sql_only_to_its_daemon() -> None:
     }
     assert pilot_replay.group_startup("own:other_probe", FAMILY, manifest) == family_startup
     assert pilot_replay.group_startup(FAMILY, FAMILY, manifest) == family_startup
+
+
+@pytest.mark.parametrize("picks", [(30683, 30783, 31000), (30783, 30683, 31000)])
+def test_free_port_pair_never_puts_one_public_port_on_the_others_backend(
+    monkeypatch: pytest.MonkeyPatch, picks: tuple[int, int, int]
+) -> None:
+    """A pick exactly the backend offset from another is refused.
+
+    Behind the front door the worker binds each public port plus the offset, so a websocket
+    port at the daemon port plus the offset puts the front door's listener on the worker's HTTP
+    port (run 3: daemon 30683, websocket 30783, worker bind Errno 48 on 30783).
+    """
+    offered = iter(picks)
+    monkeypatch.setattr("tests.e2e.conftest.find_free_port", lambda: next(offered))
+    monkeypatch.setattr(recorder_daemon_v3, "_backend_port_is_free", lambda port: True)
+
+    first, second = recorder_daemon_v3._free_port_pair()
+
+    assert (first, second) == (picks[0], 31000)
+    ports = {first, second, first + BACKEND_PORT_OFFSET, second + BACKEND_PORT_OFFSET}
+    assert len(ports) == 4
