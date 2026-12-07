@@ -240,6 +240,13 @@ enum Provider {
     Agy(agy::Parser),
 }
 
+/// A transcript line with its zero-based position in the original source.
+#[derive(Clone, Copy, Debug)]
+pub struct RawLine<'a> {
+    pub text: &'a str,
+    pub raw_line_no: usize,
+}
+
 pub struct TranscriptParser {
     format: CliFormat,
     context: ParserContext,
@@ -312,16 +319,29 @@ impl TranscriptParser {
     }
 
     pub fn parse_events(&mut self, text: &str, start_index: usize) -> Vec<ParseEvent> {
+        let lines = text
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(raw_line_no, text)| RawLine { text, raw_line_no });
+        self.parse_positioned_events(lines, start_index)
+    }
+
+    /// Parse lines with their source positions. Byte offsets are relative to the supplied text.
+    pub fn parse_positioned_events<'a>(
+        &mut self,
+        lines: impl IntoIterator<Item = RawLine<'a>>,
+        start_index: usize,
+    ) -> Vec<ParseEvent> {
         self.start_positioned();
         let mut events = Vec::new();
         let mut index = start_index;
         let mut offset = 0;
-        for (line_no, line) in text.split_inclusive('\n').enumerate() {
+        for (ordinal, RawLine { text, raw_line_no }) in lines.into_iter().enumerate() {
             if matches!(self.format, CliFormat::Grok) {
-                index = start_index.saturating_add(line_no);
+                index = start_index.saturating_add(ordinal);
             }
-            events.extend(self.parse_positioned_line(line, line_no, Some(offset), &mut index));
-            offset += line.len() as u64;
+            events.extend(self.parse_positioned_line(text, raw_line_no, Some(offset), &mut index));
+            offset += text.len() as u64;
         }
         events
     }

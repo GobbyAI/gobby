@@ -126,7 +126,7 @@ fn strict_text(bytes: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn universal_line(input: &mut impl BufRead, output: &mut Vec<u8>) -> io::Result<bool> {
+pub(super) fn universal_line(input: &mut impl BufRead, output: &mut Vec<u8>) -> io::Result<bool> {
     output.clear();
     loop {
         let buffer = input.fill_buf()?;

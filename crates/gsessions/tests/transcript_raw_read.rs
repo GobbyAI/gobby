@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::DateTime;
 use gobby_sessions::model::SessionRow;
-use gobby_sessions::transcripts::parser::{CliFormat, TranscriptParser};
+use gobby_sessions::transcripts::parser::{CliFormat, RawLine, TranscriptParser};
 use gobby_sessions::transcripts::raw_read::{
     EvidenceSnapshot, REVERSE_BLOCK_BYTES, RawReadError, TAIL_CHECK_BYTES, TranscriptRead,
     TranscriptReference, TranscriptReferenceError, TranscriptRoots, archive_lines, read_transcript,
@@ -371,6 +371,7 @@ struct ReferenceCases {
 struct WindowGuard {
     start_index: usize,
     text: String,
+    selected_raw_lines: Vec<usize>,
     event_positions: Vec<(usize, usize)>,
 }
 
@@ -757,8 +758,16 @@ fn windowed_parser_tail_keeps_python_event_positions() -> Result<()> {
     let mut parser = TranscriptParser::new(CliFormat::Codex, Some("synthetic"), None, || {
         DateTime::UNIX_EPOCH
     });
+    let lines = receipt.text.split_inclusive('\n');
+    ensure!(
+        lines.clone().count() == receipt.selected_raw_lines.len(),
+        "position count must match the selected transcript line count"
+    );
+    let lines = lines
+        .zip(receipt.selected_raw_lines)
+        .map(|(text, raw_line_no)| RawLine { text, raw_line_no });
     let actual = parser
-        .parse_events(&receipt.text, receipt.start_index)
+        .parse_positioned_events(lines, receipt.start_index)
         .into_iter()
         .map(|event| (event.parsed_index, event.raw_line_no))
         .collect::<Vec<_>>();
