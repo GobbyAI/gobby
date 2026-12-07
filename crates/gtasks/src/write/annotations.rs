@@ -8,6 +8,7 @@
 //! any statement runs. Caller checks (claim authority, the S1 caller wait) stay
 //! with the tool layer.
 
+use gobby_core::admission::{is_py_space, py_strip};
 use gobby_core::postgres_pool::{LockTarget, Pool, RowError, Transaction};
 use serde_json::{Map, Value};
 use tokio_postgres::types::ToSql;
@@ -117,7 +118,7 @@ pub async fn append_description_section(
     heading: &str,
     body: &str,
 ) -> Result<bool, WriteError> {
-    let heading = heading.trim();
+    let heading = py_strip(heading);
     if heading.is_empty() {
         return Err(WriteError::Invalid("heading must not be blank".into()));
     }
@@ -138,7 +139,7 @@ pub async fn append_description_section(
         if has_heading(&current, heading) {
             return Ok(false);
         }
-        let prefix = current.trim_end();
+        let prefix = current.trim_end_matches(is_py_space);
         let next = if prefix.is_empty() {
             section.clone()
         } else {
@@ -168,7 +169,14 @@ pub async fn replace_declared_files(
     let mut seen = std::collections::HashSet::new();
     let files: Vec<&String> = files.iter().filter(|path| seen.insert(*path)).collect();
     pool.transaction(None, async |tx| {
-        require_task(tx, task_id).await?;
+        // The row lock serializes concurrent replacements: without it two batches can
+        // both delete, then both insert, and the declared set becomes their union.
+        tx.query_opt(
+            "SELECT 1 FROM tasks WHERE id = $1::text::uuid FOR UPDATE",
+            &[&task_id],
+        )
+        .await?
+        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
         tx.execute(
             "DELETE FROM task_affected_files WHERE task_id = $1::text::uuid
                AND annotation_source IN ('manual', 'expansion', 'hypothesis')",
@@ -431,14 +439,14 @@ fn has_heading(text: &str, heading: &str) -> bool {
         let Some(after) = text[start..].strip_prefix("##") else {
             return false;
         };
-        let spaced = after.trim_start();
+        let spaced = after.trim_start_matches(is_py_space);
         if spaced.len() == after.len() {
             return false;
         }
         let Some(tail) = spaced.strip_prefix(heading) else {
             return false;
         };
-        let run = tail.len() - tail.trim_start().len();
+        let run = tail.len() - tail.trim_start_matches(is_py_space).len();
         run == tail.len() || tail[..run].contains('\n')
     })
 }
