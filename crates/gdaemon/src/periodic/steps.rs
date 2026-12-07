@@ -87,7 +87,10 @@ static ROWS: &[Row] = &[
     ]),
     Row("cron-tick", 0, MINUTE, None, &[S::CronScheduler], None, true, &[Seg::Python(&["check-due-jobs"])]),
     Row("cron-cleanup", 6 * HOUR, 6 * HOUR, None, &[S::CronScheduler], None, true, &[Seg::Python(&["run-history-cleanup"])]),
-    Row("system-automation", 0, MINUTE, Some(120_000), &[S::SystemAutomationStart, S::PipelineRecovery], None, true, &[Seg::Python(&["stale-claim-sweep", "pipeline-maintenance"])]),
+    Row("system-automation", 0, MINUTE, Some(120_000), &[S::SystemAutomationStart, S::PipelineRecovery], None, true, &[
+        Seg::Native("stale-claim-sweep", true, "tick"),
+        Seg::Python(&["pipeline-maintenance"]),
+    ]),
     Row("model-metadata-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["fetch-models", "replace-model-metadata", "coverage-audit"])]),
     Row("provider-capability-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["provider-capability-refresh"])]),
     Row("mcp-oauth-keepalive", 0, MINUTE, None, &[], None, false, &[Seg::Python(&["oauth-keepalive"])]),

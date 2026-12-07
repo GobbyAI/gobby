@@ -4,9 +4,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_core::family::ConfigEpoch;
 use gobby_core::write_fence::WriteFence;
+use tokio::sync::watch;
 
 use crate::periodic::agent_monitor;
+use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::registry::NativeStep;
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
@@ -19,6 +22,9 @@ pub struct NativeContext<'a> {
     pub home: &'a Path,
     /// The lease lifetime's write fence, which the step's writes run under.
     pub fence: Option<&'a WriteFence>,
+    /// The process's configuration epoch, whose active values a step reads at each run
+    /// (`None`: no epoch, so each key reads its contract default).
+    pub config: Option<&'a watch::Receiver<ConfigEpoch>>,
 }
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
@@ -56,5 +62,12 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         family: Some("runtime"),
         hub_only: false,
         construct: runtime_rotation::step,
+    },
+    NativeEntry {
+        step: CLAIM_SWEEP_STEP,
+        group: CLAIM_SWEEP_GROUP,
+        family: Some("tasks"),
+        hub_only: true,
+        construct: claim_sweep::step,
     },
 ];

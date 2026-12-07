@@ -1904,7 +1904,8 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, false);
+    let (registry, deps) =
+        super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, None, false);
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -2017,6 +2018,7 @@ fn unused() -> NativeContext<'static> {
         database_url: "postgresql://unused",
         home: Path::new("/unused"),
         fence: None,
+        config: None,
     }
 }
 
@@ -2132,7 +2134,8 @@ fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (
         family: &RUNTIME_FAMILY,
         backend,
     }]);
-    let (registry, deps) = super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false);
+    let (registry, deps) =
+        super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, None, false);
     assert!(
         registry.groups().iter().any(|spec| {
             spec.group == "agent-monitor"
@@ -2183,7 +2186,7 @@ fn native_context_carries_lease_home() {
         hub_only: false,
         construct: recording,
     }];
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, false);
+    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, None, false);
     assert_eq!(
         lock(&SEEN).take(),
         Some((LEASE_DATABASE_URL.to_owned(), home.path().to_owned()))
@@ -2207,6 +2210,13 @@ fn native_context_carries_lease_fence() {
         construct: recording,
     }];
     let fence = WriteFence::new("fedcba9876543210", 42);
-    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), Some(&fence), false);
+    let _ = super::daemon_lease(
+        home.path(),
+        &entries,
+        &BTreeSet::new(),
+        Some(&fence),
+        None,
+        false,
+    );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }

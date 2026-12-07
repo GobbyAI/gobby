@@ -436,8 +436,10 @@
       "gates": {"slots": ["SystemAutomationStart", "PipelineRecovery"], "hub_only": true, "config": [{"key": "system_loops.automation.enabled", "default": true, "checked": "per_iteration", "cite": "src/gobby/system_automation.py:197-200"}], "run_changing": true},
       "seams": {"clocks": ["asyncio.sleep", "time.perf_counter (module attribute gobby.system_automation.time)", "datetime.now"], "effects": ["table_delta"], "state": ["_tick_lock across both steps; the group cursor is the same exclusion once a step is native", "_tick_count, _last_error, _last_success_at for status_snapshot"]},
       "segments": [
-        {"segment": 0, "kind": "python", "steps": [
-          {"step": "stale-claim-sweep", "owner": "B0-WRITE", "cut": "CP-TEMPLATE-WRITES-CUT", "kind": "op", "cite": "src/gobby/system_automation.py:157", "census": "task|gobby.system_automation:SystemAutomationLoop.start|gobby.system_automation:SystemAutomationLoop._run_loop", "skip_rest_on_error": true, "error_scope": "tick", "note": "Callee system_automation.py:206. A failure skips pipeline maintenance (system_automation.py:156-176)."},
+        {"segment": 0, "kind": "native", "steps": [
+          {"step": "stale-claim-sweep", "owner": "B0-WRITE", "cut": "CP-TEMPLATE-WRITES-CUT", "kind": "native", "cite": "src/gobby/system_automation.py:157", "census": "task|gobby.system_automation:SystemAutomationLoop.start|gobby.system_automation:SystemAutomationLoop._run_loop", "skip_rest_on_error": true, "error_scope": "tick", "note": "Callee system_automation.py:206. A failure skips pipeline maintenance (system_automation.py:156-176)."}
+        ]},
+        {"segment": 1, "kind": "python", "steps": [
           {"step": "pipeline-maintenance", "owner": "PIPE-2", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/system_automation.py:158", "census": "task|gobby.system_automation:SystemAutomationLoop.start|gobby.system_automation:SystemAutomationLoop._run_loop", "skip_rest_on_error": true, "error_scope": "tick", "note": "Callee system_automation.py:209-221: stalled executions, stale tasks, running count, in order; the first failure skips the rest."}
         ]}
       ]

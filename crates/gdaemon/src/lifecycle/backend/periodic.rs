@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
+use gobby_core::family::ConfigEpoch;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::write_fence::WriteFence;
 use tokio::sync::{mpsc, watch};
@@ -90,6 +91,8 @@ pub(super) struct LeaseWork {
     cron_lease: Mutex<Option<Arc<CronLease>>>,
     /// The families this process runs Native; only their family-gated natives bind.
     native_families: BTreeSet<&'static str>,
+    /// The process's configuration epoch, which native steps read their settings from.
+    config: Option<watch::Receiver<ConfigEpoch>>,
 }
 
 impl LeaseWork {
@@ -109,6 +112,7 @@ impl LeaseWork {
             cron_source: None,
             cron_lease: Mutex::new(None),
             native_families: BTreeSet::new(),
+            config: None,
         }
     }
 }
@@ -123,6 +127,7 @@ fn daemon_lease(
     entries: &[NativeEntry],
     native_families: &BTreeSet<&'static str>,
     fence: Option<&WriteFence>,
+    config: Option<&watch::Receiver<ConfigEpoch>>,
     native_cron: bool,
 ) -> (Arc<Registry>, AdmissionDeps) {
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
@@ -161,6 +166,7 @@ fn daemon_lease(
             database_url: &database_url,
             home,
             fence,
+            config,
         },
         native_families,
         deps.hub,
@@ -247,6 +253,13 @@ impl BackendSupervisor {
         self
     }
 
+    /// Gives each lease's periodic natives the process's configuration epoch. Without it a
+    /// native step reads each setting's contract default.
+    pub fn with_periodic_config(mut self, config: watch::Receiver<ConfigEpoch>) -> Self {
+        self.lease_work.config = Some(config);
+        self
+    }
+
     /// Builds each lease's periodic registry with `build`, in place of the loop-list table
     /// and the native steps bound over the daemon's database URL, and admits each generation
     /// with `deps`.
@@ -285,6 +298,7 @@ impl BackendSupervisor {
                 NATIVE_STEPS,
                 &self.lease_work.native_families,
                 self.fence.as_ref(),
+                self.lease_work.config.as_ref(),
                 source.is_some(),
             ),
             LeaseSource::Given { build, deps } => (build(), *deps),

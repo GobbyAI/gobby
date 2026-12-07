@@ -564,7 +564,9 @@ where
             async move { native_ws.retire_on_backend_change(backend).await }
         });
         if let Ok(started) = started.as_ref() {
-            supervisor = supervisor.with_native_families(&started.activation);
+            supervisor = supervisor
+                .with_native_families(&started.activation)
+                .with_periodic_config(started.ctx.subscribe_config());
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
