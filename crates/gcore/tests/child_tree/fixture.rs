@@ -36,6 +36,10 @@ static INTED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
     if let Some(code) = gobby_core::child::dispatch_watchdog() {
+        // A watchdog started in a directory holding `watchdog.record` reports what it returned.
+        if Path::new("watchdog.record").exists() {
+            let _ = std::fs::write("watchdog.status", code.to_string());
+        }
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     let args: Vec<String> = std::env::args().skip(1).collect();

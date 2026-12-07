@@ -166,13 +166,31 @@ async fn owner_process() {
         return;
     };
     let dir = PathBuf::from(dir);
-    // The two reap modes start nothing but the launch, so any child left is its watchdog.
-    if mode == "cancel" {
+    // The reap modes start nothing but the launch, so any child left is its watchdog.
+    if mode == "cancel" || mode == "control" {
+        // The watchdog inherits this directory and reports its status there (see the fixture).
+        std::fs::write(dir.join("watchdog.record"), "").expect("record the watchdog's status");
+        std::env::set_current_dir(&dir).expect("enter the reports directory");
         let launch = OwnedChild::spawn(quiet_tree(&dir), reap_tree());
-        assert!(
-            tokio::time::timeout(Duration::ZERO, launch).await.is_err(),
-            "the launch finished within a single poll"
-        );
+        if mode == "cancel" {
+            assert!(
+                tokio::time::timeout(Duration::ZERO, launch).await.is_err(),
+                "the launch finished within a single poll"
+            );
+        } else {
+            let child = launch
+                .await
+                .unwrap_or_else(|error| panic!("control launch failed: {error}"));
+            let started = async {
+                while !dir.join("leader.pid").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(READY_LIMIT, started)
+                .await
+                .expect("the control provider never started");
+            drop(child);
+        }
         tokio::time::sleep(OWNER_POLL + GONE_LIMIT).await;
         report_children(&dir);
         return;
@@ -408,14 +426,47 @@ fn owned_drop_and_failed_launch_reap() {
 /// still starts.
 #[tokio::test]
 async fn cancel_during_spawn_and_handshake_reaps() {
+    // The proof channel: a watchdog reports the status it returned. A watchdog that launched
+    // nothing returns 0 (its owner went away first) or WATCHDOG_REFUSED (a refused channel).
+    // This provider never exits by itself, so absent or any other status means a provider
+    // started. Each status is read after its owner saw no child left.
+    let status = |reports: &Reports| {
+        reports
+            .read("watchdog.status")
+            .unwrap_or_else(|| "absent".into())
+    };
+    let launched_nothing =
+        |status: &str| status == "0" || status == gobby_core::child::WATCHDOG_REFUSED.to_string();
+
+    // Control: a provider confirmed running, then its handle dropped, reports started.
+    let control = Reports::new();
+    let mut owner = Owner::start("control", &control);
+    let finished = owner.succeeded();
+    let controlled = status(&control);
+    assert!(
+        finished && control.path().join("leader.pid").exists(),
+        "the control owner never saw its provider start (watchdog status {controlled})"
+    );
+    assert_eq!(
+        control.read("children").as_deref(),
+        Some("none"),
+        "the control's watchdog was left unreaped (watchdog status {controlled})"
+    );
+    assert!(
+        !launched_nothing(&controlled),
+        "the proof channel reported no provider for a started one (watchdog status {controlled})"
+    );
+
     // Before the reply, in an owner with no other child: one poll starts the launch, then it is
     // dropped. No provider starts and the already-started watchdog is reaped.
     let early = Reports::new();
     let mut owner = Owner::start("cancel", &early);
     let finished = owner.succeeded();
+    let reported = status(&early);
     assert!(
-        !early.path().join("leader.pid").exists(),
-        "a provider started after its launch was dropped"
+        launched_nothing(&reported),
+        "a provider started after its launch was dropped (watchdog status {reported}, control \
+         {controlled})"
     );
     assert!(finished, "the cancelling owner failed");
     assert_eq!(
