@@ -87,7 +87,7 @@ pub fn extract_heredoc_bodies(command: &str) -> Vec<String> {
     bodies
 }
 
-const SCRIPT_LIKE: [char; 6] = ['{', '}', '$', ';', '(', ')'];
+pub(super) const SCRIPT_LIKE: [char; 6] = ['{', '}', '$', ';', '(', ')'];
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$[\p{L}\p{N}_{(@*?#$!\-]|`").expect("unexpanded shell reference pattern")
 });

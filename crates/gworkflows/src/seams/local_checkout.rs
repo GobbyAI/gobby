@@ -2,6 +2,8 @@
 
 mod prefix;
 mod probes;
+mod uv;
+mod validated_patch;
 
 use super::checkout::LocalProof;
 use gobby_core::git_child::{self, GitChildError, GitOutput};
@@ -12,6 +14,31 @@ use std::time::Duration;
 
 pub(super) use prefix::PrefixRead;
 
+#[cfg(any(test, feature = "test-support"))]
+impl LocalCheckout {
+    /// A checkout whose Git calls go to `run` in place of `git_child::run_git`.
+    pub fn with_git_runner(
+        run: impl Fn(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            git_runner: Some(std::sync::Arc::new(run)),
+            ..Self::default()
+        }
+    }
+}
+
+/// A stand-in for `git_child::run_git`: `(cwd, args, stdin, timeout)`.
+#[cfg(any(test, feature = "test-support"))]
+type GitRunner = std::sync::Arc<
+    dyn Fn(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 /// Reads of the hub's checkout. One value serves the process, so prefix reads parked
 /// by an earlier delivery still count against later ones.
 #[derive(Default)]
@@ -19,6 +46,8 @@ pub struct LocalCheckout {
     prefix_reads: PrefixReads,
     #[cfg(any(test, feature = "test-support"))]
     prefix_reader: Option<(Duration, PrefixReader)>,
+    #[cfg(any(test, feature = "test-support"))]
+    git_runner: Option<GitRunner>,
     #[cfg(test)]
     proofs: Option<TestProofs>,
 }
@@ -44,16 +73,16 @@ impl LocalCheckout {
     }
 }
 
-/// Stand-ins for the checked patch read and the UV proof until their pairs land.
+/// Stand-ins for the checked patch read and the UV proof.
 #[cfg(test)]
-pub(super) struct TestProofs {
-    pub(super) _patch: fn(&Path, &Path) -> LocalProof<Vec<u8>>,
-    pub(super) _uv: fn(&Path) -> LocalProof<()>,
+pub(crate) struct TestProofs {
+    pub(crate) _patch: fn(&Path, &Path) -> LocalProof<Vec<u8>>,
+    pub(crate) _uv: fn(&Path) -> LocalProof<()>,
 }
 
 #[cfg(test)]
 impl LocalCheckout {
-    pub(super) fn with_test_proofs(proofs: TestProofs) -> Self {
+    pub(crate) fn with_test_proofs(proofs: TestProofs) -> Self {
         Self {
             proofs: Some(proofs),
             ..Self::default()
@@ -96,6 +125,11 @@ impl LocalCheckout {
         path.is_dir()
     }
 
+    /// `Path(path).resolve()`, which is non-strict.
+    pub(super) fn resolve(&self, path: &Path) -> PathBuf {
+        probes::resolve_lenient(path)
+    }
+
     pub(super) fn checkout_root(&self, path: &Path) -> Option<PathBuf> {
         probes::checkout_root(path)
     }
@@ -111,6 +145,10 @@ impl LocalCheckout {
         stdin: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<GitOutput, GitChildError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(run) = &self.git_runner {
+            return run(cwd, args, stdin, timeout);
+        }
         git_child::run_git(cwd, args, stdin, timeout)
     }
 
@@ -119,8 +157,7 @@ impl LocalCheckout {
         if let Some(proofs) = &self.proofs {
             return (proofs._patch)(root, operand);
         }
-        let _ = (root, operand);
-        LocalProof::Unproven
+        validated_patch::validated_patch_bytes(root, operand)
     }
 
     pub(super) fn uv_standalone_proof(&self, directory: &Path) -> LocalProof<()> {
@@ -128,7 +165,6 @@ impl LocalCheckout {
         if let Some(proofs) = &self.proofs {
             return (proofs._uv)(directory);
         }
-        let _ = directory;
-        LocalProof::Unproven
+        uv::standalone_proof(directory)
     }
 }

@@ -44,6 +44,8 @@ pub(crate) trait Navigation {
     fn sed_line_count(&mut self, parts: &[String], positional: &[String]) -> Option<u64>;
     /// `code_navigation.source_read_navigation_metadata(paths, ...)`.
     fn source_read(&mut self, paths: &[String], read: SourceRead) -> Map<String, Value>;
+    /// `code_navigation.search_navigation_metadata(paths)`.
+    fn search(&mut self, paths: &[String]) -> Map<String, Value>;
     /// `code_navigation.find_navigation_metadata(parts, paths)`.
     fn find(&mut self, parts: &[String], paths: &[String]) -> Map<String, Value>;
     /// The navigation dict of a proven `xargs` reader (`_normalization_base_commands.py:633-656`).

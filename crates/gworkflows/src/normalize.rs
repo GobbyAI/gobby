@@ -20,6 +20,7 @@ dormant_modules!(
     cwd,
     env,
     execution,
+    git,
     interpreter_segments,
     interpreters,
     metadata,

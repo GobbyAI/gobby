@@ -1,21 +1,22 @@
 //! Classify plain shell commands independently of recursive shell execution
 //! (`_normalization_base_commands.py`).
-//!
-//! Git dispatch, search segments and uv belong to a later pair; until then each enters
-//! through one placeholder that keeps the command unresolved.
 
 mod bindings;
 mod files;
+pub(crate) mod uv;
 
 pub(crate) use bindings::*;
 pub(crate) use files::classify_file_command;
 
+use super::git::{
+    classify_git_mutation, classify_search_segment, git_command_is_read_only, git_mutation_cwd,
+};
 use super::interpreter_segments::{
     InlineProgram, InterpreterSource, PythonExecution, python_write_segment,
 };
 use super::navigation::{Navigation, ReadScope, SourceRead};
 use super::operands::{
-    curl_output_paths, find_has_mutation_predicate, search_command_paths,
+    curl_output_paths, find_has_mutation_predicate, rg_preprocessor, search_command_paths,
     shell_positional_args_after,
 };
 use super::patch::classify_patch;
@@ -107,9 +108,8 @@ pub(crate) struct ExecutionCommand {
     pub(crate) directory_proven: bool,
 }
 
-/// A uv or uvx runner before uv's option grammar is ported: its argv and working
-/// directory stay unproven, as when `_uv_options` refuses.
-fn unported_uv_runner(cwd: Option<String>) -> ExecutionCommand {
+/// A runner whose options cannot be proven: its argv and working directory stay unproven.
+fn unproven_runner(cwd: Option<String>) -> ExecutionCommand {
     ExecutionCommand {
         parts: None,
         cwd,
@@ -122,8 +122,9 @@ fn unported_uv_runner(cwd: Option<String>) -> ExecutionCommand {
 pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> ExecutionCommand {
     // Implicit runner setup must not require write authority for read-only audits.
     let mut parts = parts.to_vec();
-    let cwd = cwd.map(str::to_owned);
+    let mut cwd = cwd.map(str::to_owned);
     let mut read_only = true;
+    let mut directory_proven = true;
     while let Some(first) = parts.first() {
         let command = shell_command_name(first);
         let index;
@@ -136,7 +137,48 @@ pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> E
             // subcommands (e.g. format, read, recall) have their own semantics.
             index = 1;
         } else if command == "uv" || command == "uvx" {
-            return unported_uv_runner(cwd);
+            let uv_command = command == "uv";
+            let mut tool_run = !uv_command;
+            let value_option = |option: &str| uv::UV_VALUE_OPTIONS.contains(&option);
+            let Some(lead) = uv::uv_options(&parts, 1, cwd.clone(), false, &value_option, None)
+            else {
+                return unproven_runner(cwd);
+            };
+            cwd = lead.cwd;
+            let mut end = lead.end;
+            let mut flags = lead.flags;
+            if uv_command {
+                let word = |index: usize| parts.get(index).map(String::as_str);
+                if word(end) == Some("tool") && word(end + 1) == Some("run") {
+                    tool_run = true;
+                    end += 1;
+                } else if word(end) != Some("run") {
+                    break;
+                }
+                let Some(run) = uv::uv_options(&parts, end + 1, cwd.clone(), false, &value_option, None)
+                else {
+                    return unproven_runner(cwd);
+                };
+                cwd = run.cwd;
+                end = run.end;
+                flags.extend(run.flags);
+                if !tool_run {
+                    // --no-sync implies --frozen. Ordinary uv run may update uv.lock.
+                    read_only &= ["--frozen", "--locked", "--no-sync"]
+                        .iter()
+                        .any(|flag| flags.contains(*flag));
+                }
+            }
+            read_only &= !["-U", "--upgrade", "-P", "--upgrade-package", "--upgrade-group", "--env-file"]
+                .iter()
+                .chain(uv::UV_PACKAGE_OPTIONS)
+                .any(|flag| flags.contains(*flag));
+            directory_proven &= !flags.contains("--env-file");
+            if tool_run && let Some(tool) = parts.get_mut(end) {
+                let name = tool.split_once('@').map_or(tool.as_str(), |(name, _)| name);
+                *tool = name.to_owned();
+            }
+            index = end;
         } else if command == "npx" || command == "bunx" {
             let end = wrapper_options_end(&parts, 1, &["--package", "-p"]);
             read_only &= parts
@@ -186,7 +228,7 @@ pub(crate) fn unwrap_execution_command(parts: &[String], cwd: Option<&str>) -> E
         parts: Some(parts),
         cwd,
         read_only,
-        directory_proven: true,
+        directory_proven,
     }
 }
 
@@ -381,25 +423,11 @@ pub(crate) fn xargs_reader(parts: &[String]) -> Option<(Vec<String>, bool)> {
     Some((reader, replacement.is_some()))
 }
 
-/// Git dispatch, search segments and uv before their pair is ported: the command stays
-/// unresolved, never a proven read or a write it cannot scope.
-fn unported_git_search_or_uv(
-    cwd: Option<&str>,
-    base_cwd: Option<&Path>,
-    _shell_stdin: bool,
-    _preprocessor_read_only: bool,
-) -> ShellSegmentMetadata {
-    let fallback = base_cwd.map(|base| base.to_string_lossy().into_owned());
-    let cwd = cwd
-        .filter(|cwd| !cwd.is_empty())
+/// Python's `cwd or (str(base_cwd) if base_cwd else None)`.
+fn scope_cwd(cwd: Option<&str>, base_cwd: Option<&Path>) -> Option<String> {
+    cwd.filter(|cwd| !cwd.is_empty())
         .map(str::to_owned)
-        .or(fallback);
-    unresolved_execution_metadata(
-        &ShellSegmentMetadata::new(SegmentKind::Execute),
-        cwd.as_deref(),
-        &[],
-        false,
-    )
+        .or_else(|| base_cwd.map(|base| base.to_string_lossy().into_owned()))
 }
 
 fn execute(read_only: Option<bool>) -> ShellSegmentMetadata {
@@ -437,14 +465,30 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
     if cmd == "for" {
         return Ok(classify_for_loop_header(parts, cwd));
     }
-    if matches!(cmd.as_str(), "git" | "rg" | "grep" | "uv") {
-        return Ok(unported_git_search_or_uv(
-            cwd,
-            base_cwd,
-            shell_stdin,
-            preprocessor_read_only,
-        ));
+    if cmd == "git" {
+        let mut metadata = match classify_git_mutation(parts, cwd, base_cwd, inputs.reads)? {
+            Some(metadata) => metadata,
+            None => {
+                classify_search_segment(&cmd, parts, cwd, base_cwd, shell_stdin, inputs.navigation)
+            }
+        };
+        if git_command_is_read_only(parts) {
+            metadata.read_only = Some(true);
+        } else {
+            let mut extra = metadata.extra.take().unwrap_or_default();
+            extra.insert("canonical_git_mutation".into(), Value::Bool(true));
+            // Shell-write attribution snapshots the checkout Git writes, not the shell's cwd.
+            if let Some(git_cwd) = git_mutation_cwd(parts, cwd, base_cwd) {
+                extra.insert(
+                    "canonical_git_mutation_cwds".into(),
+                    Value::Array(vec![Value::String(git_cwd)]),
+                );
+            }
+            metadata.extra = Some(extra);
+        }
+        return Ok(metadata);
     }
+    let scope = scope_cwd(cwd, base_cwd);
     if formatter_mutates(parts) {
         return Ok(formatter_mutation());
     }
@@ -473,6 +517,11 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
         if word(index) == Some("run") {
             return Ok(formatter_mutation());
         }
+    }
+    if cmd == "uv"
+        && let Some(metadata) = uv::classify_uv(parts, cwd, scope.as_deref(), inputs.reads)
+    {
+        return Ok(metadata);
     }
     if cmd == "patch" {
         return classify_patch(parts, cwd, base_cwd, inputs.reads);
@@ -539,6 +588,15 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
         metadata.paths = paths;
         metadata.repo_mutation = mutates;
         return Ok(metadata);
+    }
+    if matches!(cmd.as_str(), "rg" | "grep") {
+        let mut search =
+            classify_search_segment(&cmd, parts, cwd, base_cwd, shell_stdin, inputs.navigation);
+        if cmd == "rg" && rg_preprocessor(parts).is_some() {
+            search.read_only = Some(preprocessor_read_only);
+            return Ok(unresolved_execution_metadata(&search, scope.as_deref(), &[], false));
+        }
+        return Ok(search);
     }
     if cmd == "xargs"
         && let Some((reader, replaced)) = xargs_reader(parts)

@@ -325,6 +325,9 @@ impl Navigation for ReplayNavigation {
     fn source_read(&mut self, _paths: &[String], _read: SourceRead) -> Map<String, Value> {
         Map::new()
     }
+    fn search(&mut self, _paths: &[String]) -> Map<String, Value> {
+        Map::new()
+    }
     fn find(&mut self, _parts: &[String], _paths: &[String]) -> Map<String, Value> {
         Map::new()
     }
@@ -409,6 +412,52 @@ fn pair6_entry(entry_name: &str, call: &Call) -> Outcome {
         only_keywords(call, &[])?;
     }
     Ok(match name {
+        "base_commands._names_uv_project_variable" => {
+            json!(super::uv::names_uv_project_variable(&word(call, 0)?))
+        }
+        "base_commands._uv_project_is_proven" => {
+            let directory = word(call, 0)?;
+            with_inputs(|inputs| {
+                Ok(json!(super::uv::uv_project_is_proven(
+                    &directory,
+                    inputs.reads
+                )))
+            })?
+        }
+        "base_commands._uv_lockfile_targets" => {
+            let parts = strings(call, 0)?;
+            let cwd = optional(call, 1)?;
+            with_inputs(|inputs| {
+                Ok(json!(super::uv::uv_lockfile_targets(
+                    &parts,
+                    cwd.as_deref(),
+                    inputs.reads
+                )))
+            })?
+        }
+        "base_commands.apply_uv_project_redirect" => {
+            let result = arg(call, 0)?.clone();
+            let texts: Vec<String> = call.args[1..]
+                .iter()
+                .map(decode)
+                .collect::<Result<_, _>>()?;
+            super::uv::apply_uv_project_redirect(result, &texts)
+        }
+        "operands._git_add_positional_args_after"
+        | "operands._git_restore_positional_args_after" => {
+            let parts = strings(call, 0)?;
+            // The corpus `required-` rows pass `start=None` with empty parts; Python
+            // returns [] there without reading `start`.
+            let start = decode::<Option<usize>>(arg(call, 1)?)?.unwrap_or_default();
+            if name == "operands._git_add_positional_args_after" {
+                json!(super::git::git_add_positional_args_after(&parts, start))
+            } else {
+                json!(super::git::git_restore_positional_args_after(&parts, start))
+            }
+        }
+        "operands._git_grep_is_revision_scoped" => {
+            json!(super::git::git_grep_is_revision_scoped(&strings(call, 0)?))
+        }
         // paths
         "paths._append_unique_path" => {
             let original = strings(call, 0)?;
