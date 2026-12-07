@@ -245,13 +245,33 @@ class TestTemplateRendering:
 
 
 class TestServiceUnitHasLaunchEnv:
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            pytest.param(
+                "Environment=GOBBY_SERVICE_LAUNCH=1\n"
+                "Environment=GOBBY_SERVICE_NONCE=/tmp/gobby.pid.service-nonce\n"
+                'Environment="GOBBY_BACKEND_COMMAND=[]"\n',
+                id="systemd",
+            ),
+            pytest.param(
+                "<plist><dict><key>GOBBY_SERVICE_LAUNCH</key><string>1</string>"
+                "<key>GOBBY_SERVICE_NONCE</key><string>/tmp/gobby.pid.service-nonce</string>"
+                "<key>GOBBY_BACKEND_COMMAND</key><string>[]</string></dict></plist>",
+                id="plist",
+            ),
+            pytest.param(
+                'set "GOBBY_SERVICE_LAUNCH=1"\n'
+                'set "GOBBY_SERVICE_NONCE=C:\\gobby.pid.service-nonce"\n'
+                "set GOBBY_BACKEND_COMMAND=[]\n",
+                id="cmd",
+            ),
+        ],
+    )
+    def test_existing_unit_passes_without_package_web_dir(self, unit: str) -> None:
+        assert service_unit_has_launch_env(unit)
+
     def test_detects_systemd_environment_assignments_not_substrings(self) -> None:
-        assigned = (
-            "Environment=GOBBY_SERVICE_LAUNCH=1\n"
-            "Environment=GOBBY_SERVICE_NONCE=/tmp/gobby.pid.service-nonce\n"
-            'Environment="GOBBY_BACKEND_COMMAND=[]"\n'
-        )
-        package = 'Environment="GOBBY_PACKAGE_WEB_DIR=/opt/gobby ui/web"\n'
         quoted = (
             'Environment="GOBBY_SERVICE_LAUNCH=1" '
             '"GOBBY_SERVICE_NONCE=/tmp/gobby.pid.service-nonce" "GOBBY_BACKEND_COMMAND=[]" '
@@ -261,15 +281,7 @@ class TestServiceUnitHasLaunchEnv:
             "# Environment=GOBBY_SERVICE_LAUNCH=1\n# Environment=GOBBY_SERVICE_NONCE=/x\n"
         )
         description = "Description=GOBBY_SERVICE_LAUNCH and GOBBY_SERVICE_NONCE helper\n"
-        plist = (
-            "<plist><key>GOBBY_SERVICE_LAUNCH</key><key>GOBBY_SERVICE_NONCE</key>"
-            "<key>GOBBY_BACKEND_COMMAND</key><key>GOBBY_PACKAGE_WEB_DIR</key></plist>"
-        )
-
-        assert not service_unit_has_launch_env(assigned)
-        assert service_unit_has_launch_env(assigned + package)
         assert service_unit_has_launch_env(quoted)
-        assert service_unit_has_launch_env(plist)
         assert not service_unit_has_launch_env(comment_only)
         assert not service_unit_has_launch_env(description)
 
