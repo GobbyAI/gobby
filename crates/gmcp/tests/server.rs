@@ -884,10 +884,28 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
         ),
         ("call_tool", json!({"intent": 5}), "intent"),
         ("call_tool", json!({"arguments": [1]}), "arguments"),
+        // Python stdio_tools.py:122-132 excludes arrays from both fields. MCP SDK
+        // 2.2.0 func_metadata.py:145-147,254-266 pre-parses JSON text before validation
+        // (gmcp arguments.rs:62-72), so the array string is refused locally too.
         (
             "call_tool",
             json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": [1]}),
             "args",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": [1]}),
+            "arguments",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": "[1]"}),
+            "args",
+        ),
+        (
+            "call_tool",
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "[1]"}),
+            "arguments",
         ),
         (
             "call_tool",
@@ -952,7 +970,8 @@ fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
     // route. Python stdio_proxy.py:553-568 and gmcp send the ordinary tool's
     // arguments as the JSON body. The stub decodes that body as a JSON Value.
     // The daemon owns pre-dispatch validation; this stub is transport only.
-    for (field, raw) in [("arguments", json!("{")), ("arguments", json!("[1]"))] {
+    for field in ["arguments", "args"] {
+        let raw = json!("{");
         // start_daemon prepends launch health; call_tool also fetches its budgets.
         let mut responses = vec![Response::json(
             200,
