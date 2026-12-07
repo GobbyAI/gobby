@@ -266,6 +266,13 @@ impl SessionQueries for Scripted<'_> {
     ) -> QueryFuture<'a, Option<serde_json::Map<String, Value>>> {
         unscripted()
     }
+
+    fn assigned_run_checkout<'a>(
+        &'a mut self,
+        _session: &'a str,
+    ) -> QueryFuture<'a, Option<String>> {
+        unscripted()
+    }
 }
 
 /// A read these cases never script: it fails as a seam fault.

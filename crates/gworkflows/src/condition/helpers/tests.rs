@@ -51,6 +51,9 @@ impl SessionQueries for NoReads {
     fn project_context<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<Map<String, Json>>> {
         refused()
     }
+    fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
+        refused()
+    }
 }
 
 impl AgentDefinitions for NoReads {

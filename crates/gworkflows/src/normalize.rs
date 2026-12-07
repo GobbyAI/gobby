@@ -23,7 +23,6 @@ dormant_modules!(
     execution,
     git,
     interpreter_segments,
-    metadata,
     navigation,
     operands,
     patch,
@@ -39,6 +38,12 @@ dormant_modules!(
     allow(dead_code, reason = "segment classifiers are wired in by RULE-N2")
 )]
 pub(crate) mod paths;
+// The workspace write helper reads `path_is_unresolved`; the write metadata arrives with RULE-N2.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "segment classifiers are wired in by RULE-N2")
+)]
+pub(crate) mod metadata;
 pub(crate) mod pyre;
 // Segment and rule-normalization callers arrive in the next port pair.
 #[cfg_attr(

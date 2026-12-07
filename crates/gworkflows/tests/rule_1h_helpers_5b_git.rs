@@ -9,8 +9,17 @@ type Outcome = Result<Value, Failure>;
 
 // Green binds the same production helper as the 5b path cases. Commands are
 // synthetic parser inputs, never executed.
-fn run(_helper: &str, _input: &Value) -> Outcome {
-    Err(Failure::Unavailable)
+#[path = "rule_1h_support/paths_native.rs"]
+mod native;
+
+fn run(helper: &str, input: &Value) -> Outcome {
+    match native::run(helper, input, None) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(gobby_workflows::condition::HelperError::UnavailableReader)) => {
+            Err(Failure::Unavailable)
+        }
+        other => panic!("{helper}: unbound or unexpected failure {other:?}"),
+    }
 }
 
 fn input(command: &str) -> Value {

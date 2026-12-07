@@ -9,8 +9,17 @@ type Outcome = Result<Value, Failure>;
 
 // Green binds the same workspace policy as 5b. The fixture supplies synthetic
 // path facts; it never opens, creates, or changes a real filesystem path.
-fn run(_input: &Value) -> Outcome {
-    Err(Failure::Unavailable)
+#[path = "rule_1h_support/paths_native.rs"]
+mod native;
+
+fn run(input: &Value) -> Outcome {
+    match native::run("agent_workspace_write_violation", input, None) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(gobby_workflows::condition::HelperError::UnavailableReader)) => {
+            Err(Failure::Unavailable)
+        }
+        other => panic!("unbound or unexpected failure {other:?}"),
+    }
 }
 
 const ROOT: &str = "/synthetic/workspaces";

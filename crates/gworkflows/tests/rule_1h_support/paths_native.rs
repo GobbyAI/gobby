@@ -1,10 +1,11 @@
 //! Binds the path helper cases to the production exports over a node whose facts are
 //! lexical, so synthetic paths never reach a disk. Each input key maps onto one fact.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_workflows::condition::helpers::{self, paths::PathHost};
+use gobby_workflows::condition::helpers::{self, paths::FileIdentities, paths::PathHost};
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError};
@@ -28,6 +29,9 @@ pub fn run(
     input: &Value,
     first: Option<FirstRead<'_>>,
 ) -> Option<Result<Value, HelperError>> {
+    if helper == "agent_workspace_write_violation" {
+        return Some(workspace(input));
+    }
     let event_tool = || vec![input["event_data"].clone(), input["tool_input"].clone()];
     let written =
         || json!({"project_path": input["project"], "canonical_file_paths": input["paths"]});
@@ -64,6 +68,53 @@ pub fn run(
         _ => return None,
     };
     Some(call(helper, &args, &host, first))
+}
+
+/// `agent_workspace_write_violation` over a node delivery, or over the hub when `origin` is
+/// `"hub"`; `identities` lists each hub path's synthetic device and inode.
+fn workspace(input: &Value) -> Result<Value, HelperError> {
+    let host = PathHost {
+        workspaces_root: input["root"].as_str().map(PathBuf::from),
+        ..PathHost::default()
+    };
+    let mut identities = Identities(
+        input["identities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let number = |key: &str| row[key].as_u64().expect("synthetic identity number");
+                let path = row["path"].as_str().expect("synthetic identity path");
+                (PathBuf::from(path), (number("device"), number("inode")))
+            })
+            .collect(),
+    );
+    let local = LocalCheckout::default();
+    let mut node = LexicalNode { first: None };
+    let machine = match input["origin"].as_str() {
+        Some("hub") => EpochScope::Local,
+        _ => EpochScope::Remote(Uuid::from_u128(0x5b)),
+    };
+    let mut reads = CheckoutReads::new(machine, NODE_CWD, &local, &mut node);
+    let native = |key: &str| Native::from_json(&input[key]).expect("fixture JSON is shallow");
+    helpers::paths::agent_workspace_write_violation(
+        &mut reads,
+        &host,
+        &mut identities,
+        &native("event_data"),
+        &native("tool_input"),
+        &native("variables"),
+        input["task_worktree"].as_str().map(Path::new),
+    )
+    .map(Value::Bool)
+}
+
+struct Identities(HashMap<PathBuf, (u64, u64)>);
+
+impl FileIdentities for Identities {
+    fn identity(&mut self, path: &Path) -> Option<(u64, u64)> {
+        self.0.get(path).copied()
+    }
 }
 
 fn call(

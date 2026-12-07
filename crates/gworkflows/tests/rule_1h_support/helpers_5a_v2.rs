@@ -240,6 +240,17 @@ impl SessionQueries for Scripted<'_> {
             },
         )
     }
+
+    fn assigned_run_checkout<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> QueryFuture<'a, Option<String>> {
+        self.ask(
+            "assigned_run_checkout",
+            json!({"session_id": session_id}),
+            |reply| reply.as_str().map(str::to_owned),
+        )
+    }
 }
 
 impl AgentDefinitions for Scripted<'_> {

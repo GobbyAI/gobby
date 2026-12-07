@@ -22,7 +22,7 @@ use super::regex_specs::PatternCompiler;
 use super::value::Value;
 use super::{Args, Cause, ConditionError, HelperError, deterministic};
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
-use paths::PathHost;
+use paths::{FileIdentities, PathHost};
 use sessions::{HelperQueries, Reads};
 
 /// Every helper name a condition may call, sorted.
@@ -413,6 +413,61 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         }),
         _ => return None,
     })
+}
+
+/// The session-bound workspace helper (`condition_helpers_sessions.py:613-619`), which
+/// overrides the path registry's three-argument form; `None` for any other name.
+pub async fn call_workspace_helper<B: NodeCheckoutBackend>(
+    reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
+    checkout: &mut CheckoutReads<'_, B>,
+    host: &PathHost,
+    identities: &mut dyn FileIdentities,
+    name: &str,
+    args: &Args,
+) -> Option<Result<Value, HelperError>> {
+    if name != "agent_workspace_write_violation" {
+        return None;
+    }
+    let [event, tool, variables, caller] = match bind(
+        args,
+        &["event_data", "tool_input", "variables", "caller_id"],
+    ) {
+        Ok(bound) => bound,
+        Err(error) => return Some(Err(error)),
+    };
+    let worktree = match assigned_task_worktree(reads, host, &caller).await {
+        Ok(worktree) => worktree,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(
+        paths::agent_workspace_write_violation(
+            checkout,
+            host,
+            identities,
+            &event,
+            &tool,
+            &variables,
+            worktree.as_deref(),
+        )
+        .map(Value::Bool),
+    )
+}
+
+/// `_assigned_workspace_checkout`: the caller's registered task checkout when it lies under
+/// the workspaces root (`agent_workspaces.assigned_task_worktree`); `None` without a caller.
+async fn assigned_task_worktree(
+    reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
+    host: &PathHost,
+    caller: &Value,
+) -> Result<Option<std::path::PathBuf>, HelperError> {
+    let Some(caller) = text(caller).filter(|caller| !caller.is_empty()) else {
+        return Ok(None);
+    };
+    let root = host.workspaces_root.as_deref().ok_or(HelperError::Seam)?;
+    let checkout = reads.queries().assigned_run_checkout(caller).await?;
+    Ok(checkout
+        .map(std::path::PathBuf::from)
+        .filter(|checkout| checkout.starts_with(root)))
 }
 
 /// Bind positional and keyword arguments to a lambda's parameters; a missing, repeated or

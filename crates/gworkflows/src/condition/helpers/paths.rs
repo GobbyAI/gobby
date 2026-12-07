@@ -32,6 +32,9 @@ pub struct PathHost {
     /// `_is_session_transcript` roots: `claude_config_home() / "projects"` and
     /// `Path.home() / ".claude/projects"`, each as given and as its `os.path.realpath`.
     pub transcript_roots: Vec<String>,
+    /// `workspaces_root()`: `<gobby_home>/agents_workspaces`. A workspace helper refuses to
+    /// answer without it rather than treat every path as outside the root.
+    pub workspaces_root: Option<PathBuf>,
 }
 
 /// Python `str.casefold`: Unicode full case folding.
@@ -42,6 +45,10 @@ pub fn casefold(text: &str) -> String {
 #[cfg(test)]
 #[path = "paths/tests.rs"]
 mod tests;
+
+#[path = "paths/workspace.rs"]
+mod workspace;
+pub use workspace::{FileIdentities, LocalIdentities, agent_workspace_write_violation};
 
 /// The variables binding a seat's own workspace folder, its epic folder and its SRT run's
 /// Unix-socket root (`agent_workspaces.py`, `reserved_variables.py`).

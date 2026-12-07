@@ -102,6 +102,13 @@ pub trait SessionQueries {
         &'a mut self,
         path: &'a str,
     ) -> QueryFuture<'a, Option<Map<String, Json>>>;
+
+    /// `assigned_run_checkout(db, session_id)`: the run's registered worktree when the hub's
+    /// Git reports that canonical spelling as its own toplevel; `None` otherwise.
+    fn assigned_run_checkout<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> QueryFuture<'a, Option<String>>;
 }
 
 /// Agent definition reads scoped like [`SessionQueries`].
