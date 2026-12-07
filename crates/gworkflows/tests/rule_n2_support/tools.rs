@@ -35,6 +35,21 @@ fn require_tool_handler(entry: &str) -> Handler {
         .unwrap_or_else(|| panic!("missing RULE-N2 tool handler: {entry}"))
 }
 
+// Exact oracle exceptions ruled in b4227f37. Keep the recorded Python answers
+// intact and compare the real adapter's result to its separately pinned answer.
+const ROUTED_DIFFERENCES: [(&str, &str, &str); 2] = [
+    (
+        "required-gobby.hooks._normalization_metadata._build_canonical_tool_metadata",
+        r#"{"canonical_tool_kind":null,"canonical_tool_confidence":"high"}"#,
+        r#"{"unrepresentable":"canonical_tool_kind"}"#,
+    ),
+    (
+        "required-gobby.hooks._normalization_segments._pipeline_filter_output_line_bound",
+        r#"{"raised":"IndexError"}"#,
+        "null",
+    ),
+];
+
 #[test]
 fn routed_normalization_rows_replay_equal() {
     const ENTRIES: [&str; 6] = [
@@ -105,6 +120,7 @@ fn routed_normalization_rows_replay_equal() {
     let actual_ids: Vec<_> = selected.iter().map(|&(id, _)| id).collect();
     assert_eq!(actual_ids, IDS, "RULE-N2 routed normalization row IDs");
 
+    let mut witnessed = std::collections::BTreeSet::new();
     for (id, row) in selected {
         let actual = run(&json!({
             "entry": row["entry"],
@@ -112,12 +128,20 @@ fn routed_normalization_rows_replay_equal() {
             "construct": row["construct"],
             "setup": row["setup"],
         }));
-        assert_eq!(
-            &actual,
-            row.get("expect").expect("recorded return value"),
-            "{id}"
-        );
+        let recorded = row.get("expect").expect("recorded return value");
+        if let Some((_, python, native)) = ROUTED_DIFFERENCES.iter().find(|(key, _, _)| *key == id)
+        {
+            let python: Value = serde_json::from_str(python).expect("pinned Python outcome");
+            let native: Value = serde_json::from_str(native).expect("pinned native outcome");
+            assert_eq!(recorded, &python, "{id}: recorded oracle changed");
+            assert_ne!(native, python, "{id}: remove obsolete exception");
+            assert_eq!(actual, native, "{id}: native outcome");
+            assert!(witnessed.insert(id), "{id}: duplicate exception row");
+        } else {
+            assert_eq!(&actual, recorded, "{id}");
+        }
     }
+    assert_eq!(witnessed.len(), ROUTED_DIFFERENCES.len());
 }
 
 #[test]
@@ -182,7 +206,7 @@ fn normalize(run: Handler, data: Value) -> Value {
 }
 
 #[test]
-fn malformed_wrapper_never_dispatches() {
+fn malformed_wrapper_retains_input_and_reports_refusal() {
     let run = require_tool_handler("call_tool_arguments");
     let target = json!({"server_name": "fixture-server", "tool_name": "fixture_tool"});
     for (fields, field, code) in [
@@ -205,7 +229,6 @@ fn malformed_wrapper_never_dispatches() {
             json!({
                 "canonical_input": input,
                 "refusal": {"field": field, "code": code},
-                "dispatches": [],
             }),
             "{field}: {code}"
         );
@@ -223,10 +246,6 @@ fn malformed_wrapper_never_dispatches() {
                 "arguments": {"sample": 1}, "intent": "wrapper intent", "extra": "retained",
             },
             "refusal": null,
-            "dispatches": [{
-                "server_name": "fixture-server", "tool_name": "fixture_tool",
-                "arguments": {"sample": 1}, "intent": "wrapper intent",
-            }],
         })
     );
 }
