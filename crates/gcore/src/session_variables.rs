@@ -79,6 +79,9 @@ pub enum SessionVariableError {
     Transaction(#[from] TransactionError),
     #[error("a stored session variable payload is not JSON")]
     Decode(#[from] serde_json::Error),
+    /// `_mutate_variables` refuses a mutation that wrote outside its declared scope.
+    #[error("Mutation wrote undeclared variable keys: {0:?}")]
+    UndeclaredKeys(Vec<String>),
 }
 
 /// The scoped read of `_SELECT_SCOPED_VARIABLES_TEXT`: the stored keys of the
@@ -203,6 +206,15 @@ pub async fn mutate_in(
         None => variables.remove(TASK_SELECTION_HISTORY),
     };
     record_task_selection(&mut variables, previous_task_id, &now);
+    let mut undeclared: Vec<String> = variables
+        .keys()
+        .filter(|key| !scope.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    if !undeclared.is_empty() {
+        undeclared.sort_unstable();
+        return Err(SessionVariableError::UndeclaredKeys(undeclared));
+    }
 
     let encoded = sanitize(Value::Object(variables)).to_string();
     let encoded_defaults = sanitize(Value::Object(defaults)).to_string();

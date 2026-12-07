@@ -154,8 +154,11 @@ impl From<SessionVariableError> for WriteError {
     fn from(error: SessionVariableError) -> Self {
         match error {
             SessionVariableError::Transaction(error) => Self::Transaction(error),
-            // SELECT_SCOPED and the defaults read return jsonb text, so this is unreachable.
-            SessionVariableError::Decode(error) => Self::Invalid(error.to_string()),
+            // SELECT_SCOPED and the defaults read return jsonb text, so Decode is unreachable;
+            // UndeclaredKeys is a caller's scope error. Neither wrote anything.
+            error @ (SessionVariableError::Decode(_) | SessionVariableError::UndeclaredKeys(_)) => {
+                Self::Invalid(error.to_string())
+            }
         }
     }
 }

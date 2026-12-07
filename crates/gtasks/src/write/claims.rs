@@ -79,17 +79,19 @@ const RELEASE_KEYS: &[&str] = &["claimed_tasks", "task_claimed", "task_has_commi
 
 /// Any session above the seat, through its parent chain or the parents of its agent run and
 /// the runs that run resumed, that is a pipeline session within the agent depth limit
-/// (src/gobby/agents/team_lifecycle.py:501-556). A fail-closed superset of `seat_team`: it
-/// does not consult the team admission binding.
-const TEAM_LINEAGE: &str = "WITH RECURSIVE runs(id, parent_session_id, previous, depth) AS (
-         SELECT r.id, r.parent_session_id, r.resume_metadata_json ->> 'resume_previous_run_id', 1
+/// (src/gobby/agents/team_lifecycle.py:501-556). The resume chain is followed through
+/// distinct runs until it ends or repeats, as `_seat_parents`' seen set does. A fail-closed
+/// superset of `seat_team`: it does not consult the team admission binding.
+const TEAM_LINEAGE: &str = "WITH RECURSIVE runs(id, parent_session_id, previous, seen) AS (
+         SELECT r.id, r.parent_session_id, r.resume_metadata_json ->> 'resume_previous_run_id',
+                ARRAY[r.id]
          FROM sessions s JOIN agent_runs r ON r.id = s.agent_run_id
          WHERE s.id = $1::text::uuid
        UNION ALL
          SELECT r.id, r.parent_session_id, r.resume_metadata_json ->> 'resume_previous_run_id',
-                runs.depth + 1
+                runs.seen || r.id
          FROM runs JOIN agent_runs r ON r.id::text = runs.previous
-         WHERE runs.depth < 100
+         WHERE r.id <> ALL(runs.seen)
      ), parents(id) AS (
          SELECT parent_session_id FROM runs
        UNION
@@ -364,7 +366,8 @@ async fn release_projection(
 }
 
 /// `_claimed_tasks` (task_claim_state.py:158-162): the stored map with every ref as
-/// Python's `str`.
+/// Python's `str`. Both writers store string refs, so only scalars get Python's spelling; an
+/// array or object ref is a hand-set ledger outside the contract and keeps its JSON text.
 fn claimed_tasks(variables: &Map<String, Value>) -> Map<String, Value> {
     let Some(Value::Object(stored)) = variables.get("claimed_tasks") else {
         return Map::new();
