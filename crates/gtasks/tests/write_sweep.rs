@@ -185,9 +185,10 @@ async fn seed_case(client: &Client, case: &Case, seq: i32) -> Result<String> {
     let task: String = client
         .query_one(
             "INSERT INTO tasks (id, project_id, title, seq_num, path_cache, claimed_by_session_id,
-                labels, closed_at, escalated_at, is_escalated, created_at, updated_at)
+                labels, closed_at, closed_reason, escalated_at, is_escalated, created_at, updated_at)
              VALUES (gen_random_uuid(), $1::text::uuid, $2, $3::integer, $3::integer::text, $4::text::uuid,
                 $5, CASE WHEN $6 THEN TIMESTAMPTZ '2026-01-01 00:00:00+00' END,
+                CASE WHEN $6 THEN 'done' END,
                 CASE WHEN $7 THEN TIMESTAMPTZ '2026-01-01 00:00:00+00' END, $8,
                 TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00')
              RETURNING id::text",
