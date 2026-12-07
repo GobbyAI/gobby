@@ -32,9 +32,11 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower_service::Service;
 
+use crate::admin_lifecycle::admission::MAX_MANAGED_BODY;
 use crate::websocket::registry::WsRegistry;
 
 use super::FrontDoorState;
+use super::admission::signed_body;
 use super::browser_testing::{self, Step};
 use super::compare::{self, NativeFailure, Outcome, Record};
 use super::internal_call::VerifiedCredential;
@@ -395,25 +397,22 @@ async fn call(router: &Router, request: Request) -> Response<Body> {
 /// runs no native leg: its observed native answer is the rendered `refusal`. A write is
 /// proxied once whatever its admission. Only an admitted GET or HEAD with no refusal
 /// reaches the family's read-point probe (`compare::paired`).
+///
+/// The buffer is bounded by [`MAX_MANAGED_BODY`] and the pre-proof deadline. A body the
+/// bounded read does not hold (over the bound, cut by the deadline, or failed) is proxied
+/// once as it arrived, every byte or its error, with no native leg, probe or check, and is
+/// recorded `skipped` with detail `body_limit`.
 async fn compare(
     entry: &Entry,
     state: &FrontDoorState,
     request: Request,
     refusal: Option<Refusal>,
 ) -> Response<Body> {
-    let (parts, body) = request.into_parts();
-    let body = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(error) => {
-            let mut response = Response::new(Body::from(format!("request body: {error}")));
-            *response.status_mut() = StatusCode::BAD_REQUEST;
-            return response;
-        }
+    let (parts, mut body) = request.into_parts();
+    let Some(body) = signed_body::read_bounded(&mut body, MAX_MANAGED_BODY).await else {
+        return unbounded(entry, state, &parts, body).await;
     };
-    let mut proxied_request = copy_request(&parts, body.clone());
-    if let Some(raw) = request_path::raw_target(&parts.extensions) {
-        *proxied_request.uri_mut() = raw.clone();
-    }
+    let proxied_request = proxied_request(&parts, body.clone());
 
     if parts.method == Method::GET || parts.method == Method::HEAD {
         let mut native_request = copy_request(&parts, body);
@@ -474,9 +473,45 @@ async fn compare(
     Response::from_parts(proxied_parts, Body::from(proxied_body))
 }
 
+/// Proxies a request whose body the bounded read left unheld, and records it skipped.
+async fn unbounded(
+    entry: &Entry,
+    state: &FrontDoorState,
+    parts: &Parts,
+    body: Body,
+) -> Response<Body> {
+    let request = proxied_request(parts, body);
+    let (proxied_parts, proxied_body) = match proxied_leg(state, request).await {
+        Ok(proxied) => proxied,
+        Err(error) => return unanswered(entry, state, parts, error).await,
+    };
+    let proxied_status = Some(proxied_parts.status);
+    let detail = Some("body_limit".to_owned());
+    record(
+        entry,
+        state,
+        parts,
+        Outcome::Skipped,
+        None,
+        proxied_status,
+        detail,
+    )
+    .await;
+    Response::from_parts(proxied_parts, Body::from(proxied_body))
+}
+
+/// The request Python receives: the client's target as it arrived, raw when recorded.
+fn proxied_request(parts: &Parts, body: impl Into<Body>) -> Request {
+    let mut request = copy_request(parts, body);
+    if let Some(raw) = request_path::raw_target(&parts.extensions) {
+        *request.uri_mut() = raw.clone();
+    }
+    request
+}
+
 /// A request with `parts`' method, URI, version and headers over `body`.
-fn copy_request(parts: &Parts, body: Bytes) -> Request {
-    let mut request = Request::new(Body::from(body));
+fn copy_request(parts: &Parts, body: impl Into<Body>) -> Request {
+    let mut request = Request::new(body.into());
     *request.method_mut() = parts.method.clone();
     *request.uri_mut() = parts.uri.clone();
     *request.version_mut() = parts.version;
