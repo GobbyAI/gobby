@@ -501,3 +501,78 @@ fn json_ingress_preserves_raw_integer_tokens_and_key_order() {
     fn require_send_and_sync<T: Send + Sync>() {}
     require_send_and_sync::<Value>();
 }
+
+const SMALL_STACK: usize = 256 * 1024;
+
+fn on_stack(work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(work)
+        .expect("spawn")
+        .join()
+        .expect("join");
+}
+
+fn nested_json_text(depth: usize, start_with_list: bool) -> String {
+    (0..depth).fold("null".to_owned(), |inner, level| {
+        if (level % 2 == 0) == start_with_list {
+            format!("[{inner}]")
+        } else {
+            format!("{{\"item\":{inner}}}")
+        }
+    })
+}
+
+#[test]
+fn json_value_depth_at_limit_round_trips_on_small_stack() {
+    on_stack(|| {
+        for start_with_list in [true, false] {
+            let source = nested_json_text(128, start_with_list);
+            let value = Value::from_raw_json(&source).expect("depth 128 is admitted");
+            let cloned = value.clone();
+            let projected = cloned.to_json();
+            let mut node = &projected;
+            for level in (0..128).rev() {
+                node = if (level % 2 == 0) == start_with_list {
+                    let items = node.as_array().expect("list");
+                    assert_eq!(items.len(), 1);
+                    &items[0]
+                } else {
+                    let entries = node.as_object().expect("dict");
+                    assert_eq!(entries.len(), 1);
+                    &entries["item"]
+                };
+            }
+            assert!(node.is_null());
+            drop(projected);
+            drop(cloned);
+            drop(value);
+        }
+    });
+}
+
+#[test]
+fn json_value_depth_raw_refuses_above_limit() {
+    on_stack(|| {
+        for start_with_list in [true, false] {
+            let source = nested_json_text(129, start_with_list);
+            assert!(Value::from_raw_json(&source).is_err());
+        }
+    });
+}
+
+#[test]
+fn json_value_depth_dom_refuses_above_limit() {
+    on_stack(|| {
+        for start_with_list in [true, false] {
+            let dom = (0..129).fold(JsonValue::Null, |inner, level| {
+                if (level % 2 == 0) == start_with_list {
+                    JsonValue::Array(vec![inner])
+                } else {
+                    JsonValue::Object(std::iter::once(("item".to_owned(), inner)).collect())
+                }
+            });
+            assert!(Value::from_json(&dom).is_err());
+        }
+    });
+}
