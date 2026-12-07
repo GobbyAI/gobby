@@ -16,6 +16,7 @@ from gobby.config.tasks import TaskExpansionConfig
 from gobby.storage.config_repository import ConfigRepository, UnknownStoredConfigKeyError
 from gobby.storage.config_store import flatten_config
 from gobby.storage.hub.protocol import HubDatabase, Row
+from gobby.voice.providers import get_tts_provider_status
 
 pytestmark = pytest.mark.unit
 
@@ -173,3 +174,48 @@ def test_retired_auth_token_hash_row_is_deleted(hub_db: HubDatabase) -> None:
     with pytest.raises(UnknownStoredConfigKeyError, match=unknown):
         repository.reconcile_registry()
     assert hub_db.fetchone("SELECT key FROM config_store WHERE key = %s", (unknown,)) is not None
+
+
+@pytest.mark.integration
+def test_retired_voice_config_rows_are_deleted(hub_db: HubDatabase) -> None:
+    repository = ConfigRepository(hub_db)
+    retired_values = {
+        "voice.tts_chatterbox_max_generation_tokens": 100,
+        "voice.tts_mps_memory_limit_gb": 4.0,
+        "voice.tts_temperature": 0.5,
+    }
+    revision = repository.current_revision()
+    with hub_db.transaction() as transaction:
+        for key, value in {**retired_values, "voice.tts_device": "cpu"}.items():
+            transaction.execute(
+                "INSERT INTO config_store (key, value, is_secret, revision) VALUES (%s, %s, %s, %s)",
+                (key, json.dumps(value), False, revision),
+            )
+
+    repository.reconcile_registry()
+
+    row = hub_db.fetchone(
+        "SELECT key FROM config_store WHERE key = ANY(%s)", (list(retired_values),)
+    )
+    assert row is None
+    assert repository.read().overrides["voice.tts_device"] == "cpu"
+
+
+@pytest.mark.integration
+def test_stored_retired_tts_provider_reports_unknown(hub_db: HubDatabase) -> None:
+    repository = ConfigRepository(hub_db)
+    provider = "unknown-test-provider"
+    key = "voice.tts_provider"
+    revision = repository.current_revision()
+    with hub_db.transaction() as transaction:
+        transaction.execute(
+            "INSERT INTO config_store (key, value, is_secret, revision) VALUES (%s, %s, %s, %s)",
+            (key, json.dumps(provider), False, revision),
+        )
+
+    repository.reconcile_registry()
+    snapshot = repository.read()
+    config = repository.runtime_candidate(dict(snapshot.overrides), snapshot.secret_bindings)
+
+    assert snapshot.overrides[key] == provider
+    assert get_tts_provider_status(config.voice).reason == f"Unknown TTS provider: {provider}"

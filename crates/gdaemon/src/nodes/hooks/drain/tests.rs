@@ -227,3 +227,22 @@ async fn drain_claim_cancelled_pass_keeps_detached_worker_lock() -> Result<()> {
     assert!(!path.exists(), "detached worker completed the unlink");
     Ok(())
 }
+
+/// Dropping the drain lock frees it even while a child still holds a copy of its description,
+/// so the next pass is never skipped because this process was starting a child.
+#[test]
+fn dropping_the_drain_lock_frees_it_while_a_child_holds_a_copy() -> Result<()> {
+    use crate::nodes::mid_spawn::MidSpawnChild;
+
+    let directory = tempfile::tempdir()?;
+    let lock = prepare_drain(directory.path())?.expect("first pass owns lock");
+    let child = MidSpawnChild::start()?;
+    drop(lock);
+    let again = prepare_drain(directory.path())?.is_some();
+    child.finish()?;
+    assert!(
+        again,
+        "the dropped drain lock stayed held through the child's copy"
+    );
+    Ok(())
+}
