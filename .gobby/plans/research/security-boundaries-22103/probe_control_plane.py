@@ -4,9 +4,10 @@ Local stub plus static template reads. Matches synthetic requests against the
 agent API-token capability matrix, builds an in-memory PipelineExecution,
 inspects signatures, and reads bundled agent and rule templates. Sends no
 request, approves nothing, toggles nothing, calls no daemon.
-Run: uv run python <this file>
+Run: uv run python <this file> <rule-file> <agent-name>
 """
 
+import argparse
 import inspect
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +21,11 @@ from gobby.mcp_proxy.tools.workflows._rules import toggle_rule
 from gobby.servers.auth_service import _agent_capability_allows
 from gobby.workflows.enforcement.blocking import TASK_MUTATION_TOOLS_BY_SERVER
 from gobby.workflows.pipeline_state import ExecutionStatus, PipelineExecution
+
+parser = argparse.ArgumentParser(description="Inspect control-plane policy boundaries.")
+parser.add_argument("rule_file", type=Path)
+parser.add_argument("agent_name")
+args = parser.parse_args()
 
 print("== agent API-token route matrix")
 for method, path in (
@@ -74,13 +80,10 @@ blocked_anywhere: set[str] = set()
 for agent_file in sorted(agents_root.glob("*.yaml")):
     for trail, allowed, blocked in blocked_lists(yaml.safe_load(agent_file.read_text()), ""):
         blocked_anywhere.update(blocked)
-        if agent_file.stem == "backend-developer" and allowed == "all":
-            print(f"backend-developer{trail}: allowed_tools=all blocked_mcp_tools={blocked}")
+        if agent_file.stem == args.agent_name and allowed == "all":
+            print(f"{args.agent_name}{trail}: allowed_tools=all blocked_mcp_tools={blocked}")
 print(f"control tools blocked by any bundled agent: {sorted(control_tools & blocked_anywhere)}")
 
-rule_file = Path(
-    "src/gobby/install/shared/workflows/rules/worker-safety/block-docker-policy-edits.yaml"
-)
-for line in rule_file.read_text().splitlines():
+for line in args.rule_file.read_text().splitlines():
     if "toggle_rule" in line:
-        print(f"block-docker-policy-edits: {line.strip()}")
+        print(f"rule toggle: {line.strip()}")
