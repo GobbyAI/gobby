@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use gobby_code::node::hub::graph_views::{self, BlastTarget, GraphPayload, GraphView};
 use gobby_code::node::{NodeScope, hub::HubScope};
 use gobby_core::config::{DaemonServedConfig, FalkorConfig, resolve_falkordb_config};
@@ -15,7 +14,7 @@ use gobby_runtime::secrets::SecretStore;
 use serde_json::{Value, json};
 
 use super::search::{active_flag, integer_text, read_hub_identity};
-use super::{detail, graph_failure};
+use super::{detail, graph_failure, json_response};
 
 pub(super) enum Input {
     Overview,
@@ -26,7 +25,7 @@ pub(super) enum Input {
 
 pub(super) async fn serve(context: &FamilyContext, query: Option<&str>, input: Input) -> Response {
     match read(context, query.unwrap_or_default(), input).await {
-        Ok(body) => Json(body).into_response(),
+        Ok(body) => json_response(StatusCode::OK, &body),
         Err(response) => *response,
     }
 }
@@ -215,12 +214,10 @@ impl GraphArgs {
             )
         };
         if !errors.is_empty() {
-            return Err((
+            return Err(Box::new(json_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"detail": errors})),
-            )
-                .into_response()
-                .into());
+                &json!({"detail": errors}),
+            )));
         }
         let mut field = |key| {
             fields

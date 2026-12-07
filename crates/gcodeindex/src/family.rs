@@ -1,8 +1,8 @@
-use axum::Json;
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Path, RawQuery, Request, State};
-use axum::http::{Method, StatusCode, request::Parts};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE, request::Parts};
+use axum::response::Response;
 use axum::routing::{get, post};
 use gobby_core::admission::grant::{
     BrokerOperation, GrantRequirement, RequiredCapability, claims_row,
@@ -12,6 +12,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::route_family::{
     Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
+use serde::Serialize;
 use serde_json::json;
 
 mod graph;
@@ -276,7 +277,26 @@ fn grant_project(
 }
 
 fn detail(status: StatusCode, message: &str) -> Box<Response> {
-    Box::new((status, Json(json!({"detail": message}))).into_response())
+    Box::new(json_response(status, &json!({"detail": message})))
+}
+
+/// Compact JSON with `content-type: application/json`, the bytes axum's `Json` wrote.
+/// A body that fails to serialize becomes a plain-text 500, as it did there.
+fn json_response<T: Serialize + ?Sized>(status: StatusCode, body: &T) -> Response {
+    let (status, content_type, bytes) = match serde_json::to_vec(body) {
+        Ok(bytes) => (status, "application/json", bytes),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain; charset=utf-8",
+            error.to_string().into_bytes(),
+        ),
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
 }
 
 fn graph_failure(operation: &str) -> Box<Response> {

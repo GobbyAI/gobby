@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::{StatusCode, header};
@@ -15,7 +14,7 @@ use gobby_core::postgres_pool::{PoolError, Transaction, TransactionError};
 use serde_json::{Value, json};
 
 use super::search::{active_flag, read_hub_identity};
-use super::{detail, grant_project};
+use super::{detail, grant_project, json_response};
 
 /// How long the delete waits for gcode's project lock, polling every
 /// [`LOCK_POLL`]; the CLI's maintenance policy waits the same.
@@ -24,7 +23,7 @@ const LOCK_POLL: Duration = Duration::from_millis(25);
 
 pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response {
     match run(context, request).await {
-        Ok(body) => Json(body).into_response(),
+        Ok(body) => json_response(StatusCode::OK, &body),
         Err(response) => *response,
     }
 }
@@ -228,33 +227,27 @@ fn validation_error(error: Value) -> Box<Response> {
 }
 
 pub(super) fn validation_errors(errors: Vec<Value>) -> Box<Response> {
-    Box::new(
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"detail": errors})),
-        )
-            .into_response(),
-    )
+    Box::new(json_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        &json!({"detail": errors}),
+    ))
 }
 
 fn indexer_unavailable() -> Box<Response> {
-    Box::new(
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "Code indexer not available"})),
-        )
-            .into_response(),
-    )
+    Box::new(json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &json!({"error": "Code indexer not available"}),
+    ))
 }
 
 fn hub_unavailable() -> Box<Response> {
     let (status, body) = http::python::hub_unavailable();
-    Box::new((status, Json(body)).into_response())
+    Box::new(json_response(status, &body))
 }
 
 fn internal(operation: &str) -> Box<Response> {
     log::error!("code_index: {operation} failed");
     let error = DomainError::new(DomainErrorClass::Internal, operation);
     let (status, body) = http::python::internal_500(&error);
-    Box::new((status, Json(body)).into_response())
+    Box::new(json_response(status, &body))
 }

@@ -1,7 +1,6 @@
-use axum::Json;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use gobby_code::node::hub::job_prune::{self, GlobalPruneOutcome, PruneEntry, PruneHub};
 use gobby_core::config::{
     DaemonServedConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY,
@@ -13,10 +12,10 @@ use gobby_core::postgres_pool::PoolError;
 use gobby_runtime::active_credentials::ActiveCredentials;
 use serde_json::{Map, Value, json};
 
-use super::detail;
 use super::graph::falkor_config;
 use super::invalidate::{request_body, validation_errors};
 use super::search::{active_flag, read_hub_identity};
+use super::{detail, json_response};
 
 const RETENTION_KEY: &str = "code_index.content_retention_days";
 const DEFAULT_RETENTION_DAYS: u32 = 1;
@@ -24,7 +23,7 @@ const QDRANT_API_KEY: &str = "databases.qdrant.api_key";
 
 pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response {
     match run(context, request).await {
-        Ok(outcome) => Json(outcome).into_response(),
+        Ok(outcome) => json_response(StatusCode::OK, &outcome),
         Err(response) => *response,
     }
 }
