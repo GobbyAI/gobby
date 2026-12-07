@@ -23,11 +23,13 @@ use tower_service::Service;
 const PROMPT: &str = "Describe the synthetic fixture.";
 const ANSWER: &str = "The synthetic fixture is ready.";
 const ENDPOINT_KEY: &str = "synthetic-generation-key-sentinel";
-const ENDPOINTS: [(&str, &str); 9] = [
+const ENDPOINTS: [(&str, &str); 11] = [
     ("synthetic-answer", "openai-compatible"),
     ("synthetic-bad", "openai-compatible"),
+    ("synthetic-blank", "openai-compatible"),
     ("synthetic-echo", "openai-compatible"),
     ("synthetic-held", "openai-compatible"),
+    ("synthetic-keyless", "openai-compatible"),
     ("synthetic-wait", "openai-compatible"),
     ("synthetic-rate", "openai-compatible"),
     ("synthetic-vllm", "vllm"),
@@ -48,6 +50,7 @@ impl RecordingHost {
 
 impl AiHost for RecordingHost {
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        assert_endpoint_key(&request);
         let held = request.method == Method::POST && endpoint_name(&request) == "synthetic-wait";
         let response = provider_reply(&request);
         self.requests
@@ -111,6 +114,26 @@ fn endpoint_name(request: &HostRequest) -> &str {
         .map_or("", |(name, _)| *name)
 }
 
+fn assert_endpoint_key(request: &HostRequest) {
+    let endpoint = endpoint_name(request);
+    // Python local_provider_adapters.py:169-173, :218-219, :348-351
+    // use Bearer for keyed OpenAI/vLLM and LM Studio, absent for keyless.
+    // Ollama's chat transport at :482-493 sends no configured key.
+    let actual = request.headers.get(header::AUTHORIZATION);
+    if matches!(endpoint, "synthetic-keyless" | "synthetic-ollama") {
+        assert!(
+            actual.is_none(),
+            "{endpoint}: unexpected authorization header"
+        );
+    } else {
+        let expected = format!("Bearer {ENDPOINT_KEY}");
+        assert!(
+            actual.is_some_and(|value| value.as_bytes() == expected.as_bytes()),
+            "{endpoint}: missing or incorrect authorization header"
+        );
+    }
+}
+
 fn provider_reply(request: &HostRequest) -> Result<HostResponse, TransportError> {
     let name = endpoint_name(request);
     let model = format!("{name}-model");
@@ -152,10 +175,10 @@ fn provider_reply(request: &HostRequest) -> Result<HostResponse, TransportError>
                 "eval_count": 6
             }),
             _ => {
-                let text = if name == "synthetic-echo" {
-                    PROMPT
-                } else {
-                    ANSWER
+                let text = match name {
+                    "synthetic-echo" => PROMPT,
+                    "synthetic-blank" => "",
+                    _ => ANSWER,
                 };
                 json!({
                     "choices": [{"message": {"content": text}}],
@@ -194,7 +217,9 @@ fn generation_values(profile: &[&str]) -> Value {
         values.insert(format!("{prefix}.api_base"), json!(base));
         values.insert(format!("{prefix}.model"), json!(model));
         values.insert(format!("{prefix}.protocol"), json!(protocol));
-        values.insert(format!("{prefix}.api_key"), json!(ENDPOINT_KEY));
+        if name != "synthetic-keyless" {
+            values.insert(format!("{prefix}.api_key"), json!(ENDPOINT_KEY));
+        }
     }
     values.insert(
         "ai.generation.profile_defaults.feature_low".into(),
@@ -364,6 +389,7 @@ fn post_models(requests: &[HostRequest]) -> Vec<String> {
 #[tokio::test]
 async fn candidate_order_and_failure_gate_match_python() {
     let config = generation_values(&["endpoint:synthetic-answer/synthetic-answer-model"]);
+    // _text_generation_service.py:746-753 selects candidates before provider/model.
     replay(
         catalog!("profile_candidate_combinations"),
         &config,
@@ -371,6 +397,7 @@ async fn candidate_order_and_failure_gate_match_python() {
     )
     .await;
     replay(catalog!("candidate_fallback"), &config, json!({})).await;
+    // _text_generation_service.py:762-764 selects an explicit pair before profile.
     replay(
         catalog!("explicit_binding"),
         &config,
@@ -492,6 +519,8 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
     let config = generation_values(&["endpoint:synthetic-answer/synthetic-answer-model"]);
     let requests = replay(catalog!("candidate_list"), &config, json!({})).await;
     assert_transport_timeouts(&requests, 5, 120);
+    replay(catalog!("local_success"), &config, json!({})).await;
+    replay(catalog!("blank_output"), &config, json!({})).await;
     replay(catalog!("usage"), &config, json!({})).await;
     replay(catalog!("structured_reasoning"), &config, json!({})).await;
     replay(catalog!("cwd_validation"), &config, json!({})).await;
@@ -504,6 +533,7 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
         );
     }
     replay(catalog!("timeout_caps"), &config, json!({})).await;
+    // servers/routes/llm.py:100-116 applies overrides without changing wire fields.
     replay(
         catalog!("timeout_caps"),
         &config,
@@ -511,6 +541,7 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
     )
     .await;
     assert_generation_budgets(&config).await;
+    // ai/endpoints.py:58-69 normalizes a codex endpoint selector to its binding.
     replay(
         catalog!("usage"),
         &config,
@@ -518,7 +549,28 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
     )
     .await;
 
+    let (mut keyless_router, keyless_host) = harness(Some(config.clone()));
+    let keyless = generate(
+        &mut keyless_router,
+        "keyless OpenAI endpoint",
+        &json!({
+            "prompt": PROMPT,
+            "provider": "endpoint:synthetic-keyless",
+            "model": "synthetic-keyless-model",
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(keyless["text"], ANSWER);
+    assert_eq!(keyless["provider"], "endpoint:synthetic-keyless");
+    assert_eq!(
+        post_models(&keyless_host.take_requests()),
+        ["synthetic-keyless-model"]
+    );
+
     for (name, model, path, expected) in [
+        // llm/local.py:159-168 resolves vLLM served model; local_provider_adapters.py:248-295
+        // sends the OpenAI-compatible chat payload.
         (
             "synthetic-vllm",
             "auto",
@@ -532,6 +584,7 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
                 "max_tokens": 17,
             }),
         ),
+        // local_provider_adapters.py:377-385 constructs LM Studio's native chat payload.
         (
             "synthetic-lmstudio",
             "synthetic-lmstudio-model",
@@ -545,6 +598,7 @@ async fn endpoint_payloads_and_generation_errors_match_python() {
                 "max_output_tokens": 17,
             }),
         ),
+        // local_provider_adapters.py:435-458, :513-539 construct the Ollama payload.
         (
             "synthetic-ollama",
             "synthetic-ollama-model",
@@ -677,4 +731,16 @@ async fn generation_image_bounds_precede_provider_io() {
             "{label}: provider I/O before validation"
         );
     }
+
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let checkout = checkout.ancestors().nth(2).expect("repository root");
+    assert!(
+        !checkout.join("absent.png").exists(),
+        "recorded absent image fixture"
+    );
+    let recording = catalog!("invalid_images").replace(
+        "@checkout@",
+        checkout.to_str().expect("fixture checkout path"),
+    );
+    replay(&recording, &generation_values(&[]), json!({})).await;
 }
