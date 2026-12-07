@@ -490,6 +490,16 @@ fn door(
     families: &[&'static dyn RouteFamily<FrontDoorState>],
     registry: Option<&Arc<BrowserTestingRegistry>>,
 ) -> FrontDoor {
+    let state = door_state(backend, registry);
+    let table = RouteTable::new(families, &BTreeMap::new(), &state);
+    FrontDoor::new(state, table)
+}
+
+/// The front door state [`door`] serves under.
+fn door_state(
+    backend: SocketAddr,
+    registry: Option<&Arc<BrowserTestingRegistry>>,
+) -> FrontDoorState {
     let auth = Arc::new(
         AuthState::new(
             "boot-secret".into(),
@@ -504,8 +514,7 @@ fn door(
         state =
             state.with_browser_testing(BrowserTestingOwner::Native, Arc::clone(registry), liveness);
     }
-    let table = RouteTable::new(families, &BTreeMap::new(), &state);
-    FrontDoor::new(state, table)
+    state
 }
 
 fn registry() -> Arc<BrowserTestingRegistry> {
@@ -758,15 +767,37 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
 /// takes a class B upgrade. Under `/api/auth/` its allowlist names status and logout alone
-/// (`src/gobby/servers/browser_sessions.py:81-84`). Every other registered route a confined
-/// caller reaches is one Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 6] = [
+/// (`src/gobby/servers/browser_sessions.py:81-84`). Python's web UI serves GET on every
+/// other path, its SPA in production and its Vite proxy in development, and HEAD in
+/// development and under its `/assets` mount; no mode serves OPTIONS
+/// (`src/gobby/servers/_app_ui.py:274-285,313-316`). Every other registered route a
+/// confined caller reaches is one Python does not serve it.
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 10] = [
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
     ("mcp_gateway", "GET", "/api/mcp/tools"),
     ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
+    ("ui", "GET", "/"),
+    ("ui", "HEAD", "/"),
+    ("ui", "GET", "/assets/"),
+    ("ui", "HEAD", "/assets/"),
     ("ws_native", "GET", "/ws"),
+];
+
+/// The rows the UI family declares a scope on only to serve nothing, as (family, method,
+/// path): on a daemon-owned path with no route-table entry its catch-all row takes the
+/// request, and the Worker form hands it back to the relay, where Python decides under its
+/// own gate, while the NoWorker form answers its local 404 or 405. A refused scope there
+/// would answer 403 where Python serves
+/// (`tests/ui_dispatch/class_b.rs::class_b_declined_path_without_native_claimant_relays_to_python`).
+const HANDED_BACK_BY_UI: [(&str, &str, &str); 6] = [
+    ("ui", "GET", "/ws"),
+    ("ui", "HEAD", "/ws"),
+    ("ui", "OPTIONS", "/ws"),
+    ("ui", "GET", "/ws/x"),
+    ("ui", "HEAD", "/ws/x"),
+    ("ui", "OPTIONS", "/ws/x"),
 ];
 
 /// The methods a confined caller may send: Python's class B route allowlist admits these, and
@@ -784,12 +815,18 @@ const ANY_PATH_PROBES: [&str; 5] = ["/ws", "/ws/x", "/_gobby/ws/bridge", "/api/h
 /// upgrade, and every other row where its HTTP route allowlist admits the method. A row
 /// that checks no credential computes no admission, so no caller is confined there, and
 /// Python refuses a class B upgrade on any path but `/ws`, its publish bridge included.
+/// A claim row is reached only where `table` gives it the request: a family that yields
+/// to the route table loses every path an entry claims, and a more specific row wins.
+/// `RouteTable::claim_owner` does not consult `claim_enabled`, so a row its family turns
+/// off at runtime still reads as reached, which only widens the walk.
 fn confined_reach(
     families: impl IntoIterator<Item = &'static dyn RouteFamily<FrontDoorState>>,
+    table: &RouteTable,
 ) -> Vec<(&'static str, Method, &'static str)> {
     let mut reach = Vec::new();
     for family in families {
-        let mut candidates: Vec<(Option<Method>, &'static str, bool)> = Vec::new();
+        // (method the row names, path, upgrade-only, a claim row rather than a prefix)
+        let mut candidates: Vec<(Option<Method>, &'static str, bool, bool)> = Vec::new();
         for prefix in family.prefixes() {
             let mut request = Request::builder().uri(*prefix).body(()).expect("a request");
             request
@@ -803,7 +840,7 @@ fn confined_reach(
                 })));
             let (parts, ()) = request.into_parts();
             if family.claims(&parts) {
-                candidates.push((None, prefix, false));
+                candidates.push((None, prefix, false, false));
             }
         }
         for claim in family.route_claims() {
@@ -818,10 +855,11 @@ fn confined_reach(
                 PathMatch::Any => ANY_PATH_PROBES.to_vec(),
             };
             for path in paths {
-                candidates.push((claim.method.clone(), path, claim.kind == Kind::UpgradeOnly));
+                let upgrade = claim.kind == Kind::UpgradeOnly;
+                candidates.push((claim.method.clone(), path, upgrade, true));
             }
         }
-        for (claimed, path, upgrade) in candidates {
+        for (claimed, path, upgrade, row) in candidates {
             if path.starts_with("/api/internal/") {
                 continue;
             }
@@ -831,7 +869,8 @@ fn confined_reach(
                 } else {
                     route_allowed(method, path)
                 };
-                if claimed.as_ref().is_none_or(|claimed| claimed == method) && allowed {
+                let wins = !row || table.claim_owner(method, path, upgrade) == Some(family.name());
+                if claimed.as_ref().is_none_or(|claimed| claimed == method) && allowed && wins {
                     reach.push((family.name(), method.clone(), path));
                 }
             }
@@ -841,8 +880,9 @@ fn confined_reach(
 }
 
 /// Every route Python serves to a confined caller today declares a scope in the family
-/// that answers it natively, so the native gate narrows nothing Python serves. Every
-/// other registered route a confined caller reaches reads as refused.
+/// that answers it natively, so the native gate narrows nothing Python serves, and so does
+/// each row the UI hands back unserved. Every other registered route a confined caller
+/// reaches reads as refused.
 #[test]
 fn every_route_python_serves_a_confined_caller_declares_a_scope() {
     let by_name: BTreeMap<_, _> = GatewayMount::Native
@@ -851,13 +891,22 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
         .chain(surfaces())
         .map(|family| (family.name(), family))
         .collect();
-    let reach = confined_reach(by_name.values().copied());
+    // Every walked family is served natively, so its rows compete in the claim phases.
+    let mounted = GatewayMount::Native.families(FAMILIES);
+    let routes = mounted
+        .iter()
+        .map(|family| (family.name().to_owned(), RouteBackend::Native))
+        .collect();
+    let state = door_state(SocketAddr::from(([127, 0, 0, 1], 9)), None);
+    let table = RouteTable::new(&mounted, &routes, &state);
+    let reach = confined_reach(by_name.values().copied(), &table);
     let walked: Vec<(&str, String, &str)> = reach
         .iter()
         .map(|(family, method, path)| (*family, method.to_string(), *path))
         .collect();
     let missing: Vec<&(&str, &str, &str)> = SERVED_TO_CONFINED_BY_PYTHON
         .iter()
+        .chain(&HANDED_BACK_BY_UI)
         .filter(|(family, method, path)| {
             !walked
                 .iter()
@@ -879,6 +928,7 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
         let row = (name, method.to_string(), path);
         let served = SERVED_TO_CONFINED_BY_PYTHON
             .iter()
+            .chain(&HANDED_BACK_BY_UI)
             .any(|entry| (entry.0, entry.1.to_owned(), entry.2) == row);
         actual.push((row.clone(), read));
         expected.push((row, if served { "declared" } else { "refused" }));
