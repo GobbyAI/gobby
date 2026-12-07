@@ -41,7 +41,12 @@ impl WriteScope {
             }
             Caller::Agent(claims) => (&claims.project_id, Some(claims.session_id.clone())),
             Caller::BrowserConfined(bound) => (&bound.project_id, bound.session_id.clone()),
-            Caller::Internal { .. } | Caller::DaemonOwned { .. } => {
+            // A renewal bearer is admitted only to renew itself, and a runtime grant only on
+            // the routes its family binds; neither holds a memory write scope.
+            Caller::AgentRenewal(_)
+            | Caller::RuntimeGrant(_)
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. } => {
                 return Err(ScopeError::Forbidden);
             }
         };
@@ -139,12 +144,14 @@ fn ascii_json(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
     use gobby_core::admission::{AgentClaims, LauncherScope};
+    use gobby_core::grant::{DirectConnections, managed_direct_grant};
 
     const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
 
-    fn agent(project_id: &str) -> Admission {
-        Admission::Admitted(Caller::Agent(AgentClaims {
+    fn claims(project_id: &str) -> AgentClaims {
+        AgentClaims {
             kind: "session".into(),
             session_id: "own-session".into(),
             project_id: project_id.into(),
@@ -153,6 +160,24 @@ mod tests {
             managed_execution_id: None,
             iat: 0,
             exp: i64::MAX,
+        }
+    }
+
+    fn agent(project_id: &str) -> Admission {
+        Admission::Admitted(Caller::Agent(claims(project_id)))
+    }
+
+    /// A runtime grant for `PROJECT`, presented by a verified agent bearer of that project.
+    fn runtime_grant() -> Caller {
+        let grant = managed_direct_grant(
+            PROJECT,
+            "machine",
+            &DirectConnections::postgres("postgresql://grant@127.0.0.1:1/grant"),
+        );
+        Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+            principal: grant.principal.clone(),
+            grant,
+            bearer: GrantBearer::Agent(claims(PROJECT)),
         }))
     }
 
@@ -205,9 +230,12 @@ mod tests {
             pipeline_execution_id: None,
             launcher: LauncherScope::Unbound,
         };
+        // Both carry this project, so only their caller class refuses them.
         for refused in [
             Admission::Admitted(internal),
             Admission::Admitted(owned),
+            Admission::Admitted(Caller::AgentRenewal(claims(PROJECT))),
+            Admission::Admitted(runtime_grant()),
             agent("not-a-project"),
         ] {
             assert_eq!(WriteScope::of(&refused), Err(ScopeError::Forbidden));
