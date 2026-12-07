@@ -441,3 +441,38 @@ class TestAdoptUnclaimedEdits:
         assert "shared.py" not in variables.get("task_live_edit_starts", {}).get("new", {}).get(
             root, {}
         )
+
+
+OVERLAP_PATHS = (
+    ".",
+    "/",
+    "",
+    "src",
+    "src/",
+    "src/a.py",
+    "src/ab.py",
+    "src/a",
+    "src/a/b.py",
+    "src/a/",
+    "src/ab/c.py",
+    "tests/a.py",
+    "/abs/src/a.py",
+    "/abs",
+)
+
+
+@pytest.mark.parametrize("requested", [(), *((path,) for path in OVERLAP_PATHS), OVERLAP_PATHS])
+def test_overlapping_task_edit_paths_matches_the_pairwise_cover_relation(
+    requested: tuple[str, ...],
+) -> None:
+    expected = {
+        path
+        for path in OVERLAP_PATHS
+        if any(
+            task_claim_state.task_edit_path_covers(path, other)
+            or task_claim_state.task_edit_path_covers(other, path)
+            for other in requested
+        )
+    }
+
+    assert task_claim_state.overlapping_task_edit_paths(OVERLAP_PATHS, requested) == expected
