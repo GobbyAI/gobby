@@ -385,7 +385,6 @@ fn wait_for_wrapper_admission(front: &str, auth: &str) {
 
 #[test]
 fn wrapper_stays_proxied_until_verified_caller_lands() {
-    let _run = require_tool_handler("default_wrapper_relay");
     let Some(_url) = test_hub_url_or_skip(&|key| std::env::var(key).ok()) else {
         return;
     };
