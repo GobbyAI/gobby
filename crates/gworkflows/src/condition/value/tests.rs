@@ -490,7 +490,7 @@ fn json_ingress_preserves_raw_integer_tokens_and_key_order() {
         json!(["z", "a"]),
     );
     check(
-        Ok(Value::from_json(&json!([null, true, 1.0, "x"]))),
+        Value::from_json(&json!([null, true, 1.0, "x"])),
         json!([null, true, 1.0, "x"]),
     );
     assert_eq!(
