@@ -417,8 +417,8 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
     })
 }
 
-/// The session-bound workspace helper (`condition_helpers_sessions.py:613-619`), which
-/// overrides the path registry's three-argument form; `None` for any other name.
+/// The session-bound workspace helpers (`condition_helpers_sessions.py:608-619`); the write
+/// form overrides the path registry's three-argument one. `None` for any other name.
 pub async fn call_workspace_helper<B: NodeCheckoutBackend>(
     reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
     checkout: &mut CheckoutReads<'_, B>,
@@ -427,16 +427,26 @@ pub async fn call_workspace_helper<B: NodeCheckoutBackend>(
     name: &str,
     args: &Args,
 ) -> Option<Result<Value, HelperError>> {
-    if name != "agent_workspace_write_violation" {
-        return None;
-    }
-    let [event, tool, variables, caller] = match bind(
+    let read = match name {
+        "agent_workspace_read_violation" => true,
+        "agent_workspace_write_violation" => false,
+        _ => return None,
+    };
+    let bound = match bind(
         args,
         &["event_data", "tool_input", "variables", "caller_id"],
     ) {
         Ok(bound) => bound,
         Err(error) => return Some(Err(error)),
     };
+    if read {
+        return Some(
+            paths::agent_workspace_read_violation(reads, checkout, host, identities, &bound)
+                .await
+                .map(Value::Bool),
+        );
+    }
+    let [event, tool, variables, caller] = bound;
     let worktree = match assigned_task_worktree(reads, host, &caller).await {
         Ok(worktree) => worktree,
         Err(error) => return Some(Err(error)),

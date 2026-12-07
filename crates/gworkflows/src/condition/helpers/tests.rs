@@ -54,6 +54,13 @@ impl SessionQueries for NoReads {
     fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
         refused()
     }
+    fn predecessor_folder_readable<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: &'a str,
+    ) -> QueryFuture<'a, bool> {
+        refused()
+    }
 }
 
 impl AgentDefinitions for NoReads {

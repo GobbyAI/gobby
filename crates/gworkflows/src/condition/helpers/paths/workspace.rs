@@ -81,31 +81,40 @@ fn folded(component: &Component<'_>) -> String {
     casefold(&component.as_os_str().to_string_lossy())
 }
 
+/// `workspace_contains`: containment, or `None` for a case-only alias that the delivery
+/// cannot verify. A node delivery has no hub inode to compare (coordinator 3c76c247).
+pub(super) fn workspace_contains<B: NodeCheckoutBackend>(
+    reads: &CheckoutReads<'_, B>,
+    identities: &mut dyn FileIdentities,
+    path: &Path,
+    directory: &Path,
+) -> Option<bool> {
+    let path_parts = parts(path);
+    let directory_parts = parts(directory);
+    let prefix = &path_parts[..directory_parts.len().min(path_parts.len())];
+    if prefix == directory_parts.as_slice() {
+        return Some(true);
+    }
+    if prefix.len() != directory_parts.len()
+        || prefix
+            .iter()
+            .map(folded)
+            .ne(directory_parts.iter().map(folded))
+    {
+        return Some(false);
+    }
+    if reads.node_origin() {
+        return None;
+    }
+    let prefix: PathBuf = prefix.iter().collect();
+    let prefix = identities.identity(&prefix)?;
+    let directory = identities.identity(directory)?;
+    Some(prefix == directory)
+}
+
 impl<B: NodeCheckoutBackend> Scope<'_, '_, '_, B> {
-    /// `workspace_contains`: containment, or `None` for a case-only alias that the delivery
-    /// cannot verify. A node delivery has no hub inode to compare (coordinator 3c76c247).
     fn contains(&mut self, path: &Path, directory: &Path) -> Option<bool> {
-        let path_parts = parts(path);
-        let directory_parts = parts(directory);
-        let prefix = &path_parts[..directory_parts.len().min(path_parts.len())];
-        if prefix == directory_parts.as_slice() {
-            return Some(true);
-        }
-        if prefix.len() != directory_parts.len()
-            || prefix
-                .iter()
-                .map(folded)
-                .ne(directory_parts.iter().map(folded))
-        {
-            return Some(false);
-        }
-        if self.reads.node_origin() {
-            return None;
-        }
-        let prefix: PathBuf = prefix.iter().collect();
-        let prefix = self.identities.identity(&prefix)?;
-        let directory = self.identities.identity(directory)?;
-        Some(prefix == directory)
+        workspace_contains(self.reads, self.identities, path, directory)
     }
 
     /// `checkout_root(path)`, where an unavailable read answers `None` for the caller to

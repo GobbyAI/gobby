@@ -2,8 +2,10 @@
 //! case's scripted seam as `(kind, arguments)`; every answer comes from the production helpers.
 
 use std::future::ready;
+use std::path::PathBuf;
 
 use gobby_workflows::condition::HelperError;
+use gobby_workflows::condition::helpers::paths::{self, PathHost};
 use gobby_workflows::condition::helpers::seats;
 use gobby_workflows::condition::helpers::sessions::{NamedDefinition, Reads};
 use gobby_workflows::condition::helpers::spawn::{self, SpawnError};
@@ -12,9 +14,14 @@ use gobby_workflows::condition::rule_queries::{
     SessionRecord,
 };
 use gobby_workflows::condition::value::Value as Native;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 
 use super::{Failure, Outcome, Seam};
+
+#[path = "checkout_native.rs"]
+mod checkout;
+use checkout::{LexicalNode, NODE_CWD};
 
 /// The production answer for one case.
 pub fn run(helper: &str, input: Value, seam: Seam<'_>) -> Outcome {
@@ -83,6 +90,33 @@ async fn answer(helper: &str, input: &Value, reads: &mut Reads<'_, Scripted<'_>>
                 .await
                 .map(Value::Bool)
                 .map_err(helper_failure)
+        }
+        "agent_workspace_read_violation" => {
+            let host = PathHost {
+                workspaces_root: input["root"].as_str().map(PathBuf::from),
+                ..PathHost::default()
+            };
+            let mut identities = checkout::identities(input);
+            let local = LocalCheckout::default();
+            let mut node = LexicalNode { first: None };
+            let mut delivery =
+                CheckoutReads::new(checkout::machine(input), NODE_CWD, &local, &mut node);
+            let bound = [
+                arg("event_data"),
+                arg("tool_input"),
+                arg("variables"),
+                caller.clone(),
+            ];
+            paths::agent_workspace_read_violation(
+                reads,
+                &mut delivery,
+                &host,
+                &mut identities,
+                &bound,
+            )
+            .await
+            .map(Value::Bool)
+            .map_err(helper_failure)
         }
         // Bound with the path machinery of 5c.
         _ => Err(Failure::Unavailable),
@@ -246,9 +280,21 @@ impl SessionQueries for Scripted<'_> {
         session_id: &'a str,
     ) -> QueryFuture<'a, Option<String>> {
         self.ask(
-            "assigned_run_checkout",
+            "assigned_checkout",
             json!({"session_id": session_id}),
             |reply| reply.as_str().map(str::to_owned),
+        )
+    }
+
+    fn predecessor_folder_readable<'a>(
+        &'a mut self,
+        session_id: &'a str,
+        folder: &'a str,
+    ) -> QueryFuture<'a, bool> {
+        self.ask(
+            "predecessor_folder",
+            json!({"session_id": session_id, "folder": folder}),
+            |reply| reply.as_bool().expect("scripted predecessor permission"),
         )
     }
 }

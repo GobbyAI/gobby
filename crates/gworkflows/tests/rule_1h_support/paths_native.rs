@@ -1,29 +1,24 @@
 //! Binds the path helper cases to the production exports over a node whose facts are
 //! lexical, so synthetic paths never reach a disk. Each input key maps onto one fact.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_workflows::condition::helpers::read_path_patterns::{self, HostEnvironment};
 use gobby_workflows::condition::helpers::read_targets::ReadSeed;
-use gobby_workflows::condition::helpers::{self, paths::FileIdentities, paths::PathHost};
+use gobby_workflows::condition::helpers::{self, paths::PathHost};
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError};
 use gobby_workflows::normalize::ShellParseError;
-use gobby_workflows::seams::{
-    CheckoutFacts, CheckoutReadCode, CheckoutReads, LocalCheckout, NodeCheckoutBackend,
-    NodeReadError, NodeReply, NodeRequest, PathFact, PathKind,
-};
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// The delivery's directory on the synthetic node.
-const NODE_CWD: &str = "/synthetic";
-
-/// Answers the first file read in place of the lexical rule; `Err` is an unavailable node.
-pub type FirstRead<'f> = Box<dyn FnMut(&[String]) -> Result<Vec<String>, ()> + 'f>;
+#[path = "checkout_native.rs"]
+mod checkout;
+pub use checkout::FirstRead;
+use checkout::{LexicalNode, NODE_CWD};
 
 /// The production answer for a bound path helper, or `None` for one no green has bound yet.
 /// `first`, when given, answers the delivery's first file read.
@@ -114,11 +109,8 @@ fn patterns(helper: &str, input: &Value) -> Option<Result<Value, HelperError>> {
         "tool_read_targets" => {
             let local = LocalCheckout::default();
             let mut node = LexicalNode { first: None };
-            let machine = match input["origin"].as_str() {
-                Some("hub") => EpochScope::Local,
-                _ => EpochScope::Remote(Uuid::from_u128(0x5b)),
-            };
-            let mut reads = CheckoutReads::new(machine, NODE_CWD, &local, &mut node);
+            let mut reads =
+                CheckoutReads::new(checkout::machine(input), NODE_CWD, &local, &mut node);
             let native =
                 |key: &str| Native::from_json(&input[key]).expect("fixture JSON is shallow");
             let targets = helpers::read_targets::tool_read_targets_seeded(
@@ -171,25 +163,10 @@ fn workspace(input: &Value) -> Result<Value, HelperError> {
         workspaces_root: input["root"].as_str().map(PathBuf::from),
         ..PathHost::default()
     };
-    let mut identities = Identities(
-        input["identities"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                let number = |key: &str| row[key].as_u64().expect("synthetic identity number");
-                let path = row["path"].as_str().expect("synthetic identity path");
-                (PathBuf::from(path), (number("device"), number("inode")))
-            })
-            .collect(),
-    );
+    let mut identities = checkout::identities(input);
     let local = LocalCheckout::default();
     let mut node = LexicalNode { first: None };
-    let machine = match input["origin"].as_str() {
-        Some("hub") => EpochScope::Local,
-        _ => EpochScope::Remote(Uuid::from_u128(0x5b)),
-    };
-    let mut reads = CheckoutReads::new(machine, NODE_CWD, &local, &mut node);
+    let mut reads = CheckoutReads::new(checkout::machine(input), NODE_CWD, &local, &mut node);
     let native = |key: &str| Native::from_json(&input[key]).expect("fixture JSON is shallow");
     helpers::paths::agent_workspace_write_violation(
         &mut reads,
@@ -201,14 +178,6 @@ fn workspace(input: &Value) -> Result<Value, HelperError> {
         input["task_worktree"].as_str().map(Path::new),
     )
     .map(Value::Bool)
-}
-
-struct Identities(HashMap<PathBuf, (u64, u64)>);
-
-impl FileIdentities for Identities {
-    fn identity(&mut self, path: &Path) -> Option<(u64, u64)> {
-        self.0.get(path).copied()
-    }
 }
 
 fn call(
@@ -231,65 +200,4 @@ fn call(
     helpers::call_path_helper(&mut reads, host, &mut NativeCompiler, helper, &args)
         .expect("a bound path helper")
         .map(|value| value.to_json())
-}
-
-struct LexicalNode<'f> {
-    first: Option<FirstRead<'f>>,
-}
-
-impl NodeCheckoutBackend for LexicalNode<'_> {
-    fn read(&mut self, _machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
-        let NodeRequest::Files { cwd, paths, .. } = request else {
-            return Err(NodeReadError::Command(CheckoutReadCode::InvalidPayload));
-        };
-        let mut resolved: Vec<String> = match self.first.take() {
-            Some(mut first) => first(&paths).map_err(|()| NodeReadError::TransportClosed)?,
-            None => Vec::new(),
-        };
-        for path in paths.iter().skip(resolved.len()) {
-            resolved.push(lexical(&cwd, path));
-        }
-        let files = paths
-            .iter()
-            .zip(resolved)
-            .map(|(path, resolved)| PathFact {
-                path: path.clone(),
-                resolved,
-                kind: PathKind::File,
-                checkout_root: None,
-                git_common_dir: None,
-                project_root: Some(cwd.clone()),
-                project_id: None,
-                data: None,
-                truncated: false,
-            })
-            .collect();
-        Ok(NodeReply::Files(CheckoutFacts {
-            root: cwd,
-            project_id: "synthetic".into(),
-            home: "/synthetic/home".into(),
-            temp_dir: "/synthetic/temp".into(),
-            files,
-        }))
-    }
-}
-
-/// `os.path.normpath(os.path.join(cwd, path))` over synthetic strings.
-fn lexical(cwd: &str, path: &str) -> String {
-    let joined = if path.starts_with('/') {
-        path.to_owned()
-    } else {
-        format!("{cwd}/{path}")
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for part in joined.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    format!("/{}", parts.join("/"))
 }

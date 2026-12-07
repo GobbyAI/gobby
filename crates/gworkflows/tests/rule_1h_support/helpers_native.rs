@@ -273,6 +273,14 @@ impl SessionQueries for Scripted<'_> {
     ) -> QueryFuture<'a, Option<String>> {
         unscripted()
     }
+
+    fn predecessor_folder_readable<'a>(
+        &'a mut self,
+        _session: &'a str,
+        _folder: &'a str,
+    ) -> QueryFuture<'a, bool> {
+        unscripted()
+    }
 }
 
 /// A read these cases never script: it fails as a seam fault.

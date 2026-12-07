@@ -427,6 +427,74 @@ fn workspace_reads_include_own_epic_and_project_readme_only() {
 }
 
 #[test]
+fn workspace_predecessor_reads_follow_the_stored_permission() {
+    // condition_helpers_sessions.py:435-466; agent_workspaces.py:103.
+    let root = "/synthetic/workspaces";
+    let own = "/synthetic/workspaces/synthetic-project/quartz/session-2";
+    let epic = "/synthetic/workspaces/synthetic-project/quartz/epic-one";
+    let predecessor = "/synthetic/workspaces/synthetic-project/quartz/session-1";
+    for readable in [true, false] {
+        check(
+            "agent_workspace_read_violation",
+            json!({
+                "caller": CALLER, "root": root, "event_data": {"tool_name": "Read"},
+                "tool_input": {"file_path": format!("{predecessor}/note.md")},
+                "variables": {"_agent_workspace_dir": own, "_agent_workspace_epic_dir": epic},
+            }),
+            [
+                read(
+                    "assigned_checkout",
+                    json!({"session_id": CALLER}),
+                    Value::Null,
+                ),
+                read(
+                    "predecessor_folder",
+                    json!({"session_id": CALLER, "folder": predecessor}),
+                    json!(readable),
+                ),
+            ],
+            Ok(json!(!readable)),
+        );
+    }
+}
+
+#[test]
+fn workspace_predecessor_lookup_uses_verified_canonical_folder() {
+    // condition_helpers_sessions.py:454-466. The hub's trusted synthetic
+    // device/inode facts identify the two spellings of the predecessor folder.
+    let root = "/synthetic/workspaces";
+    let own = "/synthetic/workspaces/synthetic-project/quartz/session-2";
+    let epic = "/synthetic/workspaces/synthetic-project/quartz/epic-one";
+    let canonical = "/synthetic/workspaces/synthetic-project/quartz/session-1";
+    let alias = "/synthetic/workspaces/synthetic-project/quartz/Session-1";
+    check(
+        "agent_workspace_read_violation",
+        json!({
+            "caller": CALLER, "root": root, "origin": "hub", "event_data": {"tool_name": "Read"},
+            "tool_input": {"file_path": format!("{alias}/note.md")},
+            "variables": {"_agent_workspace_dir": own, "_agent_workspace_epic_dir": epic},
+            "identities": [
+                {"path": canonical, "device": 7, "inode": 19},
+                {"path": alias, "device": 7, "inode": 19},
+            ],
+        }),
+        [
+            read(
+                "assigned_checkout",
+                json!({"session_id": CALLER}),
+                Value::Null,
+            ),
+            read(
+                "predecessor_folder",
+                json!({"session_id": CALLER, "folder": canonical}),
+                json!(false),
+            ),
+        ],
+        Ok(json!(true)),
+    );
+}
+
+#[test]
 fn seat_readiness_requires_a_persisted_send_from_the_caller() {
     // engine/idle_declaration.py:118-132; engine/seat_messages.py:19-46.
     for (from, to, content, ready) in [

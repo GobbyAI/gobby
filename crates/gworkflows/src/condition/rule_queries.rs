@@ -109,6 +109,15 @@ pub trait SessionQueries {
         &'a mut self,
         session_id: &'a str,
     ) -> QueryFuture<'a, Option<String>>;
+
+    /// `predecessor_folder_readable(sessions, session_id, folder)`: whether the persistent
+    /// caller may read an earlier session folder of its own definition that no live session
+    /// of the project holds (`agent_workspaces.py:103-122`).
+    fn predecessor_folder_readable<'a>(
+        &'a mut self,
+        session_id: &'a str,
+        folder: &'a str,
+    ) -> QueryFuture<'a, bool>;
 }
 
 /// Agent definition reads scoped like [`SessionQueries`].

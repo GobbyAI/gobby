@@ -53,6 +53,10 @@ mod tests;
 mod workspace;
 pub use workspace::{FileIdentities, LocalIdentities, agent_workspace_write_violation};
 
+#[path = "paths/workspace_reads.rs"]
+mod workspace_reads;
+pub use workspace_reads::agent_workspace_read_violation;
+
 /// The variables binding a seat's own workspace folder, its epic folder and its SRT run's
 /// Unix-socket root (`agent_workspaces.py`, `reserved_variables.py`).
 const WORKSPACE_DIR: &str = "_agent_workspace_dir";
