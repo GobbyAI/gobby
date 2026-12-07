@@ -305,8 +305,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
 - Dormancy. A family ships with `default_backend` returning `Proxy`, and no runtime
   switch turns it on. Its checkpoint's activation commit changes the compiled
   default to `Native`; the change reaches a daemon only through `gobby cutover`, and
-  rollback restores an earlier binary generation (`docs/guides/configuration.md`,
-  Family activation and rollback). `front_door.routes` is a harness and
+  a misbehaving family takes a fix forward, while restoring an earlier binary
+  generation runs only on the operator's word (`docs/guides/configuration.md`,
+  Family activation and rollback, whose First activation subsection is the
+  procedure each family repeats). `front_door.routes` is a harness and
   isolated-test override, not an operator switch.
 - Freeze. The seam's production files are frozen: the `### Frozen files` list in
   the `seam-contract` kept block of `docs/port/record.md` (section Frozen seam

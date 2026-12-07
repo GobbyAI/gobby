@@ -110,6 +110,38 @@ fn configuration_guide_states_compiled_defaults() {
     );
 }
 
+/// The first activation's procedure, which every later family repeats: its dormant carrier,
+/// how a harness selects each backend, the two cuts, the compare smoke, the backend-kill
+/// evidence and the way back to Proxy.
+#[test]
+fn configuration_guide_states_the_first_family_procedure() {
+    let text = section(
+        CONFIGURATION_GUIDE,
+        "##### First activation: the runtime family",
+        "#",
+    );
+    assert_eq!(
+        missing(
+            &text,
+            &[
+                "crates/gruntime/src/lib.rs",
+                "default_backend",
+                "front_door.routes.runtime",
+                "CP-TEMPLATE-CUT",
+                "CP-TEMPLATE-CLOSE-CUT",
+                "gdaemon compare-report",
+                "tests/e2e/test_runtime_family.py",
+                "a1_native_replay.rs",
+                "dormant_leg_replays_unchanged",
+                "backend killed",
+                "fix forward",
+                "back to Proxy",
+            ]
+        ),
+        Vec::<&str>::new()
+    );
+}
+
 /// A family as the template describes it: one claim row, native by default.
 struct TemplateFamily;
 

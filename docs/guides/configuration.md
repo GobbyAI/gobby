@@ -291,6 +291,38 @@ surfaces the front door claims itself are always `native`, whatever the map says
   `gdaemon compare-report --since <unix seconds>`, which exits 1 on any difference,
   native error or mismatch, and on an empty window.
 
+##### First activation: the runtime family
+
+The runtime family (`/api/runtime` and `/api/config`, A1) is the first family to
+activate, and every later family repeats these steps with its own names.
+
+- Dormant carrier. `RuntimeFamily` in `crates/gruntime/src/lib.rs` overrides no
+  `default_backend`, so it takes the trait default, `proxy`, and a daemon with no
+  `front_door.routes.runtime` entry proxies every runtime route to Python.
+- Harness mode selection. Tests pick the backend in a temporary home only, by
+  writing `front_door.routes.runtime` as `proxy`, `compare` or `native` into that
+  home's `bootstrap.yaml` and restarting the isolated gdaemon with the same
+  binaries. `crates/gdaemon/tests/a1_native_replay.rs` replays every A1 corpus case
+  natively with the backend down, and its `dormant_leg_replays_unchanged` replays
+  every case on the compiled default.
+- Compare smoke. `tests/e2e/test_runtime_family.py` runs the family in `compare` on
+  an isolated daemon, exercises its routes, and passes only when
+  `gdaemon compare-report` exits 0 over that window.
+- Backend-kill evidence. The same module routes the family `native`, kills the
+  Python backend, and checks that the runtime routes still answer while a route no
+  family claims returns the typed backend-down 503. With the backend killed, a
+  managed challenge, a first handshake and a rotating second handshake still serve.
+- Cuts. CP-TEMPLATE-CUT's activation commit changes `default_backend` to `compare`,
+  and its live Compare day is read with `gdaemon compare-report`.
+  CP-TEMPLATE-CLOSE-CUT's reads activation commit changes it to `native`. Each
+  change reaches the live daemon only through `gobby cutover`.
+- The way back to Proxy. Before a cut, clearing a test home's entry returns the
+  family to its compiled default, Proxy, which is the dormancy proof the E2E
+  asserts. After a cut, a misbehaving family takes a fix forward: a new commit,
+  which may set the compiled default back to Proxy, ships through the next
+  `gobby cutover`. Restoring a retained generation is an unrehearsed recovery that
+  runs only on the operator's word.
+
 ## Nodes
 
 Enroll a machine with `gobby auth login` using the
