@@ -548,8 +548,30 @@ async fn lmstudio_setup_uses_provider_api() {
     installed.assert_drained();
     assert!(installed.paths()[1].ends_with("/api/v1/models/load"));
 
+    let unsupported = FixtureHost::new([response(StatusCode::NOT_FOUND, json!({}))]);
+    assert_eq!(
+        stage(
+            journal("lmstudio", 3),
+            &captured,
+            &unsupported,
+            &harness.control
+        )
+        .await,
+        Err(StageError::UnsupportedApi)
+    );
+    unsupported.assert_drained();
+    harness.finish();
+}
+
+#[tokio::test]
+async fn lmstudio_download_polls_until_completed() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let captured = binding();
     let download = FixtureHost::new([
         ok(json!({"models":[{"type":"embedding","key":format!("{MODEL}-other"),"loaded_instances":[{"id":format!("{MODEL}-other")}]}]})),
+        ok(json!({"job_id":"fixture-job","status":"downloading"})),
         ok(json!({"job_id":"fixture-job","status":"downloading"})),
         ok(json!({"job_id":"fixture-job","status":"completed"})),
         ok(json!({"type":"embedding","instance_id":MODEL})),
@@ -567,20 +589,8 @@ async fn lmstudio_setup_uses_provider_api() {
     let paths = download.paths();
     assert!(paths[1].ends_with("/api/v1/models/download"));
     assert!(paths[2].ends_with("/api/v1/models/download/status/fixture-job"));
-    assert!(paths[3].ends_with("/api/v1/models/load"));
-
-    let unsupported = FixtureHost::new([response(StatusCode::NOT_FOUND, json!({}))]);
-    assert_eq!(
-        stage(
-            journal("lmstudio", 3),
-            &captured,
-            &unsupported,
-            &harness.control
-        )
-        .await,
-        Err(StageError::UnsupportedApi)
-    );
-    unsupported.assert_drained();
+    assert!(paths[3].ends_with("/api/v1/models/download/status/fixture-job"));
+    assert!(paths[4].ends_with("/api/v1/models/load"));
     harness.finish();
 }
 
@@ -725,6 +735,28 @@ async fn stage_validation_matches_python() {
         "resolve and stage use the same captured credential"
     );
     harness.assert_redacted_failure(error).await;
+}
+
+#[tokio::test]
+async fn openai_without_api_base_refuses_probe_without_contacting_host() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let captured = binding();
+    for provider in ["openai", "openai-compatible"] {
+        let mut target = journal(provider, 3);
+        target.target_api_base = None;
+        target.target_model = CATALOG.into();
+        let host = FixtureHost::new([]);
+        assert_eq!(
+            stage(target, &captured, &host, &harness.control).await,
+            Err(StageError::DimensionMismatch),
+            "provider {provider} cannot probe a catalog model without a target API base"
+        );
+        assert!(host.paths().is_empty());
+        host.assert_drained();
+    }
+    harness.finish();
 }
 
 struct BlockingHost {
