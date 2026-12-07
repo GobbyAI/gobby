@@ -277,19 +277,26 @@ async fn setup_lmstudio(
     checkpoint(control)?;
     let models = lmstudio_models(listed?)?;
     let target = journal.target_model.as_str();
-    let entry = models
-        .iter()
-        .find(|model| model.get("key").and_then(Value::as_str) == Some(target));
-    let loaded = entry.is_some_and(|model| {
+    // The target is a model key or, from automatic selection, a loaded instance id
+    // (`_lmstudio_loaded_embedding_model`, embedding_switch_service.py:365-392).
+    fn instances(model: &Value) -> &[Value] {
         model
             .get("loaded_instances")
             .and_then(Value::as_array)
-            .is_some_and(|instances| !instances.is_empty())
+            .map_or(&[], Vec::as_slice)
+    }
+    let by_key = models
+        .iter()
+        .find(|model| model.get("key").and_then(Value::as_str) == Some(target));
+    let by_instance = models.iter().any(|model| {
+        instances(model)
+            .iter()
+            .any(|instance| instance.get("id").and_then(Value::as_str) == Some(target))
     });
-    if loaded {
+    if by_instance || by_key.is_some_and(|model| !instances(model).is_empty()) {
         return Ok(());
     }
-    if entry.is_none() {
+    if by_key.is_none() {
         download_lmstudio(&journal.catalog_key, &origin, host, control).await?;
     }
     let response = send(
@@ -335,9 +342,18 @@ async fn download_lmstudio(
         Some("failed") => return Err(StageError::ProviderSetup.into()),
         _ => {}
     }
+    // The job id becomes one path segment of the status URL.
     let job = started
         .get("job_id")
         .and_then(Value::as_str)
+        .filter(|job| {
+            !job.is_empty()
+                && *job != "."
+                && *job != ".."
+                && job
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
         .ok_or(StageError::InvalidResponse)?;
     let mut first = true;
     loop {

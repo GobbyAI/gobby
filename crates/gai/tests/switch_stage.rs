@@ -595,6 +595,55 @@ async fn lmstudio_download_polls_until_completed() {
 }
 
 #[tokio::test]
+async fn lmstudio_loaded_instance_id_needs_no_setup() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let captured = binding();
+    let loaded = FixtureHost::new(
+        [ok(
+            json!({"models":[{"type":"embedding","key":"fixture-embedding-key","loaded_instances":[{"id":MODEL}]}]}),
+        )]
+        .into_iter()
+        .chain(valid_probe()),
+    );
+    assert_building(stage(journal("lmstudio", 3), &captured, &loaded, &harness.control).await);
+    loaded.assert_drained();
+    let paths = loaded.paths();
+    assert!(paths[0].ends_with("/api/v1/models"));
+    assert!(
+        paths
+            .iter()
+            .skip(1)
+            .all(|path| path.ends_with("/v1/embeddings")),
+        "a loaded instance is neither downloaded nor loaded again"
+    );
+    harness.finish();
+}
+
+#[tokio::test]
+async fn lmstudio_download_job_id_must_be_one_path_segment() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let captured = binding();
+    for job in ["a/../b", "..", "", "a?b"] {
+        let host = FixtureHost::new([
+            ok(json!({"models":[]})),
+            ok(json!({"job_id":job,"status":"downloading"})),
+        ]);
+        assert_eq!(
+            stage(journal("lmstudio", 3), &captured, &host, &harness.control).await,
+            Err(StageError::InvalidResponse),
+            "job id {job:?} is refused before any status call"
+        );
+        host.assert_drained();
+        assert_eq!(host.paths().len(), 2);
+    }
+    harness.finish();
+}
+
+#[tokio::test]
 async fn ollama_and_passthrough_setup() {
     let Some(harness) = Harness::new().await else {
         return;
