@@ -884,6 +884,81 @@ def test_a_plain_shutdown_is_probed_once_and_refused_when_the_daemon_is_gone(
     assert len(probes) == 1
 
 
+def _restart_template() -> dict[str, Any]:
+    """``admin_restart_ok`` as the recorder reads it: a template with no recorded marker yet."""
+    template: dict[str, Any] = json.loads(
+        (recorder_v3.TEMPLATE_DIR / "admin_restart_ok.json").read_text()
+    )
+    return template
+
+
+def _restarting_daemon(
+    answer: int, probe_statuses: list[int]
+) -> tuple[Callable[[httpx.Request, Path], httpx.Response], list[str]]:
+    """A daemon answering the restart with ``answer``, then each probe in turn; the last repeats.
+
+    A 2xx answer writes the restart marker before it is sent, as the route does.
+    """
+    probes: list[str] = []
+
+    def handler(request: httpx.Request, home: Path) -> httpx.Response:
+        if request.url.path != AUTH_STATUS_ROUTE[1]:
+            if 200 <= answer < 300:
+                _write_marker(home, "http_restart", "restart")
+            return httpx.Response(answer, json={"status": "restarting"})
+        probes.append(request.url.path)
+        return httpx.Response(probe_statuses[min(len(probes), len(probe_statuses)) - 1], json={})
+
+    return handler, probes
+
+
+def _fake_probe_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    slept: list[float] = []
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
+    monkeypatch.setattr(recorder_v3_support, "time", clock)
+    return slept
+
+
+@pytest.mark.parametrize("mode", ["record", "replay"])
+def test_an_accepted_restart_probe_waits_for_the_next_worker_in_record_and_replay_alike(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """A probe between the two workers answers 503; the wait ends at the first healthy answer.
+
+    The template holds no recorded marker, so record mode decides from the live 2xx answer on
+    the restart route. The recorded effects equal those of a daemon that was healthy at once.
+    """
+    _fake_probe_clock(monkeypatch)
+    case = _restart_template() if mode == "record" else _v3_case("admin_restart_ok")
+    healed, probes = _restarting_daemon(200, [503, 503, 200])
+    effects = _run_admin_case(tmp_path / "healed", monkeypatch, case, healed)
+    assert len(probes) == 3, "the probe did not wait for the next worker"
+    at_once, _ = _restarting_daemon(200, [200])
+    assert effects == _run_admin_case(tmp_path / "at-once", monkeypatch, case, at_once), (
+        "the wait changed what the case recorded"
+    )
+
+
+def test_a_recorded_restart_probe_still_fails_at_the_bound_when_no_worker_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slept = _fake_probe_clock(monkeypatch)
+    never, _ = _restarting_daemon(200, [503])
+    with pytest.raises(pilot_policy.LivenessError, match="answered 503"):
+        _run_admin_case(tmp_path, monkeypatch, _restart_template(), never)
+    assert sum(slept) >= recorder_admin.PROTECTED_RUN_WAIT_SECONDS
+
+
+def test_a_refused_restart_while_recording_keeps_the_single_strict_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_probe_clock(monkeypatch)
+    refused, probes = _restarting_daemon(409, [503, 200])
+    with pytest.raises(pilot_policy.LivenessError, match="answered 503"):
+        _run_admin_case(tmp_path, monkeypatch, _restart_template(), refused)
+    assert len(probes) == 1
+
+
 @pytest.mark.parametrize(
     ("seed_lands_at", "own_lands_at"),
     [

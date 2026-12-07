@@ -857,7 +857,7 @@ def _run_case(
         # Outside the case's window and snapshots, so the probe is never part of its answer.
         if kind == "http":
             request = case["request"]
-            wait = activation_probe_wait(case)
+            wait = activation_probe_wait(case, response=collected.response)
             if wait is not None:
                 check_after_activation(request["method"], request["path"], client, daemon, wait)
         # The wait is last: a plain shutdown's probe must not be delayed past the worker's grace.

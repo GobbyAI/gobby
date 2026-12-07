@@ -58,6 +58,7 @@ SIGN_IN_LINK_PATH = "/api/auth/sign-in-link"
 NONCE_PATH = "/api/runtime/signed-request/nonce"
 PROTECTED_RUNS_PATH = "/api/admin/cron/protected-runs"
 SHUTDOWN_PATH = "/api/admin/shutdown"
+RESTART_PATH = "/api/admin/restart"
 # A well-formed break-glass value that is not the run's: 43 URL-safe characters, as the file holds.
 WRONG_BREAK_GLASS = "corpus-wrong-break-glass-value-000000000000"
 # The marker Python's route writes with the active one; it is never consumed, so it is still on
@@ -623,10 +624,10 @@ def final_marker_reads(
         )
 
 
-def activation_probe_wait(case: Mapping[str, Any]) -> float | None:
+def activation_probe_wait(case: Mapping[str, Any], *, response: Any = None) -> float | None:
     """How long the liveness probe after ``case`` may wait for the daemon, or None for no probe.
 
-    Only the case file decides, never the live answer:
+    In replay the case file decides, never the live answer:
 
     - A recorded restart marker on the shutdown route is a supervisor restart. gdaemon exits by
       request and with no grace, so no probe can be ordered before its exit.
@@ -634,13 +635,23 @@ def activation_probe_wait(case: Mapping[str, Any]) -> float | None:
       the probe waits for an answer.
     - Every other case is probed once. A plain shutdown's worker keeps its listener open for a
       fixed 5 s grace (``runner_lifecycle_shutdown.py``).
+
+    A template being recorded holds no marker yet, so in record mode the live ``response``
+    decides: a 2xx answer on the restart route is a restart and its probe waits as in replay.
+    The shutdown route and every other answer keep the single probe.
     """
-    restarts = any(
-        marker.get("intent") == "restart"
-        for effect in case.get("side_effects", [])
-        if effect["channel"] == "shutdown_marker"
-        for marker in effect.get("recorded", [])
-    )
+    markers = [e for e in case.get("side_effects", []) if e["channel"] == "shutdown_marker"]
+    if any("recorded" not in effect for effect in markers):
+        status = response.get("status") if isinstance(response, Mapping) else None
+        restarts = (
+            isinstance(status, int)
+            and 200 <= status < 300
+            and case["request"]["path"] == RESTART_PATH
+        )
+    else:
+        restarts = any(
+            marker.get("intent") == "restart" for effect in markers for marker in effect["recorded"]
+        )
     if restarts and case["request"]["path"] == SHUTDOWN_PATH:
         return None
     primed = any(step.get("fixture") == "prime_restart" for step in case.get("seed") or ())
