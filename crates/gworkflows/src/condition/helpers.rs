@@ -6,6 +6,7 @@ pub mod assistant_response;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
+pub mod read_path_patterns;
 pub mod seats;
 pub mod sessions;
 pub mod spawn;

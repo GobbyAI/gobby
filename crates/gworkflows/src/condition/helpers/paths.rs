@@ -8,6 +8,7 @@ use gobby_core::admission::py_strip;
 use icu_casemap::CaseMapper;
 use regex::Regex;
 
+use super::read_path_patterns::HostEnvironment;
 use crate::condition::HelperError;
 use crate::condition::regex_specs::{MatchMode, PatternCompiler, RegexSpec};
 use crate::condition::value::{Dict, Value, truthy};
@@ -35,6 +36,8 @@ pub struct PathHost {
     /// `workspaces_root()`: `<gobby_home>/agents_workspaces`. A workspace helper refuses to
     /// answer without it rather than treat every path as outside the root.
     pub workspaces_root: Option<PathBuf>,
+    /// The hub process's environment, for `os.path.expandvars` and `os.path.expanduser`.
+    pub environment: HostEnvironment,
 }
 
 /// Python `str.casefold`: Unicode full case folding.

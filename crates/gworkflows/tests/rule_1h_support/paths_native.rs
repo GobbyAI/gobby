@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gobby_core::hook_ledger::EpochScope;
+use gobby_workflows::condition::helpers::read_path_patterns::{self, HostEnvironment};
 use gobby_workflows::condition::helpers::{self, paths::FileIdentities, paths::PathHost};
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::value::Value as Native;
@@ -31,6 +32,9 @@ pub fn run(
 ) -> Option<Result<Value, HelperError>> {
     if helper == "agent_workspace_write_violation" {
         return Some(workspace(input));
+    }
+    if let Some(answer) = patterns(helper, input) {
+        return Some(answer);
     }
     let event_tool = || vec![input["event_data"].clone(), input["tool_input"].clone()];
     let written =
@@ -72,6 +76,45 @@ pub fn run(
 
 /// `agent_workspace_write_violation` over a node delivery, or over the hub when `origin` is
 /// `"hub"`; `identities` lists each hub path's synthetic device and inode.
+/// The read-pattern helpers, called directly: none is a registered condition helper.
+fn patterns(helper: &str, input: &Value) -> Option<Result<Value, HelperError>> {
+    let text = |key: &str| input[key].as_str().expect("synthetic text input");
+    let strings = |key: &str| -> Vec<String> {
+        input[key]
+            .as_array()
+            .expect("synthetic part list")
+            .iter()
+            .map(|part| part.as_str().expect("synthetic part").to_owned())
+            .collect()
+    };
+    let answer = match helper {
+        "brace_read_words" => json!(read_path_patterns::brace_read_words(text("word"))),
+        "extglob_read_word" => json!(read_path_patterns::extglob_read_word(text("word"))),
+        "pattern_reaches_root" => json!(read_path_patterns::pattern_reaches_root(
+            &strings("parts"),
+            &strings("root_parts")
+        )),
+        "resolve_read_target" => {
+            let local = LocalCheckout::default();
+            let mut node = LexicalNode { first: None };
+            let machine = EpochScope::Remote(Uuid::from_u128(0x5b));
+            let mut reads = CheckoutReads::new(machine, NODE_CWD, &local, &mut node);
+            let target = read_path_patterns::resolve_read_target(
+                &mut reads,
+                &HostEnvironment::default(),
+                text("raw"),
+                Some(Path::new(text("base"))),
+            );
+            match target {
+                Ok(target) => json!(target.map(|(path, start)| json!([path, start]))),
+                Err(_) => return Some(Err(HelperError::Seam)),
+            }
+        }
+        _ => return None,
+    };
+    Some(Ok(answer))
+}
+
 fn workspace(input: &Value) -> Result<Value, HelperError> {
     let host = PathHost {
         workspaces_root: input["root"].as_str().map(PathBuf::from),

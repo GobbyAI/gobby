@@ -83,7 +83,7 @@ enum Token {
 }
 
 /// `fnmatch._translate` for one segment, matched without a regex engine.
-fn segment_match(text: &str, pattern: &str) -> bool {
+pub(crate) fn segment_match(text: &str, pattern: &str) -> bool {
     let tokens = tokens(pattern);
     let text: Vec<char> = text.chars().collect();
     let mut reachable = vec![false; text.len() + 1];
