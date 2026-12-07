@@ -240,6 +240,9 @@ mod nodes;
 #[path = "obs_family.rs"]
 mod obs_family;
 
+#[path = "obs_observations.rs"]
+mod obs_observations;
+
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
 

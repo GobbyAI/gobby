@@ -5,6 +5,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
 
 pub mod maintenance;
+pub mod observations;
 pub mod resources;
 
 pub struct ObsFamily;
