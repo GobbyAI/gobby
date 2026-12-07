@@ -8,7 +8,9 @@
 
 use std::fmt;
 
-use gobby_core::postgres_pool::{RowError, TransactionError};
+use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
+use gobby_core::session_variables::SessionVariableError;
+use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
@@ -148,8 +150,34 @@ impl From<TransactionError> for WriteError {
     }
 }
 
+impl From<SessionVariableError> for WriteError {
+    fn from(error: SessionVariableError) -> Self {
+        match error {
+            SessionVariableError::Transaction(error) => Self::Transaction(error),
+            // SELECT_SCOPED and the defaults read return jsonb text, so this is unreachable.
+            SessionVariableError::Decode(error) => Self::Invalid(error.to_string()),
+        }
+    }
+}
+
 /// Read one column; a decode failure is the pool's row-mapping error.
 pub(crate) fn column<'a, T: FromSql<'a>>(row: &'a Row, idx: usize) -> Result<T, WriteError> {
     row.try_get(idx)
+        .map_err(|error| WriteError::Transaction(RowError::from(error).into()))
+}
+
+/// The committed-state `Task.to_dict()` of `task_id` as the native task read serves it,
+/// read inside `tx`.
+pub(crate) async fn task_json(tx: &Transaction<'_>, task_id: &str) -> Result<Value, WriteError> {
+    let sql = format!(
+        "SELECT t.*, ({}) AS projected_state FROM tasks t WHERE t.id = $1::text::uuid",
+        crate::query::projected_state()
+    );
+    let row = tx
+        .query_opt(&sql, &[&task_id])
+        .await?
+        .ok_or_else(|| WriteError::NotFound(task_id.to_owned()))?;
+    crate::model::task_projections(&row)
+        .map(|(full, _)| full)
         .map_err(|error| WriteError::Transaction(RowError::from(error).into()))
 }
