@@ -44,6 +44,8 @@ pub mod loopback;
 pub mod machine;
 pub mod markdown;
 pub mod mcp;
+#[cfg(feature = "mcp-canonical")]
+pub mod mcp_canonical;
 pub mod mermaid;
 pub mod presence;
 pub mod progress;

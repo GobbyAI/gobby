@@ -7542,6 +7542,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### RULE-N2
 
 <!-- gport:kept found:RULE-N2 -->
+- **Found Work** `crates/gmcp/src/canonical.rs` moved unchanged to `crates/gcore/src/mcp_canonical.rs` behind the new gobby-core `mcp-canonical` feature (coordinator ruling `a5dfe7fd`), which carries `unicode_names2 =2.0.0` as its optional dependency. The `unicode_name_aliases.v16.json` contract the module embeds moves with it from `crates/gmcp/contracts/` to `crates/gcore/contracts/`, because gobby-core publishes to crates.io and cannot embed a sibling crate's file; `crates/gdaemon/tests/mcp_intercept.rs` reads it from the new path. gmcp enables the feature and re-exports the module as `gobby_mcp::canonical`, so its public surface and contract suite are unchanged; RULE-N2's call_tool wrapper normalization calls the same function, leaving one canonicalization authority. `Cargo.lock` gains no package: `unicode_names2` moves from gobby-mcp's dependency list to gobby-core's.
 <!-- gport:end found:RULE-N2 -->
 
 ### RULE-1H
