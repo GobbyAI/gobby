@@ -3,7 +3,9 @@
 //!
 //! An [`ExportRoot`] is a policy over [`FilesHome`]: the export walk opens every component from
 //! `/` down to the kind directory without following a symlink, and admits it under the export
-//! rules (`files_home::export_unix`). [`ExportName`] is the one file name an export writes.
+//! rules (`files_home::export_unix`); on Windows the native carrier walks it by handle with
+//! reparse points refused, and a workflow hold also applies the Windows stem policy
+//! ([`windows_stem_refused`]). [`ExportName`] is the one file name an export writes.
 //! [`python_gobby_home`] resolves the Gobby home exactly as `paths.py:103-108` does.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -73,14 +75,10 @@ pub enum ExportError {
 pub struct ExportName(String);
 
 impl ExportName {
-    /// Refuses a stem containing `/` or NUL, an empty stem, `.` and `..`; on Windows also a
-    /// stem [`windows_stem_refused`] names.
+    /// Refuses a stem containing `/` or NUL, an empty stem, `.` and `..`. A workflow hold on
+    /// Windows also refuses, before any I/O, a stem [`windows_stem_refused`] names.
     pub fn new(stem: &str) -> Result<Self, ExportError> {
         if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\0']) {
-            return Err(ExportError::InvalidName);
-        }
-        #[cfg(windows)]
-        if windows_stem_refused(stem) {
             return Err(ExportError::InvalidName);
         }
         Ok(Self(format!("{stem}.yaml")))
@@ -98,6 +96,9 @@ pub struct ExportRoot {
     home: FilesHome,
     /// Distinguishes this hold from every other, so an observation is used only by its own.
     id: u64,
+    /// A workflow kind directory, whose names the Windows workflow stem policy governs; a
+    /// coverage manifest hold keeps the portable name rules.
+    workflow: bool,
 }
 
 /// A regular file [`ExportRoot::observe`] found, bound to that root: its name, and the file
@@ -119,7 +120,7 @@ type Destination<'a> = (PathBuf, bool, Vec<&'a str>);
 impl ExportRoot {
     /// Holds the kind directory of `scope`, creating missing governed components.
     pub fn hold(scope: ExportScope<'_>, kind: ExportKind) -> Result<Self, ExportError> {
-        Self::walk(destination(scope, kind)?)
+        Self::walk(destination(scope, kind)?, true)
     }
 
     /// Holds `<checkout>/.gobby/plans/coverage/<project>/<root_task>`, whose two last
@@ -129,7 +130,7 @@ impl ExportRoot {
         project: &str,
         root_task: &str,
     ) -> Result<Self, ExportError> {
-        Self::walk(coverage_destination(checkout, project, root_task)?)
+        Self::walk(coverage_destination(checkout, project, root_task)?, false)
     }
 
     /// `hold` with `hook` firing during the export walk.
@@ -139,7 +140,7 @@ impl ExportRoot {
         kind: ExportKind,
         hook: crate::files_home::hook::Hook,
     ) -> Result<Self, ExportError> {
-        Self::walk_hooked(destination(scope, kind)?, hook)
+        Self::walk_hooked(destination(scope, kind)?, true, hook)
     }
 
     /// `hold_coverage_manifest` with `hook` firing during the export walk.
@@ -150,7 +151,11 @@ impl ExportRoot {
         root_task: &str,
         hook: crate::files_home::hook::Hook,
     ) -> Result<Self, ExportError> {
-        Self::walk_hooked(coverage_destination(checkout, project, root_task)?, hook)
+        Self::walk_hooked(
+            coverage_destination(checkout, project, root_task)?,
+            false,
+            hook,
+        )
     }
 
     /// Publishes exactly `bytes` as `name`: a 0600 same-directory temp file is written and
@@ -160,14 +165,14 @@ impl ExportRoot {
     /// before staging and before the rename. A failure before the rename removes only the temp.
     pub fn replace(&self, name: &ExportName, bytes: &[u8]) -> Result<Published, ExportError> {
         let limit = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let rel = RelPath::new(name.as_str())?;
+        let rel = self.rel(name)?;
         Ok(self.home.write_stream(&rel, bytes, limit, &Cancel::new())?)
     }
 
     /// The regular file named `name`, or `None` when nothing holds the name. A symlink,
     /// dangling or not, and any other non-regular entry are refused and left in place.
     pub fn observe(&self, name: &ExportName) -> Result<Option<ObservedExport>, ExportError> {
-        let rel = RelPath::new(name.as_str())?;
+        let rel = self.rel(name)?;
         Ok(self.home.observe(&rel)?.map(|file| ObservedExport {
             root: self.id,
             name: name.clone(),
@@ -182,29 +187,40 @@ impl ExportRoot {
         if observed.root != self.id {
             return Err(ExportError::ForeignObservation);
         }
-        let rel = RelPath::new(observed.name.as_str())?;
+        let rel = self.rel(&observed.name)?;
         Ok(self.home.unlink_if(&rel, observed.file.identity())?)
     }
 
-    fn walk(destination: Destination<'_>) -> Result<Self, ExportError> {
+    /// The descendant path of `name`. On Windows a workflow hold first refuses a stem
+    /// [`windows_stem_refused`] names, whatever platform created the name.
+    fn rel(&self, name: &ExportName) -> Result<RelPath, ExportError> {
+        let stem = name.0.strip_suffix(".yaml").unwrap_or(&name.0);
+        if cfg!(windows) && self.workflow && windows_stem_refused(stem) {
+            return Err(ExportError::InvalidName);
+        }
+        Ok(RelPath::new(name.as_str())?)
+    }
+
+    fn walk(destination: Destination<'_>, workflow: bool) -> Result<Self, ExportError> {
         let (anchor, create, suffix) = destination;
         let home = FilesHome::hold_export(&anchor, create, &suffix)?;
-        Ok(Self::held(home))
+        Ok(Self::held(home, workflow))
     }
 
     #[cfg(test)]
     fn walk_hooked(
         destination: Destination<'_>,
+        workflow: bool,
         hook: crate::files_home::hook::Hook,
     ) -> Result<Self, ExportError> {
         let (anchor, create, suffix) = destination;
         let home = FilesHome::hold_export_hooked(&anchor, create, &suffix, hook)?;
-        Ok(Self::held(home))
+        Ok(Self::held(home, workflow))
     }
 
-    fn held(home: FilesHome) -> Self {
+    fn held(home: FilesHome, workflow: bool) -> Self {
         let id = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-        Self { home, id }
+        Self { home, id, workflow }
     }
 }
 
@@ -274,12 +290,36 @@ pub fn python_gobby_home(configured: Option<&OsStr>) -> Result<PathBuf, ExportEr
     home::python_gobby_home(configured)
 }
 
-/// Whether Windows refuses `stem` as an export file name. Not yet implemented: accepts every
-/// stem.
-#[cfg(any(windows, test))]
+/// Whether Windows refuses `stem` as an export file name: a reserved character
+/// (`< > : " / \\ | ? *`, so no stream suffix), a code point below 32, or a reserved device
+/// name before the first dot, trailing spaces trimmed, compared ASCII case-insensitively.
 pub(crate) fn windows_stem_refused(stem: &str) -> bool {
-    let _ = stem;
-    false
+    if stem
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c < ' ')
+    {
+        return true;
+    }
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let numbered = |family: &str| {
+        base.strip_prefix(family).is_some_and(|rest| {
+            let mut rest = rest.chars();
+            matches!(
+                (rest.next(), rest.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        })
+    };
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT")
 }
 
 #[cfg(test)]

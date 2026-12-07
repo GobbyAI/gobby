@@ -193,6 +193,17 @@ fn files_are_written_read_and_unlinked_through_checked_handles(
         "no staged temp remains"
     );
 
+    let mut staged = None;
+    let refused =
+        home.write_stream_before_publish(&name, &b"held back"[..], 64, &Cancel::new(), |stage| {
+            staged = Some(stage);
+            Err(io::Error::other("refused before publication").into())
+        });
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(staged.is_some(), "the callback sees the synced stage");
+    assert_eq!(read(home, &name)?, b"second");
+    assert_eq!(fs::read_dir(root.join("d/e"))?.count(), 1);
+
     let locked = OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -211,9 +222,9 @@ fn files_are_written_read_and_unlinked_through_checked_handles(
     Ok(())
 }
 
-/// Independent enumeration cursors, directory identity, and tree capture: a mismatch at
-/// `AfterCapture` is restored, a first `TreeRemove` failure restores the tree, and a later one
-/// leaves it parked for the next hold.
+/// Independent enumeration cursors, directory identity, and tree capture: a mismatched tree
+/// root is `Changed` with nothing moved (its held handle pins it), a first `TreeRemove` failure
+/// restores the tree, and a later one leaves it parked for the next hold.
 fn trees_are_enumerated_and_removed_by_identity(root: &Path, home: &mut FilesHome) -> TestResult {
     for tree in ["doomed", "partial"] {
         fs::create_dir_all(root.join(tree).join("sub"))?;

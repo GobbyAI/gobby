@@ -285,6 +285,40 @@ fn python_gobby_home_keeps_a_configured_path_without_tilde() {
     assert_eq!(resolved, Ok(configured));
 }
 
+/// On Windows a workflow hold refuses a stem the Windows filter names before any I/O, however
+/// the name was built; a coverage hold keeps the portable rules and admits `COM0.coverage`.
+#[cfg(windows)]
+#[test]
+fn windows_stem_policy_governs_only_workflow_holds() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let checkout = temp.path();
+    let workflows = super::ExportRoot::hold(
+        super::ExportScope::Project(checkout),
+        super::ExportKind::Rule,
+    )?;
+    for stem in ["CON", "com1.backup", "a\\b", "x:y"] {
+        let name = ExportName::new(stem)?;
+        let replaced = workflows.replace(&name, b"refused");
+        assert!(
+            matches!(replaced, Err(ExportError::InvalidName)),
+            "{stem}: {replaced:?}"
+        );
+        let observed = workflows.observe(&name);
+        assert!(
+            matches!(observed, Err(ExportError::InvalidName)),
+            "{stem}: {observed:?}"
+        );
+    }
+    let rules = checkout.join(".gobby").join("workflows").join("rules");
+    assert_eq!(std::fs::read_dir(rules)?.count(), 0);
+
+    let coverage = super::ExportRoot::hold_coverage_manifest(checkout, "project-1", "task-1")?;
+    let name = ExportName::new("COM0.coverage")?;
+    coverage.replace(&name, b"kept")?;
+    assert!(coverage.observe(&name)?.is_some());
+    Ok(())
+}
+
 #[cfg(unix)]
 mod fixture {
     use std::fs;

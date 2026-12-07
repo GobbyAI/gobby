@@ -505,7 +505,7 @@ impl FilesHome {
         let temp = sys::temp_name(&leaf)?;
         let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
         let staged = (|| {
-            stream_into(&mut file, src, limit, cancel, &self.hooks)?;
+            super::stream_into(&mut file, src, limit, cancel, &self.hooks)?;
             self.sync_created_links()?;
             if let Some(before_publish) = before_publish {
                 let identity = sys::identity(&sys::fstat(file.as_fd())?);
@@ -801,41 +801,6 @@ impl FilesHome {
         }
         Ok(())
     }
-}
-
-/// Streams `src` into `file` in chunks, refusing past `limit` bytes or once `cancel` is set, then
-/// fsyncs it.
-fn stream_into(
-    file: &mut File,
-    mut src: impl Read,
-    limit: u64,
-    cancel: &Cancel,
-    hooks: &Hooks,
-) -> Result<(), FilesHomeError> {
-    let mut buffer = vec![0; CHUNK];
-    let mut total: u64 = 0;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(FilesHomeError::Cancelled);
-        }
-        let read = match src.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        total += read as u64;
-        if total > limit {
-            return Err(FilesHomeError::LimitExceeded);
-        }
-        file.write_all(&buffer[..read])?;
-    }
-    if cancel.is_cancelled() {
-        return Err(FilesHomeError::Cancelled);
-    }
-    fault!(hooks, FileSync)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 /// The regular file at `parent`'s leaf, or `None` when nothing holds the name. A symlink,

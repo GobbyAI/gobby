@@ -15,29 +15,39 @@
 //! processes running as the daemon's uid write under the root; of those, this module and
 //! Python's paths.py helpers are in model.
 //!
-//! Native Windows has no descriptor-relative I/O here: every operation returns
-//! [`FilesHomeError::Unsupported`], the WSL 2 refusal Python's `require_files_home` gives.
+//! Native Windows (`files_home::windows`) holds the root by handle: each component is opened
+//! relative to its parent with reparse processing disabled and kept open without delete
+//! sharing, identities are the full `FILE_ID_INFO` (volume serial and 128-bit file ID), and
+//! unlink deletes by disposition on a handle whose identity matched. Any other platform returns
+//! [`FilesHomeError::Unsupported`].
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An object's (dev, ino), the identity every anchor and conditional unlink compares.
+#[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
 }
 
+/// On Windows, the full `FILE_ID_INFO` identity: volume serial and 128-bit file ID.
+#[cfg(windows)]
+pub use windows_grammar::FileId as Identity;
+
 /// Continues enumeration of one admitted directory.
 pub struct DirectoryScan {
     #[cfg(unix)]
     state: unix::DirectoryScanState,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    state: windows::DirectoryScanState,
+    #[cfg(not(any(unix, windows)))]
     _private: (),
 }
 
@@ -73,7 +83,7 @@ impl RelPath {
     }
 
     /// The path's components, each a plain non-empty name.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn components(&self) -> std::str::Split<'_, char> {
         self.raw.split('/')
     }
@@ -242,19 +252,19 @@ pub enum FilesHomeError {
 }
 
 /// The per-instance test hook slot; nothing outside tests.
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 type Hooks = hook::Slot;
-#[cfg(all(not(test), unix))]
+#[cfg(all(not(test), any(unix, windows)))]
 type Hooks = NoHooks;
 
 /// Outside tests an instance carries no hook.
-#[cfg(all(not(test), unix))]
+#[cfg(all(not(test), any(unix, windows)))]
 #[derive(Default)]
 struct NoHooks;
 
 /// Runs the test hook at `$point` and yields the system-call fault it injects, if any, as an
 /// `io::Result<()>`. Outside tests it is `Ok(())`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 macro_rules! fault {
     ($hooks:expr, $point:ident) => {{
         #[cfg(test)]
@@ -274,7 +284,7 @@ macro_rules! fault {
 
 /// Runs the test hook at `$point`, a swap point with no system call to fail. Outside tests it
 /// does nothing.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 macro_rules! pause {
     ($hooks:expr, $point:ident) => {{
         #[cfg(test)]
@@ -290,6 +300,10 @@ pub(crate) mod export_unix;
 pub(crate) mod sys;
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
+#[cfg(any(windows, test))]
+mod windows_grammar;
 #[cfg(all(unix, feature = "route-family"))]
 pub(crate) use unix::check_ancestor;
 
@@ -297,15 +311,17 @@ pub(crate) use unix::check_ancestor;
 pub struct FilesHome {
     #[cfg(unix)]
     held: unix::Held,
+    #[cfg(windows)]
+    held: windows::Held,
     parked: Vec<RelName>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     hooks: Hooks,
 }
 
 impl std::fmt::Debug for FilesHome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut out = f.debug_struct("FilesHome");
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         out.field("held", &self.held);
         out.field("parked", &self.parked).finish_non_exhaustive()
     }
@@ -319,16 +335,23 @@ impl FilesHome {
         {
             Self::hold_with(path, Hooks::default())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Self::hold_with(path, Hooks::default())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(FilesHomeError::Unsupported)
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn hold_with(path: &Path, hooks: Hooks) -> Result<Self, FilesHomeError> {
+        #[cfg(unix)]
         let (held, parked) = unix::hold(path, &hooks)?;
+        #[cfg(windows)]
+        let (held, parked) = windows::hold(path, false, &[], false)?;
         Ok(Self {
             held,
             parked,
@@ -348,21 +371,28 @@ impl FilesHome {
         {
             Self::hold_export_with(anchor, create_anchor, suffix, Hooks::default())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Self::hold_export_with(anchor, create_anchor, suffix, Hooks::default())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (anchor, create_anchor, suffix);
             Err(FilesHomeError::Unsupported)
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn hold_export_with(
         anchor: &Path,
         create_anchor: bool,
         suffix: &[&str],
         hooks: Hooks,
     ) -> Result<Self, FilesHomeError> {
+        #[cfg(unix)]
         let (held, parked) = export_unix::hold_export(anchor, create_anchor, suffix, &hooks)?;
+        #[cfg(windows)]
+        let (held, parked) = windows::hold(anchor, create_anchor, suffix, true)?;
         Ok(Self {
             held,
             parked,
@@ -381,7 +411,11 @@ impl FilesHome {
         {
             self.open_read_unix(rel)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.open_read_windows(rel)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(FilesHomeError::Unsupported)
@@ -399,7 +433,11 @@ impl FilesHome {
         {
             unix::read_range(file, range, out)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            windows::read_range(file, range, out)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (file, range, out);
             Err(FilesHomeError::Unsupported)
@@ -418,7 +456,17 @@ impl FilesHome {
         {
             self.write_stream_unix(rel, src, limit, cancel)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.write_stream_impl(
+                rel,
+                src,
+                limit,
+                cancel,
+                None::<fn(Identity) -> Result<(), FilesHomeError>>,
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (rel, src, limit, cancel);
             Err(FilesHomeError::Unsupported)
@@ -442,7 +490,11 @@ impl FilesHome {
         {
             self.write_stream_impl(rel, src, limit, cancel, Some(before_publish))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.write_stream_impl(rel, src, limit, cancel, Some(before_publish))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (rel, src, limit, cancel, before_publish);
             Err(FilesHomeError::Unsupported)
@@ -455,7 +507,11 @@ impl FilesHome {
         {
             self.unlink_if_unix(rel, expected)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.unlink_if_windows(rel, expected)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (rel, expected);
             Err(FilesHomeError::Unsupported)
@@ -470,7 +526,11 @@ impl FilesHome {
         {
             self.observe_unix(rel)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.observe_windows(rel)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(FilesHomeError::Unsupported)
@@ -483,7 +543,11 @@ impl FilesHome {
         {
             self.ensure_dir_unix(rel)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.ensure_dir_windows(rel)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(FilesHomeError::Unsupported)
@@ -497,7 +561,12 @@ impl FilesHome {
             self.scan_directory_unix(rel)
                 .map(|state| DirectoryScan { state })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.scan_directory_windows(rel)
+                .map(|state| DirectoryScan { state })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(FilesHomeError::Unsupported)
@@ -515,7 +584,11 @@ impl FilesHome {
         {
             self.next_directory_page_unix(&mut scan.state, limit)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.next_directory_page_windows(&mut scan.state, limit)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (scan, limit);
             Err(FilesHomeError::Unsupported)
@@ -529,7 +602,12 @@ impl FilesHome {
         {
             self.scan_root_unix().map(|state| DirectoryScan { state })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.scan_root_windows()
+                .map(|state| DirectoryScan { state })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(FilesHomeError::Unsupported)
         }
@@ -542,7 +620,11 @@ impl FilesHome {
         {
             self.dir_identity_unix(rel)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.dir_identity_windows(rel)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = rel;
             Err(FilesHomeError::Unsupported)
@@ -564,7 +646,11 @@ impl FilesHome {
         {
             self.remove_tree_if_unix(rel, expected)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.remove_tree_if_windows(rel, expected)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (rel, expected);
             Err(FilesHomeError::Unsupported)
@@ -572,31 +658,40 @@ impl FilesHome {
     }
 }
 
-#[cfg(all(test, windows))]
-#[test]
-fn directory_scan_is_unsupported_on_native_windows() {
-    let home = FilesHome { parked: Vec::new() };
-    let rel = RelPath::new("cron/active").expect("valid descendant");
-    assert!(matches!(
-        home.scan_directory(&rel),
-        Err(FilesHomeError::Unsupported)
-    ));
-    let mut scan = DirectoryScan { _private: () };
-    assert!(matches!(
-        home.next_directory_page(&mut scan, NonZeroUsize::MIN),
-        Err(FilesHomeError::Unsupported)
-    ));
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn prepublication_callback_is_not_called_on_native_windows() {
-    let home = FilesHome { parked: Vec::new() };
-    let raw = RelPath::new("output.raw").expect("valid descendant");
-    let result = home.write_stream_before_publish(&raw, &b""[..], 0, &Cancel::new(), |_| {
-        panic!("unsupported platform must refuse without recording metadata");
-    });
-    assert!(matches!(result, Err(FilesHomeError::Unsupported)));
+/// Streams `src` into `file` in chunks, refusing past `limit` bytes or once `cancel` is set, then
+/// syncs it.
+#[cfg(any(unix, windows))]
+fn stream_into(
+    file: &mut File,
+    mut src: impl Read,
+    limit: u64,
+    cancel: &Cancel,
+    hooks: &Hooks,
+) -> Result<(), FilesHomeError> {
+    let mut buffer = vec![0; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(FilesHomeError::Cancelled);
+        }
+        let read = match src.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        total += read as u64;
+        if total > limit {
+            return Err(FilesHomeError::LimitExceeded);
+        }
+        file.write_all(&buffer[..read])?;
+    }
+    if cancel.is_cancelled() {
+        return Err(FilesHomeError::Cancelled);
+    }
+    fault!(hooks, FileSync)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Test-only fault and swap points, set per held instance.
@@ -688,11 +783,11 @@ pub mod hook {
             path: &std::path::Path,
             hook: Hook,
         ) -> Result<Self, super::FilesHomeError> {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 Self::hold_with(path, std::sync::Mutex::new(Some(hook)))
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = hook;
                 Self::hold(path)
@@ -707,7 +802,7 @@ pub mod hook {
             suffix: &[&str],
             hook: Hook,
         ) -> Result<Self, super::FilesHomeError> {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 Self::hold_export_with(
                     anchor,
@@ -716,7 +811,7 @@ pub mod hook {
                     std::sync::Mutex::new(Some(hook)),
                 )
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = hook;
                 Self::hold_export(anchor, create_anchor, suffix)
@@ -725,14 +820,14 @@ pub mod hook {
 
         /// Replaces this instance's hook.
         pub fn set_hook(&mut self, hook: Hook) {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 *self
                     .hooks
                     .get_mut()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = hook;
             }
