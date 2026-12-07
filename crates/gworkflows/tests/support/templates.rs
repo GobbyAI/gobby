@@ -53,27 +53,58 @@ pub trait Templates {
 }
 
 pub fn subject() -> impl Templates {
-    IdentityTemplates
+    ProductionTemplates(gobby_workflows::templates::Templates::new())
 }
 
-struct IdentityTemplates;
+struct ProductionTemplates(gobby_workflows::templates::Templates);
 
-impl Templates for IdentityTemplates {
+fn production_mode(mode: Mode) -> gobby_workflows::templates::TemplateMode {
+    match mode {
+        Mode::Rule => gobby_workflows::templates::TemplateMode::Rule,
+        Mode::Prompt => gobby_workflows::templates::TemplateMode::Prompt,
+    }
+}
+
+impl Templates for ProductionTemplates {
     fn render(
         &self,
-        _mode: Mode,
+        mode: Mode,
         source: &str,
-        _context: &Map<String, Value>,
+        context: &Map<String, Value>,
     ) -> Result<String, RenderError> {
-        Ok(source.to_owned())
+        use gobby_workflows::templates::RenderError as Production;
+        self.0
+            .render(production_mode(mode), source, context)
+            .map_err(|error| match error {
+                Production::Undefined(detail) => RenderError::Undefined(detail),
+                Production::Security(detail) => RenderError::Security(detail),
+                other => panic!("render error outside the tested classes: {other}"),
+            })
     }
 
-    fn compile(&self, _mode: Mode, _source: &str) -> Result<(), String> {
-        Err("template compilation is unsupported".into())
+    fn compile(&self, mode: Mode, source: &str) -> Result<(), String> {
+        self.0
+            .compile(production_mode(mode), source)
+            .map_err(|error| error.to_string())
     }
 
-    fn literal_patterns(&self, _source: &str) -> Result<Vec<LiteralPattern>, String> {
-        Ok(Vec::new())
+    fn literal_patterns(&self, source: &str) -> Result<Vec<LiteralPattern>, String> {
+        use gobby_workflows::templates::RegexFilter as Production;
+        gobby_workflows::templates::Templates::literal_patterns(source)
+            .map(|literals| {
+                literals
+                    .into_iter()
+                    .map(|literal| LiteralPattern {
+                        filter: match literal.filter {
+                            Production::Search => RegexFilter::Search,
+                            Production::Replace => RegexFilter::Replace,
+                        },
+                        pattern: literal.pattern,
+                        literal_span: literal.literal_span,
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
     }
 }
 
