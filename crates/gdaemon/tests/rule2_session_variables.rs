@@ -1,7 +1,6 @@
 //! Session-variable contracts for the direct MCP tools and the stdio relay.
 
 use anyhow::{Context, Result, bail, ensure};
-use axum::http::Method;
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -21,6 +20,8 @@ const FOREIGN_PROJECT: &str = "2a400000-0000-4000-8000-000000000125";
 const FOREIGN: &str = "2a400000-0000-4000-8000-000000000126";
 const RUN: &str = "2a400000-0000-4000-8000-000000000127";
 const STALE_RUN: &str = "2a400000-0000-4000-8000-000000000128";
+const TASK: &str = "2a400000-0000-4000-8000-000000000129";
+const WRITER: &str = "synthetic-successor-writer";
 
 // (run status, reciprocal session row, verified token run, verified token project)
 const SUCCESSOR_CASES: [(&str, bool, Option<&str>, &str, bool); 7] = [
@@ -137,6 +138,30 @@ async fn seed_run(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn allow_successor_writes(fixture: &Fixture) -> Result<()> {
+    let client = fixture.pool.get().await?;
+    let body = json!({
+        "name": WRITER,
+        "capabilities": ["write_session_variables"],
+        "prompts": {"agent": "Synthetic variable writer."},
+        "workflows": {"rule_selectors": {"include": []}}
+    });
+    client.execute(
+        "INSERT INTO agent_definitions (id, name, project_id, enabled, source, tags, definition_json)
+         VALUES (gen_random_uuid(), $1, $2::text::uuid, true, 'installed', '[]'::jsonb, $3)",
+        &[&WRITER, &PROJECT, &body],
+    ).await?;
+    let role = json!({"_agent_type": WRITER});
+    for id in [PRIMARY, OTHER] {
+        client.execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2::jsonb)
+             ON CONFLICT (session_id) DO UPDATE SET variables = session_variables.variables || EXCLUDED.variables",
+            &[&id, &role],
+        ).await?;
+    }
+    Ok(())
+}
+
 async fn set_run_state(fixture: &Fixture, status: &str, reciprocal: bool) -> Result<()> {
     let mut client = fixture.pool.get().await?;
     let update = client.transaction().await?;
@@ -237,27 +262,15 @@ async fn variable_tools_preserve_scope_presence_and_coercion() -> Result<()> {
         after[scope][name] = output;
         assert_eq!(stored(&fixture, PRIMARY).await?, after);
     }
-    for (tool, required, read_only) in [
-        (GET, &["session_id"][..], true),
-        (SET, &["name", "session_id", "value"][..], false),
-    ] {
+    for (tool, read_only) in [(GET, true), (SET, false)] {
         let descriptor = fixture
             .registry
             .tool(SERVER, tool)
             .with_context(|| format!("native {tool} descriptor"))?;
-        let schema = descriptor.input_schema();
-        let mut actual: Vec<&str> = schema["required"]
-            .as_array()
-            .context("required arguments")?
-            .iter()
-            .map(|name| name.as_str().context("argument name"))
-            .collect::<Result<_>>()?;
-        actual.sort_unstable();
-        assert_eq!(actual, required, "{tool}");
         assert_eq!(
-            schema["properties"]["scope"]["enum"],
-            json!(["session", "step"]),
-            "{tool}"
+            normalized_variable_schema(descriptor.input_schema().clone()),
+            expected_variable_schema(tool, true),
+            "native {tool}"
         );
         assert_eq!(descriptor.read_only(), read_only, "{tool}");
     }
@@ -428,6 +441,9 @@ async fn variable_tools_refuse_unverified_or_foreign_targets() -> Result<()> {
         assert_eq!(stored(&fixture, FOREIGN).await?, foreign);
     }
     seed_run(&fixture).await?;
+    allow_successor_writes(&fixture).await?;
+    let mut primary = stored(&fixture, PRIMARY).await?;
+    let other = stored(&fixture, OTHER).await?;
     for (status, reciprocal, run, token_project, allowed) in SUCCESSOR_CASES {
         set_run_state(&fixture, status, reciprocal).await?;
         let context = ToolContext {
@@ -461,6 +477,23 @@ async fn variable_tools_refuse_unverified_or_foreign_targets() -> Result<()> {
                 json!({"success": true, "session_id": PRIMARY, "scope": "session",
                                   "variable": "primary", "exists": true, "value": "session"})
             );
+            let value = json!(status);
+            let set = fixture
+                .registry
+                .call(
+                    SERVER,
+                    SET,
+                    context,
+                    json!({
+                        "session_id": PRIMARY, "name": "successor_probe", "value": value,
+                    }),
+                )
+                .await?;
+            assert_eq!(
+                set,
+                json!({"success": true, "value": value, "scope": "session"})
+            );
+            primary["session"]["successor_probe"] = value;
         } else {
             let set = fixture
                 .registry
@@ -492,6 +525,73 @@ async fn variable_tools_refuse_unverified_or_foreign_targets() -> Result<()> {
 }
 
 #[tokio::test]
+async fn own_session_task_write_matches_python_resolution() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture).await?;
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, seq_num, title)
+         VALUES ($1::text::uuid, $2::text::uuid, 27, 'Synthetic variable reference')",
+            &[&TASK, &PROJECT],
+        )
+        .await?;
+
+    let script = r#"
+import json
+import os
+import sys
+
+from gobby.mcp_proxy.tools.workflows._variables import set_variable
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.sessions import SessionManager
+from gobby.utils.session_context import SessionContext, reset_session_context, set_session_context
+
+session_id, reference = sys.argv[1:]
+db = PostgresHubDatabase(os.environ["DATABASE_URL"])
+token = set_session_context(SessionContext(session_id=session_id))
+try:
+    print(json.dumps(set_variable(SessionManager(db), db, "session_task", reference, session_id)))
+finally:
+    reset_session_context(token)
+    db.close()
+"#;
+    let foreign_before = stored(&fixture, FOREIGN).await?;
+    let mut results = Vec::new();
+    let mut expected_row = stored(&fixture, PRIMARY).await?;
+    for (reference, expected) in [("#27", TASK), ("#999999", "#999999")] {
+        let oracle = run_python(&fixture, script, &[PRIMARY, reference]).await?;
+        assert_eq!(
+            oracle,
+            json!({"success": true, "scope": "session", "value": expected})
+        );
+        expected_row["session"]["session_task"] = json!(expected);
+        assert_eq!(stored(&fixture, PRIMARY).await?, expected_row);
+        results.push((reference, oracle));
+    }
+    for (reference, oracle) in results {
+        let mut expected = stored(&fixture, PRIMARY).await?;
+        expected["session"]["session_task"] = oracle["value"].clone();
+        let actual = fixture
+            .registry
+            .call(
+                SERVER,
+                SET,
+                bound_session(PRIMARY),
+                json!({
+                    "session_id": PRIMARY, "name": "session_task", "value": reference,
+                }),
+            )
+            .await
+            .context("native own-session task reference")?;
+        assert_eq!(actual, oracle);
+        assert_eq!(stored(&fixture, PRIMARY).await?, expected);
+        assert_eq!(stored(&fixture, FOREIGN).await?, foreign_before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn variable_shortcuts_refuse_confined_browser_at_all_four_ingresses() -> Result<()> {
     let fixture = Fixture::open().await?;
     seed(&fixture).await?;
@@ -510,9 +610,10 @@ async fn variable_shortcuts_refuse_confined_browser_at_all_four_ingresses() -> R
                          "params": {"name": tool, "arguments": arguments}});
         let relay = format!("/api/sessions/{PRIMARY}/variables/{verb}");
         for (path, body) in [("/mcp", &http), (relay.as_str(), &fields)] {
-            let response = fixture
-                .send(Method::POST, path, body, Some(&cookie))
+            let (response, body_read) = fixture
+                .observe_request_body(path, body, Some(&cookie))
                 .await?;
+            assert!(!body_read, "{tool} {path} began reading a confined request");
             assert_eq!(response.status, 403, "{tool} {path}: {}", response.body);
             assert_eq!(
                 response.body,
@@ -527,7 +628,66 @@ async fn variable_shortcuts_refuse_confined_browser_at_all_four_ingresses() -> R
     assert_eq!(fixture.relays(), 0);
     assert!(fixture.frames().is_empty());
     assert!(revisions.through_fence().await?.is_empty());
+
+    let http = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": GET, "arguments": {"session_id": PRIMARY, "name": "primary"}}});
+    let relay = format!("/api/sessions/{PRIMARY}/variables/get");
+    let fields = json!({"name": "primary"});
+    for (path, body) in [("/mcp", &http), (relay.as_str(), &fields)] {
+        let (response, body_read) = fixture.observe_request_body(path, body, None).await?;
+        assert!(body_read, "authorized {path} control: {}", response.body);
+    }
     Ok(())
+}
+
+fn normalized_variable_schema(mut schema: Value) -> Value {
+    if let Some(fields) = schema.as_object_mut() {
+        for annotation in ["$schema", "description", "title"] {
+            fields.remove(annotation);
+        }
+        if let Some(required) = fields.get_mut("required").and_then(Value::as_array_mut) {
+            required.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+        }
+        if let Some(properties) = fields.get_mut("properties").and_then(Value::as_object_mut) {
+            for property in properties.values_mut() {
+                if let Some(fields) = property.as_object_mut() {
+                    fields.remove("title");
+                    fields.remove("description");
+                }
+            }
+        }
+    }
+    schema
+}
+
+fn expected_variable_schema(tool: &str, scoped_get: bool) -> Value {
+    let scope = json!({"default": "session", "enum": ["session", "step"], "type": "string"});
+    if tool == SET {
+        return json!({
+            "type": "object", "required": ["name", "session_id", "value"],
+            "properties": {
+                "name": {"type": "string"}, "session_id": {"type": "string"}, "scope": scope,
+                "value": {"anyOf": [
+                    {"type": "string"}, {"type": "integer"}, {"type": "number"},
+                    {"type": "boolean"}, {"type": "array", "items": {}},
+                    {"type": "object", "additionalProperties": true}, {"type": "null"}
+                ]}
+            }
+        });
+    }
+    let mut schema = json!({
+        "type": "object", "required": ["session_id"],
+        "properties": {
+            "session_id": {"type": "string"},
+            "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "brief": {"default": true, "type": "boolean"}
+        }
+    });
+    if scoped_get {
+        schema["properties"]["name"]["default"] = Value::Null;
+        schema["properties"]["scope"] = scope;
+    }
+    schema
 }
 
 #[test]
@@ -538,6 +698,12 @@ fn stdio_variable_shortcuts_relay_to_the_same_session_rows() {
     let target = &binding.credential.session_id;
     let name = "synthetic_relay_value";
     let read = json!({"session_id": target, "name": name});
+    let untrusted_browser_fields = |mut arguments: Value| {
+        arguments["browser_authority"] = json!("confined");
+        arguments["caller_session_id"] = json!("synthetic-foreign-caller");
+        arguments["cookie"] = json!("synthetic-browser-cookie");
+        arguments
+    };
 
     // Cross the transport in both directions. Each write must appear in the
     // actual SES-2 session row before the other transport reads it.
@@ -547,13 +713,16 @@ fn stdio_variable_shortcuts_relay_to_the_same_session_rows() {
     ] {
         let write = json!({"session_id": target, "name": name, "value": input});
         let (written, read_back) = if rust_writer {
-            let written = stdio.call(SET, &write, Some(&binding));
+            let written = stdio.call(SET, &untrusted_browser_fields(write), Some(&binding));
             assert_eq!(gateway.stored_variable(target, name), Some(stored.clone()));
             (written, stdio.python_call(GET, &read, Some(&binding)))
         } else {
             let written = stdio.python_call(SET, &write, Some(&binding));
             assert_eq!(gateway.stored_variable(target, name), Some(stored.clone()));
-            (written, stdio.call(GET, &read, Some(&binding)))
+            (
+                written,
+                stdio.call(GET, &untrusted_browser_fields(read.clone()), Some(&binding)),
+            )
         };
         assert_eq!(
             written["result"]["structuredContent"],
@@ -605,20 +774,7 @@ fn http_variable_shortcuts_keep_the_proxy_schema_and_envelopes() -> Result<()> {
         .as_array()
         .context("stdio tool listing fixture")?;
 
-    for (tool, required, scope_fields) in [
-        (
-            GET,
-            json!(["session_id"]),
-            &[
-                ("brief", json!({"default": true, "type": "boolean"})),
-                (
-                    "name",
-                    json!({"default": null, "anyOf": [{"type": "string"}, {"type": "null"}]}),
-                ),
-            ][..],
-        ),
-        (SET, json!(["name", "value", "session_id"]), &[][..]),
-    ] {
+    for tool in [GET, SET] {
         let http = listed
             .iter()
             .find(|item| item["name"] == tool)
@@ -627,37 +783,16 @@ fn http_variable_shortcuts_keep_the_proxy_schema_and_envelopes() -> Result<()> {
             .iter()
             .find(|item| item["name"] == tool)
             .context("stdio variable schema")?;
-        assert_eq!(http["inputSchema"]["required"], required, "{tool}");
-        assert_eq!(relayed["inputSchema"]["required"], required, "{tool}");
-        let http_properties = &http["inputSchema"]["properties"];
-        let relay_properties = &relayed["inputSchema"]["properties"];
-        let scope = json!({"default": "session", "enum": ["session", "step"], "type": "string"});
-        for (key, value) in scope.as_object().context("scope schema")? {
-            assert_eq!(
-                &http_properties["scope"][key.as_str()],
-                value,
-                "{tool} HTTP"
-            );
-            if tool == SET {
-                assert_eq!(
-                    &relay_properties["scope"][key.as_str()],
-                    value,
-                    "{tool} stdio"
-                );
-            }
-        }
-        if tool == GET {
-            assert!(relay_properties.get("scope").is_none());
-        }
-        for (property, fields) in scope_fields {
-            for (key, value) in fields.as_object().context("GET property schema")? {
-                assert_eq!(
-                    &http_properties[*property][key.as_str()],
-                    value,
-                    "{tool} HTTP"
-                );
-            }
-        }
+        assert_eq!(
+            normalized_variable_schema(http["inputSchema"].clone()),
+            expected_variable_schema(tool, true),
+            "HTTP {tool}"
+        );
+        assert_eq!(
+            normalized_variable_schema(relayed["inputSchema"].clone()),
+            expected_variable_schema(tool, false),
+            "stdio {tool}"
+        );
     }
 
     let written = gateway.mcp_tool(

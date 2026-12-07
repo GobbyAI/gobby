@@ -693,8 +693,13 @@ fn shaping_get_tool_schema_keeps_only_the_error() -> Result<()> {
 fn variable_shortcuts_send_caller_identity_never_the_target() -> Result<()> {
     let ok = || Response::json(200, json!({"success": true}));
     let calls = |gmcp: &mut Gmcp| -> Result<()> {
-        let arguments = json!({"session_id": "target-session", "name": "x", "value": 1});
+        let mut arguments = json!({
+            "session_id": "target-session", "name": "x", "value": 1, "scope": "step",
+            "browser_authority": "confined", "caller_session_id": "synthetic-foreign-caller",
+            "cookie": "synthetic-browser-cookie"
+        });
         gmcp.call_tool("set_variable", arguments.clone())?;
+        arguments["brief"] = json!(false);
         gmcp.call_tool("get_variable", arguments)?;
         Ok(())
     };
@@ -752,7 +757,19 @@ fn variable_shortcuts_send_caller_identity_never_the_target() -> Result<()> {
         calls(&mut gmcp)?;
         let requests = variable_requests(&daemon);
         assert_eq!(requests.len(), 2, "{requests:?}");
-        for request in &requests {
+        for (request, (action, body)) in requests.iter().zip([
+            ("set", json!({"name": "x", "scope": "step", "value": 1})),
+            (
+                "get",
+                json!({"name": "x", "scope": "session", "brief": false}),
+            ),
+        ]) {
+            assert_eq!(
+                request.path,
+                format!("/api/sessions/target-session/variables/{action}")
+            );
+            assert_eq!(request.body, body);
+            assert!(!request.headers.contains_key("cookie"));
             assert_eq!(
                 request
                     .headers

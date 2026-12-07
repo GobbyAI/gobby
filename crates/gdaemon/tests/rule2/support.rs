@@ -150,7 +150,7 @@ impl Fixture {
         let backend_addr = listener.local_addr()?;
         let backend_attempts = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&backend_attempts);
-        let fallback = axum::Router::new().fallback(move || {
+        let fallback = axum::Router::new().fallback(move |_: bytes::Bytes| {
             let count = Arc::clone(&count);
             async move {
                 count.fetch_add(1, Ordering::Relaxed);
@@ -331,17 +331,50 @@ impl Fixture {
         header: &str,
         value: &str,
     ) -> Result<Reply> {
+        let payload = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        };
+        self.send_body(method, uri, payload, header, value).await
+    }
+
+    pub async fn observe_request_body(
+        &self,
+        uri: &str,
+        body: &Value,
+        cookie: Option<&str>,
+    ) -> Result<(Reply, bool)> {
+        let (read, mut observed) = tokio::sync::oneshot::channel();
+        let bytes = bytes::Bytes::from(body.to_string());
+        let payload = Body::from_stream(futures_util::stream::once(async move {
+            let _ = read.send(());
+            Ok::<_, std::io::Error>(bytes)
+        }));
+        let authorization = format!("Bearer {}", gobby_core::api_key_format::encode(&[7; 32]));
+        let (header, value) = cookie.map_or(("authorization", authorization.as_str()), |cookie| {
+            ("cookie", cookie)
+        });
+        let reply = self
+            .send_body(Method::POST, uri, payload, header, value)
+            .await?;
+        Ok((reply, observed.try_recv().is_ok()))
+    }
+
+    async fn send_body(
+        &self,
+        method: Method,
+        uri: &str,
+        payload: Body,
+        header: &str,
+        value: &str,
+    ) -> Result<Reply> {
         let request = Request::builder()
             .method(method)
             .uri(uri)
             .header("host", "127.0.0.1:60887")
             .header("content-type", "application/json")
             .header(header, value);
-        let payload = if body.is_null() {
-            Body::empty()
-        } else {
-            Body::from(body.to_string())
-        };
         let request = request.body(payload)?;
         let response = self.door.handle(request, self.peer, false).await;
         let status = response.status().as_u16();
