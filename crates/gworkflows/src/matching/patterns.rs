@@ -265,7 +265,7 @@ fn fallback_runtime_error(error: fancy_regex::Error) -> PatternRuntimeError {
 
 // Scan flag-group syntax because an engine may reject the pattern before
 // exposing flags. Ignore escaped text, character classes and group comments.
-fn uses_verbose_flag(pattern: &str) -> bool {
+pub(crate) fn uses_verbose_flag(pattern: &str) -> bool {
     let mut rest = pattern.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {
         rest = match (byte, tail) {

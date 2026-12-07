@@ -7,6 +7,7 @@
 mod eval;
 pub mod helpers;
 mod parse;
+pub mod regex_specs;
 pub mod rule_queries;
 pub mod value;
 

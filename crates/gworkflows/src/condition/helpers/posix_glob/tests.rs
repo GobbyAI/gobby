@@ -28,6 +28,10 @@ fn full_match_follows_python() {
         ("docs/ab.md", "docs/a?.md", true),
         ("Docs/a.md", "docs/*.md", false),
     ] {
-        assert_eq!(full_match(path, pattern), expected, "{path} against {pattern}");
+        assert_eq!(
+            full_match(path, pattern),
+            expected,
+            "{path} against {pattern}"
+        );
     }
 }

@@ -75,7 +75,10 @@ fn segments_match(path: &[&str], pattern: &[&str]) -> bool {
 enum Token {
     Star,
     Any,
-    Class { negated: bool, items: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        items: Vec<(char, char)>,
+    },
     Literal(char),
 }
 
@@ -176,7 +179,10 @@ fn ranges(body: &[char]) -> Vec<(char, char)> {
     let mut chunks: Vec<Vec<char>> = Vec::new();
     let mut from = 0;
     let mut k = 1;
-    while let Some(offset) = body.get(k..).and_then(|rest| rest.iter().position(|&c| c == '-')) {
+    while let Some(offset) = body
+        .get(k..)
+        .and_then(|rest| rest.iter().position(|&c| c == '-'))
+    {
         let dash = k + offset;
         chunks.push(body[from..dash].to_vec());
         from = dash + 1;

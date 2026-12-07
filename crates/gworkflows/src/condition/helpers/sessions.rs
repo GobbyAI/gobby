@@ -205,7 +205,12 @@ pub async fn session_declares_capability(
     Ok(reads
         .definition(session_id)
         .await?
-        .is_some_and(|definition| definition.capabilities.iter().any(|held| held == capability)))
+        .is_some_and(|definition| {
+            definition
+                .capabilities
+                .iter()
+                .any(|held| held == capability)
+        }))
 }
 
 /// Whether the session's direct-commit grant covers every path: the capability, a nonempty glob

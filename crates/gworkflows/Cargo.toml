@@ -15,6 +15,8 @@ workspace = true
 axum = { version = "0.8", default-features = false }
 # Exact pin: attestation value_pattern falls back to it (coordinator ruling, RULE-1A commit 2).
 fancy-regex = "=0.11.0"
+# D76 exact pins (coordinator release b2846986, RULE-1B commit 2).
+minijinja = { version = "=3.1.0", features = ["preserve_order", "unstable_machinery"] }
 num-bigint = "=0.4.6"
 num-integer = "=0.1.46"
 num-traits = "=0.2.19"

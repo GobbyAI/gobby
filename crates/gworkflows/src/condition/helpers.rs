@@ -2,6 +2,7 @@
 //! Python builders (`safe_evaluator.py`, `condition_helpers*.py`, `engine/templating.py`); a
 //! name outside it is no helper.
 
+pub mod assistant_response;
 pub mod message_delivery;
 pub mod posix_glob;
 pub mod sessions;
@@ -182,6 +183,29 @@ pub fn unbound(name: &str) -> Option<ConditionError> {
     unbound_owner(name).map(|owner| deterministic(Cause::Helper, owner.reason()))
 }
 
+/// `assistant_response_matches_any(patterns, regex=False)` over the host's response text
+/// ([`assistant_response::assistant_response_text`]): the first matched fragment, or `None`.
+pub fn assistant_response_matches_any(response: &str, args: &Args) -> Result<Value, HelperError> {
+    let regex_given =
+        args.positional.len() > 1 || args.keywords.iter().any(|(name, _)| &**name == "regex");
+    let [patterns, regex] = if regex_given {
+        bind(args, &["patterns", "regex"])?
+    } else {
+        bind(args, &["patterns"]).map(|[patterns]| [patterns, Value::Bool(false)])?
+    };
+    let (Value::List(items) | Value::Tuple(items)) = &patterns else {
+        return Ok(Value::None);
+    };
+    let patterns = items.iter().map(|item| match item {
+        Value::Str(text) => assistant_response::Pattern::Text(text),
+        _ => assistant_response::Pattern::Other,
+    });
+    Ok(
+        assistant_response::first_response_match(response, patterns, super::value::truthy(&regex))
+            .map_or(Value::None, |found| Value::Str(Arc::from(found))),
+    )
+}
+
 /// Call a bound session-backed helper; `None` when `name` is not one of them.
 pub async fn call_session_helper(
     reads: &mut Reads<'_, impl HelperQueries + ?Sized>,
@@ -207,9 +231,9 @@ pub async fn call_session_helper(
             }
             Err(error) => Err(error),
         },
-        "is_message_delivery_tool" => bind(args, &["tool_name"]).and_then(|[tool]| {
-            delivery_tool(&tool).map(Value::Bool)
-        }),
+        "is_message_delivery_tool" => {
+            bind(args, &["tool_name"]).and_then(|[tool]| delivery_tool(&tool).map(Value::Bool))
+        }
         "send_keys_target_in_scope" => match bind(args, &["caller_ref", "target_ref"]) {
             Ok([caller, target]) => {
                 sessions::send_keys_target_in_scope(reads, text(&caller), text(&target))
@@ -220,9 +244,7 @@ pub async fn call_session_helper(
         },
         "session_has_capability" => match bind(args, &["caller_id", "capability"]) {
             Ok([caller, capability]) => match (text(&caller), text(&capability)) {
-                (Some(caller), Some(capability))
-                    if message_delivery::is_session_uuid(caller) =>
-                {
+                (Some(caller), Some(capability)) if message_delivery::is_session_uuid(caller) => {
                     sessions::session_has_capability(reads, caller, capability)
                         .await
                         .map(Value::Bool)

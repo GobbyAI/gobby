@@ -59,6 +59,8 @@ pub fn normalize(source: &str) -> Result<String, ConditionError> {
 struct Scanned {
     text: String,
     surrogate: bool,
+    /// Python's `tokenize` raised `TokenError`; `text` is the whitespace-joined fallback.
+    token_error: bool,
 }
 
 fn scan(source: &str) -> Result<Scanned, ConditionError> {
@@ -66,6 +68,7 @@ fn scan(source: &str) -> Result<Scanned, ConditionError> {
         Ok(Scanned {
             text: join(source),
             surrogate: false,
+            token_error: true,
         })
     };
     let mut spans = Vec::new();
@@ -151,6 +154,7 @@ fn scan(source: &str) -> Result<Scanned, ConditionError> {
     Ok(Scanned {
         text: normalized.trim_matches(is_space).to_owned(),
         surrogate,
+        token_error: false,
     })
 }
 
@@ -249,7 +253,28 @@ pub(super) fn parse(
     parser: Parser<'_>,
 ) -> Result<(ExpressionAst, bool), ConditionError> {
     let scanned = scan(source)?;
-    let tree = parser(&scanned.text).map_err(|error| {
+    Ok((parse_scanned(&scanned.text, parser)?, scanned.surrogate))
+}
+
+/// What `regex_validation._condition_regexes` parses: no whitespace fallback, so a tokenizer
+/// error is its own outcome. `Ok(None)` is Python's `TokenError`; the flag is the
+/// lone-surrogate flag of [`parse`].
+pub(crate) fn parse_tokenized(
+    source: &str,
+    parser: Parser<'_>,
+) -> Result<Option<(ExpressionAst, bool)>, ConditionError> {
+    let scanned = scan(source)?;
+    if scanned.token_error {
+        return Ok(None);
+    }
+    Ok(Some((
+        parse_scanned(&scanned.text, parser)?,
+        scanned.surrogate,
+    )))
+}
+
+fn parse_scanned(text: &str, parser: Parser<'_>) -> Result<ExpressionAst, ConditionError> {
+    parser(text).map_err(|error| {
         let (cause, reason) = match error {
             PythonSourceError::Syntax { .. } => (ParseCause::Syntax, "invalid syntax"),
             PythonSourceError::UnsupportedSyntax { .. } => {
@@ -260,8 +285,7 @@ pub(super) fn parse(
             PythonSourceError::Resource => (ParseCause::Resource, "parser allocation failed"),
         };
         deterministic(Cause::Parse(cause), reason)
-    })?;
-    Ok((tree, scanned.surrogate))
+    })
 }
 
 /// CPython's default `sys.get_int_max_str_digits()`: a decimal literal with more digits is a

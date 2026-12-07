@@ -2,25 +2,41 @@
 //! owners' reads; every answer comes from the production helpers.
 
 use std::future::ready;
+use std::ops::Range;
+use std::sync::Arc;
 
 use gobby_workflows::condition::helpers::sessions::{
     LaunchError, Reads, session_declares_capability, spawn_authority_session,
 };
 use gobby_workflows::condition::helpers::{self, INVENTORY};
+use gobby_workflows::condition::regex_specs::{
+    MatchMode, PatternCompiler, RegexAdmissionError, RegexRefusal, RegexSpec,
+    admit_definition_regexes, fullmatches_any,
+};
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, QueryFuture, SessionQueries, SessionRecord,
 };
 use gobby_workflows::condition::value::Value as Native;
-use gobby_workflows::condition::{Args, HelperError};
+use gobby_workflows::condition::{Args, HelperError, ParseCause, Parser};
+use gobby_workflows::normalize::python_source::{
+    DepthLimit, ExpressionAst, PythonSourceError, parse_expression,
+};
 use serde_json::{Value, json};
 
-use super::{Failure, HelperCase, Invocation, Outcome, Seam};
+use super::{DescriptionSite, Failure, HelperCase, Invocation, Outcome, Seam};
 
 /// The production answer for a bound case, or `None` for a case no green has bound yet.
 pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("current-thread runtime");
+    match case {
+        HelperCase::PrepareAndMatch => return Some(prepare_and_match(input, seam)),
+        HelperCase::AdmitRegexes => return Some(admit_regexes(input, seam)),
+        HelperCase::AssistantResponse => return Some(assistant_response(input)),
+        HelperCase::SyncDescription(site) => return Some(sync_description(site, input, seam)),
+        _ => {}
+    }
     let bound = matches!(
         case,
         HelperCase::Inventory
@@ -41,67 +57,70 @@ pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome>
 
 async fn answer(case: HelperCase, input: &Value, reads: &mut Reads<'_, Scripted<'_>>) -> Outcome {
     match case {
-            HelperCase::Inventory => Ok(json!(INVENTORY)),
-            HelperCase::SessionScope => {
-                call(&mut *reads, "send_keys_target_in_scope", [
-                    &input["caller"],
-                    &input["target"],
-                ])
+        HelperCase::Inventory => Ok(json!(INVENTORY)),
+        HelperCase::SessionScope => {
+            call(
+                &mut *reads,
+                "send_keys_target_in_scope",
+                [&input["caller"], &input["target"]],
+            )
+            .await
+        }
+        HelperCase::Capabilities => {
+            let session = text(&input["session"]);
+            let capability = text(&input["capability"]);
+            let holds = call(
+                &mut *reads,
+                "session_has_capability",
+                [&input["session"], &input["capability"]],
+            )
+            .await?;
+            let declares = session_declares_capability(&mut *reads, &session, &capability)
                 .await
-            }
-            HelperCase::Capabilities => {
-                let session = text(&input["session"]);
-                let capability = text(&input["capability"]);
-                let holds = call(&mut *reads, "session_has_capability", [
-                    &input["session"],
-                    &input["capability"],
-                ])
-                .await?;
-                let declares = session_declares_capability(&mut *reads, &session, &capability)
-                    .await
-                    .map_err(failure)?;
-                Ok(json!({"holds": holds, "declares": declares}))
-            }
-            HelperCase::DeclaredPaths => {
-                call(&mut *reads, "session_declared_paths_cover", [
-                    &input["session"],
-                    &input["paths"],
-                ])
+                .map_err(failure)?;
+            Ok(json!({"holds": holds, "declares": declares}))
+        }
+        HelperCase::DeclaredPaths => {
+            call(
+                &mut *reads,
+                "session_declared_paths_cover",
+                [&input["session"], &input["paths"]],
+            )
+            .await
+        }
+        HelperCase::LaunchAuthority => {
+            spawn_authority_session(&mut *reads, input["caller"].as_str())
                 .await
-            }
-            HelperCase::LaunchAuthority => {
-                spawn_authority_session(&mut *reads, input["caller"].as_str())
-                    .await
-                    .map(Value::String)
-                    .map_err(|error| match error {
-                        LaunchError::Depth => Failure::LaunchDepth,
-                        LaunchError::Read(error) => failure(error),
-                        _ => Failure::Unavailable,
-                    })
-            }
-            HelperCase::DeliveryTool => call(&mut *reads, "is_message_delivery_tool", [input]).await,
-            HelperCase::PendingMessages => {
-                let session = &input["session"];
-                let query = input["query"].as_str().unwrap_or_default();
-                let has = matches!(query, "has" | "both");
-                let count = matches!(query, "count" | "both");
-                let has = if has {
-                    Some(call(&mut *reads, "has_pending_messages", [session]).await?)
-                } else {
-                    None
-                };
-                let count = if count {
-                    Some(call(&mut *reads, "pending_message_count", [session]).await?)
-                } else {
-                    None
-                };
-                Ok(match (has, count) {
-                    (Some(has), Some(count)) => json!([has, count]),
-                    (Some(only), None) | (None, Some(only)) => only,
-                    (None, None) => Value::Null,
+                .map(Value::String)
+                .map_err(|error| match error {
+                    LaunchError::Depth => Failure::LaunchDepth,
+                    LaunchError::Read(error) => failure(error),
+                    _ => Failure::Unavailable,
                 })
-            }
-            _ => Err(Failure::Unavailable),
+        }
+        HelperCase::DeliveryTool => call(&mut *reads, "is_message_delivery_tool", [input]).await,
+        HelperCase::PendingMessages => {
+            let session = &input["session"];
+            let query = input["query"].as_str().unwrap_or_default();
+            let has = matches!(query, "has" | "both");
+            let count = matches!(query, "count" | "both");
+            let has = if has {
+                Some(call(&mut *reads, "has_pending_messages", [session]).await?)
+            } else {
+                None
+            };
+            let count = if count {
+                Some(call(&mut *reads, "pending_message_count", [session]).await?)
+            } else {
+                None
+            };
+            Ok(match (has, count) {
+                (Some(has), Some(count)) => json!([has, count]),
+                (Some(only), None) | (None, Some(only)) => only,
+                (None, None) => Value::Null,
+            })
+        }
+        _ => Err(Failure::Unavailable),
     }
 }
 
@@ -181,15 +200,17 @@ impl SessionQueries for Scripted<'_> {
     }
 
     fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
-        self.ask(Invocation::HasPendingMessages(json!(session_id)), |answer| {
-            answer.as_bool().expect("scripted boolean")
-        })
+        self.ask(
+            Invocation::HasPendingMessages(json!(session_id)),
+            |answer| answer.as_bool().expect("scripted boolean"),
+        )
     }
 
     fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
-        self.ask(Invocation::PendingMessageCount(json!(session_id)), |answer| {
-            answer.as_u64().expect("scripted count")
-        })
+        self.ask(
+            Invocation::PendingMessageCount(json!(session_id)),
+            |answer| answer.as_u64().expect("scripted count"),
+        )
     }
 }
 
@@ -202,7 +223,13 @@ impl AgentDefinitions for Scripted<'_> {
             let strings = |name: &str| -> Vec<String> {
                 record[name]
                     .as_array()
-                    .map(|items| items.iter().filter_map(|item| item.as_str()).map(str::to_owned).collect())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str())
+                            .map(str::to_owned)
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
             (!record.is_null()).then(|| DefinitionRecord {
@@ -212,4 +239,153 @@ impl AgentDefinitions for Scripted<'_> {
             })
         })
     }
+}
+
+/// The scripted compile and search seam behind the production admission and match.
+struct ScriptedCompiler<'s> {
+    seam: Seam<'s>,
+}
+
+impl PatternCompiler for ScriptedCompiler<'_> {
+    type Prepared = Value;
+
+    fn compile(&mut self, spec: &RegexSpec) -> Result<Value, RegexRefusal> {
+        (self.seam)(Invocation::Compile(spec_json(spec))).map_err(refusal)
+    }
+
+    fn group0(
+        &mut self,
+        prepared: &Value,
+        subject: &str,
+    ) -> Result<Option<Range<usize>>, RegexRefusal> {
+        let search = json!({"prepared": prepared, "subject": subject, "start": 0});
+        let reply = (self.seam)(Invocation::Search(search)).map_err(refusal)?;
+        let offset = |index: usize| {
+            let offset = reply["group0"].get(index)?.as_u64()?;
+            usize::try_from(offset).ok()
+        };
+        Ok(offset(0).zip(offset(1)).map(|(start, end)| start..end))
+    }
+}
+
+fn refusal(failure: Failure) -> RegexRefusal {
+    match failure {
+        Failure::VerboseFlag => RegexRefusal::VerboseFlag,
+        _ => RegexRefusal::Matcher,
+    }
+}
+
+fn spec_json(spec: &RegexSpec) -> Value {
+    let mode = match spec.mode {
+        MatchMode::Search => "search",
+        MatchMode::FullMatch => "fullmatch",
+    };
+    json!({"field": spec.field, "pattern": spec.pattern, "mode": mode, "ignore_case": spec.ignore_case})
+}
+
+fn admission_failure(error: RegexAdmissionError) -> Failure {
+    match error.refusal {
+        RegexRefusal::Parse(ParseCause::Syntax | ParseCause::Unsupported) => Failure::Syntax,
+        RegexRefusal::Parse(ParseCause::Opaque) | RegexRefusal::Surrogate => Failure::Opaque,
+        RegexRefusal::Parse(ParseCause::Depth) => Failure::Depth,
+        RegexRefusal::Parse(ParseCause::Resource) => Failure::Resource,
+        RegexRefusal::Tokenization => Failure::Tokenization,
+        RegexRefusal::Template(_) => Failure::Syntax,
+        RegexRefusal::VerboseFlag => Failure::VerboseFlag,
+        RegexRefusal::Matcher => Failure::Matcher,
+    }
+}
+
+fn admit(
+    definition: &Value,
+    parser: Parser<'_>,
+    compiler: &mut ScriptedCompiler<'_>,
+) -> Result<Vec<(RegexSpec, Value)>, Failure> {
+    admit_definition_regexes(definition, parser, compiler).map_err(admission_failure)
+}
+
+fn specs(admitted: &[(RegexSpec, Value)]) -> Value {
+    Value::Array(admitted.iter().map(|(spec, _)| spec_json(spec)).collect())
+}
+
+fn prepare_and_match(input: &Value, seam: Seam<'_>) -> Outcome {
+    let mut definition = serde_json::Map::new();
+    definition.insert(text(&input["field"]), input["source"].clone());
+    let mut compiler = ScriptedCompiler { seam };
+    let admitted = admit(&Value::Object(definition), &parse_expression, &mut compiler)?;
+    let paths: Vec<&str> = input["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut matched = false;
+    for (spec, prepared) in &admitted {
+        if spec.mode == MatchMode::FullMatch
+            && fullmatches_any(&mut compiler, prepared, paths.iter().copied())
+                .map_err(|_| Failure::Matcher)?
+        {
+            matched = true;
+            break;
+        }
+    }
+    Ok(json!({"specs": specs(&admitted), "matched": matched}))
+}
+
+fn admit_regexes(input: &Value, seam: Seam<'_>) -> Outcome {
+    let mut definition = input.clone();
+    let fixture = definition
+        .as_object_mut()
+        .and_then(|map| map.remove("parse_fixture"));
+    let depth = |_: &str| -> Result<ExpressionAst, PythonSourceError> {
+        Err(PythonSourceError::Depth {
+            limit: DepthLimit::Brackets,
+        })
+    };
+    let resource =
+        |_: &str| -> Result<ExpressionAst, PythonSourceError> { Err(PythonSourceError::Resource) };
+    let parser: Parser<'_> = match fixture.as_ref().and_then(Value::as_str) {
+        Some("depth") => &depth,
+        Some("resource") => &resource,
+        _ => &parse_expression,
+    };
+    admit(&definition, parser, &mut ScriptedCompiler { seam }).map(|admitted| specs(&admitted))
+}
+
+fn assistant_response(input: &Value) -> Outcome {
+    let args = Args {
+        positional: vec![native(&input["patterns"])],
+        keywords: vec![(Arc::from("regex"), native(&input["regex"]))],
+    };
+    helpers::assistant_response_matches_any(&text(&input["text"]), &args)
+        .map(|value| value.to_json())
+        .map_err(failure)
+}
+
+/// Python admits only the stored definition (`storage/definition_validation.py`); the
+/// description is its own column at every `sync_rules.py` site, so it never reaches admission.
+fn sync_description(site: DescriptionSite, input: &Value, seam: Seam<'_>) -> Outcome {
+    let definition = match site {
+        DescriptionSite::Input => {
+            let mut body = input["rule_data"].clone();
+            body.as_object_mut().map(|map| map.remove("description"));
+            body
+        }
+        DescriptionSite::Normalized => input["body"].clone(),
+        DescriptionSite::Restore | DescriptionSite::Update => {
+            let update = &input["update_fields"]["definition_json"];
+            if update.is_null() {
+                input["existing"]["definition_json"].clone()
+            } else {
+                update.clone()
+            }
+        }
+        DescriptionSite::Create => input["create_fields"]["definition_json"].clone(),
+    };
+    admit(
+        &definition,
+        &parse_expression,
+        &mut ScriptedCompiler { seam },
+    )
+    .map(|admitted| specs(&admitted))
 }
