@@ -38,6 +38,11 @@ path = "tests/catalog.rs"
 [[test]]
 name = "switch_coordinator"
 path = "tests/switch_coordinator.rs"
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "switch_stage"
+path = "tests/switch_stage.rs"
