@@ -5,7 +5,8 @@
 //!
 //! Operations are synchronous, bounded local filesystem work. Lifecycle callers
 //! must run them outside async executor threads. A claim owns its flock descriptor;
-//! it is never handed to a child. Dropping/releasing preserves the PID record, as
+//! only a maintenance producer hands it to one verified child ([`adopt_inherited_claim`]).
+//! Dropping/releasing preserves the PID record, as
 //! Python does, and never removes another owner's lock file. Dropping a held daemon
 //! claim also removes `gobby.pid` while the flock is still held, but only when it
 //! names this process, as Python's exit cleanup does.
@@ -17,7 +18,13 @@
 //! A producer handing its description to a child detaches by close alone. An adopted
 //! description becomes an owned claim only after acceptance.
 
+mod inheritance;
 pub mod platform;
+
+pub use inheritance::{
+    InheritedClaimError, InheritedClaimInput, LOCK_FD_ENV, LOCK_GENERATION_ENV, LOCK_ROLE_ENV,
+    adopt_inherited_claim,
+};
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -103,6 +110,16 @@ impl std::ops::DerefMut for LockFile {
     }
 }
 
+impl LockFile {
+    /// Closes the description without unlocking it, so a child holding a copy keeps the lock.
+    fn close_only(self) {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so the File is moved out exactly once
+        // and its own drop is the only close.
+        drop(unsafe { std::ptr::read(&this.0) });
+    }
+}
+
 #[cfg(unix)]
 impl Drop for LockFile {
     fn drop(&mut self) {
@@ -129,6 +146,15 @@ impl PidFileClaim {
     /// Idempotent. Dropping the owned [`LockFile`] unlocks and closes it.
     pub fn release(&mut self) {
         self.file.take();
+    }
+
+    /// Hands the lock to the child that inherited this description: closes this process's
+    /// copy without unlocking it and removes nothing. Call it only after the child has
+    /// published itself at the next generation.
+    pub fn detach(mut self) {
+        if let Some(file) = self.file.take() {
+            file.close_only();
+        }
     }
 
     /// Publish a service reservation while still holding exclusion, then release.
@@ -330,21 +356,23 @@ fn decimal_generation(text: &str) -> Option<BigInt> {
     text.parse().ok()
 }
 
+/// The record's generation, quoted or bare. Both readers accept only canonical nonnegative
+/// ASCII decimal values, without any machine-word bound on the generation or its increment.
+fn recorded_generation(record: &PidRecord) -> Option<BigInt> {
+    let text = record.get("generation")?.get().trim();
+    if text.starts_with('"') {
+        decimal_generation(&serde_json::from_str::<String>(text).ok()?)
+    } else {
+        decimal_generation(text)
+    }
+}
+
 fn next_generation(record: &Option<PidRecord>) -> BigInt {
-    let generation = record.as_ref().and_then(|r| r.get("generation"));
-    let generation = generation
-        .and_then(|raw| {
-            let text = raw.get().trim();
-            if text.starts_with('"') {
-                decimal_generation(&serde_json::from_str::<String>(text).ok()?)
-            } else {
-                decimal_generation(text)
-            }
-        })
-        .unwrap_or_default();
-    // Both readers accept only canonical nonnegative ASCII decimal values,
-    // without any machine-word bound on the generation or its increment.
-    generation + BigInt::from(1)
+    record
+        .as_ref()
+        .and_then(recorded_generation)
+        .unwrap_or_default()
+        + BigInt::from(1)
 }
 
 fn role_record(role: &str, generation: &BigInt, ack: Value) -> io::Result<PidRecord> {

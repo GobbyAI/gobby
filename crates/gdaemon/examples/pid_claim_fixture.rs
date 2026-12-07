@@ -2,10 +2,12 @@
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use gobby_daemon::lifecycle::pid_file::{
-        MaintenanceAdmission, claim_from_environment, decode_record, require_maintenance_claim,
-        reserve_service_start,
+        InheritedClaimInput, MaintenanceAdmission, adopt_inherited_claim, claim_from_environment,
+        decode_record, require_maintenance_claim, reserve_service_start,
     };
     use std::io::{BufRead, Write};
+    // SAFETY: the first statement of `main`, before any thread or subprocess exists.
+    let inherited = unsafe { InheritedClaimInput::capture() };
     let mut args = std::env::args_os().skip(1);
     let path = std::path::PathBuf::from(
         args.next()
@@ -50,7 +52,13 @@ fn main() -> anyhow::Result<()> {
             MaintenanceAdmission::HeldByThisProcess => anyhow::bail!("no claim was supplied"),
         }
     } else {
-        claim_from_environment(&path)?.ok_or_else(|| anyhow::anyhow!("claim refused"))?
+        // A refused handoff ends here: it never falls back to a direct claim.
+        match adopt_inherited_claim(&path, inherited)? {
+            Some(claim) => claim,
+            None => {
+                claim_from_environment(&path)?.ok_or_else(|| anyhow::anyhow!("claim refused"))?
+            }
+        }
     };
     let suffix = if maintenance { " acquired" } else { "" };
     println!(
@@ -112,7 +120,7 @@ fn produce(path: &std::path::Path) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let mut claim = claim_pid_file(path, Role::Maintenance)?
+    let claim = claim_pid_file(path, Role::Maintenance)?
         .ok_or_else(|| anyhow::anyhow!("producer claim refused"))?;
     let fd = claim
         .fileno()
@@ -152,7 +160,8 @@ fn produce(path: &std::path::Path) -> anyhow::Result<()> {
         drop(child.stdin.take());
         anyhow::bail!("adopter exited before handoff: {}", child.wait()?);
     }
-    claim.release();
+    // The adopter published itself before reporting ready: close this copy without unlocking.
+    claim.detach();
     print!("{ready}");
     println!("producer barrier");
     std::io::stdout().flush()?;

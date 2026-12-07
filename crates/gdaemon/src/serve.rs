@@ -43,6 +43,8 @@ use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 use crate::front_door::tls;
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
+use crate::lifecycle::pid_file::{InheritedClaimInput, adopt_inherited_claim};
+#[cfg(unix)]
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
 use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
@@ -155,6 +157,23 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
+    run_adopting(form, runner, mount, probes, None)
+}
+
+/// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
+/// startup effect, and a refusal ends the start before anything is written.
+#[cfg(unix)]
+fn run_adopting<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    mount: GatewayMount,
+    probes: F,
+    inherited: Option<InheritedClaimInput>,
+) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     crate::startup::progress::shared();
@@ -162,6 +181,11 @@ where
     // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
     // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
     let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
+    let pid_file = path
+        .parent()
+        .context("bootstrap has no parent directory")?
+        .join("gobby.pid");
+    let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     match raise_nofile_limit(NOFILE_TARGET) {
         Ok((before, after)) => {
@@ -226,7 +250,8 @@ where
     let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
-            let Some((node, claim)) = crate::state::NodeServices::prepare(&bootstrap, &path, home)?
+            let Some((node, claim)) =
+                crate::state::NodeServices::prepare_claimed(&bootstrap, &path, home, adopted)?
             else {
                 return Ok(ServeExit::Exit);
             };
@@ -298,12 +323,13 @@ where
             drop(claim);
             return result.map(|()| ServeExit::Exit);
         };
-        let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_with_runner(
+        let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_claimed(
             &bootstrap,
             home,
             &secret,
             pool.clone(),
             runner,
+            adopted,
         )?
         else {
             tracing::warn!(

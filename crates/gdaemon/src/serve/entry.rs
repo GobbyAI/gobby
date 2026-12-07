@@ -7,7 +7,8 @@ use anyhow::Result;
 
 use super::ServeExit;
 #[cfg(unix)]
-use super::run_form_with_runner_and_mount;
+use super::{run_adopting, run_form_with_runner_and_mount};
+use crate::lifecycle::pid_file::InheritedClaimInput;
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 #[cfg(unix)]
@@ -16,11 +17,15 @@ use crate::mcp::surface::GatewayMount;
 use crate::startup::{StartForm, readiness::ReadinessProbes};
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
+/// `inherited` is the handoff tuple `main` captured, adopted before any startup effect.
 #[cfg(unix)]
-pub fn run() -> Result<ServeExit> {
-    run_form(
+pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
+    run_adopting(
         crate::startup::START_FORM,
+        RUNNER_DEFAULT,
+        GatewayMount::default(),
         crate::startup::readiness::ProductionProbes::new,
+        inherited,
     )
 }
 
@@ -62,7 +67,10 @@ pub(super) fn exit_on_readiness_failure(result: &Result<ServeExit>) {
 }
 
 #[cfg(not(unix))]
-pub fn run() -> Result<ServeExit> {
+pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
+    if inherited.is_some() {
+        return Err(crate::lifecycle::pid_file::InheritedClaimError::UnsupportedPlatform.into());
+    }
     anyhow::bail!(
         "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
     )
