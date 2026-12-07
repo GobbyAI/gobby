@@ -886,29 +886,6 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
         ("call_tool", json!({"arguments": [1]}), "arguments"),
         (
             "call_tool",
-            json!({
-                "server_name": "fixture-server", "tool_name": "fixture_tool",
-                "arguments": {}, "args": {"attempt": true},
-            }),
-            "arguments",
-        ),
-        (
-            "call_tool",
-            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "{"}),
-            "arguments",
-        ),
-        (
-            "call_tool",
-            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "[1]"}),
-            "arguments",
-        ),
-        (
-            "call_tool",
-            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": [1]}),
-            "args",
-        ),
-        (
-            "call_tool",
             json!({"server_name": "a", "tool_name": "b", "preflight_enabled": null}),
             "preflight_enabled",
         ),
@@ -941,6 +918,40 @@ fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
         );
     }
     assert!(request_targets(&daemon).is_empty());
+
+    // Wrapper input errors are ordinary unsuccessful tool results in Python,
+    // unlike schema-validation errors. The fixture daemon must receive nothing.
+    for (arguments, error) in [
+        (
+            json!({
+                "server_name": "fixture-server", "tool_name": "fixture_tool",
+                "arguments": {}, "args": {"attempt": true},
+            }),
+            "Ambiguous call_tool input in 'arguments,args': both 'arguments' and 'args' were provided; pass exactly one.",
+        ),
+        (
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "{"}),
+            "Invalid JSON in 'arguments' parameter: {",
+        ),
+        (
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "arguments": "[1]"}),
+            "Invalid JSON in 'arguments' parameter: [1]",
+        ),
+        (
+            json!({"server_name": "fixture-server", "tool_name": "fixture_tool", "args": [1]}),
+            "Invalid JSON in 'args' parameter: [1]",
+        ),
+    ] {
+        let result = gmcp.call_tool("call_tool", arguments.clone())?;
+        let expected = json!({"success": false, "error": error});
+        assert_eq!(result["isError"], false, "{arguments}");
+        assert_eq!(result["structuredContent"], expected, "{arguments}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .context("wrapper refusal text")?;
+        assert_eq!(serde_json::from_str::<Value>(text)?, expected, "{arguments}");
+        assert!(request_targets(&daemon).is_empty(), "{arguments}");
+    }
     Ok(())
 }
 
