@@ -13,6 +13,7 @@ pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
 pub mod domain_error;
+pub mod git_child;
 pub mod process_identity;
 pub mod project;
 
