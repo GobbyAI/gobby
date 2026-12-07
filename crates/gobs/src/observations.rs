@@ -447,16 +447,7 @@ pub async fn list_observations(
         .await?;
     rows.iter()
         .map(|row| {
-            let sample_keys = match row.try_get::<_, Value>(9)? {
-                Value::Array(keys) => keys
-                    .into_iter()
-                    .map(|key| match key {
-                        Value::String(text) => text,
-                        other => other.to_string(),
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
+            let sample_keys = decode_sample_keys(row.try_get(9)?);
             Ok(ObservationRow {
                 source: row.try_get(0)?,
                 kind: row.try_get(1)?,
@@ -473,3 +464,35 @@ pub async fn list_observations(
         })
         .collect()
 }
+
+/// Python's `_row_from_db` key decode. A JSON string holding encoded JSON is
+/// decoded first; an array yields its elements, and iterating a decoded
+/// object or string yields its keys or characters, as Python's loop does.
+/// Anything else, or text that does not decode, yields no keys.
+fn decode_sample_keys(stored: Value) -> Vec<String> {
+    match stored {
+        Value::Array(keys) => keys.iter().map(python_str).collect(),
+        Value::String(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Array(keys)) => keys.iter().map(python_str).collect(),
+            Ok(Value::Object(map)) => map.keys().cloned().collect(),
+            Ok(Value::String(text)) => text.chars().map(String::from).collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Python's `str()` of a decoded JSON scalar; containers keep JSON spelling.
+fn python_str(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Null => "None".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+#[path = "observations/tests.rs"]
+mod tests;
