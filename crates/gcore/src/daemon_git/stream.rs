@@ -27,7 +27,8 @@ fn os_failure(error: &std::io::Error) -> SpawnFailure {
     SpawnFailure::Os(error.to_string())
 }
 
-/// Kill and reap a child whose worker hit an I/O error after spawn.
+/// Kill and reap a child whose worker hit an I/O error after spawn, before the leader was
+/// reaped. Never call it once the leader is reaped: its group id may name another process.
 fn abandon(child: &mut Child, error: &std::io::Error) -> SpawnFailure {
     kill_group(child);
     let _ = child.wait();
@@ -137,6 +138,11 @@ pub(super) fn stream_worker(plan: &SpawnPlan, control: &Arc<Control>) -> Report<
 }
 
 /// Read back the capped stderr spool and rewind stdout once supervision ends, then report.
+///
+/// A supervision error leaves the leader unreaped, so it is killed and reaped. Once the
+/// leader is reaped, its pid, which is also the group id, may already name another
+/// process, so a spool error is reported without a signal (security ruling ccc0c1e8,
+/// which departs from `_stream_git_worker` at `daemon_git.py:713-719`).
 pub(super) fn finish_stream(
     control: &Control,
     child: &mut Child,
@@ -144,24 +150,34 @@ pub(super) fn finish_stream(
     mut stdout: File,
     mut stderr_file: File,
 ) -> Report<File> {
-    let outcome = supervised.and_then(|status| {
-        stderr_file.seek(SeekFrom::Start(0))?;
-        let mut stderr = Vec::new();
-        (&mut stderr_file)
-            .take(MAX_STREAM_STDERR_BYTES as u64)
-            .read_to_end(&mut stderr)?;
-        stdout.seek(SeekFrom::Start(0))?;
-        Ok((status, stderr))
-    });
+    let status = match supervised {
+        Ok(status) => status,
+        Err(error) => {
+            control.mark_finished();
+            return Report::SpawnFailed(abandon(child, &error));
+        }
+    };
+    let read_back = read_back(&mut stdout, &mut stderr_file);
     control.mark_finished();
-    match outcome {
-        Ok((status, stderr)) => Report::Exited {
+    match read_back {
+        Ok(stderr) => Report::Exited {
             code: exit_code(status),
             output: stdout,
             stderr,
         },
-        Err(error) => Report::SpawnFailed(abandon(child, &error)),
+        Err(error) => Report::SpawnFailed(os_failure(&error)),
     }
+}
+
+/// Keep the capped stderr spool and rewind stdout for consumption.
+fn read_back(stdout: &mut File, stderr_file: &mut File) -> std::io::Result<Vec<u8>> {
+    stderr_file.seek(SeekFrom::Start(0))?;
+    let mut stderr = Vec::new();
+    stderr_file
+        .take(MAX_STREAM_STDERR_BYTES as u64)
+        .read_to_end(&mut stderr)?;
+    stdout.seek(SeekFrom::Start(0))?;
+    Ok(stderr)
 }
 
 /// Feed the spooled stdout to `consume` in fixed chunks until EOF, a consumer error or
