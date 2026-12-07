@@ -50,7 +50,6 @@ _LAUNCH_ENV_NAMES = frozenset(
         "GOBBY_SERVICE_LAUNCH",
         "GOBBY_SERVICE_NONCE",
         "GOBBY_BACKEND_COMMAND",
-        "GOBBY_PACKAGE_WEB_DIR",
     }
 )
 _LAUNCH_ENV_PATTERN = "|".join(sorted(_LAUNCH_ENV_NAMES))
