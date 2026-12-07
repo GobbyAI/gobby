@@ -1231,3 +1231,53 @@ async fn macos_dispatch_acceptance_matrix() {
     assert_eq!(sent[proxied].body["cli_internal"], json!(false));
     fixture.assert_bypassed("matrix");
 }
+
+/// A Proxy reply the endpoint marks too large, one past the client's reply cap, and a
+/// request past the outbound bound each answer their own error, and the last sends nothing.
+#[tokio::test]
+async fn proxy_size_bounds_answer_their_own_errors() {
+    let caller = api_key();
+    let envelope = |result_type: &str, result: Value| {
+        json!({"compat": 1, "dispatched": true, "outcome_class": "executed",
+               "result_type": result_type, "result": result, "server_name": REMOTE,
+               "tool_name": "remote", "arguments": {}, "effective_session_id": SESSION,
+               "project_id": PROJECT})
+        .to_string()
+    };
+    let marked: &'static str = envelope("too_large", Value::Null).leak();
+    let oversized: &'static str = envelope("dict", json!({"pad": "x".repeat(1024 * 1024)})).leak();
+    for (reply, case) in [
+        (marked, "marked too large"),
+        (oversized, "past the reply cap"),
+    ] {
+        let (address, inbox) = worker(Some(reply)).await;
+        let fixture = Fixture::over(address, inbox).await;
+        let bound = bound_for(&fixture, &caller).await;
+        assert_eq!(
+            fixture
+                .call(REMOTE, "remote", json!({}), bound.authority())
+                .await,
+            Err(InProcessDispatchError::TooLarge),
+            "{case}"
+        );
+        assert_eq!(received(&fixture.inbox).len(), 1, "{case}: one request");
+    }
+
+    let fixture = Fixture::new().await;
+    let bound = bound_for(&fixture, &caller).await;
+    let past = json!({"pad": "x".repeat(crate::mcp::compat_client::REQUEST_MAX_BYTES)});
+    assert_eq!(
+        fixture
+            .call(REMOTE, "remote", past, bound.authority())
+            .await,
+        Err(InProcessDispatchError::SeamUnavailable),
+        "a request past the outbound bound"
+    );
+    assert!(
+        received(&fixture.inbox).is_empty(),
+        "nothing is sent past the bound"
+    );
+}
+
+#[path = "route_tests.rs"]
+mod route;

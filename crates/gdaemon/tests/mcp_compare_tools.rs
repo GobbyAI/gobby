@@ -85,11 +85,14 @@ struct Input {
     sample: String,
 }
 
+/// Each native leg's caller, and whether it was handed a dispatch carrier.
+type Callers = Arc<Mutex<Vec<(Option<ToolCaller>, bool)>>>;
+
 /// The fixture tools, with [`PRINCIPAL`] among them when the flag is set.
 struct Family {
     trace: Arc<Trace>,
     principal_tool: bool,
-    callers: Arc<Mutex<Vec<Option<ToolCaller>>>>,
+    callers: Callers,
 }
 
 impl Family {
@@ -104,7 +107,10 @@ impl Family {
                 let trace = Arc::clone(&trace);
                 let callers = Arc::clone(&callers);
                 async move {
-                    callers.lock().unwrap().push(context.caller);
+                    callers
+                        .lock()
+                        .unwrap()
+                        .push((context.caller, context.dispatch_authority.is_some()));
                     trace.push("native", json!({"principal": context.principal}));
                     Ok(json!({"principal": context.principal}))
                 }
@@ -376,7 +382,7 @@ struct Fixture {
     door: FrontDoor,
     home: tempfile::TempDir,
     trace: Arc<Trace>,
-    callers: Arc<Mutex<Vec<Option<ToolCaller>>>>,
+    callers: Callers,
     /// Inside the endpoint's call, before it runs.
     endpoint: Arc<Park>,
     /// Every schema request the stand-in served, Python's route and the endpoint's, in order.
@@ -1423,20 +1429,32 @@ async fn the_compare_shadow_carries_the_callers_principal() {
         [json!("operator"), json!("operator"), Value::Null],
         "an agent bearer's native leg has no principal"
     );
+    // Each shadow runs only under an authorized scope, the one a carrier is minted from,
+    // and is handed none: its read is no invocation a nested call may act for.
     assert_eq!(
         *fixture.callers.lock().unwrap(),
         [
-            Some(ToolCaller::ApiKey {
-                user_id: "user-1".into(),
-            }),
-            Some(ToolCaller::ApiKey {
-                user_id: "user-1".into(),
-            }),
-            Some(ToolCaller::Session {
-                session_id: AGENT_SESSION.into(),
-                user_id: None,
-                project_id: CALLER_PROJECT.into(),
-            }),
+            (
+                Some(ToolCaller::ApiKey {
+                    user_id: "user-1".into(),
+                }),
+                false
+            ),
+            (
+                Some(ToolCaller::ApiKey {
+                    user_id: "user-1".into(),
+                }),
+                false
+            ),
+            (
+                Some(ToolCaller::Session {
+                    session_id: AGENT_SESSION.into(),
+                    user_id: None,
+                    project_id: CALLER_PROJECT.into(),
+                }),
+                false
+            ),
         ],
+        "the Compare shadow gets no dispatch carrier on any entry"
     );
 }
