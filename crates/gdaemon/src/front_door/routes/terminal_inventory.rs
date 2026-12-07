@@ -7,8 +7,9 @@ use axum::{
     response::Response,
     routing::get,
 };
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::Admission;
 use gobby_terminals::{
+    inventory,
     inventory::{
         ALL_STATES, DEFAULT_STATES, InventoryPage, InventoryQuery, encode_page, item,
         owned_machine, parse_state,
@@ -75,12 +76,10 @@ async fn access(
 }
 
 fn project_visible(admission: &Admission, project: Uuid) -> bool {
-    let expected = match admission {
-        Admission::Admitted(Caller::BrowserConfined(claims)) => &claims.project_id,
-        Admission::Admitted(Caller::Agent(claims)) => &claims.project_id,
-        _ => return true,
-    };
-    Uuid::parse_str(expected) == Ok(project)
+    match admission {
+        Admission::Admitted(caller) => inventory::project_visible(caller, project),
+        Admission::Rejected(_) | Admission::Unauthenticated => false,
+    }
 }
 
 async fn list(

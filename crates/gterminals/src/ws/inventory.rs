@@ -1,10 +1,11 @@
-use gobby_core::{admission::Caller, family::websocket::WsHandlerError};
+use gobby_core::family::websocket::WsHandlerError;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::lifecycle::Request;
 use crate::inventory::{
-    DEFAULT_STATES, InventoryPage, InventoryQuery, encode_page, owned_machine, parse_state,
+    DEFAULT_STATES, InventoryPage, InventoryQuery, confined_project, encode_page, owned_machine,
+    parse_state,
 };
 use crate::repository::State;
 use crate::ws_protocol::{
@@ -32,14 +33,9 @@ pub(super) async fn list(request: Request<'_>) -> Result<(), WsHandlerError> {
             return reply_error(&request, "invalid_states").await;
         };
         let caller = &request.connection.caller;
-        let projects = match caller {
-            Caller::BrowserConfined(confined) => {
-                Some(Uuid::parse_str(&confined.project_id).into_iter().collect())
-            }
-            Caller::Agent(claims) => {
-                Some(Uuid::parse_str(&claims.project_id).into_iter().collect())
-            }
-            _ => data["project_id"]
+        let projects = match confined_project(caller) {
+            Some(project) => Some(Uuid::parse_str(project).into_iter().collect()),
+            None => data["project_id"]
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .map(|id| {

@@ -11,6 +11,7 @@ use super::lifecycle::{Held, Request, finalized_event, wire_id};
 use super::relay::{AbortOnDrop, Proxied, Relay, pump};
 use super::{AttachFailure, FrameStream, Locator, TerminalEffects, TerminalLease, locked};
 use crate::frames::RenderEncoding;
+use crate::inventory::project_visible;
 use crate::leases::{Attachment, Requester, Viewer};
 use crate::repository::{Backend, State, Terminal};
 use crate::turn_observer::TerminalTurnObserver;
@@ -21,6 +22,8 @@ pub(super) const THEME_CAPABILITY: &str = "terminal_theme";
 
 pub(super) const OWNERSHIP_REASON: &str =
     "terminal machine ownership is not verified for this caller";
+
+const SCOPE_REASON: &str = "terminal belongs to a project this caller is not held to";
 
 /// The user a machine must belong to, or `None` for a caller bound to no user.
 async fn bound_user(
@@ -129,6 +132,10 @@ pub(super) async fn attach(request: Request<'_>) -> Result<(), WsHandlerError> {
         Ok(caller) => caller,
         Err(code) => return refuse(code, OWNERSHIP_REASON).await,
     };
+    // D106: attach reaches only a terminal the caller could list.
+    if !project_visible(&request.connection.caller, row.project_id) {
+        return refuse("terminal_out_of_scope", SCOPE_REASON).await;
+    }
 
     let delivery = match &data["frame_delivery"] {
         value if is_falsy(value) => "proxy".to_owned(),

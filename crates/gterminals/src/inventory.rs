@@ -56,6 +56,29 @@ pub async fn owned_machine(
     Ok(machine)
 }
 
+/// The project a caller is held to, `None` for one held to no project. A terminal is
+/// reachable, by inventory, detail or attach, only inside this project (D106).
+pub fn confined_project(caller: &Caller) -> Option<&str> {
+    match caller {
+        Caller::BrowserConfined(confinement) => Some(&confinement.project_id),
+        Caller::Agent(claims) | Caller::AgentRenewal(claims) => Some(&claims.project_id),
+        // Machine ownership already refuses the last three at attach: none is bound to
+        // a user, and none comes from a terminal socket.
+        Caller::ApiKey { .. }
+        | Caller::BreakGlass
+        | Caller::Browser { .. }
+        | Caller::RuntimeGrant(_)
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. } => None,
+    }
+}
+
+/// Whether `caller` may reach a terminal of `project`: any project for a caller held to
+/// none, otherwise exactly its own.
+pub fn project_visible(caller: &Caller, project: Uuid) -> bool {
+    confined_project(caller).is_none_or(|claim| Uuid::parse_str(claim) == Ok(project))
+}
+
 /// Both transports share item fields, cursors and the encoded page byte limit.
 pub async fn encode_page(
     lease: Option<&TerminalLease>,
