@@ -757,12 +757,17 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// The routes Python serves to a confined caller today that a registered family answers
 /// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
-/// takes a class B upgrade. Every other registered route a confined caller reaches is one
-/// Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 4] = [
+/// takes a class B upgrade. Python's source-control GET routes serve a confined caller its
+/// own project. Every other registered route a confined caller reaches is one Python does
+/// not serve it.
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 8] = [
     ("health", "GET", "/api/health"),
     ("mcp_gateway", "GET", "/api/mcp/tools"),
     ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
+    ("source_control", "GET", "/api/source-control/status"),
+    ("source_control", "GET", "/api/source-control/branches"),
+    ("source_control", "GET", "/api/source-control/branches/"),
+    ("source_control", "GET", "/api/source-control/diff"),
     ("ws_native", "GET", "/ws"),
 ];
 

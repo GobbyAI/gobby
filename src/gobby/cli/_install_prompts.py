@@ -351,9 +351,7 @@ def _run_voice_install(
         click.echo("Voice Chat (Optional)")
         click.echo("-" * 40)
         click.echo("Voice adds speech-to-text and text-to-speech with voice cloning.")
-        click.echo(
-            "Uses local Whisper; TTS defaults to Chatterbox and also supports external Crane."
-        )
+        click.echo("Uses local Whisper for transcription and external Crane for speech output.")
         click.echo("")
 
         try:
