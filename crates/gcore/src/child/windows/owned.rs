@@ -72,7 +72,7 @@ impl Watched {
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let mut watched = Self {
             channel: None,
-            duty: ReapDuty::start(child),
+            duty: ReapDuty::start(child)?,
             provider: None,
             stopping: None,
             unconfirmed: false,

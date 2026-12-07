@@ -182,9 +182,16 @@ enum Reaped {
 pub(super) struct ReapDuty(watch::Receiver<Reaped>);
 
 impl ReapDuty {
-    pub(super) fn start(mut child: std::process::Child) -> Self {
+    /// Hands `child`, a watchdog that has not been sent its launch, to a reap thread. When no
+    /// thread can start, the watchdog is killed and reaped here, so it never outlives the failed
+    /// launch, and the launch fails.
+    pub(super) fn start(mut child: std::process::Child) -> Result<Self, ChildError> {
         let (sender, receiver) = watch::channel(Reaped::Running);
+        let (hand, handed) = std::sync::mpsc::channel::<std::process::Child>();
         let duty = move || {
+            let Ok(mut child) = handed.recv() else {
+                return;
+            };
             let state = loop {
                 match child.wait() {
                     Ok(status) => break Reaped::Exited(status),
@@ -194,11 +201,19 @@ impl ReapDuty {
             };
             sender.send_replace(state);
         };
-        // When no thread can start, the dropped sender makes a waiter see the duty as lost.
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("child-reap".into())
-            .spawn(duty);
-        Self(receiver)
+            .spawn(duty)
+            .is_err()
+        {
+            // Nothing was launched: the watchdog only acts on a frame it has not been sent.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ChildError::LaunchFailed);
+        }
+        // The thread holds the receiver until it takes the child, so this send cannot fail.
+        let _ = hand.send(child);
+        Ok(Self(receiver))
     }
 
     pub(super) fn try_wait(&self) -> Result<Option<ExitStatus>, ChildError> {

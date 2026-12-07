@@ -61,7 +61,7 @@ impl Watched {
         drop(command);
         drop(endpoint);
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let duty = ReapDuty::start(child);
+        let duty = ReapDuty::start(child)?;
 
         let mut channel = channel
             .set_nonblocking(true)
