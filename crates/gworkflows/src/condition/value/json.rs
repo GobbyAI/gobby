@@ -14,37 +14,8 @@ fn object(entries: impl IntoIterator<Item = (Value, Value)>) -> Value {
 }
 
 /// Deepest container nesting a JSON import admits, so values reaching `clone`, `to_json` and
-/// drop stay shallow. `Json::parse` recurses once per level and enforces no limit of its own.
-pub const MAX_JSON_DEPTH: usize = 128;
-
-/// Whether raw JSON text opens more than [`MAX_JSON_DEPTH`] containers at once. Brackets inside
-/// strings do not count; malformed text is left for the parser to refuse.
-fn text_depth_exceeds(text: &str) -> bool {
-    let (mut depth, mut in_string, mut escaped) = (0_usize, false, false);
-    for byte in text.bytes() {
-        if in_string {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_JSON_DEPTH {
-                    return true;
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    false
-}
+/// drop stay shallow. Raw text gets the same bound from `Json::parse`.
+pub const MAX_JSON_DEPTH: usize = gobby_core::json::MAX_DEPTH;
 
 /// Container nesting of a DOM, measured without recursion so a hostile DOM cannot overflow it.
 fn json_depth(value: &JsonValue) -> usize {
@@ -84,14 +55,8 @@ fn from_core_json(value: Json) -> Value {
 
 impl Value {
     /// Import raw JSON before a DOM can round large integers or reorder object keys.
-    /// Refuses more than [`MAX_JSON_DEPTH`] nested containers before parsing.
+    /// Refuses more than [`MAX_JSON_DEPTH`] nested containers, as `Json::parse` does.
     pub fn from_raw_json(text: &str) -> Result<Self> {
-        if text_depth_exceeds(text) {
-            return Err(error(
-                ValueErrorKind::ValueError,
-                "JSON value nests too deeply",
-            ));
-        }
         Json::parse(text)
             .map(from_core_json)
             .map_err(|_| error(ValueErrorKind::ValueError, "invalid JSON value"))

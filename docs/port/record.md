@@ -7585,6 +7585,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### RULE-1H
 
 <!-- gport:kept found:RULE-1H -->
+- **Found Work** on the frozen `crates/gcore/src/json.rs` (coordinator ruling 9a345f35): `Json::parse` refuses text nested deeper than `MAX_DEPTH` (128 containers, `[]` counting 1) with a data error, checked by an iterative scan after serde_json validates the text, so the per-level `from_raw` recursion stays within the bound. Pinned by `crates/gcore/tests/json_depth.rs` (red cd2aa1c6ab). Recorded difference below any one surface (D84): native refuses at 128 levels where Python's `json.loads` follows its recursion limit and raises `RecursionError`. The condition-value import (`crates/gworkflows/src/condition/value/json.rs`) now takes its bound from this check.
 <!-- gport:end found:RULE-1H -->
 
 ### RULE-1B
