@@ -284,6 +284,9 @@ mod service_drain;
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
 
+#[path = "src_admission.rs"]
+mod src_admission;
+
 #[path = "startup_hub.rs"]
 mod startup_hub;
 
