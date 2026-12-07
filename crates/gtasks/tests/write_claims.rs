@@ -56,7 +56,7 @@ fn with_claims(test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Result<()>
             &url,
             PoolSettings {
                 max_size: 2,
-                application_name: "gobby-task-claim-test".into(),
+                application_name: "gobby-gdaemon-task-claim-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )?
