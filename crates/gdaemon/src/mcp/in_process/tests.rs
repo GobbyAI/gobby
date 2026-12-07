@@ -917,10 +917,10 @@ async fn arguments_do_not_establish_context_or_grant_ownership() {
             json!("spoofed-user"),
             "{caller:?}: an explicit argument survives unread"
         );
+        let project = body["arguments"].get("project_id");
         assert!(
-            [Value::Null, json!(PROJECT)].contains(&body["arguments"]["project_id"]),
-            "{caller:?}: an omitted project is left out or the verified one, got {}",
-            body["arguments"]["project_id"]
+            project.is_none_or(|value| *value == json!(PROJECT)),
+            "{caller:?}: an omitted project is left out or the verified one, got {project:?}"
         );
         let keys: Vec<&str> = body["arguments"]
             .as_object()
