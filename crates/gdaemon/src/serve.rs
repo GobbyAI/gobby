@@ -46,7 +46,7 @@ use crate::front_door::{FrontDoor, FrontDoorState};
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
 use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
-use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
+use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(unix)]
 use crate::mcp::{
     self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
@@ -71,6 +71,9 @@ use gobby_runtime::secrets::SecretStore;
 pub use doors::serve_doors;
 #[cfg(unix)]
 use doors::{shutdown_signal, signal_stop};
+pub use entry::run;
+#[cfg(unix)]
+pub use entry::{run_form, run_form_with_runner};
 #[cfg(unix)]
 use owned::{Doors, Owner, serve_owned};
 #[cfg(unix)]
@@ -137,39 +140,6 @@ impl ServeExit {
             _ => Self::Exit,
         }
     }
-}
-
-/// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
-#[cfg(unix)]
-pub fn run() -> Result<ServeExit> {
-    run_form(
-        crate::startup::START_FORM,
-        crate::startup::readiness::ProductionProbes::new,
-    )
-}
-
-/// `gdaemon serve` in `form`, with readiness probes that `probes` builds over the serve pool.
-#[cfg(unix)]
-pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<ServeExit>
-where
-    P: ReadinessProbes + Send + Sync + 'static,
-    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
-{
-    run_form_with_runner(form, RUNNER_DEFAULT, probes)
-}
-
-/// `gdaemon serve` in `form` with a backend supervisor that serves `runner`.
-#[cfg(unix)]
-pub fn run_form_with_runner<P, F>(
-    form: StartForm,
-    runner: RunnerMode,
-    probes: F,
-) -> Result<ServeExit>
-where
-    P: ReadinessProbes + Send + Sync + 'static,
-    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
-{
-    run_form_with_runner_and_mount(form, runner, GatewayMount::default(), probes)
 }
 
 /// `gdaemon serve` as [`run_form_with_runner`], with the `/mcp` gateway under `mount`.
@@ -628,7 +598,7 @@ where
     });
     ending::end_runtime(runtime, stop_control.as_ref());
     ending::log_end(&result, stop_control.as_ref());
-    exit_on_readiness_failure(&result);
+    entry::exit_on_readiness_failure(&result);
     result
 }
 
@@ -661,26 +631,6 @@ pub(crate) async fn install_mcp_runtime(
         parts.extensions.insert(runtime);
     }
     parts
-}
-
-/// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
-/// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
-/// returns to the caller.
-#[cfg(unix)]
-fn exit_on_readiness_failure(result: &Result<ServeExit>) {
-    if let Err(error) = result
-        && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
-    {
-        crate::logging::raw_stderr(&format!("Fatal error: {failure}"));
-        std::process::exit(1);
-    }
-}
-
-#[cfg(not(unix))]
-pub fn run() -> Result<ServeExit> {
-    anyhow::bail!(
-        "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
-    )
 }
 
 /// Publishes a decided refusal on `supervisor` before any listener serves, and hands an
@@ -911,6 +861,7 @@ mod admin_ports;
 mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
+mod entry;
 #[cfg(unix)]
 mod owned;
 #[cfg(unix)]
