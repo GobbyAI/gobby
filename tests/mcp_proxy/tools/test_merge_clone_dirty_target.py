@@ -148,7 +148,14 @@ async def test_merge_clone_fast_forwards_with_disjoint_staged_target_dirt(
 
 
 @pytest.mark.asyncio
-async def test_merge_clone_clean_target_without_gobby_path(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "untracked_gobby",
+    [{}, {".gobby/project.json": '{"local": true}\n'}],
+    ids=["absent", "untracked"],
+)
+async def test_merge_clone_clean_target_without_gobby_path(
+    tmp_path: Path, untracked_gobby: dict[str, str]
+) -> None:
     repo = tmp_path / "repo"
     clone_path = tmp_path / "clone"
     repo.mkdir()
@@ -159,6 +166,9 @@ async def test_merge_clone_clean_target_without_gobby_path(tmp_path: Path) -> No
     _git(tmp_path, "clone", str(repo), str(clone_path))
     _git(clone_path, "checkout", "-b", "feature/path")
     _commit_file(clone_path, "feature.txt", "feature\n")
+    for relative, text in untracked_gobby.items():
+        (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relative).write_text(text, encoding="utf-8")
 
     now = datetime.now(UTC)
     clone = Clone(
@@ -195,4 +205,7 @@ async def test_merge_clone_clean_target_without_gobby_path(tmp_path: Path) -> No
     assert len(_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 2
     assert (repo / "feature.txt").read_text(encoding="utf-8") == "feature\n"
     assert _git(repo, "stash", "list") == ""
+    assert {
+        relative: (repo / relative).read_text(encoding="utf-8") for relative in untracked_gobby
+    } == untracked_gobby
     clone_storage.mark_merged.assert_called_once()

@@ -149,6 +149,22 @@ async def test_clean_target_keeps_no_ff_merge_landing(tmp_path: Path, track_gobb
 
 
 @pytest.mark.asyncio
+async def test_clean_target_merges_with_untracked_gobby_path(tmp_path: Path) -> None:
+    repo, _, git_manager, ctx = _repo_with_feature(tmp_path, track_gobby=False)
+    (repo / ".gobby").mkdir()
+    (repo / ".gobby/project.json").write_text('{"local": true}\n', encoding="utf-8")
+
+    result = await _merge(ctx, git_manager)
+
+    assert result["success"] is True, result
+    assert result["landing"] == "merge"
+    assert len(_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 3
+    assert (repo / "feature.txt").read_text(encoding="utf-8") == "feature\n"
+    assert (repo / ".gobby/project.json").read_text(encoding="utf-8") == '{"local": true}\n'
+    assert _git(repo, "stash", "list") == ""
+
+
+@pytest.mark.asyncio
 async def test_sync_into_branch_conflict_is_reported_and_aborted(tmp_path: Path) -> None:
     repo, source_path, git_manager, ctx = _repo_with_feature(tmp_path)
     _commit_file(source_path, "conflict.txt", "feature value\n")
