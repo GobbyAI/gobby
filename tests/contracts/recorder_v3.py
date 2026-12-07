@@ -73,6 +73,7 @@ from tests.contracts.recorder_admin import (
     admin_daemon_environment,
     assert_sandbox_flags_off,
     case_marker_captures,
+    final_marker_reads,
     marker_digest,
 )
 from tests.contracts.recorder_daemon_v3 import own_run_daemon
@@ -858,16 +859,8 @@ def _run_case(
             wait = activation_probe_wait(case)
             if wait is not None:
                 check_after_activation(request["method"], request["path"], client, daemon, wait)
-        # gdaemon writes the marker just after it answers, so a case whose recording holds one
-        # waits for it, and a primed case waits for its seed's. The wait is last: a plain
-        # shutdown's probe must not be delayed past the worker's grace.
-        primed = admin_context is not None and admin_context.priming is not None
-        for index, digest in markers_before.items():
-            recorded = bool(effects[index].get("recorded"))
-            if (recorded or primed) and not drained[index]:
-                drained[index] = case_marker_captures(
-                    admin_context, daemon.home, digest, expected=recorded, final=True
-                )
+        # The wait is last: a plain shutdown's probe must not be delayed past the worker's grace.
+        final_marker_reads(admin_context, daemon.home, effects, markers_before, drained)
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
     ]

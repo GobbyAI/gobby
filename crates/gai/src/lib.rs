@@ -21,6 +21,7 @@ pub use families::{AI, AI_EMBEDDING_SWITCH, DormantFamily, PROVIDERS};
 
 use config::{AiConfigSnapshot, SecretSource};
 use host::AiHost;
+use providers::version_gate::VersionGate;
 
 /// The shared state of the AI family: the published configuration, the secret source and the
 /// host seam that every provider call and child process goes through.
@@ -28,6 +29,7 @@ pub struct AiState {
     config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
     secrets: Arc<dyn SecretSource>,
     host: Arc<dyn AiHost>,
+    version_gate: VersionGate,
 }
 
 impl AiState {
@@ -40,6 +42,7 @@ impl AiState {
             config,
             secrets,
             host,
+            version_gate: VersionGate::default(),
         })
     }
 

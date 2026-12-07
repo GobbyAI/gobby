@@ -43,6 +43,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::{FAMILIES, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::surface::GatewayMount;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
@@ -758,8 +759,10 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
 /// takes a class B upgrade. Every other registered route a confined caller reaches is one
 /// Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 2] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 4] = [
     ("health", "GET", "/api/health"),
+    ("mcp_gateway", "GET", "/api/mcp/tools"),
+    ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
     ("ws_native", "GET", "/ws"),
 ];
 
@@ -778,9 +781,11 @@ const ANY_PATH_PROBES: [&str; 5] = ["/ws", "/ws/x", "/_gobby/ws/bridge", "/api/h
 /// upgrade, and every other row where its HTTP route allowlist admits the method. A row
 /// that checks no credential computes no admission, so no caller is confined there, and
 /// Python refuses a class B upgrade on any path but `/ws`, its publish bridge included.
-fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
+fn confined_reach(
+    families: impl IntoIterator<Item = &'static dyn RouteFamily<FrontDoorState>>,
+) -> Vec<(&'static str, Method, &'static str)> {
     let mut reach = Vec::new();
-    for family in FAMILIES.iter().copied().chain(surfaces()) {
+    for family in families {
         let mut candidates: Vec<(Option<Method>, &'static str, bool)> = Vec::new();
         for prefix in family.prefixes() {
             let mut request = Request::builder().uri(*prefix).body(()).expect("a request");
@@ -837,7 +842,13 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
 /// other registered route a confined caller reaches reads as refused.
 #[test]
 fn every_route_python_serves_a_confined_caller_declares_a_scope() {
-    let reach = confined_reach();
+    let by_name: BTreeMap<_, _> = GatewayMount::Native
+        .families(FAMILIES)
+        .into_iter()
+        .chain(surfaces())
+        .map(|family| (family.name(), family))
+        .collect();
+    let reach = confined_reach(by_name.values().copied());
     let walked: Vec<(&str, String, &str)> = reach
         .iter()
         .map(|(family, method, path)| (*family, method.to_string(), *path))
@@ -852,12 +863,6 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
         .collect();
     assert_eq!(missing, Vec::<&(&str, &str, &str)>::new());
 
-    let by_name: BTreeMap<&str, &'static dyn RouteFamily<FrontDoorState>> = FAMILIES
-        .iter()
-        .copied()
-        .chain(surfaces())
-        .map(|family| (family.name(), family))
-        .collect();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for (name, method, path) in reach {

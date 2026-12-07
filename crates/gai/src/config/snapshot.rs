@@ -9,7 +9,7 @@ use gobby_runtime::validation::candidate::{
     LocatedError, LocatedTreeError, document_candidate_located,
 };
 
-use super::{ConfigError, ConfigViolation, DecisionKind, DecisionRoute};
+use super::{AiConfigSnapshot, ConfigError, ConfigViolation, DecisionKind, DecisionRoute};
 
 /// What a stored secret reference starts with.
 const REFERENCE: &str = "$secret:";
@@ -171,6 +171,66 @@ fn kind_name(kind: DecisionKind) -> &'static str {
         DecisionKind::Noul => "noul",
         DecisionKind::Score => "score",
         DecisionKind::Box => "box",
+    }
+}
+
+impl AiConfigSnapshot {
+    /// Effective per-feature candidates from the validated tree. The snapshot currently
+    /// admits stored overrides under `ai.` and `voice.` only.
+    pub(crate) fn feature_candidates(&self) -> Vec<&str> {
+        let mut candidates = Vec::new();
+        feature_candidates(&self.tree, &mut candidates);
+        candidates
+    }
+
+    pub(crate) fn embedding_status_fields(&self) -> Option<(&str, bool, u32)> {
+        let embeddings = field(&self.tree, "embeddings");
+        let model = text(field(embeddings, "model"))?;
+        let api_base = text(field(embeddings, "api_base"));
+        let dim = unsigned(field(embeddings, "dim"))?;
+        Some((
+            model,
+            api_base.is_some_and(|base| !base.trim().is_empty()),
+            dim,
+        ))
+    }
+
+    pub(crate) fn default_decision_provider(&self) -> &'static str {
+        let decisions = field(field(&self.tree, "ai"), "decisions");
+        text(field(decisions, "wire_api"))
+            .and_then(decision_provider)
+            .unwrap_or("systemone")
+    }
+
+    pub(crate) fn decision_uses_override(&self, kind: DecisionKind) -> bool {
+        let decisions = field(field(&self.tree, "ai"), "decisions");
+        *field(field(decisions, "overrides"), kind_name(kind)) != Json::Null
+    }
+}
+
+fn feature_candidates<'a>(value: &'a Json, candidates: &mut Vec<&'a str>) {
+    match value {
+        Json::Object(entries) => {
+            if text(field(value, "profile")).is_some()
+                && let Json::Array(entries) = field(value, "candidates")
+            {
+                candidates.extend(
+                    entries
+                        .iter()
+                        .filter_map(|entry| text(field(entry, "candidate"))),
+                );
+                return;
+            }
+            for (_, entry) in entries {
+                feature_candidates(entry, candidates);
+            }
+        }
+        Json::Array(entries) => {
+            for entry in entries {
+                feature_candidates(entry, candidates);
+            }
+        }
+        _ => {}
     }
 }
 

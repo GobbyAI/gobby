@@ -2503,6 +2503,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower-service",
+ "winapi-util",
 ]
 
 [[package]]
@@ -2510,6 +2511,22 @@ name = "gobby-assets"
 version = "0.5.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "gobby-chat"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
 ]
 
 [[package]]

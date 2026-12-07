@@ -21,6 +21,7 @@ pub mod blockers;
 pub mod bodies;
 pub mod handlers;
 pub mod handoff_guard;
+pub mod native_activation;
 pub mod ports;
 
 pub const RESTART_PATH: &str = "/api/admin/restart";
