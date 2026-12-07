@@ -880,3 +880,112 @@ async fn abort_during_staging_matches_python() {
         "abort precedes building, smoke and unload"
     );
 }
+
+struct RecordingRunner {
+    host: Arc<FixtureHost>,
+    binding: EmbeddingBinding,
+    pool: Arc<Pool>,
+    secrets: Arc<SecretStore>,
+    outcome: mpsc::UnboundedSender<Result<StageOutcome, StageError>>,
+}
+
+impl SwitchRunner for RecordingRunner {
+    fn run(&self, journal: SwitchJournal, control: SwitchControl) -> SwitchRun<'_> {
+        Box::pin(async move {
+            let outcome = gobby_ai::switch::stage_and_record(
+                journal,
+                &self.binding,
+                self.host.as_ref(),
+                &control,
+                &self.pool,
+                &self.secrets,
+            )
+            .await;
+            let result = outcome.as_ref().map(|_| ()).map_err(ToString::to_string);
+            self.outcome
+                .send(outcome)
+                .map_err(|_| "outcome receiver closed".to_owned())?;
+            result
+        })
+    }
+}
+
+#[tokio::test]
+async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
+    let Some(db) = tokio::task::spawn_blocking(StageDb::new).await.unwrap() else {
+        return;
+    };
+    let secrets = RecordingSecrets::default();
+    let captured = captured_snapshot()
+        .embedding_binding(&secrets)
+        .await
+        .expect("open one captured binding");
+    let stage_host = Arc::new(FixtureHost::new([Err(TransportError::Other(KEY.into()))]));
+    let (outcome_tx, mut outcomes) = mpsc::unbounded_channel();
+    let coordinator = db.coordinator(Arc::new(RecordingRunner {
+        host: stage_host.clone(),
+        binding: captured.clone(),
+        pool: db.pool.clone(),
+        secrets: db.secrets.clone(),
+        outcome: outcome_tx,
+    }));
+    let resolve_host = FixtureHost::new([ok(json!({"data":[{"id":MODEL}]})), embedding(DIM, 0)]);
+    let started = tokio::time::timeout(
+        WATCHDOG,
+        coordinator.start_request(request(Some("vllm"), Some(MODEL)), &captured, &resolve_host),
+    )
+    .await
+    .expect("start resolves within the watchdog")
+    .expect("start resolves and launches the switch");
+    resolve_host.assert_drained();
+    assert_eq!(started.status, "started");
+    let run_id = started.run_id.expect("started run id");
+    assert!(run_id.starts_with(&format!("{DIM}-")));
+    assert_eq!(run_id.len(), format!("{DIM}-").len() + 8);
+    assert!(resolve_host.calls.lock().unwrap().iter().all(|call| {
+        call.headers
+            .get("authorization")
+            .and_then(|x| x.to_str().ok())
+            == Some(format!("Bearer {KEY}").as_str())
+    }));
+
+    let outcome = tokio::time::timeout(WATCHDOG, outcomes.recv())
+        .await
+        .expect("staging finishes")
+        .expect("runner reports its outcome");
+    let error = outcome.expect_err("a failed probe cannot advance the stage");
+    assert_eq!(error, StageError::DimensionMismatch);
+    stage_host.assert_drained();
+    assert_eq!(
+        secrets.opens.lock().unwrap().len(),
+        1,
+        "resolution and staging share the one captured credential"
+    );
+
+    let status = tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let status = coordinator.status().await.expect("read switch status");
+            if status.status != "running" {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the runner settles");
+    assert_eq!(status.status, "staging");
+    assert!(status.message.contains("DimensionMismatch"));
+    assert!(!status.message.contains(KEY));
+    let snapshot = EmbeddingGenerationSnapshot::read(&db.pool).await.unwrap();
+    let stored = snapshot
+        .rows
+        .into_iter()
+        .find(|row| row.key == "ai.embeddings.switch_run")
+        .expect("persisted failure journal");
+    assert!(!stored.value.to_string().contains(KEY));
+    let document: SwitchJournal = serde_json::from_value(stored.value).unwrap();
+    assert_eq!(document.run_id, run_id);
+    assert_eq!(document.phase, SwitchPhase::Staging);
+    assert_eq!(document.error.as_deref(), Some("DimensionMismatch"));
+    assert_eq!(document.target_model, MODEL);
+}

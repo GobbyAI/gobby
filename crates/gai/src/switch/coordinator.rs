@@ -11,6 +11,9 @@ use gobby_runtime::{
 };
 use tokio::sync::{Mutex, watch};
 
+use super::{StageError, StageRequest, resolve_target};
+use crate::{config::EmbeddingBinding, host::AiHost};
+
 const ABORT_WAIT: Duration = Duration::from_secs(30);
 const JOURNAL_KEY: &str = "ai.embeddings.switch_run";
 
@@ -25,6 +28,8 @@ pub struct SwitchOperationStatus {
 pub enum CoordinatorError {
     Unavailable,
     Active(String),
+    /// Target resolution failed before any journal was written.
+    Stage(StageError),
 }
 
 struct ControlState {
@@ -58,6 +63,11 @@ impl SwitchControl {
                 .await
                 .expect("the control retains a sender"),
         );
+    }
+
+    /// Whether an abort has been requested; never holds the watch borrow.
+    pub(crate) fn is_abort_requested(&self) -> bool {
+        self.0.borrow().abort_requested
     }
 
     fn request_abort(&self) -> bool {
@@ -141,6 +151,23 @@ impl EmbeddingSwitchCoordinator {
         let reply = reply(Some(&journal.run_id), "started", "Embedding switch started");
         *active = Some(self.launch(journal));
         Ok(reply)
+    }
+
+    /// Resolves the target with the caller's one captured binding, then starts it. Resolution
+    /// makes remote calls, so it runs outside the `active` lock that `status` also takes;
+    /// `start` re-checks the running task and the persisted journal.
+    pub async fn start_request(
+        &self,
+        request: StageRequest<'_>,
+        binding: &EmbeddingBinding,
+        host: &dyn AiHost,
+    ) -> Result<SwitchOperationStatus, CoordinatorError> {
+        reject_running(self.active.lock().await.as_ref())?;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let journal = resolve_target(request, binding, host, Utc::now(), &suffix[..8])
+            .await
+            .map_err(CoordinatorError::Stage)?;
+        self.start(journal).await
     }
 
     pub async fn resume(&self) -> Result<SwitchOperationStatus, CoordinatorError> {

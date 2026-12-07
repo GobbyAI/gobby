@@ -1,11 +1,10 @@
 pub mod catalog;
 pub mod coordinator;
+mod stage;
 
-use chrono::{DateTime, Utc};
+pub use stage::{resolve_target, stage, stage_and_record};
+
 use gobby_core::embedding_generation::SwitchJournal;
-
-use crate::{config::EmbeddingBinding, host::AiHost};
-use coordinator::SwitchControl;
 
 /// Inputs for selecting a target provider and its concrete model.
 pub struct StageRequest<'a> {
@@ -42,23 +41,4 @@ impl std::error::Error for StageError {}
 pub enum StageOutcome {
     Building(Box<SwitchJournal>),
     Aborted,
-}
-
-pub async fn resolve_target(
-    _request: StageRequest<'_>,
-    _binding: &EmbeddingBinding,
-    _host: &dyn AiHost,
-    _now: DateTime<Utc>,
-    _run_suffix: &str,
-) -> Result<SwitchJournal, StageError> {
-    Err(StageError::Unavailable)
-}
-
-pub async fn stage(
-    _journal: SwitchJournal,
-    _binding: &EmbeddingBinding,
-    _host: &dyn AiHost,
-    _control: &SwitchControl,
-) -> Result<StageOutcome, StageError> {
-    Err(StageError::Unavailable)
 }
