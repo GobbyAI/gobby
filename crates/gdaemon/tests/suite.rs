@@ -61,6 +61,9 @@ mod admission_signed;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[cfg(unix)]
+mod ag4_checkouts_admission;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
