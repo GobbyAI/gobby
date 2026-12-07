@@ -1,0 +1,15 @@
+{
+  "chunk": "OBS",
+  "rows": [
+    {
+      "row": "HTTP GET /api/admin/status",
+      "status": "partial",
+      "evidence": "CP-WAVE1-CUT takes ownership of the isolated tool metrics cleanup, metrics archive, span cleanup, unmodeled-observation cleanup, and per-machine resource monitor. S2 owns registration and single-owner proof. The resource iteration reports the runtime-output degradation effect. The binding supplies real RSS and fd sampling and Windows file identity through a safe gobby-core wrapper; Windows log growth is explicitly unsupported until then. Isolated proof: obs_periodic::obs_periodic_iterations_preserve_effects, red 25f250d5a10f73f8c52ca845d0a40b6250f65a27."
+    },
+    {
+      "row": "HTTP GET /api/metrics/snapshots",
+      "status": "partial",
+      "evidence": "CP-WAVE5-CUT takes ownership of the isolated snapshot save and bounded trim iteration. S2 owns registration and single-owner proof. Isolated proof: obs_periodic::obs_periodic_iterations_preserve_effects, red 25f250d5a10f73f8c52ca845d0a40b6250f65a27."
+    }
+  ]
+}

@@ -1,10 +1,13 @@
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_obs::maintenance::{self, IterationError};
-use gobby_obs::resources::{self, ProcessUsage, ResourcePolicy, RuntimeOutput};
+#[cfg(unix)]
+use gobby_obs::resources::ProcessUsage;
+use gobby_obs::resources::{self, ResourcePolicy, RuntimeOutput};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -393,6 +396,7 @@ async fn snapshot_iteration(client: &Client, clock: DateTime<Utc>) {
     );
 }
 
+#[cfg(unix)]
 fn resource_iteration() {
     let directory = tempfile::tempdir().expect("isolated OBS logs");
     let logs = directory.path();
@@ -452,6 +456,33 @@ fn resource_iteration() {
         no_sample,
     );
     assert_eq!(unreadable.runtime_output, RuntimeOutput::Unchanged);
+}
+
+#[cfg(windows)]
+fn resource_iteration() {
+    let directory = tempfile::tempdir().expect("isolated OBS logs");
+    let runtime_log = directory.path().join("runtime.log");
+    fs::write(&runtime_log, [0; 5]).expect("runtime output");
+    let policy = ResourcePolicy {
+        growth_warn_bytes: 0,
+        runtime_max_bytes: 4,
+    };
+    let no_sample = || panic!("unsupported file identity must not sample the process");
+    let outcome =
+        resources::resource_monitor(directory.path(), &runtime_log, None, policy, no_sample);
+    assert!(matches!(outcome.sizes, resources::LogSizes::Unsupported));
+    assert!(outcome.growth.is_none());
+    assert_eq!(outcome.runtime_output, RuntimeOutput::OverLimit);
+    fs::remove_file(&runtime_log).expect("remove runtime output");
+    let outcome = resources::resource_monitor(
+        directory.path(),
+        &runtime_log,
+        Some(&outcome.sizes),
+        policy,
+        no_sample,
+    );
+    assert!(outcome.growth.is_none());
+    assert_eq!(outcome.runtime_output, RuntimeOutput::WithinLimit);
 }
 
 fn cadence_and_defaults() {
