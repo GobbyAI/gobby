@@ -107,6 +107,15 @@ async fn echo(
 
 /// Yields until the invocation behind `carrier` has dropped its receipt, which its task does
 /// as it ends.
+/// Waits for the probe's handler to start, failing at once with the answer of a `call` that
+/// finished first, so a call that never reaches its handler cannot hang the test.
+async fn handler_started<T: std::fmt::Debug>(probe: &Probe, call: &mut tokio::task::JoinHandle<T>) {
+    tokio::select! {
+        () = probe.started.notified() => {}
+        finished = call => panic!("the call finished before its handler started: {finished:?}"),
+    }
+}
+
 async fn released(carrier: &DispatchAuthority) {
     for _ in 0..10_000 {
         if carrier
@@ -224,17 +233,29 @@ impl CallerSessions for Verified {
     }
 }
 
-/// The internal-call leg the runtime needs before it builds its session table; no test here
-/// forwards through it.
-struct NoBackend;
+/// The internal-call leg the runtime needs before it builds its session table. The table
+/// pings the backend before it serves a call on an admitted session, so this answers every
+/// forwarded message with an empty result under the message's own id.
+struct LiveSession;
 
-impl InternalCall for NoBackend {
+impl InternalCall for LiveSession {
     fn forward<'a>(
         &'a self,
         _: &'a Parts,
-        _: OutboundRequest,
+        outbound: OutboundRequest,
     ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
-        Box::pin(async { Err(InternalCallError::Unavailable) })
+        Box::pin(async move {
+            let bytes = to_bytes(outbound.body, usize::MAX)
+                .await
+                .expect("the forwarded body");
+            let message: Value = serde_json::from_slice(&bytes).expect("a JSON-RPC message");
+            let answer = json!({"jsonrpc": "2.0", "id": message["id"], "result": {}});
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(answer.to_string()))
+                .expect("a ping answer"))
+        })
     }
 }
 
@@ -285,7 +306,7 @@ impl Gateway {
         let mut extensions = Extensions::new();
         extensions.insert(tools);
         extensions.insert(probe.slot.clone());
-        extensions.insert(Arc::new(NoBackend) as Arc<dyn InternalCall>);
+        extensions.insert(Arc::new(LiveSession) as Arc<dyn InternalCall>);
         let (status, backend) = watch::channel(BackendStatus::Starting { pid: 100 });
         let started = context(extensions.clone(), Some(backend.clone()));
         let runtime = runtime::start(
@@ -390,13 +411,16 @@ async fn the_mcp_handler_gets_a_live_receipt_of_its_call_that_ends_with_the_answ
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_handler_keeps_its_receipt_until_its_task_ends() {
     let gateway = Gateway::new().await;
-    let answering = tokio::spawn(Gateway::call(
+    let mut answering = tokio::spawn(Gateway::call(
         Arc::clone(&gateway.runtime),
         wait_tool(),
         json!({"timeout": 900}),
     ));
-    gateway.probe.started.notified().await;
-    let answer = answering.await.expect("the call answers");
+    handler_started(&gateway.probe, &mut answering).await;
+    let answer = tokio::time::timeout(Duration::from_secs(2 * 3600), answering)
+        .await
+        .expect("the wrapper answers within its limit")
+        .expect("the call answers");
     assert!(
         answer.contains("mcp_wrapper_timeout"),
         "the wrapper timed the call out: {answer}"
@@ -457,11 +481,11 @@ async fn an_ended_invocation_refuses_new_calls_while_an_earlier_one_is_in_flight
     let gateway = Gateway::new().await;
     let bound = bind_daemon_owned(daemon_owned_scope()).expect("a daemon-owned receipt");
     let carrier = bound.authority().clone();
-    let parked = tokio::spawn({
+    let mut parked = tokio::spawn({
         let (slot, carrier) = (gateway.probe.slot.clone(), carrier.clone());
         async move { slot.call(CARRIER, wait_tool(), Map::new(), &carrier).await }
     });
-    gateway.probe.started.notified().await;
+    handler_started(&gateway.probe, &mut parked).await;
     drop(bound);
     assert_eq!(
         echo(&gateway.probe.slot, &carrier).await,
