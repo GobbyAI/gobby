@@ -627,12 +627,17 @@ const BACKSLASH: u16 = b'\\' as u16;
 /// `make_bat_command_line` and `append_bat_arg` (`library/std/src/sys/args/windows.rs`, Rust
 /// 1.97.0) without forced quoting, NUL-terminated. Refused like std: a script name holding a
 /// quote or ending in a backslash, and an argument holding a line break, which could end the
-/// command early. Also refused: a NUL anywhere, and a verbatim (`\\?\`) script path, which std
-/// rewrites and `cmd.exe` cannot run.
+/// command early. Also refused: a NUL anywhere, a verbatim (`\\?\`) script path, which std
+/// rewrites and `cmd.exe` cannot run, and a script path holding a control character, `%` or
+/// `!`. The path goes to `cmd.exe` quoted and unescaped: inside quotes `&|<>()^` stay literal,
+/// but `%VAR%` still expands (and `!VAR!` would under delayed expansion).
 pub(super) fn batch_command_line(script: &Path, args: &[OsString]) -> Result<Vec<u16>, ChildError> {
     let script: Vec<u16> = script.as_os_str().encode_wide().collect();
     let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
-    if script.contains(&0)
+    let expandable = |unit: u16| {
+        unit < 0x20 || unit == 0x7f || unit == u16::from(b'%') || unit == u16::from(b'!')
+    };
+    if script.iter().any(|&unit| expandable(unit))
         || script.contains(&QUOTE)
         || script.last() == Some(&BACKSLASH)
         || script.starts_with(&verbatim)

@@ -4,7 +4,7 @@ use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{OneShot, attach_to_job, command_line, environment_block};
+use super::{OneShot, attach_to_job, batch_command_line, command_line, environment_block};
 use crate::child::run::{Capture, ChildError, ChildSpec, LeaderExit, RunSpec};
 use crate::child::{EnvPolicy, ProviderEnvironment};
 
@@ -87,6 +87,41 @@ fn command_line_quotes_by_the_c_runtime_rules() {
     assert_eq!(line, expected);
     assert_eq!(
         command_line(Path::new("app.exe"), &[OsString::from("nul\0byte")]),
+        Err(ChildError::InvalidSpec)
+    );
+}
+
+#[test]
+fn batch_command_line_quotes_like_std_and_refuses_an_expandable_script() {
+    let args: Vec<OsString> = ["plain", "", "a b", "100%", r#"say "hi""#, r"tail\"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let script = Path::new(r"C:\Program Files (x86)\run & go.cmd");
+    let line = batch_command_line(script, &args).expect("valid line");
+    let expected = wide(concat!(
+        r#"cmd.exe /e:ON /v:OFF /d /c ""C:\Program Files (x86)\run & go.cmd" plain "" "a b" "#,
+        r#""100%%cd:~,%" "say ""hi""" "tail\\"""#,
+        "\0"
+    ));
+    assert_eq!(line, expected);
+
+    for refused in [
+        r"C:\Tools\a%PATH%.cmd",
+        r"C:\Tools\a!x!.cmd",
+        "C:\\Tools\\a\tb.cmd",
+        r#"C:\Tools\a"b.cmd"#,
+        r"C:\Tools\",
+        r"\\?\C:\Tools\a.cmd",
+    ] {
+        assert_eq!(
+            batch_command_line(Path::new(refused), &[]),
+            Err(ChildError::InvalidSpec),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        batch_command_line(script, &[OsString::from("first\nsecond")]),
         Err(ChildError::InvalidSpec)
     );
 }
