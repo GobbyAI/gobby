@@ -1,0 +1,30 @@
+{
+  "kind": "retry_classes",
+  "rows": {
+    "preflight_timeout": {
+      "status": 503,
+      "body": {"status": "retry", "retry_kind": "preflight_timeout"},
+      "adapter_calls": 0
+    },
+    "adapter_timeout": {
+      "status": 503,
+      "body": {"status": "retry", "retry_kind": "adapter_timeout"},
+      "adapter_calls": 1
+    },
+    "agent_run_identity_pending": {
+      "status": 503,
+      "body": {"status": "retry", "retry_kind": "ingress_backpressure", "reason": "agent_run_identity_pending"},
+      "adapter_calls": 2
+    },
+    "daemon_not_ready": {
+      "status": 503,
+      "body": {"status": "retry", "retry_kind": "ingress_backpressure", "reason": "daemon_not_ready"},
+      "adapter_calls": 3
+    },
+    "manager_unavailable": {
+      "status": 503,
+      "body": {"detail": "HookManager not initialized"},
+      "adapter_calls": 3
+    }
+  }
+}

@@ -1,5 +1,12 @@
 {
   "version": 1,
   "python_sha": "87059340f12118fea74698475f190400f7a1f231",
-  "cases": ["cases/execute_markers.json"]
+  "cases": [
+    "cases/execute_markers.json",
+    "cases/retry_classes.json",
+    "cases/corrected_outcomes.json",
+    "cases/rule_outcomes.json",
+    "cases/rule_pass_failures.json",
+    "cases/delivery_receipts.json"
+  ]
 }

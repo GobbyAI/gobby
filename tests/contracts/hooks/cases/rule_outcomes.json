@@ -1,0 +1,28 @@
+{
+  "kind": "rule_outcomes",
+  "rows": {
+    "context": {
+      "status": 200,
+      "body": {
+        "continue": true,
+        "systemMessage": "\nGobby Session ID: synthetic-app#1 (<session>)",
+        "hookSpecificOutput": {
+          "hookEventName": "UserPromptSubmit",
+          "additionalContext": "synthetic ingress context\n\nGobby Session ID: synthetic-app#1 (<session>)\nCLI-Specific Session ID (external_id): 3f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d\nmachine_id: 7a1e2b3c-4d5e-4f60-8172-839405162738\nproject_id: 5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e"
+        },
+        "_gobby_delivery_receipt": "<receipt>"
+      }
+    },
+    "denial": {
+      "status": 200,
+      "body": {
+        "continue": true,
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "Rule enforced by Gobby: [synthetic-ingress-deny-recursive-remove]\nRecursive removal is not allowed here."
+        }
+      }
+    }
+  }
+}
