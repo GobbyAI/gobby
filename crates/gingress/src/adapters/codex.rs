@@ -68,7 +68,7 @@ pub struct CodexAdapter<'a, 'checkout, B: NodeCheckoutBackend> {
     hook_type: &'a str,
     scope: EpochScope,
     checkout: RefCell<&'a mut CheckoutReads<'checkout, B>>,
-    _observations: &'a dyn CodexObservations,
+    observations: &'a dyn CodexObservations,
 }
 
 impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
@@ -82,7 +82,7 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
             hook_type,
             scope,
             checkout: RefCell::new(checkout),
-            _observations: observations,
+            observations,
         }
     }
 
@@ -260,6 +260,11 @@ impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
             let mut checkout = self.checkout.borrow_mut();
             normalize_tool_fields(&mut **checkout, &mut data, true)
                 .map_err(CodexNormalizationError)?;
+        }
+        if let Some(effort) = self.observations.observed_reasoning_effort(&data) {
+            data.insert("effort".into(), json!(effort));
+        } else {
+            data.remove("effort");
         }
         let mut metadata =
             Map::from_iter([("_native_hook_type".into(), json!(delivery.hook_type))]);
