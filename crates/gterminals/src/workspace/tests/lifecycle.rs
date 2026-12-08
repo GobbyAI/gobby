@@ -366,16 +366,41 @@ async fn guard_revalidates_rows_changed_during_the_probe() -> anyhow::Result<()>
             let (code, text) = result.expect_err(&label);
             assert_eq!(code, "busy", "{label}: {text}");
 
+            // The two fixtures are created at different times, so their timestamps cannot be
+            // compared. Every seed and concurrent change leaves updated_at equal to created_at, so
+            // a row where they differ was written by the refused op.
+            let actual = fixture.snapshot().await?;
+            for table in TABLES {
+                for row in actual[table].as_array().unwrap() {
+                    assert_eq!(
+                        row["updated_at"], row["created_at"],
+                        "{label}: {table} {row}"
+                    );
+                }
+            }
             let expected = Fixture::new().await?;
             expected.seed(&sql).await?;
             assert_eq!(
-                fixture.snapshot().await?,
-                expected.snapshot().await?,
+                without_timestamps(actual),
+                without_timestamps(expected.snapshot().await?),
                 "{label}"
             );
         }
     }
     Ok(())
+}
+
+const TABLES: [&str; 3] = ["workspaces", "tabs", "panes"];
+
+fn without_timestamps(mut snapshot: Value) -> Value {
+    for table in TABLES {
+        for row in snapshot[table].as_array_mut().unwrap() {
+            let row = row.as_object_mut().unwrap();
+            row.remove("created_at");
+            row.remove("updated_at");
+        }
+    }
+    snapshot
 }
 
 /// A second tab of three unbound panes, with `FIRST`'s terminal exited.
