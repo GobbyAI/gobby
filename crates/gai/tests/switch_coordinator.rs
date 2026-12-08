@@ -202,6 +202,48 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
+fn pending_gc_blocks_start_until_cleanup_removes_journal() {
+    let Some(db) = TestDb::new() else { return };
+    runtime().block_on(async {
+        let (coordinator, mut launches) = db.coordinator();
+        let gc = journal(SwitchPhase::Gc);
+        db.persist(None, Some(&gc)).await;
+        let before = EmbeddingGenerationSnapshot::read(&db.pool).await.unwrap();
+        let mut replacement = journal(SwitchPhase::Staging);
+        replacement.run_id = "1024-cafe4081".into();
+
+        assert_eq!(
+            coordinator.start(replacement.clone()).await,
+            Err(CoordinatorError::Active(gc.run_id.clone()))
+        );
+        assert_eq!(db.journal().await, Some(gc.clone()));
+        assert_eq!(
+            EmbeddingGenerationSnapshot::read(&db.pool)
+                .await
+                .unwrap()
+                .revision,
+            before.revision
+        );
+        assert!(matches!(
+            launches.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        db.persist(Some(&gc.run_id), None).await;
+        assert_status(
+            coordinator.start(replacement.clone()).await.unwrap(),
+            Some(&replacement.run_id),
+            "started",
+            "Embedding switch started",
+        );
+        let launch = launched(&mut launches).await;
+        assert_eq!(launch.journal, replacement);
+        launch.finish.send(Ok(())).unwrap();
+        idle(&coordinator).await;
+    });
+}
+
+#[test]
 fn coordinator_matches_python() {
     let Some(db) = TestDb::new() else { return };
     runtime().block_on(async {

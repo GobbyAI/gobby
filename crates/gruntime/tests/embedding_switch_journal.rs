@@ -157,34 +157,32 @@ fn legacy_journal(phase: &str) -> Value {
 }
 
 #[test]
-fn terminal_replacement_accepts_aborted_and_gc() {
-    for phase in ["aborted", "gc"] {
-        with_journal(|_, pool, _, writer, runtime| {
-            runtime.block_on(async {
-                let previous: SwitchJournal =
-                    serde_json::from_value(legacy_journal(phase)).unwrap();
-                let mut replacement: SwitchJournal =
-                    serde_json::from_value(legacy_journal("staging")).unwrap();
-                replacement.run_id = "1024-cafe4081".into();
-                let before = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
-                let observed = writer
-                    .compare_and_set_switch_journal(before.revision, None, Some(&previous))
-                    .await
-                    .unwrap();
+fn terminal_replacement_accepts_aborted() {
+    with_journal(|_, pool, _, writer, runtime| {
+        runtime.block_on(async {
+            let previous: SwitchJournal =
+                serde_json::from_value(legacy_journal("aborted")).unwrap();
+            let mut replacement: SwitchJournal =
+                serde_json::from_value(legacy_journal("staging")).unwrap();
+            replacement.run_id = "1024-cafe4081".into();
+            let before = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
+            let observed = writer
+                .compare_and_set_switch_journal(before.revision, None, Some(&previous))
+                .await
+                .unwrap();
 
-                let written = writer
-                    .replace_terminal_switch_journal(observed, &previous.run_id, &replacement)
-                    .await
-                    .unwrap_or_else(|error| panic!("a new run can replace {phase}: {error}"));
-                let after = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
-                assert_eq!(after.revision, written);
-                assert_eq!(
-                    row(&after, JOURNAL_KEY).value,
-                    serde_json::to_value(replacement).unwrap()
-                );
-            });
+            let written = writer
+                .replace_terminal_switch_journal(observed, &previous.run_id, &replacement)
+                .await
+                .expect("a new run can replace an aborted run");
+            let after = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
+            assert_eq!(after.revision, written);
+            assert_eq!(
+                row(&after, JOURNAL_KEY).value,
+                serde_json::to_value(replacement).unwrap()
+            );
         });
-    }
+    });
 }
 
 #[test]
@@ -198,7 +196,7 @@ fn terminal_replacement_refuses_nonterminal_phases_without_writes() {
                 .await
                 .unwrap()
                 .revision;
-            for phase in ["staging", "building", "flipping", "active"] {
+            for phase in ["staging", "building", "flipping", "active", "gc"] {
                 let previous: SwitchJournal =
                     serde_json::from_value(legacy_journal(phase)).unwrap();
                 let observed = writer
