@@ -1,6 +1,7 @@
 //! Codex adapter authority and boundary cases recorded from live Python
-//! (`tests/fixtures/codex_authority/record_cases.py`): shell cwd proof by delivery scope, and
-//! the unproven-cwd metadata a missing proof leaves. Failure output names case ids only.
+//! (`tests/fixtures/codex_authority/record_cases.py`): shell cwd proof by delivery scope, the
+//! unproven-cwd metadata a missing proof leaves, and the transcript evidence a hub delivery
+//! borrows and a node delivery never does. Failure output names case ids only.
 
 use std::cell::Cell;
 
@@ -27,13 +28,46 @@ const TRANSCRIPT: &str = "<transcript>";
 /// Any absolute path: the recorded event scrubs it to `<path>`.
 const ROLLOUT: &str = "/srv/codex/sessions/rollout.jsonl";
 
-/// Observations that hold no evidence, counting the transcript lookups the adapter asks for.
+/// The transcript evidence Python's own read returned for the case (none when the case
+/// records none), counting the lookups the adapter asks for.
 #[derive(Default)]
-struct NoEvidence {
+struct Recorded {
+    pending: Option<PendingShell>,
+    result: Option<CommandExecutionResult>,
     transcript_lookups: Cell<usize>,
 }
 
-impl CodexObservations for NoEvidence {
+impl Recorded {
+    fn from_case(case: &Value) -> Self {
+        let observations = &case["observations"];
+        let pending = &observations["pending_shell_call"];
+        let pending = if let Some(proven) = pending.get("proven") {
+            Some(PendingShell::Proven {
+                workdir: text(&proven["workdir"]),
+                outer_call_id: proven["outer_call_id"].as_str().map(str::to_owned),
+            })
+        } else {
+            pending.get("refused").map(|refused| PendingShell::Refused {
+                reason: text(&refused["reason"]),
+            })
+        };
+        let result = &observations["command_execution_result"];
+        let result = result.is_object().then(|| CommandExecutionResult {
+            command: text(&result["command"]),
+            cwd: result["cwd"].as_str().map(str::to_owned),
+            exit_code: result["exit_code"].as_i64().expect("exit code"),
+            success: result["success"].as_bool().expect("success"),
+            output: text(&result["output"]),
+        });
+        Self {
+            pending,
+            result,
+            transcript_lookups: Cell::new(0),
+        }
+    }
+}
+
+impl CodexObservations for Recorded {
     fn observed_reasoning_effort(&self, _data: &Map<String, Value>) -> Option<String> {
         None
     }
@@ -45,7 +79,7 @@ impl CodexObservations for NoEvidence {
     ) -> Option<PendingShell> {
         self.transcript_lookups
             .set(self.transcript_lookups.get() + 1);
-        None
+        self.pending.clone()
     }
 
     fn command_execution_result(
@@ -54,13 +88,18 @@ impl CodexObservations for NoEvidence {
     ) -> Option<CommandExecutionResult> {
         self.transcript_lookups
             .set(self.transcript_lookups.get() + 1);
-        None
+        self.result.clone()
     }
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().expect("string field").to_owned()
 }
 
 fn cases(file: &str) -> Vec<Value> {
     let text = match file {
         "no_transcript.json" => include_str!("fixtures/codex_authority/no_transcript.json"),
+        "transcript.json" => include_str!("fixtures/codex_authority/transcript.json"),
         other => panic!("unknown case file {other}"),
     };
     let mut document: Value = serde_json::from_str(text).expect("recorded case file is JSON");
@@ -85,16 +124,15 @@ fn payload(case: &Value) -> Value {
     payload
 }
 
-#[test]
-fn codex_shell_cwd_proof_without_transcript_matches_python() {
-    let cases = cases("no_transcript.json");
-    assert_eq!(cases.len(), 6, "recorded no-transcript cases");
+/// Replays each recorded case and returns its mismatches. A node delivery must leave every
+/// transcript lookup unasked and make no unexpected node checkout reads.
+fn replay(cases: Vec<Value>) -> Vec<String> {
     let mut mismatches = Vec::new();
     for case in cases {
         let id = case["id"].as_str().expect("case id");
         let hook = case["hook_type"].as_str().expect("case hook type");
         let scope = scope(&case);
-        let observations = NoEvidence::default();
+        let observations = Recorded::from_case(&case);
         let local = LocalCheckout::default();
         let mut backend = ScriptedCheckout::default();
         let mut checkout = CheckoutReads::new(scope, "/srv/app", &local, &mut backend);
@@ -123,5 +161,21 @@ fn codex_shell_cwd_proof_without_transcript_matches_python() {
             mismatches.push(format!("{id}: unexpected node checkout reads"));
         }
     }
+    mismatches
+}
+
+#[test]
+fn codex_shell_cwd_proof_without_transcript_matches_python() {
+    let cases = cases("no_transcript.json");
+    assert_eq!(cases.len(), 6, "recorded no-transcript cases");
+    let mismatches = replay(cases);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn codex_transcript_evidence_by_scope_matches_python() {
+    let cases = cases("transcript.json");
+    assert_eq!(cases.len(), 8, "recorded transcript cases");
+    let mismatches = replay(cases);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

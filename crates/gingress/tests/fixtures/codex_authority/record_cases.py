@@ -24,7 +24,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from gobby.adapters.codex_impl.hooks_adapter import CodexHooksAdapter
+from gobby.adapters.codex_impl.hooks_adapter import (
+    CodexHooksAdapter,
+    _command_execution_result,
+    _pending_shell_lookup,
+)
 from gobby.hooks import checkout_reads
 from tests.contracts.adapters_recorder import NODE_MACHINE_ID, _hub_machine
 from tests.contracts.rules_recorder import RECORD_ENV, _jsonable
@@ -60,6 +64,34 @@ def _translate(case: dict[str, Any], payload: dict[str, Any]) -> Any:
         loop.close()
 
 
+def _observations(case: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """The evidence the hub's own transcript read yields for this payload, whatever the scope.
+
+    A replay injects it as the case's observations, so a node case holds the same evidence a
+    local one would and must leave it unused.
+    """
+    path = payload.get("transcript_path")
+    tool_input = payload.get("tool_input")
+    if not isinstance(path, str) or not isinstance(tool_input, dict):
+        return {"pending_shell_call": None, "command_execution_result": None}
+    pending = None
+    if case["hook_type"] == "PreToolUse":
+        lookup = _pending_shell_lookup(path, tool_input["command"])
+        pending = (
+            {"refused": {"reason": lookup.refusal}}
+            if lookup.workdir is None
+            else {"proven": {"workdir": lookup.workdir, "outer_call_id": lookup.outer_call_id}}
+        )
+    result = None
+    if case["hook_type"] == "PostToolUse":
+        recovered = _command_execution_result(payload)
+        if recovered is not None:
+            result = {
+                key: recovered[key] for key in ("command", "cwd", "exit_code", "success", "output")
+            }
+    return {"pending_shell_call": pending, "command_execution_result": result}
+
+
 def record_case(case: dict[str, Any]) -> None:
     with tempfile.TemporaryDirectory() as directory:
         rollout = Path(directory) / "rollout.jsonl"
@@ -67,8 +99,10 @@ def record_case(case: dict[str, Any]) -> None:
         if text is not None:
             rollout.write_text(text)
         case["transcript_text"] = text
+        payload = _payload(case, rollout)
         with _hub_machine():
-            event = _translate(case, _payload(case, rollout))
+            case["observations"] = _jsonable(_observations(case, copy.deepcopy(payload)))
+            event = _translate(case, payload)
     case["expect"] = {"event": _jsonable(event)}
 
 
