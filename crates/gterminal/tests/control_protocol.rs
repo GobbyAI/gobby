@@ -783,6 +783,52 @@ fn attach_input_frames(
 }
 
 #[test]
+fn second_attach_on_the_same_frame_socket_retires_the_previous_id() {
+    use gobby_terminal::protocol::{
+        ClientMessage, ServerMessage, DEFAULT_MAX_ATTACHMENTS_PER_TERMINAL,
+    };
+
+    let dir = temp_socket_dir();
+    let token = "control-token-replace-frame";
+    write_token(dir.path(), token);
+    std::fs::write(
+        dir.path().join("bootstrap.yaml"),
+        format!("api_key: {}\n", embed_support::LOCAL),
+    )
+    .expect("write isolated frame credentials");
+    let (mut child, mut requests) = authed(dir.path(), token);
+    let pane = committed_pane(
+        &mut child,
+        &mut requests,
+        1,
+        "replace-frame",
+        "exec sleep 60",
+    );
+    let (mut frames, mut previous) = attach_input_frames(&child, &pane.host_terminal_id);
+
+    for _ in 0..DEFAULT_MAX_ATTACHMENTS_PER_TERMINAL {
+        embed_support::write_msg(
+            &mut frames,
+            &ClientMessage::AttachTerminal {
+                host_terminal_id: pane.host_terminal_id.clone(),
+                reservation_id: None,
+            },
+        );
+        let reply = frame_reply(&mut frames);
+        assert!(
+            matches!(&reply, ServerMessage::Attached { host_attachment_id, .. } if *host_attachment_id != previous),
+            "replacing one frame attachment consumed extra capacity: {reply:?}",
+        );
+        if let ServerMessage::Attached {
+            host_attachment_id, ..
+        } = reply
+        {
+            previous = host_attachment_id;
+        }
+    }
+}
+
+#[test]
 fn bound_input_emits_input_activity_without_a_grant() {
     use gobby_terminal::protocol::ClientMessage;
 

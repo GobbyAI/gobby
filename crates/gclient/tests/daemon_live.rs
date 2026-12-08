@@ -1291,6 +1291,49 @@ async fn correlation_maps_drain_on_every_terminal_path() {
 }
 
 #[tokio::test]
+async fn malformed_attachment_message_keeps_unrelated_output_on_the_same_socket() {
+    let mock = MockDaemon::start("local-token").await;
+    let daemon = LiveDaemon::connect(mock.url(), "local-token")
+        .await
+        .expect("connect");
+    let (before, mut events) = daemon.subscribe();
+    mock.wait_for_websocket().await;
+    mock.send_event(json!({
+        "type": "terminal_control_result",
+        "attachment_id": "bad-attachment",
+        "granted": false,
+        "reason": "stale_attachment",
+        "lease_generation": null,
+    }));
+    mock.send_event(json!({
+        "type": "terminal_output",
+        "terminal_id": "healthy-terminal",
+        "attachment_id": "healthy-attachment",
+        "data": "still connected",
+    }));
+
+    let next = timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await.expect("daemon event") {
+                event @ (DaemonEvent::Output(_) | DaemonEvent::Disconnected { .. }) => break event,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("reader did not report either output or disconnect");
+    assert!(
+        matches!(&next, DaemonEvent::Output(value)
+            if value["attachment_id"] == "healthy-attachment" && value["data"] == "still connected"),
+        "a malformed reply interrupted an unrelated attachment: {next:?}",
+    );
+    let (after, _) = daemon.subscribe();
+    assert!(after.ready);
+    assert_eq!(after.generation, before.generation);
+    mock.shutdown().await;
+}
+
+#[tokio::test]
 async fn fragment_reassembly_bounds_hold_under_saturation() {
     async fn send_fragment(
         mock: &MockDaemon,
