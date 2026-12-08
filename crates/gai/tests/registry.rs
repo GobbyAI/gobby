@@ -199,6 +199,95 @@ async fn agy_probe_is_once_per_executable_identity() {
 }
 
 #[test]
+fn registry_includes_external_feature_candidate_overrides() {
+    let registry = registry(json!({
+        "code_index.symbol_summary.candidates": ["codex/fixture-registry-external"],
+    }));
+    let text = registry.status(Capability::TextGenerate);
+    let codex = text
+        .bindings
+        .iter()
+        .find(|binding| binding.provider == "codex")
+        .unwrap();
+    assert!(
+        codex
+            .models
+            .iter()
+            .any(|model| model == "fixture-registry-external")
+    );
+}
+
+#[test]
+fn registry_collects_all_external_feature_candidates_in_python_order() {
+    // DaemonConfig field order, including nested feature models.
+    let sections = [
+        "session_summary",
+        "gobby-tasks.expansion",
+        "gobby-tasks.validation",
+        "recommend_tools",
+        "tool_summarizer",
+        "import_mcp_server",
+        "memory.kg",
+        "memory.dream",
+        "session_feedback.review",
+        "project_verification_synthesis",
+        "pipelines.prompt_step",
+        "chat",
+        "merge_resolution",
+        "skill_description",
+        "code_index.symbol_summary",
+        "code_index.community_label",
+    ];
+    let mut values = serde_json::Map::new();
+    let models: Vec<_> = sections
+        .iter()
+        .enumerate()
+        .map(|(index, section)| {
+            let model = format!("fixture-registry-external-{index}");
+            values.insert(
+                format!("{section}.candidates"),
+                json!([format!("codex/{model}")]),
+            );
+            model
+        })
+        .collect();
+    let registry = registry(Value::Object(values));
+    let text = registry.status(Capability::TextGenerate);
+    let codex = text
+        .bindings
+        .iter()
+        .find(|binding| binding.provider == "codex")
+        .unwrap();
+    assert_eq!(codex.models, models);
+}
+
+#[test]
+fn registry_feature_models_use_generation_profile_defaults_without_duplicates() {
+    let registry = registry(json!({
+        "ai.generation.profile_defaults.feature_low": ["codex/fixture-profile-low"],
+        "ai.generation.profile_defaults.feature_mid": ["codex/fixture-profile-mid"],
+        "ai.generation.profile_defaults.feature_high": ["codex/fixture-profile-high"],
+        "session_summary.candidates": ["codex/fixture-explicit"],
+        "gobby-tasks.expansion.candidates": ["codex/fixture-explicit"],
+    }));
+    let text = registry.status(Capability::TextGenerate);
+    let codex = text
+        .bindings
+        .iter()
+        .find(|binding| binding.provider == "codex")
+        .unwrap();
+    assert_eq!(
+        codex.models,
+        [
+            "fixture-explicit",
+            "fixture-profile-mid",
+            "fixture-profile-low",
+            "fixture-profile-high"
+        ]
+    );
+}
+
+#[test]
 fn registry_matches_python_builder() {
     let registry = registry(json!({
         "ai.generation.endpoints.alpha.api_base": "https://alpha.example.test/v1",
