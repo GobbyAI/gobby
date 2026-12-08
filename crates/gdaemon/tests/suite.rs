@@ -67,6 +67,9 @@ mod ag4_checkouts_admission;
 #[path = "ai_family_shells.rs"]
 mod ai_family_shells;
 
+#[path = "auth_family.rs"]
+mod auth_family;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
@@ -286,6 +289,8 @@ mod recovery_serve;
 #[path = "release_workflow.rs"]
 mod release_workflow;
 
+mod route_fallback;
+
 #[path = "run_modes.rs"]
 mod run_modes;
 
@@ -322,6 +327,22 @@ mod startup_readiness_config;
 #[path = "startup_sequence.rs"]
 #[cfg(unix)]
 mod startup_sequence;
+
+mod terminal_family_inventory;
+#[cfg(unix)]
+mod terminal_family_tools;
+mod terminal_family_writes;
+mod terminal_family_ws;
+
+#[path = "ui_dispatch.rs"]
+mod ui_dispatch;
+
+#[path = "ui_lifecycle.rs"]
+#[cfg(unix)]
+mod ui_lifecycle;
+
+#[cfg(unix)]
+mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;

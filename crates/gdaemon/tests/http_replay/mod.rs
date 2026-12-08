@@ -14,7 +14,19 @@
 
 mod adapters;
 #[cfg(unix)]
+mod admin_auth_binding;
+#[cfg(unix)]
 mod admin_lifecycle;
+#[cfg(test)]
+mod auth_bootstrap;
+#[cfg(test)]
+mod auth_keys;
+#[cfg(test)]
+mod auth_login;
+#[cfg(test)]
+mod auth_sign_in;
+#[cfg(test)]
+mod auth_status;
 mod b64_json;
 mod backend;
 pub(crate) mod body_placeholders;
@@ -730,7 +742,7 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 /// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
 /// `@pattern@` sits inside a string, not as the whole of it, and is expanded by
 /// [`with_pattern_samples`] instead.
-fn expanded(value: Value, window: &Window) -> Value {
+pub(crate) fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
 }

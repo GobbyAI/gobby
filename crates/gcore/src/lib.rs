@@ -121,6 +121,9 @@ pub mod recovery_step;
 #[cfg(feature = "route-family")]
 pub mod route_family;
 
+#[cfg(any(test, feature = "vite-process"))]
+pub mod vite_process;
+
 #[cfg(test)]
 pub(crate) mod test_http;
 #[cfg(test)]

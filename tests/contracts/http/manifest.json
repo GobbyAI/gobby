@@ -71,7 +71,7 @@
       "origin": "python"
     },
     "auth": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "front_door": {
@@ -112,6 +112,10 @@
     },
     "code_index": {
       "parity": "native",
+      "origin": "python"
+    },
+    "ui": {
+      "parity": "proxy",
       "origin": "python"
     }
   }
