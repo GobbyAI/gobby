@@ -23,7 +23,7 @@ use tower_service::Service;
 const PROMPT: &str = "Describe the synthetic fixture.";
 const ANSWER: &str = "The synthetic fixture is ready.";
 const ENDPOINT_KEY: &str = "synthetic-generation-key-sentinel";
-const ENDPOINTS: [(&str, &str); 11] = [
+const ENDPOINTS: [(&str, &str); 12] = [
     ("synthetic-answer", "openai-compatible"),
     ("synthetic-bad", "openai-compatible"),
     ("synthetic-blank", "openai-compatible"),
@@ -31,6 +31,7 @@ const ENDPOINTS: [(&str, &str); 11] = [
     ("synthetic-held", "openai-compatible"),
     ("synthetic-keyless", "openai-compatible"),
     ("synthetic-wait", "openai-compatible"),
+    ("synthetic-wait-two", "openai-compatible"),
     ("synthetic-rate", "openai-compatible"),
     ("synthetic-vllm", "vllm"),
     ("synthetic-lmstudio", "lmstudio"),
@@ -52,7 +53,11 @@ impl AiHost for RecordingHost {
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
         assert_generation_path(&request);
         assert_endpoint_key(&request);
-        let held = request.method == Method::POST && endpoint_name(&request) == "synthetic-wait";
+        let held = request.method == Method::POST
+            && matches!(
+                endpoint_name(&request),
+                "synthetic-wait" | "synthetic-wait-two"
+            );
         let response = provider_reply(&request);
         self.requests
             .lock()
@@ -450,6 +455,9 @@ async fn candidate_order_and_failure_gate_match_python() {
     replay(catalog!("prompt_echo_fallback"), &config, json!({})).await;
     replay(catalog!("all_unavailable"), &config, json!({})).await;
 
+    let mut config = config;
+    config["ai.generation.profile_defaults.feature_high"] =
+        json!(["endpoint:synthetic-rate/healthy-model"]);
     let (mut router, host) = harness(Some(config));
     let payload = json!({
         "prompt": PROMPT,
@@ -458,13 +466,16 @@ async fn candidate_order_and_failure_gate_match_python() {
             "endpoint:synthetic-rate/healthy-model"
         ],
     });
-    let response = generate(&mut router, "first rate limit", &payload, StatusCode::OK).await;
-    assert_eq!(response["provider"], "endpoint:synthetic-rate");
-    assert_eq!(response["model"], "healthy-model");
-    assert_eq!(
-        post_models(&host.take_requests()),
-        ["synthetic-rate-model", "healthy-model"]
-    );
+    // _text_generation_service.py:249-283 opens the per-model breaker after eight failures.
+    for _ in 0..8 {
+        let response = generate(&mut router, "rate limit", &payload, StatusCode::OK).await;
+        assert_eq!(response["provider"], "endpoint:synthetic-rate");
+        assert_eq!(response["model"], "healthy-model");
+        assert_eq!(
+            post_models(&host.take_requests()),
+            ["synthetic-rate-model", "healthy-model"]
+        );
+    }
 
     let response = generate(&mut router, "open model breaker", &payload, StatusCode::OK).await;
     assert_eq!(response["model"], "healthy-model");
@@ -501,7 +512,7 @@ async fn assert_generation_budgets(config: &Value) {
         &json!({
             "prompt": PROMPT,
             "candidates": [
-                "endpoint:synthetic-wait/first-model",
+                "endpoint:synthetic-wait/synthetic-wait-model",
                 "endpoint:synthetic-answer/synthetic-answer-model",
             ],
             "candidate_timeout_seconds": 6,
@@ -519,7 +530,7 @@ async fn assert_generation_budgets(config: &Value) {
     );
     assert_eq!(
         post_models(&host.take_requests()),
-        ["first-model", "synthetic-answer-model"],
+        ["synthetic-wait-model", "synthetic-answer-model"],
         "one fast timeout precedes fallback"
     );
 
@@ -531,8 +542,8 @@ async fn assert_generation_budgets(config: &Value) {
         &json!({
             "prompt": PROMPT,
             "candidates": [
-                "endpoint:synthetic-wait/first-model",
-                "endpoint:synthetic-wait/second-model",
+                "endpoint:synthetic-wait/synthetic-wait-model",
+                "endpoint:synthetic-wait-two/synthetic-wait-two-model",
                 "endpoint:synthetic-answer/synthetic-answer-model",
             ],
             "candidate_timeout_seconds": 6,
@@ -550,7 +561,7 @@ async fn assert_generation_budgets(config: &Value) {
     );
     assert_eq!(
         post_models(&host.take_requests()),
-        ["first-model", "second-model"],
+        ["synthetic-wait-model", "synthetic-wait-two-model"],
         "aggregate deadline cancels the second attempt before fallback"
     );
 }
