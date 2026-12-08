@@ -8,8 +8,9 @@
 //! and snippet extraction come from `gobby_core::tool_error_text`; stored-record normalization
 //! comes from `gobby_sessions::open_tool_errors`.
 //!
-//! The error snippet is private session state. No public output carries it: neither
-//! [`ToolFailureObservation::to_public_json`] nor any `Debug` rendering.
+//! The identity and the error snippet are private session state: the identity is the dedup
+//! key, and neither renders in `Debug`. [`PublicDiagnostic`] is the only public surface, and it
+//! carries no input text.
 
 use std::fmt;
 
@@ -18,7 +19,7 @@ use gobby_core::tool_error_text::{
     bounded_identity, canonical_json, digest, extract_error_snippet,
 };
 use gobby_sessions::open_tool_errors::normalize_open_tool_error_records;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 /// tool_error_tracker.py:26, `_COMMAND_PREFIX_CHARS`.
 const COMMAND_PREFIX_CHARS: usize = 80;
@@ -63,13 +64,20 @@ const PUBLIC_MESSAGE: &str = "unknown tool failure";
 const PUBLIC_REASON: &str = "tool_failure";
 const PUBLIC_CLASS: &str = "tool_error";
 
-/// One open-tool-error identity: the bounded routed tool and its exact target key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One open-tool-error identity: the bounded routed tool and its exact target key. It is the
+/// private dedup key; its `Debug` form redacts both fields, since a target can quote a command.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenToolErrorIdentity {
     /// The bounded tool identity, `server/tool` for a routed MCP call.
     pub tool: String,
     /// The exact-match target key (`extract_target_key`).
     pub target: String,
+}
+
+impl fmt::Debug for OpenToolErrorIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("OpenToolErrorIdentity(<redacted>)")
+    }
 }
 
 /// The sanitized error snippet a failure stores privately. Its `Debug` form is redacted, and
@@ -96,10 +104,10 @@ impl fmt::Debug for ErrorSnippet {
 pub enum PublicDiagnostic {
     /// No public diagnostic: serializes to `""`.
     Empty,
-    /// A structured or opaque failure: the fixed message, reason and class, plus the bounded
-    /// `task_id` the tool result carried as a string, if any.
+    /// A structured or opaque failure: the fixed message, reason and class, plus the
+    /// `task_id` the tool result carried, when it is a valid identifier.
     ToolFailure {
-        /// The result's `task_id`, sanitized and bounded.
+        /// The result's `task_id` when it passes [`public_task_id`]; otherwise omitted.
         task_id: Option<String>,
     },
 }
@@ -161,37 +169,6 @@ impl ToolFailureObservation {
                 public_diagnostics, ..
             } => public_diagnostics.clone(),
             Self::WrapperEcho | Self::Succeeded { .. } => PublicDiagnostic::Empty,
-        }
-    }
-
-    /// The public shape. It never carries the error snippet:
-    /// - wrapper echo: `{"wrapper_echo": true, "recorded": false, "public_diagnostics": ""}`;
-    /// - failure: `{"tool", "target", "wrapper_echo": false, "public_diagnostics"}`;
-    /// - success: the failure shape plus `"resolved": true`, with `""` diagnostics.
-    pub fn to_public_json(&self) -> Value {
-        match self {
-            Self::WrapperEcho => json!({
-                "wrapper_echo": true,
-                "recorded": false,
-                "public_diagnostics": "",
-            }),
-            Self::Failed {
-                identity,
-                public_diagnostics,
-                ..
-            } => json!({
-                "tool": identity.tool,
-                "target": identity.target,
-                "wrapper_echo": false,
-                "public_diagnostics": public_diagnostics.to_json(),
-            }),
-            Self::Succeeded { identity } => json!({
-                "tool": identity.tool,
-                "target": identity.target,
-                "wrapper_echo": false,
-                "resolved": true,
-                "public_diagnostics": "",
-            }),
         }
     }
 }
@@ -414,8 +391,13 @@ fn python_str(value: &Value) -> String {
 /// The public diagnostic of a failure. A result whose error is one flat, nonempty string (a
 /// bare string result, or a first `error`/`errors` field holding one) gets none: the CLI
 /// already shows that text to its own agent and the private record keeps it. Any structured
-/// or absent error gets the fixed class, never its text; only a string `task_id` on the
-/// result crosses, sanitized and bounded.
+/// or absent error gets the fixed class, never its text; only a `task_id` on the result that
+/// is a valid identifier ([`public_task_id`]) crosses.
+///
+/// No Python source defines this rule: the tracker stores the snippet and returns nothing
+/// public. The shape is inferred from the RULE-1H reds (rule_1h_evidence.rs,
+/// `public_tool_error_omits_raw_credential_text` and `open_tool_errors_match_python`) and
+/// reviewed under D106.
 fn public_diagnostic(data: &Map<String, Value>) -> PublicDiagnostic {
     let result = RESULT_KEYS
         .iter()
@@ -426,8 +408,21 @@ fn public_diagnostic(data: &Map<String, Value>) -> PublicDiagnostic {
     let task_id = result
         .and_then(|value| value.get("task_id"))
         .and_then(Value::as_str)
-        .map(bounded_identity);
+        .and_then(public_task_id);
     PublicDiagnostic::ToolFailure { task_id }
+}
+
+/// The longest `task_id` a public diagnostic carries.
+const PUBLIC_TASK_ID_MAX_CHARS: usize = 128;
+
+/// A result's `task_id` as public text, only when it is an identifier: 1 to 128 ASCII letters,
+/// digits, `-`, `_`, `.`, `:` or `#`. Anything else is untrusted result text and is omitted.
+pub fn public_task_id(value: &str) -> Option<String> {
+    let valid = (1..=PUBLIC_TASK_ID_MAX_CHARS).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:#".contains(&byte));
+    valid.then(|| value.to_owned())
 }
 
 /// Whether the result's error is a flat nonempty string, visiting `error` then `errors` as

@@ -16,7 +16,7 @@ use gobby_workflows::evidence::receipt::{
 };
 use gobby_workflows::evidence::snapshot_cache::{CacheEntry, plan_store};
 use gobby_workflows::evidence::snapshots::resume_from_checkpoint;
-use gobby_workflows::evidence::tool_errors::observe_tool_failure;
+use gobby_workflows::evidence::tool_errors::{ToolFailureObservation, observe_tool_failure};
 use gobby_workflows::evidence::{
     EvidenceReadUnavailable, EvidenceRefusal, ReverseRequest, SuffixRequest,
     TranscriptEvidenceReads, TranscriptHandle, TranscriptScope,
@@ -129,6 +129,22 @@ fn scope(value: &Value) -> TranscriptScope {
     }
 }
 
+/// The comparison shape the reds pin. The identity is the private dedup key, read here only
+/// to compare it; src renders nothing public but `PublicDiagnostic`.
+fn observation_json(observation: &ToolFailureObservation) -> Value {
+    let Some(identity) = observation.identity() else {
+        return json!({"wrapper_echo": true, "recorded": false, "public_diagnostics": ""});
+    };
+    let mut shape = json!({
+        "tool": identity.tool, "target": identity.target, "wrapper_echo": false,
+        "public_diagnostics": observation.public_diagnostics().to_json()
+    });
+    if let ToolFailureObservation::Succeeded { .. } = observation {
+        shape["resolved"] = json!(true);
+    }
+    shape
+}
+
 fn refusal(refusal: EvidenceRefusal) -> Failure {
     match refusal {
         EvidenceRefusal::ScopeDenied => Failure::ScopeDenied,
@@ -234,7 +250,7 @@ pub fn run(case: EvidenceCase, input: Value, mut read: Reader<'_>) -> Outcome {
             let plan = plan_store(input["payload_bytes"].as_u64().unwrap_or(0), &entries);
             json!({"stored": plan.stored, "evicted": plan.evicted})
         }
-        EvidenceCase::OpenToolError => observe_tool_failure(&input).to_public_json(),
+        EvidenceCase::OpenToolError => observation_json(&observe_tool_failure(&input)),
         EvidenceCase::RecoveryCredit => {
             let recovery = match input["recovery"].as_str() {
                 Some("pending") => RecoveryState::Pending {

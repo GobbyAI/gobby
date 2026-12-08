@@ -695,3 +695,90 @@ fn evidence_cannot_credit_pending_recovery() {
         Err(Failure::PendingRecovery { boundary: 42 }),
     );
 }
+
+#[test]
+fn succeeded_tool_outcome_resolves_its_identity_with_no_diagnostic() {
+    // tool_error_tracker.py:378-396: any outcome but an exact `is_failure: true`
+    // resolves the identity's open errors and says nothing public.
+    for is_failure in [json!(false), json!("true"), Value::Null] {
+        check(
+            EvidenceCase::OpenToolError,
+            json!({"tool_name": "Bash", "tool_input": {"command": COMMAND}, "tool_result": {"output": "ok"}, "is_failure": is_failure}),
+            [],
+            Ok(json!({
+                "tool": "Bash", "target": format!("{COMMAND}#9e4ccea5"),
+                "wrapper_echo": false, "resolved": true, "public_diagnostics": ""
+            })),
+        );
+    }
+}
+
+#[test]
+fn public_task_id_must_be_an_identifier() {
+    // D106: a result's task_id crosses into the public diagnostic only as an
+    // identifier; other result text is omitted, never bounded and rendered.
+    const SENTINEL: &str = "SYNTHETIC_CREDENTIAL_DO_NOT_RENDER_5D17";
+    let fixed = json!({
+        "message": "unknown tool failure", "reason": "tool_failure", "class": "tool_error"
+    });
+    for task_id in [
+        json!(format!("token {SENTINEL}")),
+        json!(format!("{SENTINEL}\n")),
+        json!(format!("{SENTINEL}/{SENTINEL}")),
+        json!("t".repeat(129)),
+        json!(""),
+        json!(781),
+    ] {
+        let event = json!({
+            "tool_name": "SyntheticTool", "tool_input": {},
+            "tool_result": {"task_id": task_id}, "is_failure": true
+        });
+        let result = run(EvidenceCase::OpenToolError, event, &mut |_| {
+            Err(Failure::ReadUnavailable)
+        });
+        assert_eq!(
+            result.as_ref().map(|value| &value["public_diagnostics"]),
+            Ok(&fixed)
+        );
+        assert!(
+            !result.is_ok_and(|value| value["public_diagnostics"].to_string().contains(SENTINEL))
+        );
+    }
+    for task_id in [
+        "t".repeat(128),
+        "gobby#26019".to_owned(),
+        "a-b_c.d:e".to_owned(),
+    ] {
+        let event = json!({
+            "tool_name": "SyntheticTool", "tool_input": {},
+            "tool_result": {"task_id": task_id}, "is_failure": true
+        });
+        let result = run(EvidenceCase::OpenToolError, event, &mut |_| {
+            Err(Failure::ReadUnavailable)
+        });
+        let expected = json!({
+            "message": fixed["message"], "reason": fixed["reason"], "class": fixed["class"],
+            "task_id": task_id
+        });
+        assert_eq!(
+            result.as_ref().map(|value| &value["public_diagnostics"]),
+            Ok(&expected)
+        );
+    }
+}
+
+#[test]
+fn tool_failure_debug_redacts_identity_and_snippet() {
+    // The identity is the private dedup key and can quote a command; neither it
+    // nor the error snippet renders in Debug.
+    const SENTINEL: &str = "SYNTHETIC_CREDENTIAL_DO_NOT_RENDER_9B44";
+    for is_failure in [true, false] {
+        let observation = gobby_workflows::evidence::tool_errors::observe_tool_failure(&json!({
+            "tool_name": "Bash", "tool_input": {"command": format!("export TOKEN={SENTINEL}")},
+            "tool_result": {"error": format!("denied {SENTINEL}")}, "is_failure": is_failure
+        }));
+        let rendered = format!("{observation:?}");
+        assert!(!rendered.contains(SENTINEL), "{rendered}");
+        assert!(!rendered.contains("TOKEN"), "{rendered}");
+    }
+}
