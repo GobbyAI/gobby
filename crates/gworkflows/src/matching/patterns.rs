@@ -1,5 +1,7 @@
 //! Compiled user patterns use the linear regex engine first.
 
+mod anchors;
+
 use std::error::Error;
 use std::fmt;
 use std::ops::Range;
@@ -20,6 +22,8 @@ enum CompiledEngine {
 pub struct CompiledPattern {
     engine: CompiledEngine,
     verbose: bool,
+    /// The last native group is the hidden final newline of a trailing `$` (see `anchors`).
+    final_newline: bool,
 }
 
 impl fmt::Debug for CompiledPattern {
@@ -108,14 +112,19 @@ impl fmt::Display for PatternRuntimeError {
 
 impl Error for PatternRuntimeError {}
 
-/// Compile the exact user pattern, trying the fallback only on a linear-engine error.
+/// Compile the user pattern with Python's end anchors, trying the fallback only on a
+/// linear-engine error.
 pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
     let verbose = uses_verbose_flag(pattern);
-    let engine = match regex::Regex::new(pattern) {
+    let anchors::Anchored {
+        pattern,
+        final_newline,
+    } = anchors::python_anchors(pattern);
+    let engine = match regex::Regex::new(&pattern) {
         Ok(regex) => CompiledEngine::Linear(regex),
         Err(linear) => {
             let regex =
-                fancy_regex::Regex::new(pattern).map_err(|fallback| PatternIncompatible {
+                fancy_regex::Regex::new(&pattern).map_err(|fallback| PatternIncompatible {
                     linear: match linear {
                         regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
                         regex::Error::CompiledTooBig(_) => LinearCompileErrorKind::CompiledTooBig,
@@ -131,7 +140,11 @@ pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
             CompiledEngine::Fancy(regex)
         }
     };
-    Ok(CompiledPattern { engine, verbose })
+    Ok(CompiledPattern {
+        engine,
+        verbose,
+        final_newline,
+    })
 }
 
 impl CompiledPattern {
@@ -154,7 +167,7 @@ impl CompiledPattern {
             CompiledEngine::Linear(regex) => regex.captures_len(),
             CompiledEngine::Fancy(regex) => regex.captures_len(),
         };
-        count - 1
+        count - 1 - usize::from(self.final_newline)
     }
 
     /// Return the index of a named capture group, if the pattern defines it.
@@ -224,7 +237,7 @@ impl CompiledPattern {
         match &self.engine {
             CompiledEngine::Linear(regex) => {
                 Ok(regex.captures_at(subject, start).map(|captures| {
-                    PatternCaptures::from_spans(captures.len(), |index| {
+                    self.visible_spans(captures.len(), |index| {
                         captures.get(index).map(|found| found.range())
                     })
                 }))
@@ -232,7 +245,7 @@ impl CompiledPattern {
             CompiledEngine::Fancy(regex) => Ok(fallback_captures(regex)
                 .map_err(fallback_runtime_error)?
                 .map(|captures| {
-                    PatternCaptures::from_spans(captures.len(), |index| {
+                    self.visible_spans(captures.len(), |index| {
                         captures.get(index).map(|found| found.start()..found.end())
                     })
                 })),
@@ -248,6 +261,24 @@ impl CompiledPattern {
         error: fancy_regex::Error,
     ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
         self.captures_at_with_fallback(subject, start, |_| Err(error))
+    }
+
+    /// The user's groups of a native match: a hidden final newline group is dropped, and the
+    /// whole match ends before the newline it matched.
+    fn visible_spans(
+        &self,
+        count: usize,
+        span: impl Fn(usize) -> Option<Range<usize>>,
+    ) -> PatternCaptures {
+        let visible = count - usize::from(self.final_newline);
+        let newline = self.final_newline.then(|| span(visible)).flatten();
+        PatternCaptures::from_spans(visible, |index| {
+            let found = span(index)?;
+            Some(match (index, &newline) {
+                (0, Some(newline)) => found.start..newline.start,
+                _ => found,
+            })
+        })
     }
 }
 
