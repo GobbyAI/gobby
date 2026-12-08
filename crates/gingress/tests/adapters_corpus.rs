@@ -1,5 +1,7 @@
 #[path = "adapters_corpus/claude.rs"]
 mod claude;
+#[path = "adapters_corpus/codex.rs"]
+mod codex;
 #[path = "adapters_corpus/support.rs"]
 mod support;
 

@@ -7,6 +7,7 @@ use self::degradation::{AdapterDegradation, AdapterDegradationKind};
 
 pub mod capabilities;
 pub mod claude;
+pub mod codex;
 pub mod context_delivery;
 pub mod context_limits;
 pub mod degradation;
