@@ -4,7 +4,9 @@
 //! checkout lookups in `storage/project_checkouts.py:291-427` and the machine check in
 //! `storage/workspace_machine_scope.py:15-69`. A path is validated before any Git spawn.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use tokio_postgres::{Client, Error};
@@ -352,55 +354,138 @@ fn walk_existing_dir(
             path.display()
         ));
     }
-    let fail = |error: &std::io::Error| match error.kind() {
-        std::io::ErrorKind::NotFound => format!("{label} does not exist: {}", path.display()),
-        std::io::ErrorKind::NotADirectory => {
+    // `_raise_path_error`.
+    let fail = |error: &io::Error| match error.kind() {
+        io::ErrorKind::NotFound => format!("{label} does not exist: {}", path.display()),
+        io::ErrorKind::NotADirectory => {
             format!("{label} is not a directory: {}", path.display())
+        }
+        #[cfg(unix)]
+        _ if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            format!("{label} contains symlink component: {}", path.display())
         }
         _ => format!(
             "{label} cannot be opened safely: {}: {error}",
             path.display()
         ),
     };
-    let mut current = PathBuf::new();
-    let mut checked = None;
-    for component in path.components() {
-        current.push(component);
-        if matches!(component, Component::Prefix(_) | Component::RootDir) {
-            continue;
-        }
-        let metadata = std::fs::symlink_metadata(&current).map_err(|error| fail(&error))?;
-        if metadata.file_type().is_symlink() {
-            return Err(format!(
-                "{label} contains symlink component: {}",
-                current.display()
-            ));
-        }
-        if !metadata.is_dir() {
-            return Err(format!("{label} is not a directory: {}", path.display()));
+    let root = path.ancestors().last().unwrap_or(path);
+    let mut current = root.to_path_buf();
+    let mut dir = Walker::open_root(root).map_err(|error| fail(&error))?;
+    for component in path.components().skip(root.components().count()) {
+        let name = component.as_os_str();
+        current.push(name);
+        match dir.kind(name).map_err(|error| fail(&error))? {
+            Kind::Directory => {}
+            Kind::Symlink => {
+                return Err(format!(
+                    "{label} contains symlink component: {}",
+                    current.display()
+                ));
+            }
+            Kind::Other => {
+                return Err(format!("{label} is not a directory: {}", path.display()));
+            }
         }
         before_open(&current);
-        // Python opens each directory, so an unreadable one is refused here too.
-        #[cfg(unix)]
-        std::fs::File::open(&current).map_err(|error| fail(&error))?;
-        checked = Some(metadata);
+        dir.enter(name).map_err(|error| fail(&error))?;
     }
-    let metadata = match checked {
-        Some(metadata) => metadata,
-        None => std::fs::metadata(&current).map_err(|error| fail(&error))?,
-    };
-    Ok(identity(&metadata, path))
+    dir.identity(path).map_err(|error| fail(&error))
 }
+
+/// What the walk saw at a component, without following it.
+enum Kind {
+    Directory,
+    Symlink,
+    Other,
+}
+
+/// The directory the walk holds: each component is checked and opened relative to its
+/// parent's descriptor, so no component is resolved by path a second time.
+#[cfg(unix)]
+struct Walker(std::fs::File);
 
 #[cfg(unix)]
-fn identity(metadata: &std::fs::Metadata, _path: &Path) -> Identity {
-    use std::os::unix::fs::MetadataExt as _;
-    Identity((metadata.dev(), metadata.ino()))
+impl Walker {
+    /// `os.open(parts[0], O_RDONLY | O_DIRECTORY)`.
+    fn open_root(root: &Path) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        Ok(Self(
+            retry(|| rustix::fs::open(root, flags, Mode::empty()))?.into(),
+        ))
+    }
+
+    /// `os.stat(part, dir_fd=fd, follow_symlinks=False)`.
+    fn kind(&self, name: &OsStr) -> io::Result<Kind> {
+        use rustix::fs::{AtFlags, FileType};
+        let status = retry(|| rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW))?;
+        Ok(match FileType::from_raw_mode(status.st_mode) {
+            FileType::Directory => Kind::Directory,
+            FileType::Symlink => Kind::Symlink,
+            _ => Kind::Other,
+        })
+    }
+
+    /// `os.open(part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=fd)`: a component swapped
+    /// for a symlink after `kind` fails here (ELOOP on Linux, ENOTDIR on Darwin). An
+    /// unreadable directory is refused.
+    fn enter(&mut self, name: &OsStr) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        self.0 = retry(|| rustix::fs::openat(&self.0, name, flags, Mode::empty()))?.into();
+        Ok(())
+    }
+
+    /// `os.fstat` of the final descriptor.
+    fn identity(&self, _path: &Path) -> io::Result<Identity> {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = self.0.metadata()?;
+        Ok(Identity((metadata.dev(), metadata.ino())))
+    }
 }
 
+/// Repeats a call interrupted by a signal, as Python's `os` functions do (PEP 475).
+#[cfg(unix)]
+fn retry<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(rustix::io::Errno::INTR) => {}
+            result => return result.map_err(io::Error::from),
+        }
+    }
+}
+
+/// Without descriptor-relative calls, each component is checked by path.
 #[cfg(not(unix))]
-fn identity(_metadata: &std::fs::Metadata, path: &Path) -> Identity {
-    Identity(path.to_path_buf())
+struct Walker(PathBuf);
+
+#[cfg(not(unix))]
+impl Walker {
+    fn open_root(root: &Path) -> io::Result<Self> {
+        Ok(Self(root.to_path_buf()))
+    }
+
+    fn kind(&self, name: &OsStr) -> io::Result<Kind> {
+        let metadata = std::fs::symlink_metadata(self.0.join(name))?;
+        Ok(if metadata.file_type().is_symlink() {
+            Kind::Symlink
+        } else if metadata.is_dir() {
+            Kind::Directory
+        } else {
+            Kind::Other
+        })
+    }
+
+    fn enter(&mut self, name: &OsStr) -> io::Result<()> {
+        self.0.push(name);
+        Ok(())
+    }
+
+    fn identity(&self, path: &Path) -> io::Result<Identity> {
+        std::fs::metadata(&self.0)?;
+        Ok(Identity(path.to_path_buf()))
+    }
 }
 
 /// `_is_under_any_root`: `candidate` is, or descends from, an existing root directory.
