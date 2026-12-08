@@ -63,8 +63,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
+use crate::common::fixture_args::fixture_args;
 use crate::mcp_mount::{CLASS_A_USER, class_a_database};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -125,6 +126,8 @@ pub(crate) fn take<T>(shared: &Shared<Vec<T>>) -> Vec<T> {
 /// with.
 struct FixtureFamily {
     dispatched: Shared<Vec<Dispatched>>,
+    /// Lets one stalled tool answer.
+    release: Arc<Notify>,
 }
 
 /// The result `native_echo` answers.
@@ -132,17 +135,22 @@ fn echo_result() -> Value {
     json!({"success": true, "text": "caf\u{e9}", "seconds": 300.0, "n": 2})
 }
 
+fixture_args!(FixtureArgs {
+    "a", "b", "c", "n", "error", "hint", "message", "panic", "stall", "timeout", "timeout_seconds",
+});
+
 impl FixtureFamily {
     fn tool<F>(&self, name: &'static str, answer: F) -> ToolDefinition
     where
         F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
     {
         let dispatched = Arc::clone(&self.dispatched);
+        let release = Arc::clone(&self.release);
         let answer = Arc::new(answer);
         ToolDefinition::new(
             name,
             "Fixture tool",
-            move |ctx: ToolContext, arguments: Value| {
+            move |ctx: ToolContext, FixtureArgs(arguments)| {
                 dispatched.lock().expect("dispatches").push(Dispatched {
                     tool: name.to_owned(),
                     arguments: arguments.clone(),
@@ -150,10 +158,14 @@ impl FixtureFamily {
                     project: ctx.project_id.clone(),
                 });
                 let answer = Arc::clone(&answer);
+                let release = Arc::clone(&release);
                 async move {
                     match answer(&arguments) {
                         Some(result) => result,
-                        None => std::future::pending().await,
+                        None => {
+                            release.notified().await;
+                            Ok(json!({"success": true, "released": true}))
+                        }
                     }
                 }
             },
@@ -208,7 +220,9 @@ impl ToolFamily for FixtureFamily {
                 }),
                 self.tool("proxy_tool", |_| Some(Ok(json!({"success": true})))),
                 self.tool("compare_tool", |_| Some(Ok(json!({"success": true})))),
-                // A wait tool that answers, or never answers when asked to stall.
+                // Answers only once released.
+                self.tool("native_stall", |_| None),
+                // A wait tool that answers, or only once released when asked to stall.
                 self.tool(wait_tool(), |arguments| {
                     assert!(
                         arguments.get("panic") != Some(&Value::Bool(true)),
@@ -311,12 +325,8 @@ impl CallerSessions for FixtureSessions {
     ) -> BoxFut<'a, Option<CallContext>> {
         Box::pin(async move {
             let known = reference == CALLER_REF || reference == CALLER_SESSION;
-            (known && project.is_none_or(|project| project == CALLER_PROJECT)).then(|| {
-                CallContext {
-                    session_id: CALLER_SESSION.into(),
-                    project_id: Some(CALLER_PROJECT.into()),
-                }
-            })
+            (known && project.is_none_or(|project| project == CALLER_PROJECT))
+                .then(|| CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into())))
         })
     }
 }
@@ -580,6 +590,7 @@ struct Gateway {
     dispatched: Shared<Vec<Dispatched>>,
     hooked: Shared<Vec<String>>,
     hook_results: Shared<Vec<Value>>,
+    release: Arc<Notify>,
     home: tempfile::TempDir,
 }
 
@@ -610,8 +621,10 @@ impl Gateway {
         let dispatched: Shared<Vec<Dispatched>> = Arc::default();
         let hooked: Shared<Vec<String>> = Arc::default();
         let hook_results: Shared<Vec<Value>> = Arc::default();
+        let release: Arc<Notify> = Arc::default();
         let registry = ToolRegistry::new(vec![Box::new(FixtureFamily {
             dispatched: Arc::clone(&dispatched),
+            release: Arc::clone(&release),
         })])
         .expect("the fixture family composes");
         let entries: Vec<(ToolKey, Backend)> = registry
@@ -656,6 +669,7 @@ impl Gateway {
             dispatched,
             hooked,
             hook_results,
+            release,
             home,
         }
     }
@@ -1238,10 +1252,7 @@ fn object(value: Value) -> Map<String, Value> {
 /// The context every served call is seeded with: the resolved caller session and its
 /// project.
 fn caller() -> CallContext {
-    CallContext {
-        session_id: CALLER_SESSION.into(),
-        project_id: Some(CALLER_PROJECT.into()),
-    }
+    CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()))
 }
 
 fn dispatched(tool: &str, arguments: Value) -> Dispatched {
@@ -2386,6 +2397,53 @@ async fn a_wait_timeout_pythons_float_refuses_is_dispatched_unchanged() {
             1,
             vec![dispatched(wait, json!({"timeout": raw}))],
             0,
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// Whether `log` holds an entry within five seconds.
+async fn filled<T>(log: &Shared<Vec<T>>) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while log.lock().expect("a fixture log").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A Native call whose connection drops while its handler runs still finishes, with or
+/// without the wait guard: the post-dispatch hook sees the handler's own result.
+#[tokio::test]
+async fn a_native_call_outlives_its_dropped_connection() {
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (tool, arguments) in [
+        ("native_stall", json!({})),
+        (wait_tool(), json!({"stall": true, "timeout": 120})),
+    ] {
+        let gateway = Gateway::new().await;
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let door = gateway.door(GatewayMount::Native, "key-1");
+        let probe = Probe::call(2, tool, arguments);
+        let request = tokio::spawn(async move { send(&door, &probe).await });
+        let started = filled(&gateway.dispatched).await;
+        request.abort();
+        let dropped = request.await.is_err_and(|error| error.is_cancelled());
+        gateway.release.notify_one();
+        filled(&gateway.hooked).await;
+        observed.push((
+            started,
+            dropped,
+            take(&gateway.hooked),
+            take(&gateway.hook_results),
+        ));
+        wanted.push((
+            true,
+            true,
+            vec![tool.to_owned()],
+            vec![json!({"success": true, "released": true})],
         ));
     }
     assert_eq!(observed, wanted);

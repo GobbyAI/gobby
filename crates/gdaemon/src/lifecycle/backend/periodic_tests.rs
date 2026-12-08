@@ -43,6 +43,8 @@ use crate::lifecycle::worker_handshake::{
     ProtocolViolation, RunnerMode, WORKER_PROTOCOL_VERSION, WorkerCallError, WorkerSession,
 };
 use crate::lifecycle::worker_ops::OpError;
+use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
+use crate::periodic::runtime_rotation::ROTATION_STEP;
 use crate::periodic::{
     AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
     Registry, SegmentSpec, Statuses,
@@ -1902,7 +1904,7 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home, &BTreeSet::new(), None);
+    let (registry, deps) = super::daemon_lease(home, NATIVE_STEPS, &BTreeSet::new(), None, false);
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -2009,10 +2011,16 @@ impl gobby_core::route_family::RouteFamily<()> for NamedFamily {
 static GATED_FAMILY: NamedFamily = NamedFamily("probe-gated-family");
 const UNGATED_STEP: &str = "probe-ungated-step";
 
-fn probe_native(
-    _database_url: &str,
-    _fence: Option<&gobby_core::write_fence::WriteFence>,
-) -> std::io::Result<Arc<dyn NativeStep>> {
+/// A context for constructors that read nothing from it.
+fn unused() -> NativeContext<'static> {
+    NativeContext {
+        database_url: "postgresql://unused",
+        home: Path::new("/unused"),
+        fence: None,
+    }
+}
+
+fn probe_native(_context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
     Ok(Arc::new(ProbeNative {
         runs: Arc::default(),
         stubborn: false,
@@ -2021,7 +2029,7 @@ fn probe_native(
 }
 
 /// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
-fn gated_lease() -> (Registry, [crate::periodic::natives::NativeEntry; 2]) {
+fn gated_lease() -> (Registry, [NativeEntry; 2]) {
     let mut ungated = native_group();
     ungated.group = "probe-ungated".to_owned();
     ungated.segments = vec![SegmentSpec::Native {
@@ -2030,14 +2038,14 @@ fn gated_lease() -> (Registry, [crate::periodic::natives::NativeEntry; 2]) {
         error_scope: "pass".to_owned(),
     }];
     let entries = [
-        crate::periodic::natives::NativeEntry {
+        NativeEntry {
             step: NATIVE_STEP,
             group: NATIVE_GROUP,
             family: Some(GATED_FAMILY.0),
             hub_only: false,
             construct: probe_native,
         },
-        crate::periodic::natives::NativeEntry {
+        NativeEntry {
             step: UNGATED_STEP,
             group: "probe-ungated",
             family: None,
@@ -2055,14 +2063,7 @@ fn a_family_gated_native_binds_when_its_family_runs_native() {
         family: &GATED_FAMILY,
         backend: gobby_core::bootstrap::RouteBackend::Native,
     }]);
-    super::bind_natives(
-        &registry,
-        &entries,
-        "postgresql://unused",
-        None,
-        &families,
-        true,
-    );
+    super::bind_natives(&registry, &entries, &unused(), &families, true);
     assert_eq!(
         registry.bound_natives(),
         [NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]
@@ -2081,14 +2082,7 @@ fn a_hub_only_native_binds_on_a_hub_and_stays_with_the_worker_on_a_node() {
             family: &GATED_FAMILY,
             backend: gobby_core::bootstrap::RouteBackend::Native,
         }]);
-        super::bind_natives(
-            &registry,
-            &entries,
-            "postgresql://unused",
-            None,
-            &families,
-            hub,
-        );
+        super::bind_natives(&registry, &entries, &unused(), &families, hub);
         assert_eq!(registry.bound_natives(), bound, "hub {hub}");
     }
 }
@@ -2104,14 +2098,7 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
             family: &GATED_FAMILY,
             backend,
         }]);
-        super::bind_natives(
-            &registry,
-            &entries,
-            "postgresql://unused",
-            None,
-            &families,
-            true,
-        );
+        super::bind_natives(&registry, &entries, &unused(), &families, true);
         // Admission schedules only bound natives, so the worker keeps the gated step.
         assert_eq!(
             registry.bound_natives(),
@@ -2147,7 +2134,8 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
         } else {
             BTreeSet::new()
         };
-        let (registry, deps) = super::daemon_lease(home.path(), &families, None);
+        let (registry, deps) =
+            super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false);
         assert_eq!(deps.hub, mode == "hub", "read the bootstrap mode");
         assert_eq!(
             registry
@@ -2158,4 +2146,107 @@ async fn tpl_retention_lease_keeps_the_worker_step_unless_native_on_a_hub() {
             "unexpected purge availability in {mode} {backend:?}",
         );
     }
+}
+
+static RUNTIME_FAMILY: NamedFamily = NamedFamily("runtime");
+const LEASE_DATABASE_URL: &str = "postgresql://lease-test@127.0.0.1:1/lease_test";
+const HUB_BOOTSTRAP: &str = "";
+const NODE_BOOTSTRAP: &str = "datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:1\n";
+
+/// A home whose bootstrap names `LEASE_DATABASE_URL`, in the mode `mode` sets.
+fn lease_home(mode: &str) -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("a temporary home");
+    std::fs::write(
+        home.path().join("bootstrap.yaml"),
+        format!("{mode}database_url: {LEASE_DATABASE_URL}\n"),
+    )
+    .expect("the bootstrap file");
+    home
+}
+
+/// Whether the daemon's own lease under `mode` is a hub, and whether it binds the credential
+/// rotation while the runtime family runs `backend`.
+fn rotation_lease(mode: &str, backend: gobby_core::bootstrap::RouteBackend) -> (bool, bool) {
+    let home = lease_home(mode);
+    let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+        family: &RUNTIME_FAMILY,
+        backend,
+    }]);
+    let (registry, deps) = super::daemon_lease(home.path(), NATIVE_STEPS, &families, None, false);
+    assert!(
+        registry.groups().iter().any(|spec| {
+            spec.group == "agent-monitor"
+                && spec.native_error_rule(ROTATION_STEP) == Some((true, "reconcile-callback"))
+        }),
+        "the agent monitor's table has a native rotation step with Python's error rule"
+    );
+    let bound = registry
+        .bound_natives()
+        .iter()
+        .any(|step| step == ROTATION_STEP);
+    (deps.hub, bound)
+}
+
+#[test]
+fn credential_rotation_unbound_under_proxy() {
+    let backend = gobby_core::bootstrap::RouteBackend::Proxy;
+    assert_eq!(rotation_lease(HUB_BOOTSTRAP, backend), (true, false));
+    assert_eq!(rotation_lease(NODE_BOOTSTRAP, backend), (false, false));
+}
+
+#[test]
+fn credential_rotation_unbound_under_compare() {
+    let backend = gobby_core::bootstrap::RouteBackend::Compare;
+    assert_eq!(rotation_lease(HUB_BOOTSTRAP, backend), (true, false));
+    assert_eq!(rotation_lease(NODE_BOOTSTRAP, backend), (false, false));
+}
+
+#[test]
+fn credential_rotation_binds_under_native_on_hub_and_node() {
+    let backend = gobby_core::bootstrap::RouteBackend::Native;
+    assert_eq!(rotation_lease(HUB_BOOTSTRAP, backend), (true, true));
+    assert_eq!(rotation_lease(NODE_BOOTSTRAP, backend), (false, true));
+}
+
+#[test]
+fn native_context_carries_lease_home() {
+    static SEEN: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+    fn recording(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        *lock(&SEEN) = Some((context.database_url.to_owned(), context.home.to_owned()));
+        probe_native(context)
+    }
+    let home = lease_home(HUB_BOOTSTRAP);
+    let entries = [NativeEntry {
+        step: NATIVE_STEP,
+        group: NATIVE_GROUP,
+        family: None,
+        hub_only: false,
+        construct: recording,
+    }];
+    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), None, false);
+    assert_eq!(
+        lock(&SEEN).take(),
+        Some((LEASE_DATABASE_URL.to_owned(), home.path().to_owned()))
+    );
+}
+
+#[test]
+fn native_context_carries_lease_fence() {
+    use gobby_core::write_fence::WriteFence;
+    static SEEN: Mutex<Option<WriteFence>> = Mutex::new(None);
+    fn recording(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        *lock(&SEEN) = context.fence.cloned();
+        probe_native(context)
+    }
+    let home = lease_home(HUB_BOOTSTRAP);
+    let entries = [NativeEntry {
+        step: NATIVE_STEP,
+        group: NATIVE_GROUP,
+        family: None,
+        hub_only: false,
+        construct: recording,
+    }];
+    let fence = WriteFence::new("fedcba9876543210", 42);
+    let _ = super::daemon_lease(home.path(), &entries, &BTreeSet::new(), Some(&fence), false);
+    assert_eq!(lock(&SEEN).take(), Some(fence));
 }

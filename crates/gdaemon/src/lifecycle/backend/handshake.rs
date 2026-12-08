@@ -13,10 +13,11 @@ use super::{
 use crate::admin_lifecycle::bindings::WorkerNotices;
 use crate::admin_lifecycle::ports::{Notice, NoticePort};
 use crate::family_start::{Disposition, disposition};
+use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::{
     recovery::driver::OrderReport,
     services::{LIFESPAN_START_ORDER, run_worker_start},
-    shutdown_intent::IntentMarker,
+    shutdown_intent::{IntentMarker, SpawnMarker},
     stop::budget::NOTICE,
     stop::control::{CommittedStop, StopRequests},
     worker_channel::{FencedChannel, WorkerAttachment},
@@ -55,6 +56,14 @@ enum HandshakeStep<'a> {
     },
 }
 
+/// What one spawn's start runs with: the child's attachment, its stop flag, and the marker
+/// snapshot taken before the spawn.
+struct SpawnStart {
+    attachment: WorkerAttachment,
+    flag: StopFlag,
+    at_spawn: SpawnMarker,
+}
+
 enum StartInterrupt {
     Stop(Box<CommittedStop>),
     Signal,
@@ -88,13 +97,17 @@ impl BackendSupervisor {
     /// process starts its phases afresh.
     async fn await_handshake<'a>(
         &'a self,
-        mut attachment: WorkerAttachment,
-        flag: StopFlag,
+        spawn: SpawnStart,
         shutdown: &mut watch::Receiver<bool>,
         pulse: &mut Pulse<'_>,
         requests: &mut StopRequests,
         deadline: Instant,
     ) -> HandshakeStep<'a> {
+        let SpawnStart {
+            mut attachment,
+            flag,
+            at_spawn,
+        } = spawn;
         #[cfg(test)]
         let test_deadline = self
             .test_readiness_deadline
@@ -120,7 +133,7 @@ impl BackendSupervisor {
         let startup_interrupted = interrupted.clone();
         let mut start = Box::pin(async move {
             let outcome = self
-                .start_attachment(&mut attachment, flag, startup_interrupted)
+                .start_attachment(&mut attachment, flag, startup_interrupted, &at_spawn)
                 .await;
             (attachment, outcome)
         });
@@ -165,6 +178,7 @@ impl BackendSupervisor {
         attachment: &mut WorkerAttachment,
         flag: StopFlag,
         interrupted: StopFlag,
+        at_spawn: &SpawnMarker,
     ) -> Result<Option<OrderReport>, WorkerStartError> {
         let progress = shared();
         progress.begin_spawn();
@@ -196,6 +210,8 @@ impl BackendSupervisor {
                 LIFESPAN_START_ORDER,
                 self.recovery_driver(),
                 &**progress,
+                // The marker found before this spawn is cleared once its listener is bound.
+                &|| at_spawn.clear_at_bind(),
             )
             .await?
             .order
@@ -220,10 +236,14 @@ impl BackendSupervisor {
         let flag = StopFlag::new();
         self.stop.attach(flag.clone());
         let deadline = backend.spawned_at + READINESS_DEADLINE;
+        let at_spawn = markers.at_spawn(self.stop.marker_slot().clone());
         let step = self
             .await_handshake(
-                attachment,
-                flag.clone(),
+                SpawnStart {
+                    attachment,
+                    flag: flag.clone(),
+                    at_spawn,
+                },
                 shutdown,
                 pulse,
                 requests,
@@ -233,21 +253,32 @@ impl BackendSupervisor {
         let (stop, in_flight) = match step {
             HandshakeStep::Ready { attachment, order } => {
                 self.attach_generation(attachment, flag);
-                // A backend without a recovery driver has no order and sends no BACK.
-                if order.is_some_and(|order| order.failed.is_empty())
-                    && let (Some(driver), Some(client)) =
-                        (self.recovery.as_ref(), self.worker_ops().current())
+                // A backend without a recovery driver has no order and sends no BACK. The order
+                // has run to readiness, so this round's admission is settled: BACK goes to a
+                // round that opened, whichever non-opening step failed, as Python's runner sends
+                // it once its subsystems started. The after_healthy hooks need a clean order.
+                if let (Some(order), Some(driver), Some(client)) =
+                    (order, self.recovery.as_ref(), self.worker_ops().current())
                 {
+                    let healthy = order.failed.is_empty();
+                    let open = driver
+                        .admission_for_round()
+                        .is_some_and(|(admission, round)| {
+                            let admission = admission.snapshot();
+                            admission.generation == round && admission.state == AdmissionState::Open
+                        });
                     let driver = driver.clone();
                     // Pin the notice to this generation even if the hooks outlive it.
                     let ops = WorkerOps::new(watch::channel(Some(client)).1);
                     tokio::spawn(async move {
-                        if let Err(failure) = driver.run_after_healthy().await {
+                        if healthy && let Err(failure) = driver.run_after_healthy().await {
                             tracing::warn!(target: "gobby.lifecycle", ?failure, "after_healthy hook failed");
                         }
-                        WorkerNotices::new(ops)
-                            .send(Notice::Back, Instant::now() + NOTICE)
-                            .await;
+                        if open {
+                            WorkerNotices::new(ops)
+                                .send(Notice::Back, Instant::now() + NOTICE)
+                                .await;
+                        }
                     });
                 }
                 return Ok(StartNext::Serving);

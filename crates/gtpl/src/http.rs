@@ -94,8 +94,9 @@ fn route(method: &Method, path: &str) -> Option<Route> {
 /// The gate every definition route runs behind. The operator is an API key, the break-glass
 /// credential or a browser session, which Python's `request_principal` reads as `None`. A
 /// refusal the front door made is answered as it made it, an unauthenticated caller gets the
-/// login guidance, and every other admitted caller gets Python's 403, so a caller class added
-/// later is refused until it is placed here. Returns the refusal, or `None` for the operator.
+/// login guidance, and every other admitted caller gets Python's 403. The match names every
+/// class, so a class added later does not compile until it is placed here. Returns the
+/// refusal, or `None` for the operator.
 fn refuse(parts: &Parts) -> Option<Response<Body>> {
     let admission = admission::of(parts);
     let class = match admission {
@@ -112,6 +113,9 @@ fn refuse(parts: &Parts) -> Option<Response<Body>> {
         | CallerClass::Agent
         | CallerClass::Internal
         | CallerClass::DaemonOwned => Some(not_operator()),
+        // A renewal bearer and a runtime grant are bearers, which Python's `_accepted_bearer`
+        // reads as claims or a rejection and never as the operator (auth_service.py:582-585).
+        CallerClass::AgentRenewal | CallerClass::RuntimeGrant => Some(not_operator()),
     }
 }
 

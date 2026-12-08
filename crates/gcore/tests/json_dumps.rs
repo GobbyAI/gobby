@@ -3,6 +3,7 @@
 //! Each expected string was produced by `python3 -I` from the expression in the comment
 //! above it.
 
+use gobby_core::json::indent::dumps2;
 use gobby_core::json::{
     CANONICAL, COMPACT, DumpError, HTTP, Json, PYTHON, RAW_CANONICAL, dumps, python_float_repr,
     quote,
@@ -227,4 +228,118 @@ fn from_value_keeps_number_kinds() {
         Json::from(&json!(["x", null, true])),
         Json::Array(vec![text("x"), Json::Null, Json::Bool(true)])
     );
+}
+
+/// `{"a": "é", "rocket": "\U0001F680", "list": [1, 2.5, None, True, False],
+/// "empty_list": [], "empty_obj": {},
+/// "inner": {"z": [[], {}, [1, [2]]], "ctl": "\x01\t\n\"\\\x7f"}}`
+fn nested_case() -> Json {
+    object(&[
+        ("a", text("é")),
+        ("rocket", text("\u{1F680}")),
+        (
+            "list",
+            Json::Array(vec![
+                int("1"),
+                Json::Float(2.5),
+                Json::Null,
+                Json::Bool(true),
+                Json::Bool(false),
+            ]),
+        ),
+        ("empty_list", Json::Array(vec![])),
+        ("empty_obj", object(&[])),
+        (
+            "inner",
+            object(&[
+                (
+                    "z",
+                    Json::Array(vec![
+                        Json::Array(vec![]),
+                        object(&[]),
+                        Json::Array(vec![int("1"), Json::Array(vec![int("2")])]),
+                    ]),
+                ),
+                ("ctl", text("\u{1}\t\n\"\\\u{7f}")),
+            ]),
+        ),
+    ])
+}
+
+#[test]
+fn indent_two_nests_containers_and_escapes_ascii() {
+    // json.dumps(nested_case, indent=2, default=str)
+    let expected = r#"{
+  "a": "\u00e9",
+  "rocket": "\ud83d\ude80",
+  "list": [
+    1,
+    2.5,
+    null,
+    true,
+    false
+  ],
+  "empty_list": [],
+  "empty_obj": {},
+  "inner": {
+    "z": [
+      [],
+      {},
+      [
+        1,
+        [
+          2
+        ]
+      ]
+    ],
+    "ctl": "\u0001\t\n\"\\\u007f"
+  }
+}"#;
+    assert_eq!(dumps2(&nested_case()), expected);
+}
+
+#[test]
+fn indent_two_keeps_insertion_order() {
+    // json.dumps({"b": 1, "a": {"d": 2, "c": 3}}, indent=2, default=str)
+    let value = object(&[
+        ("b", int("1")),
+        ("a", object(&[("d", int("2")), ("c", int("3"))])),
+    ]);
+    let expected = "{\n  \"b\": 1,\n  \"a\": {\n    \"d\": 2,\n    \"c\": 3\n  }\n}";
+    assert_eq!(dumps2(&value), expected);
+}
+
+#[test]
+fn indent_two_writes_scalars_and_empty_containers_flat() {
+    // json.dumps(v, indent=2, default=str) for v in (42, "xé", [], {})
+    let rendered: Vec<String> = [int("42"), text("xé"), Json::Array(vec![]), object(&[])]
+        .iter()
+        .map(dumps2)
+        .collect();
+    assert_eq!(rendered, ["42", r#""x\u00e9""#, "[]", "{}"]);
+}
+
+#[test]
+fn indent_two_lists_scalars_one_per_line() {
+    // json.dumps([None, "é", 7, -0.0, 1e16], indent=2, default=str)
+    let value = Json::Array(vec![
+        Json::Null,
+        text("é"),
+        int("7"),
+        Json::Float(-0.0),
+        Json::Float(1e16),
+    ]);
+    let expected = "[\n  null,\n  \"\\u00e9\",\n  7,\n  -0.0,\n  1e+16\n]";
+    assert_eq!(dumps2(&value), expected);
+}
+
+#[test]
+fn indent_two_writes_non_finite_names() {
+    // json.dumps([float("nan"), float("inf"), float("-inf")], indent=2, default=str)
+    let value = Json::Array(vec![
+        Json::Float(f64::NAN),
+        Json::Float(f64::INFINITY),
+        Json::Float(f64::NEG_INFINITY),
+    ]);
+    assert_eq!(dumps2(&value), "[\n  NaN,\n  Infinity,\n  -Infinity\n]");
 }

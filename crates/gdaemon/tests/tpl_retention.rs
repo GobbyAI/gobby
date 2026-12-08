@@ -1,7 +1,7 @@
 //! TPL retention registration and isolated database behavior.
 
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeEntry};
+use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use gobby_daemon::periodic::{NativeOutcome, NativeStop, SegmentSpec, steps};
 use tokio::sync::watch;
 use tokio_postgres::{Client, NoTls};
@@ -152,8 +152,13 @@ async fn assert_remaining(client: &Client, rules: &[&str], other: &[&str]) {
 
 async fn purge(database_url: &str, epoch: i64) -> NativeOutcome {
     let fence = WriteFence::new(DEPLOYMENT, epoch);
-    let native = (entry().construct)(database_url, Some(&fence))
-        .expect("construct retention against the isolated database");
+    let context = NativeContext {
+        database_url,
+        home: std::path::Path::new("/unused"),
+        fence: Some(&fence),
+    };
+    let native =
+        (entry().construct)(&context).expect("construct retention against the isolated database");
     let (_stop, receiver) = watch::channel(false);
     native.run(NativeStop(receiver)).await
 }

@@ -1,7 +1,9 @@
 //! Library surface of `gdaemon`, shared by the binary and its integration tests.
 #![deny(clippy::print_stderr)]
+#![recursion_limit = "256"]
 pub mod admin_lifecycle;
 mod casefold;
+pub mod cron_runtime;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;

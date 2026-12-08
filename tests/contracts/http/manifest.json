@@ -3,6 +3,7 @@
   "cases": [
     "health_ok.json",
     "health_backend_down.json",
+    "cron_list_missing_auth.json",
     "terminal_backend_down.json",
     "config_schema.json",
     "config_values.json",
@@ -20,9 +21,15 @@
     "startup_progress_backend_down.json",
     "admin_restart_backend_down.json",
     "admin_shutdown_backend_down.json",
-    "admin_lease_handoff_backend_down.json"
+    "admin_lease_handoff_backend_down.json",
+    "runtime_signed_backend_down.json",
+    "code_index_backend_down.json"
   ],
   "families": {
+    "cron": {
+      "parity": "native",
+      "origin": "python"
+    },
     "admin_lifecycle": {
       "parity": "native",
       "origin": "python"
@@ -33,6 +40,10 @@
     },
     "health": {
       "parity": "native",
+      "origin": "python"
+    },
+    "obs": {
+      "parity": "proxy",
       "origin": "python"
     },
     "terminal_ws": {
@@ -55,6 +66,10 @@
       "parity": "native",
       "origin": "gdaemon"
     },
+    "runtime_signed": {
+      "parity": "native",
+      "origin": "python"
+    },
     "auth": {
       "parity": "proxy",
       "origin": "python"
@@ -69,6 +84,34 @@
     },
     "projects": {
       "parity": "proxy",
+      "origin": "python"
+    },
+    "ai": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "ai-embedding-switch": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "providers": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "rules": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "checkouts": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "source_control": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "code_index": {
+      "parity": "native",
       "origin": "python"
     }
   }

@@ -32,6 +32,9 @@ impl RestClient {
         let client = Client::builder()
             .connect_timeout(REQUEST_DEADLINE)
             .timeout(REQUEST_DEADLINE)
+            // A client of the daemon follows no redirect: reqwest keeps custom
+            // headers on one. A 3xx then reaches `status_error` as a protocol failure.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| DaemonError::Protocol {
                 detail: format!("HTTP client could not start: {error}"),

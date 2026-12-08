@@ -158,7 +158,11 @@ fn is_unresolved(value: &str) -> bool {
 
 pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Response<Body> {
     let token = deployment_token(&state.home);
-    match active_state(&state.pool, &token).await {
+    let active = match &state.pool {
+        Some(pool) => active_state(pool, &token).await,
+        None => Ok(None),
+    };
+    match active {
         Ok(Some(active)) => {
             let body = json!({"revision": active.revision, "config": machine_values(&active)});
             let mut response = json_response(StatusCode::OK, body);
@@ -167,25 +171,30 @@ pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Respons
                 .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Ok(None) => json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({
-                "error": {
-                    "code": "runtime_unavailable",
-                    "message": "Configuration runtime is still starting",
-                    "path": [],
-                    "retryable": true,
-                },
-            }),
-        ),
+        Ok(None) => runtime_starting(),
         Err(error) => {
-            eprintln!("gdaemon runtime: config active state read failed: {error}");
+            tracing::error!(target: "gobby.runtime", "config active state read failed: {error}");
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"detail": "Internal server error"}),
             )
         }
     }
+}
+
+/// The answer before Python has published the deployment's state.
+pub(crate) fn runtime_starting() -> Response<Body> {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "error": {
+                "code": "runtime_unavailable",
+                "message": "Configuration runtime is still starting",
+                "path": [],
+                "retryable": true,
+            },
+        }),
+    )
 }
 
 pub(crate) fn json_response(status: StatusCode, body: Value) -> Response<Body> {

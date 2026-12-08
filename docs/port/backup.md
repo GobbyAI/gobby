@@ -13,6 +13,37 @@ No new code is needed. Every command below already exists. `gobby hub-backup` st
 all-store backup (Qdrant, FalkorDB, files_home and volumes). Its own restore check runs in a
 disposable container and never on 127.0.0.1:60892.
 
+## Worktree code-index collections
+
+Hub backup omits logical Qdrant snapshots for code-index collections owned by registered
+worktrees. The manifest lists them by name and reason under `stores.qdrant.details.skipped_collections`.
+It records unresolved code collections under `unresolved_code_collections` and snapshots
+and verifies those collections along with registered project and non-code collections.
+The cold volume archive still contains the full Qdrant volume.
+
+Recover PostgreSQL only through `gobby hub-backup restore`, which also restores the hub's files.
+Cold PostgreSQL archives retain source password verifiers. See the
+[disaster recovery guide](../guides/cli-commands.md#hub-backup-disaster-recovery).
+
+To recover the cold Qdrant and FalkorDB volumes, unpack their `volumes/*.tar.gz` archives into
+empty target volumes with the target services stopped. The complete Qdrant volume includes
+worktree collections. For logical Qdrant recovery, upload the snapshots listed in
+`stores.qdrant.details.collections` to the destination collections using Qdrant's snapshot
+recovery endpoint, as the verifier does with disposable collections. For logical FalkorDB
+recovery, stage `falkordb/dump.rdb` as `dump.rdb` in the target data directory before starting
+FalkorDB so it loads the saved graphs.
+
+If logical Qdrant recovery leaves a worktree collection missing, rebuild it with
+`gcode vector rebuild --full --project <worktree-path>`. If PostgreSQL lacks the worktree's
+index facts, run `gcode index --full --project <worktree-path>` first.
+
+## Backup verification failures
+
+A verification failure exits nonzero and reports the retained path beside the requested
+output directory. The directory name includes `unverified` and the failed check. Use
+`manifest.unverified.json` to identify the checks that passed and find the source facts
+and checksums for inspecting the staged artifacts or verifying them again.
+
 ## Names
 
 - `TS`: the UTC time at the start, as `YYYYMMDDTHHMMSSZ`.

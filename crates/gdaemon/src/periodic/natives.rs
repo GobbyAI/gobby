@@ -1,12 +1,25 @@
 //! The native steps bound before admission at each lease's start.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use gobby_core::{postgres_pool::Pool, write_fence::WriteFence};
 
+use crate::periodic::agent_monitor;
 use crate::periodic::registry::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
+use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
+
+/// What a lease gives each native step's constructor.
+pub struct NativeContext<'a> {
+    /// The daemon's own database URL.
+    pub database_url: &'a str,
+    /// The daemon's home.
+    pub home: &'a Path,
+    /// The lease lifetime's write fence, which the step's writes run under.
+    pub fence: Option<&'a WriteFence>,
+}
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
 /// its binding (`None`: no family gate), and whether it binds only on a hub.
@@ -17,31 +30,24 @@ pub struct NativeEntry {
     /// Binds only when the lease is a hub; on a node the step stays unbound, so the worker
     /// keeps it and applies its own hub-only rule.
     pub hub_only: bool,
-    /// Builds the step over the daemon's own database URL and the lease lifetime's write
-    /// fence, which its writes run under.
-    pub construct: ConstructNative,
+    /// Builds the step from the lease's context.
+    pub construct: fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>,
 }
 
-/// Builds one native step over a database URL and an optional write fence.
-pub type ConstructNative = fn(&str, Option<&WriteFence>) -> io::Result<Arc<dyn NativeStep>>;
-
-fn sweep_step(database_url: &str, fence: Option<&WriteFence>) -> io::Result<Arc<dyn NativeStep>> {
+fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     Ok(Arc::new(SweepStep::new(SweepLauncher::production(
-        database_url,
-        fence.cloned(),
+        context.database_url,
+        context.fence.cloned(),
     )?)))
 }
 
 pub(super) const DEFINITION_PURGE: &str = "soft-deleted-definition-purge";
 
-fn definition_purge(
-    database_url: &str,
-    fence: Option<&WriteFence>,
-) -> io::Result<Arc<dyn NativeStep>> {
-    let pool = crate::native_pools::build_set(database_url, false, fence)
+fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
         .map_err(io::Error::other)?
         .active;
-    if fence.is_none() {
+    if context.fence.is_none() {
         pool.revoke_fence();
     }
     Ok(Arc::new(DefinitionPurge(Arc::new(pool))))
@@ -74,6 +80,13 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         family: None,
         hub_only: false,
         construct: sweep_step,
+    },
+    NativeEntry {
+        step: ROTATION_STEP,
+        group: agent_monitor::GROUP,
+        family: Some("runtime"),
+        hub_only: false,
+        construct: runtime_rotation::step,
     },
     NativeEntry {
         step: DEFINITION_PURGE,

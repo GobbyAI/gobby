@@ -32,7 +32,7 @@ const ALLOWED: [(&str, &str); 1] = [(
 )];
 
 /// Schema functions that write, so a `SELECT` of one is DML.
-const WRITING_FUNCTIONS: [&str; 11] = [
+const WRITING_FUNCTIONS: [&str; 12] = [
     "issue_principal",
     "issue_tool_principal",
     "issue_maintenance_principal",
@@ -44,6 +44,7 @@ const WRITING_FUNCTIONS: [&str; 11] = [
     "heartbeat_daemon",
     "rotate_principal_if_generation",
     "cancel_principal_rotation",
+    "drain_rotation_predecessors",
 ];
 
 fn crates_root() -> PathBuf {

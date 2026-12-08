@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep};
 
 use super::*;
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::periodic::natives::NATIVE_STEPS;
+use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::{AdmissionDeps, DriverHandle, Registry, start};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -210,15 +210,30 @@ fn sweep_child_carries_the_lease_fence() {
 
 #[test]
 fn native_steps_list_the_sweep_once_with_no_family_gate() {
-    let mut entries = NATIVE_STEPS.iter().filter(|entry| entry.step == SWEEP_STEP);
-    let sweep = entries.next().expect("the sweep has a native entry");
-    assert!(entries.next().is_none(), "the sweep has exactly one entry");
-    assert_eq!(sweep.group, SWEEP_GROUP);
-    assert_eq!(sweep.family, None);
-    assert!(
-        (sweep.construct)(DAEMON_DATABASE_URL, None).is_ok(),
-        "the production sweep step builds"
+    let entries: Vec<(&str, &str, Option<&str>)> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.group == SWEEP_GROUP)
+        .map(|entry| (entry.step, entry.group, entry.family))
+        .collect();
+    assert_eq!(
+        entries,
+        [(SWEEP_STEP, SWEEP_GROUP, None)],
+        "the sweep group's one native step is the test-schema sweep, ungated by family"
     );
+}
+
+#[test]
+fn sweep_entry_builds_from_native_context() {
+    let context = NativeContext {
+        database_url: DAEMON_DATABASE_URL,
+        home: Path::new("/unused"),
+        fence: None,
+    };
+    let built = NATIVE_STEPS
+        .iter()
+        .find(|entry| entry.step == SWEEP_STEP)
+        .map(|entry| (entry.construct)(&context).is_ok());
+    assert_eq!(built, Some(true), "the production sweep step builds");
 }
 
 #[tokio::test(start_paused = true)]

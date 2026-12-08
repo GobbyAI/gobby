@@ -14,6 +14,7 @@ autotests = false
 
 [features]
 default = []
+acp-client = ["dep:tokio", "tokio/process", "tokio/io-util", "tokio/net"]
 postgres = ["dep:postgres", "dep:postgres-openssl", "dep:base64", "dep:scrypt"]
 postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio"]
 falkor = ["dep:redis"]
@@ -27,6 +28,8 @@ ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "req
 route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
 # The loopback break-glass credential: OS-random bytes, base64url-encoded.
 break-glass = ["dep:rand", "dep:base64"]
+# The hook replay journal and its per-machine STOP epochs.
+hook-ledger = ["dep:time", "dep:tokio"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
@@ -53,6 +56,7 @@ tokio-postgres = { version = "0.7.18", optional = true, features = ["with-uuid-1
 deadpool-postgres = { version = "0.14.2", optional = true, features = ["rt_tokio_1"] }
 # `macros` pipelines the write fence's two prelude commands with `tokio::join!`.
 tokio = { version = "1", optional = true, features = ["macros", "rt", "sync", "time"] }
+time = { version = "0.3", optional = true, features = ["formatting", "parsing"] }
 # Non-optional + vendored on purpose: `fernet` (always-compiled, used by
 # `secrets`) pulls `openssl`/`openssl-sys` into *every* dependency graph,
 # including graphs that omit the `postgres` feature (ghook's whole graph,
@@ -80,17 +84,28 @@ urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
 
 # The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
+# The hook ledger's: LockFileEx and process start times.
+# The ACP client's Windows leg: owner-only pipe and staging ACLs, the job-object watchdog.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
 tempfile = "3"
 serial_test = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 gobby-test-support = { path = "../gtest-support" }
 [[test]]
 name = "suite"
@@ -103,6 +118,21 @@ path = "tests/catalog_manifest_freshness.rs"
 [[test]]
 name = "schema_contract"
 path = "tests/schema_contract.rs"
+
+[[test]]
+name = "presence_contract"
+path = "tests/presence_contract.rs"
+
+[[test]]
+name = "acp_clients_wire"
+path = "tests/acp_clients_wire.rs"
+required-features = ["acp-client"]
+
+[[test]]
+name = "acp_supervisor_fixture"
+path = "tests/acp_clients_wire/supervisor_fixture.rs"
+harness = false
+required-features = ["acp-client"]
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]

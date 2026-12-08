@@ -1,0 +1,29 @@
+[package]
+name = "gobby-codeindex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon route family for /api/code-index"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+gobby-code = { path = "../gcode" }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
+gobby-runtime = { path = "../gruntime" }
+log = "0.4"
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+gobby-test-support = { path = "../gtest-support" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time"] }
+tower-service = "0.3"

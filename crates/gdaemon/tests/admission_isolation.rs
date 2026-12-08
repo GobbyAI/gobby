@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -43,6 +43,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::{FAMILIES, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::surface::GatewayMount;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
@@ -115,10 +116,11 @@ impl KeyResolver for AnyKey {
 }
 
 /// The objects the scoped routes address, each with the project it belongs to.
-fn stored_object(id: &str) -> Option<(String, String)> {
+fn stored_object(id: &str) -> Option<(String, Option<String>)> {
     match id {
-        "obj-a" => Some(("obj-a".into(), PROJECT.into())),
-        "obj-b" => Some(("obj-b".into(), "other-project".into())),
+        "obj-a" => Some(("obj-a".into(), Some(PROJECT.into()))),
+        "obj-b" => Some(("obj-b".into(), Some("other-project".into()))),
+        "obj-global" => Some(("obj-global".into(), None)),
         _ => None,
     }
 }
@@ -130,6 +132,7 @@ struct Probe {
     runs: AtomicUsize,
     lookups: AtomicUsize,
     asked: Mutex<Vec<ListScope>>,
+    global_list_row: AtomicBool,
 }
 
 impl Probe {
@@ -179,9 +182,14 @@ impl Probe {
         let rows = scoped_list(&parts, |scope| async move {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             self.asked.lock().expect("asked scopes").push(scope);
+            let global = self
+                .global_list_row
+                .load(Ordering::SeqCst)
+                .then_some("obj-global");
             Ok::<_, Infallible>(
                 ["obj-a", "obj-b"]
                     .into_iter()
+                    .chain(global)
                     .filter_map(stored_object)
                     .collect::<Vec<_>>(),
             )
@@ -662,6 +670,10 @@ async fn an_object_route_serves_a_confined_caller_only_its_own_projects_object()
     // Every admitted caller's object was looked up exactly once.
     assert_eq!(families.scoped_table.probe.lookups(), 5);
     assert_eq!(backend_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        get_from(&native, "/api/scope-table/objects/obj-global", &confined).await,
+        served("obj-global"),
+    );
 }
 
 /// On an `Object` list route a confined caller's lookup is asked for its own project and
@@ -695,6 +707,15 @@ async fn an_object_list_serves_a_confined_caller_only_its_own_projects_rows() {
             ],
             vec![ListScope::Project(PROJECT.to_owned()), ListScope::All],
         )
+    );
+    families
+        .scoped_table
+        .probe
+        .global_list_row
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        get_from(&native, path, &[HOST, ("cookie", cookie.as_str())]).await,
+        served("obj-a,obj-global"),
     );
 }
 
@@ -736,10 +757,17 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// The routes Python serves to a confined caller today that a registered family answers
 /// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
-/// takes a class B upgrade. Every other registered route a confined caller reaches is one
-/// Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 2] = [
+/// takes a class B upgrade. Python's source-control GET routes serve a confined caller its
+/// own project. Every other registered route a confined caller reaches is one Python does
+/// not serve it.
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 8] = [
     ("health", "GET", "/api/health"),
+    ("mcp_gateway", "GET", "/api/mcp/tools"),
+    ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
+    ("source_control", "GET", "/api/source-control/status"),
+    ("source_control", "GET", "/api/source-control/branches"),
+    ("source_control", "GET", "/api/source-control/branches/"),
+    ("source_control", "GET", "/api/source-control/diff"),
     ("ws_native", "GET", "/ws"),
 ];
 
@@ -758,9 +786,11 @@ const ANY_PATH_PROBES: [&str; 5] = ["/ws", "/ws/x", "/_gobby/ws/bridge", "/api/h
 /// upgrade, and every other row where its HTTP route allowlist admits the method. A row
 /// that checks no credential computes no admission, so no caller is confined there, and
 /// Python refuses a class B upgrade on any path but `/ws`, its publish bridge included.
-fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
+fn confined_reach(
+    families: impl IntoIterator<Item = &'static dyn RouteFamily<FrontDoorState>>,
+) -> Vec<(&'static str, Method, &'static str)> {
     let mut reach = Vec::new();
-    for family in FAMILIES.iter().copied().chain(surfaces()) {
+    for family in families {
         let mut candidates: Vec<(Option<Method>, &'static str, bool)> = Vec::new();
         for prefix in family.prefixes() {
             let mut request = Request::builder().uri(*prefix).body(()).expect("a request");
@@ -783,9 +813,10 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
                 continue;
             }
             let paths = match claim.path {
-                PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => {
-                    vec![path]
-                }
+                PathMatch::Exact(path)
+                | PathMatch::Segment(path)
+                | PathMatch::RawPrefix(path)
+                | PathMatch::Template(path) => vec![path],
                 PathMatch::Any => ANY_PATH_PROBES.to_vec(),
             };
             for path in paths {
@@ -816,7 +847,13 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
 /// other registered route a confined caller reaches reads as refused.
 #[test]
 fn every_route_python_serves_a_confined_caller_declares_a_scope() {
-    let reach = confined_reach();
+    let by_name: BTreeMap<_, _> = GatewayMount::Native
+        .families(FAMILIES)
+        .into_iter()
+        .chain(surfaces())
+        .map(|family| (family.name(), family))
+        .collect();
+    let reach = confined_reach(by_name.values().copied());
     let walked: Vec<(&str, String, &str)> = reach
         .iter()
         .map(|(family, method, path)| (*family, method.to_string(), *path))
@@ -831,12 +868,6 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
         .collect();
     assert_eq!(missing, Vec::<&(&str, &str, &str)>::new());
 
-    let by_name: BTreeMap<&str, &'static dyn RouteFamily<FrontDoorState>> = FAMILIES
-        .iter()
-        .copied()
-        .chain(surfaces())
-        .map(|family| (family.name(), family))
-        .collect();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for (name, method, path) in reach {
