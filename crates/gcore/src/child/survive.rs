@@ -134,8 +134,38 @@ impl Survivable {
     }
 
     /// Hands the tree over: it outlives this handle, and the duty only reaps the direct child.
-    pub(super) fn detach(self) {
+    /// Refused with [`ChildError::InvalidSpec`] once a stop has been asked, even by a call that
+    /// was dropped, because the duty acts on that stop before it could read the hand-over.
+    pub(super) fn detach(self) -> Result<(), ChildError> {
+        if self.asked {
+            return Err(ChildError::InvalidSpec);
+        }
         let _ = self.asks.send(Ask::Detach);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use crate::child::{ChildError, ChildSpec, OwnedChild, OwnerLoss, StopLadder};
+
+    #[tokio::test]
+    async fn detach_after_a_cancelled_stop_is_refused() {
+        let cwd = std::env::temp_dir();
+        let spec = ChildSpec::new("/bin/sleep", &cwd).args(["30"]);
+        let mut child = OwnedChild::spawn(spec, OwnerLoss::Survive)
+            .await
+            .expect("a survivable sleep launches");
+        let ladder = StopLadder::immediate_force(Duration::from_secs(1));
+        // One poll queues the stop; the timeout then drops the call.
+        let _ = tokio::time::timeout(Duration::ZERO, child.stop(ladder)).await;
+        assert_eq!(
+            child.detach(),
+            Err(ChildError::InvalidSpec),
+            "a detach after a cancelled stop reported a hand-over the duty never makes"
+        );
     }
 }
 

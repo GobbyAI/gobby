@@ -178,14 +178,11 @@ impl OwnedChild {
 
     /// Hands an [`OwnerLoss::Survive`] tree over so it outlives this handle; this process still
     /// reaps the direct child when it exits. Take any piped stream first: the handle's own ends
-    /// close here. A watched tree cannot be handed over: [`ChildError::InvalidSpec`], and the
-    /// dropped handle stops it.
+    /// close here. A watched tree, or a survivable one already asked to stop (even by a dropped
+    /// `stop` call), cannot be handed over: [`ChildError::InvalidSpec`], and the tree is stopped.
     pub fn detach(self) -> Result<(), ChildError> {
         match self.holder {
-            Holder::Survivable(survivable) => {
-                survivable.detach();
-                Ok(())
-            }
+            Holder::Survivable(survivable) => survivable.detach(),
             Holder::Watched(_) => Err(ChildError::InvalidSpec),
         }
     }
