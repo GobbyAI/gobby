@@ -8,7 +8,7 @@
 //! lookup cannot be made is the shared 503 and is never admitted. Behind the front door, the
 //! family's own gate answers an admitted agent with Python's 403 (`agents.py:138-144`) and
 //! hands back every refusal the front door made. No family start hook runs here: the gate
-//! answers before any service exists, and nothing is ever forwarded.
+//! answers before any service exists, and no refused request is forwarded.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -74,13 +74,19 @@ fn claimed() -> Vec<(Method, String)> {
 }
 
 /// Routes beside the definition routes that the family must leave to Python: the run routes
-/// of the same router, a near-miss prefix, and claimed paths under a method no route serves.
-fn unclaimed() -> Vec<(Method, String)> {
+/// of the same router and a near-miss prefix.
+fn beside() -> Vec<(Method, String)> {
     vec![
         (Method::GET, "/api/agents/running".to_owned()),
         (Method::GET, format!("/api/agents/runs/{RUN}")),
         (Method::POST, "/api/agents/cleanup".to_owned()),
         (Method::GET, "/api/agents/definitionsx".to_owned()),
+    ]
+}
+
+/// Definition paths under a method no definition route serves, which Python answers.
+fn unrouted() -> Vec<(Method, String)> {
+    vec![
         (Method::PATCH, "/api/agents/definitions".to_owned()),
         (Method::GET, format!("/api/agents/definitions/{ID}/rules")),
     ]
@@ -398,18 +404,25 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
     assert_eq!(observed, expected);
     common::assert_never_dialed(&dialed, QUIET).await;
 
-    // The routes beside them stay Python's: each reaches the backend with its bearer, which the
-    // family would have refused had it claimed the route. So does every definition route while
-    // the family keeps its default backend.
+    // The routes beside them stay Python's: each reaches the backend with an agent bearer, which
+    // the front door would have refused had the family claimed the route. A definition path
+    // under a method no definition route serves is Python's as well, for a caller the gate
+    // would refuse; it carries no credential, since a claim row matches by path prefix and a
+    // credential there is admitted before the family sees the route. Every definition route
+    // stays Python's while the family keeps its default backend.
     let proxied = door(backend, RouteBackend::Proxy, &home, &live);
     let mut forwarded = Vec::new();
-    for (front, routes) in [(&native, unclaimed()), (&proxied, claimed())] {
+    for (front, routes, pairs) in [
+        (&native, beside(), agent_headers.clone()),
+        (&native, unrouted(), Vec::new()),
+        (&proxied, claimed(), agent_headers.clone()),
+    ] {
         for (method, path) in routes {
-            let answer = send(front, request(&method, &path, &agent_headers)).await;
+            let answer = send(front, request(&method, &path, &pairs)).await;
             forwarded.push((format!("{method} {path}"), answer));
         }
     }
-    let total = unclaimed().len() + claimed().len();
+    let total = beside().len() + unrouted().len() + claimed().len();
     let recorded = (200, Value::String("recorded".into()));
     assert!(
         forwarded.iter().all(|(_, answer)| *answer == recorded),
