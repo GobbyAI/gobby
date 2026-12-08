@@ -3468,6 +3468,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:SRC -->
+- Documented difference (operator ruling, 2026-12-07, option A). Python answers a project-confined browser session's source-control GET (status, branches, branch commits, diff) that carries no `project_id` from the first project, by name, with a checkout on this machine (`_resolve_project`, src/gobby/servers/routes/source_control_git.py:99), whichever project confines the session. Native SRC resolves that project once per request. It serves the session only when the confining project is the one resolved, and forwards that project as `project_id`. Otherwise it answers 403 `Browser project mismatch`, and a resolver failure answers 503 `admission_unavailable`. The only shipped caller without a selector is the chat branch indicator's first fetch before the project list loads (web/src/components/chat/BranchIndicator.tsx:143). That fetch ignores a refused answer and refetches with `project_id` once projects load.
 <!-- gport:end debt:SRC -->
 
 ### PLANS: Plans, plan registry and expansion runs
