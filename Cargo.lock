@@ -2504,7 +2504,7 @@ name = "gobby-ai"
 version = "0.5.0"
 dependencies = [
  "axum",
- "base64",
+ "base64 0.22.1",
  "bytes",
  "gobby-core",
  "gobby-runtime",
