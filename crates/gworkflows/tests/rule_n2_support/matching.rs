@@ -68,7 +68,7 @@ fn command_vectors_equal() {
 
     let fixture = matching_fixture();
     let controls = fixture["command"].as_array().expect("command controls");
-    assert_eq!(controls.len(), 9);
+    assert_eq!(controls.len(), 23);
     for row in controls {
         assert_eq!(observe_row(run, row), row["expect"], "{}", row["id"]);
     }

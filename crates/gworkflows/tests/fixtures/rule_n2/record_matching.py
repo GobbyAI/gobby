@@ -65,7 +65,35 @@ def command_rows(repo: Path) -> list[dict[str, Any]]:
             bad_rows["known-bad-857c833813e4"]["control"]["input"],
             pattern=r"^uv\s+sync\b",
         ),
+        *launch_core_rows(selector, match),
     ]
+
+
+# Stdin-fed shell launches (RULE-N2 red 9 addendum); True also records selector subjects.
+LAUNCH_CORE = (
+    ("echo 'gem push x' | sh", True),
+    ("echo 'gem push x' | cat", False),
+    ("echo -ne 'gem push x' | bash", False),
+    ("printf 'gem push x' | zsh", False),
+    ("bash <<< 'gem push x'", True),
+    ("bash -c x <<< 'gem push x'", False),
+    ("echo 'gem push x' | sed e", False),
+    ("echo 'gem push x' | sed 's/^.*$/true/e'", False),
+    ("echo 'gem push x' | tee >(sh)", True),
+    ("echo 'gem push x' | f() { sh; }", False),
+    ("echo 'gem push x' | python3 -", False),
+)
+
+
+def launch_core_rows(
+    selector: Callable[..., Any], match: Callable[..., Any]
+) -> list[dict[str, Any]]:
+    rows = []
+    for index, (command, subjects) in enumerate(LAUNCH_CORE, start=1):
+        rows.append(record(f"launch-core-{index}", match, command, pattern=r"^gem push x$"))
+        if subjects:
+            rows.append(record(f"launch-core-{index}-subjects", selector, command, True, True))
+    return rows
 
 
 def environment_rows() -> list[dict[str, Any]]:
