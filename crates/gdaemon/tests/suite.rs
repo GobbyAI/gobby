@@ -117,6 +117,9 @@ mod heartbeat;
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
+#[path = "hooks_webhooks.rs"]
+mod hooks_webhooks;
+
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
