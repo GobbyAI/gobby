@@ -8,10 +8,7 @@ use std::{cell::RefCell, error::Error, io, path::Path};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::tool_outcomes::normalize_tool_outcome;
 use gobby_workflows::definitions::PermissionDecision;
-use gobby_workflows::event::{
-    HookDecision, HookEvent, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
-    correlate_hook_lifecycle,
-};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::normalize::{
     ShellError, current_tool_cwd, is_shell_tool, literal_shell_workdir, normalize_tool_fields,
 };
@@ -506,15 +503,7 @@ impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
             metadata,
             lifecycle: Default::default(),
         };
-        correlate_hook_lifecycle(&mut event);
-        match delivery.hook_type {
-            "Stop" => event.lifecycle.turn_disposition = TurnDisposition::Completed,
-            "Interrupt" => event.lifecycle.turn_disposition = TurnDisposition::UserInterrupted,
-            "PermissionRequest" if event.lifecycle.wait_token.is_some() => {
-                event.lifecycle.wait_kind = Some(WaitKind::Approval);
-            }
-            _ => {}
-        }
+        lifecycle::annotate_codex_hook_event(&mut event, delivery.hook_type);
         Ok(Some(event))
     }
 
