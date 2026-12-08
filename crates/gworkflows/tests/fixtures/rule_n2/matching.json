@@ -126,5 +126,35 @@
     {"id": "parity_unicode_digit", "pattern": "^\\d+$", "flags": 32, "operation": "search", "probes": [{"subject": "١\n", "matched": true}, {"subject": "²", "matched": false}]},
     {"id": "parity_scoped_flags", "pattern": "(?im:^hello$)\\n(?s:a.b)(?-i:Z)", "flags": 32, "operation": "search", "probes": [{"subject": "skip\nHELLO\na\nbZ", "matched": true}, {"subject": "skip\nHELLO\na\nbz", "matched": false}]},
     {"id": "parity_scoped_ascii", "pattern": "(?a:^\\w+)$", "flags": 32, "operation": "search", "probes": [{"subject": "A_1\n", "matched": true}, {"subject": "Aé", "matched": false}]}
+  ],
+  "end_anchor": [
+    {"id": "end-anchor-block", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample\n"], "kwargs": {"pattern": "^printf 'sample$"}}, "expect": true},
+    {"id": "end-anchor-block-no-newline", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample"], "kwargs": {"pattern": "^printf 'sample$"}}, "expect": true},
+    {"id": "end-anchor-block-fallback-engine", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample\n"], "kwargs": {"pattern": "^(?=printf)printf 'sample$"}}, "expect": true},
+    {"id": "end-anchor-block-mid-text", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample\nx"], "kwargs": {"pattern": "^printf 'sample$"}}, "expect": false},
+    {"id": "end-anchor-exemption", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample\n"], "kwargs": {"pattern": "^printf", "not_pattern": "'sample$"}}, "expect": false},
+    {"id": "end-anchor-exemption-no-newline", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample"], "kwargs": {"pattern": "^printf", "not_pattern": "'sample$"}}, "expect": false},
+    {"id": "end-anchor-exemption-fallback-engine", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample\n"], "kwargs": {"pattern": "^printf", "not_pattern": "(?='s)'sample$"}}, "expect": false},
+    {"id": "end-anchor-exemption-mid-text", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'sample\nx"], "kwargs": {"pattern": "^printf", "not_pattern": "'sample$"}}, "expect": true},
+    {"id": "end-anchor-digit", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf '١\n"], "kwargs": {"pattern": "^printf '\\d+$"}}, "expect": true},
+    {"id": "end-anchor-escaped-dollar", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf '$x"], "kwargs": {"pattern": "^printf '\\$x"}}, "expect": true},
+    {"id": "end-anchor-escaped-dollar-exemption", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf '$x"], "kwargs": {"pattern": "^printf", "not_pattern": "'\\$x"}}, "expect": false},
+    {"id": "end-anchor-class-dollar-fallback-engine", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf '$x"], "kwargs": {"pattern": "^(?=printf)printf '[$]x"}}, "expect": true},
+    {"id": "end-anchor-class-dollar-exemption", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf '$x"], "kwargs": {"pattern": "^printf", "not_pattern": "'[$]x"}}, "expect": false},
+    {"id": "end-anchor-multiline", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'a\nb"], "kwargs": {"pattern": "(?m)^printf 'a$"}}, "expect": true},
+    {"id": "end-anchor-multiline-exemption-fallback-engine", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'a\nb"], "kwargs": {"pattern": "^printf", "not_pattern": "(?m)(?=')'a$"}}, "expect": false},
+    {"id": "end-anchor-strict-end", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'a\n"], "kwargs": {"pattern": "^printf 'a\\Z"}}, "expect": false},
+    {"id": "end-anchor-strict-end-exemption", "entry": "gobby.workflows.engine.command_matching.command_patterns_match", "input": {"args": ["printf 'a\n"], "kwargs": {"pattern": "^printf", "not_pattern": "'a\\Z"}}, "expect": true}
+  ],
+  "end_anchor_spans": [
+    {"id": "end-anchor-span-plain", "pattern": "(printf) (sample)$", "subject": "printf sample", "spans": [[0, 13], [0, 6], [7, 13]]},
+    {"id": "end-anchor-span-plain-newline", "pattern": "(printf) (sample)$", "subject": "printf sample\n", "spans": [[0, 13], [0, 6], [7, 13]]},
+    {"id": "end-anchor-span-plain-mid-text", "pattern": "(printf) (sample)$", "subject": "printf sample\nx", "spans": null},
+    {"id": "end-anchor-span-fallback", "pattern": "(?=printf)(printf) (sample)$", "subject": "printf sample", "spans": [[0, 13], [0, 6], [7, 13]]},
+    {"id": "end-anchor-span-fallback-newline", "pattern": "(?=printf)(printf) (sample)$", "subject": "printf sample\n", "spans": [[0, 13], [0, 6], [7, 13]]},
+    {"id": "end-anchor-span-optional-group", "pattern": "(printf)( sample)?$", "subject": "printf\n", "spans": [[0, 6], [0, 6], null]},
+    {"id": "end-anchor-span-digit-newline", "pattern": "(\\d+)$", "subject": "١\n", "spans": [[0, 2], [0, 2]]},
+    {"id": "end-anchor-span-multiline", "pattern": "(?m)(printf) (a)$", "subject": "printf a\nb", "spans": [[0, 8], [0, 6], [7, 8]]},
+    {"id": "end-anchor-span-strict-end-newline", "pattern": "(a)\\Z", "subject": "a\n", "spans": null}
   ]
 }

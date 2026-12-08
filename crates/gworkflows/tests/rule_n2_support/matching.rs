@@ -1,6 +1,6 @@
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use gobby_workflows::matching::command_probes;
-use gobby_workflows::matching::patterns::{CompiledPattern, PatternRuntimeError};
+use gobby_workflows::matching::patterns::{CompiledPattern, PatternRuntimeError, compile};
 use gobby_workflows::matching::selectors::{
     RuleFacts, binds_named_definition, is_mandatory_rule, resolve_rules_for_agent,
     rule_matches_agent,
@@ -372,4 +372,54 @@ fn fallback_exhaustion_preserves_block_and_denies_exemption() {
             "{operation} exhausted fallback"
         );
     }
+}
+
+/// A user pattern's `$` reads as Python's: before a final newline, in the block and the
+/// exemption direction, on both engines.
+#[test]
+fn user_pattern_end_anchor_matches_python() {
+    let run = require_handler("command_matching");
+    let fixture = matching_fixture();
+    let rows = fixture["end_anchor"].as_array().expect("end-anchor rows");
+    assert_eq!(rows.len(), 17, "recorded end-anchor rows");
+    let mismatches: Vec<&str> = rows
+        .iter()
+        .filter(|row| observe_row(run, row) != row["expect"])
+        .map(|row| row["id"].as_str().expect("row id"))
+        .collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Capture spans in UTF-8 bytes: unchanged without a final newline, ending before one.
+#[test]
+fn end_anchor_capture_spans_match_python() {
+    let fixture = matching_fixture();
+    let rows = fixture["end_anchor_spans"]
+        .as_array()
+        .expect("end-anchor span rows");
+    assert_eq!(rows.len(), 9, "recorded end-anchor span rows");
+    let mut mismatches = Vec::new();
+    for row in rows {
+        let id = row["id"].as_str().expect("row id");
+        let Ok(pattern) = compile(row["pattern"].as_str().expect("pattern")) else {
+            mismatches.push(id);
+            continue;
+        };
+        let spans = pattern
+            .captures_at(row["subject"].as_str().expect("subject"), 0)
+            .expect("search completes")
+            .map(|captures| {
+                (0..=pattern.group_count())
+                    .map(|group| {
+                        captures
+                            .span(group)
+                            .map(|span| json!([span.start, span.end]))
+                    })
+                    .collect::<Vec<_>>()
+            });
+        if json!(spans) != row["spans"] {
+            mismatches.push(id);
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

@@ -18,7 +18,6 @@ from gobby.workflows.engine import command_matching_heredoc as heredoc
 from gobby.workflows.engine import command_matching_uv as uv
 from gobby.workflows.engine import command_matching_variables as variables
 
-
 STDIN_SHELL_WAIVER = "rule-engine.command-match.stdin-fed-shell"
 
 
@@ -445,6 +444,85 @@ def fixed_regex_rows() -> list[dict[str, Any]]:
     return result
 
 
+# A user pattern's `$` matches before a final newline. An unclosed quote leaves the command
+# whole as its one subject, newline included. Each row states the reading it pins; the
+# recorder refuses a recording that disagrees.
+END_ANCHOR = (
+    ("block", "printf 'sample\n", r"^printf 'sample$", None, True),
+    ("block-no-newline", "printf 'sample", r"^printf 'sample$", None, True),
+    ("block-fallback-engine", "printf 'sample\n", r"^(?=printf)printf 'sample$", None, True),
+    ("block-mid-text", "printf 'sample\nx", r"^printf 'sample$", None, False),
+    ("exemption", "printf 'sample\n", r"^printf", r"'sample$", False),
+    ("exemption-no-newline", "printf 'sample", r"^printf", r"'sample$", False),
+    ("exemption-fallback-engine", "printf 'sample\n", r"^printf", r"(?='s)'sample$", False),
+    ("exemption-mid-text", "printf 'sample\nx", r"^printf", r"'sample$", True),
+    ("digit", "printf '١\n", r"^printf '\d+$", None, True),
+    # Controls: a `$` that is not an end anchor, `(?m)` mode, and the strict `\Z`.
+    ("escaped-dollar", "printf '$x", r"^printf '\$x", None, True),
+    ("escaped-dollar-exemption", "printf '$x", r"^printf", r"'\$x", False),
+    ("class-dollar-fallback-engine", "printf '$x", r"^(?=printf)printf '[$]x", None, True),
+    ("class-dollar-exemption", "printf '$x", r"^printf", r"'[$]x", False),
+    ("multiline", "printf 'a\nb", r"(?m)^printf 'a$", None, True),
+    ("multiline-exemption-fallback-engine", "printf 'a\nb", r"^printf", r"(?m)(?=')'a$", False),
+    ("strict-end", "printf 'a\n", r"^printf 'a\Z", None, False),
+    ("strict-end-exemption", "printf 'a\n", r"^printf", r"'a\Z", True),
+)
+
+
+def end_anchor_rows() -> list[dict[str, Any]]:
+    rows = []
+    disagreements = []
+    for key, command, pattern, not_pattern, reading in END_ANCHOR:
+        selectors = {"pattern": pattern}
+        if not_pattern is not None:
+            selectors["not_pattern"] = not_pattern
+        row = record(f"end-anchor-{key}", matching.command_patterns_match, command, **selectors)
+        print(f"{row['id']}: {row['expect']}")
+        if row["expect"] is not reading:
+            disagreements.append(row["id"])
+        rows.append(row)
+    if disagreements:
+        raise ValueError(f"CPython disagrees with the stated reading: {disagreements}")
+    return rows
+
+
+# Group spans in UTF-8 bytes; the match ends before a final newline and is unchanged without
+# one. The second form needs the fallback engine.
+END_ANCHOR_SPANS = (
+    ("plain", r"(printf) (sample)$", "printf sample"),
+    ("plain-newline", r"(printf) (sample)$", "printf sample\n"),
+    ("plain-mid-text", r"(printf) (sample)$", "printf sample\nx"),
+    ("fallback", r"(?=printf)(printf) (sample)$", "printf sample"),
+    ("fallback-newline", r"(?=printf)(printf) (sample)$", "printf sample\n"),
+    ("optional-group", r"(printf)( sample)?$", "printf\n"),
+    ("digit-newline", r"(\d+)$", "١\n"),
+    ("multiline", r"(?m)(printf) (a)$", "printf a\nb"),
+    ("strict-end-newline", r"(a)\Z", "a\n"),
+)
+
+
+def byte_span(subject: str, span: tuple[int, int]) -> list[int] | None:
+    start, end = span
+    if start < 0:
+        return None
+    return [len(subject[:start].encode()), len(subject[:end].encode())]
+
+
+def end_anchor_span_rows() -> list[dict[str, Any]]:
+    rows = []
+    for key, pattern, subject in END_ANCHOR_SPANS:
+        found = re.search(pattern, subject)
+        spans = (
+            None
+            if found is None
+            else [byte_span(subject, found.span(group)) for group in range(found.re.groups + 1)]
+        )
+        rows.append(
+            {"id": f"end-anchor-span-{key}", "pattern": pattern, "subject": subject, "spans": spans}
+        )
+    return rows
+
+
 def main() -> None:
     python = platform.python_version()
     if platform.python_implementation() != "CPython" or python != "3.14.3":
@@ -454,6 +532,8 @@ def main() -> None:
         "environment": environment_rows(),
         "depth": depth_rows(),
         "fixed_regex": fixed_regex_rows(),
+        "end_anchor": end_anchor_rows(),
+        "end_anchor_spans": end_anchor_span_rows(),
     }
     destination = Path(__file__).with_name("matching.json")
     sections = [f'  "python": {json.dumps(python)}']
