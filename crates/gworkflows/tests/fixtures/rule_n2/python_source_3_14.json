@@ -1,0 +1,369 @@
+{
+  "cpython_version": "3.14.3",
+  "rows": [
+    {
+      "id": "unparenthesized-except",
+      "mode": "exec",
+      "source": "try:\n    pass\nexcept ValueError, TypeError:\n    pass\n",
+      "result": "accepted",
+      "categories": [
+        "Try"
+      ]
+    },
+    {
+      "id": "t-string-module",
+      "mode": "exec",
+      "source": "t\"hello {name}\"",
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "t-string-expression",
+      "mode": "eval",
+      "source": "t\"hello {name}\"",
+      "result": "accepted",
+      "categories": [
+        "TemplateStr"
+      ]
+    },
+    {
+      "id": "ordinary-module",
+      "mode": "exec",
+      "source": "value = 1\nprint(value)\n",
+      "result": "accepted",
+      "categories": [
+        "Assign",
+        "Expr"
+      ]
+    },
+    {
+      "id": "ordinary-expression",
+      "mode": "eval",
+      "source": "value + 1",
+      "result": "accepted",
+      "categories": [
+        "BinOp"
+      ]
+    },
+    {
+      "id": "eval-statement",
+      "mode": "eval",
+      "source": "value = 1",
+      "result": "SyntaxError"
+    },
+    {
+      "id": "invalid-module",
+      "mode": "exec",
+      "source": "def (:",
+      "result": "SyntaxError"
+    },
+    {
+      "id": "invalid-expression",
+      "mode": "eval",
+      "source": "1 +",
+      "result": "SyntaxError"
+    },
+    {
+      "id": "source-free-rejection",
+      "mode": "eval",
+      "source": "private_source_marker",
+      "result": "accepted",
+      "categories": [
+        "Name"
+      ]
+    },
+    {
+      "id": "wide-flat-module",
+      "mode": "exec",
+      "builder": {
+        "kind": "wide_flat",
+        "count": 50000
+      },
+      "result": "accepted",
+      "category_runs": [
+        [
+          "Expr",
+          50000
+        ]
+      ]
+    },
+    {
+      "id": "unary-exec-6000",
+      "mode": "exec",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 6000
+      },
+      "result": "MemoryError"
+    },
+    {
+      "id": "unary-exec-6001",
+      "mode": "exec",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 6001
+      },
+      "result": "MemoryError"
+    },
+    {
+      "id": "unary-exec-5968",
+      "mode": "exec",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 5968
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "unary-exec-5969",
+      "mode": "exec",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 5969
+      },
+      "result": "MemoryError"
+    },
+    {
+      "id": "unary-eval-6000",
+      "mode": "eval",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 6000
+      },
+      "result": "MemoryError"
+    },
+    {
+      "id": "unary-eval-6001",
+      "mode": "eval",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 6001
+      },
+      "result": "MemoryError"
+    },
+    {
+      "id": "unary-eval-5974",
+      "mode": "eval",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 5974
+      },
+      "result": "accepted",
+      "categories": [
+        "UnaryOp"
+      ]
+    },
+    {
+      "id": "unary-eval-5975",
+      "mode": "eval",
+      "builder": {
+        "kind": "unary_prefix",
+        "count": 5975
+      },
+      "result": "MemoryError"
+    },
+    {
+      "id": "left-deep-binary_chain-exec-6000",
+      "mode": "exec",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-exec-6001",
+      "mode": "exec",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-exec-100000",
+      "mode": "exec",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-postfix_call_chain-exec-6000",
+      "mode": "exec",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-exec-6001",
+      "mode": "exec",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-exec-100000",
+      "mode": "exec",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-attribute_chain-exec-6000",
+      "mode": "exec",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-exec-6001",
+      "mode": "exec",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Expr"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-exec-100000",
+      "mode": "exec",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-binary_chain-eval-6000",
+      "mode": "eval",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "BinOp"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-eval-6001",
+      "mode": "eval",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "BinOp"
+      ]
+    },
+    {
+      "id": "left-deep-binary_chain-eval-100000",
+      "mode": "eval",
+      "builder": {
+        "kind": "binary_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-postfix_call_chain-eval-6000",
+      "mode": "eval",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Call"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-eval-6001",
+      "mode": "eval",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Call"
+      ]
+    },
+    {
+      "id": "left-deep-postfix_call_chain-eval-100000",
+      "mode": "eval",
+      "builder": {
+        "kind": "postfix_call_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    },
+    {
+      "id": "left-deep-attribute_chain-eval-6000",
+      "mode": "eval",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6000
+      },
+      "result": "accepted",
+      "categories": [
+        "Attribute"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-eval-6001",
+      "mode": "eval",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 6001
+      },
+      "result": "accepted",
+      "categories": [
+        "Attribute"
+      ]
+    },
+    {
+      "id": "left-deep-attribute_chain-eval-100000",
+      "mode": "eval",
+      "builder": {
+        "kind": "attribute_chain",
+        "count": 100000
+      },
+      "result": "RecursionError"
+    }
+  ]
+}

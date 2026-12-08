@@ -94,9 +94,11 @@ impl<C: WorkerChannel + Send + 'static> ManagedActivationPort for WorkerManagedA
         let params = managed_params(request);
         Box::pin(async move {
             let deadline = Instant::now() + MANAGED_WAIT;
+            // The caller's credential is what the worker is proving, so its missed wait must
+            // not replace the worker.
             let reply = self
                 .0
-                .invoke("admit_managed_activation", params, deadline)
+                .invoke_unadmitted("admit_managed_activation", params, deadline)
                 .await
                 .map_err(|_| PortUnavailable)?;
             managed_verdict(reply)
