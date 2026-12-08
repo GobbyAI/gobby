@@ -111,23 +111,23 @@ fn route(method: &Method, path: &str) -> Option<Route> {
 /// credential or a browser session, which Python's `request_principal` reads as `None`. A
 /// refusal the front door made is answered as it made it, an unauthenticated caller gets the
 /// login guidance, and every other admitted caller gets Python's 403, so a caller class added
-/// later is refused until it is placed here.
-fn admit(parts: &Parts) -> Result<(), Response<Body>> {
+/// later is refused until it is placed here. Returns the refusal, or `None` for the operator.
+fn refuse(parts: &Parts) -> Option<Response<Body>> {
     let admission = admission::of(parts);
     let class = match admission {
-        Admission::Rejected(refusal) => return Err(refusal.clone().into_response()),
+        Admission::Rejected(refusal) => return Some(refusal.clone().into_response()),
         Admission::Unauthenticated => {
             let refusal = Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth"));
-            return Err(refusal.into_response());
+            return Some(refusal.into_response());
         }
         Admission::Admitted(caller) => caller.class(),
     };
     match class {
-        CallerClass::ApiKey | CallerClass::BreakGlass | CallerClass::Browser => Ok(()),
+        CallerClass::ApiKey | CallerClass::BreakGlass | CallerClass::Browser => None,
         CallerClass::BrowserConfined
         | CallerClass::Agent
         | CallerClass::Internal
-        | CallerClass::DaemonOwned => Err(not_operator()),
+        | CallerClass::DaemonOwned => Some(not_operator()),
     }
 }
 
@@ -182,8 +182,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TemplatesFamily {
                 return Ok(request);
             };
             let (parts, _body) = request.into_parts();
-            admit(&parts)?;
-            Err(unwired(route))
+            Err(refuse(&parts).unwrap_or_else(|| unwired(route)))
         })
     }
 }
