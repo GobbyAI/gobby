@@ -1442,6 +1442,10 @@ fn door(
         state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
     }
     let mut families = selectable(Some(pool), home);
+    if grants.is_some() {
+        // The claimant fixture owns the same root as the dormant AI family.
+        families.retain(|family| family.name() != "ai");
+    }
     families.extend_from_slice(extra);
     if let Some(grants) = grants {
         let table = GrantTable::build(&families, &surfaces())
