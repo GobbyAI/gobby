@@ -30,3 +30,31 @@ pub(crate) fn database_error(error: &Error) -> String {
         .as_db_error()
         .map_or_else(|| error.to_string(), |error| error.message().to_owned())
 }
+
+pub(crate) fn pool_database_error(error: TransactionError) -> String {
+    match error {
+        TransactionError::Server(error) => database_error(&error),
+        error => error.to_string(),
+    }
+}
+
+/// A transaction failure or a rejected registry input with its public diagnostic.
+pub(super) enum RegistryWriteError {
+    Database(TransactionError),
+    Report(String),
+}
+
+impl From<TransactionError> for RegistryWriteError {
+    fn from(error: TransactionError) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl RegistryWriteError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Database(error) => pool_database_error(error),
+            Self::Report(error) => error,
+        }
+    }
+}

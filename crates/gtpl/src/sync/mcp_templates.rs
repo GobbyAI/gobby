@@ -7,15 +7,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gobby_core::postgres_pool::Pool;
-use tokio_postgres::Transaction;
+use gobby_assets::BUNDLED;
+use gobby_core::postgres_pool::{FenceCapture, Pool, Savepoint, TransactionError};
 
 use super::BUNDLED_TAG;
+use super::revisions::pool_database_error;
 use crate::{rule_digest::compute_definition_hash, yaml};
 
 use model::Template;
 
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
+const MCP_TEMPLATES_ROOT: &str = "mcp/templates";
 
 type ScanEntry<'a> = Result<(&'a str, PathBuf, Template), String>;
 
@@ -61,7 +63,7 @@ pub async fn sync_bundled_mcp_templates(
     pool: &Pool,
     scan: McpTemplateScan<'_>,
 ) -> McpTemplateSyncReport {
-    let mut report = McpTemplateSyncReport::default();
+    let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
     let mut scopes = BTreeSet::new();
     let mut candidates = Vec::new();
     for root in scan.roots {
@@ -110,6 +112,59 @@ pub async fn sync_bundled_mcp_templates(
     } else {
         "user"
     };
+    fence
+        .scope(reconcile(pool, owner, scopes, candidates))
+        .await
+}
+
+pub(super) async fn sync_embedded_mcp_templates(
+    pool: &Pool,
+    shared_root: &Path,
+) -> McpTemplateSyncReport {
+    let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
+    let mut assets: Vec<_> = BUNDLED.under(MCP_TEMPLATES_ROOT).collect();
+    assets.sort_by_key(|(key, _)| *key);
+    let scopes = if assets.is_empty() {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from([GLOBAL_PROJECT_ID])
+    };
+    let candidates = assets
+        .into_iter()
+        .filter_map(|(key, bytes)| {
+            let relative = Path::new(key);
+            if !key.ends_with(".yaml")
+                || relative
+                    .components()
+                    .any(|part| part.as_os_str() == "deprecated")
+            {
+                return None;
+            }
+            let file = shared_root.join(relative);
+            let template = std::str::from_utf8(bytes)
+                .map_err(|error| error.to_string())
+                .and_then(parse_template);
+            Some(match template {
+                Ok(template) => Ok((GLOBAL_PROJECT_ID, file, template)),
+                Err(error) => Err(format!(
+                    "Failed to parse template '{}': {error}",
+                    file.display()
+                )),
+            })
+        })
+        .collect();
+    fence
+        .scope(reconcile(pool, BUNDLED_TAG, scopes, candidates))
+        .await
+}
+
+async fn reconcile(
+    pool: &Pool,
+    owner: &str,
+    scopes: BTreeSet<&str>,
+    candidates: Vec<ScanEntry<'_>>,
+) -> McpTemplateSyncReport {
+    let mut report = McpTemplateSyncReport::default();
     if scopes.is_empty() {
         report
             .errors
@@ -162,7 +217,11 @@ fn collect_yaml(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<(
 
 fn load_template(path: &Path) -> Result<Template, String> {
     let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    Template::parse(&yaml::decode(&text)?)
+    parse_template(&text)
+}
+
+fn parse_template(text: &str) -> Result<Template, String> {
+    Template::parse(&yaml::decode(text)?)
 }
 
 async fn publish(
@@ -172,66 +231,81 @@ async fn publish(
     candidates: &[ScanEntry<'_>],
     report: &mut McpTemplateSyncReport,
 ) -> Result<(), String> {
-    let mut client = pool.get().await.map_err(|error| error.to_string())?;
-    let mut transaction = client.transaction().await.map_err(db_error)?;
-    // Keep precedence and prune decisions consistent with other registry writers.
-    // Ordinary readers still see the last committed inventory during the scan.
-    transaction
-        .batch_execute("LOCK TABLE mcp_server_templates IN EXCLUSIVE MODE")
-        .await
-        .map_err(db_error)?;
-    let mut committed = McpTemplateSyncReport::default();
-    let mut present = BTreeMap::<&str, Vec<&str>>::new();
-    for candidate in candidates {
-        let (scope, path, template) = match candidate {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                report.errors.push(error.clone());
-                continue;
-            }
-        };
-        present.entry(scope).or_default().push(&template.name);
-        let entry = transaction.transaction().await.map_err(db_error)?;
-        match publish_file(&entry, owner, scope, path, template).await {
-            Ok(outcome) => {
-                entry.commit().await.map_err(db_error)?;
-                match outcome {
-                    Publication::Created => committed.synced += 1,
-                    Publication::Updated => committed.updated += 1,
-                    Publication::Skipped => committed.skipped += 1,
+    let committed = pool
+        .transaction_with_savepoints(None, async |transaction| {
+            // Keep precedence and pruning consistent with other writers while readers
+            // continue to see the last committed inventory.
+            transaction
+                .execute("LOCK TABLE mcp_server_templates IN EXCLUSIVE MODE", &[])
+                .await?;
+            let mut committed = McpTemplateSyncReport::default();
+            let mut present = BTreeMap::<&str, Vec<&str>>::new();
+            for candidate in candidates {
+                let (scope, path, template) = match candidate {
+                    Ok(candidate) => candidate,
+                    Err(error) => {
+                        report.errors.push(error.clone());
+                        continue;
+                    }
+                };
+                present.entry(scope).or_default().push(&template.name);
+                match transaction
+                    .with_savepoint(async |entry| publish_file(entry, owner, scope, path, template).await)
+                    .await?
+                {
+                    Ok(Publication::Created) => committed.synced += 1,
+                    Ok(Publication::Updated) => committed.updated += 1,
+                    Ok(Publication::Skipped) => committed.skipped += 1,
+                    Err(error) => report.errors.push(error),
                 }
             }
-            Err(error) => {
-                entry.rollback().await.map_err(db_error)?;
-                report.errors.push(error);
+            if report.errors.is_empty() {
+                for scope in scopes {
+                    let names = present.get(scope).map_or(&[][..], Vec::as_slice);
+                    let deleted = transaction
+                        .execute(
+                            "DELETE FROM mcp_server_templates
+                         WHERE owner = $1 AND project_id = $2::text::uuid AND NOT (name = ANY($3::text[]))",
+                            &[&owner, scope, &names],
+                        )
+                        .await?;
+                    let deleted = usize::try_from(deleted).map_err(|_| PublishBatchError::PruneCount)?;
+                    committed.orphaned += deleted;
+                    if *scope == GLOBAL_PROJECT_ID {
+                        committed.orphaned_global += deleted;
+                    }
+                }
             }
-        }
-    }
-    if report.errors.is_empty() {
-        for scope in scopes {
-            let names = present.get(scope).map_or(&[][..], Vec::as_slice);
-            let deleted = transaction
-                .execute(
-                    "DELETE FROM mcp_server_templates
-                 WHERE owner = $1 AND project_id = $2::text::uuid AND NOT (name = ANY($3::text[]))",
-                    &[&owner, scope, &names],
-                )
-                .await
-                .map_err(db_error)?;
-            let deleted = usize::try_from(deleted).map_err(|_| "Prune count exceeds usize")?;
-            committed.orphaned += deleted;
-            if *scope == GLOBAL_PROJECT_ID {
-                committed.orphaned_global += deleted;
-            }
-        }
-    }
-    transaction.commit().await.map_err(db_error)?;
+            Ok(committed)
+        })
+        .await
+        .map_err(PublishBatchError::message)?;
     report.synced = committed.synced;
     report.updated = committed.updated;
     report.skipped = committed.skipped;
     report.orphaned = committed.orphaned;
     report.orphaned_global = committed.orphaned_global;
     Ok(())
+}
+
+enum PublishBatchError {
+    Database(TransactionError),
+    PruneCount,
+}
+
+impl From<TransactionError> for PublishBatchError {
+    fn from(error: TransactionError) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl PublishBatchError {
+    fn message(self) -> String {
+        match self {
+            Self::Database(error) => pool_database_error(error),
+            Self::PruneCount => "Prune count exceeds usize".to_owned(),
+        }
+    }
 }
 
 enum Publication {
@@ -241,7 +315,7 @@ enum Publication {
 }
 
 async fn publish_file(
-    transaction: &Transaction<'_>,
+    transaction: &Savepoint<'_>,
     owner: &str,
     scope: &str,
     path: &Path,
@@ -257,7 +331,7 @@ async fn publish_file(
             &[&template.name, &scope, &GLOBAL_PROJECT_ID],
         )
         .await
-        .map_err(|error| named(&db_error(error)))?;
+        .map_err(|error| named(&pool_database_error(error)))?;
     let exact = visible.as_ref().filter(|row| row.get::<_, bool>(0));
     if owner == BUNDLED_TAG && exact.is_some_and(|row| row.get::<_, &str>(1) != BUNDLED_TAG) {
         return Ok(Publication::Skipped);
@@ -310,7 +384,7 @@ async fn publish_file(
             ],
         )
         .await
-        .map_err(|error| named(&db_error(error)))?;
+        .map_err(|error| named(&pool_database_error(error)))?;
     Ok(outcome)
 }
 

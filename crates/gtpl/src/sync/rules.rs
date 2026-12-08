@@ -4,9 +4,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use gobby_assets::BUNDLED;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::{Map, Value};
-use tokio_postgres::Client;
 
 use crate::rule_digest::resolve_sync_placeholders;
 use crate::rule_normalization::{
@@ -15,7 +14,7 @@ use crate::rule_normalization::{
 use crate::yaml;
 
 use super::BUNDLED_TAG;
-use super::revisions::database_error;
+use super::revisions::pool_database_error;
 use super::rule_store::{self, Publication};
 use super::rule_sweep;
 
@@ -94,25 +93,23 @@ pub async fn sync_bundled_rules(pool: &Pool, scan: RuleScan<'_>) -> RuleSyncRepo
     sync_scan(pool, scan, RuleSyncReport::default()).await
 }
 
-async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) -> RuleSyncReport {
-    let mut client = match pool.get().await {
-        Ok(client) => client,
-        Err(error) => {
-            report
-                .errors
-                .push(format!("Failed to open rule registry: {error}"));
-            return report;
-        }
-    };
+async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, report: RuleSyncReport) -> RuleSyncReport {
+    FenceCapture::current()
+        .unwrap_or_else(|| pool.capture_fence())
+        .scope(sync_rules(pool, scan, report))
+        .await
+}
+
+async fn sync_rules(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) -> RuleSyncReport {
     let mut on_disk = HashSet::new();
     for file in scan.files {
-        sync_file(&mut client, file, scan.tag, &mut report, &mut on_disk).await;
+        sync_file(pool, file, scan.tag, &mut report, &mut on_disk).await;
     }
     if scan.authoritative
         && !scan.files.is_empty()
         && report.errors.is_empty()
         && let Err(error) = rule_store::retire_missing(
-            &mut client,
+            pool,
             &on_disk,
             scan.tag,
             scan.project_id,
@@ -122,10 +119,10 @@ async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) 
     {
         report.errors.push(format!(
             "Failed to retire rules: {}",
-            database_error(&error)
+            pool_database_error(error)
         ));
     }
-    let disposition = rule_sweep::run(&mut client).await;
+    let disposition = migrate_rule_delivery_dispositions(pool).await;
     report.disposition_updated = disposition.updated;
     report.errors.extend(disposition.errors);
     report
@@ -153,7 +150,7 @@ fn bundled_rule_files<'a>(
 }
 
 async fn sync_file(
-    client: &mut Client,
+    pool: &Pool,
     file: &RuleFile<'_>,
     tag: &str,
     report: &mut RuleSyncReport,
@@ -235,9 +232,9 @@ async fn sync_file(
             .and_then(Value::as_bool)
             == Some(true);
         let published = async {
-            let collision = rule_store::bundled_collision(client, name, tag)
+            let collision = rule_store::bundled_collision(pool, name, tag)
                 .await
-                .map_err(|error| database_error(&error))?;
+                .map_err(pool_database_error)?;
             if collision && !requested_override {
                 return Ok(Publication::Skipped);
             }
@@ -249,9 +246,9 @@ async fn sync_file(
                 sync_tag: tag,
                 override_bundled: collision && requested_override,
             };
-            rule_store::publish(client, rule)
+            rule_store::publish(pool, rule)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(PublishError::message)
         }
         .await;
         match published {

@@ -89,6 +89,21 @@ pub async fn initialize_phases<C: WorkerChannel>(
     steps: ContentSteps,
     progress: &StartupProgress,
 ) -> Result<(), WorkerStartError> {
+    initialize_phases_with_native_templates(channel, session, steps, progress, None).await
+}
+
+/// Initialize one worker generation and run its selected native publisher after refusal.
+pub async fn initialize_phases_with_native_templates<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    mut steps: ContentSteps,
+    progress: &StartupProgress,
+    native_templates: Option<&NativeContentSteps>,
+) -> Result<(), WorkerStartError> {
+    if native_templates.is_some() {
+        steps.check_bundled_content = false;
+        steps.sync_bundled = false;
+    }
     for phase in INIT_PHASES {
         let reply = perform_initialize(channel, session, phase, steps)
             .await
@@ -117,6 +132,19 @@ pub async fn initialize_phases<C: WorkerChannel>(
                 });
             }
         }
+        if phase == INIT_PHASES[1]
+            && let Some(native_templates) = native_templates
+        {
+            for publish in &native_templates.0 {
+                if let Err(error) = publish().await {
+                    tracing::warn!(
+                        target: "gobby.templates",
+                        error = %format_args!("{error:#}"),
+                        "Native startup publication failed"
+                    );
+                }
+            }
+        }
     }
     progress.finish();
     Ok(())
@@ -130,17 +158,6 @@ pub fn public_refusal_reason(phase: &'static str) -> String {
     } else {
         "worker refused the start; see the daemon log".to_owned()
     }
-}
-
-/// Entry point for a generation whose template publisher is selected by the daemon.
-pub async fn initialize_phases_with_native_templates<C: WorkerChannel>(
-    channel: &mut C,
-    session: &mut WorkerSession,
-    steps: ContentSteps,
-    progress: &StartupProgress,
-    _native_templates: Option<&NativeContentSteps>,
-) -> Result<(), WorkerStartError> {
-    initialize_phases(channel, session, steps, progress).await
 }
 
 #[cfg(test)]

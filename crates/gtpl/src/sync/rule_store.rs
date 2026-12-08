@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use gobby_core::postgres_pool::{Transaction as PoolTransaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction as PoolTransaction, TransactionError};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio_postgres::{Client, Error, Row, Transaction};
+use tokio_postgres::{Error, Row};
 
 use super::BUNDLED_TAG;
-use super::revisions::{database_error, touch_revision};
+use super::revisions::{database_error, pool_database_error, touch_revision_in_pool};
 use crate::agent_model::python::{integer_text, lax_int, repr};
 
 const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
@@ -80,6 +80,15 @@ impl fmt::Display for PublishError {
     }
 }
 
+impl PublishError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Pool(error) => pool_database_error(error),
+            error => error.to_string(),
+        }
+    }
+}
+
 impl std::error::Error for PublishError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -116,28 +125,33 @@ fn has_tag(tags: Option<&str>, tag: &str) -> bool {
 }
 
 pub(super) async fn bundled_collision(
-    client: &Client,
+    pool: &Pool,
     name: &str,
     tag: &str,
-) -> Result<bool, Error> {
+) -> Result<bool, TransactionError> {
     if tag == BUNDLED_TAG {
         return Ok(false);
     }
-    let row = client
-        .query_opt(
-            "SELECT tags::text FROM rule_definitions
+    let row = pool
+        .transaction(None, async |txn| {
+            txn.query_opt(
+                "SELECT tags::text FROM rule_definitions
              WHERE name = $1 AND project_id IS NULL AND deleted_at IS NULL",
-            &[&name],
-        )
+                &[&name],
+            )
+            .await
+        })
         .await?;
     Ok(row.is_some_and(|row| has_tag(row.get::<_, Option<&str>>(0), BUNDLED_TAG)))
 }
 
 pub(super) async fn publish(
-    client: &mut Client,
+    pool: &Pool,
     mut rule: RuleWrite<'_>,
 ) -> Result<Publication, PublishError> {
-    let mut txn = client.transaction().await?;
+    let body = rule.definition.body.to_string();
+    let sources = rule.sources.map(Value::to_string);
+    let committed = pool.transaction(None, async |txn| {
     let existing = txn
         .query_opt(
             "SELECT id::text, project_id::text, source, tags::text, deleted_at IS NOT NULL
@@ -168,12 +182,10 @@ pub(super) async fn publish(
         rule.definition.tags.push(Value::from(BUNDLED_TAG));
     }
 
-    let body = rule.definition.body.to_string();
-    let sources = rule.sources.map(Value::to_string);
     let tags = Value::Array(std::mem::take(&mut rule.definition.tags)).to_string();
     if let Some(existing) = &existing {
         if rule.override_bundled || existing.managed_by(&rule) {
-            validate_regex_cap(&txn, &rule, &body, Some(&existing.id)).await?;
+            validate_regex_cap_in_pool(txn, &rule, &body, Some(&existing.id)).await?;
             let updated = txn
                 .execute(
                     "UPDATE rule_definitions
@@ -202,32 +214,49 @@ pub(super) async fn publish(
                 )
                 .await?;
             if updated == 0 {
-                txn.commit().await?;
-                return Ok(Publication::Skipped);
+                return Ok::<_, PublishError>(Ok(Publication::Skipped));
             }
-            touch_revision(&txn, "rules").await?;
-            txn.commit().await?;
-            return Ok(Publication::Updated);
+            touch_revision_in_pool(txn, "rules").await?;
+            return Ok(Ok(Publication::Updated));
         }
         if !existing.deleted {
-            txn.commit().await?;
-            return Ok(Publication::Skipped);
+            return Ok(Ok(Publication::Skipped));
         }
     }
 
     // Validate adoption before deleting the custom tombstone.
-    validate_regex_cap(&txn, &rule, &body, None).await?;
+    validate_regex_cap_in_pool(txn, &rule, &body, None).await?;
     if let Some(existing) = existing {
         txn.execute(
             "DELETE FROM rule_definitions WHERE id = $1::text::uuid",
             &[&existing.id],
         )
         .await?;
-        touch_revision(&txn, "rules").await?;
-        txn.commit().await?;
-        txn = client.transaction().await?;
+        touch_revision_in_pool(txn, "rules").await?;
+        return Ok(Err(tags));
     }
+    insert(txn, &rule, &body, &sources, &tags).await?;
+    Ok(Ok(Publication::Created))
+    }).await?;
 
+    let tags = match committed {
+        Ok(publication) => return Ok(publication),
+        Err(tags) => tags,
+    };
+    pool.transaction(None, async |txn| {
+        insert(txn, &rule, &body, &sources, &tags).await
+    })
+    .await?;
+    Ok(Publication::Created)
+}
+
+async fn insert(
+    txn: &PoolTransaction<'_>,
+    rule: &RuleWrite<'_>,
+    body: &str,
+    sources: &Option<String>,
+    tags: &str,
+) -> Result<(), TransactionError> {
     txn.execute(
         "INSERT INTO rule_definitions
              (id, name, project_id, definition_json, description, enabled, priority, sources, tags)
@@ -240,28 +269,12 @@ pub(super) async fn publish(
             &rule.definition.description,
             &rule.definition.enabled,
             &rule.definition.priority,
-            &sources,
+            sources,
             &tags,
         ],
     )
     .await?;
-    touch_revision(&txn, "rules").await?;
-    txn.commit().await?;
-    Ok(Publication::Created)
-}
-
-async fn validate_regex_cap(
-    txn: &Transaction<'_>,
-    rule: &RuleWrite<'_>,
-    body: &str,
-    existing_id: Option<&str>,
-) -> Result<(), PublishError> {
-    validate_regex_cap_with(rule, async || {
-        Ok(txn
-            .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &existing_id, &body])
-            .await?)
-    })
-    .await
+    touch_revision_in_pool(txn, "rules").await
 }
 
 /// Enforce the plain-field regex cap before publishing a rule in a pool transaction.
@@ -398,21 +411,24 @@ pub fn collect_regex_fields<'a>(
 }
 
 pub(super) async fn retire_missing(
-    client: &mut Client,
+    pool: &Pool,
     on_disk: &HashSet<(String, Option<String>)>,
     tag: &str,
     project_id: Option<&str>,
     orphaned: &mut usize,
-) -> Result<(), Error> {
-    let rows = client
-        .query(
-            "SELECT id::text, name, project_id::text, updated_at::text
+) -> Result<(), TransactionError> {
+    let rows = pool
+        .transaction(None, async |txn| {
+            txn.query(
+                "SELECT id::text, name, project_id::text, updated_at::text
              FROM rule_definitions
              WHERE deleted_at IS NULL AND source = 'installed' AND tags ? $1
                  AND (project_id IS NULL OR project_id = $2::text::uuid)
              ORDER BY name",
-            &[&tag, &project_id],
-        )
+                &[&tag, &project_id],
+            )
+            .await
+        })
         .await?;
     for row in rows {
         if on_disk.contains(&(row.get(1), row.get(2))) {
@@ -420,20 +436,23 @@ pub(super) async fn retire_missing(
         }
         let id: &str = row.get(0);
         let stamp: &str = row.get(3);
-        let txn = client.transaction().await?;
-        let count = txn
-            .execute(
-                "UPDATE rule_definitions
+        let count = pool
+            .transaction(None, async |txn| {
+                let count = txn
+                    .execute(
+                        "UPDATE rule_definitions
                  SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
                  WHERE id = $1::text::uuid AND deleted_at IS NULL
                      AND updated_at = $2::text::timestamptz",
-                &[&id, &stamp],
-            )
+                        &[&id, &stamp],
+                    )
+                    .await?;
+                if count > 0 {
+                    touch_revision_in_pool(txn, "rules").await?;
+                }
+                Ok::<_, TransactionError>(count)
+            })
             .await?;
-        if count > 0 {
-            touch_revision(&txn, "rules").await?;
-        }
-        txn.commit().await?;
         *orphaned += usize::from(count > 0);
     }
     Ok(())

@@ -1,8 +1,14 @@
-use gobby_core::postgres_pool::Pool;
+use std::path::Path;
+
+use gobby_assets::BUNDLED;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 
 use super::agents::AgentFile;
-use super::detection::DetectionFile;
-use super::prompts::PromptFile;
+use super::detection::{DetectionFile, sync_bundled_detection_manifests};
+use super::mcp_templates::sync_embedded_mcp_templates;
+use super::pipelines::sync_embedded_pipelines;
+use super::prompts::{PromptFile, sync_bundled_prompts};
+use super::variables::sync_embedded_variables;
 
 /// A missing directory was not scanned. A present empty slice is a complete scan.
 #[derive(Default)]
@@ -13,4 +19,123 @@ pub struct StartupFiles<'a> {
 }
 
 /// Publish the bundled template kinds owned by native startup.
-pub async fn sync_startup_content(_pool: &Pool, _files: StartupFiles<'_>) {}
+pub async fn sync_startup_content(pool: &Pool, files: StartupFiles<'_>) {
+    let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
+    fence
+        .scope(publish_content(pool, files, ContentSource::Provided))
+        .await;
+}
+
+/// A publication kind can report errors without stopping the remaining kinds.
+#[derive(Debug)]
+pub struct StartupIssue {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+/// Publish embedded content using a capture from the shared pool's admitted lifetime.
+/// The synthetic shared root is stored as provenance and never read from disk.
+pub async fn sync_no_worker_startup_content(
+    pool: &Pool,
+    admitted: FenceCapture,
+    home: &Path,
+) -> Vec<StartupIssue> {
+    let shared_root = std::path::absolute(home)
+        .ok()
+        .map(|home| home.join("embedded").join("shared"));
+    admitted
+        .scope(sync_embedded_startup_content(pool, shared_root.as_deref()))
+        .await
+}
+
+/// Publish embedded content. The shared root supplies stored provenance only.
+pub async fn sync_embedded_startup_content(
+    pool: &Pool,
+    shared_root: Option<&Path>,
+) -> Vec<StartupIssue> {
+    let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
+    let shared_root = shared_root.filter(|path| path.is_absolute());
+    let prompt_assets: Vec<_> = BUNDLED
+        .under("prompts")
+        .filter_map(|(key, bytes)| Some((Path::new(key), shared_root?.join(key), bytes)))
+        .collect();
+    let prompts: Vec<_> = prompt_assets
+        .iter()
+        .map(|(relative_path, source_path, bytes)| PromptFile {
+            relative_path,
+            source_path,
+            contents: asset_text(bytes),
+        })
+        .collect();
+    let detection: Vec<_> = BUNDLED
+        .under("detection")
+        .map(|(key, bytes)| DetectionFile {
+            relative_path: Path::new(key),
+            contents: asset_text(bytes),
+        })
+        .collect();
+    let files = StartupFiles {
+        prompts: (!prompts.is_empty()).then_some(prompts.as_slice()),
+        detection: (!detection.is_empty()).then_some(detection.as_slice()),
+        ..StartupFiles::default()
+    };
+    fence
+        .scope(publish_content(
+            pool,
+            files,
+            ContentSource::Embedded(shared_root),
+        ))
+        .await
+}
+
+fn asset_text(bytes: &[u8]) -> Result<&str, &str> {
+    std::str::from_utf8(bytes).map_err(|_| "bundled asset is not UTF-8")
+}
+
+enum ContentSource<'a> {
+    Provided,
+    Embedded(Option<&'a Path>),
+}
+
+async fn publish_content(
+    pool: &Pool,
+    files: StartupFiles<'_>,
+    source: ContentSource<'_>,
+) -> Vec<StartupIssue> {
+    let mut issues = Vec::new();
+    let mut report = |kind, errors: Vec<String>| {
+        issues.extend(
+            errors
+                .into_iter()
+                .map(|message| StartupIssue { kind, message }),
+        );
+    };
+    if let Some(prompts) = files.prompts {
+        report("prompts", sync_bundled_prompts(pool, prompts).await.errors);
+    } else if let ContentSource::Embedded(None) = source {
+        report(
+            "prompts",
+            vec!["bundled content provenance is unavailable".to_owned()],
+        );
+    }
+    // Agent and rule publication await their validation owners.
+    if let ContentSource::Embedded(_) = source {
+        report("pipelines", sync_embedded_pipelines(pool).await.errors);
+        report("variables", sync_embedded_variables(pool).await.errors);
+    }
+    if let Some(manifests) = files.detection {
+        let errors = match sync_bundled_detection_manifests(pool, manifests).await {
+            Ok(report) => report.errors,
+            Err(error) => vec![error],
+        };
+        report("detection_manifests", errors);
+    }
+    if let ContentSource::Embedded(root) = source {
+        let errors = match root {
+            Some(root) => sync_embedded_mcp_templates(pool, root).await.errors,
+            None => vec!["bundled content provenance is unavailable".to_owned()],
+        };
+        report("mcp_templates", errors);
+    }
+    issues
+}

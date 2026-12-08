@@ -154,23 +154,23 @@ async fn savepoint_statement_failure_allows_fenced_sibling_commit() -> Result<()
     let pool = scratch.pool()?.with_fence(scratch.fence(1));
     insert(&pool, "existing").await?;
 
-    // Exercise the existing facade's raw statement path until it has a scoped savepoint.
     let outcome = pool
-        .transaction(None, async |txn| {
-            txn.execute("SAVEPOINT file_attempt", &[]).await?;
-            txn.execute(
-                "INSERT INTO writes (id) VALUES ('child-before-failure')",
-                &[],
-            )
-            .await?;
+        .transaction_with_savepoints(None, async |txn| {
             let duplicate = txn
-                .execute("INSERT INTO writes (id) VALUES ('existing')", &[])
-                .await;
-            assert!(matches!(duplicate, Err(TransactionError::Server(error))
-            if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)));
-            txn.execute("ROLLBACK TO SAVEPOINT file_attempt", &[])
+                .with_savepoint(async |child| {
+                    child
+                        .execute(
+                            "INSERT INTO writes (id) VALUES ('child-before-failure')",
+                            &[],
+                        )
+                        .await?;
+                    child
+                        .execute("INSERT INTO writes (id) VALUES ('existing')", &[])
+                        .await
+                })
                 .await?;
-            txn.execute("RELEASE SAVEPOINT file_attempt", &[]).await?;
+            assert!(matches!(duplicate, Err(TransactionError::Server(error))
+                if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)));
             let holders = scratch
                 .fence_holders()
                 .await
@@ -208,12 +208,14 @@ async fn stale_outer_fence_refuses_savepoint_body_and_siblings() -> Result<()> {
     let mut entered = false;
 
     let outcome = pool
-        .transaction(None, async |txn| {
+        .transaction_with_savepoints(None, async |txn| {
             entered = true;
-            txn.execute("SAVEPOINT file_attempt", &[]).await?;
-            txn.execute("INSERT INTO writes (id) VALUES ('child')", &[])
-                .await?;
-            txn.execute("RELEASE SAVEPOINT file_attempt", &[]).await?;
+            txn.with_savepoint(async |child| {
+                child
+                    .execute("INSERT INTO writes (id) VALUES ('child')", &[])
+                    .await
+            })
+            .await??;
             txn.execute("INSERT INTO writes (id) VALUES ('sibling')", &[])
                 .await?;
             Ok(())
