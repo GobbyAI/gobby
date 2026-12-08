@@ -11,8 +11,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use gobby_core::route_family::BoxFut;
-
 use crate::AiState;
 use crate::registry::{CapabilityBinding, embedding_binding};
 
@@ -421,9 +419,7 @@ async fn fetch(
                 if !is_lm_studio_endpoint(base) {
                     return Err(transport_error(failure));
                 }
-                // Boxed: recovery's health check embeds through this function again.
-                let recovery: BoxFut<'_, bool> = Box::pin(recover_lm_studio(state, prepared));
-                if !recovery.await {
+                if !recover_lm_studio(state, prepared).await {
                     return Err(transport_error(failure));
                 }
                 return retry_once(state, prepared, &input, "LM Studio recovery").await;

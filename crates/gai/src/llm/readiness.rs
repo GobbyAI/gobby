@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::http::Uri;
+use gobby_core::route_family::BoxFut;
 use tokio::time::Instant;
 
 use crate::AiState;
@@ -205,14 +206,21 @@ pub(crate) async fn reload_model(state: &AiState, model: &str, base: &str) -> bo
 }
 
 /// Python's `_try_recover_local_lm_studio_service`: one cooled-down readiness pass after a
-/// connection failure, with the configured key.
-pub(crate) async fn recover_lm_studio(state: &AiState, prepared: &PreparedEmbedding) -> bool {
-    if !claim(&state.recovery.lm_studio) {
-        return false;
-    }
-    ensure_ready(state, &prepared.recovery_binding())
-        .await
-        .healthy
+/// connection failure, with the configured key. Boxed with a named type: its health check
+/// embeds through the caller again, and the box keeps that cycle out of the caller's
+/// inferred future type.
+pub(crate) fn recover_lm_studio<'a>(
+    state: &'a AiState,
+    prepared: &'a PreparedEmbedding,
+) -> BoxFut<'a, bool> {
+    Box::pin(async move {
+        if !claim(&state.recovery.lm_studio) {
+            return false;
+        }
+        ensure_ready(state, &prepared.recovery_binding())
+            .await
+            .healthy
+    })
 }
 
 /// Python's `try_autoload_embedding_model`. A model that reads as an option never reaches a
