@@ -67,10 +67,15 @@ const TOOL_FIELDS: [&str; 6] = [
     "tool_response",
 ];
 
+/// `is_shell_tool`: the name is one of the shell aliases.
+pub fn is_shell_tool(tool_name: &str) -> bool {
+    SHELL_TOOLS.contains(&tool_name)
+}
+
 /// `canonicalize_shell_tool_name`: shell aliases become `Bash`.
-fn canonicalize_shell_tool_name(tool_name: Value) -> Value {
+pub fn canonicalize_shell_tool_name(tool_name: Value) -> Value {
     match &tool_name {
-        Value::String(name) if SHELL_TOOLS.contains(&name.as_str()) => Value::String("Bash".into()),
+        Value::String(name) if is_shell_tool(name) => Value::String("Bash".into()),
         _ => tool_name,
     }
 }
@@ -316,7 +321,7 @@ fn set_canonical_tool_metadata<B: NodeCheckoutBackend>(
 /// `normalize_tool_fields`: the primary entry point. `can_rewrite_input` is true only
 /// when the provider runs the rewritten input a rule returns; other providers never get
 /// a literal `git apply` rewrite.
-pub(crate) fn normalize_tool_fields<B: NodeCheckoutBackend>(
+pub fn normalize_tool_fields<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     data: &mut Map<String, Value>,
     can_rewrite_input: bool,
@@ -326,7 +331,7 @@ pub(crate) fn normalize_tool_fields<B: NodeCheckoutBackend>(
 
 /// `normalize_tool_display_fields`: as [`normalize_tool_fields`] without Bash command
 /// metadata, which can run Git.
-pub(crate) fn normalize_tool_display_fields<B: NodeCheckoutBackend>(
+pub fn normalize_tool_display_fields<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     data: &mut Map<String, Value>,
 ) -> Result<(), ShellError> {
