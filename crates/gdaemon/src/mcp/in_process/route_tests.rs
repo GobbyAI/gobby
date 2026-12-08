@@ -105,8 +105,6 @@ async fn echo(
     dispatcher.call(CARRIER, "echo", Map::new(), carrier).await
 }
 
-/// Yields until the invocation behind `carrier` has dropped its receipt, which its task does
-/// as it ends.
 /// Waits for the probe's handler to start, failing at once with the answer of a `call` that
 /// finished first, so a call that never reaches its handler cannot hang the test.
 async fn handler_started<T: std::fmt::Debug>(probe: &Probe, call: &mut tokio::task::JoinHandle<T>) {
@@ -116,6 +114,8 @@ async fn handler_started<T: std::fmt::Debug>(probe: &Probe, call: &mut tokio::ta
     }
 }
 
+/// Yields until the invocation behind `carrier` has dropped its receipt, which its task does
+/// as it ends.
 async fn released(carrier: &DispatchAuthority) {
     for _ in 0..10_000 {
         if carrier
