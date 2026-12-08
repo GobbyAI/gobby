@@ -36,6 +36,9 @@ serde_yaml = { package = "yaml_serde", version = "=0.10.4" }
 # parser's stacker feature already locks this version.
 stacker = "=0.1.25"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger", "postgres-pool", "route-family"] }
+# Transcript evidence reuses SES-3A/3B readers and the validation classifier (RULE-1H pair 6-7).
+gobby-runtime = { path = "../gruntime" }
+gobby-sessions = { path = "../gsessions" }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"
