@@ -98,7 +98,7 @@ const UNKNOWN_SCOPE_MUTATION: PythonMutationEvidence = PythonMutationEvidence {
 type Counts<'a> = HashMap<&'a str, usize>;
 
 /// `_inline_interpreter_parts`: the interpreter invocation, past a `uv run` wrapper.
-pub(super) fn inline_interpreter_parts(parts: &[String]) -> Vec<String> {
+pub(in crate::normalize) fn inline_interpreter_parts(parts: &[String]) -> Vec<String> {
     let Some(first) = parts.first() else {
         return Vec::new();
     };

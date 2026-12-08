@@ -88,6 +88,21 @@ static SED_KEEP_LINE: LazyLock<Regex> =
 static NUMERIC_OPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A-\d+\z").expect("numeric option pattern"));
 
+/// Whether a navigation-window fixed pattern accepts `subject`; `None` for another id.
+#[cfg(feature = "test-support")]
+pub(crate) fn fixed_regex(id: &str, subject: &str) -> Option<bool> {
+    let owner: &Regex = match id {
+        "navigation_sed_line" => &SED_QUIET_LINE,
+        "navigation_sed_range" => &SED_QUIET_RANGE,
+        "navigation_sed_relative" => &SED_QUIET_OFFSET,
+        "navigation_sed_delete_range" => &SED_KEEP_RANGE,
+        "navigation_sed_delete_line" => &SED_KEEP_LINE,
+        "navigation_numeric_flag" => &NUMERIC_OPTION,
+        _ => return None,
+    };
+    Some(owner.is_match(subject))
+}
+
 /// `code_navigation.shell_command_name`.
 fn shell_command_name(command: &str) -> &str {
     command.rsplit('/').next().unwrap_or(command)
