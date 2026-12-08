@@ -485,3 +485,61 @@ fn codex_context_degradation_matches_python() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+#[test]
+fn codex_records_unsupported_response_fields() {
+    use gobby_ingress::adapters::degradation::AdapterDegradation;
+    use gobby_workflows::event::HookResponse;
+    use std::cell::RefCell;
+
+    let mut mismatches = Vec::new();
+    for (hook, response, expected_output, expected_field) in [
+        (
+            "SessionEnd",
+            HookResponse {
+                display_content: Some("Display".into()),
+                ..HookResponse::default()
+            },
+            json!({"continue": true}),
+            "display_content",
+        ),
+        (
+            "Interrupt",
+            HookResponse {
+                system_message: Some("Notice".into()),
+                context: Some("Context".into()),
+                ..HookResponse::default()
+            },
+            json!({"systemMessage": "Notice"}),
+            "context",
+        ),
+    ] {
+        let records = RefCell::new(Vec::new());
+        let recorder = |record: AdapterDegradation<'_>| {
+            records
+                .borrow_mut()
+                .push(serde_json::to_value(record).expect("degradation record"))
+        };
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let adapter = CodexAdapter::new(
+            hook,
+            EpochScope::Local,
+            &mut checkout,
+            &FixtureObservations(None),
+        )
+        .with_degradation_recorder(&recorder);
+        let output = adapter
+            .render_with_context(response, Some(Vec::new()), 650, |_| Ok(()))
+            .map(Value::Object);
+        if output.as_ref().ok() != Some(&expected_output) {
+            mismatches.push(format!("{hook}: output {output:?}"));
+        }
+        let expected_record = json!({"provider": "codex", "hook_type": hook, "kind": "dropped_field", "response_field": expected_field, "destination_channel": "none", "detail": null});
+        if *records.borrow() != [expected_record] {
+            mismatches.push(format!("{hook}: records {:?}", records.borrow()));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

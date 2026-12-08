@@ -17,13 +17,15 @@ use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
 use super::capabilities::{ContextChannel, provider_capabilities};
-use super::degradation::{ContextEffect, ContextPiece, page_context};
+use super::degradation::{AdapterDegradation, ContextEffect, ContextPiece, page_context};
 use super::{
     Adapter, AdapterKind, SessionMetadataOptions, copy_platform_session_metadata,
     hook_event_timestamp, normalize_adapter_response_reason, session_metadata_lines,
     system_message_has_session_banner,
 };
 use crate::envelope::AdapterDelivery;
+
+type DegradationRecorder<'a> = dyn for<'event> Fn(AdapterDegradation<'event>) + 'a;
 
 pub type CodexAdapterError = Box<dyn Error + Send + Sync>;
 
@@ -95,6 +97,10 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
             checkout: RefCell::new(checkout),
             observations,
         }
+    }
+
+    pub fn with_degradation_recorder(self, _recorder: &'a DegradationRecorder<'a>) -> Self {
+        self
     }
 
     /// Shell observations are admitted by the caller, never by a path in a hook.
