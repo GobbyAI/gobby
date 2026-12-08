@@ -6,6 +6,8 @@ mod embed;
 mod embed_credentials;
 #[path = "readiness.rs"]
 mod readiness;
+#[path = "readiness_credentials.rs"]
+mod readiness_credentials;
 #[path = "registry.rs"]
 mod registry;
 #[path = "status.rs"]
