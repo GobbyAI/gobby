@@ -12,6 +12,7 @@ use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 
+use crate::front_door::sessions;
 use crate::mcp::intercept::NativeTools;
 
 /// The gateway's `NativeTools`, for a family composed before serve builds them.
@@ -67,8 +68,8 @@ pub struct ServeDeps<'a> {
 }
 
 /// The native tool families of the production gateway, in listing order.
-pub fn production_families(_deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    Vec::new()
+pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    vec![Box::new(sessions::tools(&deps.pool))]
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then
