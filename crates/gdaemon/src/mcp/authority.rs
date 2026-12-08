@@ -193,6 +193,14 @@ impl EffectAuthority {
         }
     }
 
+    /// The daemon-owned authority this is, if it is one.
+    pub fn daemon_owned_authority(&self) -> Option<&DaemonOwnedAuthority> {
+        match &self.0 {
+            Kind::DaemonOwned(authority) => Some(authority),
+            Kind::ApiKey { .. } | Kind::Browser { .. } | Kind::Agent { .. } => None,
+        }
+    }
+
     /// The verified caller a Native handler running under this authority is given.
     pub fn tool_caller(&self) -> ToolCaller {
         match &self.0 {

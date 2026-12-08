@@ -491,7 +491,9 @@ mod falkor_store {
         Ok((config, graph_name, healer, restore))
     }
 
+    // These tests share the live store's saved key and CONFIG save schedule.
     #[test]
+    #[serial_test::serial(falkor_snapshot_suspension)]
     fn rejected_config_restore_keeps_the_saved_key_on_the_store() -> anyhow::Result<()> {
         let (_, _, mut healer, mut restore) = pending_restore()?;
         const REJECTED_SCHEDULE: &str = "invalid schedule";
@@ -513,6 +515,7 @@ mod falkor_store {
     }
 
     #[test]
+    #[serial_test::serial(falkor_snapshot_suspension)]
     fn healer_aborts_when_a_second_connection_publishes_a_holder() -> anyhow::Result<()> {
         let (config, _, mut healer, mut restore) = pending_restore()?;
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -539,6 +542,7 @@ mod falkor_store {
     }
 
     #[test]
+    #[serial_test::serial(falkor_snapshot_suspension)]
     fn competing_healer_aborts_cleanly_after_the_first_healer_restores() -> anyhow::Result<()> {
         let (config, graph_name, mut second, mut restore) = pending_restore()?;
         let mut first = GraphClient::from_config(&config, &graph_name)?;
@@ -567,6 +571,7 @@ mod falkor_store {
     }
 
     #[test]
+    #[serial_test::serial(falkor_snapshot_suspension)]
     fn suspension_round_trip() {
         let Some((config, _graph_name)) =
             live_falkor_fixture().expect("the live fixture resolves the isolated store")
