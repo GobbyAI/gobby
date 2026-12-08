@@ -1,5 +1,6 @@
 //! Database mutations for rule publication and disposition migration.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -298,7 +299,7 @@ async fn validate_regex_cap_with(
     load_cap: impl AsyncFnOnce() -> Result<Option<Row>, PublishError>,
 ) -> Result<(), PublishError> {
     let mut patterns = Vec::new();
-    collect_regex_fields(&rule.definition.body, "", &mut patterns);
+    collect_regex_fields(&rule.definition.body, "", &mut patterns, &|_| Vec::new());
     if patterns.is_empty() {
         return Ok(());
     }
@@ -373,7 +374,8 @@ fn positive_decimal_cap(text: &str) -> Option<usize> {
 pub fn collect_regex_fields<'a>(
     value: &'a Value,
     path: &str,
-    patterns: &mut Vec<(String, &'a str)>,
+    patterns: &mut Vec<(String, Cow<'a, str>)>,
+    extract: &(dyn Fn(&str) -> Vec<String> + Sync),
 ) {
     match value {
         Value::Object(entries) => {
@@ -388,25 +390,64 @@ pub fn collect_regex_fields<'a>(
                     || key.ends_with("_regex")
                 {
                     if let Some(pattern) = value.as_str() {
-                        patterns.push((field, pattern));
+                        patterns.push((field, Cow::Borrowed(pattern)));
                     } else if let Some(values) = value.as_array() {
                         for (index, pattern) in values.iter().enumerate() {
                             if let Some(pattern) = pattern.as_str() {
-                                patterns.push((format!("{field}[{index}]"), pattern));
+                                patterns
+                                    .push((format!("{field}[{index}]"), Cow::Borrowed(pattern)));
                             }
                         }
                     }
                 } else {
-                    collect_regex_fields(value, &field, patterns);
+                    collect_regex_fields(value, &field, patterns, extract);
                 }
             }
         }
         Value::Array(values) => {
             for (index, value) in values.iter().enumerate() {
-                collect_regex_fields(value, &format!("{path}[{index}]"), patterns);
+                collect_regex_fields(value, &format!("{path}[{index}]"), patterns, extract);
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn regex_inventory_combines_plain_fields_and_callback_in_document_order() {
+        let body = serde_json::json!({
+            "description": "label",
+            "pattern": "a",
+            "items": [{"note": "label", "regex": ["b", "c"], "number": 1}],
+        });
+        let mut inventory = Vec::new();
+        collect_regex_fields(&body, "", &mut inventory, &|text| {
+            if text == "label" {
+                vec!["first".into(), "second".into()]
+            } else {
+                Vec::new()
+            }
+        });
+        let actual: Vec<_> = inventory
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_ref()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("description", "first"),
+                ("description", "second"),
+                ("pattern", "a"),
+                ("items[0].note", "first"),
+                ("items[0].note", "second"),
+                ("items[0].regex[0]", "b"),
+                ("items[0].regex[1]", "c"),
+            ]
+        );
     }
 }
 
