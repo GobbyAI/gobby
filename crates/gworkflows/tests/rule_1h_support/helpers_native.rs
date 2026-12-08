@@ -5,6 +5,11 @@ use std::future::ready;
 use std::ops::Range;
 use std::sync::Arc;
 
+use gobby_core::hook_ledger::EpochScope;
+use gobby_workflows::condition::helpers::credential_file::{
+    self, CredentialCause, SourceRefusal, fold_inline_source,
+};
+use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
 use gobby_workflows::condition::helpers::sessions::{
     LaunchError, NamedDefinition, Reads, session_declares_capability, spawn_authority_session,
 };
@@ -22,7 +27,9 @@ use gobby_workflows::condition::{Args, HelperError, ParseCause, Parser};
 use gobby_workflows::normalize::python_source::{
     DepthLimit, ExpressionAst, PythonSourceError, parse_expression,
 };
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::{DescriptionSite, Failure, HelperCase, Invocation, Outcome, Seam};
 
@@ -61,6 +68,8 @@ pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome>
         HelperCase::AssistantResponse => return Some(assistant_response(input)),
         HelperCase::SyncDescription(site) => return Some(sync_description(site, input, seam)),
         HelperCase::WriteScope => return Some(write_scope(input, seam)),
+        HelperCase::CredentialPaths => return Some(credential_paths(input, seam)),
+        HelperCase::PosixCommand => return Some(posix_command(input)),
         _ => {}
     }
     let bound = matches!(
@@ -172,6 +181,77 @@ fn native(value: &Value) -> Native {
 
 fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
+}
+
+/// `credential_file_access` over one synthetic operand. `parse_fixture` and `fold_fixture`
+/// inject the inline fold's typed refusal (coordinator b8db7954); a `kind: read` case scripts
+/// the delivery's first read.
+fn credential_paths(input: &Value, seam: Seam<'_>) -> Outcome {
+    let injected = match (
+        input["parse_fixture"].as_str(),
+        input["fold_fixture"].as_str(),
+    ) {
+        (Some("unsupported"), _) => Some(CredentialCause::Unsupported),
+        (Some("decode"), _) => Some(CredentialCause::Decode),
+        (Some("value"), _) => Some(CredentialCause::Value),
+        (Some("resource"), _) => Some(CredentialCause::Resource),
+        (Some("opaque"), _) => Some(CredentialCause::Opaque),
+        (None, Some("limit")) => Some(CredentialCause::Fold),
+        (None, None) => None,
+        fixture => panic!("unknown credential fixture {fixture:?}"),
+    };
+    let inline = move |source: &str, environment: &HostEnvironment| match injected {
+        Some(cause) => Err(SourceRefusal::Protected(cause)),
+        None => fold_inline_source(source, environment),
+    };
+    let first = (input["kind"] == "read").then(|| {
+        let query = json!({"path": input["path"], "checkout": input["checkout"]});
+        let first: paths::FirstRead<'_> = Box::new(move |_requested: &[String]| {
+            let reply = seam(Invocation::CheckoutPaths(query.clone())).map_err(|_| ())?;
+            Ok(reply.as_str().map(str::to_owned).into_iter().collect())
+        });
+        first
+    });
+    // A `kind: read` case reads its `path` from its `checkout`; any other runs its `command`.
+    let (cwd, event, tool) = match input["kind"].as_str() {
+        Some("read") => {
+            let checkout = input["checkout"].as_str().expect("synthetic checkout");
+            let event = json!({"tool_name": "Read", "cwd": checkout});
+            (checkout, event, json!({"file_path": input["path"]}))
+        }
+        _ => {
+            let event = json!({"tool_name": "Bash", "cwd": paths::NODE_CWD});
+            (paths::NODE_CWD, event, json!({"command": input["command"]}))
+        }
+    };
+    let local = LocalCheckout::default();
+    let mut node = paths::LexicalNode { first };
+    let machine = EpochScope::Remote(Uuid::from_u128(0x5b));
+    let mut reads = CheckoutReads::new(machine, cwd, &local, &mut node);
+    let host = paths::credential_host(input);
+    let verdict = credential_file::credential_verdict(
+        &mut reads,
+        &host,
+        &inline,
+        &native(&event),
+        &native(&tool),
+    )
+    .map_err(failure)?;
+    Ok(match verdict.cause {
+        Some(cause) => json!({"protected": verdict.protected, "cause": cause.as_str()}),
+        None => json!({"protected": verdict.protected}),
+    })
+}
+
+/// The inline interpreter paths of a command, lexed as POSIX on every platform.
+fn posix_command(input: &Value) -> Outcome {
+    credential_file::interpreter_paths(
+        &text(&input["command"]),
+        &fold_inline_source,
+        &HostEnvironment::default(),
+    )
+    .map(|paths| json!(paths))
+    .map_err(|_| Failure::Unavailable)
 }
 
 fn failure(error: HelperError) -> Failure {

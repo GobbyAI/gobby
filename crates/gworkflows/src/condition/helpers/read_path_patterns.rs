@@ -135,6 +135,29 @@ impl HostEnvironment {
     pub fn expand(&self, raw: &str) -> String {
         self.expandvars(&self.expanduser(raw))
     }
+
+    /// `os.environ.get(name)`.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.variables.get(name).map(String::as_str)
+    }
+
+    /// The character count [`Self::expandvars`] returns for `path`, computed without building it.
+    pub fn expanded_length(&self, path: &str) -> usize {
+        let mut length = path.chars().count();
+        for captures in VARIABLE.captures_iter(path) {
+            let mut name = &captures[1];
+            if let Some(braced) = name.strip_prefix('{') {
+                match braced.strip_suffix('}') {
+                    Some(inner) => name = inner,
+                    None => continue,
+                }
+            }
+            if let Some(value) = self.variables.get(name) {
+                length = length + value.chars().count() - captures[0].chars().count();
+            }
+        }
+        length
+    }
 }
 
 /// `pwd.getpwuid(os.getuid()).pw_dir`, or `pwd.getpwnam(user).pw_dir`.

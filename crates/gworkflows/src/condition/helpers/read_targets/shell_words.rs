@@ -180,7 +180,7 @@ enum State {
 
 /// `shlex` raised `ValueError`: an unclosed quote or a trailing escape.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct LexError;
+pub(crate) struct LexError;
 
 impl<'a> Lexer<'a> {
     fn new(text: &'a str, whitespace: &'static str, punctuation: &'static str) -> Self {
@@ -290,12 +290,12 @@ impl<'a> Lexer<'a> {
 }
 
 /// `shlex.split(text)`: posix words with no comments.
-pub(super) fn shlex_split(text: &str) -> Result<Vec<String>, LexError> {
+pub(crate) fn shlex_split(text: &str) -> Result<Vec<String>, LexError> {
     Lexer::new(text, " \t\r\n", "").tokens()
 }
 
 /// `shlex.quote`.
-pub(super) fn shlex_quote(text: &str) -> String {
+pub(crate) fn shlex_quote(text: &str) -> String {
     if text.is_empty() {
         return "''".to_owned();
     }

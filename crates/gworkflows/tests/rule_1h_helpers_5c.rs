@@ -13,8 +13,14 @@ type Seam<'a> = &'a mut dyn FnMut(&str, Value) -> Outcome;
 
 // Green binds the production helper and synthetic path/source readers. No
 // fixture names a real credential or reads or writes a repository file.
-fn run(_helper: &str, _input: Value, _seam: Seam<'_>) -> Outcome {
-    Err(Failure::Unavailable)
+#[path = "rule_1h_support/paths_native.rs"]
+mod native;
+
+fn run(helper: &str, input: Value, _seam: Seam<'_>) -> Outcome {
+    match native::run(helper, &input, None) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(_)) | None => Err(Failure::Unavailable),
+    }
 }
 
 fn check(helper: &str, input: Value, reads: impl IntoIterator<Item = Read>, expected: Value) {

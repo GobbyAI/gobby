@@ -3,6 +3,7 @@
 //! name outside it is no helper.
 
 pub mod assistant_response;
+pub mod credential_file;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;
@@ -388,6 +389,9 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
         )
     };
     Some(match name {
+        "credential_file_access" => bind(args, &event_tool).and_then(|[event, tool]| {
+            credential_file::credential_file_access(reads, host, &event, &tool).map(Value::Bool)
+        }),
         "touches_docker_policy_path" => bind(args, &event_tool)
             .map(|[event, tool]| Value::Bool(paths::touches_docker_policy_path(&event, &tool))),
         "write_paths_within" => {

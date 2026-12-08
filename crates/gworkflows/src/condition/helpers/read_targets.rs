@@ -13,9 +13,10 @@ use regex::Regex;
 
 use self::mask::{mask_data_operands, mask_scanned};
 use self::shell_words::{
-    basename, data_consumer, lenient_tokens, literal_path_words, path_words, py_split, shlex_split,
+    basename, data_consumer, lenient_tokens, literal_path_words, path_words, py_split,
     split_heredoc_bodies, wrapped_commands,
 };
+pub(crate) use self::shell_words::{shlex_quote, shlex_split};
 use super::paths::{Fault, PathHost, field, tool_base};
 use super::read_path_patterns::{
     HostEnvironment, brace_read_words, extglob_read_word, has_extglob, is_read_pattern,

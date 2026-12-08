@@ -38,6 +38,9 @@ pub struct PathHost {
     pub workspaces_root: Option<PathBuf>,
     /// The hub process's environment, for `os.path.expandvars` and `os.path.expanduser`.
     pub environment: HostEnvironment,
+    /// `credential_file_access` roots: `get_gobby_home()` and `Path.home() / ".gobby"`, each
+    /// as `resolve_tool_path` gives it and as `Path.absolute()`. Empty answers protected.
+    pub credential_roots: Vec<PathBuf>,
 }
 
 /// Python `str.casefold`: Unicode full case folding.

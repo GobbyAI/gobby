@@ -17,8 +17,7 @@ use uuid::Uuid;
 
 #[path = "checkout_native.rs"]
 mod checkout;
-pub use checkout::FirstRead;
-use checkout::{LexicalNode, NODE_CWD};
+pub use checkout::{FirstRead, LexicalNode, NODE_CWD};
 
 /// The production answer for a bound path helper, or `None` for one no green has bound yet.
 /// `first`, when given, answers the delivery's first file read.
@@ -66,9 +65,34 @@ pub fn run(
             },
         ),
         "touches_docker_policy_path" => (event_tool(), host),
+        "credential_file_access" => (event_tool(), credential_host(input)),
         _ => return None,
     };
     Some(call(helper, &args, &host, first))
+}
+
+/// The hub facts of a credential case: `home` (synthetic by default) is `HOME`, and
+/// `gobby_home`, when given, is `GOBBY_HOME`. The roots are `gobby_home` and `home/.gobby`,
+/// unless `roots` names them.
+pub fn credential_host(input: &Value) -> PathHost {
+    let home = input["home"].as_str().unwrap_or("/synthetic/home");
+    let mut variables = vec![("HOME".to_owned(), home.to_owned())];
+    let mut roots = vec![PathBuf::from(format!("{home}/.gobby"))];
+    if let Some(config) = input["gobby_home"].as_str() {
+        variables.push(("GOBBY_HOME".to_owned(), config.to_owned()));
+        roots.insert(0, PathBuf::from(config));
+    }
+    if let Some(given) = input.get("roots").and_then(Value::as_array) {
+        roots = given
+            .iter()
+            .map(|root| PathBuf::from(root.as_str().expect("synthetic root")))
+            .collect();
+    }
+    PathHost {
+        environment: HostEnvironment::new(variables),
+        credential_roots: roots,
+        ..PathHost::default()
+    }
 }
 
 /// The read-pattern and read-target helpers, called directly: none is a registered condition
