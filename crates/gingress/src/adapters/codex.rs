@@ -1,5 +1,8 @@
 //! Invocation-bound Codex hook adapter.
 
+pub mod lifecycle;
+pub mod shared;
+
 use std::{cell::RefCell, error::Error, io, path::Path};
 
 use gobby_core::hook_ledger::EpochScope;
