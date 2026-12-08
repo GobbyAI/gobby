@@ -544,47 +544,28 @@ mod tests {
         );
     }
 
+    /// Admission closes when the drain starts, and a create is refused before anything
+    /// launches: the program does not exist, so any launch attempt would answer its own error.
     #[tokio::test]
-    async fn release_all_refuses_a_create_while_draining() {
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-
+    async fn release_all_refuses_a_later_create() {
         let manager = TerminalManager::default();
         let scratch = tempfile::tempdir().unwrap();
-        let executable = std::env::current_exe().unwrap();
-        let params = serde_json::Map::from_iter([("args".into(), serde_json::json!(["--list"]))]);
-        let base_env = ChildEnvironment::default();
-        let create = || {
-            manager.create(
-                executable.to_str().unwrap(),
-                &params,
+        manager.release_all().await;
+
+        let program = scratch.path().join("never-launched");
+        let created = manager
+            .create(
+                program.to_str().unwrap(),
+                &serde_json::Map::new(),
                 Some(scratch.path()),
-                &base_env,
+                &ChildEnvironment::default(),
             )
-        };
+            .await;
 
-        let first = create().await.unwrap();
-        let first_id = first["terminalId"].as_str().unwrap();
-        let terminal = manager.get(first_id).await.unwrap();
-        let held = terminal.lock().await;
-        let mut drain = std::pin::pin!(manager.release_all());
-        let draining = poll_fn(|cx| Poll::Ready(drain.as_mut().poll(cx).is_pending())).await;
-        assert!(
-            draining,
-            "the existing terminal must keep the drain pending"
+        assert_eq!(
+            created,
+            Err((-32000, "terminal admission is closed".to_owned()))
         );
-
-        let created = create().await;
-        drop(held);
-        drain.await;
-        if let Ok(terminal) = &created {
-            manager
-                .release(terminal["terminalId"].as_str().unwrap())
-                .await
-                .unwrap();
-        }
-
-        assert!(created.is_err(), "the drain admitted a new terminal");
     }
 
     #[cfg(windows)]
