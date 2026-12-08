@@ -270,6 +270,15 @@ impl AiConfigSnapshot {
         ))
     }
 
+    /// The configured embeddings `api_base` as scheme, host, port and path only
+    /// (S4 row 15), or None when unset or empty, where Python's `or` falls back to
+    /// the cloud endpoint. The raw URL never leaves the snapshot.
+    pub(crate) fn embedding_display_endpoint(&self) -> Option<String> {
+        text(field(field(&self.tree, "embeddings"), "api_base"))
+            .filter(|base| !base.is_empty())
+            .map(crate::registry::display_api_base)
+    }
+
     pub(crate) fn default_decision_provider(&self) -> &'static str {
         let decisions = field(field(&self.tree, "ai"), "decisions");
         text(field(decisions, "wire_api"))

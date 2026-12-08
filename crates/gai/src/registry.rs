@@ -418,7 +418,7 @@ fn tool_chat_reason(name: &str, endpoint: &GenerationEndpoint) -> Option<String>
     None
 }
 
-fn display_api_base(url: &str) -> String {
+pub(crate) fn display_api_base(url: &str) -> String {
     const INVALID: &str = "[invalid]";
     let input = url.split_once('#').map_or(url, |(input, _)| input);
     let Ok(uri) = input.parse::<Uri>() else {
