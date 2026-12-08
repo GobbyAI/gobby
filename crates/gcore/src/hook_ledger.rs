@@ -2,13 +2,14 @@
 //!
 //! Every file operation, including the marker lock and process probing, runs on the blocking
 //! pool. Dropping an awaiting future does not interrupt an in-flight atomic mutation.
+use crate::durable_file::FileLock;
 use crate::machine::MachineIdError;
 use platform::process_start;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -599,7 +600,7 @@ fn lock_path(marker: &Path) -> PathBuf {
         .join(format!(".{:02x}.lock", hash[0]))
 }
 
-fn marker_lock(marker: &Path) -> io::Result<File> {
+fn marker_lock(marker: &Path) -> io::Result<FileLock> {
     let path = lock_path(marker);
     fs::create_dir_all(
         path.parent()
@@ -614,7 +615,7 @@ fn marker_lock(marker: &Path) -> io::Result<File> {
     )
     .open(path)?;
     platform::lock_exclusive(&file)?;
-    Ok(file)
+    Ok(FileLock::from_locked(file))
 }
 
 /// Removes each processing marker that `keep` rejects, rechecked under its own lock.

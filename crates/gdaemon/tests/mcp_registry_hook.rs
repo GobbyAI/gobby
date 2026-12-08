@@ -4,11 +4,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::request::Parts;
 use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_daemon::mcp::registry_hook::{ServeDeps, production_families, production_registry};
-use gobby_daemon::mcp::routing::BackendTable;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::mcp::dispatch::CallContext;
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::registry_hook::{
+    NativeToolsSlot, ServeDeps, fill_native_tools, production_families, production_registry,
+};
+use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,25 +58,45 @@ impl ToolFamily for Family {
 }
 
 #[test]
-fn the_production_hook_contributes_nothing_yet_and_compiles_the_current_table() {
+fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_proxy() {
     let mut services = Extensions::new();
     let mut deps = ServeDeps {
         pool: lazy_pool(),
         services: &mut services,
     };
-    assert!(production_families(&mut deps).is_empty());
+    assert_eq!(production_families(&mut deps).len(), 1);
     let registry = production_registry(&mut deps).expect("registry");
-    assert_eq!(registry.servers().count(), 0);
-    let empty = ToolRegistry::new(Vec::new()).expect("empty registry");
-    let hooked: Vec<_> = BackendTable::compiled_default(&registry)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
+    let contributed: Vec<(&str, Vec<&str>)> = registry
+        .servers()
+        .map(|(server, _)| {
+            let tools = registry.tools(server).map(|tool| tool.name()).collect();
+            (server, tools)
+        })
         .collect();
-    let current: Vec<_> = BackendTable::compiled_default(&empty)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
-        .collect();
-    assert_eq!(hooked, current);
+    assert_eq!(
+        contributed,
+        [(
+            "gobby-sessions",
+            vec![
+                "get_session",
+                "get_current_session",
+                "register_session",
+                "set_status_line",
+                "hold_session_claims",
+                "release_session_claims_hold",
+                "feedback",
+                "get_handoff",
+                "set_handoff",
+            ]
+        )]
+    );
+    let table = BackendTable::compiled_default(&registry);
+    assert_eq!(table.entries().count(), 9);
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
 }
 
 #[test]
@@ -108,6 +134,73 @@ fn a_service_a_family_shares_reaches_its_routes_context() {
     assert!(Arc::ptr_eq(&family.0, &route_service.0));
     let registry = ToolRegistry::new(vec![Box::new(family)]).expect("registry");
     assert!(registry.tool("fixture-service", "read").is_some());
+}
+
+struct NoSessions;
+
+impl CallerSessions for NoSessions {
+    fn resolve<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        _reference: &'a str,
+        _project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async { None })
+    }
+}
+
+/// Native tools over `registry` and its compiled default table, as serve builds them.
+fn native_tools(registry: ToolRegistry) -> NativeTools {
+    let entries: Vec<_> = BackendTable::compiled_default(&registry)
+        .entries()
+        .map(|(key, backend)| (key.clone(), backend))
+        .collect();
+    let table = BackendTable::new(entries, None).expect("the default table builds");
+    NativeTools::new(registry, table, Arc::new(NoSessions))
+}
+
+#[test]
+fn a_family_reaches_the_native_tools_serve_builds_after_it() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut ServeDeps {
+        pool: lazy_pool(),
+        services: &mut services,
+    })
+    .expect("registry");
+    // serve builds the tools after composing the families, then inserts them in the bag.
+    services.insert(native_tools(registry));
+    let context = ContextHandles::new(None, ConfigEpoch::unpublished()).context(services);
+    let slot = context
+        .extension::<NativeToolsSlot>()
+        .expect("the composer puts a slot in the bag before the families compose");
+    assert!(
+        slot.get().is_none(),
+        "the slot is empty until serve fills it"
+    );
+
+    fill_native_tools(&context);
+
+    let tools = context.extension::<NativeTools>().expect("serve's tools");
+    let reached = slot.get().expect("the filled slot reaches the tools");
+    assert!(Arc::ptr_eq(&reached, &tools));
+}
+
+#[test]
+fn the_native_tools_slot_is_empty_until_filled_and_does_not_keep_tools_alive() {
+    let slot = NativeToolsSlot::default();
+    assert!(slot.get().is_none());
+    let first = Arc::new(native_tools(ToolRegistry::new(Vec::new()).expect("empty")));
+    let second = Arc::new(native_tools(ToolRegistry::new(Vec::new()).expect("empty")));
+    slot.fill(&first);
+    slot.fill(&second);
+    let reached = slot.get().expect("filled");
+    assert!(Arc::ptr_eq(&reached, &first), "the first fill stays");
+    drop(reached);
+    drop(first);
+    assert!(
+        slot.get().is_none(),
+        "the slot holds the tools weakly, so dropping serve's Arc empties it"
+    );
 }
 
 #[test]

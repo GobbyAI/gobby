@@ -13,6 +13,7 @@ pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
 pub mod domain_error;
+pub mod git_child;
 pub mod process_identity;
 pub mod project;
 
@@ -22,6 +23,7 @@ pub mod acp;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+pub mod casefold;
 pub mod config;
 pub mod degradation;
 pub mod deployment;
@@ -30,6 +32,7 @@ pub mod descriptor_seal;
 pub mod durable_file;
 pub mod files_home;
 pub mod grant;
+pub mod host_usage;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
 pub mod installed_set;
@@ -43,7 +46,12 @@ pub mod loopback;
 pub mod machine;
 pub mod markdown;
 pub mod mcp;
+#[cfg(feature = "mcp-canonical")]
+pub mod mcp_canonical;
 pub mod mermaid;
+#[cfg(all(test, unix))]
+pub(crate) mod mid_spawn;
+pub mod presence;
 pub mod progress;
 pub mod project_metadata;
 pub mod session_credential;
@@ -54,6 +62,7 @@ pub mod token_budget;
 pub mod tool_error_text;
 pub mod tool_outcomes;
 pub mod tool_results;
+mod workflow_export;
 pub mod write_fence;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
@@ -81,6 +90,8 @@ pub mod postgres;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod session_lineage;
 #[cfg(feature = "postgres-pool")]
 pub mod session_variables;
 

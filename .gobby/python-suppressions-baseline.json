@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "site_count": 165,
+  "site_count": 160,
   "sites": [
     {
       "fingerprint": "0f66536411482f1a325ea75a3b12fe585163203aa948bb885f30281b874362a0",
@@ -1521,56 +1521,6 @@
         "arg-type"
       ],
       "statement": "stopping = asyncio . create_task ( stop ( client ) )"
-    },
-    {
-      "fingerprint": "79c85b1cd5f18e7c7cb95cb83ee28b0413f98f413c7aebd87859e1c2b8e96dc0",
-      "path": "tests/voice/conftest.py",
-      "symbol": "make_fake_torch",
-      "directive": "type: ignore",
-      "codes": [
-        "attr-defined"
-      ],
-      "statement": "fake . backends = SimpleNamespace ( mps = SimpleNamespace ( is_available = lambda : False ) )"
-    },
-    {
-      "fingerprint": "f79eee5a08d8f354d169a6f540bc7cdb6a57d9eec56f2572682c1393791d0e15",
-      "path": "tests/voice/conftest.py",
-      "symbol": "make_fake_torch",
-      "directive": "type: ignore",
-      "codes": [
-        "attr-defined"
-      ],
-      "statement": "fake . cuda = SimpleNamespace ( is_available = lambda : False )"
-    },
-    {
-      "fingerprint": "70a61684945053b6803d0a641c0184366c79868c75c113aadfc40781d8b431ee",
-      "path": "tests/voice/conftest.py",
-      "symbol": "make_fake_torch",
-      "directive": "type: ignore",
-      "codes": [
-        "attr-defined"
-      ],
-      "statement": "fake . mps = SimpleNamespace ( empty_cache = lambda : None , set_per_process_memory_fraction = lambda fraction : None , recommended_max_memory = lambda : 24 * 1024 ** 3 , )"
-    },
-    {
-      "fingerprint": "04afe6a31d1b72ea625b3de7820b84fc9bf98f6cbd80c8f9d1300661bfc30361",
-      "path": "tests/voice/test_tts_chatterbox.py",
-      "symbol": "TestMpsGuardrails.test_apply_mps_memory_cap_converts_absolute_limit_to_fraction",
-      "directive": "type: ignore",
-      "codes": [
-        "attr-defined"
-      ],
-      "statement": "fake_torch . mps = SimpleNamespace ( set_per_process_memory_fraction = calls . append , recommended_max_memory = lambda : 24 * 1024 ** 3 , )"
-    },
-    {
-      "fingerprint": "9ebc8cede3c7b05ccb6e6c601c8158310d2669b03e0fe8ec0d8f4f3044df79be",
-      "path": "tests/voice/test_tts_chatterbox.py",
-      "symbol": "TestMpsGuardrails.test_release_mps_cache_is_never_the_first_mps_touch",
-      "directive": "type: ignore",
-      "codes": [
-        "attr-defined"
-      ],
-      "statement": "fake_torch . mps = SimpleNamespace ( empty_cache = lambda : called . append ( True ) )"
     },
     {
       "fingerprint": "d166e7588db8538ca7b57e5b09498842810652c443e4f7408541178d64221d6d",

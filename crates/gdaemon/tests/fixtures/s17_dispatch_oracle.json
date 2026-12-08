@@ -1,0 +1,1120 @@
+{
+  "python_baseline_sha": "496848c731ff7cc63c3babe3f329cc45adbb70eb",
+  "public_gateway": {
+    "source": "tests/contracts/recorder_v3.py",
+    "family": "gateway",
+    "cases": [
+      {
+        "schema_version": 3,
+        "name": "gateway_call_native_ok",
+        "kind": "http",
+        "family": "gateway",
+        "backend": "up",
+        "credential": "agent_run:caller",
+        "tags": [
+          "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+        ],
+        "ledger_key": "HTTP POST /api/mcp/tools/call",
+        "request": {
+          "method": "POST",
+          "path": "/api/mcp/tools/call",
+          "query": {},
+          "headers": {},
+          "body": {
+            "server_name": "gobby-tasks",
+            "tool_name": "get_task",
+            "arguments": {
+              "task_id": "#1"
+            }
+          }
+        },
+        "seed": [
+          {
+            "project": {}
+          },
+          {
+            "principal": {
+              "kind": "agent_run",
+              "label": "caller",
+              "agent": "synthetic-caller",
+              "fixed_session": true
+            }
+          },
+          {
+            "http": {
+              "method": "POST",
+              "path": "/api/mcp/gobby-tasks/tools/create_task",
+              "credential": "agent_run:caller",
+              "body": {
+                "title": "Synthetic gateway task",
+                "task_type": "task",
+                "category": "manual"
+              }
+            }
+          }
+        ],
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body": {
+            "success": true,
+            "result": {
+              "ref": "#1",
+              "id": "@uuid:1@",
+              "seq_num": 1,
+              "title": "Synthetic gateway task",
+              "task_type": "task",
+              "category": "manual",
+              "priority": 2,
+              "path_cache": "1",
+              "description": null,
+              "validation_criteria": null,
+              "labels": [],
+              "parent_task_id": null,
+              "created_at": "@ts:1@",
+              "updated_at": "@ts:1@",
+              "state": {
+                "is_closed": false,
+                "closed_at": null,
+                "is_claimed": false,
+                "claimed_by_session_id": null,
+                "is_blocked": false,
+                "is_escalated": false
+              },
+              "dependencies": {
+                "blocked_by": [],
+                "blocking": []
+              },
+              "assigned_agent": null,
+              "implementation_domain": null,
+              "additional_skills": [],
+              "attestations": []
+            }
+          }
+        },
+        "db_delta": [
+          {
+            "table": "workflow_audit_log",
+            "key": [
+              "id"
+            ],
+            "columns": [
+              "id",
+              "session_id",
+              "event_type",
+              "tool_name",
+              "rule_id",
+              "result",
+              "reason"
+            ],
+            "normalizers": {
+              "id": "seq_rank"
+            },
+            "order": "set",
+            "recorded": {
+              "added": [],
+              "removed": [],
+              "changed": []
+            }
+          }
+        ],
+        "normalizers": {
+          "/response/body/result/id": "uuid_ordinal",
+          "/response/body/result/created_at": "ts_rank",
+          "/response/body/result/updated_at": "ts_rank"
+        },
+        "mask": []
+      },
+      {
+        "schema_version": 3,
+        "name": "gateway_call_proxied_ok",
+        "kind": "http",
+        "family": "gateway",
+        "backend": "up",
+        "credential": "agent_run:caller",
+        "daemon": "own",
+        "tags": [
+          "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+        ],
+        "ledger_key": "HTTP POST /api/mcp/tools/call",
+        "request": {
+          "method": "POST",
+          "path": "/api/mcp/tools/call",
+          "query": {},
+          "headers": {},
+          "body": {
+            "server_name": "corpus-stdio",
+            "tool_name": "big",
+            "arguments": {
+              "n": 100
+            }
+          }
+        },
+        "seed": [
+          {
+            "project": {}
+          },
+          {
+            "principal": {
+              "kind": "agent_run",
+              "label": "caller",
+              "agent": "synthetic-caller",
+              "fixed_session": true
+            }
+          }
+        ],
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body": {
+            "success": true,
+            "result": {
+              "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                  "name": "corpus-stdio",
+                  "version": "1.0.0"
+                }
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                  "annotations": null,
+                  "_meta": null
+                }
+              ],
+              "structuredContent": {
+                "result": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+              },
+              "isError": false,
+              "resultType": "complete"
+            }
+          }
+        },
+        "db_delta": [
+          {
+            "table": "tool_metrics",
+            "key": [
+              "id"
+            ],
+            "columns": "all",
+            "normalizers": {
+              "id": "uuid_ordinal",
+              "total_latency_ms": "seq_rank",
+              "avg_latency_ms": "seq_rank",
+              "last_called_at": "timestamp",
+              "created_at": "timestamp",
+              "updated_at": "timestamp"
+            },
+            "order": "set",
+            "recorded": {
+              "added": [
+                {
+                  "id": "@uuid:1@",
+                  "project_id": "00000000-0000-0000-0000-000000000002",
+                  "server_name": "corpus-stdio",
+                  "tool_name": "big",
+                  "call_count": 1,
+                  "success_count": 1,
+                  "failure_count": 0,
+                  "total_latency_ms": "@seq:1@",
+                  "avg_latency_ms": "@seq:1@",
+                  "last_called_at": "@ts@",
+                  "created_at": "@ts@",
+                  "updated_at": "@ts@"
+                }
+              ],
+              "removed": [],
+              "changed": []
+            }
+          }
+        ],
+        "mask": []
+      },
+      {
+        "schema_version": 3,
+        "name": "gateway_call_cli_internal_passes",
+        "kind": "http",
+        "family": "gateway",
+        "backend": "up",
+        "credential": "agent_run:caller",
+        "tags": [
+          "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+        ],
+        "ledger_key": "HTTP POST /api/mcp/tools/call",
+        "request": {
+          "method": "POST",
+          "path": "/api/mcp/tools/call",
+          "query": {},
+          "headers": {
+            "X-Gobby-CLI-Internal": "1"
+          },
+          "body": {
+            "server_name": "corpus-stdio",
+            "tool_name": "echo",
+            "arguments": {
+              "text": "hello"
+            }
+          }
+        },
+        "seed": [
+          {
+            "project": {}
+          },
+          {
+            "principal": {
+              "kind": "agent_run",
+              "label": "caller",
+              "agent": "synthetic-caller",
+              "fixed_session": true
+            }
+          }
+        ],
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body": {
+            "success": true,
+            "result": {
+              "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                  "name": "corpus-stdio",
+                  "version": "1.0.0"
+                }
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "hello",
+                  "annotations": null,
+                  "_meta": null
+                }
+              ],
+              "structuredContent": {
+                "result": "hello"
+              },
+              "isError": false,
+              "resultType": "complete"
+            }
+          }
+        },
+        "db_delta": [
+          {
+            "table": "session_variables",
+            "key": [
+              "session_id"
+            ],
+            "columns": [
+              "session_id",
+              "variables"
+            ],
+            "order": "set",
+            "recorded": {
+              "added": [],
+              "removed": [],
+              "changed": [
+                {
+                  "key": {
+                    "session_id": "df593980-4d8b-5be9-9ac1-88e025d174a7"
+                  },
+                  "column": "variables",
+                  "before": {
+                    "_agent_type": "synthetic-caller"
+                  },
+                  "after": {
+                    "project": {
+                      "id": "94dfe389-ab0f-537c-a855-1aa400e62488",
+                      "name": "gateway_call_cli_internal_passes",
+                      "path": "@mask@"
+                    },
+                    "mcp_calls": {
+                      "corpus-stdio": [
+                        "echo"
+                      ]
+                    },
+                    "_agent_type": "synthetic-caller",
+                    "mcp_results": {
+                      "corpus-stdio": {
+                        "echo": null
+                      }
+                    },
+                    "_skill_format": null,
+                    "active_task_id": null,
+                    "is_spawned_agent": true,
+                    "task_edited_files": {},
+                    "_active_rule_names": "@mask@",
+                    "_last_blocked_tool": "",
+                    "tool_block_pending": false,
+                    "_active_skill_names": null,
+                    "_agent_blocked_tools": [],
+                    "_agent_workspace_dir": "@mask@",
+                    "_last_blocked_reason": "",
+                    "session_edited_files": [],
+                    "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+                    "_agent_definition_keys": [],
+                    "_last_blocked_rule_name": "",
+                    "consecutive_tool_blocks": 0,
+                    "_agent_blocked_mcp_tools": [],
+                    "_agent_workspace_injected": false,
+                    "_variable_defaults_loaded": true,
+                    "_agent_workspace_definition": "synthetic-caller",
+                    "_agent_workspace_persistent": false,
+                    "_last_blocked_batch_counted": false,
+                    "_found_work_activity_revision": 1,
+                    "_gobby_feedback_survey_active": false,
+                    "_session_activation_completed": true,
+                    "context_compact_block_message": "",
+                    "context_compact_guidance_kind": "",
+                    "_agent_definition_explicit_keys": [],
+                    "context_compact_guidance_message": "",
+                    "_last_blocked_recovery_conditions": [],
+                    "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+                    "_session_activation_contract_version": 1,
+                    "context_compact_mid_turn_pressure_band": "none"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "mask": [
+          "/db_delta/0/recorded/changed/0/after/project/path",
+          "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+          "/db_delta/0/recorded/changed/0/after/_active_rule_names"
+        ]
+      },
+      {
+        "schema_version": 3,
+        "name": "gateway_call_offload_false_inline",
+        "kind": "http",
+        "family": "gateway",
+        "backend": "up",
+        "credential": "agent_run:caller",
+        "tags": [
+          "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+        ],
+        "ledger_key": "HTTP POST /api/mcp/tools/call",
+        "request": {
+          "method": "POST",
+          "path": "/api/mcp/tools/call",
+          "query": {},
+          "headers": {},
+          "body": {
+            "server_name": "corpus-stdio",
+            "tool_name": "big",
+            "arguments": {
+              "n": 5000
+            },
+            "offload": false
+          }
+        },
+        "seed": [
+          {
+            "project": {}
+          },
+          {
+            "principal": {
+              "kind": "agent_run",
+              "label": "caller",
+              "agent": "synthetic-caller",
+              "fixed_session": true
+            }
+          }
+        ],
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body": {
+            "success": true,
+            "result": {
+              "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                  "name": "corpus-stdio",
+                  "version": "1.0.0"
+                }
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                  "annotations": null,
+                  "_meta": null
+                }
+              ],
+              "structuredContent": {
+                "result": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+              },
+              "isError": false,
+              "resultType": "complete"
+            }
+          }
+        },
+        "db_delta": [
+          {
+            "table": "tool_results",
+            "key": [
+              "id"
+            ],
+            "columns": [
+              "id",
+              "project_id",
+              "session_id",
+              "server_name",
+              "tool_name",
+              "content_kind",
+              "total_chars",
+              "stored_chars"
+            ],
+            "order": "set",
+            "recorded": {
+              "added": [],
+              "removed": [],
+              "changed": []
+            }
+          }
+        ],
+        "mask": []
+      },
+      {
+        "schema_version": 3,
+        "name": "gateway_call_invalid_arguments",
+        "kind": "http",
+        "family": "gateway",
+        "backend": "up",
+        "credential": "agent_run:caller",
+        "tags": [
+          "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+        ],
+        "ledger_key": "HTTP POST /api/mcp/tools/call",
+        "request": {
+          "method": "POST",
+          "path": "/api/mcp/tools/call",
+          "query": {},
+          "headers": {},
+          "body": {
+            "server_name": "corpus-stdio",
+            "tool_name": "big",
+            "arguments": {
+              "n": "many"
+            }
+          }
+        },
+        "seed": [
+          {
+            "project": {}
+          },
+          {
+            "principal": {
+              "kind": "agent_run",
+              "label": "caller",
+              "agent": "synthetic-caller",
+              "fixed_session": true
+            }
+          }
+        ],
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body": {
+            "success": false,
+            "error": "Invalid arguments: [\"Invalid type for parameter 'n': expected integer, got string\"]",
+            "error_code": "INVALID_ARGUMENTS",
+            "validation_errors": [
+              "Invalid type for parameter 'n': expected integer, got string"
+            ],
+            "server_name": "corpus-stdio",
+            "tool_name": "big",
+            "hint": "Review the schema for the accepted arguments.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "n": {
+                  "title": "N",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "n"
+              ],
+              "title": "bigArguments"
+            }
+          }
+        },
+        "db_delta": [
+          {
+            "table": "session_variables",
+            "key": [
+              "session_id"
+            ],
+            "columns": [
+              "session_id",
+              "variables"
+            ],
+            "order": "set",
+            "recorded": {
+              "added": [],
+              "removed": [],
+              "changed": [
+                {
+                  "key": {
+                    "session_id": "589fb346-6d8d-5353-a6f8-53234bf4e79d"
+                  },
+                  "column": "variables",
+                  "before": {
+                    "_agent_type": "synthetic-caller"
+                  },
+                  "after": {
+                    "project": {
+                      "id": "d356d3dd-00fb-5d73-a590-04ad6d557db1",
+                      "name": "gateway_call_invalid_arguments",
+                      "path": "@mask@"
+                    },
+                    "_agent_type": "synthetic-caller",
+                    "_skill_format": null,
+                    "active_task_id": null,
+                    "unlocked_tools": [
+                      "corpus-stdio:big"
+                    ],
+                    "is_spawned_agent": true,
+                    "task_edited_files": {},
+                    "_active_rule_names": "@mask@",
+                    "_active_skill_names": null,
+                    "_agent_blocked_tools": [],
+                    "_agent_workspace_dir": "@mask@",
+                    "session_edited_files": [],
+                    "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+                    "_agent_definition_keys": [],
+                    "_agent_blocked_mcp_tools": [],
+                    "_agent_workspace_injected": false,
+                    "_variable_defaults_loaded": true,
+                    "_agent_workspace_definition": "synthetic-caller",
+                    "_agent_workspace_persistent": false,
+                    "_gobby_feedback_survey_active": false,
+                    "_session_activation_completed": true,
+                    "_agent_definition_explicit_keys": [],
+                    "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+                    "_session_activation_contract_version": 1
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "mask": [
+          "/db_delta/0/recorded/changed/0/after/project/path",
+          "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+          "/db_delta/0/recorded/changed/0/after/_active_rule_names"
+        ]
+      },
+      {
+        "schema_version": 3,
+        "name": "gateway_call_unknown_tool",
+        "kind": "http",
+        "family": "gateway",
+        "backend": "up",
+        "credential": "agent_run:caller",
+        "tags": [
+          "head:496848c731ff7cc63c3babe3f329cc45adbb70eb"
+        ],
+        "ledger_key": "HTTP POST /api/mcp/tools/call",
+        "request": {
+          "method": "POST",
+          "path": "/api/mcp/tools/call",
+          "query": {},
+          "headers": {},
+          "body": {
+            "server_name": "corpus-stdio",
+            "tool_name": "no_such_tool",
+            "arguments": {}
+          }
+        },
+        "seed": [
+          {
+            "project": {}
+          },
+          {
+            "principal": {
+              "kind": "agent_run",
+              "label": "caller",
+              "agent": "synthetic-caller",
+              "fixed_session": true
+            }
+          }
+        ],
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": "application/json"
+          },
+          "body": {
+            "error": "Unknown tool: no_such_tool",
+            "result": {
+              "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                  "name": "corpus-stdio",
+                  "version": "1.0.0"
+                }
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Unknown tool: no_such_tool",
+                  "annotations": null,
+                  "_meta": null
+                }
+              ],
+              "structuredContent": null,
+              "isError": true,
+              "resultType": "complete"
+            },
+            "success": false
+          }
+        },
+        "db_delta": [
+          {
+            "table": "session_variables",
+            "key": [
+              "session_id"
+            ],
+            "columns": [
+              "session_id",
+              "variables"
+            ],
+            "order": "set",
+            "recorded": {
+              "added": [],
+              "removed": [],
+              "changed": [
+                {
+                  "key": {
+                    "session_id": "0ef466da-1206-5532-b793-6b46386e9424"
+                  },
+                  "column": "variables",
+                  "before": {
+                    "_agent_type": "synthetic-caller"
+                  },
+                  "after": {
+                    "project": {
+                      "id": "4a5693b3-62f4-564a-bea8-40d3cf31f802",
+                      "name": "gateway_call_unknown_tool",
+                      "path": "@mask@"
+                    },
+                    "mcp_calls": {
+                      "corpus-stdio": [
+                        "no_such_tool"
+                      ]
+                    },
+                    "_agent_type": "synthetic-caller",
+                    "mcp_results": {
+                      "corpus-stdio": {
+                        "no_such_tool": null
+                      }
+                    },
+                    "_skill_format": null,
+                    "active_task_id": null,
+                    "is_spawned_agent": true,
+                    "open_tool_errors": [
+                      {
+                        "tool": "corpus-stdio/no_such_tool",
+                        "count": 1,
+                        "error": "Unknown tool: no_such_tool",
+                        "last_at": "@mask@",
+                        "error_id": "error-1216f35e",
+                        "first_at": "@mask@",
+                        "target_key": "args:44136fa3"
+                      }
+                    ],
+                    "task_edited_files": {},
+                    "_active_rule_names": "@mask@",
+                    "_last_blocked_tool": "",
+                    "tool_block_pending": false,
+                    "_active_skill_names": null,
+                    "_agent_blocked_tools": [],
+                    "_agent_workspace_dir": "@mask@",
+                    "_last_blocked_reason": "",
+                    "session_edited_files": [],
+                    "_agent_definition_hash": "ace3ab5962e43094c375d7ce97c4a38f154700a4ba0e905785c87d0df5005ddb",
+                    "_agent_definition_keys": [],
+                    "_last_blocked_rule_name": "",
+                    "consecutive_tool_blocks": 0,
+                    "_agent_blocked_mcp_tools": [],
+                    "_agent_workspace_injected": false,
+                    "_variable_defaults_loaded": true,
+                    "_agent_workspace_definition": "synthetic-caller",
+                    "_agent_workspace_persistent": false,
+                    "_last_blocked_batch_counted": false,
+                    "_found_work_activity_revision": 1,
+                    "_gobby_feedback_survey_active": false,
+                    "_session_activation_completed": true,
+                    "context_compact_block_message": "",
+                    "context_compact_guidance_kind": "",
+                    "_agent_definition_explicit_keys": [],
+                    "context_compact_guidance_message": "",
+                    "_last_blocked_recovery_conditions": [],
+                    "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+                    "_session_activation_contract_version": 1,
+                    "context_compact_mid_turn_pressure_band": "none"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "mask": [
+          "/db_delta/0/recorded/changed/0/after/project/path",
+          "/db_delta/0/recorded/changed/0/after/_agent_workspace_dir",
+          "/db_delta/0/recorded/changed/0/after/_active_rule_names",
+          "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/last_at",
+          "/db_delta/0/recorded/changed/0/after/open_tool_errors/0/first_at"
+        ]
+      }
+    ]
+  },
+  "python_seams": {
+    "sources": {
+      "hook_dispatch": "src/gobby/hooks/dispatchers/mcp.py::dispatch_mcp_calls",
+      "compat_call": "src/gobby/servers/routes/mcp/endpoints/compat.py::_call",
+      "claimant": "src/gobby/hooks/session_claimant.py::resolve_claimant,claim_session_start",
+      "authentication": "src/gobby/servers/auth_service.py::AuthService.authenticate,AuthService._machine_owner",
+      "pipeline_step": "src/gobby/workflows/pipeline/handlers.py::execute_mcp_step"
+    },
+    "observation_notes": [
+      "The probe called the Python seams with synthetic inputs and recorded effects at the proxy, process and storage boundaries without contacting the daemon or test hub.",
+      "The probe derived issuer basis from the admitted user and the verified claims. The recorded status_code is the AuthDecision field, which defaults to 401 even for the allowed decisions in these cases."
+    ],
+    "observations": {
+      "authentication": {
+        "agent_token": {
+          "decision": {
+            "allowed": true,
+            "code": null,
+            "key_id": null,
+            "machine_id": null,
+            "status_code": 401,
+            "user_id": "00000000-0000-0000-0000-000000000004"
+          },
+          "issuer_basis": {
+            "minting_session_id": "00000000-0000-0000-0000-000000000001"
+          },
+          "machine_owner_lookups": [
+            "00000000-0000-0000-0000-000000000003"
+          ],
+          "verified_bearer_kind": "agent_run",
+          "verified_bearer_session_id": "00000000-0000-0000-0000-000000000001"
+        },
+        "api_key": {
+          "decision": {
+            "allowed": true,
+            "code": null,
+            "key_id": "00000000-0000-0000-0000-000000000005",
+            "machine_id": "00000000-0000-0000-0000-000000000003",
+            "status_code": 401,
+            "user_id": "00000000-0000-0000-0000-000000000004"
+          },
+          "issuer_basis": {
+            "machine_owner_user_id": "00000000-0000-0000-0000-000000000004"
+          },
+          "machine_owner_lookups": [],
+          "verified_bearer_kind": null,
+          "verified_bearer_session_id": null
+        },
+        "failed_owner_lookup": {
+          "decision": {
+            "allowed": true,
+            "code": null,
+            "key_id": null,
+            "machine_id": null,
+            "status_code": 401,
+            "user_id": null
+          },
+          "issuer_basis": null,
+          "machine_owner_lookups": [
+            "00000000-0000-0000-0000-000000000003"
+          ],
+          "verified_bearer_kind": "agent_run",
+          "verified_bearer_session_id": "00000000-0000-0000-0000-000000000001"
+        },
+        "invalid_credential": {
+          "decision": {
+            "allowed": false,
+            "code": "invalid_token",
+            "key_id": null,
+            "machine_id": null,
+            "status_code": 401,
+            "user_id": null
+          },
+          "issuer_basis": null,
+          "machine_owner_lookups": [],
+          "verified_bearer_kind": null,
+          "verified_bearer_session_id": null
+        },
+        "missing_owner": {
+          "decision": {
+            "allowed": true,
+            "code": null,
+            "key_id": null,
+            "machine_id": null,
+            "status_code": 401,
+            "user_id": null
+          },
+          "issuer_basis": null,
+          "machine_owner_lookups": [
+            "00000000-0000-0000-0000-000000000003"
+          ],
+          "verified_bearer_kind": "session",
+          "verified_bearer_session_id": "00000000-0000-0000-0000-000000000001"
+        },
+        "session_token": {
+          "decision": {
+            "allowed": true,
+            "code": null,
+            "key_id": null,
+            "machine_id": null,
+            "status_code": 401,
+            "user_id": "00000000-0000-0000-0000-000000000004"
+          },
+          "issuer_basis": {
+            "minting_session_id": "00000000-0000-0000-0000-000000000001"
+          },
+          "machine_owner_lookups": [
+            "00000000-0000-0000-0000-000000000003"
+          ],
+          "verified_bearer_kind": "session",
+          "verified_bearer_session_id": "00000000-0000-0000-0000-000000000001"
+        }
+      },
+      "claimant": {
+        "daemon_replay": {
+          "claim": {
+            "cli_pid": null,
+            "create_time": null,
+            "displaced": null,
+            "host": null,
+            "proven": false,
+            "refusal": null
+          },
+          "effects": []
+        },
+        "unproved": {
+          "claim": {
+            "cli_pid": null,
+            "create_time": null,
+            "displaced": null,
+            "host": null,
+            "proven": false,
+            "refusal": "claimant_unverified"
+          },
+          "effects": [
+            {
+              "client_port": 7011,
+              "operation": "socket_owner",
+              "server_port": 7010
+            }
+          ]
+        }
+      },
+      "compat_call": {
+        "allowed": {
+          "effects": [
+            {
+              "arguments": {
+                "session_id": "explicit-target"
+              },
+              "cli_internal": false,
+              "options": {
+                "enforce_workflow": false,
+                "offload": false,
+                "project_id": "00000000-0000-0000-0000-000000000002",
+                "session_id": "00000000-0000-0000-0000-000000000001",
+                "wrapper_originated": false
+              },
+              "scope": {
+                "daemon_execution": false,
+                "pipeline_execution_id": null,
+                "project_id": "00000000-0000-0000-0000-000000000002",
+                "session_id": "00000000-0000-0000-0000-000000000001"
+              },
+              "server": "oracle-tools",
+              "tool": "echo"
+            }
+          ],
+          "result": {
+            "arguments": {
+              "session_id": "explicit-target"
+            },
+            "compat": 1,
+            "dispatched": true,
+            "effective_session_id": "00000000-0000-0000-0000-000000000001",
+            "outcome_class": "executed",
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "result": {
+              "payload": {
+                "kept": [
+                  "whole",
+                  {
+                    "value": 2
+                  }
+                ]
+              }
+            },
+            "result_type": "dict",
+            "server_name": "oracle-tools",
+            "tool_name": "echo"
+          },
+          "scope_after": {
+            "daemon_execution": false,
+            "pipeline_execution_id": null,
+            "project_id": null,
+            "session_id": null
+          },
+          "status": 200
+        },
+        "unavailable": {
+          "effects": [],
+          "result": {
+            "error": "tool proxy unavailable"
+          },
+          "status": 503
+        }
+      },
+      "hook_dispatch": {
+        "allowed": {
+          "effects": [
+            {
+              "arguments": {
+                "project_path": "/oracle/project",
+                "prompt_text": "synthetic oracle prompt",
+                "query": "synthetic oracle prompt",
+                "session_id": "00000000-0000-0000-0000-000000000001"
+              },
+              "operation": "call_tool",
+              "options": {
+                "enforce_workflow": false,
+                "session_id": "00000000-0000-0000-0000-000000000001",
+                "strip_unknown": true
+              },
+              "scope": {
+                "daemon_execution": false,
+                "pipeline_execution_id": null,
+                "project_id": "00000000-0000-0000-0000-000000000002",
+                "session_id": "00000000-0000-0000-0000-000000000001"
+              },
+              "server": "oracle-tools",
+              "tool": "echo"
+            }
+          ],
+          "result": [
+            {
+              "block_on_failure": false,
+              "block_on_success": false,
+              "inject_result": true,
+              "result": {
+                "payload": {
+                  "kept": [
+                    "whole",
+                    {
+                      "value": 2
+                    }
+                  ]
+                }
+              },
+              "server": "oracle-tools",
+              "success": true,
+              "tool": "echo"
+            }
+          ]
+        },
+        "event_scope": {
+          "external_session_id": "00000000-0000-0000-0000-000000000008",
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "session_id": "00000000-0000-0000-0000-000000000001"
+        },
+        "unavailable": {
+          "effects": [],
+          "result": [
+            {
+              "block_on_failure": false,
+              "block_on_success": false,
+              "inject_result": true,
+              "result": {
+                "error": "tool_proxy_getter returned None",
+                "success": false
+              },
+              "server": "oracle-tools",
+              "success": false,
+              "tool": "echo"
+            }
+          ]
+        }
+      },
+      "pipeline_step": {
+        "allowed": {
+          "effects": [
+            {
+              "operation": "get_tool_schema",
+              "options": {
+                "session_id": "00000000-0000-0000-0000-000000000001"
+              },
+              "scope": {
+                "daemon_execution": true,
+                "pipeline_execution_id": "00000000-0000-0000-0000-000000000007",
+                "project_id": "00000000-0000-0000-0000-000000000002",
+                "session_id": "00000000-0000-0000-0000-000000000001"
+              },
+              "server": "oracle-tools",
+              "tool": "echo"
+            },
+            {
+              "arguments": {
+                "query": "synthetic"
+              },
+              "operation": "call_tool",
+              "options": {
+                "enforce_workflow": false,
+                "session_id": "00000000-0000-0000-0000-000000000001"
+              },
+              "scope": {
+                "daemon_execution": true,
+                "pipeline_execution_id": "00000000-0000-0000-0000-000000000007",
+                "project_id": "00000000-0000-0000-0000-000000000002",
+                "session_id": "00000000-0000-0000-0000-000000000001"
+              },
+              "server": "oracle-tools",
+              "tool": "echo"
+            }
+          ],
+          "result": {
+            "payload": {
+              "kept": [
+                "whole",
+                {
+                  "value": 2
+                }
+              ]
+            }
+          },
+          "scope_after": {
+            "daemon_execution": false,
+            "pipeline_execution_id": null,
+            "project_id": null,
+            "session_id": null
+          }
+        },
+        "unavailable": {
+          "effects": [],
+          "error": "tool_proxy_getter returned None"
+        }
+      }
+    }
+  }
+}

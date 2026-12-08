@@ -5,6 +5,13 @@
 //! the hooks and is replaced on `/compress` and `/clear`; the TUI is the terminal's
 //! stable identity. This mirrors `_stable_cli_process` in the Python hook tooling.
 
+mod birth;
+
+pub use birth::{
+    ProcessBirthIdentity, process_birth_identity, process_matches_record,
+    recorded_process_is_alive, terminate_matching_process,
+};
+
 /// What the process table reports for one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
@@ -88,8 +95,9 @@ fn parent_pid() -> Option<u32> {
     None
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(target_os = "macos")]
-fn process_info(pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     let (parent, name) = macos::bsd_info(pid)?;
     Some(ProcessInfo {
         parent: parent.filter(|parent| *parent != 0),
@@ -98,8 +106,9 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(target_os = "linux")]
-fn process_info(pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (name, parent) = parse_stat(&stat)?;
     let argv = std::fs::read(format!("/proc/{pid}/cmdline"))
@@ -112,8 +121,9 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_info(_pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(_pid: u32) -> Option<ProcessInfo> {
     None
 }
 
@@ -175,6 +185,39 @@ mod macos {
 
     /// The parent pid and short name the kernel reports for one process.
     pub(super) fn bsd_info(pid: u32) -> Option<(Option<u32>, String)> {
+        let info = raw_info(pid)?;
+        Some((
+            Some(info.pbi_ppid),
+            c_text(&info.pbi_comm, info.pbi_comm.len()),
+        ))
+    }
+
+    /// The process name as psutil reads it from `kinfo_proc`, and the Unix start time.
+    ///
+    /// `pbi_comm` drops the 16th character that `kinfo_proc` keeps, so the name comes
+    /// from the longer `pbi_name`, cut to the same length.
+    pub(super) fn birth_info(pid: u32) -> Option<(String, f64)> {
+        let info = raw_info(pid)?;
+        let mut name = c_text(&info.pbi_name, info.pbi_comm.len());
+        if name.is_empty() {
+            name = c_text(&info.pbi_comm, info.pbi_comm.len());
+        }
+        let started = info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6;
+        Some((name, started))
+    }
+
+    /// The text of a NUL-terminated kernel array, cut to `limit` bytes.
+    fn c_text(chars: &[libc::c_char], limit: usize) -> String {
+        let bytes: Vec<u8> = chars
+            .iter()
+            .take(limit)
+            .take_while(|&&byte| byte != 0)
+            .flat_map(|byte| byte.to_ne_bytes())
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn raw_info(pid: u32) -> Option<libc::proc_bsdinfo> {
         let pid = c_int::try_from(pid).ok()?;
         let size = c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
@@ -194,19 +237,7 @@ mod macos {
         }
         // SAFETY: zeroed is a valid bit pattern for this struct, and a full-size write
         // initialized the fields the kernel fills.
-        let info = unsafe { info.assume_init() };
-        let comm = info.pbi_comm;
-        // SAFETY: pbi_comm is an inline array of MAXCOMLEN one-byte c_char values, so
-        // viewing its bytes as u8 stays in bounds and every byte is initialized.
-        let bytes = unsafe { std::slice::from_raw_parts(comm.as_ptr().cast::<u8>(), comm.len()) };
-        let end = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(bytes.len());
-        Some((
-            Some(info.pbi_ppid),
-            String::from_utf8_lossy(&bytes[..end]).into_owned(),
-        ))
+        Some(unsafe { info.assume_init() })
     }
 
     /// The argument vector from `KERN_PROCARGS2`, or `None` when the kernel refuses it.
