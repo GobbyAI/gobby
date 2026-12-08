@@ -6,6 +6,7 @@ use crate::envelope::{AdapterDelivery, nonempty_string, python_strip, truthy};
 use self::degradation::{AdapterDegradation, AdapterDegradationKind};
 
 pub mod capabilities;
+pub mod claude;
 pub mod context_delivery;
 pub mod context_limits;
 pub mod degradation;
