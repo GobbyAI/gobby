@@ -10,6 +10,9 @@ use std::process::Command;
 #[path = "child_tree/adapter.rs"]
 mod adapter;
 #[cfg(unix)]
+#[path = "child_tree/descriptors.rs"]
+mod descriptors;
+#[cfg(unix)]
 #[path = "child_tree/one_shot.rs"]
 mod one_shot;
 #[cfg(unix)]

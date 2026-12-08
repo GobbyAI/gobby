@@ -27,6 +27,8 @@
 //! - `--beat-tree <dir>`: reports `leader.pid`, starts a grandchild (`--sleep`) and reports
 //!   `grandchild.pid`, reports `ready`, then every 20 ms appends a beat to `beat.log`, keeping
 //!   the default response to every signal.
+//! - `--fds <dir>` (Unix): before opening anything, reports its open descriptors, ascending and
+//!   space-separated, in `fds`; then reports `leader.pid` and `ready`, and sleeps.
 //! - `--ctrl-log <dir>` (Windows): `--beat-tree` that also handles console control events: each
 //!   `CTRL_BREAK_EVENT` is ignored and its first arrival appends to `break.log`.
 
@@ -67,6 +69,8 @@ fn main() -> ExitCode {
         (Some("--stdin-and-sigxfsz"), Some(dir), None) => stdin_and_sigxfsz(Path::new(dir)),
         (Some("--argv-cwd"), Some(dir), _) => argv_cwd(Path::new(dir)),
         (Some("--beat-tree"), Some(dir), None) => beat_tree(Path::new(dir)),
+        #[cfg(unix)]
+        (Some("--fds"), Some(dir), None) => fds(Path::new(dir)),
         #[cfg(windows)]
         (Some("--ctrl-log"), Some(dir), None) => ctrl_log(Path::new(dir)),
         _ => ExitCode::from(2),
@@ -391,4 +395,20 @@ fn sigxfsz_disposition() -> &'static str {
 #[cfg(not(unix))]
 fn sigxfsz_disposition() -> &'static str {
     "default"
+}
+
+#[cfg(unix)]
+fn fds(dir: &Path) -> ExitCode {
+    // SAFETY: `sysconf` and `F_GETFD` only query this process; no descriptor is opened.
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let limit = i32::try_from(limit).unwrap_or(65_536).clamp(3, 65_536);
+    let open: Vec<String> = (0..limit)
+        // SAFETY: as above.
+        .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
+        .map(|fd| fd.to_string())
+        .collect();
+    report(dir, "fds", &open.join(" "));
+    report(dir, "leader.pid", &std::process::id().to_string());
+    report(dir, "ready", "");
+    sleep_forever()
 }
