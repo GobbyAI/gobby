@@ -16,7 +16,9 @@ use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::compare::{Outcome, Record, log_path};
 use gobby_daemon::front_door::routes::FAMILIES;
-use gobby_test_support::corpus_v2::{load_all_cases, load_manifest, request_target};
+use gobby_test_support::corpus_v2::{
+    cite_http_fixtures, load_all_cases, load_manifest, request_target,
+};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -46,6 +48,11 @@ pub const REASON_NO_RECORDING: &str = "the case has no recorded response";
 /// serves the recording as held and observes no answer to contract, so it never runs such a case.
 pub const REASON_BODY_PLACEHOLDER: &str =
     "the case holds a body placeholder, which a soak leg would send as held";
+/// The case cites a waiver, committed or a D48 fixture copy under
+/// tests/contracts/fixtures/http_cited: its native answer differs from the recording by decision,
+/// so scoring it would put a known diff in a match-only window.
+pub const REASON_WAIVED: &str =
+    "the case cites a parity waiver: its native answer differs by decision";
 
 /// The longest one request of a leg may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -289,6 +296,9 @@ fn exclusion(
     if !matches!(method(case).as_str(), "GET" | "HEAD") {
         return Some(REASON_NON_GET);
     }
+    if case.waiver.is_some() {
+        return Some(REASON_WAIVED);
+    }
     let target = target(case);
     let claimed =
         native_family(families, &case.family).is_ok_and(|family| claims_path(family, &target));
@@ -433,7 +443,9 @@ fn now_seconds() -> i64 {
 
 fn corpus() -> Vec<Case> {
     let manifest = load_manifest();
-    load_all_cases(&manifest)
+    let mut cases = load_all_cases(&manifest);
+    cite_http_fixtures(&mut cases);
+    cases
         .iter()
         .map(|document| parse_case(document).expect("v2 case parses"))
         .collect()
@@ -530,7 +542,13 @@ fn excluded_cases_are_listed_with_their_reason() {
         .map(|entry| (entry.case.as_str(), entry))
         .collect();
     assert_eq!(by_name["tasks_list"].reason, REASON_NO_NATIVE);
-    assert_eq!(by_name["terminal_backend_down"].reason, REASON_NO_NATIVE);
+    // A new waiver on a scored case changes this list on purpose.
+    let waived: Vec<&str> = excluded
+        .iter()
+        .filter(|entry| entry.reason == REASON_WAIVED)
+        .map(|entry| entry.case.as_str())
+        .collect();
+    assert_eq!(waived, ["terminal_backend_down"]);
     assert_eq!(by_name["hooks_execute_ok"].reason, REASON_NON_GET);
     assert_eq!(
         by_name["startup_progress_backend_down"].reason,

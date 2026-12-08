@@ -2599,9 +2599,11 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
             decided["effective_session_id"] = json!(AGENT_SESSION);
             fixture.decide(decided);
             let reply = fixture.send(request).await;
+            // The internal result loses its `"success": true` (tool_execution.py:760), so the
+            // REST answer wraps it under `result` (execution.py:80-93 via line 228).
             assert_eq!(
                 reply,
-                ok(json!({"success": true, "relayed": true})),
+                ok(json!({"success": true, "result": {"relayed": true}})),
                 "form {index}"
             );
             let carrier = fixture
