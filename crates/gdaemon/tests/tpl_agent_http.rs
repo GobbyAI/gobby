@@ -20,12 +20,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
+use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
 use gobby_core::admission::{
     ADMISSION_UNAVAILABLE, Admission, AgentClaims, Caller, LOGIN_GUIDANCE, REQUEST_REJECTED,
     Refusal,
 };
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::grant::{DirectConnections, managed_direct_grant};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::auth::{AuthState, KeyResolver, ResolveFuture};
@@ -278,8 +280,8 @@ async fn gate(state: &FrontDoorState, request: Request<Body>) -> (u16, Value) {
     }
 }
 
-fn agent() -> Admission {
-    Admission::Admitted(Caller::Agent(AgentClaims {
+fn claims() -> AgentClaims {
+    AgentClaims {
         kind: "agent_run".into(),
         session_id: SESSION.into(),
         project_id: PROJECT.into(),
@@ -288,7 +290,25 @@ fn agent() -> Admission {
         managed_execution_id: None,
         iat: 0,
         exp: 0,
-    }))
+    }
+}
+
+fn agent() -> Admission {
+    Admission::Admitted(Caller::Agent(claims()))
+}
+
+/// A runtime grant admitted with `bearer` as the credential that presented it.
+fn runtime_grant(bearer: GrantBearer) -> Admission {
+    let grant = managed_direct_grant(
+        PROJECT,
+        MACHINE,
+        &DirectConnections::postgres("postgresql://fixture@127.0.0.1:1/fixture"),
+    );
+    Admission::Admitted(Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+        principal: grant.principal.clone(),
+        grant,
+        bearer,
+    })))
 }
 
 /// The shared 503 a credential gets when its lookup cannot be made.
@@ -372,15 +392,33 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
     // caller the front door did not authenticate, and the shared 503 for a request the front
     // door never admitted. Python's guard alone would give a rejected or missing credential
     // its 403, but Python's auth middleware refuses both first with the same 401s
-    // (`src/gobby/servers/auth_service.py:352` and `:363-365`), so the HTTP answers match.
+    // (`src/gobby/servers/auth_service.py:352`), so the HTTP answers match. An agent renewal
+    // gets the agent's 403. A runtime grant cannot reach these routes, since the family binds
+    // no grant row; the gate refuses one whatever credential presented it, so a grant
+    // presented by break-glass gets the 403 too, a fail-closed answer on an unreachable state.
     let gate_state = state(backend);
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for (method, path) in claimed() {
-        let rows: [(&str, Option<Admission>, (u16, Value)); 5] = [
+        let rows: [(&str, Option<Admission>, (u16, Value)); 8] = [
             (
                 "an admitted agent",
                 Some(agent()),
+                (403, json!({"detail": DETAIL})),
+            ),
+            (
+                "an agent renewal",
+                Some(Admission::Admitted(Caller::AgentRenewal(claims()))),
+                (403, json!({"detail": DETAIL})),
+            ),
+            (
+                "a runtime grant presented by an agent",
+                Some(runtime_grant(GrantBearer::Agent(claims()))),
+                (403, json!({"detail": DETAIL})),
+            ),
+            (
+                "a runtime grant presented by break-glass, fail closed on an unreachable state",
+                Some(runtime_grant(GrantBearer::BreakGlass)),
                 (403, json!({"detail": DETAIL})),
             ),
             (
