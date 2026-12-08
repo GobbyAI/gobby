@@ -31,6 +31,7 @@ pub struct AiState {
     host: Arc<dyn AiHost>,
     version_gate: VersionGate,
     pub(crate) embedding_cache: llm::embed_cache::EmbeddingCache,
+    pub(crate) recovery: llm::readiness::Cooldowns,
 }
 
 impl AiState {
@@ -45,6 +46,7 @@ impl AiState {
             host,
             version_gate: VersionGate::default(),
             embedding_cache: llm::embed_cache::EmbeddingCache::default(),
+            recovery: llm::readiness::Cooldowns::default(),
         })
     }
 

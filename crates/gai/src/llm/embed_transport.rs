@@ -9,8 +9,10 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use bytes::Bytes;
 use serde_json::json;
 
+use tokio::time::Instant;
+
 use crate::AiState;
-use crate::config::AiConfigSnapshot;
+use crate::config::{AiConfigSnapshot, EmbeddingBinding};
 use crate::host::{HostRequest, HostResponse, HostTimeouts, TransportError};
 use crate::registry::display_api_base;
 
@@ -34,6 +36,14 @@ const TIMEOUTS: HostTimeouts = HostTimeouts {
     connect: Duration::from_secs(5),
     read: Duration::from_secs(600),
 };
+/// `_LM_STUDIO_READINESS_TIMEOUT`, `_INITIAL_DELAY` and `_MAX_DELAY`, and the probe's 5 s.
+const READINESS_TIMEOUT: Duration = Duration::from_secs(20);
+const READINESS_INITIAL_DELAY: Duration = Duration::from_millis(250);
+const READINESS_MAX_DELAY: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUTS: HostTimeouts = HostTimeouts {
+    connect: Duration::from_secs(5),
+    read: Duration::from_secs(5),
+};
 
 /// The selected endpoint, for cache keys. Its value is the raw API base, so it prints
 /// nothing.
@@ -56,6 +66,7 @@ pub(crate) struct PreparedEmbedding {
     endpoint: EndpointId,
     url: String,
     authorization: HeaderValue,
+    key: Option<String>,
 }
 
 impl PreparedEmbedding {
@@ -117,6 +128,46 @@ pub(crate) async fn prepare_embeddings(
         .embedding_binding(state.secrets())
         .await
         .map_err(|_| TransportFailure::Unresolved)?;
+    PreparedEmbedding::new(&binding, requested_model)
+}
+
+impl PreparedEmbedding {
+    /// Selects the provider for a resolved binding. No secret is read here, so the readiness
+    /// health check builds its request from the binding it was given.
+    pub(crate) fn new(
+        binding: &EmbeddingBinding,
+        requested_model: Option<&str>,
+    ) -> Result<Self, TransportFailure> {
+        select(binding, requested_model)
+    }
+
+    /// The configured or selected endpoint, for Python's local-endpoint checks.
+    pub(crate) fn base(&self) -> &str {
+        &self.endpoint.0
+    }
+
+    /// The model the provider receives, which recovery loads and pulls.
+    pub(crate) fn native_model(&self) -> &str {
+        &self.native_model
+    }
+
+    /// The binding a recovery pass checks: the native model and the configured key, as
+    /// Python's `_try_recover_local_lm_studio_service` receives them.
+    pub(crate) fn recovery_binding(&self) -> EmbeddingBinding {
+        EmbeddingBinding {
+            model: self.native_model.clone(),
+            api_base: Some(self.endpoint.0.clone()),
+            api_key: self.key.clone(),
+            dim: self.dim,
+            query_prefix: None,
+        }
+    }
+}
+
+fn select(
+    binding: &EmbeddingBinding,
+    requested_model: Option<&str>,
+) -> Result<PreparedEmbedding, TransportFailure> {
     let model = requested_model
         .filter(|model| !model.is_empty())
         .unwrap_or(&binding.model)
@@ -163,10 +214,48 @@ pub(crate) async fn prepare_embeddings(
         model,
         native_model,
         dim: binding.dim,
-        query_prefix: binding.query_prefix,
+        query_prefix: binding.query_prefix.clone(),
         display_base,
         authorization,
+        key: key.map(str::to_owned),
     })
+}
+
+/// Python's `_wait_for_embedding_models_ready`: poll `GET {base}/models` until it answers
+/// 2xx, for at most 20 s, following no redirect (a bare `httpx.AsyncClient`). The key goes
+/// only to the configured base, and no Authorization is sent without one.
+pub(crate) async fn models_ready(state: &AiState, base: &str, key: Option<&str>) -> bool {
+    let mut headers = HeaderMap::new();
+    if let Some(key) = key.filter(|key| !key.is_empty()) {
+        let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {key}")) else {
+            return false;
+        };
+        value.set_sensitive(true);
+        headers.insert(header::AUTHORIZATION, value);
+    }
+    let url = endpoint_url(base, "models");
+    let deadline = Instant::now() + READINESS_TIMEOUT;
+    let mut delay = READINESS_INITIAL_DELAY;
+    loop {
+        let response = state
+            .host()
+            .send(HostRequest {
+                method: Method::GET,
+                url: url.clone(),
+                headers: headers.clone(),
+                body: Bytes::new(),
+                timeouts: PROBE_TIMEOUTS,
+            })
+            .await;
+        if response.is_ok_and(|response| response.status.is_success()) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(READINESS_MAX_DELAY);
+    }
 }
 
 /// One SDK `embeddings.create` call: the request with its retries and redirects. A
@@ -286,11 +375,15 @@ fn is_openai_cloud_model(model: &str) -> bool {
 
 /// `{base}/embeddings`, with the fragment dropped and any query kept after the path.
 fn embeddings_url(base: &str) -> String {
+    endpoint_url(base, "embeddings")
+}
+
+fn endpoint_url(base: &str, leaf: &str) -> String {
     let base = base.split_once('#').map_or(base, |(base, _)| base);
     let (path, query) = base
         .split_once('?')
         .map_or((base, None), |(path, query)| (path, Some(query)));
-    let mut url = format!("{}/embeddings", path.trim_end_matches('/'));
+    let mut url = format!("{}/{leaf}", path.trim_end_matches('/'));
     if let Some(query) = query {
         url.push('?');
         url.push_str(query);

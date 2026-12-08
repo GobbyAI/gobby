@@ -11,15 +11,22 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
+use gobby_core::route_family::BoxFut;
+
 use crate::AiState;
 use crate::registry::{CapabilityBinding, embedding_binding};
 
 use super::embed_transport::{
     PreparedEmbedding, TransportFailure, post_embeddings, prepare_embeddings,
 };
+use super::readiness::{
+    is_lm_studio_endpoint, is_ollama_endpoint, recover_lm_studio, reload_model,
+};
 
 pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Python's `_DEFAULT_MAX_RETRIES`, and the health check's `max_retries=1`.
 const APP_MAX_RETRIES: u32 = 5;
+const HEALTH_MAX_RETRIES: u32 = 1;
 
 #[derive(Clone)]
 pub(crate) enum EmbedError {
@@ -375,37 +382,94 @@ fn decode(
     Ok(vectors)
 }
 
+/// The provider's error text as the SDK exposes it (`_get_api_error_message`), lowercased:
+/// the `message` of the error object, or the raw body when there is none. It only selects a
+/// recovery and is never published.
+fn provider_message(body: &[u8]) -> String {
+    let value: Option<Value> = serde_json::from_slice(body).ok();
+    let data = value
+        .as_ref()
+        .map(|value| value.get("error").unwrap_or(value));
+    let message = data.and_then(|data| {
+        data.get("message").and_then(Value::as_str).or_else(|| {
+            data.get("error").and_then(|nested| {
+                nested
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| nested.as_str())
+            })
+        })
+    });
+    message
+        .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned)
+        .to_lowercase()
+}
+
+/// Python's `_fetch_embeddings`: the application-level rate-limit retries, and one recovery
+/// with a single retried request after a local provider fails.
 async fn fetch(
     state: &AiState,
     prepared: &PreparedEmbedding,
     input: Vec<String>,
+    max_retries: u32,
 ) -> Result<Vec<Vec<f64>>, EmbedError> {
-    for attempt in 0..=APP_MAX_RETRIES {
-        let response = post_embeddings(state, prepared, &input)
-            .await
-            .map_err(transport_error)?;
+    let base = prepared.base();
+    for attempt in 0..=max_retries {
+        let response = match post_embeddings(state, prepared, &input).await {
+            Ok(response) => response,
+            Err(failure @ (TransportFailure::Connection | TransportFailure::Timeout)) => {
+                if !is_lm_studio_endpoint(base) {
+                    return Err(transport_error(failure));
+                }
+                // Boxed: recovery's health check embeds through this function again.
+                let recovery: BoxFut<'_, bool> = Box::pin(recover_lm_studio(state, prepared));
+                if !recovery.await {
+                    return Err(transport_error(failure));
+                }
+                return retry_once(state, prepared, &input, "LM Studio recovery").await;
+            }
+            Err(failure) => return Err(transport_error(failure)),
+        };
         if response.status.is_success() {
             return decode(&response.body, input.len(), prepared);
         }
         let code = response.status.as_u16();
         match response.status {
-            StatusCode::TOO_MANY_REQUESTS if attempt < APP_MAX_RETRIES => {
-                let delay = f64::from(1_u32 << attempt) * state.host().jitter(0.8, 1.2);
-                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
-            }
-            StatusCode::TOO_MANY_REQUESTS => {
-                return Err(EmbedError::Detail(format!(
-                    "Rate limit exceeded after 6 attempts: Error code: {code}"
-                )));
-            }
             StatusCode::UNAUTHORIZED => {
                 return Err(EmbedError::Detail(format!(
                     "Authentication failed: Error code: {code}"
                 )));
             }
             StatusCode::NOT_FOUND => {
+                let pull = provider_message(&response.body).contains("try pulling it first");
+                if !pull
+                    || !is_ollama_endpoint(base)
+                    || !reload_model(state, prepared.native_model(), base).await
+                {
+                    return Err(EmbedError::Detail(format!(
+                        "Model not found: Error code: {code}"
+                    )));
+                }
+                return retry_once(state, prepared, &input, "model reload").await;
+            }
+            StatusCode::BAD_REQUEST
+                if provider_message(&response.body).contains("no models loaded") =>
+            {
+                if !reload_model(state, prepared.native_model(), base).await {
+                    return Err(EmbedError::Detail(format!(
+                        "Embedding generation failed: Error code: {code}"
+                    )));
+                }
+                return retry_once(state, prepared, &input, "model reload").await;
+            }
+            StatusCode::TOO_MANY_REQUESTS if attempt < max_retries => {
+                let delay = f64::from(1_u32 << attempt) * state.host().jitter(0.8, 1.2);
+                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
                 return Err(EmbedError::Detail(format!(
-                    "Model not found: Error code: {code}"
+                    "Rate limit exceeded after {} attempts: Error code: {code}",
+                    max_retries + 1
                 )));
             }
             _ => {
@@ -416,6 +480,43 @@ async fn fetch(
         }
     }
     Err(EmbedError::Generic)
+}
+
+/// Python's `_retry_embeddings_after_reload`: one SDK call after a recovery. A provider or
+/// transport error names the recovery (S4 rows 3 and 5); a decoding error is unchanged.
+async fn retry_once(
+    state: &AiState,
+    prepared: &PreparedEmbedding,
+    input: &[String],
+    recovery: &str,
+) -> Result<Vec<Vec<f64>>, EmbedError> {
+    let after = |why: &str| EmbedError::Detail(format!("Embedding failed after {recovery}: {why}"));
+    match post_embeddings(state, prepared, input).await {
+        Ok(response) if response.status.is_success() => {
+            decode(&response.body, input.len(), prepared)
+        }
+        Ok(response) => Err(after(&format!("Error code: {}", response.status.as_u16()))),
+        Err(TransportFailure::Connection) => Err(after("Connection error.")),
+        Err(TransportFailure::Timeout) => Err(after("Request timed out.")),
+        Err(failure) => Err(transport_error(failure)),
+    }
+}
+
+/// Python's `EmbeddingService.health_check`: one cached embedding of `health` with a single
+/// rate-limit retry. Any failure is unhealthy.
+pub(crate) async fn health_check(state: &AiState, prepared: &PreparedEmbedding) -> bool {
+    let text = prefixed("health", false, prepared.model(), None);
+    state
+        .embedding_cache
+        .generate(
+            &[text],
+            prepared.model(),
+            prepared.endpoint_id(),
+            prepared.dim() as usize,
+            |misses| fetch(state, prepared, misses, HEALTH_MAX_RETRIES),
+        )
+        .await
+        .is_ok_and(|vectors| vectors.first().is_some_and(|vector| !vector.is_empty()))
 }
 
 pub(crate) async fn generate_embeddings(
@@ -476,7 +577,7 @@ pub(crate) async fn generate_embeddings(
             prepared.model(),
             prepared.endpoint_id(),
             prepared.dim() as usize,
-            |misses| fetch(&state, &prepared, misses),
+            |misses| fetch(&state, &prepared, misses, APP_MAX_RETRIES),
         )
         .await;
     match embeddings {
