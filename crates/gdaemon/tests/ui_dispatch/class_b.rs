@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,10 +10,11 @@ use axum::routing::get;
 use gobby_core::admission::AgentClaims;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{BoxFut, RouteFamily};
-use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
+use gobby_daemon::front_door::routes::RouteTable;
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::startup::StartForm;
 
 use super::fixture::{Site, door, send};
@@ -214,4 +216,47 @@ async fn class_b_declined_path_scope_none_family_own_403() {
         answers.push(answer.body);
     }
     assert_eq!(answers[0], answers[1]);
+}
+
+/// A door whose routing table has no family at all, so no UI is registered.
+fn unregistered(state: FrontDoorState) -> FrontDoor {
+    let table = RouteTable::new(&[], &BTreeMap::new(), &state);
+    FrontDoor::new(state, table)
+}
+
+/// A confined class B caller on a daemon-owned path no family claims gets the same answer,
+/// and reaches the worker as often, with the UI mounted as with no UI registered: on an
+/// unclaimed path and on the voice grant routes no family binds.
+#[tokio::test]
+async fn class_b_daemon_owned_paths_answer_alike_with_the_ui_mounted_or_unregistered() {
+    let site = site();
+    let (registry, cookie) = live_cookie();
+    let routes = [
+        (Method::GET, "/api/fixture-ui-unclaimed"),
+        (Method::GET, "/api/voice/status"),
+        (Method::POST, "/api/voice/transcribe"),
+    ];
+    let mut answers = Vec::new();
+    for mounted in [true, false] {
+        let mut seen = Vec::new();
+        for (method, path) in &routes {
+            let (state, calls) = site.state("production", StartForm::Worker).await;
+            let state = native_owner(state, Arc::clone(&registry));
+            let app = if mounted {
+                door(state, &[], RouteBackend::Native).await
+            } else {
+                unregistered(state)
+            };
+            let answer = send(&app, request(method.clone(), path, &cookie)).await;
+            seen.push((
+                method.clone(),
+                *path,
+                answer.status,
+                answer.body,
+                calls.load(Ordering::SeqCst),
+            ));
+        }
+        answers.push(seen);
+    }
+    assert_eq!(answers[0], answers[1], "mounted, then unregistered");
 }

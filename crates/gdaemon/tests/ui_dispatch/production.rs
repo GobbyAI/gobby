@@ -1,5 +1,6 @@
 use std::fs;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -514,5 +515,162 @@ async fn leading_double_slash_dev_forwarded() {
     let _ = server.await;
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.body.as_ref(), b"//api/fixture-missing");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+const VOICE_STATUS: &str = "/api/voice/status";
+const VOICE_TRANSCRIBE: &str = "/api/voice/transcribe";
+
+/// A break-glass request presenting a runtime grant, which Python's grant branch decides.
+fn grant_bearing(method: Method, path: &str, credential: &HeaderValue) -> Request<Body> {
+    let mut request = request(method, path);
+    let headers = request.headers_mut();
+    headers.insert(break_glass::HEADER, credential.clone());
+    headers.insert(
+        "x-gobby-runtime-grant",
+        HeaderValue::from_static("fixture-grant"),
+    );
+    request
+}
+
+/// A door of `form` with the production UI mounted, whose credential home holds the
+/// returned break-glass credential.
+async fn mounted_with_credential(
+    site: &Site,
+    form: StartForm,
+) -> (FrontDoor, Arc<AtomicUsize>, HeaderValue, tempfile::TempDir) {
+    let (state, calls) = site.state("production", form).await;
+    let home = tempfile::tempdir().expect("fixture credential home");
+    let credential = fixture_credential(home.path());
+    let app = door(
+        state.with_credential_home(home.path().to_owned()),
+        &[],
+        RouteBackend::Native,
+    )
+    .await;
+    (app, calls, credential, home)
+}
+
+/// An answer as its status and body text.
+fn outcome(answer: &Answer) -> (StatusCode, String) {
+    (
+        answer.status,
+        String::from_utf8_lossy(&answer.body).into_owned(),
+    )
+}
+
+/// The recording worker's answer, so a request that reached Python.
+fn forwarded() -> (StatusCode, String) {
+    (StatusCode::OK, "recorded".to_owned())
+}
+
+/// No family binds the voice grant routes, so the mounted UI must not claim them: Python
+/// decides the grant, and the request reaches it unrefused.
+#[tokio::test]
+async fn grant_bearing_voice_requests_reach_python_past_the_mounted_ui() {
+    let site = production_site();
+    let (app, calls, credential, _home) = mounted_with_credential(&site, StartForm::Worker).await;
+    let mut answers = Vec::new();
+    for (method, path) in [
+        (Method::GET, VOICE_STATUS),
+        (Method::POST, VOICE_TRANSCRIBE),
+    ] {
+        let answer = send(&app, grant_bearing(method.clone(), path, &credential)).await;
+        answers.push((method, path, outcome(&answer)));
+    }
+    assert_eq!(
+        answers,
+        vec![
+            (Method::GET, VOICE_STATUS, forwarded()),
+            (Method::POST, VOICE_TRANSCRIBE, forwarded()),
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// The UI claim reads the decoded path, so an encoded first segment and a trailing slash
+/// still name a daemon-owned path, and the grant-bearing request reaches Python.
+#[tokio::test]
+async fn encoded_and_trailing_slash_voice_paths_pass_the_mounted_ui() {
+    let site = production_site();
+    let (app, calls, credential, _home) = mounted_with_credential(&site, StartForm::Worker).await;
+    let mut answers = Vec::new();
+    for path in ["/%61pi/voice/status", "/api/voice/status/"] {
+        let answer = send(&app, grant_bearing(Method::GET, path, &credential)).await;
+        answers.push((path, outcome(&answer)));
+    }
+    assert_eq!(
+        answers,
+        vec![
+            ("/%61pi/voice/status", forwarded()),
+            ("/api/voice/status/", forwarded()),
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// Paths whose first segment is not daemon-owned stay the UI's: a doubled leading slash
+/// leaves an empty first segment, and the root and an SPA route are the UI's own. None of
+/// them reaches Python, and the root and the SPA route serve the SPA.
+#[tokio::test]
+async fn paths_that_are_not_daemon_owned_stay_with_the_mounted_ui() {
+    let site = production_site();
+    let (app, calls, credential, _home) = mounted_with_credential(&site, StartForm::Worker).await;
+    let mut reached_python = Vec::new();
+    for path in ["//api/voice/status", "/", "/some/spa/route"] {
+        let before = calls.load(Ordering::SeqCst);
+        let answer = send(&app, grant_bearing(Method::GET, path, &credential)).await;
+        if calls.load(Ordering::SeqCst) != before {
+            reached_python.push(path);
+        }
+        if path != "//api/voice/status" {
+            assert_eq!(
+                outcome(&answer),
+                (StatusCode::OK, INDEX.to_owned()),
+                "{path}"
+            );
+        }
+    }
+    assert_eq!(reached_python, Vec::<&str>::new());
+}
+
+/// A voice preflight is not the UI's to answer: the worker form forwards it to Python.
+#[tokio::test]
+async fn voice_preflights_are_not_owned_by_the_mounted_ui() {
+    let site = production_site();
+    let (state, calls) = site.state("production", StartForm::Worker).await;
+    let app = door(state, &[], RouteBackend::Native).await;
+    let mut answers = Vec::new();
+    for requested in ["GET", "POST"] {
+        let answer = send(&app, preflight(VOICE_STATUS, requested)).await;
+        answers.push((requested, outcome(&answer)));
+    }
+    assert_eq!(answers, vec![("GET", forwarded()), ("POST", forwarded())]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// With no worker, a refused bearer on a daemon-owned path is still refused with the UI
+/// mounted, on an unclaimed path and on an unbound grant route alike.
+#[tokio::test]
+async fn no_worker_refuses_a_bad_bearer_on_daemon_owned_paths_with_the_ui_mounted() {
+    let site = production_site();
+    let (state, calls) = site.state("production", StartForm::NoWorker).await;
+    let app = door(state, &[], RouteBackend::Native).await;
+    let mut statuses = Vec::new();
+    for path in [NO_ENTRY, VOICE_STATUS] {
+        let mut refused = request(Method::GET, path);
+        refused.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_static("Bearer not-a-key"),
+        );
+        statuses.push((path, send(&app, refused).await.status));
+    }
+    assert_eq!(
+        statuses,
+        vec![
+            (NO_ENTRY, StatusCode::UNAUTHORIZED),
+            (VOICE_STATUS, StatusCode::UNAUTHORIZED),
+        ]
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
