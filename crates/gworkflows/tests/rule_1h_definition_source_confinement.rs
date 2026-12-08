@@ -66,3 +66,30 @@ fn missing_leaf_in_the_checkout_is_none() {
     let result = read_checkout_source(&checkout, &checkout.join("d/none.py"), LIMIT);
     assert_eq!(result, Ok(None));
 }
+
+#[test]
+fn missing_intermediate_directory_in_checkout_is_none() {
+    let (_dir, root) = fixture();
+    let checkout = checkout(&root);
+    let result = read_checkout_source(&checkout, &checkout.join("missing/note.py"), LIMIT);
+    assert_eq!(result, Ok(None));
+}
+
+#[test]
+fn dangling_intermediate_link_is_not_a_missing_leaf() {
+    let (_dir, root) = fixture();
+    let checkout = checkout(&root);
+    // Target remains inside checkout and does not exist; there is no external file.
+    symlink("missing", checkout.join("sub")).expect("dangling in-tree link");
+    let result = read_checkout_source(&checkout, &checkout.join("sub/note.py"), LIMIT);
+    assert!(result.is_err(), "dangling intermediate link: {result:?}");
+}
+
+#[test]
+fn regular_file_as_intermediate_component_is_refused() {
+    let (_dir, root) = fixture();
+    let checkout = checkout(&root);
+    fs::write(checkout.join("sub"), INSIDE_BYTES).expect("regular intermediate component");
+    let result = read_checkout_source(&checkout, &checkout.join("sub/note.py"), LIMIT);
+    assert!(result.is_err(), "regular file intermediate: {result:?}");
+}

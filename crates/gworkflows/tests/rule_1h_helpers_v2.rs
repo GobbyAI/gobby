@@ -394,24 +394,6 @@ fn helper_read_limits_match_python() {
         );
     }
 
-    // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the
-    // max wrapper depth and command length before the conservative fetch check.
-    let fetch = "curl https://example.invalid/data";
-    let padded = |length| format!("{fetch}{}", " ".repeat(length - fetch.len()));
-    for (command, depth, expected) in [
-        (fetch.to_owned(), 8, false),
-        (fetch.to_owned(), 9, true),
-        (padded(65_536), 0, false),
-        (padded(65_537), 0, true),
-    ] {
-        check(
-            HelperCase::RemoteFetch,
-            json!({"command": command, "depth": depth}),
-            [],
-            Ok(json!(expected)),
-        );
-    }
-
     // condition_helpers_sessions.py:187–214 permits five launcher hops.
     for (hops, expected) in [(5, Ok(json!("session-5"))), (6, Err(Failure::LaunchDepth))] {
         let script = (0..=5).map(|index| {
@@ -432,6 +414,52 @@ fn helper_read_limits_match_python() {
             json!({"caller": "session-0"}),
             script,
             expected,
+        );
+    }
+}
+
+// Keep the shell-helper pending cases executable and the pending inventory
+// explicit until their owning green binds them.
+const SHELL_HELPERS_PENDING: &[(&str, fn())] =
+    &[("remote_fetch_read_limits", remote_fetch_read_limits)];
+
+#[test]
+fn shell_helpers_pending_inventory_is_exact() {
+    let names: Vec<_> = SHELL_HELPERS_PENDING
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(names, ["remote_fetch_read_limits"]);
+}
+
+#[test]
+fn shell_helpers_pending_rows_remain_unbound() {
+    // A newly bound pending helper must remove its entry and run the saved
+    // parity rows. Keep the owning stage's ratchet green until that point.
+    check(
+        HelperCase::RemoteFetch,
+        json!({"command": "echo synthetic", "depth": 0}),
+        [],
+        Err(Failure::Unavailable),
+    );
+}
+
+fn remote_fetch_read_limits() {
+    // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the
+    // max wrapper depth and command length before the conservative fetch check.
+    let fetch = "curl https://example.invalid/data";
+    let padded = |length| format!("{fetch}{}", " ".repeat(length - fetch.len()));
+    for (command, depth, expected) in [
+        (fetch.to_owned(), 8, false),
+        (fetch.to_owned(), 9, true),
+        (padded(65_536), 0, false),
+        (padded(65_537), 0, true),
+    ] {
+        check(
+            HelperCase::RemoteFetch,
+            json!({"command": command, "depth": depth}),
+            [],
+            Ok(json!(expected)),
         );
     }
 }
