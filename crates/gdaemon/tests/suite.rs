@@ -71,6 +71,9 @@ mod attachment_owner_relay;
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
+#[path = "chat_history.rs"]
+mod chat_history;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
