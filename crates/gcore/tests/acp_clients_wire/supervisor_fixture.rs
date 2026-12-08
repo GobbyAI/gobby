@@ -95,8 +95,7 @@ fn run_provider(observation: OsString) -> anyhow::Result<()> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    // Run or listed as a test target (`cargo test`, nextest's `--list`): no tests.
-    let Some(mode) = args.next().filter(|mode| mode != "--list") else {
+    let Some(mode) = args.next() else {
         return ExitCode::SUCCESS;
     };
     if mode == "--fixture-descendant"
@@ -140,7 +139,9 @@ fn main() -> ExitCode {
             }
         };
     }
-    ExitCode::FAILURE
+    // Any other command line is a test runner running or listing this target (`cargo test`
+    // with or without harness flags, nextest's `--list`): it holds no tests.
+    ExitCode::SUCCESS
 }
 
 fn delayed_supervisor(endpoint: OsString) -> anyhow::Result<()> {

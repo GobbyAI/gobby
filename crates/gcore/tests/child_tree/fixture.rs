@@ -52,8 +52,6 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |index: usize| args.get(index).map(String::as_str);
     match (arg(0), arg(1), arg(2)) {
-        // Run or listed as a test target (`cargo test`, nextest's `--list`): no tests.
-        (None | Some("--list"), _, _) => ExitCode::SUCCESS,
         (Some("--print-env"), None, None) => print_env(),
         (Some("--sleep"), None, None) => sleep_forever(),
         (Some("--tree"), Some(dir), Some(bytes)) => tree(Path::new(dir), count(bytes)),
@@ -75,7 +73,9 @@ fn main() -> ExitCode {
         (Some("--fds"), Some(dir), None) => fds(Path::new(dir)),
         #[cfg(windows)]
         (Some("--ctrl-log"), Some(dir), None) => ctrl_log(Path::new(dir)),
-        _ => ExitCode::from(2),
+        // Any other command line is a test runner running or listing this target (`cargo test`
+        // with or without harness flags, nextest's `--list`): it holds no tests.
+        _ => ExitCode::SUCCESS,
     }
 }
 

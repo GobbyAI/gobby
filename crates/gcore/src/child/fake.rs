@@ -4,7 +4,8 @@
 //!
 //! A consumer adds a test target with `harness = false` whose `main` returns [`main`], and a
 //! test links that binary into an owner-only directory of its own under any name, then launches
-//! the link both as the provider and as its watchdog host. The link's directory holds:
+//! the link both as the provider and as its watchdog host. The link's directory, the directory
+//! of `argv[0]` (the working directory when the link is launched by a bare name), holds:
 //!
 //! - `.fake-child-script`, written by the test; without it the driver exits 0 and writes nothing.
 //!   Lines of steps under section headers `launch <n>` (from 1) or `launch *` (every launch
@@ -15,8 +16,10 @@
 //!   `<name>` in the working directory; `size <i>` writes the byte size of the file named by
 //!   argument `i` (`argv[0]` is the program); `ignore-term`; `grandchild` leaves a sleeping
 //!   grandchild; `hang`; `flood stdout` or `flood stderr` writes without end; `exit <code>`.
-//!   One space separates a step from its text. A hang, an ignored TERM, a grandchild and a flood
-//!   each end by themselves [`LIFETIME`] after the launch started.
+//!   One space separates a step from its text. An unknown step (a blank line is one), or a step
+//!   that cannot be carried out, ends the launch with exit code 125. A hang, an ignored
+//!   TERM, a grandchild and a flood each end by themselves [`LIFETIME`] after the launch
+//!   started.
 //! - `.fake-child-record.<n>`, launch `n`'s record, read with [`Record::read`]. It is created
 //!   owner-only and whole when the launch starts, so it exists while a launch hangs; the launch's
 //!   input and working directory names are added when it reaches its exit.
