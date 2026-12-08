@@ -71,6 +71,80 @@
           2
         ]
       ]
+    },
+    {
+      "id": "anchor-named-final-newline",
+      "pattern": "(?P<word>\\w+)(?P<suffix>!)?(\\d)$",
+      "subject": "_ab7\n",
+      "start": 0,
+      "group_count": 3,
+      "group_index": {
+        "word": 1,
+        "suffix": 2
+      },
+      "group_spans": [
+        [
+          0,
+          4
+        ],
+        [
+          0,
+          3
+        ],
+        null,
+        [
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "id": "anchor-named-no-newline",
+      "pattern": "(?P<word>\\w+)(?P<suffix>!)?(\\d)$",
+      "subject": "_ab7",
+      "start": 0,
+      "group_count": 3,
+      "group_index": {
+        "word": 1,
+        "suffix": 2
+      },
+      "group_spans": [
+        [
+          0,
+          4
+        ],
+        [
+          0,
+          3
+        ],
+        null,
+        [
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "id": "inner-anchor-named",
+      "pattern": "(?P<word>a)$\\n(?P<tail>b)?",
+      "subject": "a\n",
+      "start": 0,
+      "group_count": 2,
+      "group_index": {
+        "word": 1,
+        "tail": 2
+      },
+      "group_spans": [
+        [
+          0,
+          2
+        ],
+        [
+          0,
+          1
+        ],
+        null
+      ]
     }
   ],
   "invalid_offset": {

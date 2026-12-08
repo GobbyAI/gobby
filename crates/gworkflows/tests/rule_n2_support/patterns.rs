@@ -327,6 +327,41 @@ fn captures_at_maps_injected_backtrack_limit() {
     assert_eq!(capture_injected(row), json!({"err": "backtrack_limit"}));
 }
 
+/// Named and numbered groups read as Python's with the end-anchor rewrite present.
+#[test]
+fn captures_at_reads_rewritten_anchor_groups_as_python() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    for id in [
+        "anchor-named-final-newline",
+        "anchor-named-no-newline",
+        "inner-anchor-named",
+    ] {
+        assert_recorded_capture(captures_at, capture_case(&rows, "captures", id));
+    }
+}
+
+/// An injected fallback error on a rewritten pattern maps as it does on an unrewritten one,
+/// for the trailing-anchor wrap and the inner-anchor lookahead.
+#[test]
+fn rewritten_anchor_patterns_map_injected_backtrack_limit() {
+    let search_injected = require_handler("patterns.search_injected_fallback_error");
+    let capture_injected = require_handler("patterns.captures_injected_fallback_error");
+    for (pattern, subject) in [(r"(a)\1$", "aa\n"), ("a$\n", "a\n")] {
+        let input = json!({"pattern": pattern, "subject": subject, "start": 0});
+        assert_eq!(
+            search_injected(&input),
+            json!({"err": "backtrack_limit"}),
+            "{pattern}: search"
+        );
+        assert_eq!(
+            capture_injected(&input),
+            json!({"err": "backtrack_limit"}),
+            "{pattern}: captures"
+        );
+    }
+}
+
 #[test]
 fn captures_iteration_matches_python_for_ordinary_patterns() {
     let iterate = require_handler("patterns.captures_iterate");

@@ -79,6 +79,12 @@ def main() -> None:
             capture_row("anchor-keeps-subject", r"^a", "aa", 1),
             capture_row("lookbehind-keeps-prefix", r"(?<=é)(a)", "éa", 2),
             capture_row("backreference", r"(a)\1", "_aa"),
+            # Named and numbered groups read the same with the end-anchor rewrite present.
+            capture_row(
+                "anchor-named-final-newline", r"(?P<word>\w+)(?P<suffix>!)?(\d)$", "_ab7\n"
+            ),
+            capture_row("anchor-named-no-newline", r"(?P<word>\w+)(?P<suffix>!)?(\d)$", "_ab7"),
+            capture_row("inner-anchor-named", r"(?P<word>a)$\n(?P<tail>b)?", "a\n"),
         ],
         "invalid_offset": invalid_offset_row(),
         "iterations": [

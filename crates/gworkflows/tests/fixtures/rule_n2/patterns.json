@@ -252,6 +252,83 @@
       ],
       "native_engine": "incompatible",
       "native_matches": null
+    },
+    {
+      "id": "anchor-unclosed-group",
+      "pattern": "(a$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-unopened-group",
+      "pattern": "a)$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-inside-unopened-group",
+      "pattern": "a$)",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-unclosed-class",
+      "pattern": "[a$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-verbose-unclosed-group",
+      "pattern": "(?x)(a $",
+      "difference": null,
+      "verbose": true,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "inner-anchor-unclosed-group",
+      "pattern": "a$b(",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-alternation-unbalanced",
+      "pattern": "a)|(b$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
     }
   ]
 }

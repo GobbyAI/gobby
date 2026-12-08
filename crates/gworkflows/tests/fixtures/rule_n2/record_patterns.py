@@ -18,13 +18,15 @@ def record(
     *,
     difference: str | None = None,
     native_matches: tuple[bool, ...] | None = None,
+    native_verbose: bool = False,
 ) -> None:
     try:
         compiled = re.compile(pattern)
     except re.PatternError:
         python_compile = "PatternError"
         python_matches = None
-        verbose = False
+        # A refused pattern has no flags to read; the native refusal reports its (?x) scan.
+        verbose = native_verbose
     else:
         python_compile = "accepted"
         python_matches = [compiled.search(subject) is not None for subject in subjects]
@@ -99,6 +101,19 @@ def main() -> None:
         (" 3", " ٣", "x3"),
         difference="verbose-with-python-ascii-scope",
     )
+    # Invalid source around a trailing or inner `$` stays refused after the end-anchor rewrite.
+    for row_id, pattern, native_verbose in (
+        ("anchor-unclosed-group", "(a$", False),
+        ("anchor-unopened-group", "a)$", False),
+        ("anchor-inside-unopened-group", "a$)", False),
+        ("anchor-unclosed-class", "[a$", False),
+        ("anchor-verbose-unclosed-group", "(?x)(a $", True),
+        ("inner-anchor-unclosed-group", "a$b(", False),
+        ("anchor-alternation-unbalanced", "a)|(b$", False),
+    ):
+        record(row_id, pattern, "incompatible", native_verbose=native_verbose)
+        if ROWS[-1]["python_compile"] != "PatternError":
+            raise SystemExit(f"{row_id}: CPython accepts {pattern!r}")
     result = {
         "cpython_version": platform.python_version(),
         "unicode_version": unicodedata.unidata_version,
