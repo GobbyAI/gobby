@@ -56,7 +56,8 @@ async def test_maintenance_loop_applies_captured_batch_sizes_on_the_next_pass(
             community_label_batch_size=2,
             capture_config=lambda: holder[0],
         ),
-        timeout=2,
+        # Two passes, each after a one-second wait.
+        timeout=5,
     )
 
     assert seen == [(4, 2), (9, 8)]
