@@ -116,6 +116,30 @@ fn projected_definition_pins_reports_only_new_semantic_pins() {
 }
 
 #[test]
+fn projection_distinguishes_refused_read_from_missing_source() {
+    // condition_helpers_definition_pins.py:347-379,434-530; coordinator C.
+    // A typed refusal stands for a confined reader's denied/failed path fact;
+    // no real symlink or special file is constructed by these scripted tests.
+    for (reply, content, expected) in [
+        (Err(Failure::Unavailable), "value = 1\n", Value::Null),
+        (
+            Ok(Value::Null),
+            "agent = 'quartz'\n",
+            json!(["tests/test_synthetic.py: definition:quartz"]),
+        ),
+    ] {
+        let (kind, args, _) = source_read(ROOT, "");
+        check(
+            "projected_definition_pins",
+            json!({"project_path": ROOT, "checkout": ROOT, "names": ["quartz"],
+                "tool_input": {"file_path": TEST_PATH, "content": content}, "event_data": {}}),
+            [(kind, args, reply)],
+            expected,
+        );
+    }
+}
+
+#[test]
 fn patch_projection_preserves_bare_empty_context_lines() {
     // condition_helpers_definition_pins.py:390-431; PORT NEED 0e9d7529:
     // inside a hunk, an empty context line denotes the empty source line.
