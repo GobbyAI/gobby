@@ -10,5 +10,7 @@ mod readiness;
 mod readiness_credentials;
 #[path = "registry.rs"]
 mod registry;
+#[path = "startup.rs"]
+mod startup;
 #[path = "status.rs"]
 mod status;
