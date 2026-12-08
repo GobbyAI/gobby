@@ -1,9 +1,10 @@
 //! Rule registry publication and delivery disposition migration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
-use gobby_assets::BUNDLED;
+use gobby_assets::{AssetTree, BUNDLED};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::{Map, Value};
 
@@ -147,6 +148,50 @@ fn bundled_rule_files<'a>(
         .collect();
     files.sort_by_key(|(path, _)| *path);
     files
+}
+
+/// Hash of the matching immutable bundled rule document, if one exists.
+pub fn bundled_rule_template_hash(name: &str) -> Option<&'static str> {
+    static HASHES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    HASHES
+        .get_or_init(|| rule_template_hashes(&BUNDLED))
+        .get(name)
+        .map(String::as_str)
+}
+
+fn rule_template_hashes(_assets: &AssetTree) -> HashMap<String, String> {
+    HashMap::new()
+}
+
+#[cfg(test)]
+mod template_hash_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_rule_template_hashes_match_python_projection_and_file_order() {
+        let assets = AssetTree::new(&[
+            ("workflows/rules/omega/last.yaml", b"rules:\n  synthetic-hash-duplicate:\n    event: later\n    effects: []\n    effect: {label: unused}\n"),
+            ("workflows/rules/alpha/first.yaml", b"group: file-group\naudience: synthetic-audience\nrules:\n  synthetic-hash-one:\n    event: synthetic-event\n    effect: {label: example}\n    when: ordinary text\n    match: {}\n    description: ignored\n    group: null\n    tools: [sample]\n  synthetic-hash-duplicate: {event: earlier}\n"),
+            ("workflows/rules/root.yaml", b"audience: file-audience\nrules:\n  synthetic-hash-root:\n    description: only metadata\n    agent_scope: []\n    audience: null\n"),
+            ("workflows/rules/deprecated/archived.yaml", b"rules: {synthetic-hash-deprecated: {event: archived}}\n"),
+        ]);
+        let hashes = rule_template_hashes(&assets);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(
+            hashes.get("synthetic-hash-one").map(String::as_str),
+            Some("9d3bffadd88eedf99a2dece3e60980007aac23f9d1ae23fc1248f3ffef284888")
+        );
+        assert_eq!(
+            hashes.get("synthetic-hash-duplicate").map(String::as_str),
+            Some("204da30ab631bac3ebb85dd9449877fddb95d43b75b83769e789a2d42f6a8c45")
+        );
+        assert_eq!(
+            hashes.get("synthetic-hash-root").map(String::as_str),
+            Some("a095f8e74799e63e6ae04eccd3049cda97911c4321ddff5c60da0d1278f96e84")
+        );
+        assert!(!hashes.contains_key("synthetic-hash-deprecated"));
+        assert!(!hashes.contains_key("synthetic-hash-missing"));
+    }
 }
 
 async fn sync_file(
