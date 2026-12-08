@@ -17,7 +17,10 @@ use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
 use super::capabilities::{ContextChannel, provider_capabilities};
-use super::degradation::{AdapterDegradation, ContextEffect, ContextPiece, page_context};
+use super::degradation::{
+    AdapterDegradation, ContextEffect, ContextPiece, page_context, present_response_fields,
+    record_unsupported_response_fields,
+};
 use super::{
     Adapter, AdapterKind, SessionMetadataOptions, copy_platform_session_metadata,
     hook_event_timestamp, normalize_adapter_response_reason, session_metadata_lines,
@@ -82,6 +85,7 @@ pub struct CodexAdapter<'a, 'checkout, B: NodeCheckoutBackend> {
     scope: EpochScope,
     checkout: RefCell<&'a mut CheckoutReads<'checkout, B>>,
     observations: &'a dyn CodexObservations,
+    degradation_recorder: &'a DegradationRecorder<'a>,
 }
 
 impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
@@ -96,10 +100,12 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
             scope,
             checkout: RefCell::new(checkout),
             observations,
+            degradation_recorder: &|_| {},
         }
     }
 
-    pub fn with_degradation_recorder(self, _recorder: &'a DegradationRecorder<'a>) -> Self {
+    pub fn with_degradation_recorder(mut self, recorder: &'a DegradationRecorder<'a>) -> Self {
+        self.degradation_recorder = recorder;
         self
     }
 
@@ -242,6 +248,12 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
         effect: impl FnMut(ContextEffect) -> Result<(), String>,
     ) -> Result<Map<String, Value>, CodexAdapterError> {
         let name = self.hook_type;
+        record_unsupported_response_fields(
+            &present_response_fields(&response),
+            "codex",
+            Some(name),
+            self.degradation_recorder,
+        );
         let Some(capability) =
             provider_capabilities("codex").and_then(|source| source.get_hook(name))
         else {
