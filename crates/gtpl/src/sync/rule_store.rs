@@ -186,7 +186,7 @@ pub(super) async fn publish(
     let tags = Value::Array(std::mem::take(&mut rule.definition.tags)).to_string();
     if let Some(existing) = &existing {
         if rule.override_bundled || existing.managed_by(&rule) {
-            validate_regex_cap_in_pool(txn, &rule, &body, Some(&existing.id)).await?;
+            validate_regex_cap_in_pool(txn, &rule, &body, Some(&existing.id), &|_| Vec::new()).await?;
             let updated = txn
                 .execute(
                     "UPDATE rule_definitions
@@ -226,7 +226,7 @@ pub(super) async fn publish(
     }
 
     // Validate adoption before deleting the custom tombstone.
-    validate_regex_cap_in_pool(txn, &rule, &body, None).await?;
+    validate_regex_cap_in_pool(txn, &rule, &body, None, &|_| Vec::new()).await?;
     if let Some(existing) = existing {
         txn.execute(
             "DELETE FROM rule_definitions WHERE id = $1::text::uuid",
@@ -278,15 +278,17 @@ async fn insert(
     touch_revision_in_pool(txn, "rules").await
 }
 
-/// Enforce the plain-field regex cap before publishing a rule in a pool transaction.
+/// Enforce the regex cap before publishing a rule in a pool transaction.
+/// The caller supplies an ordered literal inventory for non-plain string values.
 /// When updating an existing row, lock it in this transaction before calling.
 pub async fn validate_regex_cap_in_pool(
     txn: &PoolTransaction<'_>,
     rule: &RuleWrite<'_>,
     body: &str,
     existing_id: Option<&str>,
+    extract: &(dyn Fn(&str) -> Vec<String> + Sync),
 ) -> Result<(), PublishError> {
-    validate_regex_cap_with(rule, async || {
+    validate_regex_cap_with(rule, extract, async || {
         Ok(txn
             .query_opt(SELECT_REGEX_CAP, &[&REGEX_CAP_KEY, &existing_id, &body])
             .await?)
@@ -296,10 +298,11 @@ pub async fn validate_regex_cap_in_pool(
 
 async fn validate_regex_cap_with(
     rule: &RuleWrite<'_>,
+    extract: &(dyn Fn(&str) -> Vec<String> + Sync),
     load_cap: impl AsyncFnOnce() -> Result<Option<Row>, PublishError>,
 ) -> Result<(), PublishError> {
     let mut patterns = Vec::new();
-    collect_regex_fields(&rule.definition.body, "", &mut patterns, &|_| Vec::new());
+    collect_regex_fields(&rule.definition.body, "", &mut patterns, extract);
     if patterns.is_empty() {
         return Ok(());
     }
@@ -370,7 +373,8 @@ fn positive_decimal_cap(text: &str) -> Option<usize> {
     Some(digits.parse().unwrap_or(usize::MAX))
 }
 
-/// Collect plain regex fields and their paths from a normalized definition body.
+/// Collect plain regex fields and caller-extracted literal patterns in document order.
+/// Plain fields are handled directly; the extractor sees only other string values.
 pub fn collect_regex_fields<'a>(
     value: &'a Value,
     path: &str,
@@ -408,6 +412,13 @@ pub fn collect_regex_fields<'a>(
             for (index, value) in values.iter().enumerate() {
                 collect_regex_fields(value, &format!("{path}[{index}]"), patterns, extract);
             }
+        }
+        Value::String(text) => {
+            patterns.extend(
+                extract(text)
+                    .into_iter()
+                    .map(|pattern| (path.to_owned(), Cow::Owned(pattern))),
+            );
         }
         _ => {}
     }
@@ -448,6 +459,44 @@ mod inventory_tests {
                 ("items[0].regex[1]", "c"),
             ]
         );
+    }
+
+    #[test]
+    fn regex_inventory_only_extracts_other_strings_and_keeps_plain_control() {
+        let body = serde_json::json!({
+            "pattern": "label",
+            "line_regex": ["label"],
+            "description": "note",
+            "items": ["label"],
+        });
+        let mut inventory = Vec::new();
+        collect_regex_fields(&body, "", &mut inventory, &|text| {
+            if text == "label" {
+                vec!["literal".into()]
+            } else {
+                Vec::new()
+            }
+        });
+        let actual: Vec<_> = inventory
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_ref()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("pattern", "label"),
+                ("line_regex[0]", "label"),
+                ("items[0]", "literal")
+            ]
+        );
+
+        inventory.clear();
+        collect_regex_fields(&body, "", &mut inventory, &|_| Vec::new());
+        let actual: Vec<_> = inventory
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_ref()))
+            .collect();
+        assert_eq!(actual, [("pattern", "label"), ("line_regex[0]", "label")]);
     }
 }
 
