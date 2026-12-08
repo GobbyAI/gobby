@@ -53,7 +53,7 @@ impl WorkerChannel for Peer {
             "operation_id": request_json["operation_id"],
         });
         if self.rejects_native_flag && body.get("check_bundled_content").is_some() {
-            response["error"] = json!({"code": "invalid_request", "message": "unknown field"});
+            response["error"] = json!({"code": "invalid_request", "message": "invalid request"});
         } else {
             response["result"] = json!({
                 "phase": phase,

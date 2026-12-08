@@ -8,6 +8,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_templates::prompt_loader::{PromptError, list_prompt_names, load_prompt};
 use gobby_templates::sync::prompts::{PromptFile, sync_bundled_prompts};
+use gobby_templates::sync::startup::sync_no_worker_startup_content;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use postgres::Client;
@@ -531,6 +532,141 @@ fn explicit_prompt_scalars_keep_supported_conversion() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["version"], version, "{frontmatter}");
         assert_eq!(rows[0]["content"], "body", "{frontmatter}");
+    }
+}
+
+#[test]
+fn no_worker_embedded_prompts_use_daemon_home_provenance() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let home = fixture.root.path().join("daemon home");
+    let expected: BTreeMap<_, _> = BUNDLED
+        .under("prompts")
+        .filter_map(|(key, _)| {
+            let name = key.strip_prefix("prompts/")?.strip_suffix(".md")?;
+            let path = home.join("embedded").join("shared").join(key);
+            Some((name.to_owned(), path))
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    let issues = fixture.runtime.block_on(sync_no_worker_startup_content(
+        &fixture.pool,
+        fixture.pool.capture_fence(),
+        &home,
+    ));
+    let actual: BTreeMap<_, _> = fixture
+        .rows()
+        .into_iter()
+        .filter(|row| row["scope"] == "bundled")
+        .map(|row| {
+            (
+                text(&row["name"]).to_owned(),
+                Path::new(text(&row["source_path"])).to_path_buf(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "embedded prompts publish absolute provenance under the daemon home"
+    );
+    assert!(
+        !home.exists(),
+        "embedded provenance requires no on-disk source"
+    );
+    assert!(!issues.iter().any(|issue| issue.kind == "prompts"));
+}
+
+const STARTUP_TABLES: &[&str] = &[
+    "prompts",
+    "pipeline_definitions",
+    "session_variable_defaults",
+    "detection_manifests",
+    "mcp_server_templates",
+];
+
+fn registry_rows(client: &mut Client, table: &str) -> Vec<String> {
+    client
+        .query(
+            &format!("SELECT to_jsonb(entry)::text FROM {table} AS entry ORDER BY 1"),
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[test]
+fn no_worker_embedded_content_leaves_rows_and_revisions_unchanged_on_repeat() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let home = fixture.root.path().join("daemon home");
+    let publish = || {
+        fixture.runtime.block_on(sync_no_worker_startup_content(
+            &fixture.pool,
+            fixture.pool.capture_fence(),
+            &home,
+        ))
+    };
+    let issues = publish();
+    assert!(issues.is_empty(), "{issues:?}");
+    let first: Vec<_> = STARTUP_TABLES
+        .iter()
+        .map(|table| {
+            let rows = registry_rows(&mut fixture.client, table);
+            assert!(!rows.is_empty(), "first publication leaves {table} empty");
+            rows
+        })
+        .collect();
+    let revisions = registry_rows(&mut fixture.client, "definition_revisions");
+
+    let issues = publish();
+    assert!(issues.is_empty(), "{issues:?}");
+    for (table, before) in STARTUP_TABLES.iter().zip(first) {
+        assert_eq!(registry_rows(&mut fixture.client, table), before, "{table}");
+    }
+    assert_eq!(
+        registry_rows(&mut fixture.client, "definition_revisions"),
+        revisions
+    );
+}
+
+#[test]
+fn no_worker_embedded_content_continues_after_a_kind_fails() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    fixture
+        .client
+        .batch_execute(
+            "ALTER TABLE prompts ADD CONSTRAINT reject_bundled_prompt CHECK (scope <> 'bundled')",
+        )
+        .unwrap();
+    let home = fixture.root.path().join("daemon home");
+    let issues = fixture.runtime.block_on(sync_no_worker_startup_content(
+        &fixture.pool,
+        fixture.pool.capture_fence(),
+        &home,
+    ));
+    assert!(
+        issues.iter().any(|issue| issue.kind == "prompts"),
+        "{issues:?}"
+    );
+    assert!(
+        issues.iter().all(|issue| issue.kind == "prompts"),
+        "{issues:?}"
+    );
+    assert!(registry_rows(&mut fixture.client, "prompts").is_empty());
+    for table in &STARTUP_TABLES[1..] {
+        assert!(
+            !registry_rows(&mut fixture.client, table).is_empty(),
+            "{table} must publish after the prompt kind fails"
+        );
     }
 }
 

@@ -24,7 +24,13 @@ from gobby.worker.gate import ContentSteps, owner_scope
 from gobby.worker.identity import schema_identity
 from gobby.worker.ops import OPS, DomainOp, OpRegistrationError, resolve
 from gobby.worker.phase_ids import InitPhase
-from gobby.worker.phases import UNUSABLE, PhaseDriver, PhaseOutcome, runner_create_factory
+from gobby.worker.phases import (
+    INVALID_CONTENT_STEPS,
+    UNUSABLE,
+    PhaseDriver,
+    PhaseOutcome,
+    runner_create_factory,
+)
 from gobby.worker.protocol import (
     ACCEPTED_PROTOCOL_VERSIONS,
     WORKER_PROTOCOL_VERSION,
@@ -129,10 +135,14 @@ class WorkerFacade:
         body = parse_body(InitializeBody, request.body, **_echo_of(request))
         phase = InitPhase(body.phase)
         steps = ContentSteps(sync_bundled=body.sync_bundled, import_landed=body.import_landed)
-        outcome = await self._driver.initialize(phase, steps)
+        outcome = await self._driver.initialize(
+            phase, steps, check_bundled_content=body.check_bundled_content
+        )
         if not isinstance(outcome, PhaseOutcome):
             if outcome is UNUSABLE:
                 raise _refusal(request, ErrorCode.WORKER_UNUSABLE)
+            if outcome is INVALID_CONTENT_STEPS:
+                raise _refusal(request, ErrorCode.INVALID_REQUEST)
             raise _refusal(request, ErrorCode.PHASE_OUT_OF_ORDER)
         result = InitializeResult(
             phase=phase,

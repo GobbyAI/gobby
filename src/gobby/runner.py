@@ -288,7 +288,11 @@ class GobbyRunner:
                 init_startup_content,
                 open_storage_and_config,
             )
-            from gobby.worker.gate import phase_scope, worker_gate_active
+            from gobby.worker.gate import (
+                phase_scope,
+                should_check_bundled_content,
+                worker_gate_active,
+            )
             from gobby.worker.phase_ids import InitPhase
 
             self.worker_form = worker_gate_active()
@@ -304,7 +308,9 @@ class GobbyRunner:
             async with phase_scope(InitPhase.CONTENT_REFUSAL, self):
                 # The refusal asks Git, so it runs off the loop, ahead of every bundled
                 # publish (#22829).
-                if refusal := await asyncio.to_thread(bundled_content_refusal, self):
+                if should_check_bundled_content() and (
+                    refusal := await asyncio.to_thread(bundled_content_refusal, self)
+                ):
                     raise StartRefusal(refusal)
             async with phase_scope(InitPhase.STARTUP_CONTENT, self):
                 await _run_blocking_startup_phase(init_startup_content, self)

@@ -397,6 +397,22 @@ fn detection_publication_matches_python_schema_and_dialect_refusals() {
         ),
         (
             base.replace("engine = 1", "engine = 07:32"),
+            "TOML 1.1 time without seconds",
+        ),
+        (
+            base.replace("engine = 1", "engine = 1979-05-27T07:32Z"),
+            "TOML 1.1 time without seconds",
+        ),
+        (
+            base.replace("engine = 1", "engine = 1979-05-27T07:32:60Z"),
+            "TOML datetime leap second",
+        ),
+        (
+            base.replace("engine = 1", "engine = 0000-01-01"),
+            "TOML datetime year zero",
+        ),
+        (
+            base.replace("engine = 1", "engine = 1979-05-27 07:32:00"),
             "expected integer",
         ),
         (

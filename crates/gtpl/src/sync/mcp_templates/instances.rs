@@ -3,14 +3,16 @@ use std::fmt::Write;
 use std::sync::LazyLock;
 
 use fancy_regex::Regex;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Savepoint};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Row, Transaction};
 
 use crate::agent_model::python::{repr, strip};
 use crate::rule_digest::canonical_rule_json;
+use crate::sync::revisions::pool_database_error;
 
 use super::model::{Config, SECRET_REF_PREFIX, Template, TextMap, string_map, strings};
 use super::{
@@ -129,44 +131,49 @@ pub(super) async fn adopt_legacy(
     pool: &Pool,
     report: &mut McpTemplateSyncReport,
 ) -> Result<(), String> {
-    let mut client = pool.get().await.map_err(|error| error.to_string())?;
-    let rows = client
-        .query(
-            "SELECT s.id::text, t.id::text, s.name
-         FROM mcp_servers s JOIN mcp_server_templates t USING (name, project_id)
-         WHERE s.project_id = $1::text::uuid AND t.owner = $2 AND s.template_id IS NULL
-         ORDER BY s.name",
-            &[&GLOBAL_PROJECT_ID, &BUNDLED_TAG],
-        )
+    let rows = pool
+        .transaction(None, async |transaction| {
+            transaction
+                .query(
+                    "SELECT s.id::text, t.id::text, s.name
+                 FROM mcp_servers s JOIN mcp_server_templates t USING (name, project_id)
+                 WHERE s.project_id = $1::text::uuid AND t.owner = $2 AND s.template_id IS NULL
+                 ORDER BY s.name",
+                    &[&GLOBAL_PROJECT_ID, &BUNDLED_TAG],
+                )
+                .await
+        })
         .await
-        .map_err(db_error)?;
+        .map_err(pool_database_error)?;
     for row in rows {
         let id: &str = row.get(0);
         let template_id: &str = row.get(1);
         let name: &str = row.get(2);
-        let transaction = client.transaction().await.map_err(db_error)?;
-        match adopt_one(&transaction, id, template_id, name).await {
-            Ok(reason) => {
-                transaction.commit().await.map_err(db_error)?;
-                if let Some(reason) = reason {
-                    report
-                        .adoption_skipped
-                        .insert(name.to_owned(), reason.to_owned());
-                }
-            }
-            Err(error) => {
-                transaction.rollback().await.map_err(db_error)?;
+        let result = pool
+            .transaction_with_savepoints(None, async |transaction| {
+                transaction
+                    .with_savepoint(async |entry| adopt_one(entry, id, template_id, name).await)
+                    .await
+            })
+            .await
+            .map_err(pool_database_error)?;
+        match result {
+            Ok(Some(reason)) => {
                 report
-                    .errors
-                    .push(format!("Failed to adopt MCP instance '{name}': {error}"));
+                    .adoption_skipped
+                    .insert(name.to_owned(), reason.to_owned());
             }
+            Ok(None) => {}
+            Err(error) => report
+                .errors
+                .push(format!("Failed to adopt MCP instance '{name}': {error}")),
         }
     }
     Ok(())
 }
 
 async fn adopt_one(
-    transaction: &Transaction<'_>,
+    transaction: &Savepoint<'_>,
     id: &str,
     template_id: &str,
     name: &str,
@@ -199,7 +206,7 @@ async fn adopt_one(
     transaction.execute(
         "UPDATE mcp_servers SET template_id = $2::text::uuid, template_values = $3::text::jsonb, updated_at = now()
          WHERE id = $1::text::uuid", &[&id, &template_id, &values],
-    ).await.map_err(db_error)?;
+    ).await.map_err(pool_database_error)?;
     Ok(None)
 }
 
@@ -297,20 +304,71 @@ async fn refresh_one(
     Ok(true)
 }
 
+trait InstanceReads: Sync {
+    fn read_one(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> impl Future<Output = Result<Option<Row>, String>> + Send;
+
+    fn read_rows(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> impl Future<Output = Result<Vec<Row>, String>> + Send;
+}
+
+impl InstanceReads for Transaction<'_> {
+    async fn read_one(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, String> {
+        self.query_opt(sql, params).await.map_err(db_error)
+    }
+
+    async fn read_rows(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, String> {
+        self.query(sql, params).await.map_err(db_error)
+    }
+}
+
+impl InstanceReads for Savepoint<'_> {
+    async fn read_one(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, String> {
+        self.query_opt(sql, params)
+            .await
+            .map_err(pool_database_error)
+    }
+
+    async fn read_rows(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, String> {
+        self.query(sql, params).await.map_err(pool_database_error)
+    }
+}
+
 async fn locked_template(
-    transaction: &Transaction<'_>,
+    transaction: &impl InstanceReads,
     id: &str,
     bundled_only: bool,
 ) -> Result<Option<Template>, String> {
     let row = transaction
-        .query_opt(
+        .read_one(
             "SELECT definition::text FROM mcp_server_templates
          WHERE id = $1::text::uuid AND (NOT $2 OR (owner = $3 AND project_id = $4::text::uuid))
          FOR SHARE",
             &[&id, &bundled_only, &BUNDLED_TAG, &GLOBAL_PROJECT_ID],
         )
-        .await
-        .map_err(db_error)?;
+        .await?;
     row.map(|row| {
         let definition = serde_json::from_str(row.get::<_, &str>(0))
             .map_err(|_| "Invalid stored MCP template definition")?;
@@ -320,14 +378,14 @@ async fn locked_template(
 }
 
 async fn locked_instance(
-    transaction: &Transaction<'_>,
+    transaction: &impl InstanceReads,
     id: &str,
     template_id: Option<&str>,
     scope: &str,
     name: &str,
 ) -> Result<Option<Instance>, String> {
     let row = transaction
-        .query_opt(
+        .read_one(
             "SELECT transport, url, command, args::text, env::text, headers::text,
                 connect_timeout, runtime_hook, template_values::text FROM mcp_servers
          WHERE id = $1::text::uuid AND template_id IS NOT DISTINCT FROM $2::text::uuid
@@ -335,13 +393,12 @@ async fn locked_instance(
          FOR UPDATE",
             &[&id, &template_id, &scope, &name],
         )
-        .await
-        .map_err(db_error)?;
+        .await?;
     row.map(Instance::read).transpose()
 }
 
 async fn existing_references(
-    transaction: &Transaction<'_>,
+    transaction: &impl InstanceReads,
     template: &Template,
     values: &TextMap,
     scope: &str,
@@ -351,13 +408,12 @@ async fn existing_references(
         return Ok(HashSet::new());
     }
     let rows = transaction
-        .query(
+        .read_rows(
             "SELECT DISTINCT name FROM secrets WHERE name = ANY($1::text[])
          AND project_id IN ($2::text::uuid, $3::text::uuid)",
             &[&names, &scope, &GLOBAL_PROJECT_ID],
         )
-        .await
-        .map_err(db_error)?;
+        .await?;
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 

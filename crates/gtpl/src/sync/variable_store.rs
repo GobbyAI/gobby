@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::Value;
-use tokio_postgres::{Client, Error, Row};
+use tokio_postgres::Row;
 
 use super::BUNDLED_TAG;
 use super::python_value::{value_repr, values_equal};
-use super::revisions::touch_revision;
+use super::revisions::touch_revision_in_pool;
 use super::variables::VariableTemplate;
 
 const DOMAIN: &str = "variables";
@@ -52,51 +53,71 @@ impl Existing {
 }
 
 pub(super) async fn publish(
-    client: &mut Client,
+    pool: &Pool,
     variable: &VariableTemplate<'_>,
-) -> Result<Publication, Error> {
+) -> Result<Publication, TransactionError> {
+    enum FirstWrite {
+        Complete(Publication),
+        Restored(String),
+    }
+
     let value = (!variable.default_value.is_null()).then(|| variable.default_value.to_string());
     let tags = variable.tags.to_string();
-    let mut txn = client.transaction().await?;
-    let Some(row) = txn.query_opt(LOCK_GLOBAL, &[&variable.name]).await? else {
-        txn.execute(
-            "INSERT INTO session_variable_defaults (id, name, description, enabled, default_value, tags)
-             VALUES (gen_random_uuid(), $1, $2, $3, $4::text::jsonb, $5::text::jsonb)",
-            &[&variable.name, &variable.description, &variable.enabled, &value, &tags],
-        ).await?;
-        touch_revision(&txn, DOMAIN).await?;
-        txn.commit().await?;
-        return Ok(Publication::Created);
-    };
-    let mut existing = Existing::from_row(&row);
-    if !existing.managed {
-        txn.commit().await?;
-        return Ok(Publication::Skipped);
-    }
-
-    // Python records restoration and any following refresh as distinct revisions.
-    let restored = existing.deleted;
-    if restored {
-        txn.execute(
-            "UPDATE session_variable_defaults SET deleted_at = NULL, updated_at = clock_timestamp()
-             WHERE id = $1::text::uuid AND project_id IS NULL",
-            &[&existing.id],
-        )
-        .await?;
-        touch_revision(&txn, DOMAIN).await?;
-        txn.commit().await?;
-        txn = client.transaction().await?;
-
+    let first_write = pool.transaction(None, async |txn| {
         let Some(row) = txn.query_opt(LOCK_GLOBAL, &[&variable.name]).await? else {
-            return Ok(Publication::Updated);
+            txn.execute(
+                "INSERT INTO session_variable_defaults (id, name, description, enabled, default_value, tags)
+                 VALUES (gen_random_uuid(), $1, $2, $3, $4::text::jsonb, $5::text::jsonb)",
+                &[&variable.name, &variable.description, &variable.enabled, &value, &tags],
+            ).await?;
+            touch_revision_in_pool(txn, DOMAIN).await?;
+            return Ok::<_, TransactionError>(FirstWrite::Complete(Publication::Created));
         };
-        let current = Existing::from_row(&row);
-        if current.id != existing.id || !current.managed || current.deleted {
-            return Ok(Publication::Updated);
+        let existing = Existing::from_row(&row);
+        if !existing.managed {
+            return Ok(FirstWrite::Complete(Publication::Skipped));
         }
-        existing = current;
-    }
+        if existing.deleted {
+            txn.execute(
+                "UPDATE session_variable_defaults SET deleted_at = NULL, updated_at = clock_timestamp()
+                 WHERE id = $1::text::uuid AND project_id IS NULL",
+                &[&existing.id],
+            ).await?;
+            touch_revision_in_pool(txn, DOMAIN).await?;
+            return Ok(FirstWrite::Restored(existing.id));
+        }
+        let updated = refresh(txn, &existing, variable, &value, &tags).await?;
+        Ok(FirstWrite::Complete(if updated {
+            Publication::Updated
+        } else {
+            Publication::Skipped
+        }))
+    }).await?;
 
+    // A restored row is refreshed in a separate transaction and checked again.
+    let restored_id = match first_write {
+        FirstWrite::Complete(publication) => return Ok(publication),
+        FirstWrite::Restored(id) => id,
+    };
+    pool.transaction(None, async |txn| {
+        if let Some(row) = txn.query_opt(LOCK_GLOBAL, &[&variable.name]).await? {
+            let current = Existing::from_row(&row);
+            if current.id == restored_id && current.managed && !current.deleted {
+                refresh(txn, &current, variable, &value, &tags).await?;
+            }
+        }
+        Ok(Publication::Updated)
+    })
+    .await
+}
+
+async fn refresh(
+    txn: &Transaction<'_>,
+    existing: &Existing,
+    variable: &VariableTemplate<'_>,
+    value: &Option<String>,
+    tags: &str,
+) -> Result<bool, TransactionError> {
     let value_changed = !values_equal(&existing.default_value, variable.default_value);
     let description_changed = existing.description.as_deref() != variable.description;
     let enabled_changed = !existing.enabled_pinned && existing.enabled != variable.enabled;
@@ -114,7 +135,7 @@ pub(super) async fn publish(
             &[
                 &existing.id,
                 &value_changed,
-                &value,
+                value,
                 &variable.description,
                 &variable.enabled,
                 &tags_changed,
@@ -122,27 +143,25 @@ pub(super) async fn publish(
             ],
         )
         .await?;
-        touch_revision(&txn, DOMAIN).await?;
+        touch_revision_in_pool(txn, DOMAIN).await?;
     }
-    txn.commit().await?;
-    Ok(if updated || restored {
-        Publication::Updated
-    } else {
-        Publication::Skipped
-    })
+    Ok(updated)
 }
 
 pub(super) async fn retire_missing(
-    client: &mut Client,
+    pool: &Pool,
     on_disk: &HashSet<String>,
     orphaned: &mut usize,
-) -> Result<(), Error> {
-    let candidates = client
-        .query(
-            "SELECT id::text, name, tags::text FROM session_variable_defaults
+) -> Result<(), TransactionError> {
+    let candidates = pool
+        .transaction(None, async |txn| {
+            txn.query(
+                "SELECT id::text, name, tags::text FROM session_variable_defaults
          WHERE project_id IS NULL AND source = 'installed' AND deleted_at IS NULL ORDER BY name",
-            &[],
-        )
+                &[],
+            )
+            .await
+        })
         .await?;
     for row in candidates {
         let name: &str = row.get(1);
@@ -151,17 +170,18 @@ pub(super) async fn retire_missing(
             continue;
         }
         let id: &str = row.get(0);
-        let txn = client.transaction().await?;
-        let changed = txn.execute(
+        let changed = pool.transaction(None, async |txn| {
+            let changed = txn.execute(
             "UPDATE session_variable_defaults SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1::text::uuid AND project_id IS NULL AND source = 'installed'
                AND deleted_at IS NULL AND name = $2 AND tags IS NOT DISTINCT FROM $3::text::jsonb",
             &[&id, &name, &tags],
         ).await? > 0;
-        if changed {
-            touch_revision(&txn, DOMAIN).await?;
-        }
-        txn.commit().await?;
+            if changed {
+                touch_revision_in_pool(txn, DOMAIN).await?;
+            }
+            Ok::<_, TransactionError>(changed)
+        }).await?;
         *orphaned += usize::from(changed);
     }
     Ok(())
