@@ -4,7 +4,7 @@ mod validation;
 
 use anyhow::{Context, Result};
 use axum::http::Method;
-use gobby_core::mcp::{ToolCaller, ToolContext, ToolError};
+use gobby_core::mcp::{ToolCaller, ToolContext};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -64,9 +64,12 @@ async fn expect_reserved_mcp_toggle(fixture: &Fixture) {
             json!({"name": PROBE, "enabled": false}),
         )
         .await;
-    assert!(
-        matches!(&result, Err(ToolError::Failed { message, .. }) if message == RESERVED_WRITER),
-        "stored reserved writer must refuse without the HTTP operator marker: {result:?}"
+    // Python normalizes successes at services/tool_execution.py:760 and
+    // tools/internal.py:80-91; business refusals retain their ordinary value.
+    assert_eq!(
+        result.expect("business refusal is an ordinary tool result"),
+        json!({"success": false, "error": RESERVED_WRITER}),
+        "stored reserved writer must refuse without the HTTP operator marker"
     );
 }
 
