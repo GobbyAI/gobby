@@ -107,6 +107,8 @@ silence_http_client_loggers()
 
 logger = logging.getLogger(__name__)
 
+RETIRED_RUNNER_REFUSAL = "The Python runner has been retired. Start Gobby through gdaemon."
+
 
 async def _run_blocking_startup_phase(
     function: Callable[..., None], *args: Any, **kwargs: Any
@@ -712,6 +714,12 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
 
     if refusal := worktree_daemon_refusal():
         print(refusal, file=sys.stderr)
+        sys.exit(78)
+
+    # gdaemon owns the daemon: an unmarked start is the retired full runner, so it
+    # refuses before either owner is constructed.
+    if worker is None:
+        print(RETIRED_RUNNER_REFUSAL, file=sys.stderr)
         sys.exit(78)
 
     # Own the root stderr handler before the MCP SDK's basicConfig, a no-op once the root
