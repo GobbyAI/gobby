@@ -253,7 +253,7 @@ fn generation_values(profile: &[&str]) -> Value {
 }
 
 fn router(state: Arc<AiState>) -> Router {
-    handlers(state)
+    handlers(state.clone()).merge(gobby_ai::llm::generation_router(state))
 }
 
 fn harness(values: Option<Value>) -> (Router, Arc<RecordingHost>) {
