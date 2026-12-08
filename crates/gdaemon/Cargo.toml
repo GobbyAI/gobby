@@ -30,11 +30,15 @@ base64 = "0.22"
 bytes = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+gobby-agents = { path = "../gagents" }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["break-glass", "falkor", "hook-ledger", "postgres", "postgres-pool", "qdrant", "route-family", "search"] }
 gobby-cron = { path = "../gcron" }
 deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 # The hub step's blocking client type, the one gobby-core's `connect_readwrite` returns.
 postgres = "0.19"
+gobby-ai = { path = "../gai" }
+gobby-codeindex = { path = "../gcodeindex" }
+gobby-obs = { path = "../gobs" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-source = { path = "../gsource" }
@@ -72,6 +76,10 @@ nix = { version = "0.29", default-features = false, features = ["user"] }
 
 [target.'cfg(not(unix))'.dependencies]
 dirs = "6"
+
+# The singleton's prior-PID observation: OpenProcess and a zero-timeout wait.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1"] }

@@ -74,6 +74,7 @@ pub mod discovery;
 pub mod dispatch;
 mod error_code;
 pub mod guards;
+pub mod in_process;
 pub mod intercept;
 pub mod leases;
 mod listed_servers;

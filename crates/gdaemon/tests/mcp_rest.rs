@@ -18,15 +18,18 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
-use axum::http::{HeaderName, HeaderValue, Method, Request, Response};
-use gobby_core::admission::{Admission, AgentClaims, Caller};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use gobby_core::admission::{
+    Admission, AgentClaims, Caller, Confinement, InProcessDispatch, InProcessDispatchError,
+};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::FamilyContext;
 use gobby_core::json::Json;
 use gobby_core::json::{COMPACT, dumps};
 use gobby_core::mcp::ToolCaller;
@@ -50,7 +53,8 @@ use serde_json::{Value, json};
 
 use crate::common::rest_fixture::{
     AGENT_MACHINE, BREAK_GLASS, CONFIG_WRITE, Ctx, DISPATCH_PROJECT, Ep, Fixture, Handed, Hub,
-    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, REMOTE, TICKET, allow, door_over, ticketed,
+    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, RELAY, REMOTE, TICKET, allow, door_over,
+    ticketed,
 };
 pub(crate) use crate::common::rest_fixture::{
     AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home,
@@ -551,6 +555,115 @@ fn list_routes_break_glass_and_python_only_bodies_relay_whole() {
             (0, 0)
         );
         assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+    });
+}
+
+#[test]
+fn confined_rest_calls_refuse_before_body_or_outbound_work() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        // An accidental whole relay can connect, but there is no backend to serve it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a relay attempt listener");
+        let state = FrontDoorState {
+            target: listener.local_addr().expect("the relay attempt address"),
+            ..fixture.state.clone()
+        };
+        let relay_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::clone(&relay_attempts);
+        let relay_listener = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let not_ready = FrontDoorState {
+            context: Arc::new(FamilyContext::unconfigured()),
+            ..state.clone()
+        };
+        let mut broken = Req::new(Method::POST, CALL_PATH).build();
+        *broken.body_mut() = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+            std::io::Error::other("fixture request stream failed"),
+        )]));
+        let cases = [
+            (
+                "native call",
+                &state,
+                Req::call(NATIVE, "native_tool", json!({})).build(),
+            ),
+            (
+                "native per-tool",
+                &state,
+                Req::per_tool(NATIVE, "native_tool", json!({})).build(),
+            ),
+            (
+                "proxy call",
+                &state,
+                Req::call(REMOTE, "remote_tool", json!({})).build(),
+            ),
+            (
+                "proxy per-tool",
+                &state,
+                Req::per_tool(REMOTE, "remote_tool", json!({})).build(),
+            ),
+            (
+                "not ready",
+                &not_ready,
+                Req::call(NATIVE, "native_tool", json!({})).build(),
+            ),
+            ("broken body", &state, broken),
+            (
+                "schema",
+                &state,
+                Req::post(
+                    "/api/mcp/tools/schema",
+                    &json!({"server_name": NATIVE, "tool_name": "native_tool"}),
+                )
+                .build(),
+            ),
+        ];
+        let expected_body = Bytes::from_static(
+            br#"{"error":"Request rejected","code":"browser_authority_refused"}"#,
+        );
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        let peer = PEER.parse().expect("a fixture peer");
+        for (case, state, mut request) in cases {
+            // Start at the REST seam, past front-door cookie admission and route scope.
+            request.headers_mut().remove("authorization");
+            request
+                .extensions_mut()
+                .insert(Admission::Admitted(Caller::BrowserConfined(Confinement {
+                    user_id: "fixture-browser-user".into(),
+                    project_id: CALLER_PROJECT.into(),
+                    session_id: Some(AGENT_SESSION.into()),
+                    run_id: Some("fixture-browser-run".into()),
+                    expires_at: i64::MAX,
+                })));
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                GatewaySurface.serve_claim(state, peer, request),
+            )
+            .await
+            .expect("the gateway claim should finish")
+            .expect_err("the REST row should answer");
+            let (parts, body) = response.into_parts();
+            let bytes = body.collect().await.expect("response body").to_bytes();
+            observed.push((case, parts.status, bytes));
+            expected.push((case, StatusCode::FORBIDDEN, expected_body.clone()));
+        }
+        relay_listener.abort();
+        let _ = relay_listener.await;
+        assert_eq!(
+            (
+                observed,
+                fixture.log.events(),
+                relay_attempts.load(Ordering::SeqCst)
+            ),
+            (expected, Vec::new(), 0)
+        );
     });
 }
 
@@ -2460,5 +2573,71 @@ fn a_decision_that_grows_the_request_past_the_bound_answers_too_large_after_the_
         assert!(encoded_len(&outbound) > 16 * MIB);
         assert_eq!(reply, request_too_large(REMOTE, "remote_tool", &outbound));
         assert_eq!(fixture.log.events(), ["context", "op before"]);
+    });
+}
+
+/// On both REST POST forms a Native handler is given the receipt of the verified call it
+/// serves: its nested in-process call runs under the same caller and authorized scope, and
+/// the carrier stops authorizing once the call is answered.
+#[test]
+fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::relaying(&hub).await;
+        let caller = Some(ToolCaller::Session {
+            session_id: AGENT_SESSION.into(),
+            user_id: None,
+            project_id: CALLER_PROJECT.into(),
+        });
+        let form = [
+            Req::per_tool(NATIVE, RELAY, json!({"a": 1})).agent(),
+            Req::call(NATIVE, RELAY, json!({"a": 1})).agent(),
+        ];
+        for (index, request) in form.iter().enumerate() {
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = allow(NATIVE, RELAY, json!({"a": 1}), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            let reply = fixture.send(request).await;
+            assert_eq!(
+                reply,
+                ok(json!({"success": true, "relayed": true})),
+                "form {index}"
+            );
+            let carrier = fixture
+                .log
+                .carrier(2 * index)
+                .expect("the relay was given a carrier");
+            assert_eq!(
+                fixture
+                    .log
+                    .slot
+                    .call(NATIVE, "native_tool", serde_json::Map::new(), &carrier)
+                    .await,
+                Err(InProcessDispatchError::Unauthorized),
+                "form {index}: the carrier ends with the answer"
+            );
+        }
+        let pair = (
+            Some(AGENT_SESSION.to_owned()),
+            Some(DISPATCH_PROJECT.to_owned()),
+        );
+        let handed = |arguments: Value| (pair.0.clone(), pair.1.clone(), arguments);
+        assert_eq!(
+            fixture.log.handed(),
+            [
+                handed(json!({"a": 1})),
+                handed(json!({"a": "nested"})),
+                handed(json!({"a": 1})),
+                handed(json!({"a": "nested"})),
+            ],
+            "each nested call runs in the scope its relay was authorized for"
+        );
+        assert_eq!(fixture.log.callers(), vec![caller; 4]);
+        assert_eq!(fixture.log.principals(), vec![None; 4]);
+        assert_eq!(
+            fixture.log.nested(),
+            vec![Ok(json!({"success": true, "echo": {"a": "nested"}})); 2]
+        );
     });
 }

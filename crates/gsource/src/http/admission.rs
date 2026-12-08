@@ -42,13 +42,18 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
 /// Whether `method` and raw `path` name one of the five rows.
 fn is_row(method: &Method, path: &str) -> bool {
     match *method {
-        Method::GET => matches!(path, STATUS | BRANCHES | DIFF) || is_commits(path),
+        Method::GET => is_read_row(path),
         Method::POST => path == CHECKOUT,
         _ => false,
     }
 }
 
 /// `branches/<name>/commits` with a non-empty name, which may hold slashes.
+/// A GET row: status, branches, a branch's commits or diff.
+pub(crate) fn is_read_row(path: &str) -> bool {
+    matches!(path, STATUS | BRANCHES | DIFF) || is_commits(path)
+}
+
 fn is_commits(path: &str) -> bool {
     path.strip_prefix(BRANCH_PREFIX)
         .and_then(|rest| rest.strip_suffix(COMMITS_SUFFIX))
