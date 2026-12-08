@@ -15,6 +15,7 @@ from gobby.mcp_proxy.tools.internal import InternalToolRegistry
 from gobby.mcp_proxy.tools.worktrees._merge_fallback import (
     _non_gobby_dirty_paths,
     _non_gobby_status_lines,
+    gobby_stash_needed,
     land_by_fast_forward,
     staged_paths,
 )
@@ -448,6 +449,8 @@ def create_clone_operations_registry(ctx: CloneRegistryContext) -> InternalToolR
 
         async def _stash_gobby_sync_files() -> str | None:
             """Stash .gobby/ sync files and return this operation's stash object ID."""
+            if not await gobby_stash_needed(git_manager, git_manager.repo_path):
+                return None
             stash_marker = new_stash_marker("merge-clone")
             stash_head_before = await git_manager.run_git_command(
                 ["stash", "list", "-1", "--format=%H"],

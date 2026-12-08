@@ -1,0 +1,55 @@
+{
+  "chunk": "CIX-1",
+  "rows": [
+    {
+      "row": "HTTP GET /api/code-index/graph",
+      "status": "done",
+      "evidence": "red efec70828ef2a52146294c2e32b477124d9581e8 green 8c5bef4a243c67bb3169a40907c6dbaae0090b5c test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-codeindex --test family_graph"
+    },
+    {
+      "row": "HTTP GET /api/code-index/graph/blast-radius",
+      "status": "done",
+      "evidence": "red efec70828ef2a52146294c2e32b477124d9581e8 green 8c5bef4a243c67bb3169a40907c6dbaae0090b5c test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-codeindex --test family_graph"
+    },
+    {
+      "row": "HTTP GET /api/code-index/graph/file/{file_path:path}",
+      "status": "done",
+      "evidence": "red efec70828ef2a52146294c2e32b477124d9581e8 green 8c5bef4a243c67bb3169a40907c6dbaae0090b5c test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-codeindex --test family_graph"
+    },
+    {
+      "row": "HTTP GET /api/code-index/graph/path",
+      "status": "done",
+      "evidence": "red 73790d4fa27187467e83dd9be8a4e62a6a8d96f7 green 6dc698dd303cf059dd71c7eb105172ff4b94b800 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-codeindex --test family_path"
+    },
+    {
+      "row": "HTTP GET /api/code-index/graph/search",
+      "status": "done",
+      "evidence": "red 790f5fe8d069fa2a91fb17d227c6196a8f880eb7 green 171b8091e539db1494746e245bb2e7b50066120d test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-daemon --test suite -E 'test(code_index_search)'"
+    },
+    {
+      "row": "HTTP GET /api/code-index/graph/symbol/{symbol_id}/neighbors",
+      "status": "done",
+      "evidence": "red efec70828ef2a52146294c2e32b477124d9581e8 green 8c5bef4a243c67bb3169a40907c6dbaae0090b5c test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-codeindex --test family_graph"
+    },
+    {
+      "row": "HTTP POST /api/code-index/graph/clear",
+      "status": "done",
+      "evidence": "red c3c10e4056402895be858722e2807f670fb03010 green 678efcac0ea641290e922ac01aea1a9f1e182640 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-daemon --test suite -E 'test(code_index_grant)'"
+    },
+    {
+      "row": "HTTP POST /api/code-index/graph/rebuild",
+      "status": "done",
+      "evidence": "red c3c10e4056402895be858722e2807f670fb03010 green 678efcac0ea641290e922ac01aea1a9f1e182640 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-daemon --test suite -E 'test(code_index_grant)'"
+    },
+    {
+      "row": "HTTP POST /api/code-index/invalidate",
+      "status": "done",
+      "evidence": "red fbd24225fbeaa3c6139863e5c7ee67ca9e2b2260 green 854b46243b4121839c95ea904fbecfaf6ff41694 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-codeindex --test family_invalidate"
+    },
+    {
+      "row": "HTTP POST /api/code-index/prune",
+      "status": "done",
+      "evidence": "red 90e0562082ed888cd86868c9c3aeeda36645a723 green 79c4f15d427872a4ea26cd88a96f3d54ee90cefe test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run -p gobby-codeindex --test family_prune"
+    }
+  ]
+}

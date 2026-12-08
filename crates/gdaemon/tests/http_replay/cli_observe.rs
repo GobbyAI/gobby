@@ -4,7 +4,7 @@
 //! [`Transports::cli_daemon_url`]. The run gets a temporary home of its own holding a
 //! `bootstrap.yaml` bound to that daemon, `HOME` and `GOBBY_HOME` set to that home, and
 //! `GOBBY_DAEMON_URL` set to the daemon, so neither the variable nor the bootstrap file can lead
-//! the CLI to the operator daemon's default port. With no daemon named (the self-replay), the case
+//! the CLI to the operator daemon's ports. With no daemon named (the self-replay), the case
 //! is answered from its recording, as the HTTP stub target answers an HTTP case, and nothing runs.
 //!
 //! The bootstrap is written owner-only (0600), since it holds the run database URL with its
@@ -106,8 +106,9 @@ use super::{
     DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
 };
 
-/// The operator daemon's default port, which no replay may name.
-const DEFAULT_DAEMON_PORT: u16 = 60_887;
+/// The operator daemon's ports (HTTP, WebSocket, UI), which no replay may name: the Python
+/// recorder's `OPERATOR_PORTS`.
+const OPERATOR_DAEMON_PORTS: [u16; 3] = [60_887, 60_888, 60_889];
 
 /// The hosts a replay's daemon URL may name: loopback only. A bracketed IPv6 host is not a plain
 /// name, so `::1` never reaches this check.
@@ -135,23 +136,42 @@ pub(super) fn observe_cli(
                 url,
                 transports.cli_database_url.as_deref(),
             )?;
-            let mut side_effects = live::side_effects(case, &run.external_argv, window)?;
-            // Each `cli_files_write` entry is replaced by what the run captured under its root.
-            for (index, observed) in run.file_effects {
-                let slot = side_effects.get_mut(index).ok_or_else(|| {
-                    shape(format!(
-                        "{}: a live file capture names side effect {index}, which the case lacks",
-                        case.name
-                    ))
-                })?;
-                *slot = observed;
-            }
-            Ok(Observation {
-                db_delta: live::db_delta(case, &run.db_snapshots, window)?,
-                side_effects,
-                response: run.response,
-            })
+            live_observation(case, run, window)
         }
+    }
+}
+
+/// What one sealed child did: its response, the row changes between its table snapshots, and
+/// each declared side effect from that child's own capture.
+pub(super) fn live_observation(
+    case: &Case,
+    run: CliRun,
+    window: &Window,
+) -> Result<Observation, DriverError> {
+    Ok(Observation {
+        db_delta: live::db_delta(case, &run.db_snapshots, window)?,
+        side_effects: live::side_effects(case, &run.external_argv, &run.file_effects)?,
+        response: run.response,
+    })
+}
+
+/// Proof that a sealed run started a real child of `binary` and that `run_with_timeout` returned
+/// its result. Only [`sealed`] makes one, so no capture, recording or child output can supply it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct RunWitness {
+    binary: PathBuf,
+    sealed_home: PathBuf,
+}
+
+impl RunWitness {
+    /// The canonical entry point the run launched.
+    pub(super) fn binary(&self) -> &Path {
+        &self.binary
+    }
+
+    /// The run's sealed home, removed with its sandbox before the run returned.
+    pub(super) fn sealed_home(&self) -> &Path {
+        &self.sealed_home
     }
 }
 
@@ -185,9 +205,10 @@ fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
     let port: u16 = port
         .parse()
         .map_err(|_| shape(format!("the CLI daemon URL {url:?} has no numeric port")))?;
-    if port == DEFAULT_DAEMON_PORT {
+    if OPERATOR_DAEMON_PORTS.contains(&port) {
         return Err(shape(format!(
-            "the CLI daemon URL {url:?} names the operator daemon's default port"
+            "the CLI daemon URL {url:?} names an operator daemon port (its default port \
+             60887, or 60888 or 60889)"
         )));
     }
     Ok((host, port))
@@ -251,7 +272,7 @@ pub(super) fn run_sealed_through(
     database_url: Option<&str>,
     edge: &CliEdge,
 ) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, database_url, Some(edge), None)
+    sealed(case, binary, url, database_url, Some(edge), None, None)
 }
 
 /// Run the case's argv in a sealed home bound to the daemon at `url` and the replay target's run
@@ -268,7 +289,27 @@ pub(super) fn run_sealed_with_database(
     url: &str,
     database_url: Option<&str>,
 ) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, database_url, None, None)
+    sealed(case, binary, url, database_url, None, None, None)
+}
+
+/// Run `case` as [`run_sealed_with_database`] does, with the target daemon's operator key staged
+/// as the sealed bootstrap's `api_key`, as the Python recorder stages its run's credential.
+pub(super) fn run_sealed_native(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    database_url: &str,
+    api_key: &str,
+) -> Result<CliRun, DriverError> {
+    sealed(
+        case,
+        binary,
+        url,
+        Some(database_url),
+        None,
+        None,
+        Some(api_key),
+    )
 }
 
 /// Run the case as [`run_sealed_with_database`] does, with the replay target daemon's envelope key
@@ -282,7 +323,15 @@ pub(super) fn run_sealed_with_envelope(
     database_url: Option<&str>,
     envelope_key: &Path,
 ) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, database_url, None, Some(envelope_key))
+    sealed(
+        case,
+        binary,
+        url,
+        database_url,
+        None,
+        Some(envelope_key),
+        None,
+    )
 }
 
 /// The `bind_host` every sealed bootstrap names, the value the shared sealed bootstrap file pins,
@@ -294,13 +343,22 @@ const ENVELOPE_KEY_NAME: &str = ".secret_kek";
 
 /// The `bootstrap.yaml` text of a sealed home: each key the shared sealed bootstrap file pins,
 /// its values written as YAML double-quoted scalars so no path or URL can change their shape.
-fn sealed_bootstrap(port: u16, files_home: &Path, database_url: &str) -> String {
+fn sealed_bootstrap(
+    port: u16,
+    files_home: &Path,
+    database_url: &str,
+    api_key: Option<&str>,
+) -> String {
     let quoted = |text: &str| Value::String(text.to_owned()).to_string();
-    format!(
+    let mut bootstrap = format!(
         "bind_host: {SEALED_BIND_HOST}\ndaemon_port: {port}\nfiles_home: {}\ndatabase_url: {}\n",
         quoted(&files_home.to_string_lossy()),
         quoted(database_url),
-    )
+    );
+    if let Some(api_key) = api_key {
+        bootstrap.push_str(&format!("api_key: {}\n", quoted(api_key)));
+    }
+    bootstrap
 }
 
 /// The sealed run, through `edge` when given, else through a closed edge of its own, with the
@@ -312,6 +370,7 @@ fn sealed(
     database_url: Option<&str>,
     edge: Option<&CliEdge>,
     envelope_key: Option<&Path>,
+    api_key: Option<&str>,
 ) -> Result<CliRun, DriverError> {
     let invocation = case
         .invocation
@@ -356,10 +415,11 @@ fn sealed(
     })?;
     check_run_database(database_url)
         .map_err(|detail| shape(format!("{}: the run database {detail}", case.name)))?;
-    // The bootstrap holds the run database URL with its credentials, so it is owner-only.
+    // The bootstrap holds the run database URL with its credentials, and a native run's staged
+    // operator key, so it is owner-only.
     write_private(
         &home.join("bootstrap.yaml"),
-        sealed_bootstrap(port, &files_home, database_url).as_bytes(),
+        sealed_bootstrap(port, &files_home, database_url, api_key).as_bytes(),
     )
     .map_err(DriverError::Io)?;
     install_gdaemon(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
@@ -472,5 +532,10 @@ fn sealed(
             .map(files::Capture::drain)
             .collect::<Result<_, _>>()?,
         db_snapshots: tables_before.into_iter().zip(tables_after).collect(),
+        // `run_with_timeout` returned this binary's child result; the home goes with `sandbox`.
+        witness: Some(RunWitness {
+            binary,
+            sealed_home: home,
+        }),
     })
 }

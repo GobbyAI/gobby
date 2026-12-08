@@ -7,7 +7,7 @@
   "credential": "grant",
   "daemon": "own",
   "tags": [
-    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+    "head:d2add4efc8920c64642006360cba3720bf27ed07"
   ],
   "ledger_key": "HTTP GET /api/llm/status",
   "request": {
@@ -106,92 +106,6 @@
               "metadata": {
                 "device": "auto",
                 "compute_type": "int8"
-              }
-            }
-          ]
-        },
-        "vision_extract": {
-          "capability": "vision_extract",
-          "available": false,
-          "state": "unavailable",
-          "reason": "Claude Code CLI is not installed.; No daemon vision_extract adapter has proven image payload support for Codex.; No daemon vision_extract adapter has proven image payload support for Droid.; No daemon vision_extract adapter has proven image payload support for Grok.; Antigravity accepts no image input; vision requires the model to open a file path itself",
-          "bindings": [
-            {
-              "capability": "vision_extract",
-              "provider": "claude",
-              "adapter_style": "llm_provider",
-              "available": false,
-              "reason": "Claude Code CLI is not installed.",
-              "models": [
-                "haiku",
-                "opus",
-                "sonnet"
-              ],
-              "strict_models": false,
-              "metadata": {
-                "display_name": "Claude Code",
-                "deprecated": false,
-                "deprecation_message": null
-              }
-            },
-            {
-              "capability": "vision_extract",
-              "provider": "codex",
-              "adapter_style": "daemon",
-              "available": false,
-              "reason": "No daemon vision_extract adapter has proven image payload support for Codex.",
-              "models": [
-                "gpt-5.6-luna",
-                "gpt-5.6-sol",
-                "gpt-6-luna"
-              ],
-              "strict_models": false,
-              "metadata": {
-                "display_name": "Codex",
-                "deprecated": false,
-                "deprecation_message": null
-              }
-            },
-            {
-              "capability": "vision_extract",
-              "provider": "droid",
-              "adapter_style": "cli",
-              "available": false,
-              "reason": "No daemon vision_extract adapter has proven image payload support for Droid.",
-              "models": [],
-              "strict_models": false,
-              "metadata": {
-                "display_name": "Droid",
-                "deprecated": false,
-                "deprecation_message": null
-              }
-            },
-            {
-              "capability": "vision_extract",
-              "provider": "grok",
-              "adapter_style": "acp",
-              "available": false,
-              "reason": "No daemon vision_extract adapter has proven image payload support for Grok.",
-              "models": [],
-              "strict_models": false,
-              "metadata": {
-                "display_name": "Grok",
-                "deprecated": false,
-                "deprecation_message": null
-              }
-            },
-            {
-              "capability": "vision_extract",
-              "provider": "agy",
-              "adapter_style": "unavailable",
-              "available": false,
-              "reason": "Antigravity accepts no image input; vision requires the model to open a file path itself",
-              "models": [],
-              "strict_models": false,
-              "metadata": {
-                "agy_installed_version": null,
-                "agy_required_version": "1.1.18",
-                "agy_supported": false
               }
             }
           ]

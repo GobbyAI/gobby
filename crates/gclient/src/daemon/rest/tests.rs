@@ -368,3 +368,39 @@ async fn an_idle_session_fetched_from_the_daemon_renders_its_ref_on_the_sidebar(
         sidebar.join("\n")
     );
 }
+
+/// reqwest keeps custom headers on a redirect, and a daemon client follows none.
+/// The redirect answer surfaces as the existing protocol failure, and the
+/// target is never asked.
+#[tokio::test]
+async fn daemon_requests_do_not_follow_redirects() {
+    let target = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target_address = target.local_addr().expect("address");
+    let (asked, mut target_requests) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = target.accept().await.expect("accept");
+        asked.send(()).expect("record the request");
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .expect("write response");
+        stream.shutdown().await.expect("end response");
+    });
+
+    let result = read_json_response::<Value>(format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_address}/probe\r\nContent-Length: 0\r\n\r\n"
+    ))
+    .await;
+
+    let detail = match result {
+        Err(DaemonError::Protocol { detail }) => Some(detail),
+        _ => None,
+    };
+    assert_eq!(
+        (detail.as_deref(), target_requests.try_recv().is_ok()),
+        (Some("daemon returned HTTP 307 Temporary Redirect"), false),
+        "(protocol failure detail, whether the redirect target was asked)"
+    );
+}

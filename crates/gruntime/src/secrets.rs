@@ -19,6 +19,8 @@ use tokio::sync::OnceCell;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use crate::secret_write::{self, SecretWriteError};
+
 const KEY_MATERIAL_ID: &str = "default";
 const KEY_MATERIAL_QUERY: &str = "SELECT wrapped_dek, kek_posture, kek_salt, kek_kdf_n, \
      kek_kdf_r, kek_kdf_p FROM secret_key_material WHERE id = $1";
@@ -160,6 +162,28 @@ impl SecretStore {
             return Ok(None);
         };
         self.stored_envelope().await?.decrypt(&encrypted).map(Some)
+    }
+
+    /// Stores `value` as the secret `name` of `project_id`, or as the global one for `None`.
+    /// Only the global scope is written yet: a project's secret is refused.
+    pub async fn set_in(
+        &self,
+        name: &str,
+        value: &str,
+        category: &str,
+        description: Option<&str>,
+        project_id: Option<Uuid>,
+    ) -> Result<(), SecretWriteError> {
+        if project_id.is_some() {
+            return Err(SecretWriteError::Invalid(
+                "Project-scoped secrets cannot be written yet".to_string(),
+            ));
+        }
+        self.pool
+            .transaction(None, async |tx| {
+                secret_write::set(tx, self, name, value, category, description).await
+            })
+            .await
     }
 
     /// The plaintext of a stored `encrypted_value`.

@@ -532,7 +532,7 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
          fixture stderr:\n{}",
         first.stderr()
     );
-    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert!(seen.accepted, "the port accepts connections: {seen:?}");
     assert_eq!(keys.len(), 1, "the machine's key exists before admission");
     assert!(session, "the system session exists before admission");
     assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
@@ -541,7 +541,10 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
     let mut second = boot(&root, "second");
     let again = wait_accept(&mut second, root.ports.http);
 
-    assert!(again.accepted, "the second boot is admitted: {again:?}");
+    assert!(
+        again.accepted,
+        "the port accepts connections on the second boot: {again:?}"
+    );
     assert_eq!(machine_row(&run)?, machine, "first_seen and ref are kept");
     assert_eq!(api_key_ids(&run)?, keys, "the key is kept");
     assert!(system_session_exists(&run)?, "the system session is kept");
@@ -606,7 +609,7 @@ fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
         "the pending hub is applied to head ({seen:?})\nfixture stderr:\n{}",
         boot.stderr()
     );
-    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert!(seen.accepted, "the port accepts connections: {seen:?}");
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
@@ -756,7 +759,7 @@ fn postgres_up_during_retry_delays_still_starts() -> Result<()> {
         "the hub that came up during the delays is applied ({seen:?})\nfixture stderr:\n{}",
         boot.stderr()
     );
-    assert!(seen.accepted, "the boot is admitted: {seen:?}");
+    assert!(seen.accepted, "the port accepts connections: {seen:?}");
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 

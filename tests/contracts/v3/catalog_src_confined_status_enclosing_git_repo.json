@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_confined_status_enclosing_git_repo",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:4732d5209eee8bce13e076c3b15b3f724d0f64fc"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "219286cd-ca07-58ac-9a52-350c1ded8c6e"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "current_branch": "main",
+      "branch_count": 1,
+      "worktree_count": 0,
+      "clone_count": 0,
+      "repo_path": "@mask@",
+      "ahead": null,
+      "behind": null
+    }
+  },
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

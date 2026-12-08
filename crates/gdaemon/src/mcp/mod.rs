@@ -69,6 +69,7 @@ pub mod cancel;
 pub mod compare;
 pub mod compat_client;
 pub mod completion;
+pub mod confined_lists;
 pub mod discovery;
 pub mod dispatch;
 mod error_code;

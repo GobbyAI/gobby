@@ -330,6 +330,188 @@ fn a_live_session_admits_its_user_and_keeps_its_row() {
     assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
 }
 
+/// The five code-index reads the web UI calls, and global prune, are served to a live class
+/// A cookie. A refused credential is answered by the front door and never forwarded. Once
+/// the native registry owns class B, its session reads its own project only and cannot
+/// prune. The symbol path read keeps its own admission and forwards every cookie.
+#[cfg(unix)]
+#[test]
+fn code_index_reads_require_verified_cookie_and_confine_class_b() {
+    use crate::admission_local::BREAK_GLASS;
+    use crate::front_door::code_index::{Answers, CallerRow, Callers, FORWARDED, NATIVE};
+    use axum::http::Method;
+    use gobby_daemon::front_door::FrontDoorState;
+    use gobby_daemon::front_door::admission::browser::{
+        BrowserTestingOwner, BrowserTestingRegistry,
+    };
+
+    const GRAPH: &str = "503 Code graph not available";
+    let reads = [
+        ("/api/code-index/graph?project_id=proj-a", GRAPH),
+        (
+            "/api/code-index/graph/file/src/lib.rs?project_id=proj-a",
+            GRAPH,
+        ),
+        (
+            "/api/code-index/graph/symbol/symbol-1/neighbors?project_id=proj-a",
+            GRAPH,
+        ),
+        (
+            "/api/code-index/graph/blast-radius?project_id=proj-a&symbol_id=symbol-1",
+            GRAPH,
+        ),
+        (
+            "/api/code-index/graph/search?project_id=proj-a&q=symbol",
+            "503 Code indexer not available",
+        ),
+    ];
+    let prune = "/api/code-index/prune";
+    let symbol_path = "/api/code-index/graph/path?project_id=proj-a&from=a&to=b";
+
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    insert_session(&mut client, LIVE_TOKEN, "1 hour");
+    // Verifying an expired session deletes its row, so every route presents its own.
+    let expired_token = |path: &str| sha256_hex(path);
+    for path in reads.iter().map(|(path, _)| *path).chain([prune]) {
+        insert_session(&mut client, &expired_token(path), "-1 hour");
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-admission-cookie-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
+        let registry = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(|| {
+            class_b::NOW
+        })));
+        let class_b_cookie = format!(
+            "gobby_session={}",
+            registry.mint(class_b::USER, &class_b::claims())
+        );
+        let (target, dials) =
+            super::common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+        let callers = Callers::new();
+        let verified = |state: FrontDoorState| state.with_session_cookies(Arc::clone(&verifier));
+        let native = callers.door(target, NATIVE, verified);
+        let proxied = callers.door(target, &[], verified);
+        let confining = callers.door(target, NATIVE, |state| {
+            verified(state).with_browser_testing(
+                BrowserTestingOwner::Native,
+                Arc::clone(&registry),
+                Arc::new(class_b::Liveness::new(true)),
+            )
+        });
+
+        let live = format!("gobby_session={LIVE_TOKEN}");
+        let mut answers = Answers::default();
+        let routes = reads
+            .iter()
+            .map(|(path, served)| (Method::GET, *path, *served))
+            .chain([(Method::POST, prune, "503 Code index pruner not available")]);
+        for (method, path, served) in routes {
+            let route = (&method, path);
+            let expired = format!("gobby_session={}", expired_token(path));
+            let rows: [CallerRow<'_>; 10] = [
+                ("API key", &[("authorization", API_KEY_BEARER)], served),
+                (
+                    "break-glass",
+                    &[("x-gobby-break-glass", BREAK_GLASS)],
+                    served,
+                ),
+                ("live cookie", &[("cookie", &live)], served),
+                (
+                    "expired cookie",
+                    &[("cookie", &expired)],
+                    "401 session_invalid",
+                ),
+                (
+                    "unknown cookie",
+                    &[("cookie", "gobby_session=unknown")],
+                    "401 session_invalid",
+                ),
+                ("no credential", &[], "401 missing_auth"),
+                (
+                    "bearer scheme alone",
+                    &[("authorization", "Bearer")],
+                    "401 missing_auth",
+                ),
+                (
+                    "bearer scheme alone beside a live cookie",
+                    &[("authorization", "Bearer"), ("cookie", &live)],
+                    "401 missing_auth",
+                ),
+                (
+                    "agent beside a live cookie",
+                    &[("authorization", &callers.agent), ("cookie", &live)],
+                    "401 route_not_permitted",
+                ),
+                (
+                    "class B under the Python owner",
+                    &[("cookie", &class_b_cookie)],
+                    FORWARDED,
+                ),
+            ];
+            for (caller, headers, answer) in rows {
+                answers.ask(&native, caller, route, headers, answer).await;
+            }
+            let cookie = [("cookie", live.as_str())];
+            answers
+                .ask(&proxied, "live cookie, proxied", route, &cookie, FORWARDED)
+                .await;
+            let own = if method == Method::GET {
+                served
+            } else {
+                "403 browser_authority_refused"
+            };
+            let cookie = [("cookie", class_b_cookie.as_str())];
+            answers
+                .ask(&confining, "class B", route, &cookie, own)
+                .await;
+        }
+
+        let cookie = [("cookie", class_b_cookie.as_str())];
+        for path in reads.iter().map(|(path, _)| *path).chain([symbol_path]) {
+            let other = path.replace("proj-a", "proj-b");
+            answers
+                .ask(
+                    &confining,
+                    "class B, other project",
+                    (&Method::GET, &other),
+                    &cookie,
+                    "403 Browser project mismatch",
+                )
+                .await;
+        }
+
+        let symbol_path = (&Method::GET, symbol_path);
+        answers
+            .ask(&confining, "class B", symbol_path, &cookie, FORWARDED)
+            .await;
+        for (caller, cookie) in [
+            ("live cookie", live.as_str()),
+            ("unknown cookie", "gobby_session=unknown"),
+        ] {
+            let cookie = [("cookie", cookie)];
+            answers
+                .ask(&native, caller, symbol_path, &cookie, FORWARDED)
+                .await;
+        }
+        answers.check(&dials);
+    });
+}
+
 #[test]
 fn an_expired_session_is_refused_and_only_its_row_is_deleted() {
     let Some((run, mut client)) = run_database() else {

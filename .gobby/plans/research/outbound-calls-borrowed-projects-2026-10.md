@@ -39,7 +39,7 @@ Evidence IDs refer to the source excerpts below. Each row includes destination, 
 | R4 — same script’s rendered challenger references; scripts/generate-image.mjs | impeccable.style/worlds/cards; api.openai.com/v1/images/generations | Card URLs are produced for a downstream image/browser action; they are not another fetch call inside the seed script. Image generation is an explicitly invoked script/API function. Neither proves background reporting by the daemon. | Do not open external cards or invoke hosted image generation; provide local assets/a local workflow. The card base can be replaced with IMPECCABLE_CARD_BASE. |
 | R5 — Qdrant service (E5, E6; upstream sources below) | telemetry.qdrant.io, usage-report POST | Gobby’s Compose service uses qdrant/qdrant:latest and supplies log-level configuration, with no telemetry opt-out. Qdrant documents default reporting for its open-source container. Its reporter sends a report and then sleeps one hour. | Configure the **container** with QDRANT__TELEMETRY_DISABLED=true, telemetry_disabled: true, or --disable-telemetry, and apply that configuration through the service lifecycle. Setting an unrelated daemon process variable alone does not inject it into this Compose service. |
 | R6 — web/src/hooks/voice/useVoiceCapture.ts (E4) | cdn.jsdelivr.net/npm/onnxruntime-web@1.24.1/dist/ | Starting MicVAD passes this default ONNX WASM base to the dependency. It is an asset download path when voice/VAD is used, not audio-upload telemetry. The master backend voice setting defaults false (E7). | Leave voice/VAD unused, or build with VITE_VAD_ONNX_WASM_BASE_PATH pointing to locally served compatible assets. The existing local copy-vad-assets script does not itself change this WASM base. |
-| R7 — voice/stt.py and voice/tts_chatterbox.py (E7, E8) | huggingface.co; artifact delivery may redirect to Hugging Face’s CDN/Xet infrastructure | When enabled voice providers load models, WhisperModel receives a model name without local_files_only, and ChatterboxTurboTTS.from_pretrained calls snapshot_download. Downloads/metadata checks can occur despite inference being local. Master voice defaults false. | Keep voice disabled; or prepare the exact model cache and start with HF_HUB_OFFLINE=1. An incomplete cache then fails instead of downloading. HF_HUB_DISABLE_TELEMETRY=1 controls library telemetry separately and does not prohibit ordinary model downloads. |
+| R7 — voice/stt.py and the former embedded TTS provider (E7, E8) | huggingface.co; artifact delivery may redirect to Hugging Face’s CDN/Xet infrastructure | When enabled voice providers loaded models, WhisperModel received a model name without local_files_only, and the former TTS provider called snapshot_download. Downloads and metadata checks could occur with local inference. Master voice defaults false. | Keep voice disabled, or prepare the exact model cache and start with HF_HUB_OFFLINE=1. An incomplete cache then fails instead of downloading. HF_HUB_DISABLE_TELEMETRY=1 controls library telemetry separately from ordinary model downloads. |
 | R8 — optional RTK integration (E9) | Telemetry host is supplied by the third-party binary’s compile-time RTK_TELEMETRY_URL; no fixed host is recoverable from the Gobby source pin | Gobby pins RTK 0.45.0. That version’s source requires explicit stored telemetry consent, enabled configuration, a compiled URL and no environment opt-out before its 23-hour ping. No consent-granting rtk init invocation was found in the examined installer. | RTK_TELEMETRY_DISABLED=1; upstream also provides rtk telemetry disable. The actual installed binary’s URL and consent state were not inspected, so no particular runtime host or request is asserted. |
 
 Impeccable’s comments describe the selection ping more narrowly than its implementation: the body contains four fields, including the seed key. The implementation in E2 is the basis of this report. The skill is genuinely bundled borrowed code: its router attributes the upstream release and instructs materializing scripts from the registry (E3). Inclusion alone does not establish that every script is automatically run.
@@ -48,7 +48,7 @@ The runtime verdict uses these primary external sources:
 
 - [Qdrant usage statistics](https://qdrant.tech/documentation/guides/usage-statistics/) documents the default and supported opt-outs. [Qdrant reporter source](https://raw.githubusercontent.com/qdrant/qdrant/master/src/common/telemetry_reporting.rs) identifies the production host, POST and interval. Because Gobby uses latest, this upstream source is a current reference rather than an exact digest match for an installed image.
 - [RTK 0.45.0 telemetry implementation](https://raw.githubusercontent.com/rtk-ai/rtk/v0.45.0/src/core/telemetry.rs) and [its versioned telemetry documentation](https://raw.githubusercontent.com/rtk-ai/rtk/v0.45.0/docs/TELEMETRY.md) support R8’s consent gate and controls.
-- Installed sources were read without running their networking: .venv/lib/python3.14/site-packages/faster_whisper/utils.py:48-116 (1.2.1), chatterbox/tts_turbo.py:186-204 (0.1.7), and huggingface_hub/constants.py:65-71,167-201 plus utils/_telemetry.py:60-70,109-119 (1.9.2). Hub telemetry is available at {ENDPOINT}/api/telemetry/{path}, with default ENDPOINT huggingface.co, but no call-chain proof was found that the examined Gobby model-loading path emits a separate telemetry event. That capability is **not** counted as an observed or confirmed Gobby telemetry submission.
+- Installed sources were read without running their networking, including faster_whisper/utils.py:48-116 (1.2.1), the former TTS provider's upstream model loader (0.1.7), and huggingface_hub/constants.py:65-71,167-201 plus utils/_telemetry.py:60-70,109-119 (1.9.2). Hub telemetry is available at {ENDPOINT}/api/telemetry/{path}, with default ENDPOINT huggingface.co, but no call-chain proof was found that the examined Gobby model-loading path emits a separate telemetry event. That capability is **not** counted as an observed or confirmed Gobby telemetry submission.
 
 #### Other functional runtime endpoints
 
@@ -185,15 +185,13 @@ These hashes identify gcode evidence excerpts. A displayed subset retains the ha
 4| Handles Docker-based Qdrant setup for vector search. Qdrant is installed by default
 5| during `gobby install` when Docker is available.
 ```
-- **E7** `src/gobby/config/voice.py:62-155`, excerpt_hash `5850ac02502ceb563163795eae55b925bdb091356539d3d8c1333aac3b3da609`:
+- **E7** `src/gobby/config/voice.py:62-155` (selected lines, original excerpt hash `5850ac02502ceb563163795eae55b925bdb091356539d3d8c1333aac3b3da609`):
 
 ```text
 69|     enabled: bool = Field(
 70|         default=False,
 75|     tts_enabled: bool = Field(
 76|         default=True,
-79|     tts_provider: str = Field(
-80|         default="chatterbox",
 138|     stt_enabled: bool = Field(
 139|         default=True,
 147|     whisper_model_size: str = Field(
@@ -205,11 +203,7 @@ These hashes identify gcode evidence excerpts. A displayed subset retains the ha
 39|     model: _WhisperModelProto = WhisperModel(
 ```
 
-`src/gobby/voice/tts_chatterbox.py:411-411`, excerpt_hash `b9b11026cb2fcbfab462cbca3881d2b54c3904480600f4ed8820793520a79476`:
-
-```text
-411|                     model = ChatterboxTurboTTS.from_pretrained(device=device)
-```
+The former embedded TTS loader called `from_pretrained(device=device)` at line 411 (original excerpt hash `b9b11026cb2fcbfab462cbca3881d2b54c3904480600f4ed8820793520a79476`).
 - **E9** `src/gobby/integrations/rtk.py:18-18`, excerpt_hash `4df0006b94b22b46a07ebe52dbbe76cf468c923c28c626a5ea604bf7ec5b7d57`:
 
 ```text
