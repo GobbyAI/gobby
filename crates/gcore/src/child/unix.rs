@@ -10,10 +10,15 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+#[cfg(not(target_os = "macos"))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -388,6 +393,35 @@ fn mirror(status: Option<std::process::ExitStatus>) -> i32 {
 /// The provider command: the request's literal argv, exactly its environment, its directory,
 /// a fresh process group, SIGXFSZ restored to its default and the watchdog's own streams, or
 /// the null device for a `Null` stream.
+#[cfg(target_os = "macos")]
+fn provider_command(request: &LaunchRequest<u8>) -> Option<spawn::Launch<'_>> {
+    use super::owned::StdioSpec;
+    let (program, args) = request.argv.split_first()?;
+    let stream = |mode: StdioMode| match mode {
+        StdioMode::Null => StdioSpec::Null,
+        StdioMode::Pipe | StdioMode::Inherit | StdioMode::File => StdioSpec::Inherit,
+    };
+    let [stdin, stdout, stderr] = request.stdio;
+    Some(spawn::Launch {
+        program: OsStr::from_bytes(program),
+        args: args.iter().map(|arg| OsStr::from_bytes(arg)).collect(),
+        env: request
+            .env
+            .iter()
+            .map(|(key, value)| (OsStr::from_bytes(key), OsStr::from_bytes(value)))
+            .collect(),
+        cwd: Some(Path::new(OsStr::from_bytes(&request.cwd))),
+        stdio: [stream(stdin), stream(stdout), stream(stderr)],
+        group: spawn::Group::New,
+        keep: None,
+        file_size_default: true,
+    })
+}
+
+/// The provider command: the request's literal argv, exactly its environment, its directory,
+/// a fresh process group, SIGXFSZ restored to its default and the watchdog's own streams, or
+/// the null device for a `Null` stream.
+#[cfg(not(target_os = "macos"))]
 fn provider_command(request: &LaunchRequest<u8>) -> Option<std::process::Command> {
     let (program, args) = request.argv.split_first()?;
     let mut command = std::process::Command::new(OsStr::from_bytes(program));
@@ -442,6 +476,12 @@ mod oneshot;
 pub(super) use oneshot::OneShot;
 mod owned;
 pub(super) use owned::Watched;
+#[cfg(target_os = "macos")]
+mod spawn;
+#[cfg(target_os = "macos")]
+pub(super) use spawn::Child;
+#[cfg(not(target_os = "macos"))]
+pub(super) use std::process::Child;
 
 mod descendants {
     #[cfg(test)]

@@ -10,11 +10,15 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+#[cfg(not(target_os = "macos"))]
+use std::process::Child;
 use std::process::ExitStatus;
 
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::watch;
 
+#[cfg(target_os = "macos")]
+use super::platform::Child;
 use super::platform::Watched;
 use super::run::{ChildError, ChildSpec, SpawnFailure, StopLadder};
 use super::survive::Survivable;
@@ -205,6 +209,7 @@ pub(super) type Pipes = (
 );
 
 /// The watchdog's own stream for one mode; the provider inherits it.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn stdio(spec: StdioSpec) -> std::process::Stdio {
     match spec {
         StdioSpec::Piped => std::process::Stdio::piped(),
@@ -237,9 +242,9 @@ impl ReapDuty {
     /// Hands `child`, a watchdog that has not been sent its launch, to a reap thread. When no
     /// thread can start, the watchdog is killed and reaped here, so it never outlives the failed
     /// launch, and the launch fails.
-    pub(super) fn start(mut child: std::process::Child) -> Result<Self, ChildError> {
+    pub(super) fn start(mut child: Child) -> Result<Self, ChildError> {
         let (sender, receiver) = watch::channel(Reaped::Running);
-        let (hand, handed) = std::sync::mpsc::channel::<std::process::Child>();
+        let (hand, handed) = std::sync::mpsc::channel::<Child>();
         let duty = move || {
             let Ok(mut child) = handed.recv() else {
                 return;

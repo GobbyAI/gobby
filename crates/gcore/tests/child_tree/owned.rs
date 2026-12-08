@@ -738,3 +738,32 @@ async fn survive_explicit_stop_before_transfer_reaps() {
         "a graceful stop before transfer did not end the provider with TERM"
     );
 }
+
+/// A file the system cannot execute fails its launch with ENOEXEC and is never rerun under
+/// `/bin/sh`, as in Python (green 14 ruling): the shell line it holds would leave a marker.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_unexecutable_file_fails_with_enoexec_and_runs_no_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let reports = Reports::new();
+    let script = reports.path().join("no-interpreter-line");
+    let marker = reports.path().join("ran");
+    std::fs::write(&script, format!(": > '{}'\n", marker.display())).expect("write the file");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make the file executable");
+    let launched =
+        OwnedChild::spawn_reporting(ChildSpec::new(&script, reports.path()), reap_tree()).await;
+    let failure = launched.expect_err("an unexecutable file launched");
+    assert_eq!(
+        failure.os,
+        Some(libc::ENOEXEC),
+        "the launch failure did not carry ENOEXEC"
+    );
+    assert!(
+        matches!(failure.error, ChildError::LaunchFailed),
+        "an unexecutable file must be LaunchFailed, got {:?}",
+        failure.error
+    );
+    assert!(!marker.exists(), "the file was rerun under a shell");
+}

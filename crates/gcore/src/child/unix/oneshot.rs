@@ -1,17 +1,28 @@
 //! The in-process one-shot child: its own process group, observed descendants and a leader
 //! that stays waitable until the final group signal.
 
+#[cfg(target_os = "macos")]
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
+#[cfg(not(target_os = "macos"))]
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use super::descendants::{self, Tracked};
-use super::{CLEANUP_POLL, group_alive, signal_tree};
+#[cfg(target_os = "macos")]
+use super::spawn::{Group, Launch};
+use super::{CLEANUP_POLL, Child, group_alive, signal_tree};
 use crate::child::cleanup::{Output, Streams};
-use crate::child::owned::{Pipes, stdio};
+use crate::child::owned::Pipes;
+#[cfg(target_os = "macos")]
+use crate::child::owned::StdioSpec;
+#[cfg(not(target_os = "macos"))]
+use crate::child::owned::stdio;
 use crate::child::run::{ChildError, ChildSpec, RunSpec, StopLadder};
 
 #[cfg(test)]
@@ -93,36 +104,73 @@ impl OneShot {
         } else {
             None
         };
-        let mut command = Command::new(&child.program);
-        command
-            .args(&child.args)
-            .current_dir(&child.cwd)
-            .env_clear()
-            .envs(child.environment())
-            .process_group(0)
-            .stdin(if spec.stdin.is_some() {
-                Stdio::piped()
+        #[cfg(not(target_os = "macos"))]
+        let launched = {
+            let mut command = Command::new(&child.program);
+            command
+                .args(&child.args)
+                .current_dir(&child.cwd)
+                .env_clear()
+                .envs(child.environment())
+                .process_group(0)
+                .stdin(if spec.stdin.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                });
+            match &spools {
+                Some((stdout, stderr)) => {
+                    let handle = |file: &File| file.try_clone().map_err(|_| ChildError::IoFailed);
+                    command.stdout(handle(stdout)?).stderr(handle(stderr)?);
+                }
+                None => {
+                    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                }
+            }
+            // SAFETY: the hook runs between fork and exec and only calls signal(2), which is
+            // async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            command.spawn()
+        };
+        #[cfg(target_os = "macos")]
+        let launched = {
+            let env = child.environment();
+            let stdin = if spec.stdin.is_some() {
+                StdioSpec::Piped
             } else {
-                Stdio::null()
-            });
-        match &spools {
-            Some((stdout, stderr)) => {
-                let handle = |file: &File| file.try_clone().map_err(|_| ChildError::IoFailed);
-                command.stdout(handle(stdout)?).stderr(handle(stderr)?);
+                StdioSpec::Null
+            };
+            let (stdout, stderr) = match &spools {
+                Some((stdout, stderr)) => {
+                    let handle = |file: &File| file.try_clone().map_err(|_| ChildError::IoFailed);
+                    (
+                        StdioSpec::File(handle(stdout)?),
+                        StdioSpec::File(handle(stderr)?),
+                    )
+                }
+                None => (StdioSpec::Piped, StdioSpec::Piped),
+            };
+            Launch {
+                program: &child.program,
+                args: child.args.iter().map(OsString::as_os_str).collect(),
+                env: env
+                    .iter()
+                    .map(|(key, value)| (key.as_os_str(), value.as_os_str()))
+                    .collect(),
+                cwd: Some(&child.cwd),
+                stdio: [stdin, stdout, stderr],
+                group: Group::New,
+                keep: None,
+                file_size_default: true,
             }
-            None => {
-                command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            }
-        }
-        // SAFETY: the hook runs between fork and exec and only calls signal(2), which is
-        // async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
-                Ok(())
-            });
-        }
-        let mut launched = command.spawn().map_err(|error| match error.kind() {
+            .spawn()
+        };
+        let mut launched = launched.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => ChildError::ExecutableNotFound,
             io::ErrorKind::InvalidInput => ChildError::InvalidSpec,
             _ => ChildError::LaunchFailed,
@@ -278,27 +326,46 @@ impl OneShot {
         }
         let env = spec.environment();
         let [stdin, stdout, stderr] = spec.stdio;
-        let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(stdio(stdin))
-            .stdout(stdio(stdout))
-            .stderr(stdio(stderr));
-        // SAFETY: the hook runs between fork and exec and only calls setsid(2) and signal(2),
-        // which are async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
-                Ok(())
-            });
+        #[cfg(not(target_os = "macos"))]
+        let launched = {
+            let mut command = Command::new(&spec.program);
+            command
+                .args(&spec.args)
+                .current_dir(&spec.cwd)
+                .env_clear()
+                .envs(env)
+                .stdin(stdio(stdin))
+                .stdout(stdio(stdout))
+                .stderr(stdio(stderr));
+            // SAFETY: the hook runs between fork and exec and only calls setsid(2) and
+            // signal(2), which are async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            command.spawn()
+        };
+        #[cfg(target_os = "macos")]
+        let launched = Launch {
+            program: &spec.program,
+            args: spec.args.iter().map(OsString::as_os_str).collect(),
+            env: env
+                .iter()
+                .map(|(key, value)| (key.as_os_str(), value.as_os_str()))
+                .collect(),
+            cwd: Some(&spec.cwd),
+            stdio: [stdin, stdout, stderr],
+            group: Group::Session,
+            keep: None,
+            file_size_default: true,
         }
-        let mut launched = command.spawn().map_err(|error| match error.kind() {
+        .spawn();
+        let mut launched = launched.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => ChildError::ExecutableNotFound,
             io::ErrorKind::InvalidInput => ChildError::InvalidSpec,
             _ => ChildError::LaunchFailed,

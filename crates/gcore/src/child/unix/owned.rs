@@ -2,15 +2,22 @@
 //! control channel that carries the launch, the stop request and owner liveness.
 
 use std::io;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::process::CommandExt;
 use std::process::ExitStatus;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{launch_request, set_cloexec};
-use crate::child::owned::{Pipes, ReapDuty, Watchdog, framed, stdio};
+use super::launch_request;
+#[cfg(not(target_os = "macos"))]
+use super::set_cloexec;
+#[cfg(not(target_os = "macos"))]
+use crate::child::owned::stdio;
+use crate::child::owned::{Pipes, ReapDuty, Watchdog, framed};
 use crate::child::run::{ChildError, ChildSpec, SpawnFailure, StopLadder};
 use crate::child::watchdog::{FRAME_LIMIT, LaunchReply, StopRequest};
 
@@ -44,21 +51,39 @@ impl Watched {
 
         let (channel, endpoint) = UnixStream::pair().map_err(|_| ChildError::LaunchFailed)?;
         let fd = endpoint.as_raw_fd();
-        let mut command = std::process::Command::new(&watchdog.executable);
-        command
-            .arg(&watchdog.dispatch_arg)
-            .arg(fd.to_string())
-            .env_clear()
-            .stdin(stdio(stdin))
-            .stdout(stdio(stdout))
-            .stderr(stdio(stderr));
-        // SAFETY: the hook runs between fork and exec and only calls fcntl, which is
-        // async-signal-safe, on the descriptor the watchdog must inherit.
-        unsafe {
-            command.pre_exec(move || set_cloexec(fd, false));
-        }
-        let mut child = command.spawn().map_err(|_| ChildError::LaunchFailed)?;
-        drop(command);
+        #[cfg(not(target_os = "macos"))]
+        let child = {
+            let mut command = std::process::Command::new(&watchdog.executable);
+            command
+                .arg(&watchdog.dispatch_arg)
+                .arg(fd.to_string())
+                .env_clear()
+                .stdin(stdio(stdin))
+                .stdout(stdio(stdout))
+                .stderr(stdio(stderr));
+            // SAFETY: the hook runs between fork and exec and only calls fcntl, which is
+            // async-signal-safe, on the descriptor the watchdog must inherit.
+            unsafe {
+                command.pre_exec(move || set_cloexec(fd, false));
+            }
+            command.spawn()
+        };
+        #[cfg(target_os = "macos")]
+        let child = {
+            let endpoint_arg = std::ffi::OsString::from(fd.to_string());
+            super::spawn::Launch {
+                program: watchdog.executable.as_os_str(),
+                args: vec![watchdog.dispatch_arg.as_os_str(), endpoint_arg.as_os_str()],
+                env: std::collections::BTreeMap::new(),
+                cwd: None,
+                stdio: [stdin, stdout, stderr],
+                group: super::spawn::Group::Inherit,
+                keep: Some(endpoint.as_fd()),
+                file_size_default: false,
+            }
+            .spawn()
+        };
+        let mut child = child.map_err(|_| ChildError::LaunchFailed)?;
         drop(endpoint);
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let duty = ReapDuty::start(child)?;
