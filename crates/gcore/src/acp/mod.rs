@@ -77,6 +77,7 @@ pub struct SandboxLaunch {
     pub cleanup: Box<dyn FnOnce() + Send>,
 }
 
+#[derive(Clone)]
 pub struct SupervisorCommand {
     pub executable: PathBuf,
     pub dispatch_arg: OsString,

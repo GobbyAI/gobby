@@ -28,6 +28,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId,
@@ -43,11 +44,13 @@ use windows_sys::Win32::System::Console::{
 
 use super::cleanup::{Output, Streams};
 use super::owned::{Pipes, StdioSpec};
-use super::run::{ChildError, ChildSpec, RunSpec, StopLadder};
+use super::run::{ChildError, ChildSpec, RunSpec, SpawnFailure, StopLadder};
 use super::teardown::{Stage, stages};
 use super::windows::{kill_on_close_job, survivable_job};
 use super::{LookupMode, ProviderEnvironment, resolve_executable};
 
+/// `ERROR_DIRECTORY`, CreateProcessW's own answer for a working directory that is not one.
+const ERROR_DIRECTORY: i32 = 267;
 const CLEANUP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// How long a root whose attachment failed may take to end after termination.
 const ROOT_DISPOSAL_MS: u32 = 5_000;
@@ -57,6 +60,22 @@ pub(super) type Attach = fn(&OwnedHandle, &OwnedHandle) -> io::Result<()>;
 
 /// Makes the job a tree is contained in.
 pub(super) type Job = fn() -> io::Result<OwnedHandle>;
+
+/// The program to start, and whether a `.bat` or `.cmd` program may run (see
+/// [`ChildSpec::batch_file`]).
+pub(super) struct Program<'a> {
+    pub(super) path: &'a OsStr,
+    pub(super) batch_file: bool,
+}
+
+impl<'a> Program<'a> {
+    pub(super) fn of(spec: &'a ChildSpec<'_>) -> Self {
+        Self {
+            path: &spec.program,
+            batch_file: spec.batch_file,
+        }
+    }
+}
 
 pub(super) fn attach_to_job(job: &OwnedHandle, process: &OwnedHandle) -> io::Result<()> {
     // SAFETY: both handles are owned and open.
@@ -108,7 +127,7 @@ impl OneShot {
         let (parent_stdout, child_stdout) = pipe().map_err(|_| ChildError::IoFailed)?;
         let (parent_stderr, child_stderr) = pipe().map_err(|_| ChildError::IoFailed)?;
         let tree = Self::contained(
-            &child.program,
+            Program::of(child),
             &child.args,
             &child.cwd,
             &child.environment(),
@@ -128,23 +147,30 @@ impl OneShot {
     /// Starts `program` suspended in a new process group with exactly `env`, in `cwd`,
     /// inheriting exactly `stdio` (input, output, error) and nothing else, attaches it to a
     /// fresh job from `job`, then resumes it. The caller is never a member of the job. A root
-    /// that cannot be contained is disposed of before any of its code runs.
+    /// that cannot be contained is disposed of before any of its code runs. A batch file the
+    /// program allows runs through `cmd.exe` with std's batch quoting.
     pub(super) fn contained(
-        program: &OsStr,
+        program: Program<'_>,
         args: &[OsString],
         cwd: &Path,
         env: &ProviderEnvironment,
         stdio: [OwnedHandle; 3],
         job: Job,
         attach: Attach,
-    ) -> Result<Self, ChildError> {
+    ) -> Result<Self, SpawnFailure> {
         if !std::fs::metadata(cwd).is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(ChildError::CwdNotFound);
+            return Err(SpawnFailure {
+                error: ChildError::CwdNotFound,
+                os: Some(ERROR_DIRECTORY),
+            });
         }
-        let program = program_path(program, cwd, env)?;
-        let mut command_line = command_line(&program, args)?;
+        let (path, batch) = program_path(program.path, cwd, env, program.batch_file)?;
+        let (application, mut command_line) = if batch {
+            (command_prompt()?, batch_command_line(&path, args)?)
+        } else {
+            (wide_z(path.as_os_str())?, command_line(&path, args)?)
+        };
         let block = environment_block(env)?;
-        let application = wide_z(program.as_os_str())?;
         let cwd = wide_z(cwd.as_os_str())?;
         let job = job().map_err(|_| ChildError::ContainmentFailed)?;
         for handle in &stdio {
@@ -184,9 +210,13 @@ impl OneShot {
                 &mut information,
             );
             if created == 0 {
-                return Err(match io::Error::last_os_error().raw_os_error() {
-                    Some(2 | 3) => ChildError::ExecutableNotFound,
-                    _ => ChildError::LaunchFailed,
+                let os = io::Error::last_os_error().raw_os_error();
+                return Err(SpawnFailure {
+                    error: match os {
+                        Some(2 | 3) => ChildError::ExecutableNotFound,
+                        _ => ChildError::LaunchFailed,
+                    },
+                    os,
                 });
             }
             (
@@ -208,7 +238,7 @@ impl OneShot {
                 TerminateProcess(process.as_raw_handle(), 1);
                 WaitForSingleObject(process.as_raw_handle(), ROOT_DISPOSAL_MS);
             }
-            return Err(ChildError::ContainmentFailed);
+            return Err(ChildError::ContainmentFailed.into());
         }
         Ok(Self {
             process,
@@ -349,7 +379,10 @@ impl OneShot {
         let (child_stdout, parent_stdout) = child_end(stdout, STD_OUTPUT_HANDLE, false)?;
         let (child_stderr, parent_stderr) = child_end(stderr, STD_ERROR_HANDLE, false)?;
         let tree = Self::contained(
-            &spec.program,
+            Program {
+                path: &spec.program,
+                batch_file: spec.batch_file,
+            },
             &spec.args,
             &spec.cwd,
             &env,
@@ -532,12 +565,14 @@ pub(super) fn inheritable(handle: &OwnedHandle) -> io::Result<()> {
 }
 
 /// The absolute program: a literal absolute path, or the first absolute match in the child's
-/// own `PATH`. No current-directory or relative entry is searched.
+/// own `PATH`, and whether it is a batch file. No current-directory or relative entry is
+/// searched.
 fn program_path(
     program: &OsStr,
     cwd: &Path,
     env: &ProviderEnvironment,
-) -> Result<std::path::PathBuf, ChildError> {
+    batch_file: bool,
+) -> Result<(std::path::PathBuf, bool), ChildError> {
     if program.is_empty() {
         return Err(ChildError::InvalidSpec);
     }
@@ -551,14 +586,118 @@ fn program_path(
     let extension = resolved
         .extension()
         .map(|extension| extension.to_ascii_lowercase());
-    // Batch files reparse their arguments through cmd.exe; callers launch cmd.exe explicitly.
-    if matches!(extension.as_deref(), Some(name) if name == "bat" || name == "cmd") {
+    // Batch files reparse their arguments through cmd.exe: only a spec that allows them gets
+    // std's batch quoting; every other caller launches cmd.exe explicitly.
+    let batch = matches!(extension.as_deref(), Some(name) if name == "bat" || name == "cmd");
+    if batch && !batch_file {
         return Err(ChildError::InvalidSpec);
     }
     if !resolved.is_file() {
         return Err(ChildError::ExecutableNotFound);
     }
-    Ok(resolved)
+    Ok((resolved, batch))
+}
+
+/// `cmd.exe` in the system directory, NUL-terminated, found as std finds it (`command_prompt`
+/// in `library/std/src/sys/process/windows.rs`); never from `ComSpec` or `PATH`.
+fn command_prompt() -> Result<Vec<u16>, ChildError> {
+    let mut buffer = vec![0_u16; 261];
+    loop {
+        let capacity = u32::try_from(buffer.len()).map_err(|_| ChildError::LaunchFailed)?;
+        // SAFETY: the buffer holds `capacity` units, and the call writes at most that many.
+        let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), capacity) } as usize;
+        if written == 0 {
+            return Err(ChildError::LaunchFailed);
+        }
+        if written < buffer.len() {
+            buffer.truncate(written);
+            break;
+        }
+        // Too small: `written` is the size needed, its NUL included.
+        buffer.resize(written, 0);
+    }
+    buffer.extend("\\cmd.exe".encode_utf16().chain([0]));
+    Ok(buffer)
+}
+
+const QUOTE: u16 = b'"' as u16;
+const BACKSLASH: u16 = b'\\' as u16;
+
+/// The `cmd.exe` command line that runs batch file `script` with `args`, ported from std's
+/// `make_bat_command_line` and `append_bat_arg` (`library/std/src/sys/args/windows.rs`, Rust
+/// 1.97.0) without forced quoting, NUL-terminated. Refused like std: a script name holding a
+/// quote or ending in a backslash, and an argument holding a line break, which could end the
+/// command early. Also refused: a NUL anywhere, and a verbatim (`\\?\`) script path, which std
+/// rewrites and `cmd.exe` cannot run.
+pub(super) fn batch_command_line(script: &Path, args: &[OsString]) -> Result<Vec<u16>, ChildError> {
+    let script: Vec<u16> = script.as_os_str().encode_wide().collect();
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    if script.contains(&0)
+        || script.contains(&QUOTE)
+        || script.last() == Some(&BACKSLASH)
+        || script.starts_with(&verbatim)
+    {
+        return Err(ChildError::InvalidSpec);
+    }
+    // The whole command sits in one extra pair of quotes, closed after the last argument.
+    let mut line: Vec<u16> = "cmd.exe /e:ON /v:OFF /d /c \"".encode_utf16().collect();
+    line.push(QUOTE);
+    line.extend(&script);
+    line.push(QUOTE);
+    for arg in args {
+        let arg: Vec<u16> = arg.encode_wide().collect();
+        if arg
+            .iter()
+            .any(|&unit| unit == 0 || unit == u16::from(b'\r') || unit == u16::from(b'\n'))
+        {
+            return Err(ChildError::InvalidSpec);
+        }
+        line.push(u16::from(b' '));
+        append_batch_arg(&mut line, &arg);
+    }
+    line.push(QUOTE);
+    line.push(0);
+    Ok(line)
+}
+
+/// std's `append_bat_arg` over UTF-16 units: an unpaired surrogate is no character, so it never
+/// asks for quotes, as std's code-point walk skips it.
+fn append_batch_arg(line: &mut Vec<u16>, arg: &[u16]) {
+    // Every ASCII symbol is quoted unless known to be safe, and so is every control character.
+    const UNQUOTED: &str = r"#$*+-./:?@\_";
+    let quote = arg.is_empty()
+        || arg.last() == Some(&BACKSLASH)
+        || arg.iter().any(|&unit| {
+            char::from_u32(u32::from(unit)).is_some_and(|character| {
+                (character.is_ascii()
+                    && !(character.is_ascii_alphanumeric() || UNQUOTED.contains(character)))
+                    || character.is_control()
+            })
+        });
+    if quote {
+        line.push(QUOTE);
+    }
+    // A backslash is escaped only before a quote, and a quote is escaped by doubling it.
+    let mut backslashes = 0_usize;
+    for &unit in arg {
+        if unit == BACKSLASH {
+            backslashes += 1;
+        } else {
+            if unit == QUOTE {
+                line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+                line.push(QUOTE);
+            } else if unit == u16::from(b'%') || unit == u16::from(b'\r') {
+                // `%%cd:~,` expands to nothing and keeps cmd.exe from expanding `%VAR%`.
+                line.extend("%%cd:~,".encode_utf16());
+            }
+            backslashes = 0;
+        }
+        line.push(unit);
+    }
+    if quote {
+        line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+        line.push(QUOTE);
+    }
 }
 
 fn wide_z(text: &OsStr) -> Result<Vec<u16>, ChildError> {

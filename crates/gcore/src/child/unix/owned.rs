@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{launch_request, set_cloexec};
 use crate::child::owned::{Pipes, ReapDuty, Watchdog, framed, stdio};
-use crate::child::run::{ChildError, ChildSpec, StopLadder};
+use crate::child::run::{ChildError, ChildSpec, SpawnFailure, StopLadder};
 use crate::child::watchdog::{FRAME_LIMIT, LaunchReply, StopRequest};
 
 /// A watched provider: the control channel and the watchdog's reap duty.
@@ -27,9 +27,9 @@ impl Watched {
     pub(in crate::child) async fn launch(
         spec: ChildSpec<'_>,
         watchdog: Watchdog,
-    ) -> Result<(Self, Pipes), ChildError> {
+    ) -> Result<(Self, Pipes), SpawnFailure> {
         if spec.program.is_empty() {
-            return Err(ChildError::InvalidSpec);
+            return Err(ChildError::InvalidSpec.into());
         }
         let env = spec.environment();
         let mut argv = vec![spec.program.clone()];
@@ -90,9 +90,12 @@ impl Watched {
                 watched.channel = None;
                 let _ = watched.duty.wait().await;
                 Err(match failure {
-                    Ok(LaunchReply::Failed { class }) => class.into(),
-                    Err(error) => error,
-                    Ok(_) => ChildError::LaunchFailed,
+                    Ok(LaunchReply::Failed { class, os }) => SpawnFailure {
+                        error: class.into(),
+                        os,
+                    },
+                    Err(error) => error.into(),
+                    Ok(_) => ChildError::LaunchFailed.into(),
                 })
             }
         }

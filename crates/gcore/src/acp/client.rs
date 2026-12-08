@@ -105,6 +105,7 @@ impl AcpClient {
                     prompt_env,
                 ),
                 credentials: credential_values(&plan.env),
+                supervisor: options.supervisor.clone(),
             });
             let mut client = Self {
                 conn: Arc::new(conn),

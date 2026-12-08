@@ -65,6 +65,7 @@ pub(super) fn launch_request(
         cwd: cwd.as_os_str().as_bytes().to_vec(),
         stdio,
         ladder: ladder.into(),
+        batch_file: false,
     }
 }
 
@@ -277,11 +278,17 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
     let Some(mut command) = provider_command(&request) else {
         return WATCHDOG_REFUSED;
     };
-    if !std::fs::metadata(OsStr::from_bytes(&request.cwd)).is_ok_and(|meta| meta.is_dir()) {
+    let cwd = match std::fs::metadata(OsStr::from_bytes(&request.cwd)) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(Some(libc::ENOTDIR)),
+        Err(error) => Err(error.raw_os_error()),
+    };
+    if let Err(os) = cwd {
         write_reply(
             &mut channel,
             &LaunchReply::Failed {
                 class: FailClass::CwdNotFound,
+                os,
             },
         );
         return 1;
@@ -292,12 +299,12 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
     }
     let spawned = command
         .spawn()
-        .map_err(|error| FailClass::of(&error))
-        .and_then(|child| OneShot::adopt(child).ok_or(FailClass::LaunchFailed));
+        .map_err(|error| (FailClass::of(&error), error.raw_os_error()))
+        .and_then(|child| OneShot::adopt(child).ok_or((FailClass::LaunchFailed, None)));
     let mut tree = match spawned {
         Ok(tree) => tree,
-        Err(class) => {
-            write_reply(&mut channel, &LaunchReply::Failed { class });
+        Err((class, os)) => {
+            write_reply(&mut channel, &LaunchReply::Failed { class, os });
             return 1;
         }
     };

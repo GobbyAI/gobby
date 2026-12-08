@@ -10,7 +10,7 @@ use std::process::ExitStatus;
 
 use super::{CONNECT_POLL, PIPE_PREFIX, blocking_mode, client_pid, connected, create_pipe, wide};
 use crate::child::owned::{Pipes, ReapDuty, Watchdog, framed, stdio};
-use crate::child::run::{ChildError, ChildSpec, StopLadder};
+use crate::child::run::{ChildError, ChildSpec, SpawnFailure, StopLadder};
 use crate::child::watchdog::{LaunchReply, LaunchRequest, StopRequest, WIRE_VERSION, read_reply};
 
 /// A watched provider: the control pipe and the watchdog's reap duty.
@@ -30,9 +30,9 @@ impl Watched {
     pub(in crate::child) async fn launch(
         spec: ChildSpec<'_>,
         watchdog: Watchdog,
-    ) -> Result<(Self, Pipes), ChildError> {
+    ) -> Result<(Self, Pipes), SpawnFailure> {
         if spec.program.is_empty() {
-            return Err(ChildError::InvalidSpec);
+            return Err(ChildError::InvalidSpec.into());
         }
         let env = spec.environment();
         let [stdin, stdout, stderr] = spec.stdio;
@@ -49,6 +49,7 @@ impl Watched {
             cwd: wide(spec.cwd.as_os_str()),
             stdio: [stdin.mode(), stdout.mode(), stderr.mode()],
             ladder: spec.ladder.into(),
+            batch_file: spec.batch_file,
         };
         let frame = serde_json::to_vec(&request)
             .map_err(io::Error::from)
@@ -93,7 +94,7 @@ impl Watched {
         if !admitted || blocking_mode(&pipe).is_err() {
             drop(pipe);
             let _ = watched.duty.wait().await;
-            return Err(ChildError::AdmissionRefused);
+            return Err(ChildError::AdmissionRefused.into());
         }
         let channel = File::from(pipe);
         let reply = tokio::task::spawn_blocking(move || exchange(channel, &frame))
@@ -109,8 +110,11 @@ impl Watched {
             failure => {
                 let _ = watched.duty.wait().await;
                 Err(match failure {
-                    Some((_, LaunchReply::Failed { class })) => class.into(),
-                    _ => ChildError::LaunchFailed,
+                    Some((_, LaunchReply::Failed { class, os })) => SpawnFailure {
+                        error: class.into(),
+                        os,
+                    },
+                    _ => ChildError::LaunchFailed.into(),
                 })
             }
         }

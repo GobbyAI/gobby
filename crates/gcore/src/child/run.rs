@@ -33,6 +33,7 @@ pub struct ChildSpec<'a> {
     pub(super) ladder: StopLadder,
     /// Standard input, output and error of an owned child; `run` keeps its own streams.
     pub(super) stdio: [StdioSpec; 3],
+    pub(super) batch_file: bool,
 }
 
 impl<'a> ChildSpec<'a> {
@@ -50,6 +51,7 @@ impl<'a> ChildSpec<'a> {
             },
             ladder: StopLadder::immediate_force(DEFAULT_REAP),
             stdio: [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
+            batch_file: false,
         }
     }
 
@@ -95,6 +97,15 @@ impl<'a> ChildSpec<'a> {
     #[must_use]
     pub fn stderr(mut self, mode: StdioSpec) -> Self {
         self.stdio[2] = mode;
+        self
+    }
+
+    /// On Windows, lets a `.bat` or `.cmd` program run through `cmd.exe` with std's batch
+    /// quoting, which refuses an argument it cannot pass safely (a line break). Every other
+    /// launch refuses such a program with [`ChildError::InvalidSpec`]. No effect elsewhere.
+    #[must_use]
+    pub fn batch_file(mut self, allowed: bool) -> Self {
+        self.batch_file = allowed;
         self
     }
 
@@ -289,6 +300,25 @@ impl fmt::Display for ChildError {
 }
 
 impl std::error::Error for ChildError {}
+
+/// A failed launch: its class, and the OS error number of the failed step when it had one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnFailure {
+    pub error: ChildError,
+    pub os: Option<i32>,
+}
+
+impl From<ChildError> for SpawnFailure {
+    fn from(error: ChildError) -> Self {
+        Self { error, os: None }
+    }
+}
+
+impl From<SpawnFailure> for ChildError {
+    fn from(failure: SpawnFailure) -> Self {
+        failure.error
+    }
+}
 
 /// How the wait for the child ended.
 enum Ending {

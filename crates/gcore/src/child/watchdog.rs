@@ -62,6 +62,9 @@ pub(super) struct LaunchRequest<U> {
     /// Standard input, output and error, in that order.
     pub(super) stdio: [StdioMode; 3],
     pub(super) ladder: WireLadder,
+    /// Windows only: a `.bat` or `.cmd` program runs through `cmd.exe` with std's batch quoting.
+    #[serde(default)]
+    pub(super) batch_file: bool,
 }
 
 /// How one provider stream is wired. The owner installs the real stream as the watchdog's own;
@@ -166,6 +169,9 @@ pub(super) enum LaunchReply {
     },
     Failed {
         class: FailClass,
+        /// The OS error number of the failed step, when it had one.
+        #[serde(default)]
+        os: Option<i32>,
     },
     /// The answer to a [`StopRequest`]: whether the tree was confirmed gone within the ladder.
     Stopped {

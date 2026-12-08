@@ -36,7 +36,7 @@ pub use env::{
 pub use owned::{OwnedChild, OwnerLoss, StdioSpec, Watchdog};
 pub use run::{
     CancelSignal, Capture, Captured, ChildError, ChildSpec, Cleanup, LeaderExit, RunOutcome,
-    RunSpec, StopLadder, run, run_blocking,
+    RunSpec, SpawnFailure, StopLadder, run, run_blocking,
 };
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};
 

@@ -16,7 +16,7 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::watch;
 
 use super::platform::Watched;
-use super::run::{ChildError, ChildSpec, StopLadder};
+use super::run::{ChildError, ChildSpec, SpawnFailure, StopLadder};
 use super::survive::Survivable;
 use super::watchdog::{StdioMode, WATCHDOG_ARG, write_frame};
 
@@ -103,6 +103,15 @@ impl OwnedChild {
     /// Launches `spec` under `loss`. A launch dropped before it completes reaps whatever it had
     /// already started, and no provider starts after its owner is gone.
     pub async fn spawn(spec: ChildSpec<'_>, loss: OwnerLoss) -> Result<Self, ChildError> {
+        Self::spawn_reporting(spec, loss).await.map_err(Into::into)
+    }
+
+    /// [`Self::spawn`], keeping the OS error number of a failed provider spawn or working
+    /// directory check when the platform reported one.
+    pub async fn spawn_reporting(
+        spec: ChildSpec<'_>,
+        loss: OwnerLoss,
+    ) -> Result<Self, SpawnFailure> {
         let (holder, (stdin, stdout, stderr)) = match loss {
             OwnerLoss::ReapTree { watchdog } => {
                 let (watched, pipes) = Watched::launch(spec, watchdog).await?;
@@ -123,7 +132,7 @@ impl OwnedChild {
                 stdout,
                 stderr,
             }),
-            _ => Err(ChildError::IoFailed),
+            _ => Err(ChildError::IoFailed.into()),
         }
     }
 

@@ -49,13 +49,13 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::ProviderEnvironment;
-use super::run::{ChildError, StopLadder};
+use super::run::{ChildError, SpawnFailure, StopLadder};
 use super::watchdog::{
     FailClass, LaunchReply, StdioMode, StopRequest, WATCHDOG_REFUSED, decode_request, read_frame,
     write_reply,
 };
 pub(super) use super::windows_spawn::OneShot;
-use super::windows_spawn::{attach_to_job, null_device};
+use super::windows_spawn::{Program, attach_to_job, null_device};
 
 mod owned;
 pub(super) use owned::Watched;
@@ -357,30 +357,37 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
         .map(|(key, value)| (OsString::from_wide(key), OsString::from_wide(value)))
         .collect();
     let cwd = PathBuf::from(OsString::from_wide(&request.cwd));
-    let launched = provider_stdio(request.stdio).and_then(|stdio| {
-        // The owner may have died while the command was built.
-        if !alive(&owner) {
-            return Err(None);
-        }
-        OneShot::contained(
-            &OsString::from_wide(program),
-            &args,
-            &cwd,
-            &env,
-            stdio,
-            kill_on_close_job,
-            attach_to_job,
-        )
-        .map_err(Some)
-    });
+    let program = OsString::from_wide(program);
+    let launched = provider_stdio(request.stdio)
+        .map_err(|error| error.map(SpawnFailure::from))
+        .and_then(|stdio| {
+            // The owner may have died while the command was built.
+            if !alive(&owner) {
+                return Err(None);
+            }
+            OneShot::contained(
+                Program {
+                    path: &program,
+                    batch_file: request.batch_file,
+                },
+                &args,
+                &cwd,
+                &env,
+                stdio,
+                kill_on_close_job,
+                attach_to_job,
+            )
+            .map_err(Some)
+        });
     let mut tree = match launched {
         Ok(tree) => tree,
         Err(None) => return 0,
-        Err(Some(error)) => {
+        Err(Some(failure)) => {
             write_reply(
                 &mut channel,
                 &LaunchReply::Failed {
-                    class: FailClass::from(error),
+                    class: FailClass::from(failure.error),
+                    os: failure.os,
                 },
             );
             return 1;
