@@ -1,8 +1,10 @@
 //! The managed sandbox runtime (SRT) every run home links to. The start proof restages SRT when
-//! the sandbox is on, and a fresh home has no install, so without this the proof downloads the
-//! runtime and runs `npm ci` (seconds, over the network) inside the restart route. The harness
-//! installs it once into a home beside the built binaries, as gterm is built there once, and links
-//! each run home's install root to it. The proof then only verifies the linked install.
+//! the sandbox is on, and a fresh home has no install, so without this the proof would need the
+//! installer, which downloads the runtime and runs `npm ci`. The harness never downloads: it
+//! seeds one shared home beside the built binaries, as gterm is built there once, by a real copy
+//! of the machine's installed runtime (read-only, as the copy source only), verifies the copy
+//! with the checkout's own verifier, and links each run home's install root to it. A missing or
+//! unverifiable installed runtime fails setup and names `gobby install srt` as the fix.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +13,9 @@ use std::process::Command;
 use super::{FullDaemonError, daemon_environment, prefix_path};
 
 /// Links the run home to the shared install. A host with no `node` on the test's PATH stages
-/// nothing: the installer needs node, and the proof refuses there with or without an install.
+/// nothing: the verifier needs node, and the proof refuses there with or without an install.
+/// The installed Gobby home comes from the test process's own environment (a builder lookup
+/// carries only the hub variables) and is read only as the copy source.
 pub fn stage_srt(
     gdaemon: &Path,
     repo_root: &Path,
@@ -21,7 +25,29 @@ pub fn stage_srt(
     let Some(node) = node_dir() else {
         return Ok(());
     };
-    link_srt(&ensure_srt(gdaemon, repo_root, python, &node)?, home)
+    let installed = installed_home().ok_or_else(|| {
+        FullDaemonError::Missing(
+            "no installed Gobby home to copy the SRT runtime from: neither GOBBY_HOME nor HOME \
+             is set"
+                .into(),
+        )
+    })?;
+    link_srt(
+        &ensure_srt(gdaemon, repo_root, python, &node, &installed)?,
+        home,
+    )
+}
+
+/// The machine's installed Gobby home, as the installer resolves it: a nonblank `GOBBY_HOME`,
+/// else `HOME/.gobby`.
+fn installed_home() -> Option<PathBuf> {
+    match std::env::var("GOBBY_HOME") {
+        Ok(home) if !home.trim().is_empty() => Some(PathBuf::from(home)),
+        _ => std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.trim().is_empty())
+            .map(|home| PathBuf::from(home).join(".gobby")),
+    }
 }
 
 /// The directory holding the host's `node`, found on the test's own PATH.
@@ -34,15 +60,16 @@ fn node_dir() -> Option<PathBuf> {
     found.parent().map(Path::to_path_buf)
 }
 
-/// Installs or reuses the verified runtime under `<target>/gobby-test-srt-home` and returns its
-/// install root. The checkout's own installer runs, with the host's node first on the daemon's
-/// PATH: it reuses a verified copy under its install lock, so concurrent test processes install
-/// at most once, and its pins stay the only ones.
+/// Seeds the shared home `<target>/gobby-test-srt-home` from the installed runtime and returns
+/// its install root. The checkout's own pin names the version and the checkout's own verifier
+/// accepts the copy, with the host's node first on its PATH and `GOBBY_HOME` set to the shared
+/// home only, so the installed home is read solely as the copy source.
 fn ensure_srt(
     gdaemon: &Path,
     repo_root: &Path,
     python: &Path,
     node: &Path,
+    installed: &Path,
 ) -> Result<PathBuf, FullDaemonError> {
     let target = gdaemon.parent().and_then(Path::parent).ok_or_else(|| {
         FullDaemonError::Missing(format!("no target directory above {}", gdaemon.display()))
@@ -52,31 +79,48 @@ fn ensure_srt(
         .map_err(|error| FullDaemonError::Io(format!("create the shared SRT home: {error}")))?;
     let mut environment = daemon_environment(repo_root, python, &shared);
     prefix_path(&mut environment, node);
-    let output = Command::new(python)
-        .args([
-            "-c",
-            "from gobby.cli.install_setup_srt import install_srt_runtime; \
-             print(install_srt_runtime().path)",
-        ])
-        .env_clear()
-        .envs(environment)
-        .current_dir(&shared)
-        .output()
-        .map_err(|error| FullDaemonError::Io(format!("run the SRT installer: {error}")))?;
-    if !output.status.success() {
+    let run = |script: &str| {
+        Command::new(python)
+            .args(["-c", script])
+            .env_clear()
+            .envs(environment.iter().cloned())
+            .current_dir(&shared)
+            .output()
+    };
+    let output = run(
+        "from gobby.utils.dependency_requirements import SRT_RELEASE; print(SRT_RELEASE.version)",
+    )
+    .map_err(|error| FullDaemonError::Io(format!("read the SRT pin: {error}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = stdout.lines().last().map(str::trim).unwrap_or_default();
+    if !output.status.success() || version.is_empty() {
         return Err(FullDaemonError::Missing(format!(
-            "the SRT installer failed:\n{}",
+            "the checkout's SRT pin could not be read:\n{}",
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let root = stdout.lines().last().map(str::trim).unwrap_or_default();
-    if root.is_empty() {
-        return Err(FullDaemonError::Missing(
-            "the SRT installer printed no install root".into(),
-        ));
-    }
-    Ok(PathBuf::from(root))
+    let relative = Path::new("tools").join("srt").join(version);
+    let install = shared.join(&relative);
+    // The verifier checks the pinned root under GOBBY_HOME, which is `install`.
+    let verify = |_: &Path| -> Result<(), String> {
+        let output = run("from gobby.agents.srt_runtime import srt_install_lock, \
+             verify_srt_installation_locked\n\
+             with srt_install_lock():\n    verify_srt_installation_locked()")
+        .map_err(|error| format!("run the SRT verifier: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("the SRT verifier failed")
+            .trim()
+            .to_owned())
+    };
+    seed_srt(&installed.join(&relative), &install, &verify)?;
+    Ok(install)
 }
 
 /// Makes `install` (the pinned runtime's root inside the target's shared home) a verified real
@@ -84,17 +128,162 @@ fn ensure_srt(
 /// An `install` that `verify` accepts is kept as it is. Otherwise `source` is copied into a
 /// fresh staging directory beside `install` named `.<version>.seed-<suffix>` (files with their
 /// bytes and modes, symlinks as symlinks with the same target, no write bit left anywhere),
-/// stale staging directories of that name and an unverifiable `install` are removed, the copy is renamed to `install`, and `verify` runs on it. A missing `source`
-/// or a copy `verify` refuses fails with a message naming `source` and `gobby install srt`.
+/// stale staging directories of that name and an unverifiable `install` are removed, the copy
+/// is renamed to `install`, and `verify` runs on it. A missing `source` or a copy `verify`
+/// refuses fails with a message naming `source` and `gobby install srt`; a refused copy is
+/// removed.
+/// The whole step holds an exclusive lock on `.<version>.seed.lock` beside `install`, so
+/// concurrent test processes seed at most once and never remove each other's staging. Every
+/// removal is of `install` or a staging sibling, inside `install`'s parent.
+#[cfg(unix)]
 fn seed_srt(
     source: &Path,
     install: &Path,
     verify: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), FullDaemonError> {
-    let _ = (source, install, verify);
-    Err(FullDaemonError::Missing(
-        "seed_srt is not implemented yet".into(),
+    use nix::fcntl::{Flock, FlockArg};
+
+    let (Some(parent), Some(version)) = (install.parent(), install.file_name()) else {
+        return Err(FullDaemonError::Missing(format!(
+            "no parent or version in {}",
+            install.display()
+        )));
+    };
+    let version = version.to_string_lossy();
+    let io = |context: String| {
+        move |error: std::io::Error| FullDaemonError::Io(format!("{context}: {error}"))
+    };
+    fs::create_dir_all(parent).map_err(io(format!("create {}", parent.display())))?;
+    let lock_path = parent.join(format!(".{version}.seed.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(io(format!("open {}", lock_path.display())))?;
+    let _lock = Flock::lock(lock_file, FlockArg::LockExclusive).map_err(|(_, errno)| {
+        FullDaemonError::Io(format!("lock {}: {errno}", lock_path.display()))
+    })?;
+
+    if verify(install).is_ok() {
+        return Ok(());
+    }
+    let refused = |reason: &str| {
+        FullDaemonError::Missing(format!(
+            "the installed SRT runtime {} cannot seed the test home ({reason}); run \
+             `gobby install srt` from this checkout so the installed runtime matches its pins",
+            source.display()
+        ))
+    };
+    if !source.is_dir() {
+        return Err(refused("it is missing"));
+    }
+    let prefix = format!(".{version}.seed-");
+    for entry in fs::read_dir(parent).map_err(io(format!("read {}", parent.display())))? {
+        let entry = entry.map_err(io(format!("read {}", parent.display())))?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            remove_tree(&entry.path())?;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let staging = parent.join(format!("{prefix}{}-{nanos}", std::process::id()));
+    if let Err(error) = copy_tree(source, &staging) {
+        remove_tree(&staging)?;
+        return Err(error);
+    }
+    remove_tree(install)?;
+    fs::rename(&staging, install).map_err(io(format!(
+        "rename {} to {}",
+        staging.display(),
+        install.display()
+    )))?;
+    if let Err(reason) = verify(install) {
+        remove_tree(install)?;
+        return Err(refused(&reason));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn seed_srt(
+    _source: &Path,
+    _install: &Path,
+    _verify: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), FullDaemonError> {
+    Err(FullDaemonError::Unsupported(
+        "seeding the SRT test home needs Unix permissions and links".into(),
     ))
+}
+
+/// Copies `source` to the new directory `destination` without following links inside it:
+/// files keep their bytes and permission bits less every write bit, links are recreated with
+/// the same target, and directories end at 0o555 once their entries are in place.
+#[cfg(unix)]
+fn copy_tree(source: &Path, destination: &Path) -> Result<(), FullDaemonError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let io = |path: &Path, step: &str| {
+        let path = path.display().to_string();
+        let step = step.to_owned();
+        move |error: std::io::Error| FullDaemonError::Io(format!("{step} {path}: {error}"))
+    };
+    fs::create_dir(destination).map_err(io(destination, "create"))?;
+    for entry in fs::read_dir(source).map_err(io(source, "read"))? {
+        let from = entry.map_err(io(source, "read"))?.path();
+        let to = destination.join(from.file_name().unwrap_or_default());
+        let kind = fs::symlink_metadata(&from)
+            .map_err(io(&from, "stat"))?
+            .file_type();
+        if kind.is_symlink() {
+            let target = fs::read_link(&from).map_err(io(&from, "read the link"))?;
+            symlink(&target, &to).map_err(io(&to, "link"))?;
+        } else if kind.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if kind.is_file() {
+            fs::copy(&from, &to).map_err(io(&from, "copy"))?;
+            let mode = fs::metadata(&to)
+                .map_err(io(&to, "stat"))?
+                .permissions()
+                .mode();
+            fs::set_permissions(&to, fs::Permissions::from_mode(mode & !0o222))
+                .map_err(io(&to, "make read-only"))?;
+        } else {
+            return Err(FullDaemonError::Io(format!(
+                "copy {}: not a file, directory or link",
+                from.display()
+            )));
+        }
+    }
+    fs::set_permissions(destination, fs::Permissions::from_mode(0o555))
+        .map_err(io(destination, "make read-only"))
+}
+
+/// Removes `path` if present: a link or file is unlinked, a directory tree (read-only, as a
+/// seeded install is) gets its owner write bits back without following links, then goes.
+#[cfg(unix)]
+fn remove_tree(path: &Path) -> Result<(), FullDaemonError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let io = |step: &str| {
+        let message = format!("{step} {}", path.display());
+        move |error: std::io::Error| FullDaemonError::Io(format!("{message}: {error}"))
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return fs::remove_file(path).map_err(io("remove"));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io("make writable"))?;
+    for entry in fs::read_dir(path).map_err(io("read"))? {
+        let child = entry.map_err(io("read"))?.path();
+        if fs::symlink_metadata(&child).is_ok_and(|meta| meta.is_dir()) {
+            remove_tree(&child)?;
+        }
+    }
+    fs::remove_dir_all(path).map_err(io("remove"))
 }
 
 /// Links `<home>/tools/srt/<version>` to the shared install. The version is the shared install

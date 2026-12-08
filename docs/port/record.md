@@ -5677,6 +5677,7 @@ The exception covers the deletions and the rewrites they required, with no other
   - `refused_database_url_fails_before_any_override_is_set` in `crates/gdaemon/tests/full_daemon.rs` fails when the shell exports `GOBBY_ALLOW_WORKTREE_DAEMON`, and the test reads that variable from the ambient environment. Owner: unassigned.
   - `tests/fixtures/hub_guard.py` does not run `refuse_symlink_traversal` (`src/gobby/cli/hub_backup/_integrity.py`) on the rehearsal profile path, as `src/gobby/cli/hub_backup/rehearsal.py` (line 248) does. Owner: unassigned.
   - Neither guard (`tests/fixtures/hub_guard.py`, `crates/gtest-support/src/hub_guard.rs`) compares a rehearsal profile's `postgres_system_identifier` with the live cluster, as `src/gobby/cli/hub_backup/rehearsal.py` (lines 229-232) does. Owner: unassigned.
+- #26200: the full-daemon harness (`crates/gtest-support/src/full_daemon/srt.rs`) no longer runs the SRT installer, which downloads. It seeds `<target>/gobby-test-srt-home` by a real copy of the machine's installed runtime (`GOBBY_HOME`, else `~/.gobby`, then `tools/srt/<pinned version>`, read only as the copy source) and verifies the copy with the checkout's verifier. On a host with node on PATH, full-daemon tests therefore need `gobby install srt` run first from a checkout with the same SRT pins; CI and fresh machines need it before those tests at final validation. A missing or mismatched installed runtime fails setup with that instruction.
 <!-- gport:end found:P0-HARNESS -->
 
 ### P0-DECISIONS
