@@ -84,7 +84,16 @@ impl AgentDefinitionBody {
 
     /// Serialize a validated body as an agent definition document.
     pub fn export_yaml(&self) -> Result<String, serde_yaml::Error> {
-        serde_yaml::to_string(&self.document_body())
+        let mut document = serde_json::json!({"type": "agent"});
+        if let (Some(output), Value::Object(body)) =
+            (document.as_object_mut(), self.document_body())
+        {
+            output.extend(body);
+        }
+        Ok(gobby_core::pyyaml::safe_dump(
+            &gobby_core::json::Json::from(&document),
+            gobby_core::pyyaml::KeyOrder::Insertion,
+        ))
     }
 
     /// Whether this definition passes a restriction check; the wildcard passes every one.
