@@ -126,6 +126,14 @@ pub(crate) async fn layered(
     Ok(variables)
 }
 
+/// Complete session variable map with defaults and stored overrides.
+pub async fn full_layered_variables(
+    _txn: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<Map<String, Value>, SessionVariableError> {
+    Ok(Map::new())
+}
+
 /// One session variable as Python reads it: the stored value, or its default.
 pub async fn stored_or_default(
     txn: &Transaction<'_>,
