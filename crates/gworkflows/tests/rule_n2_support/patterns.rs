@@ -190,7 +190,14 @@ fn compiled_patterns_reuse_and_reject() {
             "{id}: compile"
         );
 
-        if let Some(matches) = row["native_matches"].as_array() {
+        // compile() gives a user pattern's `$` Python's meaning, so the lane reads that
+        // difference row as Python does; the raw engine's own reading stays recorded.
+        let lane_matches = if row["difference"] == "final-newline-anchor" {
+            &row["python_matches"]
+        } else {
+            &row["native_matches"]
+        };
+        if let Some(matches) = lane_matches.as_array() {
             assert!(
                 matches.contains(&Value::Bool(true)) && matches.contains(&Value::Bool(false)),
                 "{id}: every searchable pattern needs positive and negative cases"
