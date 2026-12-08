@@ -29,7 +29,10 @@ const HANG_GUARD: Duration = Duration::from_secs(20);
 const TRAILER: [u8; 64] = [0x5a; 64];
 
 fn watchdog() -> PathBuf {
-    PathBuf::from(std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR").expect("supervisor fixture path"))
+    PathBuf::from(std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR").expect(
+        "GOBBY_TEST_ACP_SUPERVISOR names the acp_supervisor_fixture test binary; cargo nextest \
+         sets it through the gcore-child-fixtures setup script in .config/nextest.toml",
+    ))
 }
 
 fn clear_cloexec(fd: RawFd) -> std::io::Result<()> {

@@ -95,7 +95,8 @@ fn run_provider(observation: OsString) -> anyhow::Result<()> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let Some(mode) = args.next() else {
+    // Run or listed as a test target (`cargo test`, nextest's `--list`): no tests.
+    let Some(mode) = args.next().filter(|mode| mode != "--list") else {
         return ExitCode::SUCCESS;
     };
     if mode == "--fixture-descendant"

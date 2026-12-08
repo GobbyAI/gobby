@@ -17,6 +17,9 @@ default = []
 # The one shared child-process launcher and its private watchdog.
 child-process = ["dep:tokio", "dep:tempfile", "tokio/process", "tokio/io-util", "tokio/net"]
 acp-client = ["child-process"]
+# Test support: the shared fake child driver consumers' tests launch in place of a provider CLI.
+# Only test targets and dev-dependency edges turn it on; it is not part of `full`.
+fake-child = ["child-process"]
 postgres = ["dep:postgres", "dep:postgres-openssl", "dep:base64", "dep:scrypt"]
 postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio"]
 falkor = ["dep:redis"]
@@ -159,6 +162,12 @@ name = "child_tree_fixture"
 path = "tests/child_tree/fixture.rs"
 harness = false
 required-features = ["child-process"]
+
+[[test]]
+name = "fake_child_driver"
+path = "tests/fake_child_driver.rs"
+harness = false
+required-features = ["fake-child"]
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]

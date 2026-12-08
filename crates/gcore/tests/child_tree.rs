@@ -12,7 +12,7 @@ mod adapter;
 #[cfg(unix)]
 #[path = "child_tree/descriptors.rs"]
 mod descriptors;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "fake-child", any(target_os = "macos", target_os = "linux")))]
 #[path = "child_tree/fake_child.rs"]
 mod fake_child;
 #[cfg(target_os = "macos")]
@@ -42,7 +42,10 @@ const DAEMON_ONLY: [&str; 3] = [
 ];
 
 fn fixture() -> PathBuf {
-    PathBuf::from(std::env::var_os("GOBBY_TEST_CHILD_FIXTURE").expect("child fixture path"))
+    PathBuf::from(std::env::var_os("GOBBY_TEST_CHILD_FIXTURE").expect(
+        "GOBBY_TEST_CHILD_FIXTURE names the child_tree_fixture test binary; cargo nextest sets \
+         it through the gcore-child-fixtures setup script in .config/nextest.toml",
+    ))
 }
 
 fn env(pairs: &[(&str, &str)]) -> ProviderEnvironment {

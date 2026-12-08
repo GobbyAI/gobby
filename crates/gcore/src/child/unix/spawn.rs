@@ -208,9 +208,8 @@ impl Launch<'_> {
     }
 }
 
-/// The files a search in the child would try for `program`, made absolute from
-/// the child's directory, and whether they came from a search. A name with a slash names one
-/// file; std notes that macOS reports a relative program under `addchdir_np` as missing after
+/// The files a search in the child would try for `program`, made absolute from the child's
+/// directory, and whether they came from a search. A name with a slash names one file; std notes that macOS reports a relative program under `addchdir_np` as missing after
 /// launching it, so it is never passed relative. A bare name is tried in each `PATH` entry.
 fn candidates(
     program: &OsStr,

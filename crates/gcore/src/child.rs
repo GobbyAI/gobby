@@ -10,6 +10,8 @@ use std::ffi::OsString;
 
 mod cleanup;
 pub(crate) mod env;
+#[cfg(all(feature = "fake-child", any(target_os = "macos", target_os = "linux")))]
+pub mod fake;
 mod owned;
 mod run;
 mod survive;

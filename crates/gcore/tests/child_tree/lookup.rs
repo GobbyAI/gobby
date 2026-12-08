@@ -88,25 +88,62 @@ async fn a_bare_name_searches_the_child_path_and_keeps_each_found_files_error() 
 
     // Found on the child's PATH, which the parent's does not name.
     place(&bin, "s13-run", &runnable(&marker("run")), 0o755);
-    assert_eq!(launch("s13-run", root, &path).await, Ok(()), "a name on the child PATH");
-    assert!(marker("run").exists(), "the script found on the child PATH did not run");
+    assert_eq!(
+        launch("s13-run", root, &path).await,
+        Ok(()),
+        "a name on the child PATH"
+    );
+    assert!(
+        marker("run").exists(),
+        "the script found on the child PATH did not run"
+    );
 
     // A relative entry and an empty entry are both resolved from the child's working directory.
-    place(&root.join("rel"), "s13-rel", &runnable(&marker("rel")), 0o755);
-    assert_eq!(launch("s13-rel", root, "rel").await, Ok(()), "a relative PATH entry");
-    assert!(marker("rel").exists(), "the script under a relative entry did not run");
+    place(
+        &root.join("rel"),
+        "s13-rel",
+        &runnable(&marker("rel")),
+        0o755,
+    );
+    assert_eq!(
+        launch("s13-rel", root, "rel").await,
+        Ok(()),
+        "a relative PATH entry"
+    );
+    assert!(
+        marker("rel").exists(),
+        "the script under a relative entry did not run"
+    );
     place(root, "s13-cwd", &runnable(&marker("cwd")), 0o755);
     let with_empty = format!("{}:", empty.display());
-    assert_eq!(launch("s13-cwd", root, &with_empty).await, Ok(()), "an empty PATH entry");
-    assert!(marker("cwd").exists(), "the script under an empty entry did not run");
+    assert_eq!(
+        launch("s13-cwd", root, &with_empty).await,
+        Ok(()),
+        "an empty PATH entry"
+    );
+    assert!(
+        marker("cwd").exists(),
+        "the script under an empty entry did not run"
+    );
 
     // Nothing by that name anywhere.
-    assert_eq!(launch("s13-missing", root, &path).await, Err(Some(libc::ENOENT)), "missing");
+    assert_eq!(
+        launch("s13-missing", root, &path).await,
+        Err(Some(libc::ENOENT)),
+        "missing"
+    );
 
     // Found, but only without execute permission.
     place(&bin, "s13-plain", &runnable(&marker("plain")), 0o644);
-    assert_eq!(launch("s13-plain", root, &path).await, Err(Some(libc::EACCES)), "plain file");
-    assert!(!marker("plain").exists(), "a file without execute permission ran");
+    assert_eq!(
+        launch("s13-plain", root, &path).await,
+        Err(Some(libc::EACCES)),
+        "plain file"
+    );
+    assert!(
+        !marker("plain").exists(),
+        "a file without execute permission ran"
+    );
 
     // Found but unrunnable: the search reports the file's own error, as a launch by path does.
     place(&bin, "s13-foreign", &foreign_binary(), 0o755);
@@ -126,11 +163,23 @@ async fn a_bare_name_searches_the_child_path_and_keeps_each_found_files_error() 
 
     // A found file the system cannot execute does not end the search: a later entry still runs.
     let unexecutable = root.join("unexecutable");
-    place(&unexecutable, "s13-later", b": no interpreter line\n", 0o755);
+    place(
+        &unexecutable,
+        "s13-later",
+        b": no interpreter line\n",
+        0o755,
+    );
     place(&bin, "s13-later", &runnable(&marker("later")), 0o755);
     let both = format!("{}:{}", unexecutable.display(), bin.display());
-    assert_eq!(launch("s13-later", root, &both).await, Ok(()), "a later runnable entry");
-    assert!(marker("later").exists(), "the search stopped at an unexecutable file");
+    assert_eq!(
+        launch("s13-later", root, &both).await,
+        Ok(()),
+        "a later runnable entry"
+    );
+    assert!(
+        marker("later").exists(),
+        "the search stopped at an unexecutable file"
+    );
 
     // With nothing runnable after it, that file's ENOEXEC is the answer.
     let alone = format!("{}:{}", unexecutable.display(), empty.display());
