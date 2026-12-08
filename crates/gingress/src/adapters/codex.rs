@@ -216,7 +216,7 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
             input.insert("workdir".into(), json!(cwd));
         }
         data.insert("tool_input".into(), Value::Object(input));
-        data.insert("tool_result".into(), json!({"command": result.command, "cwd": result.cwd, "exit_code": result.exit_code, "success": result.success, "output": result.output}));
+        data.insert("tool_result".into(), json!({"command": result.command, "cwd": result.cwd, "exit_code": result.exit_code, "success": result.success, "output": result.output, "outcome_provenance": "codex.event_msg.command_execution"}));
         normalize_tool_outcome(
             data,
             Some(result.success),
