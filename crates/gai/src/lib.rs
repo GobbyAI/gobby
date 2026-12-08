@@ -15,6 +15,7 @@ pub mod switch {}
 
 use std::sync::Arc;
 
+use gobby_core::postgres_pool::Pool;
 use tokio::sync::watch;
 
 pub use families::{AI, AI_EMBEDDING_SWITCH, DormantFamily, PROVIDERS};
@@ -30,6 +31,7 @@ pub struct AiState {
     secrets: Arc<dyn SecretSource>,
     host: Arc<dyn AiHost>,
     version_gate: VersionGate,
+    serve_pool: Option<Arc<Pool>>,
 }
 
 impl AiState {
@@ -38,12 +40,27 @@ impl AiState {
         secrets: Arc<dyn SecretSource>,
         host: Arc<dyn AiHost>,
     ) -> Arc<AiState> {
+        Self::with_serve_pool(config, secrets, host, None)
+    }
+
+    /// Construct family state with the daemon's optional serve pool.
+    pub fn with_serve_pool(
+        config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
+        secrets: Arc<dyn SecretSource>,
+        host: Arc<dyn AiHost>,
+        serve_pool: Option<Arc<Pool>>,
+    ) -> Arc<AiState> {
         Arc::new(AiState {
             config,
             secrets,
             host,
             version_gate: VersionGate::default(),
+            serve_pool,
         })
+    }
+
+    pub fn serve_pool(&self) -> Option<Arc<Pool>> {
+        self.serve_pool.clone()
     }
 
     /// The configuration snapshot published most recently, if one has been captured.
