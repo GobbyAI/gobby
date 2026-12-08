@@ -149,23 +149,25 @@ impl Registry {
         request: SkillUpdate,
     ) -> Result<SkillDetails, DomainError> {
         let changes = changes(request)?;
-        let (description, metadata) = self
+        let details = self
             .pool
             .transaction(None, async |tx| -> Result<_, Failure> {
                 if !changes.is_empty() && !repo::update(tx, id, &changes).await? {
                     return Err(missing(id));
                 }
-                repo::details(tx, id).await?.ok_or_else(|| missing(id))
+                let (description, metadata) =
+                    repo::details(tx, id).await?.ok_or_else(|| missing(id))?;
+                let metadata = metadata
+                    .map(|text| serde_json::from_str::<Value>(&text))
+                    .transpose()
+                    .map_err(DomainError::internal)?;
+                Ok(SkillDetails {
+                    description,
+                    metadata,
+                })
             })
             .await?;
-        let metadata = metadata
-            .map(|text| serde_json::from_str::<Value>(&text))
-            .transpose()
-            .map_err(DomainError::internal)?;
-        Ok(SkillDetails {
-            description,
-            metadata,
-        })
+        Ok(details)
     }
 }
 

@@ -227,3 +227,27 @@ async fn http_update_retains_absent_fields() -> Result<()> {
     assert_eq!(stored.get::<_, Value>(1), json!({"category": "synthetic"}));
     Ok(())
 }
+
+#[tokio::test]
+async fn update_rolls_back_when_legacy_metadata_cannot_be_decoded() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let id = fixture.skill("synthetic-legacy-metadata", None).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE skills SET metadata = '{\"legacy_number\":1e400}'::jsonb WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+    let registry = fixture.registry(|_| {})?;
+    let request: SkillUpdate = serde_json::from_str(r#"{"description":"Revised"}"#)?;
+    assert!(registry.update(id, request).await.is_err());
+    let stored = fixture
+        .client
+        .query_one("SELECT description FROM skills WHERE id = $1", &[&id])
+        .await?;
+    assert_eq!(stored.get::<_, String>(0), "Original");
+    Ok(())
+}
