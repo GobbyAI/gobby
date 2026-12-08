@@ -873,3 +873,31 @@ async fn remote_http_worktree_delete_dispatches_to_owner() -> Result<()> {
 async fn remote_http_clone_delete_dispatches_to_owner() -> Result<()> {
     remote_http(Kind::Clone, "delete-node-clone-removed-deletes-the-row").await
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_delete_obeys_existing_node_removal_lock() -> Result<()> {
+    use gobby_daemon::nodes::agents::removal_lock::RemovalLock;
+
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let lock = RemovalLock::acquire(&fixture.checkout)?.context("fixture holds the node lock")?;
+    let lock_name = format!(".{}.removal.lock", fixture.kind.branch());
+    let lock_path = fixture
+        .checkout
+        .parent()
+        .context("checkout parent")?
+        .join(lock_name);
+    assert!(lock_path.is_file(), "same per-tree lock as node removal");
+    let reply = fixture
+        .mcp_delete(&json!({"worktree_id": fixture.id}))
+        .await;
+    assert_eq!(
+        reply["error_code"], "worktree_removal_in_progress",
+        "native local delete must respect an existing node removal lock"
+    );
+    assert_eq!(reply["success"], false);
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    drop(lock);
+    Ok(())
+}
