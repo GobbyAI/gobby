@@ -7,6 +7,7 @@ use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
+use gobby_daemon::lifecycle::pid_file::{InheritedClaimError, InheritedClaimInput};
 use gobby_daemon::lifecycle::reexec::{ReexecTarget, reexec_self};
 use gobby_daemon::logging;
 use gobby_daemon::periodic::sweep::run_sweep_cli;
@@ -85,8 +86,10 @@ const INHERITED_IDENTITY: [&str; 8] = [
 ];
 
 fn main() -> Result<()> {
+    // SAFETY: this is the first statement of `main`, so no other thread reads the environment.
+    let inherited = unsafe { InheritedClaimInput::capture() };
     for name in INHERITED_IDENTITY {
-        // SAFETY: this is the first statement of `main`, so no other thread reads the environment.
+        // SAFETY: still before any thread, logging, runtime or subprocess exists.
         unsafe { std::env::remove_var(name) };
     }
     // Before any thread exists: the local offset read is refused once others run.
@@ -94,6 +97,10 @@ fn main() -> Result<()> {
     logging::capture_local_offset();
     let target = ReexecTarget::capture();
     let cli = Cli::parse();
+    // Only `serve` may adopt a handed-over claim; any other command refuses it unread.
+    if inherited.is_some() && !matches!(cli.command, Command::Serve { .. }) {
+        return Err(InheritedClaimError::WrongCommand.into());
+    }
     let verifying = matches!(
         &cli.command,
         Command::Schema {
@@ -127,7 +134,7 @@ fn main() -> Result<()> {
             if let Some(pid) = after_pid {
                 gobby_daemon::lifecycle::reexec::await_predecessor(pid)?;
             }
-            serve(target)
+            serve(target, inherited)
         }
         Command::CompareReport { since } => compare_report(since),
     };
@@ -143,8 +150,11 @@ fn main() -> Result<()> {
 
 /// Serves, then re-executes `target` when a restart asked for it. A re-exec that fails exits 1,
 /// and the service manager starts gdaemon again.
-fn serve(target: std::io::Result<ReexecTarget>) -> Result<()> {
-    match gobby_daemon::serve::run()? {
+fn serve(
+    target: std::io::Result<ReexecTarget>,
+    inherited: Option<InheritedClaimInput>,
+) -> Result<()> {
+    match gobby_daemon::serve::run(inherited)? {
         ServeExit::Exit => Ok(()),
         ServeExit::ReExec => {
             let error = match target {

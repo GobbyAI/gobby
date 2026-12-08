@@ -1,0 +1,252 @@
+use std::path::Path;
+use std::sync::mpsc;
+
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+use super::*;
+
+const MACHINE: &str = "a2455878-b6d4-459a-a62f-46bde6b94965";
+
+fn run_database() -> RunDatabase {
+    let base = database_url_for_tests().expect("isolated DATABASE_URL");
+    let guard = check_test_hub(Some(&base), &|name| std::env::var(name).ok(), None)
+        .expect("guarded test hub");
+    let run = start_run_database(&guard).expect("run database");
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    gobby_core::schema::SchemaRunner::new(&mut conn, "public")
+        .expect("schema runner")
+        .apply()
+        .expect("apply schema");
+    run
+}
+
+fn hub() -> PruneHub<'static> {
+    PruneHub {
+        machine_id: MACHINE,
+        falkor: None,
+        qdrant: None,
+        indexing: IndexingConfig::default(),
+    }
+}
+
+#[test]
+fn the_global_lock_skips_or_waits() {
+    let run = run_database();
+    let database_url = run.url();
+    let guard = enter(PruneEntry::Wait).expect("hold global prune lock");
+    assert!(
+        prune_all(database_url, &hub(), 1, PruneEntry::Skip, false)
+            .expect("scheduled entry checks the held lock")
+            .is_none()
+    );
+
+    std::thread::scope(|scope| {
+        let (started, ready) = mpsc::channel();
+        let waiting = scope.spawn(move || {
+            started.send(()).expect("notify that waiter started");
+            prune_all(database_url, &hub(), 1, PruneEntry::Wait, false)
+        });
+        ready.recv().expect("waiter started");
+        let finished_while_held = waiting.is_finished();
+        drop(guard);
+        let outcome = waiting
+            .join()
+            .expect("waiter joined")
+            .expect("prune succeeds")
+            .expect("operator obtains the released lock");
+        assert!(
+            !finished_while_held,
+            "operator finished with lock still held"
+        );
+        assert!(outcome.completed.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert!(outcome.skipped.is_empty());
+    });
+}
+
+fn seed_checkout(conn: &mut Client, root: &Path) -> String {
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(root)
+            .status()
+            .expect("initialize fixture checkout")
+            .success()
+    );
+    let project: String = conn.query_one(
+        "INSERT INTO projects (id, name) VALUES (gen_random_uuid(), 'prune core fixture') RETURNING id::text", &[],
+    ).expect("registry project").get(0);
+    std::fs::create_dir(root.join(".gobby")).expect("metadata directory");
+    std::fs::write(
+        root.join(".gobby/project.json"),
+        json!({"id": project}).to_string(),
+    )
+    .expect("checkout marker");
+    conn.execute(
+        "WITH owner AS (
+            INSERT INTO users (id, email, name, password_hash)
+            VALUES (gen_random_uuid(), 'prune-core@example.invalid', 'Fixture user', 'unused') RETURNING id
+         ) INSERT INTO machines (id, hostname, owner_user_id)
+           SELECT $1::text::uuid, 'prune-core-fixture', id FROM owner",
+        &[&MACHINE],
+    ).expect("hub machine");
+    conn.execute(
+        "INSERT INTO code_indexed_projects (id) VALUES ($1::text::uuid)",
+        &[&project],
+    )
+    .expect("index project");
+    conn.execute(
+        "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[
+            &MACHINE,
+            &project,
+            &root.to_str().expect("fixture checkout path"),
+        ],
+    )
+    .expect("hub selector");
+    project
+}
+
+#[test]
+fn active_projects_prune_content_by_retention() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    let project = seed_checkout(&mut conn, root.path());
+    conn.execute(
+        "INSERT INTO code_indexed_files
+            (id, project_id, file_path, language, content_hash, graph_synced, vectors_synced,
+             indexed_at, last_referenced_at)
+         VALUES
+            (gen_random_uuid(), $1::text::uuid, 'old.py', 'python', 'old', false, false,
+             now() - interval '3 days', now() - interval '3 days'),
+            (gen_random_uuid(), $1::text::uuid, 'recent.py', 'python', 'recent', false, false, now(), now()),
+            (gen_random_uuid(), $1::text::uuid, 'kept.py', 'python', 'kept', true, true,
+             now() - interval '3 days', now() - interval '3 days')",
+        &[&project],
+    ).expect("content versions");
+    conn.execute(
+        "INSERT INTO code_indexed_file_states (machine_id, project_id, file_path, content_hash)
+         VALUES ($1::text::uuid, $2::text::uuid, 'kept.py', 'kept')",
+        &[&MACHINE, &project],
+    )
+    .expect("referenced version");
+
+    let outcome = prune_all(run.url(), &hub(), 2, PruneEntry::Wait, false)
+        .expect("prune succeeds")
+        .expect("operator outcome");
+    let hashes: Vec<String> = conn.query(
+        "SELECT content_hash FROM code_indexed_files WHERE project_id = $1::text::uuid ORDER BY content_hash",
+        &[&project],
+    ).expect("remaining content").iter().map(|row| row.get(0)).collect();
+    assert_eq!(outcome.completed, [project]);
+    assert!(outcome.failed.is_empty());
+    assert!(outcome.skipped.is_empty());
+    assert_eq!(hashes, ["kept", "recent"]);
+}
+
+#[test]
+fn prune_all_defers_skips_and_ignores_foreign_rows() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    let pending = seed_checkout(&mut conn, root.path());
+    conn.execute(
+        "INSERT INTO code_indexed_files
+            (id, project_id, file_path, language, content_hash, graph_synced, vectors_synced,
+             graph_sync_attempted_at, indexed_at, last_referenced_at)
+         VALUES
+            (gen_random_uuid(), $1::text::uuid, 'pending.py', 'python', 'pending', false, true,
+             now() - interval '1 day', now() - interval '1 day', now() - interval '1 day'),
+            (gen_random_uuid(), $1::text::uuid, 'old.py', 'python', 'old', false, false,
+             NULL, now() - interval '3 days', now() - interval '3 days')",
+        &[&pending],
+    )
+    .expect("seed pending and old versions");
+    conn.execute(
+        "INSERT INTO code_indexed_file_states (machine_id, project_id, file_path, content_hash)
+         VALUES ($1::text::uuid, $2::text::uuid, 'pending.py', 'pending')",
+        &[&MACHINE, &pending],
+    )
+    .expect("select pending version");
+
+    let foreign_machine = Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         SELECT $1, 'prune-foreign', owner_user_id FROM machines WHERE id = $2::text::uuid",
+        &[&foreign_machine, &MACHINE],
+    )
+    .expect("seed foreign machine");
+    let machine = db::id_param(MACHINE).expect("hub machine id");
+    let empty = Uuid::new_v4();
+    let unregistered = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let deleted = Uuid::new_v4();
+    let missing = root.path().join("missing");
+    let missing = missing.to_str().expect("UTF-8 checkout path");
+    conn.execute(
+        "INSERT INTO projects (id, name, deleted_at) VALUES ($1, 'soft-deleted', now())",
+        &[&deleted],
+    )
+    .expect("seed soft-deleted registry row");
+    for (machine, project, root) in [
+        (machine, empty, ""),
+        (machine, unregistered, missing),
+        (foreign_machine, foreign, missing),
+        (foreign_machine, deleted, missing),
+    ] {
+        conn.execute(
+            "INSERT INTO code_indexed_projects (id) VALUES ($1)",
+            &[&project],
+        )
+        .expect("seed indexed project");
+        conn.execute(
+            "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+             VALUES ($1, $2, $3)",
+            &[&machine, &project, &root],
+        )
+        .expect("seed project selector");
+    }
+    let mut lock_conn = connect_readwrite_without_grant(run.url()).expect("lock session");
+    let mut lock = lock_conn.transaction().expect("lock transaction");
+    lock.query_one(
+        "SELECT pg_advisory_xact_lock($1)",
+        &[&index_lock::project_lock_key(&deleted.to_string())],
+    )
+    .expect("hold the deleted project lock");
+
+    let mut outcome = prune_all(run.url(), &hub(), 1, PruneEntry::Wait, false)
+        .expect("prune succeeds")
+        .expect("operator outcome");
+    outcome.completed.sort();
+    let mut completed = vec![pending.clone(), unregistered.to_string()];
+    completed.sort();
+    assert_eq!(outcome.completed, completed);
+    assert!(outcome.failed.is_empty());
+    assert_eq!(outcome.skipped.len(), 2);
+    assert!(
+        outcome
+            .skipped
+            .contains(&json!({"project_id": empty.to_string(), "reason": "missing_root"}))
+    );
+    assert!(
+        outcome
+            .skipped
+            .contains(&json!({"project_id": deleted.to_string(), "reason": "skipped_locked"}))
+    );
+
+    let remaining: Vec<Uuid> = conn
+        .query("SELECT project_id FROM code_indexed_project_states", &[])
+        .expect("remaining selectors")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(remaining.contains(&foreign));
+    assert!(remaining.contains(&deleted));
+    assert!(!remaining.contains(&unregistered));
+    assert!(conn.query_opt(
+        "SELECT 1 FROM code_indexed_files WHERE project_id = $1::text::uuid AND content_hash = 'old'", &[&pending],
+    ).expect("deferred content").is_some());
+}

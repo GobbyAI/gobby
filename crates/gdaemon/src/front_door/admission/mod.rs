@@ -569,7 +569,7 @@ async fn agent_bearer(
 }
 
 /// The wall clock in Unix seconds, the clock Python checks a token's expiry against.
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
