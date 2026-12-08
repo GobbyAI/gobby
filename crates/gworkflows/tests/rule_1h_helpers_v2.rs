@@ -584,6 +584,29 @@ fn credential_literal_limit_counts_characters() {
 }
 
 #[test]
+fn credential_literal_nested_fold_depth_counts_characters() {
+    // Real-input pair mirroring the Python car pin in
+    // tests/hooks/test_credential_literal_fold_cap.py: each level of the synthetic two-slot format doubles the folded value, so depth N folds
+    // 2^N characters. Depth 16 folds 65,536 (at the cap); depth 17 folds 131,072.
+    // The interpreter command is classified only; it is never executed.
+    for (depth, expected) in [
+        (16, json!({"protected": false})),
+        (17, json!({"protected": true, "cause": "fold"})),
+    ] {
+        let mut body = String::from("\"x\"");
+        for _ in 0..depth {
+            body = format!("\"{{0}}{{0}}\".format({body})");
+        }
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": format!("python -c '{body}'"), "home": "/synthetic/home"}),
+            [],
+            Ok(expected),
+        );
+    }
+}
+
+#[test]
 fn credential_literal_body_limit_accumulates_plain_values() {
     // Ordinary, bounded literal values: no nested expansion or execution.
     let item = format!("\"{}\"", "x".repeat(60_000));
