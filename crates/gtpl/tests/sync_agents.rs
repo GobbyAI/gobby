@@ -6,12 +6,15 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_templates::sync::agents::{AgentFile, sync_bundled_agents};
+use gobby_templates::sync::startup::{StartupFiles, sync_startup_content};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use postgres::Client;
 use postgres::fallible_iterator::FallibleIterator;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
+
+mod common;
 
 const PROJECT_ID: &str = "7f3c0b6e-1d2a-4c55-9e10-00000000c7a1";
 const AGENTS: &str = "agent_definitions";
@@ -385,6 +388,78 @@ fn agent_sync_preserves_scope_shadows_and_manual_deletion() {
     assert_eq!(cases.len(), 2);
     for case in cases {
         replay(&mut fixture, case, &oracle);
+    }
+}
+
+fn synthetic_step_agent(name: &str) -> String {
+    format!(
+        r#"name: {name}
+prompts: {{agent: synthetic prompt}}
+workflows: {{rule_selectors: {{}}}}
+step_workflow:
+  steps:
+    - name: begin
+      transitions:
+        - to: finish
+          when: "variables.get('ready')"
+    - name: finish
+  exit_condition: "current_step == 'finish'"
+"#
+    )
+}
+
+#[test]
+fn stale_fence_refuses_agent_parent_child_publication_and_orphan_cleanup() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let tree = |name| {
+        BTreeMap::from([(
+            format!("shared/workflows/agents/{name}.yaml"),
+            synthetic_step_agent(name),
+        )])
+    };
+    let seeded = fixture.sync(&tree("synth-previous"));
+    assert_eq!(seeded["synced"], 1, "agent seed failed: {seeded}");
+    let before = (fixture.rows(), fixture.revisions());
+    assert_eq!(before.0[STEPS].as_array().unwrap().len(), 1);
+    common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let report = fixture.sync(&tree("synth-replacement"));
+
+    assert_eq!((fixture.rows(), fixture.revisions()), before);
+    assert!(!report["errors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn native_startup_leaves_agent_publication_and_retirement_dormant() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let previous = BTreeMap::from([(
+        "shared/workflows/agents/synth-previous.yaml".to_owned(),
+        synthetic_step_agent("synth-previous"),
+    )]);
+    let seeded = fixture.sync(&previous);
+    assert_eq!(seeded["synced"], 1, "agent seed failed: {seeded}");
+    let initial = (fixture.rows(), fixture.revisions());
+    let replacement = synthetic_step_agent("synth-new");
+    let new_agents = [AgentFile {
+        relative_path: Path::new("workflows/agents/synth-new.yaml"),
+        contents: Ok(&replacement),
+    }];
+
+    for agents in [None, Some(&[][..]), Some(new_agents.as_slice())] {
+        fixture.runtime.block_on(sync_startup_content(
+            &fixture.pool,
+            StartupFiles {
+                agents,
+                ..StartupFiles::default()
+            },
+        ));
+        assert_eq!((fixture.rows(), fixture.revisions()), initial);
     }
 }
 

@@ -3,6 +3,7 @@
 pub mod agent_model;
 mod agent_store;
 pub mod prompt_loader;
+pub mod retention;
 pub mod rule_digest;
 mod rule_disposition;
 pub mod rule_normalization;

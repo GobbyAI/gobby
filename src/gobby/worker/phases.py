@@ -83,6 +83,11 @@ class PhaseDriver:
         return self._gate.unusable
 
     @property
+    def content_check_skipped(self) -> bool:
+        """Whether the refusal phase successfully skipped its bundled-content check."""
+        return False
+
+    @property
     def ready(self) -> bool:
         return self._next == len(PHASE_ORDER) and not self._gate.unusable
 

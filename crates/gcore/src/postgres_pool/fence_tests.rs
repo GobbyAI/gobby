@@ -146,6 +146,92 @@ fn stale(outcome: Result<(), TransactionError>) -> Option<StaleAuthority> {
 }
 
 #[tokio::test]
+async fn savepoint_statement_failure_allows_fenced_sibling_commit() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&pool, "existing").await?;
+
+    // Exercise the existing facade's raw statement path until it has a scoped savepoint.
+    let outcome = pool
+        .transaction(None, async |txn| {
+            txn.execute("SAVEPOINT file_attempt", &[]).await?;
+            txn.execute(
+                "INSERT INTO writes (id) VALUES ('child-before-failure')",
+                &[],
+            )
+            .await?;
+            let duplicate = txn
+                .execute("INSERT INTO writes (id) VALUES ('existing')", &[])
+                .await;
+            assert!(matches!(duplicate, Err(TransactionError::Server(error))
+            if error.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)));
+            txn.execute("ROLLBACK TO SAVEPOINT file_attempt", &[])
+                .await?;
+            txn.execute("RELEASE SAVEPOINT file_attempt", &[]).await?;
+            let holders = scratch
+                .fence_holders()
+                .await
+                .map_err(|_| TransactionError::Aborted)?;
+            assert_eq!(
+                holders.len(),
+                1,
+                "child rollback must retain the outer fence"
+            );
+            txn.execute("INSERT INTO writes (id) VALUES ('sibling')", &[])
+                .await?;
+            Ok::<_, TransactionError>(())
+        })
+        .await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        outcome.is_ok(),
+        "child rollback must allow sibling commit: {outcome:?}"
+    );
+    assert_eq!(written, ["existing", "sibling"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_outer_fence_refuses_savepoint_body_and_siblings() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&pool, "existing").await?;
+    scratch.rotate(2).await?;
+    let mut entered = false;
+
+    let outcome = pool
+        .transaction(None, async |txn| {
+            entered = true;
+            txn.execute("SAVEPOINT file_attempt", &[]).await?;
+            txn.execute("INSERT INTO writes (id) VALUES ('child')", &[])
+                .await?;
+            txn.execute("RELEASE SAVEPOINT file_attempt", &[]).await?;
+            txn.execute("INSERT INTO writes (id) VALUES ('sibling')", &[])
+                .await?;
+            Ok(())
+        })
+        .await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert_eq!(stale(outcome), Some(ROTATED));
+    assert!(
+        !entered,
+        "stale authority must refuse before the outer callback"
+    );
+    assert_eq!(written, ["existing"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn armed_transaction_refuses_a_rotated_epoch() -> Result<()> {
     let Some(url) = database_url() else {
         return Ok(());

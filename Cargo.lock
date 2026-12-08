@@ -2833,6 +2833,7 @@ dependencies = [
  "gobby-projects",
  "gobby-runtime",
  "gobby-source",
+ "gobby-templates",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -3022,6 +3023,7 @@ dependencies = [
  "toml",
  "toml_parser",
  "unicode-properties",
+ "url",
  "uuid",
  "yaml_serde",
 ]

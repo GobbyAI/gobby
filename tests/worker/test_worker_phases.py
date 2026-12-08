@@ -25,10 +25,19 @@ from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import BootstrapConfig
 from gobby.runner import GobbyRunner
 from gobby.runner_init import StartRefusal
+from gobby.worker.facade import WorkerFacade
 from gobby.worker.gate import phase_scope
+from gobby.worker.ops import OPS
 from gobby.worker.phase_ids import InitPhase, PhaseStatus
 from gobby.worker.phases import UNUSABLE, PhaseDriver, PhaseOutcome
 from tests.fixtures.bundled_references import bundled_references
+from tests.worker.test_worker_protocol import (
+    CREDENTIAL,
+    envelope,
+    handshake_bytes,
+    initialize_bytes,
+    send,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = ROOT / "tests/contracts/runner_lifecycle.json"
@@ -221,6 +230,40 @@ async def test_real_refusal_marks_unusable_before_rollback(monkeypatch: pytest.M
     assert seams.unusable_at_rollback == [True]
     assert driver.unusable
     assert await driver.initialize(InitPhase.STARTUP_CONTENT) is UNUSABLE
+
+
+async def test_native_content_owner_skips_the_real_runner_dirty_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seams = _Seams(refusal_message="synthetic dirty checkout")
+    _patch_phase_seams(monkeypatch, seams)
+    facade = WorkerFacade(
+        credential=CREDENTIAL,
+        ops=OPS,
+        create=functools.partial(GobbyRunner.create, None, False),
+    )
+
+    assert "result" in await send(facade, handshake_bytes())
+    storage = await send(facade, initialize_bytes("storage_and_config"))
+    assert storage["result"]["status"] == "ready"
+    skipped = await send(
+        facade,
+        envelope("initialize", {"phase": "content_refusal", "check_bundled_content": False}),
+    )
+    if "error" in skipped:
+        # Let the old runner finish its refusal path before the assertion fails.
+        await send(facade, initialize_bytes("content_refusal"))
+    assert skipped.get("result", {}).get("status") == "ready", skipped
+    assert seams.events == ["storage"]
+
+    content = await send(
+        facade, envelope("initialize", {"phase": "startup_content", "sync_bundled": False})
+    )
+    assert content["result"]["status"] == "ready"
+    for phase in (InitPhase.CONFIG_RUNTIME, InitPhase.RUNTIME_SERVICES):
+        reply = await send(facade, initialize_bytes(phase))
+        assert reply["result"]["status"] == "ready"
+    assert seams.events == ["storage", "content", "runtime.start", "build_root", "services"]
 
 
 async def test_create_passes_config_path_and_verbose(monkeypatch: pytest.MonkeyPatch) -> None:

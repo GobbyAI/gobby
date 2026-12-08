@@ -1,3 +1,5 @@
+mod common;
+
 mod database {
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -303,6 +305,30 @@ mod database {
         assert_eq!(second.skipped, candidates);
         assert_eq!(fixture.stamps(), stamps);
         assert_eq!(fixture.revision(), revision);
+    }
+
+    #[test]
+    fn stale_fence_refuses_pipeline_publication_and_orphan_cleanup() {
+        let Some(db) = isolated_database() else {
+            return;
+        };
+        let mut fixture = Fixture::new(&db);
+        let tree = |name| {
+            BTreeMap::from([(
+                format!("shared/workflows/pipelines/{name}.yaml"),
+                Ok(format!(
+                    "name: {name}\ntype: pipeline\nsteps: [{{id: one, exec: 'true'}}]\n"
+                )),
+            )])
+        };
+        assert_eq!(fixture.sync(&tree("synth-previous"))["synced"], 1);
+        let before = (fixture.rows(), fixture.revision());
+        crate::common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+        let report = fixture.sync(&tree("synth-replacement"));
+
+        assert_eq!((fixture.rows(), fixture.revision()), before);
+        assert!(!report["errors"].as_array().unwrap().is_empty());
     }
 
     #[test]

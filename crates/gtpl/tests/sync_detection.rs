@@ -9,11 +9,15 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_templates::sync::detection::{
     DetectionFile, save_user_detection_manifest, sync_bundled_detection_manifests,
 };
+use gobby_templates::sync::prompts::{PromptFile, sync_bundled_prompts};
+use gobby_templates::sync::startup::{StartupFiles, sync_startup_content};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use postgres::Client;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
+
+mod common;
 
 const CATALOG: &str = include_str!("../../../tests/contracts/catalog/catalog_tpl/sync.json");
 type Tree = BTreeMap<String, String>;
@@ -110,6 +114,148 @@ impl Fixture {
             .map(|row| serde_json::from_str(row.get(0)).unwrap())
             .collect()
     }
+}
+
+#[test]
+fn stale_fence_refuses_detection_publication_and_orphan_cleanup() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let previous = Tree::from([(
+        "shared/detection/previous.toml".to_owned(),
+        manifest("previous", "1"),
+    )]);
+    assert_eq!(fixture.sync(&previous)["synced"], 1);
+    let before = fixture.rows();
+    common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let result = fixture.try_sync(&Tree::from([(
+        "shared/detection/replacement.toml".to_owned(),
+        manifest("replacement", "1"),
+    )]));
+
+    assert_eq!(
+        fixture.rows(),
+        before,
+        "both writers must refuse a stale epoch"
+    );
+    assert!(result.is_err(), "the publisher must report fence refusal");
+}
+
+#[test]
+fn native_startup_distinguishes_missing_and_empty_content_directories() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let previous = Tree::from([(
+        "shared/detection/previous.toml".to_owned(),
+        manifest("previous", "1"),
+    )]);
+    assert_eq!(fixture.sync(&previous)["synced"], 1);
+    fixture.save_user(&manifest("custom", "1")).unwrap();
+    let prompt_source = std::env::temp_dir().join("prompts/startup-probe.md");
+    let previous_prompt = PromptFile {
+        relative_path: Path::new("prompts/startup-probe.md"),
+        source_path: &prompt_source,
+        contents: Ok("A synthetic prompt.\n"),
+    };
+    let report = fixture
+        .runtime
+        .block_on(sync_bundled_prompts(&fixture.pool, &[previous_prompt]));
+    assert_eq!(report.synced, 1, "{:?}", report.errors);
+    let prompt_count = |client: &mut Client| -> i64 {
+        client
+            .query_one("SELECT count(*) FROM prompts WHERE scope = 'bundled'", &[])
+            .unwrap()
+            .get(0)
+    };
+    let before = fixture.rows();
+
+    fixture
+        .runtime
+        .block_on(sync_startup_content(&fixture.pool, StartupFiles::default()));
+    assert_eq!(
+        fixture.rows(),
+        before,
+        "missing directory must not prune detection"
+    );
+    assert_eq!(
+        prompt_count(&mut fixture.client),
+        1,
+        "missing directory must not prune prompts"
+    );
+
+    fixture.runtime.block_on(sync_startup_content(
+        &fixture.pool,
+        StartupFiles {
+            detection: Some(&[]),
+            prompts: Some(&[]),
+            ..StartupFiles::default()
+        },
+    ));
+    let rows = fixture.rows();
+    assert_eq!(
+        (rows.len(), prompt_count(&mut fixture.client)),
+        (1, 0),
+        "complete empty scans prune bundled detection and prompt rows"
+    );
+    assert_eq!(rows[0]["provider_id"], "custom");
+}
+
+#[test]
+fn native_startup_keeps_later_publications_after_a_kind_fails() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let prompt = PromptFile {
+        relative_path: Path::new("prompts/startup-probe.md"),
+        source_path: Path::new("prompts/startup-probe.md"),
+        contents: Err("synthetic unreadable prompt"),
+    };
+    let body = manifest("startprobe", "1");
+    let detection = DetectionFile {
+        relative_path: Path::new("detection/startprobe.toml"),
+        contents: Ok(&body),
+    };
+
+    fixture.runtime.block_on(sync_startup_content(
+        &fixture.pool,
+        StartupFiles {
+            prompts: Some(&[prompt]),
+            detection: Some(&[detection]),
+            ..StartupFiles::default()
+        },
+    ));
+
+    let rows = fixture.rows();
+    assert_eq!(
+        rows.len(),
+        1,
+        "prompt failure must not suppress detection publication"
+    );
+    assert_eq!(rows[0]["provider_id"], "startprobe");
+}
+
+#[test]
+fn stale_fence_refuses_user_detection_save() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let before = fixture.rows();
+    common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let result = fixture.save_user(&manifest("replacement", "1"));
+
+    assert_eq!(
+        fixture.rows(),
+        before,
+        "the stale writer must leave rows unchanged"
+    );
+    assert!(result.is_err(), "the user save must report fence refusal");
 }
 
 #[test]

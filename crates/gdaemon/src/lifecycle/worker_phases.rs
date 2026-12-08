@@ -11,6 +11,7 @@ use super::worker_handshake::{
     ContentSteps, INIT_PHASES, WorkerCallError, WorkerChannel, WorkerSession, perform_initialize,
 };
 use crate::startup::progress::StartupProgress;
+use crate::startup::sequence::NativeContentSteps;
 use gobby_core::family::lifecycle::StartFailure;
 
 /// Why a Rust-mode worker's start did not finish.
@@ -129,6 +130,17 @@ pub fn public_refusal_reason(phase: &'static str) -> String {
     } else {
         "worker refused the start; see the daemon log".to_owned()
     }
+}
+
+/// Entry point for a generation whose template publisher is selected by the daemon.
+pub async fn initialize_phases_with_native_templates<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    steps: ContentSteps,
+    progress: &StartupProgress,
+    _native_templates: Option<&NativeContentSteps>,
+) -> Result<(), WorkerStartError> {
+    initialize_phases(channel, session, steps, progress).await
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ tokio-postgres = "0.7"
 toml = "1"
 toml_parser = { version = "1", default-features = false }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
+url = "2"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
