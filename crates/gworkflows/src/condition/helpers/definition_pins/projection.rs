@@ -5,7 +5,9 @@
 //! `apply_patch` hunk is the empty context line, as `apply_patch` reads it; and the projection
 //! reads the checkout the tool call targets, which the caller passes as `root`. Paths are
 //! confined lexically under `root`, and [`read_checkout_source`] opens every component below it
-//! without following a link (coordinator ruling C).
+//! without following a link (coordinator ruling C). A third: every text the projection would
+//! build, after each edit and each hunk, is held to the source read's `MAX_SOURCE_BYTES` before
+//! it is built, and past it the path refuses as too large; Python projects without a bound.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -325,6 +327,7 @@ pub fn projected_definition_pins(
             let projected = (|| {
                 let mut current = sources.current(files, &target)?;
                 if let Some(content) = text(field(change, "content")) {
+                    within_budget(Some(content.len()))?;
                     return Ok(content.to_owned());
                 }
                 for edit in mappings(field(change, "edits"), change) {
@@ -422,11 +425,27 @@ fn apply_edit(text: &str, edit: &Dict) -> Result<String, ProjectionFailure> {
     if old.is_empty() || !text.contains(&**old) {
         return Err(ProjectionFailure::Edit);
     }
-    Ok(if field(edit, "replace_all").is_some_and(truthy) {
+    let all = field(edit, "replace_all").is_some_and(truthy);
+    let count = if all { text.matches(&**old).count() } else { 1 };
+    within_budget(
+        count
+            .checked_mul(new.len())
+            .and_then(|added| (text.len() - count * old.len()).checked_add(added)),
+    )?;
+    Ok(if all {
         text.replace(&**old, new)
     } else {
         text.replacen(&**old, new, 1)
     })
+}
+
+/// Refuses a projected text whose length passes the source read's budget, or overflows, before
+/// it is built.
+fn within_budget(len: Option<usize>) -> Result<(), ProjectionFailure> {
+    match len {
+        Some(len) if len <= MAX_SOURCE_BYTES => Ok(()),
+        _ => Err(ProjectionFailure::TooLarge),
+    }
 }
 
 /// One file operation of an `apply_patch` body.
@@ -504,12 +523,9 @@ fn apply_hunks(
 ) -> Result<String, ProjectionFailure> {
     let body = |line: &String| line[1..].to_owned();
     if create {
-        return Ok(hunks
-            .iter()
-            .flatten()
-            .filter(|line| line.starts_with('+'))
-            .map(body)
-            .collect());
+        let added = || hunks.iter().flatten().filter(|line| line.starts_with('+'));
+        within_budget(Some(added().map(|line| line.len() - 1).sum()))?;
+        return Ok(added().map(body).collect());
     }
     let mut text = text.to_owned();
     let mut cursor = 0;
@@ -532,6 +548,7 @@ fn apply_hunks(
             index = text[cursor..].find(&old).map(|found| cursor + found);
         }
         let index = index.ok_or(ProjectionFailure::Hunk)?;
+        within_budget((text.len() - old.len()).checked_add(new.len()))?;
         text.replace_range(index..index + old.len(), &new);
         cursor = index + new.len();
     }

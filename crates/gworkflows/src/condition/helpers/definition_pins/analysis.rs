@@ -1,9 +1,10 @@
 //! The parsed-source half of `definition_pins` (`condition_helpers_definition_pins.py:74-191,
 //! 211-337`): bindings, prompt prose, then the pins of every node `ast.walk` reaches.
 //!
-//! Every trace through a binding or a nested expression counts toward a depth and a step budget.
-//! CPython raises `RecursionError` past about 1,000 frames and has no step bound; here either
-//! limit refuses the source, and a refusal keeps the guard.
+//! Every trace through a binding or a nested expression counts toward a depth and a step budget,
+//! and every text a trace folds counts toward a byte budget before it is built. CPython raises
+//! `RecursionError` past about 1,000 frames and has no step or byte bound; here any limit refuses
+//! the source, and a refusal keeps the guard.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -12,7 +13,7 @@ use regex::Regex;
 
 use super::walk::{Node, children, walk};
 use super::yaml::{self, YamlLoader};
-use super::{PinRefusal, SELECTION_FIELDS, TEMPLATE_TREE, template_parts};
+use super::{MAX_SOURCE_BYTES, PinRefusal, SELECTION_FIELDS, TEMPLATE_TREE, template_parts};
 use crate::normalize::python_source::ModuleAst;
 use crate::normalize::python_source::ast::{self, Expr, Operator, Stmt};
 
@@ -20,6 +21,8 @@ use crate::normalize::python_source::ast::{self, Expr, Operator, Stmt};
 pub(super) const TRACE_DEPTH: usize = 1_000;
 /// Trace steps one source spends before it refuses: aliases may fan out exponentially.
 pub(super) const TRACE_STEPS: usize = 1_000_000;
+/// Bytes of folded text one source builds before it refuses: a binding used twice doubles them.
+pub(super) const TRACE_BYTES: usize = 4 * MAX_SOURCE_BYTES;
 
 const RED_ZONE: usize = 128 * 1024;
 const SEGMENT: usize = 1024 * 1024;
@@ -59,6 +62,7 @@ struct Trace<'a, 'n> {
     seen: Vec<&'a str>,
     depth: usize,
     steps: usize,
+    bytes: usize,
 }
 
 /// `definition_pins` after `ast.parse` succeeded; `pins` holds the mentions already found.
@@ -76,6 +80,7 @@ pub(super) fn module_pins(
         seen: Vec::new(),
         depth: 0,
         steps: 0,
+        bytes: 0,
     };
     for node in &order {
         trace.bind(node);
@@ -110,6 +115,12 @@ fn string_constant(expr: &Expr) -> Option<&str> {
         Expr::StringLiteral(literal) => Some(literal.value.to_str()),
         _ => None,
     }
+}
+
+/// The length `parts.join(separator)` builds.
+fn joined_len(parts: &[String], separator: &str) -> usize {
+    let text: usize = parts.iter().map(String::len).sum();
+    text + separator.len() * parts.len().saturating_sub(1)
 }
 
 fn args(call: &ast::ExprCall) -> &[Expr] {
@@ -166,6 +177,15 @@ impl<'a> Trace<'a, '_> {
         self.depth -= 1;
     }
 
+    /// Spends `len` bytes of folded text before it is built, refused past the byte budget.
+    fn charge(&mut self, len: usize) -> Traced<()> {
+        self.bytes = self.bytes.saturating_add(len);
+        if self.bytes > TRACE_BYTES {
+            return Err(PinRefusal::Resource);
+        }
+        Ok(())
+    }
+
     /// The binding `id` resolves to on this trace, when it is bound and not already followed.
     fn follow(&self, id: &str) -> Option<(&'a str, Bound<'a>)> {
         let (&key, &bound) = self.bindings.get_key_value(id)?;
@@ -193,12 +213,17 @@ impl<'a> Trace<'a, '_> {
             Bound::Expr(expr) => expr,
         };
         Ok(match expr {
-            Expr::StringLiteral(literal) => literal.value.to_str().to_owned(),
+            Expr::StringLiteral(literal) => {
+                let value = literal.value.to_str();
+                self.charge(value.len())?;
+                value.to_owned()
+            }
             Expr::Name(name) => return self.string_name(name.id.as_str()),
             Expr::BinOp(op) if matches!(op.op, Operator::Add | Operator::Div) => {
                 let separator = if op.op == Operator::Div { "/" } else { "" };
                 let left = self.string(Bound::Expr(&op.left))?;
                 let right = self.string(Bound::Expr(&op.right))?;
+                self.charge(left.len() + separator.len() + right.len())?;
                 format!("{left}{separator}{right}")
             }
             Expr::Call(call) => match call.func.as_ref() {
@@ -211,6 +236,7 @@ impl<'a> Trace<'a, '_> {
                     for arg in args(call) {
                         parts.push(self.string(Bound::Expr(arg))?);
                     }
+                    self.charge(joined_len(&parts, "/"))?;
                     parts.join("/")
                 }
                 _ => String::new(),
@@ -242,6 +268,7 @@ impl<'a> Trace<'a, '_> {
                 if let Some((key, bound)) = self.follow(id) {
                     parts.push(self.through(key, |trace| trace.context(bound))?);
                 }
+                self.charge(joined_len(&parts, " "))?;
                 return Ok(parts.join(" "));
             }
             Bound::Expr(expr) => walk([Node::Expr(expr)]),
@@ -262,6 +289,7 @@ impl<'a> Trace<'a, '_> {
                 _ => {}
             }
         }
+        self.charge(joined_len(&parts, " "))?;
         Ok(parts.join(" "))
     }
 
