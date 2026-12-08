@@ -13,7 +13,19 @@ use gobby_core::route_family::RouteFamily;
 pub struct CheckoutsFamily;
 
 /// The one checkouts family the daemon registers.
-pub static CHECKOUTS: CheckoutsFamily = CheckoutsFamily;
+pub static CHECKOUTS: CheckoutsFamily = CheckoutsFamily::new();
+
+impl CheckoutsFamily {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for CheckoutsFamily {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
     fn name(&self) -> &'static str {

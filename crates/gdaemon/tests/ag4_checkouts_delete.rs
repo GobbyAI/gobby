@@ -1,5 +1,7 @@
 //! Native checkout DELETE ownership and behavior.
 
+mod behavior;
+
 use axum::http::Method;
 use gobby_agents::{CHECKOUTS, CheckoutsFamily};
 use gobby_core::bootstrap::RouteBackend;
