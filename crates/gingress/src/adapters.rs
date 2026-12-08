@@ -312,3 +312,6 @@ pub fn copy_platform_session_metadata(native: &Value, metadata: &mut Map<String,
 }
 
 pub mod git;
+
+pub mod acp;
+pub mod grok;
