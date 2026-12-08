@@ -1,8 +1,9 @@
 //! Descriptor inheritance through the launcher's own spawn sites (ruling 385cfd30). Every launch
 //! runs in an owner process this test re-enters through the ignored `descriptor_owner` test,
 //! whose only spawns while it launches are the launcher's (its liveness probes run after every
-//! launch), so no other spawn site can put a descriptor into a report. A provider holds only its standard streams, and a watchdog sees its owner's channel
-//! close while other descriptors are being created at the same time.
+//! launch), so no other spawn site can put a descriptor into a report. A provider holds only its
+//! standard streams, and a watchdog sees its owner's channel close while other descriptors are
+//! being created at the same time.
 
 use std::ffi::OsString;
 use std::io::Read;

@@ -401,7 +401,11 @@ fn sigxfsz_disposition() -> &'static str {
 fn fds(dir: &Path) -> ExitCode {
     // SAFETY: `sysconf` and `F_GETFD` only query this process; no descriptor is opened.
     let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    let limit = i32::try_from(limit).unwrap_or(65_536).clamp(3, 65_536);
+    // An error or an indeterminate limit (-1) scans the whole fallback range, never just 0..3.
+    let limit = match i32::try_from(limit) {
+        Ok(limit) if limit > 0 => limit.clamp(3, 65_536),
+        _ => 65_536,
+    };
     let open: Vec<String> = (0..limit)
         // SAFETY: as above.
         .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)

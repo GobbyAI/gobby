@@ -12,6 +12,9 @@ mod adapter;
 #[cfg(unix)]
 #[path = "child_tree/descriptors.rs"]
 mod descriptors;
+#[cfg(target_os = "macos")]
+#[path = "child_tree/lookup.rs"]
+mod lookup;
 #[cfg(unix)]
 #[path = "child_tree/one_shot.rs"]
 mod one_shot;
