@@ -1,25 +1,14 @@
 //! The native steps bound before admission at each lease's start.
 
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
-use gobby_core::write_fence::WriteFence;
+pub use gobby_core::periodic::NativeContext;
 
 use crate::periodic::agent_monitor;
 use crate::periodic::registry::{CapturedCadence, GroupSpec, NativeStep, ReadyReceipt};
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
-
-/// What a lease gives each native step's constructor.
-pub struct NativeContext<'a> {
-    /// The daemon's own database URL.
-    pub database_url: &'a str,
-    /// The daemon's home.
-    pub home: &'a Path,
-    /// The lease lifetime's write fence, which the step's writes run under.
-    pub fence: Option<&'a WriteFence>,
-}
 
 /// Builds a native step from the lease's context.
 pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;

@@ -1,14 +1,15 @@
 //! The periodic group table, native bindings and group statuses.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gobby_core::family::ConfigEpoch;
 use gobby_core::recovery_step::RecoverySlot;
-use tokio::sync::watch;
+
+pub use gobby_core::periodic::{
+    AttemptContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+};
 
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.
@@ -125,60 +126,33 @@ impl GroupSpec {
     }
 }
 
-/// What one native step run reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeOutcome {
-    pub ok: bool,
-    pub error: Option<String>,
-    /// The step's explicit delay before its group's next start, counted from the iteration's
-    /// finish. `None` leaves the group's cadence alone.
-    pub next_delay: Option<Duration>,
+/// A native step that runs within a worker attempt through the exchange that owns that
+/// generation. Only the daemon binds one.
+pub trait WorkerStep: NativeStep {
+    fn run_for_worker(&self, stop: NativeStop, worker: &dyn super::WorkerPort) -> NativeFuture;
 }
 
-/// The stop signal a native step run receives. It fires at drain and at lease loss, before
-/// the driver's bounded join, so a step that owns a child process can kill and reap it.
-#[derive(Debug, Clone)]
-pub struct NativeStop(pub watch::Receiver<bool>);
-
-impl NativeStop {
-    /// Resolves once the driver asks the step to stop, or once the driver is gone.
-    pub async fn stopped(&mut self) {
-        let _ = self.0.wait_for(|stop| *stop).await;
-    }
+/// A bound native step: a shared step, or a worker-aware daemon step.
+#[derive(Clone)]
+pub(crate) enum BoundStep {
+    Shared(Arc<dyn NativeStep>),
+    Worker(Arc<dyn WorkerStep>),
 }
 
-/// One run of a native step.
-pub type NativeFuture = Pin<Box<dyn Future<Output = NativeOutcome> + Send>>;
-
-/// The configuration epoch and UTC anchor the driver captures once per attempt and hands
-/// to every native step of that attempt.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AttemptContext {
-    pub epoch: ConfigEpoch,
-    pub utc_anchor: chrono::DateTime<chrono::Utc>,
-}
-
-/// A Rust step the driver runs as its own task, timed by the driver.
-pub trait NativeStep: Send + Sync {
-    fn run(&self, stop: NativeStop) -> NativeFuture;
-
-    /// Run one attempt's step with the attempt's shared capture, when the lease captures
-    /// one. A step outside every shared-capture cohort may ignore it.
-    fn run_attempt(
+impl BoundStep {
+    /// Runs one attempt's step: a worker step within a worker attempt uses that worker, and
+    /// every other run receives the attempt's shared capture.
+    pub(crate) fn run(
         &self,
         stop: NativeStop,
-        _context: Option<&AttemptContext>,
+        context: Option<&AttemptContext>,
         worker: Option<&dyn super::WorkerPort>,
     ) -> NativeFuture {
-        match worker {
-            Some(worker) => self.run_for_worker(stop, worker),
-            None => self.run(stop),
+        match (self, worker) {
+            (Self::Worker(step), Some(worker)) => step.run_for_worker(stop, worker),
+            (Self::Worker(step), None) => step.run_attempt(stop, context),
+            (Self::Shared(step), _) => step.run_attempt(stop, context),
         }
-    }
-
-    /// Run within a worker attempt using the exchange that owns that generation.
-    fn run_for_worker(&self, stop: NativeStop, _worker: &dyn super::WorkerPort) -> NativeFuture {
-        self.run(stop)
     }
 }
 
@@ -271,7 +245,7 @@ struct RegistryState {
     /// The table's groups, in order. A binding may split a worker row's Python segment, but
     /// groups are never added or removed, so statuses stay index-aligned.
     groups: Vec<GroupSpec>,
-    natives: BTreeMap<String, Arc<dyn NativeStep>>,
+    natives: BTreeMap<String, BoundStep>,
     started: bool,
     refused_bindings: Vec<String>,
     statuses: Vec<GroupStatus>,
@@ -377,6 +351,19 @@ impl Registry {
     /// worker row, which then becomes a native segment at its ordinal. Refused once the
     /// driver has started, and the refusal is recorded in [`Registry::statuses`].
     pub fn bind_native(&self, step: &str, native: Arc<dyn NativeStep>) -> Result<(), BindRefused> {
+        self.bind_step(step, BoundStep::Shared(native))
+    }
+
+    /// Binds a worker-aware daemon step the way [`Registry::bind_native`] binds a shared one.
+    pub(crate) fn bind_worker_native(
+        &self,
+        step: &str,
+        native: Arc<dyn WorkerStep>,
+    ) -> Result<(), BindRefused> {
+        self.bind_step(step, BoundStep::Worker(native))
+    }
+
+    fn bind_step(&self, step: &str, native: BoundStep) -> Result<(), BindRefused> {
         let mut state = self.state();
         if state.started {
             state.refused_bindings.push(step.to_owned());
@@ -411,7 +398,7 @@ impl Registry {
     }
 
     /// The native bound to `step`.
-    pub(crate) fn native(&self, step: &str) -> Option<Arc<dyn NativeStep>> {
+    pub(crate) fn native(&self, step: &str) -> Option<BoundStep> {
         self.state().natives.get(step).cloned()
     }
 

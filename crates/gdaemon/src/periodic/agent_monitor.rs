@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::registry::WorkerStep;
 use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry, WorkerPort};
 use crate::lifecycle::recovery::driver::{RecoveryDriver, reclassify_fenced_runs};
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request, lend};
@@ -13,7 +14,7 @@ const STEP: &str = "reconciliation-pending-reclassify";
 pub(crate) fn bind(registry: &Registry, recovery: &Arc<RecoveryDriver>) -> anyhow::Result<()> {
     if registry.groups().iter().any(|group| group.group == GROUP) {
         registry
-            .bind_native(STEP, Arc::new(Reclassify(Arc::clone(recovery))))
+            .bind_worker_native(STEP, Arc::new(Reclassify(Arc::clone(recovery))))
             .map_err(|error| anyhow::anyhow!("cannot bind {STEP}: {error:?}"))?;
     }
     Ok(())
@@ -31,7 +32,9 @@ impl NativeStep for Reclassify {
             }
         })
     }
+}
 
+impl WorkerStep for Reclassify {
     fn run_for_worker(&self, _stop: NativeStop, worker: &dyn WorkerPort) -> NativeFuture {
         worker.reclassify_fenced_runs(Arc::clone(&self.0))
     }

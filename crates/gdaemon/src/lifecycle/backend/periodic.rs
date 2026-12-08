@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
+use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::write_fence::WriteFence;
 use tokio::sync::{mpsc, watch};
@@ -123,6 +124,7 @@ fn daemon_lease(
     entries: &[NativeEntry],
     native_families: &BTreeSet<&'static str>,
     fence: Option<&WriteFence>,
+    _family: Option<&FamilyContext>,
     native_cron: bool,
 ) -> (Arc<Registry>, AdmissionDeps) {
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
@@ -161,6 +163,8 @@ fn daemon_lease(
             database_url: &database_url,
             home,
             fence,
+            family: None,
+            clock: None,
         },
         native_families,
         deps.hub,
@@ -293,6 +297,7 @@ impl BackendSupervisor {
                 NATIVE_STEPS,
                 &self.lease_work.native_families,
                 self.fence.as_ref(),
+                None,
                 source.is_some(),
             ),
             LeaseSource::Given { build, deps } => (build(), *deps),

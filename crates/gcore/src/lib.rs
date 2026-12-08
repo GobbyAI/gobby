@@ -114,6 +114,8 @@ pub mod capability_token;
 #[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]
+pub mod periodic;
+#[cfg(feature = "route-family")]
 pub mod recovery_step;
 #[cfg(feature = "route-family")]
 pub mod route_family;

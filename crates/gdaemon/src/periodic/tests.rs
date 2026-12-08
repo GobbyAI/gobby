@@ -998,6 +998,8 @@ async fn rotation_sweep_error_reports_ok_and_later_steps_run() {
         database_url: "postgresql://rotation-test@127.0.0.1:1/rotation_test",
         home: home.path(),
         fence: None,
+        family: None,
+        clock: None,
     })
     .expect("the rotation step builds");
     let reclassify = ProbeNative::new(RECLASSIFY, SECOND);

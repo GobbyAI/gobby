@@ -110,7 +110,7 @@ async fn a_lend_reclassifies_only_on_its_own_settled_result() {
     let (_stop, stop) = watch::channel(false);
     for _ in 0..2 {
         let outcome = native
-            .run_for_worker(NativeStop(stop.clone()), &client)
+            .run(NativeStop(stop.clone()), None, Some(&client))
             .await;
         assert!(outcome.ok, "{outcome:?}");
     }
@@ -187,7 +187,7 @@ async fn a_failed_lend_reports_one_failed_outcome_and_sends_no_further_recovery_
     bind(&registry, &recovery).unwrap();
     let native = registry.native(STEP).unwrap();
     let (_stop, stop) = watch::channel(false);
-    let outcome = native.run_for_worker(NativeStop(stop), &client).await;
+    let outcome = native.run(NativeStop(stop), None, Some(&client)).await;
     assert!(!outcome.ok, "{outcome:?}");
     assert!(
         outcome

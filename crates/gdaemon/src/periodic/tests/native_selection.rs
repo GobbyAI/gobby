@@ -121,6 +121,8 @@ fn static_entry_creates_a_native_split() {
         database_url: "",
         home: Path::new("."),
         fence: None,
+        family: None,
+        clock: None,
     })
     .expect("construct probe");
 
@@ -529,7 +531,7 @@ async fn fully_native_worker_row_keeps_startup_offset() {
 use crate::periodic::registry::AttemptContext;
 use gobby_core::family::ConfigEpoch;
 
-fn capture(revision: i64, interval: u64, utc_seconds: i64) -> AttemptContext {
+fn capture(revision: i64, interval: u64, utc_seconds: u64) -> AttemptContext {
     AttemptContext {
         epoch: ConfigEpoch {
             revision,
@@ -540,7 +542,7 @@ fn capture(revision: i64, interval: u64, utc_seconds: i64) -> AttemptContext {
                     .clone(),
             ),
         },
-        utc_anchor: chrono::DateTime::from_timestamp(utc_seconds, 0).unwrap(),
+        utc_anchor: std::time::UNIX_EPOCH + Duration::from_secs(utc_seconds),
     }
 }
 
@@ -561,15 +563,10 @@ struct CaptureProbe {
 
 impl NativeStep for CaptureProbe {
     fn run(&self, stop: NativeStop) -> NativeFuture {
-        self.run_attempt(stop, None, None)
+        self.run_attempt(stop, None)
     }
 
-    fn run_attempt(
-        &self,
-        _stop: NativeStop,
-        context: Option<&AttemptContext>,
-        _worker: Option<&dyn WorkerPort>,
-    ) -> NativeFuture {
+    fn run_attempt(&self, _stop: NativeStop, context: Option<&AttemptContext>) -> NativeFuture {
         let mut seen = self.seen.lock().unwrap();
         let index = seen.len();
         seen.push((Instant::now(), context.cloned()));
