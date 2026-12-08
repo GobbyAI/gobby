@@ -9,7 +9,8 @@ use axum::http::{Method, Request};
 use gobby_agents::CheckoutsFamily;
 use gobby_agents::effects::{
     CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, EffectFailure,
-    MachineEffects, MergeOutcome, RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
+    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome,
+    WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
@@ -548,6 +549,7 @@ async fn dirty_worktree_refusal_restores_status_and_preserves_content() -> Resul
 struct RemoteEffects {
     outcome: RemoveOutcome,
     frames: std::sync::Mutex<Vec<(Uuid, WorkspaceRemove)>>,
+    local_calls: std::sync::Mutex<Vec<LocalWorkspaceRemove>>,
     pause: bool,
     started: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -558,6 +560,7 @@ impl RemoteEffects {
         Arc::new(Self {
             outcome,
             frames: std::sync::Mutex::new(Vec::new()),
+            local_calls: std::sync::Mutex::new(Vec::new()),
             pause,
             started: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
@@ -613,6 +616,27 @@ impl MachineEffects for RemoteEffects {
         _request: CheckoutRead,
     ) -> gobby_core::route_family::BoxFut<'_, Result<CheckoutReadReply, EffectFailure>> {
         Box::pin(async { Err(unexpected_effect()) })
+    }
+
+    fn local_workspace_remove(
+        &self,
+        request: LocalWorkspaceRemove,
+    ) -> gobby_core::route_family::BoxFut<'_, LocalRemoveOutcome> {
+        Box::pin(async move {
+            self.local_calls
+                .lock()
+                .expect("recorded local removals")
+                .push(request);
+            self.started.notify_one();
+            if self.pause {
+                self.resume.notified().await;
+            }
+            LocalRemoveOutcome::Refused {
+                error: "Worktree has uncommitted changes. Use force=True to delete anyway.".into(),
+                error_code: None,
+                uncommitted_changes: true,
+            }
+        })
     }
 }
 
@@ -899,5 +923,44 @@ async fn local_delete_obeys_existing_node_removal_lock() -> Result<()> {
     assert_eq!(fixture.row_status().await?, Some("active".into()));
     assert!(fixture.checkout.exists());
     drop(lock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_worktree_is_deleting_until_held_removal_refuses() -> Result<()> {
+    let effects = RemoteEffects::new(RemoveOutcome::Dirty, true);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let arguments = json!({"worktree_id": fixture.id});
+    let first = fixture.mcp_delete(&arguments);
+    tokio::pin!(first);
+    let started = tokio::select! {
+        _ = effects.started.notified() => true,
+        _ = &mut first => false,
+        _ = tokio::time::sleep(Duration::from_secs(10)) => false,
+    };
+    let status = fixture.row_status().await?;
+    assert_eq!(
+        status,
+        Some("deleting".into()),
+        "local row must already be deleting while removal is held"
+    );
+    assert!(started, "local effect reached and held before removal");
+    let second =
+        tokio::time::timeout(Duration::from_secs(5), fixture.mcp_delete(&arguments)).await?;
+    assert_eq!(second["error_code"], "worktree_removal_in_progress");
+    effects.resume.notify_one();
+    let result = first.await;
+    assert_eq!(result["uncommitted_changes"], true);
+    assert_eq!(result["success"], false);
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    let calls = effects.local_calls.lock().expect("captured local removals");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, fixture.checkout);
+    assert_eq!(calls[0].mode, WorkspaceMode::Worktree);
+    assert_eq!(
+        calls[0].surface,
+        gobby_agents::effects::LocalRemovalSurface::Mcp
+    );
     Ok(())
 }
