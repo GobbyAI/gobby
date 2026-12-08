@@ -13,6 +13,7 @@ pub mod cli_contract;
 pub mod daemon_url;
 pub mod database_concurrency;
 pub mod domain_error;
+pub mod git_child;
 pub mod process_identity;
 pub mod project;
 
@@ -30,6 +31,7 @@ pub mod descriptor_seal;
 pub mod durable_file;
 pub mod files_home;
 pub mod grant;
+pub mod host_usage;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
 pub mod installed_set;
@@ -118,6 +120,9 @@ pub mod family;
 pub mod recovery_step;
 #[cfg(feature = "route-family")]
 pub mod route_family;
+
+#[cfg(any(test, feature = "vite-process"))]
+pub mod vite_process;
 
 #[cfg(test)]
 pub(crate) mod test_http;

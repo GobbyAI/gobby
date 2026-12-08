@@ -98,6 +98,16 @@ fn main() -> ExitCode {
     let Some(mode) = args.next() else {
         return ExitCode::SUCCESS;
     };
+    // Nextest discovers this harness-free executable as a test target. It has
+    // no tests to list, including when asked to list only ignored tests.
+    if mode == "--list"
+        && args.next().is_some_and(|arg| arg == "--format")
+        && args.next().is_some_and(|arg| arg == "terse")
+        && args.next().is_none_or(|arg| arg == "--ignored")
+        && args.next().is_none()
+    {
+        return ExitCode::SUCCESS;
+    }
     if mode == "--fixture-descendant"
         && let Some(marker) = args.next()
     {

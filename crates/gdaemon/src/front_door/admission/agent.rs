@@ -31,18 +31,18 @@ use super::matrix::capability_allows;
 use super::session_ref;
 
 /// The caller's project header, which wins over the target project when it is non-empty.
-const CALLER_PROJECT_HEADER: &str = "x-gobby-caller-project-id";
+pub(crate) const CALLER_PROJECT_HEADER: &str = "x-gobby-caller-project-id";
 /// The target project header.
-const TARGET_PROJECT_HEADER: &str = "x-gobby-project-id";
+pub(crate) const TARGET_PROJECT_HEADER: &str = "x-gobby-project-id";
 /// The session header: the session id, or any reference that resolves to it.
-const SESSION_HEADER: &str = "x-gobby-session-id";
+pub(crate) const SESSION_HEADER: &str = "x-gobby-session-id";
 /// The agent run owner header.
-const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
+pub(crate) const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
 /// The managed execution owner header.
-const MANAGED_EXECUTION_HEADER: &str = "x-gobby-managed-execution-id";
+pub(crate) const MANAGED_EXECUTION_HEADER: &str = "x-gobby-managed-execution-id";
 
 /// Python's `LIVE_SESSION_STATUSES`.
-const LIVE_SESSION_STATUSES: [&str; 8] = [
+pub(crate) const LIVE_SESSION_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",
@@ -54,10 +54,10 @@ const LIVE_SESSION_STATUSES: [&str; 8] = [
 ];
 
 /// Python's `ACTIVE_AGENT_RUN_STATUSES`.
-const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];
+pub(crate) const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];
 
-/// The deadline on each hub read, as the front door's API key resolver uses. A read that
-/// passes it reads as a failing query.
+/// The deadline on each typed lookup's hub read, as the front door's API key resolver uses.
+/// A read that passes it reads as a failing query.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// No hub connection could be made, so the authority could not be read.
@@ -299,7 +299,11 @@ async fn identity_matches_by<E>(
     })
 }
 
-/// The agent authority read from the hub through its pool.
+/// The agent authority read from the hub through its pool. Request authentication reads have
+/// no time bound: Python's hub bounds a statement only under an active operation deadline
+/// (`src/gobby/storage/hub/postgres_pool.py:405-425`), and request authentication opens none.
+/// The typed lookups (`liveness`, `resolve_session_checked`) keep the statement deadline, so
+/// a stalled read surfaces as their lookup outage (gobby#23088, 1416a15b).
 pub struct HubAgentAuthority {
     pool: Arc<Pool>,
 }
@@ -318,8 +322,13 @@ impl HubAgentAuthority {
         })
     }
 
-    /// The liveness of `claims`, a failed query reading as `Err(Query)`.
-    async fn checked_liveness(&self, claims: &AgentClaims) -> Result<bool, LookupError> {
+    /// The liveness of `claims`, a failed query reading as `Err(Query)`. With `bound`, the
+    /// read runs under the statement deadline and a passed deadline is a failed query.
+    async fn checked_liveness(
+        &self,
+        claims: &AgentClaims,
+        bound: bool,
+    ) -> Result<bool, LookupError> {
         if claims.kind != SESSION_TOKEN_KIND
             && claims.agent_run_id.is_none()
             && claims.managed_execution_id.is_none()
@@ -330,30 +339,41 @@ impl HubAgentAuthority {
             .client()
             .await
             .map_err(|AuthorityUnavailable| LookupError::Pool)?;
-        let live = if claims.kind == SESSION_TOKEN_KIND {
-            bounded(status_in(
-                &client,
-                "SELECT status FROM sessions WHERE id = $1::text::uuid",
-                &claims.session_id,
-                &LIVE_SESSION_STATUSES,
-            ))
-            .await
-        } else if let Some(run_id) = claims.agent_run_id.as_deref() {
-            bounded(status_in(
-                &client,
-                "SELECT status FROM agent_runs WHERE id = $1::text::uuid",
-                run_id,
-                &ACTIVE_AGENT_RUN_STATUSES,
-            ))
-            .await
+        let read = live_in(&client, claims);
+        let live = if bound {
+            bounded(read).await
         } else {
-            let execution_id = claims.managed_execution_id.as_deref().unwrap_or_default();
-            bounded(login_capable(&client, execution_id)).await
+            read.await
         };
         live.map_err(|error| {
             tracing::warn!(error = %error, "agent liveness query failed");
             LookupError::Query
         })
+    }
+}
+
+/// Whether the capability behind `claims` is live: the session row for a session token, the
+/// agent run for a run-owned token, and the managed execution's principal otherwise.
+async fn live_in(client: &Client, claims: &AgentClaims) -> anyhow::Result<bool> {
+    if claims.kind == SESSION_TOKEN_KIND {
+        status_in(
+            client,
+            "SELECT status FROM sessions WHERE id = $1::text::uuid",
+            &claims.session_id,
+            &LIVE_SESSION_STATUSES,
+        )
+        .await
+    } else if let Some(run_id) = claims.agent_run_id.as_deref() {
+        status_in(
+            client,
+            "SELECT status FROM agent_runs WHERE id = $1::text::uuid",
+            run_id,
+            &ACTIVE_AGENT_RUN_STATUSES,
+        )
+        .await
+    } else {
+        let execution_id = claims.managed_execution_id.as_deref().unwrap_or_default();
+        login_capable(client, execution_id).await
     }
 }
 
@@ -365,7 +385,7 @@ impl AgentAuthority for HubAgentAuthority {
         claims: &'a AgentClaims,
     ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
         Box::pin(async move {
-            match self.checked_liveness(claims).await {
+            match self.checked_liveness(claims, false).await {
                 Ok(live) => Ok(live),
                 Err(LookupError::Query) => Ok(false),
                 Err(LookupError::Pool) => Err(AuthorityUnavailable),
@@ -374,7 +394,7 @@ impl AgentAuthority for HubAgentAuthority {
     }
 
     fn liveness<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, Result<bool, LookupError>> {
-        Box::pin(self.checked_liveness(claims))
+        Box::pin(self.checked_liveness(claims, true))
     }
 
     fn resolve_session_checked<'a>(
@@ -407,12 +427,7 @@ impl AgentAuthority for HubAgentAuthority {
     ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
         Box::pin(async move {
             let client = self.client().await?;
-            let resolved = bounded(async {
-                session_ref::resolve(&client, reference, Some(project_id))
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-            .await;
+            let resolved = session_ref::resolve(&client, reference, Some(project_id)).await;
             Ok(resolved.unwrap_or_else(|error| {
                 tracing::warn!(error = %error, "session reference lookup failed; unresolved");
                 None
@@ -437,7 +452,7 @@ async fn bounded<T>(read: impl Future<Output = anyhow::Result<T>>) -> anyhow::Re
 
 /// Whether the one-row `status` that `sql` reads for `id` is one of `statuses`. A missing
 /// row or a NULL status is not.
-async fn status_in(
+pub(crate) async fn status_in(
     client: &Client,
     sql: &str,
     id: &str,
@@ -453,7 +468,7 @@ async fn status_in(
 
 /// Whether the managed execution's principal can log in, through the hub's own
 /// `managed_execution_is_login_capable` in the auth schema that serves this hub.
-async fn login_capable(client: &Client, execution_id: &str) -> anyhow::Result<bool> {
+pub(crate) async fn login_capable(client: &Client, execution_id: &str) -> anyhow::Result<bool> {
     let schema: String = client
         .query_one("SELECT current_schema()::text", &[])
         .await?

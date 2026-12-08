@@ -67,12 +67,14 @@ const PROXIED: &str = "proxied_sample";
 /// A read-only tool whose answer is the principal it runs under.
 const PRINCIPAL: &str = "principal_sample";
 
+/// The recorded events, whether the native leg hangs, and a signal raised on each push.
 #[derive(Default)]
-struct Trace(Mutex<Vec<(&'static str, Value)>>, bool);
+struct Trace(Mutex<Vec<(&'static str, Value)>>, bool, tokio::sync::Notify);
 
 impl Trace {
     fn push(&self, name: &'static str, value: Value) {
         self.0.lock().unwrap().push((name, value));
+        self.2.notify_one();
     }
 
     fn take(&self) -> Vec<(&'static str, Value)> {
@@ -85,11 +87,14 @@ struct Input {
     sample: String,
 }
 
+/// Each native leg's caller, and whether it was handed a dispatch carrier.
+type Callers = Arc<Mutex<Vec<(Option<ToolCaller>, bool)>>>;
+
 /// The fixture tools, with [`PRINCIPAL`] among them when the flag is set.
 struct Family {
     trace: Arc<Trace>,
     principal_tool: bool,
-    callers: Arc<Mutex<Vec<Option<ToolCaller>>>>,
+    callers: Callers,
 }
 
 impl Family {
@@ -104,7 +109,10 @@ impl Family {
                 let trace = Arc::clone(&trace);
                 let callers = Arc::clone(&callers);
                 async move {
-                    callers.lock().unwrap().push(context.caller);
+                    callers
+                        .lock()
+                        .unwrap()
+                        .push((context.caller, context.dispatch_authority.is_some()));
                     trace.push("native", json!({"principal": context.principal}));
                     Ok(json!({"principal": context.principal}))
                 }
@@ -376,7 +384,7 @@ struct Fixture {
     door: FrontDoor,
     home: tempfile::TempDir,
     trace: Arc<Trace>,
-    callers: Arc<Mutex<Vec<Option<ToolCaller>>>>,
+    callers: Callers,
     /// Inside the endpoint's call, before it runs.
     endpoint: Arc<Park>,
     /// Every schema request the stand-in served, Python's route and the endpoint's, in order.
@@ -412,7 +420,7 @@ impl Fixture {
     }
 
     async fn built(hangs: bool, principal: bool, tool_result: Option<Value>) -> Self {
-        let trace = Arc::new(Trace(Mutex::default(), hangs));
+        let trace = Arc::new(Trace(Mutex::default(), hangs, tokio::sync::Notify::new()));
         let callers = Arc::new(Mutex::new(Vec::new()));
         let registry = ToolRegistry::new(vec![Box::new(Family {
             trace: Arc::clone(&trace),
@@ -421,9 +429,9 @@ impl Fixture {
         })])
         .unwrap();
         let read_schema = registry.tool(SERVER, READ).unwrap().input_schema().clone();
-        let schemas = Arc::new(Trace(Mutex::default(), false));
+        let schemas = Arc::new(Trace::default());
         let (python_schemas, endpoint_schemas) = (Arc::clone(&schemas), Arc::clone(&schemas));
-        let leases = Arc::new(Trace(Mutex::default(), false));
+        let leases = Arc::new(Trace::default());
         let python_leases = Arc::clone(&leases);
         let python_list = Arc::new(Mutex::new((200, listed())));
         let server_list = Arc::clone(&python_list);
@@ -797,7 +805,7 @@ async fn a_compare_read_outlives_its_dropped_connection() {
             .iter()
             .all(|step| events.iter().any(|(event, _)| event == step))
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            fixture.trace.2.notified().await;
             events.extend(fixture.trace.take());
         }
     })
@@ -1423,20 +1431,32 @@ async fn the_compare_shadow_carries_the_callers_principal() {
         [json!("operator"), json!("operator"), Value::Null],
         "an agent bearer's native leg has no principal"
     );
+    // Each shadow runs only under an authorized scope, the one a carrier is minted from,
+    // and is handed none: its read is no invocation a nested call may act for.
     assert_eq!(
         *fixture.callers.lock().unwrap(),
         [
-            Some(ToolCaller::ApiKey {
-                user_id: "user-1".into(),
-            }),
-            Some(ToolCaller::ApiKey {
-                user_id: "user-1".into(),
-            }),
-            Some(ToolCaller::Session {
-                session_id: AGENT_SESSION.into(),
-                user_id: None,
-                project_id: CALLER_PROJECT.into(),
-            }),
+            (
+                Some(ToolCaller::ApiKey {
+                    user_id: "user-1".into(),
+                }),
+                false
+            ),
+            (
+                Some(ToolCaller::ApiKey {
+                    user_id: "user-1".into(),
+                }),
+                false
+            ),
+            (
+                Some(ToolCaller::Session {
+                    session_id: AGENT_SESSION.into(),
+                    user_id: None,
+                    project_id: CALLER_PROJECT.into(),
+                }),
+                false
+            ),
         ],
+        "the Compare shadow gets no dispatch carrier on any entry"
     );
 }
