@@ -767,7 +767,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             | PathMatch::Segment(path)
             | PathMatch::RawPrefix(path)
             | PathMatch::Template(path) => path,
-            PathMatch::Any => "/",
+            PathMatch::Any | PathMatch::AnyExcept(_) => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {
             for method in &methods {

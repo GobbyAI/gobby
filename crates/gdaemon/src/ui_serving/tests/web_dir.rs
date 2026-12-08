@@ -8,7 +8,6 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use gobby_core::vite_process::Environment;
 
-use crate::startup::StartForm;
 use crate::ui_serving::Surroundings;
 use crate::ui_serving::config::UiSettings;
 use crate::ui_serving::dispatch::Mount;
@@ -21,7 +20,7 @@ fn production_mount(configured: Option<&str>, cwd: PathBuf, package: &Path) -> O
     };
     let settings = serde_json::json!({"ui.mode": "production", "ui.web_dir": configured});
     let settings = UiSettings::from_values(settings.as_object().expect("UI settings"));
-    Mount::resolve(&settings, &surroundings, StartForm::NoWorker, 5173)
+    Mount::resolve(&settings, &surroundings, 5173)
 }
 
 #[tokio::test]

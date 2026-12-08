@@ -857,7 +857,7 @@ fn confined_reach(
                 | PathMatch::Segment(path)
                 | PathMatch::RawPrefix(path)
                 | PathMatch::Template(path) => vec![path],
-                PathMatch::Any => ANY_PATH_PROBES.to_vec(),
+                PathMatch::Any | PathMatch::AnyExcept(_) => ANY_PATH_PROBES.to_vec(),
             };
             for path in paths {
                 let upgrade = claim.kind == Kind::UpgradeOnly;

@@ -435,7 +435,7 @@ fn grant_claims(
             for claim in family.route_claims() {
                 // An upgrade row that names no path takes every WebSocket upgrade; a grant
                 // route is never one, so only a row naming a path is read for upgrades.
-                let names_path = !matches!(claim.path, PathMatch::Any);
+                let names_path = claim.path.names_path();
                 if claim.matches(&method, &path, false)
                     || (names_path && claim.matches(&method, &path, true))
                 {
