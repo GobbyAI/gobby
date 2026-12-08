@@ -496,7 +496,7 @@
       "seams": {"clocks": ["asyncio.sleep or shutdown_flag wait"], "effects": ["table_delta", "code index graph and vector edges"], "state": ["missing_root_observations carried across iterations (code_index/maintenance.py:59)"]},
       "segments": [
         {"segment": 0, "kind": "python", "steps": [
-          {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:75-85", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
+          {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:88-98", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
         ]}
       ]
     }
