@@ -12,6 +12,9 @@ mod adapter;
 #[cfg(unix)]
 #[path = "child_tree/descriptors.rs"]
 mod descriptors;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "child_tree/fake_child.rs"]
+mod fake_child;
 #[cfg(target_os = "macos")]
 #[path = "child_tree/lookup.rs"]
 mod lookup;
