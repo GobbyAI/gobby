@@ -138,10 +138,32 @@ pub enum EmbeddedDocumentError {
 
 /// Resolve and validate a document from an immutable asset tree.
 pub fn embedded_document(
-    _assets: &gobby_assets::AssetTree,
-    _name: &str,
+    assets: &gobby_assets::AssetTree,
+    name: &str,
 ) -> Result<AgentDefinitionBody, EmbeddedDocumentError> {
-    Err(EmbeddedDocumentError::Missing)
+    let bytes = name.as_bytes();
+    if bytes.len() > 128
+        || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-'))
+    {
+        return Err(EmbeddedDocumentError::InvalidName);
+    }
+    let asset = assets
+        .get(&format!("workflows/agents/{name}.yaml"))
+        .ok_or(EmbeddedDocumentError::Missing)?;
+    let invalid = EmbeddedDocumentError::Invalid;
+    let text = std::str::from_utf8(asset)
+        .map_err(|error| invalid(FileCheckError::Decode(error.to_string())))?;
+    let mut raw = yaml::decode(text).map_err(|error| invalid(FileCheckError::Decode(error)))?;
+    if let Some(fields) = raw.as_object_mut() {
+        fields
+            .entry("name")
+            .or_insert_with(|| Value::String(name.to_owned()));
+    }
+    AgentDefinitionBody::validate(raw, InputMode::IgnoreExtras)
+        .map_err(|issues| invalid(FileCheckError::Invalid(issues)))
 }
 
 #[derive(Debug)]

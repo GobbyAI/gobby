@@ -250,8 +250,8 @@ fn agent_export_yaml_preserves_document_type_values_and_key_order() {
 #[test]
 fn embedded_agent_document_matches_asset_and_defaults_missing_name() {
     let assets = gobby_assets::AssetTree::new(&[
-        ("workflows/agents/synthetic-one.yaml", b"description: embedded example\nworkflows: {rule_selectors: {}}\n"),
-        ("workflows/agents/synthetic-two.yaml", b"name: synthetic-alias\ndescription: second example\nworkflows: {rule_selectors: {}}\n"),
+        ("workflows/agents/synthetic-one.yaml", b"description: embedded example\nprompts: {agent: Synthetic example}\nworkflows: {rule_selectors: {}}\n"),
+        ("workflows/agents/synthetic-two.yaml", b"name: synthetic-alias\ndescription: second example\nprompts: {agent: Synthetic example}\nworkflows: {rule_selectors: {}}\n"),
     ]);
     let first = embedded_document(&assets, "synthetic-one").unwrap();
     assert_eq!(first.normalized()["name"], "synthetic-one");
@@ -262,6 +262,34 @@ fn embedded_agent_document_matches_asset_and_defaults_missing_name() {
     assert!(matches!(
         embedded_document(&assets, "synthetic-missing"),
         Err(EmbeddedDocumentError::Missing)
+    ));
+}
+
+#[test]
+fn embedded_agent_document_reports_invalid_names_and_documents() {
+    let assets = gobby_assets::AssetTree::new(&[
+        (
+            "workflows/agents/synthetic-null.yaml",
+            b"name: null\nprompts: {agent: Synthetic example}\nworkflows: {rule_selectors: {}}\n",
+        ),
+        ("workflows/agents/synthetic-sequence.yaml", b"[one, two]\n"),
+        ("workflows/agents/synthetic-invalid.yaml", b"name: [\n"),
+    ]);
+    assert!(matches!(
+        embedded_document(&assets, ""),
+        Err(EmbeddedDocumentError::InvalidName)
+    ));
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-null"),
+        Err(EmbeddedDocumentError::Invalid(FileCheckError::Invalid(_)))
+    ));
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-sequence"),
+        Err(EmbeddedDocumentError::Invalid(FileCheckError::Invalid(_)))
+    ));
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-invalid"),
+        Err(EmbeddedDocumentError::Invalid(FileCheckError::Decode(_)))
     ));
 }
 
