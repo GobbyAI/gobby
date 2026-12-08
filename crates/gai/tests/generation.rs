@@ -743,6 +743,21 @@ async fn generation_image_bounds_precede_provider_io() {
             "Invalid image base64:",
         ),
         (
+            "excess padding after full quantum (two)",
+            vec!["data:image/png;base64,AAAA==".into()],
+            "Invalid image base64:",
+        ),
+        (
+            "excess padding after partial quantum",
+            vec!["data:image/png;base64,AAA==".into()],
+            "Invalid image base64:",
+        ),
+        (
+            "excess padding after full quantum (one)",
+            vec!["data:image/png;base64,AAAA=".into()],
+            "Invalid image base64:",
+        ),
+        (
             "count",
             vec![image_data_url(1); 9],
             "Too many images (max 8):",
@@ -781,6 +796,25 @@ async fn generation_image_bounds_precede_provider_io() {
             host.take_requests().is_empty(),
             "{label}: provider I/O before validation"
         );
+    }
+
+    // Python accepts non-canonical trailing bits just like canonical padding.
+    // Select an absent binding to observe acceptance without contacting a provider.
+    for encoded in ["QQ==", "QR=="] {
+        let response = generate(
+            &mut router,
+            encoded,
+            &json!({
+                "prompt": PROMPT,
+                "images": [format!("data:image/png;base64,{encoded}")],
+                "provider": "endpoint:synthetic-absent",
+                "model": "synthetic-absent-model",
+            }),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(response["code"], "capability_unavailable", "{encoded}");
+        assert!(host.take_requests().is_empty(), "{encoded}: provider I/O");
     }
 
     let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
