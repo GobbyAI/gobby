@@ -1984,6 +1984,17 @@ fn native_leg_config_schema() {
     );
 }
 
+/// Values, UI settings, global approvals, and effective config use the published epoch.
+#[test]
+fn native_leg_config_reads() {
+    let outcomes = replay_group(Group::ConfigReads, None);
+    assert_native(
+        Group::ConfigReads,
+        &outcomes,
+        "active configuration reads are still proxied",
+    );
+}
+
 /// The runtime-grant routes, through the test claimant binding every grant row (R38.6). The
 /// listed successes compare without their bodies while the claimant serves them. The class B
 /// case (callers_browser_embeddings_status) is proven under the test-only native class B owner;

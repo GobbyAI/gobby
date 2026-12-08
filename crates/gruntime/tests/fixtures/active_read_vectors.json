@@ -1,0 +1,406 @@
+[
+  {
+    "name": "diverged",
+    "revision": 7,
+    "state": {
+      "desired_values": {
+        "websocket.ping_interval": 17.0,
+        "ai.generation.endpoints.sample.model": "model-a",
+        "ui_settings.theme": "dark",
+        "ui_settings.fontSize": 18,
+        "tool_approvals.global_rules": [
+          "tool:Read"
+        ],
+        "unknown_fixture_key": "excluded"
+      },
+      "active_values": {
+        "websocket.ping_interval": 13.0,
+        "ai.generation.endpoints.sample.model": "model-a",
+        "ui_settings.theme": "light",
+        "ui_settings.fontSize": null,
+        "tool_approvals.global_rules": [
+          " tool:Read ",
+          "",
+          "tool:Read",
+          "tool:Glob"
+        ],
+        "unknown_fixture_key": "excluded",
+        "ui_settings.sttEnabled": false,
+        "ui_settings.selectedProjectId": "",
+        "ui_settings.unknown": "excluded"
+      },
+      "desired_overrides": {},
+      "pending_restart_keys": [
+        "websocket.enabled"
+      ],
+      "failed_live_keys": {
+        "websocket.ping_interval": {
+          "revision": 6,
+          "subscriber": "fixture"
+        }
+      },
+      "desired_bindings": {},
+      "active_bindings": {}
+    },
+    "responses": {
+      "values": {
+        "status": 200,
+        "body": {
+          "revision": 7,
+          "desired": {
+            "tool_approvals": {
+              "global_rules": [
+                "tool:Read"
+              ]
+            },
+            "ui_settings": {
+              "fontSize": 18,
+              "theme": "dark"
+            },
+            "websocket": {
+              "ping_interval": 17.0
+            },
+            "ai": {
+              "generation": {
+                "endpoints": {
+                  "sample": {
+                    "model": "model-a"
+                  }
+                }
+              }
+            }
+          },
+          "active": {
+            "tool_approvals": {
+              "global_rules": [
+                " tool:Read ",
+                "",
+                "tool:Read",
+                "tool:Glob"
+              ]
+            },
+            "ui_settings": {
+              "fontSize": null,
+              "selectedProjectId": "",
+              "sttEnabled": false,
+              "theme": "light"
+            },
+            "websocket": {
+              "ping_interval": 13.0
+            },
+            "ai": {
+              "generation": {
+                "endpoints": {
+                  "sample": {
+                    "model": "model-a"
+                  }
+                }
+              }
+            }
+          },
+          "secret_set": {},
+          "pending_restart_keys": [
+            "websocket.enabled"
+          ],
+          "failed_live_keys": {
+            "websocket.ping_interval": {
+              "revision": 6,
+              "subscriber": "fixture"
+            }
+          }
+        }
+      },
+      "ui-settings": {
+        "status": 200,
+        "body": {
+          "theme": "light",
+          "sttEnabled": false,
+          "selectedProjectId": ""
+        }
+      },
+      "tool-approvals/global": {
+        "status": 200,
+        "body": {
+          "rules": [
+            "tool:Read",
+            "tool:Glob"
+          ],
+          "default_rules": [
+            "tool:Read",
+            "tool:Glob",
+            "tool:Grep",
+            "tool:Ls"
+          ],
+          "built_in_exemptions": [
+            "mcp:gobby*:*",
+            "tool:Bash (gcode only)"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "empty",
+    "revision": 7,
+    "state": {
+      "desired_values": {},
+      "active_values": {},
+      "desired_overrides": {},
+      "pending_restart_keys": [],
+      "failed_live_keys": {},
+      "desired_bindings": {},
+      "active_bindings": {}
+    },
+    "responses": {
+      "values": {
+        "status": 200,
+        "body": {
+          "revision": 7,
+          "desired": {},
+          "active": {},
+          "secret_set": {},
+          "pending_restart_keys": [],
+          "failed_live_keys": {}
+        }
+      },
+      "ui-settings": {
+        "status": 200,
+        "body": {}
+      },
+      "tool-approvals/global": {
+        "status": 200,
+        "body": {
+          "rules": [
+            "tool:Read",
+            "tool:Glob",
+            "tool:Grep",
+            "tool:Ls"
+          ],
+          "default_rules": [
+            "tool:Read",
+            "tool:Glob",
+            "tool:Grep",
+            "tool:Ls"
+          ],
+          "built_in_exemptions": [
+            "mcp:gobby*:*",
+            "tool:Bash (gcode only)"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "empty-approvals",
+    "revision": 7,
+    "state": {
+      "desired_values": {},
+      "active_values": {
+        "tool_approvals.global_rules": []
+      },
+      "desired_overrides": {},
+      "pending_restart_keys": [],
+      "failed_live_keys": {},
+      "desired_bindings": {},
+      "active_bindings": {}
+    },
+    "responses": {
+      "values": {
+        "status": 200,
+        "body": {
+          "revision": 7,
+          "desired": {},
+          "active": {
+            "tool_approvals": {
+              "global_rules": []
+            }
+          },
+          "secret_set": {},
+          "pending_restart_keys": [],
+          "failed_live_keys": {}
+        }
+      },
+      "ui-settings": {
+        "status": 200,
+        "body": {}
+      },
+      "tool-approvals/global": {
+        "status": 200,
+        "body": {
+          "rules": [],
+          "default_rules": [
+            "tool:Read",
+            "tool:Glob",
+            "tool:Grep",
+            "tool:Ls"
+          ],
+          "built_in_exemptions": [
+            "mcp:gobby*:*",
+            "tool:Bash (gcode only)"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "wrong-approval-type",
+    "revision": 7,
+    "state": {
+      "desired_values": {},
+      "active_values": {
+        "tool_approvals.global_rules": "invalid"
+      },
+      "desired_overrides": {},
+      "pending_restart_keys": [],
+      "failed_live_keys": {},
+      "desired_bindings": {},
+      "active_bindings": {}
+    },
+    "responses": {
+      "values": {
+        "status": 200,
+        "body": {
+          "revision": 7,
+          "desired": {},
+          "active": {
+            "tool_approvals": {
+              "global_rules": "invalid"
+            }
+          },
+          "secret_set": {},
+          "pending_restart_keys": [],
+          "failed_live_keys": {}
+        }
+      },
+      "ui-settings": {
+        "status": 200,
+        "body": {}
+      },
+      "tool-approvals/global": {
+        "status": 200,
+        "body": {
+          "rules": [
+            "tool:Read",
+            "tool:Glob",
+            "tool:Grep",
+            "tool:Ls"
+          ],
+          "default_rules": [
+            "tool:Read",
+            "tool:Glob",
+            "tool:Grep",
+            "tool:Ls"
+          ],
+          "built_in_exemptions": [
+            "mcp:gobby*:*",
+            "tool:Bash (gcode only)"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "non-string-approvals",
+    "revision": 7,
+    "state": {
+      "desired_values": {},
+      "active_values": {
+        "tool_approvals.global_rules": [
+          7,
+          false,
+          null,
+          " 7 "
+        ]
+      },
+      "desired_overrides": {},
+      "pending_restart_keys": [],
+      "failed_live_keys": {},
+      "desired_bindings": {},
+      "active_bindings": {}
+    },
+    "responses": {
+      "values": {
+        "status": 200,
+        "body": {
+          "revision": 7,
+          "desired": {},
+          "active": {
+            "tool_approvals": {
+              "global_rules": [
+                7,
+                false,
+                null,
+                " 7 "
+              ]
+            }
+          },
+          "secret_set": {},
+          "pending_restart_keys": [],
+          "failed_live_keys": {}
+        }
+      },
+      "ui-settings": {
+        "status": 200,
+        "body": {}
+      },
+      "tool-approvals/global": {
+        "status": 200,
+        "body": {
+          "rules": [
+            "7",
+            "False",
+            "None"
+          ],
+          "default_rules": [
+            "tool:Read",
+            "tool:Glob",
+            "tool:Grep",
+            "tool:Ls"
+          ],
+          "built_in_exemptions": [
+            "mcp:gobby*:*",
+            "tool:Bash (gcode only)"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "missing",
+    "responses": {
+      "values": {
+        "status": 503,
+        "body": {
+          "error": {
+            "code": "runtime_unavailable",
+            "message": "Configuration runtime is not ready",
+            "path": [],
+            "retryable": true
+          }
+        }
+      },
+      "ui-settings": {
+        "status": 503,
+        "body": {
+          "error": {
+            "code": "runtime_unavailable",
+            "message": "Configuration runtime is still starting",
+            "path": [],
+            "retryable": true
+          }
+        }
+      },
+      "tool-approvals/global": {
+        "status": 503,
+        "body": {
+          "error": {
+            "code": "runtime_unavailable",
+            "message": "Configuration runtime is still starting",
+            "path": [],
+            "retryable": true
+          }
+        }
+      }
+    }
+  }
+]

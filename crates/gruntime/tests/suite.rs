@@ -11,6 +11,9 @@ mod common;
 #[path = "active_credentials.rs"]
 mod active_credentials;
 
+#[path = "active_reads.rs"]
+mod active_reads;
+
 #[path = "candidate.rs"]
 mod candidate;
 
