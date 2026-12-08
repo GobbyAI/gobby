@@ -602,6 +602,7 @@ const ZETA: &str = "21000000-0000-4000-8000-000000000006";
 const YEW: &str = "21000000-0000-4000-8000-000000000007";
 const DELETED: &str = "21000000-0000-4000-8000-000000000008";
 const REMOTE_ONLY: &str = "21000000-0000-4000-8000-000000000009";
+const OWNER: &str = "21000000-0000-4000-8000-00000000000a";
 /// Checkout-free sentinel projects the schema baseline inserts; `_orphaned` is also hidden.
 const ORPHANED: &str = "00000000-0000-0000-0000-000000000000";
 const PERSONAL: &str = "00000000-0000-0000-0000-000000060887";
@@ -637,6 +638,7 @@ where
                 acquire_timeout: Duration::from_secs(5),
             },
         )?;
+        seed_machines(&pool).await?;
         body(Arc::new(pool)).await
     });
     drop(runtime);
@@ -654,6 +656,22 @@ fn unreachable_pool() -> Result<Arc<Pool>> {
             acquire_timeout: Duration::from_secs(1),
         },
     )?))
+}
+
+/// This machine and another one, owned by one user: `project_checkouts.machine_id` references
+/// `machines`.
+async fn seed_machines(pool: &Pool) -> Result<()> {
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ('{OWNER}', 'src-admission@example.test', 'Synthetic', 'synthetic'); \
+             INSERT INTO machines (id, hostname, owner_user_id) \
+             VALUES ('{LOCAL_MACHINE}', 'src-local', '{OWNER}'), \
+                    ('{REMOTE_MACHINE}', 'src-remote', '{OWNER}');"
+        ))
+        .await?;
+    Ok(())
 }
 
 async fn seed_project(pool: &Pool, id: &str, name: &str, deleted: bool) -> Result<()> {
