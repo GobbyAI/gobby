@@ -25,8 +25,8 @@ const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const NODE: &str = "0f1e2d3c-4b5a-4968-8776-655443322110";
 /// The recorder's placeholder for the case's rollout path.
 const TRANSCRIPT: &str = "<transcript>";
-/// Any absolute path: the recorded event scrubs it to `<path>`.
-const ROLLOUT: &str = "/srv/codex/sessions/rollout.jsonl";
+/// A path the recorder's scrub writes as `<path>`, as it wrote the temporary rollout's.
+const ROLLOUT: &str = "/tmp/codex/sessions/rollout.jsonl";
 
 /// The transcript evidence Python's own read returned for the case (none when the case
 /// records none), counting the lookups the adapter asks for.
