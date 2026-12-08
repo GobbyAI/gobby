@@ -68,9 +68,55 @@ fn command_vectors_equal() {
 
     let fixture = matching_fixture();
     let controls = fixture["command"].as_array().expect("command controls");
-    assert_eq!(controls.len(), 23);
+    assert_eq!(controls.len(), 50);
     for row in controls {
-        assert_eq!(observe_row(run, row), row["expect"], "{}", row["id"]);
+        assert_eq!(
+            observe_row(run, row),
+            *native_or_python(row),
+            "{}",
+            row["id"]
+        );
+    }
+}
+
+/// A declared divergence's native value, else the CPython recording.
+fn native_or_python(row: &Value) -> &Value {
+    row.get("native")
+        .map_or(&row["expect"], |native| &native["expect"])
+}
+
+/// D48 form: the lane's copy of the waiver entries its rows cite. The entries move to
+/// docs/contracts/parity-waivers.json in the activation commit of their surface.
+fn waiver_ids() -> Vec<String> {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/rule_n2/waivers.json")).expect("waivers");
+    fixture["waivers"]
+        .as_array()
+        .expect("waiver entries")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("waiver id").to_owned())
+        .collect()
+}
+
+#[test]
+fn native_divergences_cite_a_waiver() {
+    let waivers = waiver_ids();
+    let fixture = matching_fixture();
+    let divergent: Vec<_> = fixture["command"]
+        .as_array()
+        .expect("command controls")
+        .iter()
+        .filter_map(|row| row.get("native").map(|native| (row, native)))
+        .collect();
+    assert_eq!(divergent.len(), 23, "declared native divergences");
+    for (row, native) in divergent {
+        assert_ne!(native["expect"], row["expect"], "{}", row["id"]);
+        let waiver = native["waiver"].as_str().expect("waiver id");
+        assert!(
+            waivers.iter().any(|id| id == waiver),
+            "{}: {waiver}",
+            row["id"]
+        );
     }
 }
 

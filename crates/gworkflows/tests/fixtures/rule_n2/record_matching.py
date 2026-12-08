@@ -19,13 +19,22 @@ from gobby.workflows.engine import command_matching_uv as uv
 from gobby.workflows.engine import command_matching_variables as variables
 
 
+STDIN_SHELL_WAIVER = "rule-engine.command-match.stdin-fed-shell"
+
+
 def record(row_id: str, entry: Callable[..., Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
-    return {
+    row = {
         "id": row_id,
         "entry": f"{entry.__module__}.{entry.__name__}",
         "input": {"args": args, "kwargs": kwargs},
         "expect": entry(*args, **kwargs),
     }
+    if row_id in NATIVE_DIVERGENCES:
+        native, waiver = NATIVE_DIVERGENCES[row_id]
+        if json.loads(json.dumps(row["expect"])) == native:
+            raise RuntimeError(f"{row_id}: CPython already returns the native value")
+        row["native"] = {"expect": native, "waiver": waiver}
+    return row
 
 
 def command_rows(repo: Path) -> list[dict[str, Any]]:
@@ -85,6 +94,72 @@ LAUNCH_CORE = (
 )
 
 
+# A shell runs text fed to it through these forms, which the syntax alone decides; the native
+# matcher projects them where Python does not.
+LAUNCH_DIVERGENT = (
+    "echo 'gem push x' | tee >(bash)",
+    "echo 'gem push x' | tee >(zsh)",
+    "echo 'gem push x' | tee >(sh) >/dev/null",
+    "echo 'gem push x' > >(sh)",
+    "sh < <(echo 'gem push x')",
+    "echo 'gem push x' |& sh",
+    "echo 'gem push x' | (sh)",
+    "echo 'gem push x' | busybox sh",
+    "echo 'gem push x' | if true; then sh; fi",
+    "echo 'gem push x' | fish",
+    "echo 'gem push x' | mksh",
+    "echo 'gem push x' | ash",
+    "echo 'gem push x' | yash",
+    "echo 'gem push x' | posh",
+    "echo 'gem push x' | SH",
+    r"printf 'gem\x20push x' | sh",
+    r"echo -e 'gem\040push x' | sh",
+    "printf '%s %s x' gem push | sh",
+    "bash -c sh <<< 'gem push x'",
+    "sh <(echo 'gem push x')",
+    "source <(echo 'gem push x')",
+)
+
+# Only data flow decides these, so both matchers keep Python's answer.
+LAUNCH_DATA_FLOW = (
+    "echo 'gem push x' | eval \"$(cat)\"",
+    "echo 'gem push x' | while read l; do sh -c \"$l\"; done",
+    "coproc sh; echo 'gem push x' >&${COPROC[1]}",
+    "echo 'gem push x' | xargs -0 sh -c",
+)
+
+# No shell reads the text here; the native matcher must not project these either.
+LAUNCH_CONTROL = (
+    "echo 'gem push x' >(sh)",
+    "echo 'gem push x' | tee >(cat)",
+)
+
+NATIVE_DIVERGENCES: dict[str, tuple[Any, str]] = {
+    "launch-core-9": (True, STDIN_SHELL_WAIVER),
+    "launch-core-9-subjects": (
+        [
+            [
+                "echo '          ' | tee >(sh)",
+                "echo '          '",
+                "tee",
+                "gem push x",
+                "gem push x",
+                "gem push x",
+                "gem push x",
+                "sh",
+                "sh",
+            ],
+            "echo 'gem push x' | tee >(sh)\nsh",
+        ],
+        STDIN_SHELL_WAIVER,
+    ),
+    **{
+        f"launch-divergent-{index}": (True, STDIN_SHELL_WAIVER)
+        for index in range(1, len(LAUNCH_DIVERGENT) + 1)
+    },
+}
+
+
 def launch_core_rows(
     selector: Callable[..., Any], match: Callable[..., Any]
 ) -> list[dict[str, Any]]:
@@ -93,6 +168,13 @@ def launch_core_rows(
         rows.append(record(f"launch-core-{index}", match, command, pattern=r"^gem push x$"))
         if subjects:
             rows.append(record(f"launch-core-{index}-subjects", selector, command, True, True))
+    for prefix, commands in (
+        ("launch-divergent", LAUNCH_DIVERGENT),
+        ("launch-data-flow", LAUNCH_DATA_FLOW),
+        ("launch-control", LAUNCH_CONTROL),
+    ):
+        for index, command in enumerate(commands, start=1):
+            rows.append(record(f"{prefix}-{index}", match, command, pattern=r"^gem push x$"))
     return rows
 
 
