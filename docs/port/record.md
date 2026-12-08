@@ -7513,6 +7513,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### CIX-1
 
 <!-- gport:kept found:CIX-1 -->
+- Found work (CIX-1, boot delay): a worker boot started a full code-index reindex at once from two schedulers, Python's `code_index_maintenance_loop` started by `_start_code_index_tasks` and R4's `code-index-maintenance` group with an immediate first run, where `docs/port/map-v2.md:613` says the two schedulers never both fire. A marked worker now starts only the sync worker there (`src/gobby/runner_startup_code_index.py:87-91`, as the OAuth keepalive skips its create-time task), the group's first run waits one maintenance interval (`src/gobby/worker/periodic/families.py:312`, `crates/gdaemon/src/periodic/steps.rs:94`), and the loop waits before every pass, the first included.
 <!-- gport:end found:CIX-1 -->
 
 ### CIX-2
