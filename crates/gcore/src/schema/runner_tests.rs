@@ -350,6 +350,8 @@ const GCODE_RLS_TABLES: [&str; 14] = [
 
 pub(super) struct ScratchDatabase {
     admin: Client,
+    /// The hub's maintenance URL, for reaping the principal roles this database marked.
+    maintenance_url: String,
     config: Config,
     name: String,
     owned_roles: Vec<String>,
@@ -357,6 +359,7 @@ pub(super) struct ScratchDatabase {
 
 impl ScratchDatabase {
     fn create(database_url: &str) -> anyhow::Result<(Self, Client)> {
+        let maintenance_url = gobby_test_support::hub_guard::maintenance_url(database_url);
         let config: Config = database_url.parse()?;
         let mut admin = config.connect(NoTls)?;
         let name = format!("gcore_schema_unit_{}", Uuid::new_v4().simple());
@@ -368,6 +371,7 @@ impl ScratchDatabase {
         Ok((
             Self {
                 admin,
+                maintenance_url,
                 config: scratch_config,
                 name,
                 owned_roles: Vec::new(),
@@ -406,6 +410,14 @@ impl Drop for ScratchDatabase {
                 "failed to remove owned test role {role}: {result:?}"
             );
         }
+        // Principal roles the dropped database issued are marked with its name; reclaim them.
+        let reaped =
+            gobby_test_support::database::reap_orphaned_principal_roles(&self.maintenance_url);
+        assert!(
+            reaped.is_ok() || std::thread::panicking(),
+            "failed to reap the principal roles of {}: {reaped:?}",
+            self.name
+        );
     }
 }
 
