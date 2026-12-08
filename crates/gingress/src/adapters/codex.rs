@@ -24,6 +24,35 @@ use crate::envelope::AdapterDelivery;
 
 pub type CodexAdapterError = Box<dyn Error + Send + Sync>;
 
+/// Caller-owned observations bound to the admitted session. Hook payload paths
+/// are not trusted file locations. Missing observations confer no authority.
+pub trait CodexObservations {
+    fn observed_reasoning_effort(&self, data: &Map<String, Value>) -> Option<String>;
+    fn pending_shell_call(&self, data: &Map<String, Value>, command: &str) -> Option<PendingShell>;
+    fn command_execution_result(&self, data: &Map<String, Value>)
+    -> Option<CommandExecutionResult>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingShell {
+    Proven {
+        workdir: String,
+        outer_call_id: Option<String>,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandExecutionResult {
+    pub command: String,
+    pub cwd: Option<String>,
+    pub exit_code: i64,
+    pub success: bool,
+    pub output: String,
+}
+
 #[derive(Debug)]
 struct CodexNormalizationError(ShellError);
 
@@ -39,6 +68,7 @@ pub struct CodexAdapter<'a, 'checkout, B: NodeCheckoutBackend> {
     hook_type: &'a str,
     scope: EpochScope,
     checkout: RefCell<&'a mut CheckoutReads<'checkout, B>>,
+    _observations: &'a dyn CodexObservations,
 }
 
 impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
@@ -46,11 +76,13 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
         hook_type: &'a str,
         scope: EpochScope,
         checkout: &'a mut CheckoutReads<'checkout, B>,
+        observations: &'a dyn CodexObservations,
     ) -> Self {
         Self {
             hook_type,
             scope,
             checkout: RefCell::new(checkout),
+            _observations: observations,
         }
     }
 

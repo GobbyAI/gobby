@@ -1,13 +1,42 @@
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapters::Adapter;
 use gobby_ingress::adapters::capabilities::provider_capabilities;
-use gobby_ingress::adapters::codex::CodexAdapter;
+use gobby_ingress::adapters::codex::{
+    CodexAdapter, CodexObservations, CommandExecutionResult, PendingShell,
+};
 use gobby_ingress::envelope::AdapterDelivery;
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::support::{event_expect_json, response_from_row, rows};
+
+struct FixtureObservations(Option<&'static str>);
+
+impl CodexObservations for FixtureObservations {
+    fn observed_reasoning_effort(&self, data: &Map<String, Value>) -> Option<String> {
+        assert_eq!(
+            data.get("canonical_code_navigation_segments"),
+            Some(&json!([]))
+        );
+        self.0.map(str::to_owned)
+    }
+
+    fn pending_shell_call(
+        &self,
+        _data: &Map<String, Value>,
+        _command: &str,
+    ) -> Option<PendingShell> {
+        None
+    }
+
+    fn command_execution_result(
+        &self,
+        _data: &Map<String, Value>,
+    ) -> Option<CommandExecutionResult> {
+        None
+    }
+}
 
 fn delivery(hook_type: &str, input_data: Value) -> AdapterDelivery<'_> {
     AdapterDelivery {
@@ -17,6 +46,34 @@ fn delivery(hook_type: &str, input_data: Value) -> AdapterDelivery<'_> {
         platform_session_id: None,
         enqueued_at: None,
         input_data,
+    }
+}
+
+#[test]
+fn codex_reasoning_effort_uses_caller_observation() {
+    let mut payload = rows("codex.json")
+        .into_iter()
+        .find(|row| row.id == "codex-in-SessionStart")
+        .expect("recorded session start")
+        .payload
+        .expect("inbound payload");
+    payload["effort"] = json!("unobserved");
+    for effort in [Some("high"), None] {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let observations = FixtureObservations(effort);
+        let adapter = CodexAdapter::new(
+            "SessionStart",
+            EpochScope::Local,
+            &mut checkout,
+            &observations,
+        );
+        let event = adapter
+            .translate_to_hook_event(&delivery("SessionStart", payload.clone()))
+            .expect("translated event")
+            .expect("session start dispatched");
+        assert_eq!(event.data.get("effort").and_then(Value::as_str), effort);
     }
 }
 
@@ -33,7 +90,12 @@ fn codex_cases_replay_equal() {
         let local = LocalCheckout::default();
         let mut backend = ScriptedCheckout::default();
         let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
-        let adapter = CodexAdapter::new(hook, EpochScope::Local, &mut checkout);
+        let adapter = CodexAdapter::new(
+            hook,
+            EpochScope::Local,
+            &mut checkout,
+            &FixtureObservations(None),
+        );
         let actual = match row.kind.as_str() {
             "inbound" => adapter
                 .translate_to_hook_event(&delivery(hook, row.payload.expect("inbound payload")))
@@ -45,9 +107,10 @@ fn codex_cases_replay_equal() {
         };
         match actual {
             Ok(value) if value.as_ref() == Some(&row.expect) => {}
-            Ok(value) => {
-                mismatches.push(format!("{}: expected {}, got {value:?}", row.id, row.expect))
-            }
+            Ok(value) => mismatches.push(format!(
+                "{}: expected {}, got {value:?}",
+                row.id, row.expect
+            )),
             Err(error) => mismatches.push(format!("{}: {error}", row.id)),
         }
     }
@@ -69,7 +132,12 @@ fn codex_retired_model_request_hooks_are_absent() {
         let local = LocalCheckout::default();
         let mut backend = ScriptedCheckout::default();
         let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
-        let adapter = CodexAdapter::new(hook, EpochScope::Local, &mut checkout);
+        let adapter = CodexAdapter::new(
+            hook,
+            EpochScope::Local,
+            &mut checkout,
+            &FixtureObservations(None),
+        );
         let output = adapter
             .handle_native(
                 &delivery(hook, row.payload.unwrap_or_else(|| json!({}))),
