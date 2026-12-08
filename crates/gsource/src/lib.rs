@@ -11,12 +11,14 @@ mod http {
 }
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Request, Response};
 use gobby_core::admission::BrowserScope;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 
 /// The source-control family.
@@ -24,6 +26,16 @@ pub struct SourceControlFamily;
 
 /// The family's registry entry.
 pub static SOURCE_CONTROL: SourceControlFamily = SourceControlFamily;
+
+impl SourceControlFamily {
+    /// The family reading project checkouts through `pool`, as the daemon on `machine_id`.
+    ///
+    /// Nothing reads the checkouts yet: this constructor exists so tests can name it before the
+    /// confined-caller project resolution does.
+    pub fn with_checkouts(_pool: Arc<Pool>, _machine_id: impl Into<String>) -> Self {
+        Self
+    }
+}
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SourceControlFamily {
     fn name(&self) -> &'static str {

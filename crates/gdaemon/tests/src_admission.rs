@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use crate::fixture_database::ready_database;
 
 use anyhow::{Result, anyhow};
 use axum::Router;
@@ -17,6 +20,7 @@ use gobby_core::admission::{
     ADMISSION_UNAVAILABLE, Admission, AgentClaims, BrowserScope, Caller, ObjectScope,
 };
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, Credential, Gate, PathMatch, RouteClaim, RouteFamily};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -29,6 +33,7 @@ use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::startup::StartForm;
+use gobby_source::SourceControlFamily;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
@@ -66,10 +71,14 @@ fn source_family() -> Result<&'static dyn RouteFamily<FrontDoorState>> {
 }
 
 fn agent_claims() -> AgentClaims {
+    agent_claims_for(PROJECT)
+}
+
+fn agent_claims_for(project: &str) -> AgentClaims {
     AgentClaims {
         kind: "agent_run".into(),
         session_id: IDENTITY.into(),
-        project_id: PROJECT.into(),
+        project_id: project.into(),
         machine_id: IDENTITY.into(),
         agent_run_id: Some(IDENTITY.into()),
         managed_execution_id: None,
@@ -110,8 +119,16 @@ impl KeyResolver for FixtureKey {
 }
 
 fn browser_state(addr: SocketAddr) -> Result<(FrontDoorState, String)> {
+    browser_state_for(addr, PROJECT)
+}
+
+/// A front door whose class B cookie confines its caller to `project`.
+fn browser_state_for(addr: SocketAddr, project: &str) -> Result<(FrontDoorState, String)> {
     let registry = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(|| NOW as f64)));
-    let cookie = format!("gobby_session={}", registry.mint(IDENTITY, &agent_claims()));
+    let cookie = format!(
+        "gobby_session={}",
+        registry.mint(IDENTITY, &agent_claims_for(project))
+    );
     let auth = AuthState::new(
         "source-fixture-auth".into(),
         Some(Arc::new(FixtureKey)),
@@ -568,6 +585,245 @@ async fn unconfigured_src_proxies_without_claiming() -> Result<()> {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
         assert_eq!(body, serde_json::json!({"detail": "Not Found"}), "{path}");
         assert!(rx.try_recv().is_err(), "{path} has no worker to forward to");
+    }
+    Ok(())
+}
+
+// A confined caller with no project selector. Python serves such a request from the first
+// project, by name, that holds a checkout on this machine (`_resolve_project` in
+// src/gobby/servers/routes/source_control_git.py), whichever project confines the caller.
+// The native family resolves that project once, refuses a caller it does not confine to it,
+// and forwards the resolved project as the selector so the backend does not resolve again.
+
+const OTHER: &str = "21000000-0000-4000-8000-000000000003";
+const LOCAL_MACHINE: &str = "21000000-0000-4000-8000-000000000004";
+const REMOTE_MACHINE: &str = "21000000-0000-4000-8000-000000000005";
+const ZETA: &str = "21000000-0000-4000-8000-000000000006";
+const YEW: &str = "21000000-0000-4000-8000-000000000007";
+const DELETED: &str = "21000000-0000-4000-8000-000000000008";
+const REMOTE_ONLY: &str = "21000000-0000-4000-8000-000000000009";
+/// Checkout-free sentinel projects the schema baseline inserts; `_orphaned` is also hidden.
+const ORPHANED: &str = "00000000-0000-0000-0000-000000000000";
+const PERSONAL: &str = "00000000-0000-0000-0000-000000060887";
+const GET_ROUTES: [&str; 4] = [STATUS, BRANCHES, COMMITS, DIFF];
+
+/// The family under test, resolving checkouts through `pool` as this machine's daemon.
+fn resolving_family(pool: Arc<Pool>) -> &'static dyn RouteFamily<FrontDoorState> {
+    Box::leak(Box::new(SourceControlFamily::with_checkouts(
+        pool,
+        LOCAL_MACHINE,
+    )))
+}
+
+/// Run `body` against a migrated run database's pool, then drop the database. The runtime is
+/// built here so the database is dropped outside it, even when `body` panics. Skipped when
+/// DATABASE_URL names no test hub.
+fn with_checkout_database<Fut>(body: impl FnOnce(Arc<Pool>) -> Fut) -> Result<()>
+where
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let outcome = runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-src-admission-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        body(Arc::new(pool)).await
+    });
+    drop(runtime);
+    run.teardown()?;
+    outcome
+}
+
+/// A pool whose every checkout fails: nothing listens on port 1.
+fn unreachable_pool() -> Result<Arc<Pool>> {
+    Ok(Arc::new(Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-src-admission-test".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?))
+}
+
+async fn seed_project(pool: &Pool, id: &str, name: &str, deleted: bool) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO projects (id, name, deleted_at) \
+             VALUES ($1::text::uuid, $2, CASE WHEN $3 THEN now() END)",
+            &[&id, &name, &deleted],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn seed_checkout(pool: &Pool, machine: &str, project: &str) -> Result<()> {
+    let root = format!("/checkouts/{project}");
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) \
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&machine, &project, &root],
+        )
+        .await?;
+    Ok(())
+}
+
+/// One GET through a native door on `family`, from a caller confined to `project`: the
+/// answer, and the request the backend received, if any.
+async fn confined_get(
+    family: &'static dyn RouteFamily<FrontDoorState>,
+    project: &str,
+    target: &str,
+) -> Result<(Response<Body>, Option<Forwarded>)> {
+    let (addr, mut rx) = stub_backend().await?;
+    let (state, cookie) = browser_state_for(addr, project)?;
+    let door = native_door(ObservedFamily::new(family), state);
+    let request = browser_request(Method::GET, target, &cookie, "")?;
+    let response = door.handle(request, PEER, false).await;
+    Ok((response, rx.try_recv().ok()))
+}
+
+async fn assert_project_mismatch(
+    (response, forwarded): (Response<Body>, Option<Forwarded>),
+    what: &str,
+) -> Result<()> {
+    assert!(
+        forwarded.is_none(),
+        "{what}: the backend must not be reached"
+    );
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{what}");
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(
+        body,
+        serde_json::json!({"error": "Browser project mismatch"}),
+        "{what}"
+    );
+    Ok(())
+}
+
+async fn assert_admission_unavailable(
+    (response, forwarded): (Response<Body>, Option<Forwarded>),
+    what: &str,
+) -> Result<()> {
+    assert!(
+        forwarded.is_none(),
+        "{what}: no relay to Python on a resolver failure"
+    );
+    assert_refusal(
+        response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        ADMISSION_UNAVAILABLE,
+    )
+    .await
+}
+
+async fn assert_forwarded_as(
+    (response, forwarded): (Response<Body>, Option<Forwarded>),
+    target: &str,
+) -> Result<()> {
+    assert_eq!(
+        forwarded.map(|request| request.target),
+        Some(target.to_owned()),
+        "the backend receives the resolved project as the selector"
+    );
+    assert_backend_response(response).await
+}
+
+#[test]
+fn a_caller_confined_elsewhere_is_refused_where_python_answers_the_first_checkout() -> Result<()> {
+    with_checkout_database(|pool| async move {
+        seed_project(&pool, PROJECT, "src-case", false).await?;
+        seed_project(&pool, OTHER, "src-other", false).await?;
+        seed_checkout(&pool, LOCAL_MACHINE, PROJECT).await?;
+        let family = resolving_family(pool);
+        for route in GET_ROUTES {
+            let answer = confined_get(family, OTHER, route).await?;
+            assert_project_mismatch(answer, route).await?;
+            // Positive control: the caller the resolved project confines is still served.
+            let answer = confined_get(family, PROJECT, route).await?;
+            assert_forwarded_as(answer, &format!("{route}?project_id={PROJECT}")).await?;
+        }
+        let answer = confined_get(family, PROJECT, &format!("{DIFF}?base=main&head=main")).await?;
+        assert_forwarded_as(
+            answer,
+            &format!("{DIFF}?base=main&head=main&project_id={PROJECT}"),
+        )
+        .await?;
+        // A selector the door has already matched to the confinement is forwarded unchanged.
+        let own = format!("{STATUS}?project_id={OTHER}");
+        assert_forwarded_as(confined_get(family, OTHER, &own).await?, &own).await
+    })
+}
+
+#[test]
+fn resolution_follows_python_name_order_and_checkout_filters() -> Result<()> {
+    with_checkout_database(|pool| async move {
+        // Inserted out of name order: the name, never the insertion, picks the project.
+        seed_project(&pool, ZETA, "src-zeta", false).await?;
+        seed_project(&pool, YEW, "src-yew", false).await?;
+        seed_project(&pool, DELETED, "src-aaa", true).await?;
+        seed_project(&pool, REMOTE_ONLY, "src-aab", false).await?;
+        for project in [ZETA, YEW, DELETED, ORPHANED, PERSONAL] {
+            seed_checkout(&pool, LOCAL_MACHINE, project).await?;
+        }
+        seed_checkout(&pool, REMOTE_MACHINE, REMOTE_ONLY).await?;
+        let family = resolving_family(pool);
+        let answer = confined_get(family, YEW, STATUS).await?;
+        assert_forwarded_as(answer, &format!("{STATUS}?project_id={YEW}")).await?;
+        for (project, what) in [
+            (ZETA, "a later name"),
+            (DELETED, "a soft-deleted project"),
+            (REMOTE_ONLY, "a checkout on another machine"),
+            (ORPHANED, "a hidden checkout-free project"),
+            (PERSONAL, "a checkout-free project"),
+        ] {
+            assert_project_mismatch(confined_get(family, project, STATUS).await?, what).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn no_checkout_owning_project_is_refused() -> Result<()> {
+    with_checkout_database(|pool| async move {
+        seed_project(&pool, PROJECT, "src-case", false).await?;
+        seed_checkout(&pool, REMOTE_MACHINE, PROJECT).await?;
+        let family = resolving_family(pool);
+        for route in GET_ROUTES {
+            assert_project_mismatch(confined_get(family, PROJECT, route).await?, route).await?;
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn a_resolver_failure_is_a_terminal_refusal() -> Result<()> {
+    let family = resolving_family(unreachable_pool()?);
+    for route in GET_ROUTES {
+        assert_admission_unavailable(confined_get(family, PROJECT, route).await?, route).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_family_without_checkouts_refuses_the_selectorless_confined_caller() -> Result<()> {
+    let family = source_family()?;
+    for route in GET_ROUTES {
+        assert_admission_unavailable(confined_get(family, PROJECT, route).await?, route).await?;
     }
     Ok(())
 }
