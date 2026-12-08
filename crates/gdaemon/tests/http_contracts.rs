@@ -1152,6 +1152,28 @@ fn precheck_rejects_missing_or_mismatched_parity() {
     );
 }
 
+/// The web UI family has no router routes and keeps the Proxy default, and it serves every
+/// request it answers through its route claims, so parity "proxy" is refused for it.
+#[test]
+fn precheck_rejects_proxy_parity_for_a_family_serving_through_claims_on_a_proxy_default() {
+    let ui = &gobby_daemon::ui_serving::UI;
+    assert_eq!(
+        RouteFamily::<FrontDoorState>::default_backend(ui),
+        RouteBackend::Proxy
+    );
+    let registered: &[&dyn RouteFamily<FrontDoorState>] = &[ui];
+    let declared = json!({"ui": {"parity": "proxy", "origin": "python"}});
+    let violations = parity_violations(
+        declared.as_object().expect("families"),
+        &BTreeSet::new(),
+        registered,
+    );
+    assert_eq!(
+        violations,
+        ["ui: registered family has parity Some(\"proxy\") but serves native routes"]
+    );
+}
+
 /// A family with no router routes, the Projects claim rows and a compiled Native default.
 struct NativeClaimsFamily;
 
