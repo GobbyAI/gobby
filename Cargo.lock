@@ -2844,6 +2844,7 @@ dependencies = [
  "deadpool-postgres",
  "gobby-core",
  "gobby-test-support",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

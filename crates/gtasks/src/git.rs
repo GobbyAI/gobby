@@ -483,12 +483,28 @@ mod tests {
             }
         });
 
+        // `_raise_path_error` (task_repo_paths.py:430) maps the errno of the
+        // `O_DIRECTORY | O_NOFOLLOW` open of the swapped component, and platforms differ on
+        // that errno for a final-component symlink. Repeat the same open here and expect
+        // Python's message for the errno this platform returns.
+        let opened = rustix::fs::open(
+            &real,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+        let reason = match opened.err() {
+            Some(rustix::io::Errno::LOOP) => "contains symlink component",
+            Some(rustix::io::Errno::NOTDIR) => "is not a directory",
+            other => panic!(
+                "opening the swapped component must fail with ELOOP or ENOTDIR, got {other:?}"
+            ),
+        };
         assert_eq!(
             result.err(),
-            Some(format!(
-                "project_path contains symlink component: {}",
-                target.display()
-            ))
+            Some(format!("project_path {reason}: {}", target.display()))
         );
     }
 }
