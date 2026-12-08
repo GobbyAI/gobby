@@ -1,0 +1,135 @@
+{
+  "cpython_version": "3.14.3",
+  "captures": [
+    {
+      "id": "indexed-named-optional",
+      "pattern": "(?P<word>é+)(?P<suffix>!)?(\\d)",
+      "subject": "_éé7!",
+      "start": 0,
+      "group_count": 3,
+      "group_index": {
+        "word": 1,
+        "suffix": 2
+      },
+      "group_spans": [
+        [
+          1,
+          6
+        ],
+        [
+          1,
+          5
+        ],
+        null,
+        [
+          5,
+          6
+        ]
+      ]
+    },
+    {
+      "id": "anchor-keeps-subject",
+      "pattern": "^a",
+      "subject": "aa",
+      "start": 1,
+      "group_count": 0,
+      "group_index": {},
+      "group_spans": null
+    },
+    {
+      "id": "lookbehind-keeps-prefix",
+      "pattern": "(?<=é)(a)",
+      "subject": "éa",
+      "start": 2,
+      "group_count": 1,
+      "group_index": {},
+      "group_spans": [
+        [
+          2,
+          3
+        ],
+        [
+          2,
+          3
+        ]
+      ]
+    },
+    {
+      "id": "backreference",
+      "pattern": "(a)\\1",
+      "subject": "_aa",
+      "start": 0,
+      "group_count": 1,
+      "group_index": {},
+      "group_spans": [
+        [
+          1,
+          3
+        ],
+        [
+          1,
+          2
+        ]
+      ]
+    }
+  ],
+  "invalid_offset": {
+    "pattern": "a",
+    "subject": "éa",
+    "start": 1,
+    "python_error": "UnicodeDecodeError"
+  },
+  "iterations": [
+    {
+      "id": "captures-finditer",
+      "pattern": "\\w+",
+      "subject": "é 12 x",
+      "python_spans": [
+        [
+          0,
+          2
+        ],
+        [
+          3,
+          5
+        ],
+        [
+          6,
+          7
+        ]
+      ]
+    },
+    {
+      "id": "captures-zero-width-empty-alternative",
+      "pattern": "|a",
+      "subject": "a",
+      "python_spans": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "replacement": "-",
+      "python_substitution": "---",
+      "rust_spans": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "rust_substitution": "-a-"
+    }
+  ]
+}

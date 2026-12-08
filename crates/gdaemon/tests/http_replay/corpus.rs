@@ -1408,7 +1408,7 @@ mod manifest_tests {
     fn a_schema_2_manifest_loads_every_case_as_http() {
         let path = contracts("http/manifest.json");
         let cases = load_manifest(&path).expect("the v2 manifest loads");
-        assert_eq!(cases.len(), 21);
+        assert_eq!(cases.len(), 23);
         assert!(
             cases
                 .iter()

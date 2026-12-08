@@ -6,14 +6,19 @@ use support::{TestDb, fixed_now, seed_job};
 mod http;
 
 use anyhow::{Context, Result};
+use axum::http::{Method, StatusCode};
 #[cfg(unix)]
 use base64::{Engine, engine::general_purpose::STANDARD};
+use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
 use gobby_core::admission::{AgentClaims, Caller, Confinement};
 use gobby_core::domain_error::{DomainErrorClass, cli, mcp as mcp_errors};
+use gobby_core::grant::{DirectConnections, managed_direct_grant};
+use gobby_cron::protection::ProtectedService;
 use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
 use gobby_cron::{mcp, service};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -237,6 +242,113 @@ async fn confined_browser_cannot_use_cron_mcp() -> Result<()> {
     .await
     .expect_err("confined browser must be refused even for reads");
     assert_eq!(error.class(), DomainErrorClass::Forbidden);
+    Ok(())
+}
+
+fn restricted_callers(project: Uuid) -> [(Caller, &'static str); 2] {
+    let renewal = Caller::AgentRenewal(AgentClaims {
+        kind: "session".into(),
+        session_id: Uuid::new_v4().to_string(),
+        project_id: project.to_string(),
+        machine_id: http::MACHINE.to_string(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: 1,
+    });
+    let grant = managed_direct_grant(
+        &project.to_string(),
+        &http::MACHINE.to_string(),
+        &DirectConnections::postgres("postgresql://fixture@127.0.0.1:1/fixture"),
+    );
+    let runtime = Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+        principal: grant.principal.clone(),
+        grant,
+        bearer: GrantBearer::BreakGlass,
+    }));
+    [
+        (renewal, "capability_expired"),
+        (runtime, "route_not_permitted"),
+    ]
+}
+
+#[tokio::test]
+async fn renewal_and_runtime_grant_cannot_use_cron_http() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let client = db.connect().await?;
+    seed_job(
+        &client,
+        Uuid::new_v4(),
+        db.project,
+        "refusal",
+        false,
+        fixed_now(),
+    )
+    .await?;
+    let queried = Arc::new(AtomicBool::new(false));
+    let protected = {
+        let queried = Arc::clone(&queried);
+        ProtectedService(Arc::new(move || {
+            queried.store(true, Ordering::Relaxed);
+            Box::pin(async { Ok(vec![]) })
+        }))
+    };
+    let family = http::family(&db)?.with_protected(protected);
+    let mut mismatches = Vec::new();
+    for (caller, expected) in restricted_callers(db.project) {
+        for (method, path) in [
+            (Method::GET, "/api/cron/jobs"),
+            (Method::POST, "/api/cron/jobs"),
+            (Method::GET, "/api/admin/cron/protected-runs"),
+        ] {
+            let request = http::request(method.clone(), path, &json!({}), Some(caller.clone()))?;
+            let reply = http::send(&family, request).await?;
+            let body = reply.json()?;
+            let code = body["code"].as_str();
+            if reply.status != StatusCode::UNAUTHORIZED || code != Some(expected) {
+                mismatches.push(format!(
+                    "{expected}: {method} {path} returned {} {code:?}",
+                    reply.status
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert!(!queried.load(Ordering::Relaxed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewal_and_runtime_grant_cannot_use_cron_mcp() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let mut client = db.connect().await?;
+    seed_job(
+        &client,
+        Uuid::new_v4(),
+        db.project,
+        "refusal",
+        false,
+        fixed_now(),
+    )
+    .await?;
+    let mut mismatches = Vec::new();
+    for (caller, expected) in restricted_callers(db.project) {
+        for tool in ["list_cron_jobs", "create_cron_job"] {
+            let result = mcp::call(&mut client, db.project, &caller, tool, &json!({})).await;
+            let refusal = result.as_ref().err().map(|error| {
+                let code = error.detail().and_then(|detail| detail["code"].as_str());
+                (error.class(), code)
+            });
+            if refusal != Some((DomainErrorClass::Forbidden, Some(expected))) {
+                mismatches.push(format!("{expected}: {tool} returned {refusal:?}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     Ok(())
 }
 

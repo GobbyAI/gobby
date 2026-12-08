@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_generation_invalid_config",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/generation-endpoints/corpus/activate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "protocol": "vllm",
+      "wire_api": "chat-completions",
+      "api_base": "https://generation.corpus.test/v1",
+      "model": "   "
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

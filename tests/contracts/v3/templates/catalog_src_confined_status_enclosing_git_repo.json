@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_confined_status_enclosing_git_repo",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "219286cd-ca07-58ac-9a52-350c1ded8c6e"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

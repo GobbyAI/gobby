@@ -184,7 +184,7 @@ fn set_mtime(path: &Path, time: SystemTime) {
 
 fn invalidate_test_project(ctx: &Context) {
     let mut conn = db::connect_readwrite(&ctx.database_url).expect("connect test PostgreSQL hub");
-    crate::index::indexer::invalidate(&mut conn, &ctx.project_id, None)
+    crate::index::indexer::invalidate(&mut conn, &ctx.machine_id, &ctx.project_id)
         .expect("invalidate test project index");
 }
 

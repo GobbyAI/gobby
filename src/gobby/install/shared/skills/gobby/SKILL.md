@@ -1,7 +1,7 @@
 ---
 name: gobby
 description: "Router contract for provider-aware Gobby help and installed skill dispatch."
-version: "5.0.0"
+version: "5.0.1"
 category: core
 triggers: help
 metadata:

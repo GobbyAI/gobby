@@ -30,6 +30,8 @@ route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
 break-glass = ["dep:rand", "dep:base64"]
 # The hook replay journal and its per-machine STOP epochs.
 hook-ledger = ["dep:time", "dep:tokio"]
+# The call_tool wrapper input canonicalization that gmcp and gworkflows share.
+mcp-canonical = ["dep:unicode_names2"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
@@ -81,6 +83,7 @@ sha2 = "0.11"
 hmac = { version = "0.13", optional = true }
 urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
+unicode_names2 = { version = "=2.0.0", optional = true }
 
 # The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
 # The hook ledger's: LockFileEx and process start times.
@@ -97,6 +100,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
 

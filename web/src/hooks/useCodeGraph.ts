@@ -106,8 +106,9 @@ export function useCodeGraph() {
     ): Promise<CodeGraphData | null> => {
       try {
         const params = new URLSearchParams({ project_id: projectId });
+        const path = filePath.split("/").map(encodeURIComponent).join("/");
         const res = await fetch(
-          `${getBaseUrl()}/api/code-index/graph/file/${encodeURIComponent(filePath)}?${params}`,
+          `${getBaseUrl()}/api/code-index/graph/file/${path}?${params}`,
         );
         if (!res.ok) return null;
         return await res.json();
