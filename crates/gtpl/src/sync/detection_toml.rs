@@ -56,6 +56,41 @@ fn has_toml_11_escape(string: &[u8]) -> bool {
 mod tests {
     use super::check_python_dialect;
 
+    fn accepts_toml(source: &str) -> bool {
+        source.parse::<toml::Table>().is_ok() && check_python_dialect(source).is_ok()
+    }
+
+    #[test]
+    fn python_dialect_refuses_local_time_without_seconds() {
+        assert!(!accepts_toml("a = 07:32\n"));
+    }
+
+    #[test]
+    fn python_dialect_refuses_offset_datetime_without_seconds() {
+        assert!(!accepts_toml("a = 1979-05-27T07:32Z\n"));
+    }
+
+    #[test]
+    fn python_dialect_refuses_leap_second() {
+        assert!(!accepts_toml("a = 1979-05-27T07:32:60Z\n"));
+    }
+
+    #[test]
+    fn python_dialect_refuses_year_zero() {
+        assert!(!accepts_toml("a = 0000-01-01\n"));
+    }
+
+    #[test]
+    fn python_dialect_refuses_empty_hexadecimal() {
+        assert!(!accepts_toml("a = 0x\n"));
+    }
+
+    #[test]
+    fn python_dialect_accepts_complete_datetime_and_hexadecimal() {
+        assert!(accepts_toml("a = 1979-05-27 07:32:00\n"));
+        assert!(accepts_toml("a = 0xff\n"));
+    }
+
     #[test]
     fn python_dialect_refuses_unsupported_syntax() {
         for (source, expected) in [
