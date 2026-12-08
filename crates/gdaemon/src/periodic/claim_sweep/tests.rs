@@ -53,6 +53,7 @@ async fn disabled_claim_sweep_needs_no_database() -> Result<()> {
 async fn enabled_claim_sweep_reports_database_failure_without_credentials() -> Result<()> {
     let outcome = run_unreachable(Some(json!(true))).await?;
     assert!(!outcome.ok);
+    assert_eq!(outcome.count, None);
     let error = outcome.error.expect("enabled sweep reports the failure");
     assert!(!error.is_empty());
     assert!(!error.contains("synthetic-password"));
@@ -63,6 +64,7 @@ async fn enabled_claim_sweep_reports_database_failure_without_credentials() -> R
 async fn claim_sweep_defaults_enabled_without_config_epoch() -> Result<()> {
     let outcome = run_unreachable(None).await?;
     assert!(!outcome.ok);
+    assert_eq!(outcome.count, None);
     assert!(outcome.error.is_some_and(|error| !error.is_empty()));
     Ok(())
 }
@@ -136,7 +138,7 @@ fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
             })?;
             let (_stop, stopped) = watch::channel(false);
             let outcome = native.run(NativeStop(stopped)).await;
-            assert_eq!(outcome, NativeOutcome { ok: true, error: None, count: None });
+            assert_eq!(outcome, NativeOutcome { ok: true, error: None, count: Some(1) });
             let stale: Option<String> = client.query_one(
                 "SELECT claimed_by_session_id::text FROM tasks WHERE id=$1::text::uuid", &[&STALE_TASK],
             ).await?.get(0);
