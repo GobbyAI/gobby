@@ -128,11 +128,6 @@ impl EmbeddingSwitchCoordinator {
         }
         let (revision, previous) = self.read_journal().await?;
         let result = match previous {
-            Some(previous) if matches!(previous.phase, SwitchPhase::Aborted | SwitchPhase::Gc) => {
-                self.writer()
-                    .replace_terminal_switch_journal(revision, &previous.run_id, &journal)
-                    .await
-            }
             Some(previous) => return Err(CoordinatorError::Active(previous.run_id)),
             None => {
                 self.writer()
