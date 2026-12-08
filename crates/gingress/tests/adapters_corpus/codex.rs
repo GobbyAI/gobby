@@ -148,6 +148,20 @@ fn codex_retired_model_request_hooks_are_absent() {
             .expect("retired delivery ignored");
         assert!(output.is_empty());
     }
+    let divergence: Value =
+        serde_json::from_str(include_str!("../fixtures/adapter_divergences.json"))
+            .expect("lane fixture");
+    let retirement = divergence["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "codex-model-request-retirement")
+        .expect("retirement accounting");
+    assert_eq!(json!(retired), retirement["adapter_cases"]);
+    assert_eq!(
+        retirement["pipeline_cases"],
+        json!(["codex-pre-model-request", "codex-post-model-request"])
+    );
     assert_eq!(
         retired,
         [
@@ -330,4 +344,144 @@ fn codex_shared_tool_aliases_match_python() {
             ("GrepTool", "Grep"),
         ]
     );
+}
+
+#[test]
+fn codex_context_degradation_matches_python() {
+    use gobby_ingress::adapters::degradation::{
+        AdapterDegradationKind, ContextEffect, ContextPiece, record_unsupported_response_fields,
+    };
+    use gobby_workflows::event::HookResponse;
+
+    let first = "a".repeat(400);
+    let second = "b".repeat(400);
+    let mut initial = HookResponse::default();
+    initial.add_context(
+        [
+            ("first".into(), first.clone()),
+            ("second".into(), second.clone()),
+        ],
+        false,
+    );
+    let queued = || {
+        vec![ContextPiece {
+            part: "second".into(),
+            body: second.clone(),
+            number: 0,
+            total: 0,
+        }]
+    };
+    let mut mismatches = Vec::new();
+    for (name, hook, response, pending, limit, expected, expected_effects) in [
+        (
+            "first-page",
+            "SessionStart",
+            initial,
+            Vec::new(),
+            650,
+            json!({"continue": true, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": format!("{first}\n\ncontext continues on the next delivery: second")}}),
+            vec![
+                ContextEffect::Report("aggregate_len=802 limit=650 paged_parts=1".into()),
+                ContextEffect::Stage(queued()),
+            ],
+        ),
+        (
+            "continuation",
+            "PostToolUse",
+            HookResponse::default(),
+            queued(),
+            650,
+            json!({"continue": true, "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": second}}),
+            vec![ContextEffect::Stage(Vec::new())],
+        ),
+        (
+            "visible-message",
+            "PostCompact",
+            HookResponse {
+                system_message: Some("Notice".into()),
+                context: Some("Context".into()),
+                ..HookResponse::default()
+            },
+            Vec::new(),
+            100,
+            json!({"continue": true, "systemMessage": "Notice\n\nContext"}),
+            Vec::new(),
+        ),
+        (
+            "diagnostic",
+            "Interrupt",
+            HookResponse {
+                system_message: Some("Notice".into()),
+                context: Some("Context".into()),
+                ..HookResponse::default()
+            },
+            Vec::new(),
+            100,
+            json!({"systemMessage": "Notice"}),
+            Vec::new(),
+        ),
+        (
+            "unsupported-display",
+            "SessionEnd",
+            HookResponse {
+                display_content: Some("Display".into()),
+                ..HookResponse::default()
+            },
+            Vec::new(),
+            100,
+            json!({"continue": true}),
+            Vec::new(),
+        ),
+    ] {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let adapter = CodexAdapter::new(
+            hook,
+            EpochScope::Local,
+            &mut checkout,
+            &FixtureObservations(None),
+        );
+        let mut effects = Vec::new();
+        let output = adapter
+            .render_with_context(response, Some(pending), limit, |effect| {
+                effects.push(effect);
+                Ok(())
+            })
+            .map(Value::Object);
+        match output {
+            Ok(output) if output == expected => {}
+            Ok(output) => mismatches.push(format!("{name}: expected {expected}, got {output}")),
+            Err(error) => mismatches.push(format!("{name}: {error}")),
+        }
+        if effects != expected_effects {
+            mismatches.push(format!(
+                "{name}: expected effects {expected_effects:?}, got {effects:?}"
+            ));
+        }
+    }
+    let mut fields = Vec::new();
+    let dropped = record_unsupported_response_fields(
+        &json!({"display_content": "Display"}),
+        "codex",
+        Some("SessionEnd"),
+        |record| {
+            fields.push((
+                record.kind,
+                record.response_field.to_owned(),
+                record.destination_channel == "none",
+            ));
+        },
+    );
+    if dropped != ["display_content"]
+        || fields
+            != [(
+                AdapterDegradationKind::DroppedField,
+                "display_content".to_owned(),
+                true,
+            )]
+    {
+        mismatches.push(format!("unsupported display: {dropped:?} {fields:?}"));
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
