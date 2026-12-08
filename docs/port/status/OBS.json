@@ -1,0 +1,210 @@
+{
+  "chunk": "OBS",
+  "rows": [
+    {
+      "row": "HTTP GET /api/admin/config",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
+      "evidence": "Pair 19–20 owns native admin config projection and fixed public failure reason; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/admin/metrics",
+      "status": "blocked(waits AI-1C endpoint snapshot and R4 Registry::statuses: pair 7-8)",
+      "evidence": "Pair 7–8 owns Prometheus exposition and bridge merge; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/admin/stats",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
+      "evidence": "Pair 19–20 owns native admin stats projection and project filtering; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/admin/status",
+      "status": "partial",
+      "evidence": "CP-WAVE1-CUT takes ownership of the isolated tool metrics cleanup, metrics archive, span cleanup, unmodeled-observation cleanup, and per-machine resource monitor. S2 owns registration and single-owner proof. The resource iteration reports the runtime-output degradation effect. The binding supplies real RSS and fd sampling and Windows file identity through a safe gobby-core wrapper; Windows log growth is explicitly unsupported until then. Isolated proof: obs_periodic::obs_periodic_iterations_preserve_effects, red 25f250d5a10f73f8c52ca845d0a40b6250f65a27."
+    },
+    {
+      "row": "HTTP GET /api/admin/tokens/timeseries",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
+      "evidence": "Pair 19–20 owns native token timeseries bounds and project projection; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/admin/usage",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
+      "evidence": "Pair 19–20 owns native admin usage projection and project filtering; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/admin/usage/ledger",
+      "status": "blocked(waits AI-1C usage get and S1 split: pair 5-6)",
+      "evidence": "Pair 5–6 owns native scoped ledger, pagination and subject admission; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/feedback/entries",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native feedback entry views, pagination and pending-waiver behavior; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/feedback/review/latest",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native latest review projection and pending-waiver behavior; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/feedback/review/{run_id}",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native review detail projection and pending-waiver behavior; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/feedback/review/{run_id}/observations",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native review observations projection and pending-waiver behavior; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/feedback/review/{run_id}/results",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native review result projection and pending-waiver behavior; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/feedback/runs",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native review run views and pending-waiver behavior; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/feedback/status",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native feedback status and pending-waiver behavior; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/health",
+      "status": "blocked(waits TERM-HOST health source: pair 9-10)",
+      "evidence": "Pair 9–10 owns native health body in existing HealthFamily after TERM-HOST; forwarding remains unchanged."
+    },
+    {
+      "row": "HTTP GET /api/metrics/current",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 21-22)",
+      "evidence": "Pair 21–22 owns native current metrics read; pair 7–8 supplies the counter overlay. Route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/metrics/snapshots",
+      "status": "partial",
+      "evidence": "CP-WAVE5-CUT takes ownership of the isolated snapshot save and bounded trim iteration. S2 owns registration and single-owner proof. Isolated proof: obs_periodic::obs_periodic_iterations_preserve_effects, red 25f250d5a10f73f8c52ca845d0a40b6250f65a27."
+    },
+    {
+      "row": "HTTP GET /api/observations/unmodeled",
+      "status": "partial",
+      "evidence": "Pair 11–12 implements isolated observation storage, list and redaction: red 925f66ea7345, green 8dfc1190c2b7 through 2cb24dfa35b5. HTTP route remains proxied; producer binding awaits pair 13–14."
+    },
+    {
+      "row": "HTTP GET /api/traces",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 21-22)",
+      "evidence": "Pair 21–22 owns native retained trace list and project filters; route remains proxied."
+    },
+    {
+      "row": "HTTP GET /api/traces/{trace_id}",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 21-22)",
+      "evidence": "Pair 21–22 owns native retained trace detail and project filters; route remains proxied."
+    },
+    {
+      "row": "HTTP POST /api/feedback/review",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns native review invocation, typed failures and worker effects; route remains proxied."
+    },
+    {
+      "row": "MCP HTTP gobby:status",
+      "status": "blocked(waits AI-1C endpoint snapshot and R4 Registry::statuses: pair 7-8)",
+      "evidence": "Pair 7–8 owns native daemon status bridge and merge; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-feedback:get_review_observations",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns review observations tool projection and caller admission; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-feedback:get_review_results",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns review results tool projection and caller admission; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-feedback:submit_review",
+      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
+      "evidence": "Pair 15–16 owns review submission effects and assigned-reviewer admission; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-hub:hub_stats",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native hub statistics; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:cleanup_old_metrics",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native cleanup tool and single-owner effects; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_failing_tools",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native failing tools query and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_metrics_timeseries",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native metrics timeseries query and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_provider_capacity",
+      "status": "blocked(waits AI-1C usage get and S1 split: pair 5-6)",
+      "evidence": "Pair 5–6 owns native capacity through the trusted AI-1C machine service; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_retention_stats",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native retention statistics query; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_rule_metrics",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native rule metrics query and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_session_tools",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native session tool breakdown and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_skill_metrics",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native skill metrics query and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_tool_metrics",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native tool metrics query and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_tool_success_rate",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native tool success-rate query and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_top_tools",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native top tools query and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_usage_ledger",
+      "status": "blocked(waits AI-1C usage get and S1 split: pair 5-6)",
+      "evidence": "Pair 5–6 owns native scoped usage ledger and cursor semantics; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:get_usage_report",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native usage report and argument scope; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:reset_metrics",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native metrics reset using the dispatch project and single-owner effects; tool remains in Python."
+    },
+    {
+      "row": "MCP gobby-metrics:reset_tool_metrics",
+      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
+      "evidence": "Pair 23–24 owns native tool metrics reset using the dispatch project and single-owner effects; tool remains in Python."
+    }
+  ]
+}

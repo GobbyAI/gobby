@@ -22,7 +22,8 @@
     "admin_restart_backend_down.json",
     "admin_shutdown_backend_down.json",
     "admin_lease_handoff_backend_down.json",
-    "runtime_signed_backend_down.json"
+    "runtime_signed_backend_down.json",
+    "code_index_backend_down.json"
   ],
   "families": {
     "cron": {
@@ -39,6 +40,10 @@
     },
     "health": {
       "parity": "native",
+      "origin": "python"
+    },
+    "obs": {
+      "parity": "proxy",
       "origin": "python"
     },
     "terminal_ws": {
@@ -81,12 +86,32 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "ai": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "ai-embedding-switch": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "providers": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "rules": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "checkouts": {
       "parity": "proxy",
       "origin": "python"
     },
     "source_control": {
       "parity": "proxy",
+      "origin": "python"
+    },
+    "code_index": {
+      "parity": "native",
       "origin": "python"
     }
   }
