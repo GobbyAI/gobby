@@ -34,6 +34,11 @@ const TOP_LEVEL: [&str; 2] = ["bootstrap.yaml", "local_cli_token"];
 /// `_ANY_DEPTH`: credential names protected at any depth below a root.
 const ANY_DEPTH: [&str; 2] = [".secret_kek", ".secret_salt"];
 
+/// The most literal targets one delivery resolves, across every inline body and the
+/// quoted-literal fallback; the next one answers protected with cause `resource`. Recorded
+/// commands resolve at most 1 and the largest corpus string 26.
+const LITERAL_RESOLUTION_BUDGET: usize = 64;
+
 /// `_BARE_CREDENTIAL`, applied to a whole run of `[\w./-]` characters: its lookarounds make a
 /// match exactly such a run.
 static BARE_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -476,7 +481,10 @@ pub fn credential_verdict<B: NodeCheckoutBackend>(
             return Err(HelperError::Exception);
         };
         let read_data = with(data_dict, "tool_name", text("Read"))?;
-        for literal in literals {
+        for (resolved, literal) in literals.into_iter().enumerate() {
+            if resolved == LITERAL_RESOLUTION_BUDGET {
+                return Ok(CredentialVerdict::protected(Some(CredentialCause::Resource)));
+            }
             let read_input = with(&Dict::new(), "file_path", text(&literal))?;
             let Some(extra) = read_targets(reads, host, &read_data, &read_input)? else {
                 return Ok(CredentialVerdict::protected(None));
