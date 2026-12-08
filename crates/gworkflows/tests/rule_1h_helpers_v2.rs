@@ -620,6 +620,43 @@ fn credential_literal_body_limit_accumulates_plain_values() {
 }
 
 #[test]
+fn credential_literal_resolution_budget_is_shared_across_bodies() {
+    // Coordinator 83c18efc/4078d530: bounded, ordinary synthetic path data.
+    // The classifier never executes these commands or opens a real file.
+    let body = |start: usize, count: usize| {
+        (start..start + count)
+            .map(|index| format!("\"/synthetic/p{index}\""))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    for (command, expected) in [
+        (
+            format!("python -c '{}'", body(0, 64)),
+            json!({"protected": false}),
+        ),
+        (
+            format!("python -c '{}'", body(0, 65)),
+            json!({"protected": true, "cause": "resource"}),
+        ),
+        (
+            format!("python -c '{}'; python -c '{}'", body(0, 32), body(32, 32)),
+            json!({"protected": false}),
+        ),
+        (
+            format!("python -c '{}'; python -c '{}'", body(0, 33), body(33, 33)),
+            json!({"protected": true, "cause": "resource"}),
+        ),
+    ] {
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": command, "home": "/synthetic/home"}),
+            [],
+            Ok(expected),
+        );
+    }
+}
+
+#[test]
 fn credential_empty_root_set_protects_with_fixed_cause() {
     // Coordinator b8db7954: absence of a trusted root must fail closed.
     check(
