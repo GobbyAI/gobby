@@ -102,25 +102,41 @@ fn fixture_credential(home: &std::path::Path) -> HeaderValue {
         .expect("fixture credential header")
 }
 
-async fn send_admitted(
+/// The answers to `method` on `path`, anonymous and then with the break-glass credential,
+/// each as its status, its `allow` header and its body text.
+async fn send_both(
     app: &FrontDoor,
     method: Method,
     path: &str,
     credential: &HeaderValue,
-) -> Answer {
+) -> [(StatusCode, Option<String>, String); 2] {
     let anonymous = send(app, request(method.clone(), path)).await;
-    assert_eq!(
-        anonymous.status,
-        StatusCode::UNAUTHORIZED,
-        "{method} {path}"
-    );
     let mut admitted = request(method, path);
     admitted
         .headers_mut()
         .insert(break_glass::HEADER, credential.clone());
-    send(app, admitted).await
+    let admitted = send(app, admitted).await;
+    [anonymous, admitted].map(|answer| {
+        let allow = answer
+            .headers
+            .get("allow")
+            .map(|value| value.to_str().expect("an allow header").to_owned());
+        let (status, body) = outcome(&answer);
+        (status, allow, body)
+    })
 }
 
+/// The no-worker form's answer to a request no route claims, as `health::not_found` gives.
+fn unclaimed_not_found() -> (StatusCode, Option<String>, String) {
+    (
+        StatusCode::NOT_FOUND,
+        None,
+        r#"{"detail":"Not Found"}"#.to_owned(),
+    )
+}
+
+/// A daemon-owned path answers as it does with the web UI family unregistered: the worker
+/// form proxies it, anonymous or admitted.
 #[tokio::test]
 async fn owned_path_worker_on_proxied() {
     let site = production_site();
@@ -133,14 +149,16 @@ async fn owned_path_worker_on_proxied() {
         RouteBackend::Native,
     )
     .await;
+    let recorded = (StatusCode::OK, None, "recorded".to_owned());
     for path in [NO_ENTRY, "/%61pi/fixture-missing"] {
-        let answer = send_admitted(&app, Method::GET, path, &credential).await;
-        assert_eq!(answer.status, StatusCode::OK, "{path}");
-        assert_eq!(answer.body.as_ref(), b"recorded", "{path}");
+        let answers = send_both(&app, Method::GET, path, &credential).await;
+        assert_eq!(answers, [recorded.clone(), recorded.clone()], "{path}");
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
+/// A daemon-owned path answers as it does with the web UI family unregistered: the
+/// no-worker form gives a GET no route claims its 404, anonymous or admitted.
 #[tokio::test]
 async fn owned_path_worker_off_get_404() {
     let site = production_site();
@@ -154,13 +172,18 @@ async fn owned_path_worker_off_get_404() {
     )
     .await;
     for path in [NO_ENTRY, "/%61pi/fixture-missing"] {
-        let answer = send_admitted(&app, Method::GET, path, &credential).await;
-        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
-        assert_eq!(answer.body.as_ref(), br#"{"detail":"Not Found"}"#, "{path}");
+        let answers = send_both(&app, Method::GET, path, &credential).await;
+        assert_eq!(
+            answers,
+            [unclaimed_not_found(), unclaimed_not_found()],
+            "{path}"
+        );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+/// A daemon-owned path answers as it does with the web UI family unregistered: the
+/// no-worker form gives a POST no route claims the same 404 as a GET, with no `allow`.
 #[tokio::test]
 async fn owned_path_worker_off_post_405() {
     let site = production_site();
@@ -173,10 +196,8 @@ async fn owned_path_worker_off_post_405() {
         RouteBackend::Native,
     )
     .await;
-    let answer = send_admitted(&app, Method::POST, NO_ENTRY, &credential).await;
-    assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(answer.headers["allow"], "GET");
-    assert_eq!(answer.body.as_ref(), br#"{"detail":"Method Not Allowed"}"#);
+    let answers = send_both(&app, Method::POST, NO_ENTRY, &credential).await;
+    assert_eq!(answers, [unclaimed_not_found(), unclaimed_not_found()]);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
@@ -498,6 +519,8 @@ async fn dev_claims_allow_six_methods() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+/// A doubled leading slash names a daemon-owned path by its first non-empty segment, so in
+/// the dev mount it reaches Python, as with the web UI family unregistered, and never Vite.
 #[tokio::test]
 async fn leading_double_slash_dev_forwarded() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -514,8 +537,8 @@ async fn leading_double_slash_dev_forwarded() {
     server.abort();
     let _ = server.await;
     assert_eq!(answer.status, StatusCode::OK);
-    assert_eq!(answer.body.as_ref(), b"//api/fixture-missing");
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(answer.body.as_ref(), b"recorded");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 const VOICE_STATUS: &str = "/api/voice/status";
