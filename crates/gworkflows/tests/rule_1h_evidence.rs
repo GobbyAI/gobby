@@ -409,7 +409,7 @@ fn transcript_outcomes_and_bounds_match_python() {
 
 fn assert_provider_and_wrapper_denials() {
     // transcript_outcomes.py:204–239 looks at exit status before denial flags.
-    let copied = "Permission to use Bash was denied";
+    let copied = "Permission to use Bash has been denied.";
     for (provider, result, denied) in [
         (
             "claude",
