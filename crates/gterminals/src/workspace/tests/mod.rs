@@ -1,3 +1,4 @@
+mod arrangement;
 mod fixture;
 mod lifecycle;
 
