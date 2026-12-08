@@ -114,7 +114,7 @@ fn refuse(parts: &Parts) -> Option<Response<Body>> {
         | CallerClass::Internal
         | CallerClass::DaemonOwned => Some(not_operator()),
         // A renewal is an agent bearer, which Python's `_accepted_bearer` reads as claims or a
-        // rejection and never as the operator (auth_service.py:582-585). A runtime grant cannot
+        // rejection and never as the operator (auth_service.py:589-594). A runtime grant cannot
         // reach these routes: the front door admits one only on a family's grant requirements
         // (gcore route_family.rs:220-225; gdaemon front_door/admission/grant.rs:299-307), and
         // this family declares none. Python would read the credential presenting the grant, so

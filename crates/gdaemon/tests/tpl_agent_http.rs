@@ -392,7 +392,7 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
     // caller the front door did not authenticate, and the shared 503 for a request the front
     // door never admitted. Python's guard alone would give a rejected or missing credential
     // its 403, but Python's auth middleware refuses both first with the same 401s
-    // (`src/gobby/servers/auth_service.py:352`), so the HTTP answers match. An agent renewal
+    // (`src/gobby/servers/auth_service.py:358`), so the HTTP answers match. An agent renewal
     // gets the agent's 403. A runtime grant cannot reach these routes, since the family binds
     // no grant row; the gate refuses one whatever credential presented it, so a grant
     // presented by break-glass gets the 403 too, a fail-closed answer on an unreachable state.
