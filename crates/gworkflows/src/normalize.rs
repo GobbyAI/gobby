@@ -84,6 +84,14 @@ pub use shell::{
     scan_shell_command, tokenize_shell_command,
 };
 
+pub use canonical::ShellError;
+pub use mcp::normalize_mcp_fields;
+pub use notifications::normalize_notification_input;
+pub use tools::{
+    canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
+    normalize_tool_fields,
+};
+
 #[cfg(test)]
 #[path = "normalize/tests.rs"]
 mod tests;

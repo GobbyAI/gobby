@@ -46,7 +46,7 @@ pub(crate) fn notification_severity_from_payload(
 }
 
 /// `_normalization_notifications.normalize_notification_input` (:55): backfills in place.
-pub(crate) fn normalize_notification_input(data: &mut Map<String, Value>) {
+pub fn normalize_notification_input(data: &mut Map<String, Value>) {
     let notification_type = notification_type_from_payload(data).to_owned();
     data.insert(
         "notification_type".to_owned(),
