@@ -422,7 +422,10 @@ impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
             normalize_tool_fields(&mut **checkout, &mut data, true)
                 .map_err(CodexNormalizationError)?;
         }
-        if let Some(effort) = self.observations.observed_reasoning_effort(&data) {
+        if let Some(effort) = self
+            .observations
+            .observed_reasoning_effort(&observation_data(&data))
+        {
             data.insert("effort".into(), json!(effort));
         } else {
             data.remove("effort");

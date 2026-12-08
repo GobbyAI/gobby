@@ -15,6 +15,7 @@ struct FixtureObservations(Option<&'static str>);
 
 impl CodexObservations for FixtureObservations {
     fn observed_reasoning_effort(&self, data: &Map<String, Value>) -> Option<String> {
+        assert!(!data.contains_key("transcript_path"));
         assert_eq!(
             data.get("canonical_code_navigation_segments"),
             Some(&json!([]))
@@ -58,6 +59,7 @@ fn codex_reasoning_effort_uses_caller_observation() {
         .payload
         .expect("inbound payload");
     payload["effort"] = json!("unobserved");
+    payload["transcript_path"] = json!("fixture-transcript");
     for effort in [Some("high"), None] {
         let local = LocalCheckout::default();
         let mut backend = ScriptedCheckout::default();
