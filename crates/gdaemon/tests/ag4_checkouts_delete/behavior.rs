@@ -52,6 +52,9 @@ pub(super) struct Fixture {
     pub pool: Arc<Pool>,
     pub project: Uuid,
     pub machine: Uuid,
+    owner: Uuid,
+    task: Uuid,
+    session: Uuid,
     pub id: Uuid,
     pub source: PathBuf,
     pub checkout: PathBuf,
@@ -91,6 +94,8 @@ impl Fixture {
         let machine = Uuid::new_v4();
         let owner = Uuid::new_v4();
         let id = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let session = Uuid::new_v4();
         std::fs::write(home.path().join("machine_id"), machine.to_string())?;
         let canonical_home = home.path().canonicalize()?;
         let source = canonical_home.join("source");
@@ -153,6 +158,18 @@ impl Fixture {
                     "INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path) VALUES ($1, $2, $3, $4, $5)",
                     &[&id, &project, &machine, &kind.branch(), &checkout_text],
                 )?;
+                db.execute(
+                    "INSERT INTO tasks(id, project_id, title, validation_criteria) VALUES ($1, $2, 'checkout fixture', 'clear artifact ref')",
+                    &[&task, &project],
+                )?;
+                db.execute(
+                    "INSERT INTO task_artifacts(task_id, worktree_id, worktree_path) VALUES ($1, $2, $3) ON CONFLICT (task_id) DO UPDATE SET worktree_id = EXCLUDED.worktree_id, worktree_path = EXCLUDED.worktree_path",
+                    &[&task, &id, &checkout_text],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id, external_id, machine_id, source, project_id, status, workspace_path) VALUES ($1, 'expired-checkout', $2, 'test', $3, 'expired', $4)",
+                    &[&session, &machine, &project, &checkout_text],
+                )?;
             }
             Kind::Clone => {
                 db.execute(
@@ -190,6 +207,9 @@ impl Fixture {
             pool,
             project,
             machine,
+            owner,
+            task,
+            session,
             id,
             source,
             checkout,
@@ -292,7 +312,11 @@ async fn assert_http_delete(kind: Kind, shard: &str) -> Result<()> {
         "recorded HTTP DELETE status"
     );
     assert_eq!(body, expected_body, "recorded HTTP DELETE body");
-    fixture.assert_deleted().await
+    fixture.assert_deleted().await?;
+    if matches!(kind, Kind::Worktree) {
+        fixture.assert_worktree_refs_cleared().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -303,4 +327,180 @@ async fn recorded_http_worktree_deletes_row_and_git_state() -> Result<()> {
 #[tokio::test]
 async fn recorded_http_clone_deletes_row_and_local_tree() -> Result<()> {
     assert_http_delete(Kind::Clone, CLONE_HTTP).await
+}
+
+const WORKTREE_MCP: &str = include_str!(
+    "../../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-worktrees-delete-worktree.json"
+);
+const CLONE_MCP: &str = include_str!(
+    "../../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-clones-delete-clone.json"
+);
+
+impl Fixture {
+    async fn mcp_delete(&self, arguments: &Value) -> Value {
+        let (server, tool) = match self.kind {
+            Kind::Worktree => ("gobby-worktrees", "delete_worktree"),
+            Kind::Clone => ("gobby-clones", "delete_clone"),
+        };
+        let caller = Caller::ApiKey {
+            user_id: self.owner.to_string(),
+            machine_id: self.machine.to_string(),
+            key_id: Uuid::nil().to_string(),
+        };
+        gobby_agents::mcp::call(
+            &self.context,
+            self.project,
+            &caller,
+            server,
+            tool,
+            arguments,
+        )
+        .await
+        .unwrap_or_else(|err| gobby_core::domain_error::mcp::error_result(&err))
+    }
+
+    async fn assert_worktree_refs_cleared(&self) -> Result<()> {
+        let connection = self.pool.get().await?;
+        let task = connection
+            .query_one(
+                "SELECT worktree_id, worktree_path FROM task_artifacts WHERE task_id = $1",
+                &[&self.task],
+            )
+            .await?;
+        assert_eq!(task.get::<_, Option<Uuid>>(0), None);
+        assert_eq!(task.get::<_, Option<String>>(1), None);
+        let session = connection
+            .query_one(
+                "SELECT workspace_path, workspace_generation FROM sessions WHERE id = $1",
+                &[&self.session],
+            )
+            .await?;
+        assert_eq!(session.get::<_, Option<String>>(0), None);
+        assert_eq!(session.get::<_, i32>(1), 1);
+        Ok(())
+    }
+}
+
+fn recorded_mcp_case(shard: &str, variant: &str) -> Value {
+    let shard: Value = serde_json::from_str(shard).expect("recorded MCP shard");
+    shard["cases"]
+        .as_array()
+        .expect("recorded cases")
+        .iter()
+        .find(|case| case["variant"] == variant)
+        .expect("recorded variant")
+        .clone()
+}
+
+fn materialize(case: &Value, fixture: &Fixture, unknown: Uuid) -> Result<Value> {
+    let result = case
+        .to_string()
+        .replace("@worktree@", &fixture.id.to_string())
+        .replace("@clone@", &fixture.id.to_string())
+        .replace("@project@", &fixture.project.to_string())
+        .replace("@uuid:1@", &unknown.to_string())
+        .replace(
+            "<case>/gobby/worktrees/synthetic-launch-project/existing-worktree",
+            fixture.checkout.to_str().context("checkout path")?,
+        );
+    Ok(serde_json::from_str(&result)?)
+}
+
+async fn assert_mcp_delete(kind: Kind, shard: &str, variant: &str) -> Result<()> {
+    let fixture = Fixture::open(kind).await?;
+    let recorded = materialize(&recorded_mcp_case(shard, variant), &fixture, Uuid::new_v4())?;
+    let expected = &recorded["envelope"]["result"];
+    let reply = fixture.mcp_delete(&recorded["arguments"]).await;
+    // First assertion is a recorded semantic field even while the entry point is a stub.
+    match kind {
+        Kind::Worktree => assert_eq!(
+            reply["event"]["event_type"], expected["event"]["event_type"],
+            "MCP worktree deletion event"
+        ),
+        Kind::Clone => assert_eq!(
+            reply["message"], expected["message"],
+            "MCP clone deletion message"
+        ),
+    }
+    assert_eq!(&reply, expected, "recorded MCP reply");
+    fixture.assert_deleted().await?;
+    if matches!(kind, Kind::Worktree) {
+        fixture.assert_worktree_refs_cleared().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recorded_mcp_worktree_delete_default() -> Result<()> {
+    assert_mcp_delete(Kind::Worktree, WORKTREE_MCP, "default").await
+}
+
+#[tokio::test]
+async fn recorded_mcp_clone_delete_default() -> Result<()> {
+    assert_mcp_delete(Kind::Clone, CLONE_MCP, "default").await
+}
+
+#[tokio::test]
+async fn recorded_mcp_worktree_delete_explicit_force() -> Result<()> {
+    assert_mcp_delete(Kind::Worktree, WORKTREE_MCP, "explicit").await
+}
+
+#[tokio::test]
+async fn recorded_mcp_clone_delete_explicit_force() -> Result<()> {
+    assert_mcp_delete(Kind::Clone, CLONE_MCP, "explicit").await
+}
+
+async fn assert_mcp_missing(kind: Kind, shard: &str) -> Result<()> {
+    let fixture = Fixture::open(kind).await?;
+    let recorded = materialize(
+        &recorded_mcp_case(shard, "unknown-id"),
+        &fixture,
+        Uuid::new_v4(),
+    )?;
+    let reply = fixture.mcp_delete(&recorded["arguments"]).await;
+    let expected = &recorded["envelope"]["result"];
+    match kind {
+        Kind::Worktree => assert_eq!(reply["already_deleted"], expected["already_deleted"]),
+        Kind::Clone => assert_eq!(reply["error"], expected["error"]),
+    }
+    assert_eq!(&reply, expected);
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recorded_mcp_worktree_delete_unknown_id() -> Result<()> {
+    assert_mcp_missing(Kind::Worktree, WORKTREE_MCP).await
+}
+
+#[tokio::test]
+async fn recorded_mcp_clone_delete_unknown_id() -> Result<()> {
+    assert_mcp_missing(Kind::Clone, CLONE_MCP).await
+}
+
+async fn assert_mcp_null_force(kind: Kind, shard: &str) -> Result<()> {
+    let fixture = Fixture::open(kind).await?;
+    let recorded = materialize(&recorded_mcp_case(shard, "null"), &fixture, Uuid::new_v4())?;
+    let reply = fixture.mcp_delete(&recorded["arguments"]).await;
+    let expected = &recorded["envelope"]["result"];
+    assert_eq!(
+        reply["validation_errors"], expected["validation_errors"],
+        "recorded force-type refusal"
+    );
+    assert_eq!(reply["error_code"], expected["error_code"]);
+    assert_eq!(&reply, expected);
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn recorded_mcp_worktree_delete_null_force() -> Result<()> {
+    assert_mcp_null_force(Kind::Worktree, WORKTREE_MCP).await
+}
+
+#[tokio::test]
+async fn recorded_mcp_clone_delete_null_force() -> Result<()> {
+    assert_mcp_null_force(Kind::Clone, CLONE_MCP).await
 }
