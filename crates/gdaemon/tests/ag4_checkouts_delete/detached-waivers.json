@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "checkouts.mcp-delete-worktree.detached-landed-ancestor",
+      "surface": "MCP gobby-worktrees:delete_worktree",
+      "behaviour": "Python refuses a clean detached worktree with worktree_branch_mismatch even when its HEAD is an ancestor of an explicitly named local landing branch.",
+      "decision": "ruling b4b9a036 B",
+      "replacement": "The native deletion accepts the clean worktree after proving that its detached HEAD is an ancestor of the named landing branch; other branch mismatches retain their refusal."
+    },
+    {
+      "id": "checkouts.http-delete-worktree.detached-landed-ancestor",
+      "surface": "HTTP DELETE /api/source-control/worktrees/{worktree_id}",
+      "behaviour": "Python refuses a clean detached worktree with worktree_branch_mismatch even when its HEAD is an ancestor of an explicitly named local landing branch.",
+      "decision": "ruling b4b9a036 B",
+      "replacement": "The native deletion accepts the clean worktree after proving that its detached HEAD is an ancestor of the named landing branch; other branch mismatches retain their refusal."
+    }
+  ]
+}

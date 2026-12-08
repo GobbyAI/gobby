@@ -1,0 +1,374 @@
+//! The checkpoint's additional ordinary deletion and recovery behaviors.
+
+use super::*;
+use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest};
+
+const DETACHED_WAIVERS: &str = include_str!("detached-waivers.json");
+const DETACHED_CASE: &str = include_str!("detached-case.json");
+
+fn detached_case(surface: &str) -> Result<Value> {
+    let case: Value = serde_json::from_str(DETACHED_CASE)?;
+    Ok(case[surface].clone())
+}
+
+#[tokio::test]
+async fn detached_landed_ancestor_mcp_delete_obeys_fixture_waiver() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let case = detached_case("mcp")?;
+    let waivers = WaiverManifest::parse(DETACHED_WAIVERS)?;
+    let _entry = waivers.cite(
+        case["waiver"].as_str().context("fixture waiver")?,
+        CaseSurface::Keyed {
+            key: case["surface"].as_str().context("fixture surface")?,
+        },
+    )?;
+    git(&fixture.checkout, &["checkout", "--detach", "HEAD"])?;
+    assert_eq!(git(&fixture.checkout, &["status", "--porcelain"])?, "");
+    let reply = fixture
+        .mcp_delete(&json!({
+            "worktree_id": fixture.id,
+            "merged_into": case["arguments"]["merged_into"]
+        }))
+        .await;
+    assert_eq!(
+        reply["event"]["event_type"], case["native_response"]["event_type"],
+        "clean detached ancestor of named landing branch must delete"
+    );
+    fixture.assert_deleted().await?;
+    fixture.assert_worktree_refs_cleared().await
+}
+
+#[tokio::test]
+async fn detached_landed_ancestor_http_delete_obeys_fixture_waiver() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let case = detached_case("http")?;
+    let waivers = WaiverManifest::parse(DETACHED_WAIVERS)?;
+    let path = format!("/api/source-control/worktrees/{}", fixture.id);
+    let _entry = waivers.cite(
+        case["waiver"].as_str().context("fixture waiver")?,
+        CaseSurface::Http {
+            method: "DELETE",
+            path: &path,
+        },
+    )?;
+    git(&fixture.checkout, &["checkout", "--detach", "HEAD"])?;
+    let landing = case["arguments"]["merged_into"]
+        .as_str()
+        .context("fixture landing")?;
+    let mut request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("{path}?merged_into={landing}"))
+        .body(Body::empty())?;
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::BreakGlass));
+    let response = <CheckoutsFamily as RouteFamily<()>>::serve_claim(
+        &fixture.family,
+        &(),
+        ([127, 0, 0, 1], 4100).into(),
+        request,
+    )
+    .await
+    .expect_err("native DELETE answers directly");
+    assert_eq!(
+        json!(response.status().as_u16()),
+        case["native_response"]["status"],
+        "detached ancestor HTTP deletion status"
+    );
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await?)?;
+    assert_eq!(body["success"], case["native_response"]["success"]);
+    assert_eq!(body["git_deleted"], case["native_response"]["git_deleted"]);
+    fixture.assert_deleted().await
+}
+
+async fn assert_mismatch(fixture: &Fixture, arguments: Value, code: &str) -> Result<()> {
+    let reply = fixture.mcp_delete(&arguments).await;
+    assert_eq!(reply["error_code"], code, "branch mismatch must be refused");
+    assert_eq!(reply["success"], false);
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    assert!(
+        git(
+            &fixture.source,
+            &["branch", "--list", fixture.kind.branch()]
+        )?
+        .contains(fixture.kind.branch())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn attached_worktree_branch_mismatch_stays_refused() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    git(
+        &fixture.checkout,
+        &["checkout", "-b", "other-fixture-branch"],
+    )?;
+    assert_mismatch(
+        &fixture,
+        json!({"worktree_id": fixture.id, "merged_into": "main"}),
+        "worktree_branch_mismatch",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn detached_worktree_without_landing_stays_refused() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    git(&fixture.checkout, &["checkout", "--detach", "HEAD"])?;
+    assert_mismatch(
+        &fixture,
+        json!({"worktree_id": fixture.id}),
+        "worktree_branch_mismatch",
+    )
+    .await
+}
+
+fn commit_new_work(fixture: &Fixture) -> Result<()> {
+    std::fs::write(
+        fixture.checkout.join("tracked.txt"),
+        "local fixture change\n",
+    )?;
+    git(&fixture.checkout, &["add", "tracked.txt"])?;
+    git(
+        &fixture.checkout,
+        &["commit", "-m", "unmerged fixture work"],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn detached_head_not_ancestor_of_landing_stays_refused() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    git(&fixture.checkout, &["checkout", "--detach", "HEAD"])?;
+    commit_new_work(&fixture)?;
+    let head = git(&fixture.checkout, &["rev-parse", "HEAD"])?;
+    assert_mismatch(
+        &fixture,
+        json!({"worktree_id": fixture.id, "merged_into": "main"}),
+        "worktree_branch_mismatch",
+    )
+    .await?;
+    assert_eq!(git(&fixture.checkout, &["rev-parse", "HEAD"])?, head);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmerged_detached_head_without_recorded_source_branch_stays_refused() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    git(&fixture.checkout, &["checkout", "--detach", "HEAD"])?;
+    commit_new_work(&fixture)?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET branch_name=NULL WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    assert_mismatch(
+        &fixture,
+        json!({"worktree_id": fixture.id, "merged_into": "main"}),
+        "merged_into_requires_source_branch",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn another_request_answers_while_large_tree_removal_is_pending() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let large = fixture.checkout.join("large-fixture");
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        std::fs::create_dir(&large)?;
+        for i in 0..6_000 {
+            std::fs::write(large.join(format!("entry-{i:05}")), "fixture\n")?;
+        }
+        Ok(())
+    })
+    .await??;
+    let args = json!({"worktree_id": fixture.id, "force": true});
+    let removal = fixture.mcp_delete(&args);
+    tokio::pin!(removal);
+    let seen = tokio::select! {
+        _ = &mut removal => false,
+        seen = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fixture.row_status().await? == Some("deleting".into()) {
+                    return Ok::<_, anyhow::Error>(fixture.checkout.exists());
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }) => seen??,
+    };
+    assert!(
+        seen,
+        "large local removal must be observable while its tree still exists"
+    );
+    let probe_args = json!({"worktree_id": Uuid::new_v4()});
+    let probe = tokio::select! {
+        _ = &mut removal => None,
+        result = fixture.mcp_delete(&probe_args) => Some(result),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => None,
+    };
+    assert!(
+        probe.is_some(),
+        "another ordinary checkout request answers during removal"
+    );
+    assert_eq!(probe.expect("probe answer")["already_deleted"], true);
+    let result = removal.await;
+    assert_eq!(result["event"]["event_type"], "worktree_deleted");
+    fixture.assert_deleted().await
+}
+
+async fn add_recovery_row(fixture: &Fixture) -> Result<(Uuid, PathBuf)> {
+    let id = Uuid::new_v4();
+    let path = fixture
+        .checkout
+        .parent()
+        .context("checkout parent")?
+        .join("recovery-landed");
+    let path_text = path.to_str().context("second checkout path")?;
+    git(
+        &fixture.source,
+        &["worktree", "add", "-b", "recovery-landed", path_text],
+    )?;
+    let connection = fixture.pool.get().await?;
+    // Python's recovery scans newest rows first. The original row is attempted first.
+    connection
+        .execute(
+            "UPDATE worktrees SET status='deleting' WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    connection.execute("INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path, status, created_at) VALUES ($1,$2,$3,'recovery-landed',$4,'deleting',now()-interval '1 hour')", &[&id, &fixture.project, &fixture.machine, &path_text]).await?;
+    Ok((id, path))
+}
+
+async fn other_worktree_status(fixture: &Fixture, id: Uuid) -> Result<Option<String>> {
+    Ok(fixture
+        .pool
+        .get()
+        .await?
+        .query_opt("SELECT status FROM worktrees WHERE id=$1", &[&id])
+        .await?
+        .map(|row| row.get(0)))
+}
+
+#[tokio::test]
+async fn recovery_refuses_unmerged_branch_and_finishes_later_landed_row() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    commit_new_work(&fixture)?;
+    let head = git(&fixture.checkout, &["rev-parse", "HEAD"])?;
+    let (landed_id, landed_path) = add_recovery_row(&fixture).await?;
+    let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
+    assert_eq!(
+        report.attempted, 2,
+        "recovery must attempt both rows even when the first is unmerged"
+    );
+    assert_eq!(report.refused, 1);
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(fixture.row_status().await?, Some("deleting".into()));
+    assert!(fixture.checkout.exists());
+    assert_eq!(git(&fixture.checkout, &["rev-parse", "HEAD"])?, head);
+    assert!(
+        git(
+            &fixture.source,
+            &["branch", "--list", fixture.kind.branch()]
+        )?
+        .contains(fixture.kind.branch())
+    );
+    assert_eq!(other_worktree_status(&fixture, landed_id).await?, None);
+    assert!(!landed_path.exists());
+    assert_eq!(
+        git(&fixture.source, &["branch", "--list", "recovery-landed"])?,
+        ""
+    );
+    Ok(())
+}
+
+struct RecoveryEffects {
+    removals: std::sync::Mutex<Vec<LocalWorkspaceRemove>>,
+}
+
+impl MachineEffects for RecoveryEffects {
+    fn workspace_merge(
+        &self,
+        _machine: Uuid,
+        _request: WorkspaceMerge,
+    ) -> gobby_core::route_family::BoxFut<'_, Result<MergeOutcome, EffectFailure>> {
+        Box::pin(async { Err(unexpected_effect()) })
+    }
+    fn workspace_remove(
+        &self,
+        _machine: Uuid,
+        _request: WorkspaceRemove,
+    ) -> gobby_core::route_family::BoxFut<'_, Result<RemoveOutcome, EffectFailure>> {
+        Box::pin(async { Err(unexpected_effect()) })
+    }
+    fn checkout_status(
+        &self,
+        _machine: Uuid,
+        _request: CheckoutStatusRequest,
+    ) -> gobby_core::route_family::BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
+        Box::pin(async { Err(unexpected_effect()) })
+    }
+    fn checkout_read(
+        &self,
+        _machine: Uuid,
+        _request: CheckoutRead,
+    ) -> gobby_core::route_family::BoxFut<'_, Result<CheckoutReadReply, EffectFailure>> {
+        Box::pin(async { Err(unexpected_effect()) })
+    }
+    fn local_workspace_remove(
+        &self,
+        request: LocalWorkspaceRemove,
+    ) -> gobby_core::route_family::BoxFut<'_, LocalRemoveOutcome> {
+        Box::pin(async move {
+            let mut calls = self.removals.lock().expect("recovery fixture effects");
+            calls.push(request);
+            if calls.len() == 1 {
+                LocalRemoveOutcome::Incomplete {
+                    error: "fixture interrupted removal".into(),
+                    error_code: "fixture_interrupted".into(),
+                    git_deleted: false,
+                }
+            } else {
+                LocalRemoveOutcome::Removed
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_failed_row_and_attempts_the_next_row() -> Result<()> {
+    let effects = Arc::new(RecoveryEffects {
+        removals: std::sync::Mutex::new(Vec::new()),
+    });
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let (landed_id, landed_path) = add_recovery_row(&fixture).await?;
+    let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
+    assert_eq!(
+        report.attempted, 2,
+        "recovery continues after an incomplete removal"
+    );
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.refused, 0);
+    assert_eq!(fixture.row_status().await?, Some("deleting".into()));
+    assert_eq!(other_worktree_status(&fixture, landed_id).await?, None);
+    let calls = effects.removals.lock().expect("recovery fixture effects");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].path, fixture.checkout);
+    assert_eq!(calls[1].path, landed_path);
+    for request in calls.iter() {
+        assert_eq!(
+            request.surface,
+            gobby_agents::effects::LocalRemovalSurface::Recovery
+        );
+        assert!(!request.force);
+        assert!(!request.force_delete_branch);
+    }
+    Ok(())
+}

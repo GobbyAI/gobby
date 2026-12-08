@@ -1,0 +1,16 @@
+{
+  "mcp": {
+    "surface": "MCP gobby-worktrees:delete_worktree",
+    "waiver": "checkouts.mcp-delete-worktree.detached-landed-ancestor",
+    "arguments": {"merged_into": "main"},
+    "python_response": {"error_code": "worktree_branch_mismatch"},
+    "native_response": {"event_type": "worktree_deleted"}
+  },
+  "http": {
+    "surface": "HTTP DELETE /api/source-control/worktrees/{worktree_id}",
+    "waiver": "checkouts.http-delete-worktree.detached-landed-ancestor",
+    "arguments": {"merged_into": "main"},
+    "python_response": {"error_code": "worktree_branch_mismatch"},
+    "native_response": {"status": 200, "success": true, "git_deleted": true}
+  }
+}

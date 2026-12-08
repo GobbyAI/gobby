@@ -6,5 +6,6 @@ pub mod admission;
 pub mod effects;
 pub mod family;
 pub mod mcp;
+pub mod recovery;
 
 pub use family::{CHECKOUTS, CheckoutsFamily};
