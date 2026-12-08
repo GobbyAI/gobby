@@ -328,6 +328,12 @@ mod startup_readiness_config;
 #[cfg(unix)]
 mod startup_sequence;
 
+mod terminal_family_inventory;
+#[cfg(unix)]
+mod terminal_family_tools;
+mod terminal_family_writes;
+mod terminal_family_ws;
+
 #[path = "ui_dispatch.rs"]
 mod ui_dispatch;
 

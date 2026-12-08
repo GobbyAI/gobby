@@ -16,12 +16,14 @@ use serde::Serialize;
 
 use crate::route_family::BoxFut;
 
+mod dispatch;
 pub mod grant;
 mod json_body;
 mod node;
 mod peer;
 mod selectors;
 
+pub use dispatch::{DispatchAuthority, InProcessDispatch, InProcessDispatchError};
 pub use json_body::{RepeatedJson, is_py_space, json_media_type, json_text, py_strip};
 pub use node::{
     ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,

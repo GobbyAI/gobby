@@ -24,7 +24,7 @@ path = "src/main.rs"
 anyhow = "1"
 # Password verification only, exact-pinned and kept out of every other crate's closure.
 argon2 = { version = "=0.6.0", default-features = false }
-axum = { version = "0.8", default-features = false, features = ["ws"] }
+axum = { version = "0.8", default-features = false, features = ["query", "ws"] }
 form_urlencoded = "1"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
@@ -54,6 +54,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", 
 # ring only, matching the workspace's rustls; aws-lc-rs stays out of the build.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 serde = { version = "1", features = ["derive"] }
+schemars = "1.2"
 fancy-regex = "0.11"
 toml = "1"
 toml_edit = "0.25"
@@ -80,10 +81,13 @@ nix = { version = "0.29", default-features = false, features = ["user"] }
 [target.'cfg(not(unix))'.dependencies]
 dirs = "6"
 
+# The singleton's prior-PID observation: OpenProcess and a zero-timeout wait.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
-schemars = "1.2"
 time = { version = "0.3", features = ["parsing"] }
 assert_cmd = "2"
 tempfile = "3"

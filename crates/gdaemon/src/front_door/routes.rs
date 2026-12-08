@@ -26,8 +26,10 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use gobby_core::admission::{Admission, Refusal, SignedOperation};
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::route_family::{Credential, Gate, PathMatch, ProxiedCheck, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
+use gobby_terminals::ws::TerminalWs;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower_service::Service;
@@ -46,6 +48,8 @@ pub use gobby_core::route_family::RouteFamily;
 
 pub use super::registry::FAMILIES;
 
+mod terminal_inventory;
+
 /// The lifecycle is native; terminal upgrades retain the existing proxy transport.
 pub(super) struct TerminalFamily;
 
@@ -54,10 +58,21 @@ impl RouteFamily<FrontDoorState> for TerminalFamily {
         "terminal_ws"
     }
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &["/api/terminals"]
     }
     fn router(&self) -> Router<FrontDoorState> {
-        Router::new()
+        terminal_inventory::router()
+    }
+    fn claims(&self, parts: &Parts) -> bool {
+        let path = parts.uri.path();
+        parts.method == Method::GET
+            && (path == "/api/terminals"
+                || path
+                    .strip_prefix("/api/terminals/")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+    }
+    fn websocket(&self, state: &FrontDoorState) -> WsFamilyPorts {
+        TerminalWs::ports(Arc::clone(&state.context))
     }
 }
 

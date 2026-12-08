@@ -24,7 +24,9 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::admission::{
+    Admission, AgentClaims, Caller, Confinement, InProcessDispatch, InProcessDispatchError,
+};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
@@ -51,7 +53,8 @@ use serde_json::{Value, json};
 
 use crate::common::rest_fixture::{
     AGENT_MACHINE, BREAK_GLASS, CONFIG_WRITE, Ctx, DISPATCH_PROJECT, Ep, Fixture, Handed, Hub,
-    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, REMOTE, TICKET, allow, door_over, ticketed,
+    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, RELAY, REMOTE, TICKET, allow, door_over,
+    ticketed,
 };
 pub(crate) use crate::common::rest_fixture::{
     AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home,
@@ -1209,7 +1212,10 @@ fn an_unmarked_api_key_native_call_runs_no_op_and_takes_the_context_scope() {
         let reply = fixture
             .send(&Req::call(NATIVE, "native_tool", json!({"a": 1})))
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
         assert_eq!(
             fixture.log.handed(),
@@ -1268,14 +1274,14 @@ fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
             (
                 offloaded.status,
                 &offloaded.body["success"],
-                &offloaded.body["offloaded"]
+                &offloaded.body["result"]["offloaded"]
             ),
             (200, &json!(true), &json!(true)),
             "{offloaded:?}"
         );
         assert_eq!(
             inline,
-            ok(json!({"success": true, "text": "x".repeat(LARGE)}))
+            ok(json!({"success": true, "result": {"text": "x".repeat(LARGE)}}))
         );
         assert_eq!(fixture.log.phases(), Vec::<String>::new());
     });
@@ -1305,7 +1311,10 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
         let reply = fixture
             .send(&Req::per_tool(NATIVE, "native_tool", json!({"a": 1})).agent())
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(
             fixture.log.events(),
             ["context", "op before", "native native_tool", "op after"]
@@ -1388,7 +1397,7 @@ fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
                 .set(header, owner);
             assert_eq!(
                 fixture.send(&request).await,
-                ok(json!({"success": true, "echo": arguments})),
+                ok(json!({"success": true, "result": {"echo": arguments}})),
                 "{kind}",
             );
         }
@@ -1454,7 +1463,7 @@ fn a_rest_config_write_runs_for_an_api_key_and_a_class_a_cookie_as_the_operator(
                     .set("cookie", &format!("gobby_session={token}")),
             )
             .await;
-        let written = ok(json!({"success": true, "written": true}));
+        let written = ok(json!({"success": true, "result": {"written": true}}));
         assert_eq!((by_key, by_cookie), (written.clone(), written));
         assert_eq!(
             fixture.log.principals(),
@@ -1602,18 +1611,18 @@ fn a_percent_encoded_intent_is_decoded_and_reaches_the_handler_and_both_completi
         let proxied = fixture
             .send(&at(REMOTE, "remote_tool", "?intent=read%20only"))
             .await;
-        for envelope in [&native, &proxied] {
+        for (envelope, payload) in [(&native, &native.body["result"]), (&proxied, &proxied.body)] {
             assert_eq!(
                 (
                     envelope.status,
-                    &envelope.body["offloaded"],
-                    envelope.body["matches"].is_array()
+                    &payload["offloaded"],
+                    payload["matches"].is_array()
                 ),
                 (200, &json!(true), true),
                 "{envelope:?}"
             );
         }
-        assert_eq!(echoed, ok(json!({"success": true, "echo": {}})));
+        assert_eq!(echoed, ok(json!({"success": true, "result": {"echo": {}}})));
         assert_eq!(
             fixture.log.intents(),
             [Some("read only".to_owned()), Some("read only".to_owned())]
@@ -1698,7 +1707,7 @@ fn a_marked_api_key_call_carries_its_verified_authority_through_both_phases() {
         let reply = fixture
             .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {}})));
+        assert_eq!(reply, ok(json!({"success": true, "result": {"echo": {}}})));
         let authority = json!({"class": "api_key", "scope_user_id": "user-1"});
         let carried: Vec<Value> = fixture
             .log
@@ -2195,7 +2204,11 @@ fn the_call_route_answers_pythons_server_checks_before_any_pass() {
         let done = ok(json!({"success": true}));
         assert_eq!(
             replies,
-            [done.clone(), ok(json!({"success": true, "echo": {}})), done]
+            [
+                done.clone(),
+                ok(json!({"success": true, "result": {"echo": {}}})),
+                done
+            ]
         );
         let sent: Vec<Value> = fixture
             .log
@@ -2277,7 +2290,10 @@ fn an_unmarked_call_resolved_to_a_native_entry_takes_the_context_pair() {
         let reply = fixture
             .send(&Req::call(&upper, "native_tool", json!({"a": 1})))
             .await;
-        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            reply,
+            ok(json!({"success": true, "result": {"echo": {"a": 1}}}))
+        );
         assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
         assert_eq!(
             fixture.log.handed(),
@@ -2557,5 +2573,71 @@ fn a_decision_that_grows_the_request_past_the_bound_answers_too_large_after_the_
         assert!(encoded_len(&outbound) > 16 * MIB);
         assert_eq!(reply, request_too_large(REMOTE, "remote_tool", &outbound));
         assert_eq!(fixture.log.events(), ["context", "op before"]);
+    });
+}
+
+/// On both REST POST forms a Native handler is given the receipt of the verified call it
+/// serves: its nested in-process call runs under the same caller and authorized scope, and
+/// the carrier stops authorizing once the call is answered.
+#[test]
+fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::relaying(&hub).await;
+        let caller = Some(ToolCaller::Session {
+            session_id: AGENT_SESSION.into(),
+            user_id: None,
+            project_id: CALLER_PROJECT.into(),
+        });
+        let form = [
+            Req::per_tool(NATIVE, RELAY, json!({"a": 1})).agent(),
+            Req::call(NATIVE, RELAY, json!({"a": 1})).agent(),
+        ];
+        for (index, request) in form.iter().enumerate() {
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = allow(NATIVE, RELAY, json!({"a": 1}), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            let reply = fixture.send(request).await;
+            assert_eq!(
+                reply,
+                ok(json!({"success": true, "relayed": true})),
+                "form {index}"
+            );
+            let carrier = fixture
+                .log
+                .carrier(2 * index)
+                .expect("the relay was given a carrier");
+            assert_eq!(
+                fixture
+                    .log
+                    .slot
+                    .call(NATIVE, "native_tool", serde_json::Map::new(), &carrier)
+                    .await,
+                Err(InProcessDispatchError::Unauthorized),
+                "form {index}: the carrier ends with the answer"
+            );
+        }
+        let pair = (
+            Some(AGENT_SESSION.to_owned()),
+            Some(DISPATCH_PROJECT.to_owned()),
+        );
+        let handed = |arguments: Value| (pair.0.clone(), pair.1.clone(), arguments);
+        assert_eq!(
+            fixture.log.handed(),
+            [
+                handed(json!({"a": 1})),
+                handed(json!({"a": "nested"})),
+                handed(json!({"a": 1})),
+                handed(json!({"a": "nested"})),
+            ],
+            "each nested call runs in the scope its relay was authorized for"
+        );
+        assert_eq!(fixture.log.callers(), vec![caller; 4]);
+        assert_eq!(fixture.log.principals(), vec![None; 4]);
+        assert_eq!(
+            fixture.log.nested(),
+            vec![Ok(json!({"success": true, "echo": {"a": "nested"}})); 2]
+        );
     });
 }

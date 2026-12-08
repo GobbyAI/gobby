@@ -235,7 +235,7 @@ filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
-filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/))'
+filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/) | test(/^terminal_tools::tests::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
