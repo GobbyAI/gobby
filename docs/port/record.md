@@ -7365,6 +7365,56 @@ Native errors keep the top-level `detail` key. The web create and update handler
 - AI-1A (gate on CP-WAVE1-CUT): once `POST /api/embeddings` is Native it refuses a body over 16 MiB with 413, where Python sets no limit. gcode's embedding batcher sends whole batches with no byte budget, so before the cut makes embeddings Native it needs a byte budget and a rule for one oversized symbol. The coordinator adds this gate to CP-WAVE1-CUT by name.
 - AiConfigSnapshot read accessors for AI-1B (coordinator ruling 1b06d1b9): generation profiles, endpoints, sealed endpoint key, and budgets. Paths: `crates/gai/src/config.rs`, `crates/gai/src/config/`, `crates/gai/tests/config*`. Python's `GenerationConfig` (`src/gobby/config/ai.py`) has no default-profile or breaker setting. The generation breaker defaults live in `src/gobby/ai/_text_generation_service.py`, so neither value becomes a snapshot accessor.
 - AI-1A (first red/green pair after this landing): registry model lists miss active per-feature candidate overrides outside the snapshot's `ai.` and `voice.` roots, including `code_index.*`. Python applies profile defaults to feature models and gathers effective candidates across all feature roots (`src/gobby/config/app.py:626–638`, `src/gobby/config/feature_base.py:272–299`, `src/gobby/ai/registry_builder.py:104–121`). AI-1A owns the parity fix because AI-1B consumes `binding.models` for candidate selection.
+
+AI-1A dormant checkpoint (#25983), implementation pin `f225d1a8d7c9a9caff9c775ee0a16e53bf8b8edb` / tree `49effa2197d304af21db97c79ea2b76c0e2ad71c`. The candidate exposes tested in-process embedding handlers and a non-audio registry foundation. Live routing remains Python for all four owned rows; native `GET /api/llm/status` and its audio bindings remain AI-1B/VOICE work (D50). The dormant families retain their empty routers and Proxy defaults. The car-10 re-cut `c2ddb0f47ff2551b57ecdaf244b9c15954d0ca43` carries the verified dormant routing test and fixture scoping; no new native claim here. No production serving slot is created.
+
+| Pair | Red / green (exact-commit evidence in the AI-1A lane) | Result |
+| --- | --- | --- |
+| 1–2 | `26267e24c3` / `bbb1bc8a61` | Family registration and dormant decline; later re-cut above carries the fixture corrections. |
+| 3–4 | `92c0765179` / `0d79676077` | Coherent config and binding projection; diagnostic correction to the initial `2cfa164716` candidate. |
+| 5–6 | `09676f626a` / `1c2f43e04c` | Registry and version gate, 6/6 run `1e8c54cb`; corpus R `23f71b0bd5` removes retired vision extraction. |
+| Accessors | `35214a568e` / `b32ab1370f`, `9372a6dc8f` | Generation configuration foundations, separately reviewed. |
+| 6a | `2579bb8f7a` / `312fed9f7b` | External feature candidates gap closed, 11/11 `be424d2a`; merged base `b6c5ccbc0d` registry `175e6cfd` 11/11. |
+| 7–8 | `4152290a3d` / `3c584fae14` | Expected red 0/3 `1340bed2`; corrected green 4/4 `4ab5b6f7`. The intermediate status fixture needed correction; assertions retained. |
+| 9–10 | `dba67ec6d1` / `640ddcf660` | Expected red 0/3 `f45367f9`; green suite 30/30 `320ea2fb`, lib 6/6 `d39e6bb6`; lock qualifier correction only after `0de39ea7ed`. |
+| 11–12 | `b579a47d24` / `c63db693f1` | Expected red 0/3 `5acfac54`; green suite 10/10, lib 2/2 and independent corrected-state defensive suite 3/3. Independent review found a cache-progress defect; fixed in green 14. |
+| 13–14 | `4564248433` / `f225d1a8d7` | Expected red 0/3 `392f9bf6`; green suite 13/13 (queue `5775e54e`), lib 2/2 (`657e92f2`), independent corrected-state defensive suite 3/3 (`771c5aa6`). Non-author review PASS. |
+
+Oracle cases, all JSON fixtures in `tests/contracts/v3/` unless noted:
+
+- `GET /api/embeddings/status`: `catalog_ai_embeddings_status_configured`, `catalog_ai_embeddings_status_cloud_default`, `catalog_ai_embeddings_status_unconfigured` (pair 7–8).
+- `GET /api/embeddings/doctor`: `catalog_ai_embeddings_doctor_ok`, `catalog_ai_embeddings_doctor_no_config` (pair 7–8).
+- `POST /api/embeddings`: `catalog_ai_embeddings_string`, `catalog_ai_embeddings_default_model`, `catalog_ai_embeddings_list_reorder`, `catalog_ai_embeddings_query_prefix_nomic`, `catalog_ai_embeddings_reserved_fields`, `catalog_ai_embeddings_no_config`, `catalog_ai_embeddings_capability_unavailable`, `catalog_ai_embeddings_count_mismatch`, `catalog_ai_embeddings_provider_400`, `catalog_ai_embeddings_provider_auth_failed`, `catalog_ai_embeddings_rate_limit_once` (pair 9–10); `catalog_ai_embeddings_lmstudio_down_recover_case`, `catalog_ai_embeddings_lmstudio_down_cooldown`, `catalog_ai_embeddings_lmstudio_no_models_reload` (K43, pair 11–12), and synthetic in-process twin `ollama_not_found_reload` (K56). Startup is an isolated recorder/host seam (pair 13–14), not an active daemon probe.
+- Non-audio `GET /api/llm/status` foundation: `catalog_ai_status_default_capabilities`, `catalog_ai_status_endpoint_capabilities`, `catalog_ai_status_decision_routes` (pair 5–6 and 6a). Audio/config cases (`catalog_ai_status_live_config`, `catalog_ai_status_openai_audio_config`, `catalog_ai_status_stt_disabled`, `catalog_ai_status_voice_disabled`, `catalog_ai_status_whisper_availability`) await AI-1B/VOICE. Admission-specific `_auth_`, `_grant_`, and `callers_` cases await AI-1B; no native parity claim for them here.
+
+Declared dormant divergences (D84; descriptive record only, no live waiver or ledger mutation). For S4, `BASE` is the display API base without credentials, query or fragment; `WHY` is a fixed status, timeout or connection reason, never provider text. Status and error codes otherwise remain equal:
+
+| S4 row | Native difference from Python |
+| --- | --- |
+| 1 | Authentication failure reports fixed WHY. |
+| 2 | General generation failure reports fixed WHY. |
+| 3 | Failure after LM Studio recovery reports fixed WHY. |
+| 4 | Model-not-found failure reports fixed WHY. |
+| 5 | Failure after model reload reports fixed WHY. |
+| 6 | Exhausted rate-limit failure reports attempt count and fixed WHY. |
+| 7 | Missing compatible endpoint diagnostic uses BASE and key presence only. |
+| 8 | Missing cloud API key diagnostic uses BASE and key presence only. |
+| 9 | Malformed result diagnostic uses BASE. |
+| 10 | Empty result diagnostic uses BASE. |
+| 11 | Unexpected result count diagnostic uses BASE and counts. |
+| 12 | Invalid result indices diagnostic uses BASE; nonnumeric provider indices are omitted. |
+| 13 | Empty vector diagnostic uses BASE and index. |
+| 14 | Dimension mismatch diagnostic uses BASE, index and dimensions. |
+| 15 | Embedding status and doctor endpoint metadata use BASE. |
+| 16 | Registry snapshot endpoint binding metadata uses BASE. |
+| 17 | Startup status/start command failure records fixed error kind or exit code, dropping command output from reason and log detail. |
+| 18 | Startup readiness timeout, final health failure and generic unreachable outcome use BASE. |
+
+- Typed numeric vector elements are required; malformed elements return the existing malformed-result 400 instead of passing through (R2). The 16 MiB request bound and gcode batching activation gate above still apply.
+- HTTP-date `Retry-After` is not parsed; the numeric form and SDK/application retry bounds are covered. With a query on the configured base, native joins `/embeddings` and `/models` before the query. Cloud cache identity is a constant rather than Python's `None` (equivalent for selection). Green 10 adds a same-batch duplicate-text assertion without a separate red run; prior assertions are retained.
+- Local recovery refuses option-like model arguments (coordinator ruling `4738c4a6`). The approved lane-local D48 fixture `crates/gai/tests/fixtures/ai_1a/waivers.json` was added in `77f170d3b8`; no landed waiver ID or real case citation at this dormant checkpoint. Activation owns the live waiver disposition.
+- Green 12 review at `c63db693f1` found a potential cache-progress self-wait during readiness. Green 14 `f225d1a8d7` repairs it: the health probe never independently recovers LM Studio or joins an in-flight fill, retaining cached completed vectors and ordinary request coalescing. Python can re-enter readiness once under its cooldown; the native probe eliminates that re-entry. The startup failure warning is the recorder's warning line, rather than Python's dedicated message.
+- D37 coordinator ruling `c3d40a45`, activation item `6b8cd83e`: production start-hook wiring, Native ownership, host/state composition and lifecycle cancellation/join are deferred to CP-WAVE1-CUT. The tested `schedule` seam records one outcome when configured, no outcome without a base, and runs off admission. No live provider check or startup owner changes in AI-1A. Real-binary activation and complete admitted parity remain cutover work; Windows runtime legs are unproven here.
 <!-- gport:end found:AI-1A -->
 
 ### AI-1B

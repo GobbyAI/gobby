@@ -1,0 +1,25 @@
+{
+  "chunk": "AI-1A",
+  "rows": [
+    {
+      "row": "HTTP GET /api/embeddings/doctor",
+      "status": "done",
+      "evidence": "red 4152290a3d08c87d06a2b31812dbc7ffc7b59b4c green 3c584fae14804d2999b612d4b73f70b59cc3825b test cargo nextest run -p gobby-ai --test suite -E 'test(/^status::/)' run 4ab5b6f7 (4/4); fixtures catalog_ai_embeddings_doctor_ok, catalog_ai_embeddings_doctor_no_config. Dormant handler, live Python proxy."
+    },
+    {
+      "row": "HTTP GET /api/embeddings/status",
+      "status": "done",
+      "evidence": "red 4152290a3d08c87d06a2b31812dbc7ffc7b59b4c green 3c584fae14804d2999b612d4b73f70b59cc3825b test cargo nextest run -p gobby-ai --test suite -E 'test(/^status::/)' run 4ab5b6f7 (4/4); fixtures catalog_ai_embeddings_status_configured, catalog_ai_embeddings_status_cloud_default, catalog_ai_embeddings_status_unconfigured. Dormant handler, live Python proxy."
+    },
+    {
+      "row": "HTTP GET /api/llm/status",
+      "status": "partial",
+      "evidence": "Non-audio registry foundation red 09676f626aa9fe1f04d33f5c3b2d009004e22ca8 green 1c2f43e04cb725e9a633d9855f1350aea14f31f6; external candidate red 2579bb8f7af4866f3feb3c1fa091e36405a121f2 green 312fed9f7ba69807164db1b8a25e90c01693853d test cargo nextest run -p gobby-ai --test suite -E 'test(/^registry::/)' run 175e6cfd (11/11); fixtures catalog_ai_status_default_capabilities, catalog_ai_status_endpoint_capabilities, catalog_ai_status_decision_routes. D50: Python continues serving the row; full native handler and audio bindings await AI-1B and VOICE."
+    },
+    {
+      "row": "HTTP POST /api/embeddings",
+      "status": "done",
+      "evidence": "red dba67ec6d1c5ae740ae09f77094f747a4c9dab14 green 640ddcf66083f8654673c0b04169bd05ff23c1ea test cargo nextest run -p gobby-ai --test suite (suite 320ea2fb 30/30, lib d39e6bb6 6/6); recovery red b579a47d24dd97072b72170244c6b65b75852961 green c63db693f1716a494d227c942a3bc12bd6ba3f69; startup red 4564248433abc7156bb71c2ffcd2040267c2c1d6 green f225d1a8d7c9a9caff9c775ee0a16e53bf8b8edb (13/13 ordinary, 2/2 lib, 3/3 independent defensive checks). See AI-1A Found Work for fixture IDs and declared divergences. Dormant handler, live Python proxy; production startup hook awaits activation."
+    }
+  ]
+}
