@@ -2,13 +2,10 @@ use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::http::{Method, Request, Response, StatusCode, header};
-use gobby_core::route_family::{
-    Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, first_segment,
-};
+use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 use serde_json::json;
 
 use crate::front_door::{request_path, ws};
-use crate::startup::StartForm;
 
 use super::config::{EffectiveUiMode, UiMode, UiSettings};
 use super::web_dir::{WebDirSearch, package_from_env};
@@ -40,16 +37,16 @@ enum Mode {
     Production { dist: PathBuf, assets: bool },
 }
 
+/// The mounted web UI. Its claim row never matches a daemon-owned path, so nothing here
+/// sees one.
 pub(super) struct Mount {
     mode: Mode,
-    form: StartForm,
 }
 
 impl Mount {
     pub(super) fn resolve(
         settings: &UiSettings,
         surroundings: &Surroundings,
-        form: StartForm,
         port: u16,
     ) -> Option<Self> {
         let package = package_from_env(&surroundings.environment);
@@ -79,13 +76,10 @@ impl Mount {
                 Mode::Production { dist, assets }
             }
         };
-        Some(Self { mode, form })
+        Some(Self { mode })
     }
 
     pub(super) fn owns_preflight(&self, method: Option<&Method>, path: &str) -> bool {
-        if daemon_owned(path) {
-            return false;
-        }
         match self.mode {
             Mode::Dev(_) => method.is_some_and(dev_method),
             Mode::Production { assets, .. } if path.starts_with(ASSETS) => assets,
@@ -98,11 +92,6 @@ impl Mount {
         request: Request<Body>,
     ) -> Result<Request<Body>, Response<Body>> {
         let path = request_path::of(&request);
-        let owned = daemon_owned(&path);
-        if owned && self.form == StartForm::Worker {
-            return Ok(request);
-        }
-
         let method = request.method();
         let upgrade = ws::is_upgrade(request.headers());
         let hmr = upgrade
@@ -112,11 +101,10 @@ impl Mount {
                     .is_some_and(|rest| rest.starts_with('/')));
         Err(match &self.mode {
             Mode::Dev(port) if hmr => hmr::proxy(request, *port).await,
-            Mode::Dev(port) if dev_method(method) && !upgrade && !owned => {
+            Mode::Dev(port) if dev_method(method) && !upgrade => {
                 dev_proxy::proxy(request, *port).await
             }
             Mode::Dev(_) if upgrade => return Ok(request),
-            Mode::Dev(_) if owned && dev_method(method) => not_found(method),
             Mode::Dev(_) => method_not_allowed(method, DEV_ALLOW),
             Mode::Production { .. } if upgrade => return Ok(request),
             Mode::Production { dist, assets: true } if path.starts_with(ASSETS) => {
@@ -132,7 +120,7 @@ impl Mount {
                     method_not_allowed(method, "GET, HEAD")
                 }
             }
-            Mode::Production { dist, .. } if method == Method::GET && !owned => {
+            Mode::Production { dist, .. } if method == Method::GET => {
                 static_files::spa(
                     request.headers(),
                     dist,
@@ -140,7 +128,6 @@ impl Mount {
                 )
                 .await
             }
-            Mode::Production { .. } if method == Method::GET => not_found(method),
             Mode::Production { .. } => method_not_allowed(method, "GET"),
         })
     }
@@ -166,10 +153,6 @@ const DAEMON_OWNED: &[&str] = &[
     "tasks",
     "ws",
 ];
-
-pub(super) fn daemon_owned(path: &str) -> bool {
-    DAEMON_OWNED.contains(&first_segment(path))
-}
 
 pub(super) fn not_found(method: &Method) -> Response<Body> {
     json_error(method, StatusCode::NOT_FOUND, "Not Found")

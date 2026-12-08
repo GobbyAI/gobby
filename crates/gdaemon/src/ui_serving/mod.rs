@@ -24,7 +24,6 @@ use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 use gobby_core::vite_process::Environment;
 
 use crate::front_door::FrontDoorState;
-use crate::startup::StartForm;
 
 use self::config::UiSettings;
 use self::dispatch::Mount;
@@ -140,20 +139,15 @@ impl RouteFamily<FrontDoorState> for UiFamily {
             self.vite.start(ctx)?;
             let settings = UiSettings::from_values(&ctx.config_epoch().active_values);
             let mount = if let Some(port) = self.vite.ui_port().filter(|_| settings.enabled) {
-                let form = ctx
-                    .extension::<StartForm>()
-                    .map_or(StartForm::Worker, |form| *form);
                 let surroundings = self.surroundings.clone().unwrap_or_else(|| Surroundings {
                     environment: std::env::vars_os().collect(),
                     cwd: std::env::current_dir().ok(),
                 });
-                tokio::task::spawn_blocking(move || {
-                    Mount::resolve(&settings, &surroundings, form, port)
-                })
-                .await
-                .map_err(|error| HookError::Ordinary {
-                    message: error.to_string(),
-                })?
+                tokio::task::spawn_blocking(move || Mount::resolve(&settings, &surroundings, port))
+                    .await
+                    .map_err(|error| HookError::Ordinary {
+                        message: error.to_string(),
+                    })?
             } else {
                 None
             };
