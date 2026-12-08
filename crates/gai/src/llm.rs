@@ -2,4 +2,5 @@
 
 pub mod readiness;
 pub mod startup;
+pub(crate) mod embed_transport;
 pub(crate) mod status;
