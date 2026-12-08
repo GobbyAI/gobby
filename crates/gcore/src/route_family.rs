@@ -66,7 +66,7 @@ pub enum Credential {
     AfterAuthenticate,
 }
 
-/// How a claim matches the request path. The path is the raw, undecoded path.
+/// How a claim matches the request path, which the front door passes percent-decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathMatch {
     /// The path equals the string.
@@ -80,6 +80,25 @@ pub enum PathMatch {
     Template(&'static str),
     /// Every path.
     Any,
+    /// Every path whose [`first_segment`] is none of the listed segments.
+    AnyExcept(&'static [&'static str]),
+}
+
+impl PathMatch {
+    /// Whether the row names a path. A row that names none (`Any`, `AnyExcept`) is a
+    /// catch-all: it takes every upgrade, and it does not mark a path as served natively.
+    pub const fn names_path(self) -> bool {
+        !matches!(self, Self::Any | Self::AnyExcept(_))
+    }
+}
+
+/// The first non-empty segment of `path`, so `/api/x`, `//api/x` and `api` all give `api`
+/// and `/` gives the empty string.
+pub fn first_segment(path: &str) -> &str {
+    path.trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default()
 }
 
 /// Which peers a claim accepts.
@@ -139,6 +158,7 @@ impl RouteClaim {
                 }) && segments.next().is_none()
             }
             PathMatch::Any => true,
+            PathMatch::AnyExcept(excluded) => !excluded.contains(&first_segment(path)),
         };
         let kind_matches = match self.kind {
             Kind::Any => true,
@@ -314,6 +334,26 @@ mod tests {
             peer: PeerRule::Any,
             kind: Kind::Any,
         }
+    }
+
+    /// An `AnyExcept` row claims every path except those whose first non-empty segment it
+    /// lists, and names no path.
+    #[test]
+    fn an_any_except_row_skips_only_its_listed_first_segments() {
+        let claim = RouteClaim {
+            path: PathMatch::AnyExcept(&["api"]),
+            ..template("/unused")
+        };
+        let get = Method::GET;
+        assert!(!claim.matches(&get, "/api/voice/status", false));
+        assert!(!claim.matches(&get, "//api/voice/status", false));
+        assert!(!claim.matches(&get, "/api", false));
+        assert!(claim.matches(&get, "/some/spa/route", false));
+        assert!(claim.matches(&get, "/apiary", false));
+        assert!(claim.matches(&get, "/", false));
+        assert!(!claim.path.names_path());
+        assert!(!PathMatch::Any.names_path());
+        assert!(PathMatch::Segment("/api").names_path());
     }
 
     /// A template claims exactly one non-empty segment for each `{}`, its literal segments

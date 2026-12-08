@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::http::{Method, Request, Response, StatusCode, header};
-use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
+use gobby_core::route_family::{
+    Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, first_segment,
+};
 use serde_json::json;
 
 use crate::front_door::{request_path, ws};
@@ -17,7 +19,7 @@ const HMR: &str = "/__vite_hmr";
 const DEV_ALLOW: &str = "GET, HEAD, POST, PUT, PATCH, DELETE";
 
 pub(super) static CLAIMS: &[RouteClaim] = &[
-    row(PathMatch::Any, Kind::Any),
+    row(PathMatch::AnyExcept(DAEMON_OWNED), Kind::Any),
     row(PathMatch::RawPrefix(ASSETS), Kind::Any),
     row(PathMatch::Segment(HMR), Kind::UpgradeOnly),
 ];
@@ -151,22 +153,22 @@ fn dev_method(method: &Method) -> bool {
     )
 }
 
+/// The first path segments the daemon serves itself, which the web UI never claims.
+const DAEMON_OWNED: &[&str] = &[
+    "__gobby__",
+    "admin",
+    "api",
+    "health",
+    "mcp",
+    "memories",
+    "sessions",
+    "skills",
+    "tasks",
+    "ws",
+];
+
 pub(super) fn daemon_owned(path: &str) -> bool {
-    let path = path.strip_prefix('/').unwrap_or(path);
-    let first = path.split('/').next().unwrap_or_default();
-    matches!(
-        first,
-        "__gobby__"
-            | "admin"
-            | "api"
-            | "health"
-            | "mcp"
-            | "memories"
-            | "sessions"
-            | "skills"
-            | "tasks"
-            | "ws"
-    )
+    DAEMON_OWNED.contains(&first_segment(path))
 }
 
 pub(super) fn not_found(method: &Method) -> Response<Body> {

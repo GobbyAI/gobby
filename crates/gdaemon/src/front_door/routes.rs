@@ -118,7 +118,7 @@ fn specificity(path: PathMatch) -> u8 {
         PathMatch::Template(_) => 3,
         PathMatch::Segment(_) => 2,
         PathMatch::RawPrefix(_) => 1,
-        PathMatch::Any => 0,
+        PathMatch::Any | PathMatch::AnyExcept(_) => 0,
     }
 }
 
@@ -307,7 +307,7 @@ impl RouteTable {
     ) -> bool {
         let entry = self.lookup(path);
         self.best_claim(entry.is_some(), |family, claim| {
-            !matches!(claim.path, PathMatch::Any)
+            claim.path.names_path()
                 && claim.matches(method, path, upgrade)
                 && family.claim_enabled(state)
         })
