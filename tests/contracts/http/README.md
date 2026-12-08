@@ -56,8 +56,7 @@ A `schema_version` bump re-records every case.
 - `cases`, the case file names in replay order;
 - `families`, one entry per family: `{"parity": "proxy" | "native", "origin": "python" | "gdaemon"}`.
   - `parity` is the route backend the Rust harness replays the family under.
-    `health` is `native`, because gdaemon implements it; every other family here
-    is `proxy`.
+    A family is `native` when gdaemon implements it, and `proxy` otherwise.
   - `origin: python` families are recorded from the live e2e daemon. Their `up`
     cases are replayed by both harnesses.
   - `origin: gdaemon` families are authored from a gdaemon contract, such as the
@@ -79,6 +78,9 @@ Python cannot produce a `down` response, so `down` cases are authored by hand
 from the gdaemon contract and never recorded. `front_door_backend_down` is the
 typed 503 for a path the front door proxies. `health_backend_down` is the same 503 from
 gdaemon's native `health` handler, which also sets `x-gobby-served-by: gdaemon`.
+`code_index_backend_down` is the front door's 503 for a request under
+`/api/code-index` that the native family does not claim. It is a POST because the
+Compare soak scores every GET under a registered family's prefix.
 
 ## Credential recipes
 

@@ -99,6 +99,15 @@ pub(crate) fn mkdir_at(directory: RawFd, name: &CStr) -> io::Result<()> {
     }
 }
 
+/// `mkdirat(directory, name, mode)`; the process umask applies.
+pub(crate) fn mkdir_at_mode(directory: RawFd, name: &CStr, mode: libc::mode_t) -> io::Result<()> {
+    // SAFETY: `name` is NUL-terminated and `directory` is an open directory descriptor.
+    match unsafe { libc::mkdirat(directory, name.as_ptr(), mode) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// `renameat(from_dir, from, to_dir, to)`, which replaces any entry at `to`.
 pub(crate) fn rename_at(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
     // SAFETY: both names are NUL-terminated and both descriptors are open directories.

@@ -18,8 +18,8 @@ Check configuration, availability, warmup, then playback in that order.
 - Wrong terms: inspect vocabulary and configured prompt, then compare desired
   and active values. Refresh a cached Whisper instance after relevant changes.
 - TTS unavailable: inspect provider ID, reference path, provider capabilities,
-  and `tts_reason`. Chatterbox needs more than five seconds; Crane needs a valid
-  nonempty WAV, transcript, reachable service, and correctly framed PCM.
+  and `tts_reason`. Crane needs a valid nonempty WAV, transcript, reachable
+  service, and correctly framed PCM.
 - Warmup stuck: scope status to the side actually requested, read its error,
   correct the cause, and retry through the browser. A status read does not warm
   models, and available packages do not mean warmed models.
@@ -35,4 +35,4 @@ Use isolated fixtures for mutating diagnostics and preserve private recordings.
 See [troubleshooting](../../../../../../../../docs/guides/voice.md#troubleshooting)
 and [Crane recovery](../../../../../../../../docs/guides/crane-tts.md#restore-the-previous-local-settings).
 
-_Version: 1.0.0_
+_Version: 1.0.1_

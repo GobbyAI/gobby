@@ -283,8 +283,11 @@ fn fetch_config_body(
     timeout: Duration,
 ) -> Result<(u16, String), EffectiveConfigError> {
     let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+    // A client of the daemon follows no redirect: ureq keeps custom headers on one.
+    // A 3xx then reaches the HttpStatus error below.
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
     let request =
-        crate::local_token::apply_bearer_header_with_token(ureq::get(&url).timeout(timeout), token);
+        crate::local_token::apply_bearer_header_with_token(agent.get(&url).timeout(timeout), token);
     let response = match request.call() {
         Ok(response) => response,
         Err(ureq::Error::Status(status, _)) => {

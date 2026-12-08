@@ -250,6 +250,32 @@ fn git_probes_pass_python_hardening() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Python's `Path.is_file` reads any stat error as absent, so an ancestor pyproject.toml
+/// that cannot be inspected would count as declaring no workspace. The port fails closed
+/// (coordinator ruling 4f496dcb): only a clean not-found is absent. A self-referencing
+/// link fails stat with ELOOP on every Unix.
+#[cfg(unix)]
+#[test]
+fn uv_uninspectable_pyproject_is_unproven() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = uv_project(root.path())?;
+    let directory = project.to_string_lossy();
+    let ancestor = root.path().join("pyproject.toml");
+    let absent = uv_targets(&directory, EpochScope::Local);
+    std::os::unix::fs::symlink("pyproject.toml", &ancestor)?;
+    let looped_ancestor = uv_targets(&directory, EpochScope::Local);
+    fs::remove_file(&ancestor)?;
+    let own = project.join("pyproject.toml");
+    fs::remove_file(&own)?;
+    std::os::unix::fs::symlink("pyproject.toml", &own)?;
+    let looped_own = uv_targets(&directory, EpochScope::Local);
+    assert_eq!(
+        (absent, looped_ancestor, looped_own),
+        (expected_lock(&directory), None, None)
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn uv_does_not_prove_node_or_ancestor_workspace() -> std::io::Result<()> {

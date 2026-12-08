@@ -46,6 +46,28 @@ const SIGNED_ROUTES: [(Method, &str, &str); 2] = [
     ),
 ];
 
+/// The operation a signed request on `method` `path` names, or `None` for a route that takes no
+/// signed request.
+pub fn route_operation(method: &Method, path: &str) -> Option<&'static str> {
+    SIGNED_ROUTES
+        .iter()
+        .find(|(route_method, route_path, _)| route_method == method && *route_path == path)
+        .map(|(_, _, operation)| *operation)
+}
+
+/// The agent bearer a signed `payload` encodes under `key`, and its signature, from which the
+/// request MAC key derives. The daemon recomputes both from the payload; the bearer is never
+/// read from the request.
+pub fn signed_bearer(
+    key: &CapabilitySigningKey,
+    payload: &str,
+) -> Result<(String, Vec<u8>), ErrorStack> {
+    let signed = format!("{AGENT_TOKEN_VERSION}.{payload}");
+    let signature = hmac_sha256(key.as_bytes(), signed.as_bytes())?;
+    let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(&signature));
+    Ok((token, signature))
+}
+
 /// One request as the route received it. `now` is Unix seconds, against which the capability's
 /// expiry is read.
 pub struct SignedRequest<'a> {
@@ -121,9 +143,11 @@ impl SignedRequests {
         })
     }
 
-    /// `admit_signed_request`, in Python's order. The MAC is checked before the nonce is spent, so
-    /// a forged request cannot burn a seat's nonce. `live` is the front door's capability
-    /// liveness, which reads a failed lookup as not live.
+    /// `admit_signed_request` in the order of Python's D68 branch (ruling d6443351): the payload
+    /// verifies, the MAC matches, the nonce is spent, and only then is liveness read. A forged
+    /// request cannot burn a seat's nonce or learn whether its run is live; a genuine proof for an
+    /// inactive run spends its nonce and answers `RunInactive`. `live` is the front door's
+    /// capability liveness, which reads a failed lookup as not live.
     pub async fn admit<F, Fut>(
         &self,
         request: &SignedRequest<'_>,
@@ -134,12 +158,10 @@ impl SignedRequests {
         F: FnOnce(TokenClaims) -> Fut,
         Fut: Future<Output = bool>,
     {
-        let Some((method, path, operation)) = SIGNED_ROUTES
-            .iter()
-            .find(|(method, path, _)| method == request.method && *path == request.path)
-        else {
+        let Some(operation) = route_operation(request.method, request.path) else {
             return Ok(SignedVerdict::NotSigned);
         };
+        let (method, path) = (request.method, request.path);
         let payload = header(request.headers, PAYLOAD_HEADER);
         let nonce = header(request.headers, NONCE_HEADER);
         let presented = header(request.headers, MAC_HEADER);
@@ -149,15 +171,10 @@ impl SignedRequests {
         ) else {
             return Ok(SignedVerdict::Rejected);
         };
-        let signed = format!("{AGENT_TOKEN_VERSION}.{payload}");
-        let signature = hmac_sha256(key.as_bytes(), signed.as_bytes())?;
-        let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(&signature));
+        let (token, signature) = signed_bearer(key, &payload)?;
         let Ok(claims) = classify_agent_token(&token, Some(key), request.now) else {
             return Ok(SignedVerdict::Rejected);
         };
-        if !live(claims.clone()).await {
-            return Ok(SignedVerdict::RunInactive);
-        }
         let expected = request_mac(
             &request_key(&signature),
             &MacFields {
@@ -172,10 +189,13 @@ impl SignedRequests {
         )?;
         let matches = expected.len() == presented.len()
             && openssl::memcmp::eq(expected.as_bytes(), presented.as_bytes());
-        Ok(if matches && self.consume(&nonce, &payload) {
+        if !matches || !self.consume(&nonce, &payload) {
+            return Ok(SignedVerdict::Rejected);
+        }
+        Ok(if live(claims.clone()).await {
             SignedVerdict::Admitted(claims)
         } else {
-            SignedVerdict::Rejected
+            SignedVerdict::RunInactive
         })
     }
 }

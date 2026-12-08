@@ -35,7 +35,7 @@ use axum::body::{Body, HttpBody as _};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use bytes::Bytes;
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::{Admission, BrowserScope, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -45,6 +45,7 @@ use hyper::body::Frame;
 use serde_json::{Value, json};
 
 use super::cancel::{Registry, Scope};
+use super::confined_lists::GatewayScope;
 use super::intercept::{Interception, intercept};
 use super::rest;
 use super::runtime::NativeRuntime;
@@ -149,6 +150,10 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
                 .cloned()
                 .collect()
         })
+    }
+    /// A confined browser caller is served GET on the two tool lists and nothing else.
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&GatewayScope)
     }
     /// The WebSocket listener door serves upgrades only; the gateway claims nothing there.
     fn claim_enabled(&self, state: &FrontDoorState) -> bool {
