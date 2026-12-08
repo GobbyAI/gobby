@@ -10,6 +10,10 @@
 
 `rule_outcomes`, `rule_pass_failures` and `delivery_receipts` run a real hook manager and the Claude adapter over a cloned hub database. The rules are synthetic. The rule-pass failures inject one fault each: a tool-state evaluation error, a rule pass that outlasts its deadline, a session-state load failure on STOP, and a claimed-task reconciliation failure on STOP. The platform session ID in Gobby's session context is created on each run, so it is recorded as `<session>`. The rule rows record an attached receipt as `<receipt>`, because whether an earlier receipt is carried forward depends on the 15-second redelivery grace. The receipt case acknowledges SessionStart's receipt first and keeps every receipt field except the random ID. It writes ghook's acknowledgement into the inbox and records the receipt state after the next delivery sweeps it.
 
+`webhook_blocking` runs the same route with one blocking webhook endpoint for `before_tool` and the real HTTP client, against a loopback listener that counts requests. Each row records the PreToolUse body and the listener's attempt count: a fail-closed and a fail-open endpoint whose 503 replies exhaust two retries, and an endpoint that allows with a reason. A prompt delivery runs first, so the PreToolUse delivery is not the session's first contact.
+
+`materialization_passes` records the event type of each rule pass, in order, for a CLI-startup SessionStart, the first delivery after it, and a later delivery. The first delivery materializes the deferred session, which runs a synthetic `session_start` pass before the delivery's own pass.
+
 `retired_rows.json` lists the adapter and pipeline rows that ruling 44 retired (`docs/port/rulings.md`). They remain historical Python recordings, and no native replay asserts them.
 
 `crates/gdaemon/tests/hooks_ingress.rs` replays the rows that resolve before the adapter runs against the native front door.

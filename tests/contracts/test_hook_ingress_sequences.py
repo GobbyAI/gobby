@@ -6,13 +6,15 @@ import contextlib
 import hashlib
 import json
 import re
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -28,8 +30,10 @@ from gobby.hooks.envelope_dedupe import (
     mark_envelope_processed,
 )
 from gobby.hooks.health_gate import DaemonNotReadyError
+from gobby.hooks.hook_manager import HookManager
 from gobby.hooks.receipt_redelivery import DELIVERY_RECEIPT_FIELD
 from gobby.hooks.startup_claim_preflight import StartupClaimPreflightTimeout
+from gobby.hooks.webhooks import WebhookDispatcher
 from gobby.servers.routes.mcp import hooks as hooks_route
 from gobby.storage.hook_receipts import get_receipt
 from gobby.storage.hub.protocol import HubDatabase
@@ -59,12 +63,16 @@ KINDS = frozenset(
         "rule_outcomes",
         "rule_pass_failures",
         "delivery_receipts",
+        "webhook_blocking",
+        "materialization_passes",
     }
 )
 SESSION_ID = "3f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d"
 REMOTE_MACHINE_ID = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b"
 SCRUBBED_RECEIPT = "<receipt>"
 # The platform session id is minted per run; the session reference before it is stable.
+# The recorder harness swaps in a mock transport; webhook rows here reach a loopback listener.
+REAL_NEW_CLIENT = WebhookDispatcher._new_client
 PLATFORM_SESSION = re.compile(r"(Gobby Session ID: \S+ \()[0-9a-f-]{36}(\))")
 
 
@@ -390,22 +398,30 @@ def _row(response: Response) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _rule_route(
-    rules: list[dict[str, Any]], home: Path, monkeypatch: pytest.MonkeyPatch
+    rules: list[dict[str, Any]],
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: Mapping[str, Any] | None = None,
 ) -> Iterator[tuple[_RuleRoute, Response]]:
     """Yield the route and its SessionStart response.
 
     The app's lifespan builds the harness manager, so the manager holds the app's loop.
+    A case with a webhook endpoint configures the manager's dispatcher with the real HTTP
+    client, so the endpoint's requests reach its listener.
     """
+    case = case or {}
     monkeypatch.setenv("GOBBY_HOME", str(home))
     with _hub_database() as db, _checkout() as project, contextlib.ExitStack() as stack:
         _seed_identity(db)
         _seed_rules(db, rules)
         log = _CallLog({})
-        _patched_harness({}, log, stack)
+        _patched_harness(case, log, stack)
+        if case.get("webhook") is not None:
+            stack.enter_context(patch.object(WebhookDispatcher, "_new_client", REAL_NEW_CLIENT))
         stack.enter_context(
             patch(
                 "gobby.servers.app_factory.HookManager",
-                lambda **_kwargs: _build_manager(db, {}, log),
+                lambda **_kwargs: _build_manager(db, case, log),
             )
         )
         server = create_http_server(session_manager=SessionManager(db))
@@ -568,3 +584,149 @@ def test_delivery_receipts_are_recorded(tmp_path: Path, monkeypatch: pytest.Monk
             "ack_file_present": ack.exists(),
         }
     assert observed == cases["delivery_receipts"], json.dumps(observed, indent=2, sort_keys=True)
+
+
+class _Listener(ThreadingHTTPServer):
+    """A loopback webhook endpoint that counts POSTs and answers each with one reply."""
+
+    daemon_threads = True
+
+    def __init__(self, status: int, body: bytes) -> None:
+        super().__init__(("127.0.0.1", 0), _ListenerHandler)
+        self.status = status
+        self.body = body
+        self.attempts = 0
+        self.lock = threading.Lock()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}/synthetic-webhook"
+
+
+class _ListenerHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        listener = cast(_Listener, self.server)
+        # Read the whole request first, so the client never sees a reset.
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        with listener.lock:
+            listener.attempts += 1
+        self.send_response(listener.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(listener.body)))
+        self.end_headers()
+        self.wfile.write(listener.body)
+
+    def log_message(self, *_args: Any) -> None:
+        return
+
+
+@contextlib.contextmanager
+def _listener(status: int, body: bytes) -> Iterator[_Listener]:
+    server = _Listener(status, body)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+# Each row: endpoint flags, then the listener's status and body. A 503 has no body and no
+# Retry-After, so the two retries wait the 0.1 s and 0.2 s backoff.
+WEBHOOK_ROWS: dict[str, tuple[dict[str, Any], int, bytes]] = {
+    "fail_closed": ({"can_block": True, "fail_closed": True}, 503, b""),
+    "fail_open": ({"can_block": True, "fail_closed": False}, 503, b""),
+    "allow_with_reason": (
+        {"can_block": True},
+        200,
+        json.dumps({"decision": "allow", "reason": "synthetic allow reason"}).encode(),
+    ),
+}
+
+
+def test_webhook_blocking_is_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blocking webhook after exhausted 503 retries, closed and open, and an allow with a reason.
+
+    Each row runs on its own route, because the manager's endpoint is fixed when it is built.
+    A prompt delivery first carries the deferred startup's materialization, so the recorded
+    PreToolUse delivery is a later delivery. The endpoint listens for before_tool only.
+    """
+    cases = _read_manifest(CORPUS)
+    observed = {}
+    for name, (flags, status, body) in WEBHOOK_ROWS.items():
+        with _listener(status, body) as listener:
+            endpoint = {
+                "name": "synthetic-blocking-webhook",
+                "url": listener.url,
+                "events": ["before_tool"],
+                "timeout": 5.0,
+                "retry_count": 2,
+                "retry_delay": 0.1,
+                **flags,
+            }
+            home = tmp_path / f"gobby-home-{name}"
+            case = {"webhook": {"endpoint": endpoint}}
+            with _rule_route([], home, monkeypatch, case) as (route, _start):
+                warm = route.deliver(
+                    f"n-1767225600000-fixture-webhook-{name}-prompt",
+                    "user-prompt-submit",
+                    "UserPromptSubmit",
+                    prompt="Summarise the open tasks in this project.",
+                )
+                assert warm.status_code == 200, warm.text
+                response = route.deliver(
+                    f"n-1767225600000-fixture-webhook-{name}",
+                    "pre-tool-use",
+                    "PreToolUse",
+                    tool_name="Bash",
+                    tool_input={"command": "ls"},
+                    tool_use_id=f"toolu_ingress_webhook_{name}",
+                )
+            observed[name] = {**_row(response), "attempts": listener.attempts}
+    assert observed == cases["webhook_blocking"], json.dumps(observed, indent=2, sort_keys=True)
+
+
+def test_materialization_passes_are_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rule passes each delivery runs, in order, after a CLI startup SessionStart.
+
+    Both rule-pass sites call the manager's rule evaluation: the deferred session's synthetic
+    session_start (session_materialize.py:132) and the delivery's own pass
+    (hook_manager.py:630). The pass-through wrapper records each event type and changes
+    nothing else.
+    """
+    cases = _read_manifest(CORPUS)
+    evaluate = HookManager._evaluate_workflow_rules
+    passes: list[str] = []
+
+    def counted(manager: HookManager, event: Any, *args: Any, **kwargs: Any) -> Any:
+        passes.append(event.event_type.value)
+        return evaluate(manager, event, *args, **kwargs)
+
+    def take() -> list[str]:
+        taken = list(passes)
+        passes.clear()
+        return taken
+
+    observed: dict[str, Any] = {}
+    with (
+        patch.object(HookManager, "_evaluate_workflow_rules", counted),
+        _rule_route([], tmp_path / "gobby-home", monkeypatch) as (route, _start),
+    ):
+        observed["session_start"] = {"passes": take()}
+        for name in ("first_contact", "later_delivery"):
+            response = route.deliver(
+                f"n-1767225600000-fixture-passes-{name}",
+                "pre-tool-use",
+                "PreToolUse",
+                tool_name="Bash",
+                tool_input={"command": "ls"},
+                tool_use_id=f"toolu_ingress_passes_{name}",
+            )
+            observed[name] = {"status": response.status_code, "passes": take()}
+    assert observed == cases["materialization_passes"], json.dumps(
+        observed, indent=2, sort_keys=True
+    )

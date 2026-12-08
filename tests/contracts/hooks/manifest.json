@@ -7,6 +7,8 @@
     "cases/corrected_outcomes.json",
     "cases/rule_outcomes.json",
     "cases/rule_pass_failures.json",
-    "cases/delivery_receipts.json"
+    "cases/delivery_receipts.json",
+    "cases/webhook_blocking.json",
+    "cases/materialization_passes.json"
   ]
 }

@@ -1,0 +1,21 @@
+{
+  "kind": "materialization_passes",
+  "rows": {
+    "session_start": {
+      "passes": []
+    },
+    "first_contact": {
+      "status": 200,
+      "passes": [
+        "session_start",
+        "before_tool"
+      ]
+    },
+    "later_delivery": {
+      "status": 200,
+      "passes": [
+        "before_tool"
+      ]
+    }
+  }
+}
