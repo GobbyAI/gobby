@@ -288,6 +288,30 @@ fn registry_feature_models_use_generation_profile_defaults_without_duplicates() 
 }
 
 #[test]
+fn registry_feature_profile_override_selects_its_candidates() {
+    let registry = registry(json!({
+        "session_summary.profile": "feature_high",
+        "ai.generation.profile_defaults.feature_low": ["codex/fixture-profile-low"],
+        "ai.generation.profile_defaults.feature_mid": ["codex/fixture-profile-mid"],
+        "ai.generation.profile_defaults.feature_high": ["codex/fixture-profile-high"],
+    }));
+    let text = registry.status(Capability::TextGenerate);
+    let codex = text
+        .bindings
+        .iter()
+        .find(|binding| binding.provider == "codex")
+        .unwrap();
+    assert_eq!(
+        codex.models,
+        [
+            "fixture-profile-high",
+            "fixture-profile-mid",
+            "fixture-profile-low"
+        ]
+    );
+}
+
+#[test]
 fn registry_matches_python_builder() {
     let registry = registry(json!({
         "ai.generation.endpoints.alpha.api_base": "https://alpha.example.test/v1",

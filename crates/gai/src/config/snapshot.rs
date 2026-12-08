@@ -19,6 +19,63 @@ const REFERENCE_STANDIN: &str = "[secret reference]";
 /// The configuration roots the AI family reads: `ai.*` (the AI namespace and the
 /// embeddings) and `voice.*` (the audio capabilities).
 const ROOTS: [&str; 2] = ["ai.", "voice."];
+/// The FeatureDefaultConfig sections, in DaemonConfig's field traversal order.
+/// Only their profile and candidates values enter the AI snapshot.
+const FEATURE_SECTIONS: [&str; 16] = [
+    "session_summary",
+    "gobby-tasks.expansion",
+    "gobby-tasks.validation",
+    "recommend_tools",
+    "tool_summarizer",
+    "import_mcp_server",
+    "memory.kg",
+    "memory.dream",
+    "session_feedback.review",
+    "project_verification_synthesis",
+    "pipelines.prompt_step",
+    "chat",
+    "merge_resolution",
+    "skill_description",
+    "code_index.symbol_summary",
+    "code_index.community_label",
+];
+
+fn is_feature_key(key: &str) -> bool {
+    key.rsplit_once('.').is_some_and(|(section, leaf)| {
+        matches!(leaf, "profile" | "candidates") && FEATURE_SECTIONS.contains(&section)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn external_feature_keys_are_exact_non_secret_contract_keys() {
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../gcore/assets/config/runtime_config_contract.json"
+    ))
+    .unwrap();
+    let keys = contract["exactKeys"].as_array().unwrap();
+    let mut admitted = 0;
+    for spec in keys {
+        let key = spec["key"].as_str().unwrap();
+        if key.ends_with(".candidates") || key.ends_with(".profile") {
+            assert!(is_feature_key(key), "missing feature key {key}");
+        }
+        if is_feature_key(key) {
+            assert_eq!(spec["secrecy"], "none", "{key}");
+            admitted += 1;
+        }
+    }
+    assert_eq!(admitted, FEATURE_SECTIONS.len() * 2);
+    for section in FEATURE_SECTIONS {
+        for leaf in ["profile", "candidates"] {
+            let key = format!("{section}.{leaf}");
+            assert!(keys.iter().any(|spec| spec["key"] == key));
+        }
+        assert!(!is_feature_key(&format!("{section}.api_key")));
+        assert!(!is_feature_key(&format!("{section}.candidates.other")));
+    }
+}
+
 /// pydantic's prefix on a validator's own message, which Python's config surfaces drop.
 const VALUE_ERROR: &str = "Value error, ";
 
@@ -34,8 +91,8 @@ pub(super) struct Parts {
     pub(super) literals: BTreeMap<String, String>,
 }
 
-/// Validates the AI roots of `active` as Python's `DaemonConfig` and keeps every secret
-/// reference with its own revision's binding.
+/// Validates the AI roots and external feature keys of `active` as Python's
+/// `DaemonConfig` and keeps every secret reference with its own revision's binding.
 pub(super) fn parts(active: ActiveState) -> Result<Parts, ConfigError> {
     let ActiveState { document, .. } = active;
     let mut bindings = document.active_bindings;
@@ -43,7 +100,7 @@ pub(super) fn parts(active: ActiveState) -> Result<Parts, ConfigError> {
     let mut references = BTreeMap::new();
     let mut literals = BTreeMap::new();
     for (key, value) in &document.active_values {
-        if !ROOTS.iter().any(|root| key.starts_with(root)) {
+        if !ROOTS.iter().any(|root| key.starts_with(root)) && !is_feature_key(key) {
             continue;
         }
         let value = Json::from(value);
@@ -175,11 +232,29 @@ fn kind_name(kind: DecisionKind) -> &'static str {
 }
 
 impl AiConfigSnapshot {
-    /// Effective per-feature candidates from the validated tree. The snapshot currently
-    /// admits stored overrides under `ai.` and `voice.` only.
+    /// Effective per-feature candidates in Python's registry traversal order.
     pub(crate) fn feature_candidates(&self) -> Vec<&str> {
         let mut candidates = Vec::new();
-        feature_candidates(&self.tree, &mut candidates);
+        for section in FEATURE_SECTIONS {
+            let value = section.split('.').fold(&self.tree, |tree, segment| {
+                // Runtime keys use this alias; the validated tree uses the field name.
+                field(
+                    tree,
+                    if segment == "gobby-tasks" {
+                        "gobby_tasks"
+                    } else {
+                        segment
+                    },
+                )
+            });
+            if let Json::Array(entries) = field(value, "candidates") {
+                candidates.extend(
+                    entries
+                        .iter()
+                        .filter_map(|entry| text(field(entry, "candidate"))),
+                );
+            }
+        }
         candidates
     }
 
@@ -205,32 +280,6 @@ impl AiConfigSnapshot {
     pub(crate) fn decision_uses_override(&self, kind: DecisionKind) -> bool {
         let decisions = field(field(&self.tree, "ai"), "decisions");
         *field(field(decisions, "overrides"), kind_name(kind)) != Json::Null
-    }
-}
-
-fn feature_candidates<'a>(value: &'a Json, candidates: &mut Vec<&'a str>) {
-    match value {
-        Json::Object(entries) => {
-            if text(field(value, "profile")).is_some()
-                && let Json::Array(entries) = field(value, "candidates")
-            {
-                candidates.extend(
-                    entries
-                        .iter()
-                        .filter_map(|entry| text(field(entry, "candidate"))),
-                );
-                return;
-            }
-            for (_, entry) in entries {
-                feature_candidates(entry, candidates);
-            }
-        }
-        Json::Array(entries) => {
-            for entry in entries {
-                feature_candidates(entry, candidates);
-            }
-        }
-        _ => {}
     }
 }
 
