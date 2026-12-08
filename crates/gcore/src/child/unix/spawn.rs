@@ -5,8 +5,9 @@
 //!
 //! A launch keeps the fork path's other effects: the parent's signal mask, SIGPIPE at its
 //! default, the exact environment, and a bare program looked up on the child's `PATH` (or
-//! `execvp`'s default) from the child's directory. Unlike `execvp`, a file the system cannot
-//! execute is not rerun under `/bin/sh`.
+//! `execvp`'s default) from the child's directory. The search and its error follow Python's
+//! `_posixsubprocess`: every entry is tried, a file the system cannot execute is not rerun under
+//! `/bin/sh`, and a failed search reports the first error other than a missing entry.
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
@@ -134,8 +135,10 @@ impl Launch<'_> {
                 .collect::<Vec<_>>()
         };
         let (argv, envp) = (pointers(&argv), pointers(&envp));
-        let mut failure = libc::ENOENT;
-        let mut denied = false;
+        // `_posixsubprocess`'s search: every entry is tried, and the answer is the first error
+        // other than a missing entry, else the last error.
+        let mut first = None;
+        let mut last = libc::ENOENT;
         for candidate in &candidates {
             let mut pid = 0;
             // SAFETY: every pointer is valid and NUL-terminated for the call; the argument and
@@ -162,23 +165,14 @@ impl Launch<'_> {
                     });
                 }
                 _ if !searched => return Err(io::Error::from_raw_os_error(code)),
-                // `execvp`'s search: a missing entry moves on, a hard failure ends it, and any
-                // other refusal moves on but is reported as a denial.
-                libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG => failure = code,
-                libc::E2BIG | libc::ENOMEM | libc::ENOEXEC | libc::ETXTBSY => {
-                    return Err(io::Error::from_raw_os_error(code));
-                }
+                libc::ENOENT | libc::ENOTDIR => last = code,
                 _ => {
-                    failure = code;
-                    denied = true;
+                    last = code;
+                    first.get_or_insert(code);
                 }
             }
         }
-        Err(io::Error::from_raw_os_error(if denied {
-            libc::EACCES
-        } else {
-            failure
-        }))
+        Err(io::Error::from_raw_os_error(first.unwrap_or(last)))
     }
 
     fn attributes(&self) -> io::Result<Attributes> {
@@ -214,7 +208,7 @@ impl Launch<'_> {
     }
 }
 
-/// The files the fork path's `execvp` would try in the child for `program`, made absolute from
+/// The files a search in the child would try for `program`, made absolute from
 /// the child's directory, and whether they came from a search. A name with a slash names one
 /// file; std notes that macOS reports a relative program under `addchdir_np` as missing after
 /// launching it, so it is never passed relative. A bare name is tried in each `PATH` entry.
