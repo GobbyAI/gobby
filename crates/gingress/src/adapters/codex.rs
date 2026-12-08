@@ -1,14 +1,17 @@
 //! Invocation-bound Codex hook adapter.
 
-use std::{cell::RefCell, error::Error, io};
+use std::{cell::RefCell, error::Error, io, path::Path};
 
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::tool_outcomes::normalize_tool_outcome;
 use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::event::{
     HookDecision, HookEvent, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
     correlate_hook_lifecycle,
 };
-use gobby_workflows::normalize::{ShellError, normalize_tool_fields};
+use gobby_workflows::normalize::{
+    ShellError, current_tool_cwd, is_shell_tool, literal_shell_workdir, normalize_tool_fields,
+};
 use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend};
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, UtcOffset};
@@ -53,6 +56,14 @@ pub struct CommandExecutionResult {
     pub output: String,
 }
 
+#[derive(Default)]
+struct ShellEvidence {
+    unproven: bool,
+    replaced_input: bool,
+    outer_call_id: Option<String>,
+    refusal: Option<String>,
+}
+
 #[derive(Debug)]
 struct CodexNormalizationError(ShellError);
 
@@ -84,6 +95,137 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
             checkout: RefCell::new(checkout),
             observations,
         }
+    }
+
+    /// Shell observations are admitted by the caller, never by a path in a hook.
+    fn pre_tool_evidence(&self, data: &mut Map<String, Value>) -> ShellEvidence {
+        let Some(input) = data.get("tool_input").and_then(Value::as_object) else {
+            return ShellEvidence {
+                unproven: true,
+                ..Default::default()
+            };
+        };
+        let command = input
+            .get("command")
+            .or_else(|| input.get("cmd"))
+            .and_then(Value::as_str);
+        let explicit = ["workdir", "cwd"].iter().find_map(|key| {
+            input
+                .get(*key)
+                .filter(|value| crate::envelope::truthy(value))
+        });
+        let remote = matches!(self.scope, EpochScope::Remote(_));
+
+        if let Some(explicit) = explicit {
+            if explicit
+                .as_str()
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                return ShellEvidence {
+                    unproven: true,
+                    ..Default::default()
+                };
+            }
+            let Some(cwd) = current_tool_cwd(&mut **self.checkout.borrow_mut(), data) else {
+                return ShellEvidence {
+                    unproven: true,
+                    ..Default::default()
+                };
+            };
+            let outer_call_id = if remote {
+                None
+            } else {
+                command.and_then(|command| {
+                    match self
+                        .observations
+                        .pending_shell_call(&observation_data(data), command)
+                    {
+                        Some(PendingShell::Proven {
+                            workdir,
+                            outer_call_id,
+                        }) if Path::new(&workdir) == cwd => outer_call_id,
+                        _ => None,
+                    }
+                })
+            };
+            return ShellEvidence {
+                outer_call_id,
+                ..Default::default()
+            };
+        }
+
+        let observation = if remote {
+            command
+                .and_then(literal_shell_workdir)
+                .map(|workdir| PendingShell::Proven {
+                    workdir,
+                    outer_call_id: None,
+                })
+        } else {
+            command.and_then(|command| {
+                self.observations
+                    .pending_shell_call(&observation_data(data), command)
+            })
+        };
+        match observation {
+            Some(PendingShell::Proven {
+                workdir,
+                outer_call_id,
+            }) if Path::new(&workdir).is_absolute() => {
+                let mut input = input.clone();
+                input.insert("workdir".into(), json!(workdir));
+                data.insert("tool_input".into(), Value::Object(input));
+                ShellEvidence {
+                    replaced_input: true,
+                    outer_call_id,
+                    ..Default::default()
+                }
+            }
+            Some(PendingShell::Refused { reason }) => ShellEvidence {
+                unproven: true,
+                refusal: Some(reason),
+                ..Default::default()
+            },
+            _ => ShellEvidence {
+                unproven: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn post_tool_evidence(&self, data: &mut Map<String, Value>) -> bool {
+        if self.scope != EpochScope::Local {
+            return false;
+        }
+        let Some(result) = self
+            .observations
+            .command_execution_result(&observation_data(data))
+        else {
+            return false;
+        };
+        if result.success != (result.exit_code == 0) {
+            return false;
+        }
+        let mut input = data
+            .get("tool_input")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        input.insert("command".into(), json!(result.command));
+        if let Some(cwd) = &result.cwd {
+            input.insert("workdir".into(), json!(cwd));
+        }
+        data.insert("tool_input".into(), Value::Object(input));
+        data.insert("tool_result".into(), json!({"command": result.command, "cwd": result.cwd, "exit_code": result.exit_code, "success": result.success, "output": result.output}));
+        normalize_tool_outcome(
+            data,
+            Some(result.success),
+            Some("codex.event_msg.command_execution"),
+        )
+        .writes
+        .apply(data);
+        data.insert("_tool_outcome_locked".into(), json!(true));
+        true
     }
 
     pub fn render_with_context(
@@ -225,6 +367,12 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
     }
 }
 
+fn observation_data(data: &Map<String, Value>) -> Map<String, Value> {
+    let mut observation = data.clone();
+    observation.remove("transcript_path");
+    observation
+}
+
 impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
     type Event = HookEvent;
     type Response = HookResponse;
@@ -249,12 +397,25 @@ impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
         let raw = delivery.input_data.as_object().cloned().unwrap_or_default();
         let text = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_owned);
         let mut data = raw.clone();
+        // Authority markers belong to the normalization pipeline, not native input.
+        data.remove("_tool_outcome_locked");
+        data.remove("_tool_outcome_trust");
         if self.checkout.borrow().node_origin() != matches!(self.scope, EpochScope::Remote(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "checkout origin does not match admitted delivery",
             )
             .into());
+        }
+        let shell = raw
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(is_shell_tool);
+        let mut evidence = ShellEvidence::default();
+        if shell && delivery.hook_type == "PreToolUse" {
+            evidence = self.pre_tool_evidence(&mut data);
+        } else if shell && delivery.hook_type == "PostToolUse" {
+            evidence.replaced_input = self.post_tool_evidence(&mut data);
         }
         {
             let mut checkout = self.checkout.borrow_mut();
@@ -268,10 +429,42 @@ impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
         }
         let mut metadata =
             Map::from_iter([("_native_hook_type".into(), json!(delivery.hook_type))]);
-        if raw.get("is_error").is_some_and(crate::envelope::truthy) {
+        if let Some(outer_call_id) = evidence.outer_call_id {
+            metadata.insert("_native_shell_outer_call_id".into(), json!(outer_call_id));
+        }
+        if let Some(refusal) = evidence.refusal {
+            metadata.insert("_native_shell_cwd_refusal".into(), json!(refusal));
+        }
+        if evidence.unproven {
+            let mut input = raw
+                .get("tool_input")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            input.remove("workdir");
+            input.remove("cwd");
+            let mut unscoped = Map::from_iter([
+                ("tool_name".into(), json!("Bash")),
+                ("tool_input".into(), Value::Object(input)),
+                ("cwd".into(), Value::Null),
+            ]);
+            normalize_tool_fields(&mut **self.checkout.borrow_mut(), &mut unscoped, false)
+                .map_err(CodexNormalizationError)?;
+            metadata.insert("_native_shell_cwd_unproven".into(), json!(true));
+            metadata.insert(
+                "_native_shell_read_only".into(),
+                json!(unscoped.get("canonical_read_only") == Some(&Value::Bool(true))),
+            );
+        }
+        if data.get("is_error").is_some_and(crate::envelope::truthy) {
             metadata.insert("is_failure".into(), json!(true));
         }
-        if let Some(input) = data.get("tool_input").filter(|input| input.is_object()) {
+        let original_input = if evidence.replaced_input {
+            raw.get("tool_input")
+        } else {
+            data.get("tool_input")
+        };
+        if let Some(input) = original_input.filter(|input| input.is_object()) {
             metadata.insert("raw_tool_input".into(), input.clone());
         }
         if let Some(original) = data.remove("_original_tool_name") {
