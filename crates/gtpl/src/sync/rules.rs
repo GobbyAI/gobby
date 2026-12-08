@@ -8,7 +8,7 @@ use gobby_assets::{AssetTree, BUNDLED};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::{Map, Value};
 
-use crate::rule_digest::resolve_sync_placeholders;
+use crate::rule_digest::{compute_definition_hash, resolve_sync_placeholders};
 use crate::rule_normalization::{
     normalize_rule_yaml_entry, prepare_rule_definition_for_persist, strings, truthy,
 };
@@ -159,39 +159,76 @@ pub fn bundled_rule_template_hash(name: &str) -> Option<&'static str> {
         .map(String::as_str)
 }
 
-fn rule_template_hashes(_assets: &AssetTree) -> HashMap<String, String> {
-    HashMap::new()
+fn rule_template_hashes(assets: &AssetTree) -> HashMap<String, String> {
+    let mut hashes = HashMap::new();
+    for (path, bytes) in bundled_rule_files(assets.under(RULES_ROOT)) {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let Ok(Value::Object(file)) = yaml::decode(text) else {
+            continue;
+        };
+        let Some(Value::Object(rules)) = file.get("rules") else {
+            continue;
+        };
+        let dir_group = path
+            .parent()
+            .and_then(|parent| parent.components().next())
+            .map(|component| Value::String(component.as_os_str().to_string_lossy().into_owned()));
+        let file_group = file
+            .get("group")
+            .filter(|value| truthy(Some(value)))
+            .or(dir_group.as_ref());
+        for (name, data) in rules {
+            let Some(data) = data.as_object() else {
+                continue;
+            };
+            let body = template_body(data, file_group, file.get("audience"));
+            match resolve_sync_placeholders(&Value::Object(body).to_string())
+                .and_then(|json| compute_definition_hash(&json))
+            {
+                Ok(hash) => {
+                    hashes.insert(name.clone(), hash);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    hashes
 }
 
-#[cfg(test)]
-mod template_hash_tests {
-    use super::*;
-
-    #[test]
-    fn bundled_rule_template_hashes_match_python_projection_and_file_order() {
-        let assets = AssetTree::new(&[
-            ("workflows/rules/omega/last.yaml", b"rules:\n  synthetic-hash-duplicate:\n    event: later\n    effects: []\n    effect: {label: unused}\n"),
-            ("workflows/rules/alpha/first.yaml", b"group: file-group\naudience: synthetic-audience\nrules:\n  synthetic-hash-one:\n    event: synthetic-event\n    effect: {label: example}\n    when: ordinary text\n    match: {}\n    description: ignored\n    group: null\n    tools: [sample]\n  synthetic-hash-duplicate: {event: earlier}\n"),
-            ("workflows/rules/root.yaml", b"audience: file-audience\nrules:\n  synthetic-hash-root:\n    description: only metadata\n    agent_scope: []\n    audience: null\n"),
-            ("workflows/rules/deprecated/archived.yaml", b"rules: {synthetic-hash-deprecated: {event: archived}}\n"),
-        ]);
-        let hashes = rule_template_hashes(&assets);
-        assert_eq!(hashes.len(), 3);
-        assert_eq!(
-            hashes.get("synthetic-hash-one").map(String::as_str),
-            Some("9d3bffadd88eedf99a2dece3e60980007aac23f9d1ae23fc1248f3ffef284888")
-        );
-        assert_eq!(
-            hashes.get("synthetic-hash-duplicate").map(String::as_str),
-            Some("204da30ab631bac3ebb85dd9449877fddb95d43b75b83769e789a2d42f6a8c45")
-        );
-        assert_eq!(
-            hashes.get("synthetic-hash-root").map(String::as_str),
-            Some("a095f8e74799e63e6ae04eccd3049cda97911c4321ddff5c60da0d1278f96e84")
-        );
-        assert!(!hashes.contains_key("synthetic-hash-deprecated"));
-        assert!(!hashes.contains_key("synthetic-hash-missing"));
+fn template_body(
+    data: &Map<String, Value>,
+    group: Option<&Value>,
+    audience: Option<&Value>,
+) -> Map<String, Value> {
+    let mut body = Map::new();
+    body.insert(
+        "event".into(),
+        data.get("event").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(effects) = data.get("effects") {
+        body.insert("effects".into(), effects.clone());
+    } else if let Some(effect) = data.get("effect") {
+        body.insert("effects".into(), Value::Array(vec![effect.clone()]));
     }
+    for (key, fallback) in [
+        ("when", None),
+        ("match", None),
+        ("group", group),
+        ("agent_scope", None),
+        ("audience", audience),
+        ("tools", None),
+    ] {
+        if let Some(value) = data
+            .get(key)
+            .or(fallback)
+            .filter(|value| truthy(Some(value)))
+        {
+            body.insert(key.into(), value.clone());
+        }
+    }
+    body
 }
 
 async fn sync_file(
@@ -375,5 +412,36 @@ mod tests {
                 (Path::new("a-b.yaml"), b"first".as_slice()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod template_hash_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_rule_template_hashes_match_python_projection_and_file_order() {
+        let assets = AssetTree::new(&[
+            ("workflows/rules/omega/last.yaml", b"rules:\n  synthetic-hash-duplicate:\n    event: later\n    effects: []\n    effect: {label: unused}\n"),
+            ("workflows/rules/alpha/first.yaml", b"group: file-group\naudience: synthetic-audience\nrules:\n  synthetic-hash-one:\n    event: synthetic-event\n    effect: {label: example}\n    when: ordinary text\n    match: {}\n    description: ignored\n    group: null\n    tools: [sample]\n  synthetic-hash-duplicate: {event: earlier}\n"),
+            ("workflows/rules/root.yaml", b"audience: file-audience\nrules:\n  synthetic-hash-root:\n    description: only metadata\n    agent_scope: []\n    audience: null\n"),
+            ("workflows/rules/deprecated/archived.yaml", b"rules: {synthetic-hash-deprecated: {event: archived}}\n"),
+        ]);
+        let hashes = rule_template_hashes(&assets);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(
+            hashes.get("synthetic-hash-one").map(String::as_str),
+            Some("9d3bffadd88eedf99a2dece3e60980007aac23f9d1ae23fc1248f3ffef284888")
+        );
+        assert_eq!(
+            hashes.get("synthetic-hash-duplicate").map(String::as_str),
+            Some("204da30ab631bac3ebb85dd9449877fddb95d43b75b83769e789a2d42f6a8c45")
+        );
+        assert_eq!(
+            hashes.get("synthetic-hash-root").map(String::as_str),
+            Some("a095f8e74799e63e6ae04eccd3049cda97911c4321ddff5c60da0d1278f96e84")
+        );
+        assert!(!hashes.contains_key("synthetic-hash-deprecated"));
+        assert!(!hashes.contains_key("synthetic-hash-missing"));
     }
 }
