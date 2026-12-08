@@ -74,9 +74,12 @@ impl AgentDefinitionBody {
         &self.normalized
     }
 
-    /// Project the validated model into the definition document body.
+    /// Project the validated model into the definition document body, omitting
+    /// null model fields while preserving arbitrary JSON data and field order.
     pub fn document_body(&self) -> Value {
-        self.normalized.clone()
+        let mut body = self.normalized.clone();
+        omit_model_nones(&schema::AGENT_BODY, &mut body);
+        body
     }
 
     /// Whether this definition passes a restriction check; the wildcard passes every one.
@@ -87,6 +90,36 @@ impl AgentDefinitionBody {
     /// Whether this definition names a behavior switch; the wildcard never does.
     pub fn declares(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|held| held == capability)
+    }
+}
+
+fn omit_model_nones(model: &schema::Model, value: &mut Value) {
+    if let Value::Object(fields) = value {
+        fields.retain(|_, value| !value.is_null());
+        for field in model.fields {
+            if let Some(value) = fields.get_mut(field.name) {
+                omit_type_nones(&field.ty, value);
+            }
+        }
+    }
+}
+
+fn omit_type_nones(ty: &schema::Ty, value: &mut Value) {
+    use schema::Ty;
+    match (ty, value) {
+        (Ty::Model(model), value) => omit_model_nones(model, value),
+        (Ty::Optional(inner), value) => omit_type_nones(inner, value),
+        (Ty::List(inner) | Ty::ListMin1(inner), Value::Array(values)) => {
+            for value in values {
+                omit_type_nones(inner, value);
+            }
+        }
+        (Ty::DictOf(inner), Value::Object(values)) => {
+            for value in values.values_mut() {
+                omit_type_nones(inner, value);
+            }
+        }
+        _ => {}
     }
 }
 

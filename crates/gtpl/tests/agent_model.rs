@@ -179,6 +179,44 @@ fn document_body_matches_python_order_and_optional_field_projection() {
         serde_json::to_string(&actual).unwrap(),
         serde_json::to_string(&expected).unwrap(),
     );
+    assert!(body.normalized()["version"].is_null());
+    assert!(body.normalized()["prompts"].get("persona").is_some());
+}
+
+#[test]
+fn document_body_projects_nested_typed_models_without_mutating_storage() {
+    let body = AgentDefinitionBody::validate(
+        definition(json!({
+            "fallbacks": [{"provider": "synthetic-provider", "model": "synthetic-model"}],
+            "step_workflow": {
+                "variables": {"keep_null": null},
+                "steps": [{"name": "synthetic-step", "description": "Example"}],
+            },
+        })),
+        InputMode::IgnoreExtras,
+    )
+    .unwrap();
+    let original = body.normalized().clone();
+    let actual = body.document_body();
+    assert_eq!(
+        actual["fallbacks"],
+        json!([{"provider": "synthetic-provider", "model": "synthetic-model"}]),
+    );
+    let expected = json!({
+        "variables": {"keep_null": null},
+        "steps": [{
+            "name": "synthetic-step", "description": "Example", "idle": false,
+            "on_enter": [], "allowed_tools": "all", "blocked_tools": [],
+            "allowed_mcp_tools": "all", "blocked_mcp_tools": [], "transitions": [],
+            "on_exit": [], "on_mcp_before": [], "on_mcp_success": [], "on_mcp_error": [],
+        }],
+    });
+    assert_eq!(actual["step_workflow"], expected);
+    assert_eq!(
+        serde_json::to_string(&actual["step_workflow"]).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
+    );
+    assert_eq!(body.normalized(), &original);
 }
 
 #[test]
