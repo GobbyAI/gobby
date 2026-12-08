@@ -244,6 +244,51 @@ fn pending_gc_blocks_start_until_cleanup_removes_journal() {
 }
 
 #[test]
+fn leftover_aborted_journal_blocks_start_until_cleanup_removes_it() {
+    // F2 ruling 31ce06a9: Python refuses any different run id until cleanup deletes
+    // the aborted journal; replacing it would orphan the aborted run's staged names.
+    let Some(db) = TestDb::new() else { return };
+    runtime().block_on(async {
+        let (coordinator, mut launches) = db.coordinator();
+        let mut aborted = journal(SwitchPhase::Aborted);
+        aborted.error = Some("cleanup needs retry".into());
+        db.persist(None, Some(&aborted)).await;
+        let before = EmbeddingGenerationSnapshot::read(&db.pool).await.unwrap();
+        let mut replacement = journal(SwitchPhase::Staging);
+        replacement.run_id = "1024-cafe4081".into();
+
+        assert_eq!(
+            coordinator.start(replacement.clone()).await,
+            Err(CoordinatorError::Active(aborted.run_id.clone()))
+        );
+        assert_eq!(db.journal().await, Some(aborted.clone()));
+        assert_eq!(
+            EmbeddingGenerationSnapshot::read(&db.pool)
+                .await
+                .unwrap()
+                .revision,
+            before.revision
+        );
+        assert!(matches!(
+            launches.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        db.persist(Some(&aborted.run_id), None).await;
+        assert_status(
+            coordinator.start(replacement.clone()).await.unwrap(),
+            Some(&replacement.run_id),
+            "started",
+            "Embedding switch started",
+        );
+        let launch = launched(&mut launches).await;
+        assert_eq!(launch.journal, replacement);
+        launch.finish.send(Ok(())).unwrap();
+        idle(&coordinator).await;
+    });
+}
+
+#[test]
 fn coordinator_matches_python() {
     let Some(db) = TestDb::new() else { return };
     runtime().block_on(async {

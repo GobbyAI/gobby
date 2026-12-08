@@ -157,7 +157,9 @@ fn legacy_journal(phase: &str) -> Value {
 }
 
 #[test]
-fn terminal_replacement_accepts_aborted() {
+fn terminal_replacement_refuses_aborted_until_cleanup_removes_it() {
+    // F2 ruling 31ce06a9: Python's ConfigStore refuses any different run id until
+    // cleanup deletes the aborted journal, so a new run must not orphan its staged names.
     with_journal(|_, pool, _, writer, runtime| {
         runtime.block_on(async {
             let previous: SwitchJournal =
@@ -171,10 +173,30 @@ fn terminal_replacement_accepts_aborted() {
                 .await
                 .unwrap();
 
-            let written = writer
-                .replace_terminal_switch_journal(observed, &previous.run_id, &replacement)
+            assert!(
+                matches!(
+                    writer
+                        .replace_terminal_switch_journal(observed, &previous.run_id, &replacement)
+                        .await,
+                    Err(Error::SwitchJournalConflict)
+                ),
+                "must refuse to replace an aborted run before its cleanup"
+            );
+            let after = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
+            assert_eq!(after.revision, observed);
+            assert_eq!(
+                row(&after, JOURNAL_KEY).value,
+                serde_json::to_value(&previous).unwrap()
+            );
+
+            let cleared = writer
+                .compare_and_set_switch_journal(observed, Some(&previous.run_id), None)
                 .await
-                .expect("a new run can replace an aborted run");
+                .unwrap();
+            let written = writer
+                .compare_and_set_switch_journal(cleared, None, Some(&replacement))
+                .await
+                .expect("a new run starts once cleanup removed the aborted journal");
             let after = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
             assert_eq!(after.revision, written);
             assert_eq!(
@@ -232,7 +254,7 @@ fn terminal_replacement_refuses_nonterminal_phases_without_writes() {
 }
 
 #[test]
-fn terminal_replacement_allows_only_one_concurrent_winner() {
+fn concurrent_starts_refuse_aborted_and_allow_one_winner_after_cleanup() {
     with_journal(|_, pool, _, writer, runtime| {
         runtime.block_on(async {
             let previous: SwitchJournal =
@@ -251,6 +273,31 @@ fn terminal_replacement_allows_only_one_concurrent_winner() {
             let (first_result, second_result) = tokio::join!(
                 writer.replace_terminal_switch_journal(observed, &previous.run_id, &first),
                 writer.replace_terminal_switch_journal(observed, &previous.run_id, &second),
+            );
+            assert!(
+                matches!(
+                    (first_result, second_result),
+                    (
+                        Err(Error::SwitchJournalConflict),
+                        Err(Error::SwitchJournalConflict)
+                    )
+                ),
+                "neither run may replace an aborted journal before its cleanup"
+            );
+            let unchanged = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
+            assert_eq!(unchanged.revision, observed);
+            assert_eq!(
+                row(&unchanged, JOURNAL_KEY).value,
+                serde_json::to_value(&previous).unwrap()
+            );
+
+            let cleared = writer
+                .compare_and_set_switch_journal(observed, Some(&previous.run_id), None)
+                .await
+                .unwrap();
+            let (first_result, second_result) = tokio::join!(
+                writer.compare_and_set_switch_journal(cleared, None, Some(&first)),
+                writer.compare_and_set_switch_journal(cleared, None, Some(&second)),
             );
             let (revision, winner) = match (first_result, second_result) {
                 (Ok(revision), Err(Error::SwitchJournalConflict)) => (revision, first),
