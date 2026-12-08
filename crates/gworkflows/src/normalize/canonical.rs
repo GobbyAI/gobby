@@ -51,7 +51,7 @@ pub(crate) use self::segments::SegmentCall;
 
 /// A failure Python raises rather than degrading to an unknown write.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ShellError {
+pub enum ShellError {
     Read(CheckoutReadError),
     Parse(ShellParseError),
 }

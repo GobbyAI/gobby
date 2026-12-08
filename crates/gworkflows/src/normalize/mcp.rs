@@ -130,7 +130,7 @@ fn canonical_mcp_name(tool_name: &str) -> Option<String> {
 /// `_normalization_mcp.normalize_mcp_fields` (:84): normalizes `data` in place.
 ///
 /// Python raises on a present non-string `tool_name`; here it is read as `""`.
-pub(crate) fn normalize_mcp_fields(data: &mut Map<String, Value>) {
+pub fn normalize_mcp_fields(data: &mut Map<String, Value>) {
     let mut tool_name = data
         .get("tool_name")
         .and_then(Value::as_str)
