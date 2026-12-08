@@ -210,6 +210,37 @@ fn pin_bridge_over_http_native_404(answer: Answer) {
     assert!(answer.body.is_empty());
 }
 
+/// The protected daemon-owned cases whose anonymous request no claim takes with no worker.
+/// The web UI claim does not match a daemon-owned path, and no family of this door has a
+/// prefix covering it, so the request meets the unclaimed answer, a 404, where Python's
+/// middleware answers 401.
+const UNCLAIMED_ANONYMOUS: &[&str] = &["api_missing_post", "owned_api", "owned_mcp"];
+
+/// The daemon-owned cases whose admitted request gets the unclaimed 404 with no worker,
+/// where the recorded Python UI answers otherwise (405 with `allow: GET` for a POST).
+const UNCLAIMED_ADMITTED: &[&str] = &["api_missing_post"];
+
+/// How `answer` differs from the no-worker unclaimed answer, `health::not_found`'s 404.
+fn unclaimed_difference(name: &str, request: &str, answer: &Answer) -> Option<String> {
+    let content_type = answer
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok());
+    let allow = answer.headers.get("allow");
+    if answer.status == StatusCode::NOT_FOUND
+        && content_type == Some("application/json")
+        && allow.is_none()
+        && answer.body.as_ref() == br#"{"detail":"Not Found"}"#
+    {
+        return None;
+    }
+    Some(format!(
+        "{name} ({request}): status {}, content-type {content_type:?}, allow {allow:?}, \
+         body {:?}; expected the unclaimed 404",
+        answer.status, answer.body,
+    ))
+}
+
 struct RecordedProbe;
 
 impl RouteFamily<FrontDoorState> for RecordedProbe {
@@ -330,7 +361,11 @@ async fn production_http_recordings() {
         );
         if protected {
             let anonymous = send_over_http(app, &listener, recorded_request()).await;
-            assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{}", case.name);
+            if UNCLAIMED_ANONYMOUS.contains(&case.name.as_str()) {
+                differences.extend(unclaimed_difference(&case.name, "anonymous", &anonymous));
+            } else {
+                assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{}", case.name);
+            }
         }
         let mut request = recorded_request();
         if protected || case.name == "registered_route_wins" {
@@ -342,6 +377,8 @@ async fn production_http_recordings() {
         let answer = send_over_http(app, &listener, request).await;
         if case.name == "bridge_over_http" {
             pin_bridge_over_http_native_404(answer);
+        } else if UNCLAIMED_ADMITTED.contains(&case.name.as_str()) {
+            differences.extend(unclaimed_difference(&case.name, "admitted", &answer));
         } else {
             differences.extend(recording_difference(case, answer));
         }
