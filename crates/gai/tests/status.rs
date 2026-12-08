@@ -219,10 +219,12 @@ async fn embeddings_status_without_snapshot_is_unavailable() {
 
 #[tokio::test]
 async fn embedding_status_does_not_publish_credentials() {
-    const USERINFO: &str = "fixture-userinfo-sentinel";
+    // Config validation refuses userinfo in api_base (Python validate_endpoint_url), so
+    // only the query and fragment can carry a credential this far; display_api_base's
+    // unit test covers userinfo.
     const QUERY: &str = "fixture-query-sentinel";
     const FRAGMENT: &str = "fixture-fragment-sentinel";
-    let api_base = format!("http://reader:{USERINFO}@127.0.0.1:9/v1?token={QUERY}#{FRAGMENT}");
+    let api_base = format!("http://127.0.0.1:9/v1?token={QUERY}#{FRAGMENT}");
     let mut router = handlers(state(Some(json!({
         "ai.embeddings.api_base": api_base,
         "ai.embeddings.model": "synthetic-embed",
@@ -236,7 +238,7 @@ async fn embedding_status_does_not_publish_credentials() {
     assert_eq!(response.status().as_u16(), 200);
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let text = std::str::from_utf8(&bytes).expect("UTF-8 response body");
-    for sentinel in [USERINFO, QUERY, FRAGMENT, "reader"] {
+    for sentinel in [QUERY, FRAGMENT] {
         assert!(!text.contains(sentinel), "status published {sentinel}");
     }
     let body: Value = serde_json::from_slice(&bytes).expect("JSON response body");
