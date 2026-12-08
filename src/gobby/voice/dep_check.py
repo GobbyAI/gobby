@@ -7,8 +7,6 @@ import importlib
 import logging
 from typing import TYPE_CHECKING
 
-from gobby.voice._warnings import suppress_perth_pkg_resources_warning
-
 if TYPE_CHECKING:
     from gobby.config.voice import VoiceConfig
 
@@ -21,9 +19,6 @@ _STT_DEPS: list[tuple[str, str]] = [
 
 _TTS_DEPS: dict[str, list[tuple[str, str]]] = {
     "crane": [("httpx", "httpx")],
-    "chatterbox": [
-        ("chatterbox-tts", "chatterbox"),
-    ],
 }
 
 
@@ -32,8 +27,7 @@ def _check_imports(deps: list[tuple[str, str]]) -> list[str]:
     missing = []
     for pip_name, import_name in deps:
         try:
-            with suppress_perth_pkg_resources_warning():
-                importlib.import_module(import_name)
+            importlib.import_module(import_name)
         except ImportError:
             missing.append(pip_name)
     return missing

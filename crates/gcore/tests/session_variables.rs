@@ -14,7 +14,8 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_core::session_variables::{
-    SessionVariableMutation, UNLOCKED_TOOLS, advisory_lock_keys, append_unlocked_tool,
+    SessionVariableError, SessionVariableMutation, UNLOCKED_TOOLS, advisory_lock_keys,
+    append_unlocked_tool, mutate_in,
 };
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -542,4 +543,30 @@ fn append_for_an_unknown_session_fails_and_writes_nothing() {
         "an append for a session with no sessions row must fail, as Python's does"
     );
     assert_eq!(hub.row(unknown), None);
+}
+
+#[test]
+fn mutation_of_an_undeclared_key_is_refused_and_writes_nothing() {
+    let Some(mut hub) = hub() else { return };
+    let pool = hub.pool();
+    for stored in [None, Some(r#"{"declared": "before"}"#)] {
+        let session_id = hub.session();
+        if stored.is_some() {
+            hub.seed(session_id, stored);
+        }
+        let before = hub.row(session_id);
+        let outcome = hub.block_on(pool.transaction(None, async |txn| {
+            mutate_in(txn, session_id, &["declared"], false, |variables| {
+                variables.insert("declared".to_string(), json!("after"));
+                variables.insert("undeclared".to_string(), json!(true));
+                ((), true)
+            })
+            .await
+        }));
+        assert!(
+            matches!(&outcome, Err(SessionVariableError::Undeclared(keys)) if keys == &["undeclared"]),
+            "{outcome:?}"
+        );
+        assert_eq!(hub.row(session_id), before);
+    }
 }

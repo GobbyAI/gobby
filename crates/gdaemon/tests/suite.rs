@@ -117,6 +117,9 @@ mod heartbeat;
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
+#[path = "sessions_lookup.rs"]
+mod sessions_lookup;
+
 #[path = "http_replay/mod.rs"]
 mod http_replay;
 
@@ -283,6 +286,9 @@ mod service_drain;
 
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
+
+#[path = "src_admission.rs"]
+mod src_admission;
 
 #[path = "startup_hub.rs"]
 mod startup_hub;

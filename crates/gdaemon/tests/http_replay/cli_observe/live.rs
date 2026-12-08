@@ -9,7 +9,9 @@
 //!   account uid, kept only for the tools the side effect names, in call order.
 //! - `cli_files_write`: each capture root (the sealed home or the case's cwd) must be the
 //!   canonical directory it was when the run armed it, before the child starts and after it exits;
-//!   one that is not fails the case, naming it and its capture root.
+//!   one that is not fails the case, naming it and its capture root. Each entry is the one change
+//!   list the same child's capture holds for its index; a missing, repeated or misplaced capture
+//!   fails the case.
 //!
 //! A side effect on any other channel has no live capture on the sealed CLI path, so a live run of
 //! a case that records one fails the case instead of answering it from its recording.
@@ -22,7 +24,7 @@ use serde_json::{Map, Value};
 use super::super::corpus::Case;
 use super::super::db_delta::{Row, table_delta};
 use super::super::normalize::Window;
-use super::super::{DriverError, expanded, recorded_side_effects, shape};
+use super::super::{DriverError, shape};
 
 /// How long a snapshot waits to connect to the run database before failing the case.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -207,17 +209,39 @@ pub(super) fn db_delta(
 }
 
 /// The observed side effects of a live run, in the case's order: its external argv, kept for the
-/// named tools, and each `cli_files_write` entry as recorded, whose roots the run has checked.
+/// named tools, and each `cli_files_write` entry as the one capture `file_effects` holds for its
+/// index (an empty change list included). A file capture that is missing, repeated, or names an
+/// index that declares no `cli_files_write` entry is a shape error, as is a declared channel with
+/// no live collector; nothing is answered from the recording.
 pub(super) fn side_effects(
     case: &Case,
     external_argv: &[Value],
-    window: &Window,
+    file_effects: &[(usize, Value)],
 ) -> Result<Vec<Value>, DriverError> {
-    let recorded = recorded_side_effects(case).map_err(DriverError::Corpus)?;
+    let mut captured: Vec<Option<&Value>> = vec![None; case.side_effects.len()];
+    for (index, observed) in file_effects {
+        let declared = case
+            .side_effects
+            .get(*index)
+            .is_some_and(|effect| effect["channel"] == "cli_files_write");
+        if !declared {
+            return Err(shape(format!(
+                "{}: a live file capture names side effect {index}, which declares no \
+                 cli_files_write entry",
+                case.name
+            )));
+        }
+        if captured[*index].replace(observed).is_some() {
+            return Err(shape(format!(
+                "{}: side effect {index} has more than one live cli_files_write capture",
+                case.name
+            )));
+        }
+    }
     case.side_effects
         .iter()
-        .zip(recorded)
-        .map(|(effect, recorded)| match effect["channel"].as_str() {
+        .enumerate()
+        .map(|(index, effect)| match effect["channel"].as_str() {
             Some("external_argv") => {
                 let tools = &effect["match"]["tools"];
                 let named = |call: &&Value| {
@@ -229,7 +253,13 @@ pub(super) fn side_effects(
                     external_argv.iter().filter(named).cloned().collect(),
                 ))
             }
-            Some("cli_files_write") => Ok(expanded(recorded, window)),
+            Some("cli_files_write") => captured[index].cloned().ok_or_else(|| {
+                shape(format!(
+                    "{}: side effect {index} declares cli_files_write, and the live run holds no \
+                     capture for it",
+                    case.name
+                ))
+            }),
             channel => Err(shape(format!(
                 "{}: the sealed CLI replay has no live capture of the {channel:?} side effect",
                 case.name

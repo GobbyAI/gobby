@@ -401,6 +401,9 @@ where
             ),
         ));
         extensions.insert(tools);
+        extensions.insert(crate::front_door::sessions::status_worker(
+            supervisor.exchange_watch(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());

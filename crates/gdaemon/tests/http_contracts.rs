@@ -38,10 +38,140 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 
+#[path = "sessions_contract.rs"]
+mod sessions_contract;
+#[cfg(unix)]
+#[path = "sessions_family.rs"]
+mod sessions_family;
+
 /// The gdaemon-authored family: its typed 503 covers every proxied path, so it is not
 /// a `RouteFamily` and the parity precheck exempts it.
 const SYNTHETIC_FAMILY: &str = "front_door";
 const NATIVE_CHALLENGE_FAMILY: &str = "runtime_challenge";
+
+mod proxy_admission {
+    use std::sync::atomic::Ordering;
+
+    use axum::{Router, body::Body};
+    use gobby_daemon::front_door::FrontDoor;
+    use gobby_daemon::front_door::auth::AuthState;
+    use gobby_daemon::front_door::health::BackendState;
+    use gobby_daemon::front_door::proxy::{self, ProxyClient};
+    use gobby_daemon::front_door::routes::RouteTable;
+    use gobby_daemon::startup::StartForm;
+    use hyper::StatusCode;
+
+    use super::{
+        Arc, BTreeMap, BodyExt, Bytes, FAMILIES, FrontDoorState, Request, RouteBackend,
+        RouteFamily, SocketAddr, common,
+    };
+
+    const PROXY_PATHS: [&str; 4] = [
+        "/api/projects",
+        "/api/files/tree",
+        "/api/chat/attachments/probe/content",
+        "/api/proxy-probe/item",
+    ];
+    const BAD_BEARER: Option<&str> = Some("Bearer not-a-key");
+
+    struct ProxyProbe;
+
+    impl RouteFamily<FrontDoorState> for ProxyProbe {
+        fn name(&self) -> &'static str {
+            "proxy-probe"
+        }
+
+        fn prefixes(&self) -> &'static [&'static str] {
+            &["/api/proxy-probe"]
+        }
+
+        fn router(&self) -> Router<FrontDoorState> {
+            Router::new()
+        }
+
+        fn default_backend(&self) -> RouteBackend {
+            RouteBackend::Proxy
+        }
+    }
+
+    fn proxy_door(target: SocketAddr, client: ProxyClient) -> FrontDoor {
+        let auth = AuthState::new("boot-secret".into(), None, Default::default()).expect("auth");
+        let mut state = FrontDoorState::new(target, BackendState::Down, Arc::new(auth));
+        state.client = client;
+        let mut families = FAMILIES.to_vec();
+        families.push(&ProxyProbe);
+        let table = RouteTable::new(&families, &BTreeMap::new(), &state);
+        FrontDoor::new(state, table)
+    }
+
+    async fn response(
+        door: &FrontDoor,
+        path: &str,
+        authorization: Option<&str>,
+    ) -> (StatusCode, Bytes) {
+        let mut request = Request::get(path);
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let request = request.body(Body::empty()).expect("request");
+        let peer = "127.0.0.1:1234".parse().expect("peer");
+        let response = door.handle(request, peer, false).await;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn proxy_without_worker_refuses_bad_credentials() {
+        let (target, dialed) = common::recording_listener("127.0.0.1:0".parse().unwrap()).await;
+        let door = proxy_door(target, proxy::client_for(StartForm::NoWorker));
+        let (status, refusal) = response(&door, "/api/unclaimed-probe", BAD_BEARER).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let mut responses = Vec::new();
+        for path in PROXY_PATHS {
+            responses.push((path, response(&door, path, BAD_BEARER).await));
+        }
+        assert_eq!(dialed.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            responses,
+            PROXY_PATHS.map(|path| (path, (status, refusal.clone())))
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_without_worker_keeps_unavailable_when_no_credential_is_presented() {
+        let (target, dialed) = common::recording_listener("127.0.0.1:0".parse().unwrap()).await;
+        let door = proxy_door(target, proxy::client_for(StartForm::NoWorker));
+
+        for path in PROXY_PATHS {
+            let (status, _) = response(&door, path, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+        assert_eq!(dialed.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_proxy_leaves_presented_credentials_to_the_backend() {
+        let (target, dialed) = common::recording_listener("127.0.0.1:0".parse().unwrap()).await;
+        let door = proxy_door(target, proxy::client());
+
+        for (index, path) in PROXY_PATHS.into_iter().enumerate() {
+            let (status, body) = response(&door, path, BAD_BEARER).await;
+            assert_eq!(
+                (status, body.as_ref()),
+                (StatusCode::OK, b"recorded".as_slice()),
+                "{path}"
+            );
+            assert_eq!(dialed.load(Ordering::SeqCst), index + 1, "{path}");
+        }
+    }
+}
 
 fn family_field<'a>(manifest: &'a Value, family: &str, field: &str) -> &'a str {
     manifest["families"][family][field]

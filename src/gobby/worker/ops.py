@@ -185,6 +185,20 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={},
     ),
     DomainOp(
+        name="communications.session_status_transition",
+        func="gobby.worker.session_status:session_status_transition",
+        params={
+            "session_id": Str(),
+            "project_id": Str(),
+            "agent_run_id": Optional(Str()),
+            "status": Str(),
+            "transitioned_at": Str(),
+            "seq_num": Optional(Int()),
+            "source": Str(),
+            "session_ref": Optional(Str()),
+        },
+    ),
+    DomainOp(
         name="recovery.restart_session_reconciliation",
         func="gobby.worker.recovery:restart_session_reconciliation",
         params={

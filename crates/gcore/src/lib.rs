@@ -23,6 +23,7 @@ pub mod acp;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+pub mod casefold;
 pub mod config;
 pub mod degradation;
 pub mod deployment;
@@ -58,6 +59,7 @@ pub mod token_budget;
 pub mod tool_error_text;
 pub mod tool_outcomes;
 pub mod tool_results;
+mod workflow_export;
 pub mod write_fence;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
@@ -85,6 +87,8 @@ pub mod postgres;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod session_lineage;
 #[cfg(feature = "postgres-pool")]
 pub mod session_variables;
 
