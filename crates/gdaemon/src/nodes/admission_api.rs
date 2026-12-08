@@ -7,7 +7,6 @@
 //! the hub, under its own hub key, and returns the hub's status and body unchanged.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -25,9 +24,6 @@ use crate::front_door::admission::browser::BrowserTesting;
 use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::front_door::auth::KeyResolver;
 use crate::state::NodeServices;
-
-/// The longest a project lookup may run before it is unavailable.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The largest hub answer a node reads. An answer is a few hundred bytes.
 const ANSWER_LIMIT: usize = 1024 * 1024;
@@ -130,14 +126,12 @@ impl NodeAdmissionAuthority for HubNodeAdmission {
 /// Whether a live project row has `project_id`.
 async fn live_project(pool: &Pool, project_id: &str) -> anyhow::Result<bool> {
     let client = pool.get().await?;
-    let row = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query_opt(
+    let row = client
+        .query_opt(
             "SELECT 1 FROM projects WHERE id = $1::text::uuid AND deleted_at IS NULL",
             &[&project_id],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     Ok(row.is_some())
 }
 

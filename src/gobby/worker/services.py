@@ -71,6 +71,20 @@ def _tracker() -> StartupTracker | None:
     return runner_lifecycle.get_startup_tracker()
 
 
+def _op_tracker() -> StartupTracker:
+    """A tracker for one start op, so its reply can name a failure the tracked start recorded."""
+    from gobby.runner_lifecycle_startup import StartupTracker
+
+    return StartupTracker()
+
+
+def _reported(reply: dict[str, Any], tracker: StartupTracker, error_id: str) -> dict[str, Any]:
+    """Name ``error_id`` in the reply when ``tracker`` recorded an error; the text stays in the log."""
+    if tracker.errors:
+        reply["errors"] = [error_id]
+    return reply
+
+
 def _http_services(runner: Any) -> Any:
     return getattr(getattr(runner, "http_server", None), "services", None)
 
@@ -164,10 +178,15 @@ async def start_http_serve(*, lifespan: tuple[str, ...]) -> dict[str, Any]:
     ``worker_http_task``. Once bound, a listener that ends while no shutdown was requested
     cancels the serve task that ran this op, and the worker exits 1 (``run_gobby``).
     """
-    from gobby import runner_lifecycle
+    from gobby import runner_lifecycle, runner_lifecycle_subsystems
+    from gobby.servers.uvicorn_shutdown import install_uvicorn_shutdown_filter
 
     runner = _runner()
     runner.http_server.services.worker_start_list = frozenset(lifespan)
+    # As run_daemon does; the worker process ends with its stop, so nothing removes it.
+    install_uvicorn_shutdown_filter(
+        lambda: bool(getattr(runner.http_server.services, "shutdown_in_progress", False))
+    )
     server = build_worker_server(runner)
     serve_task = asyncio.current_task()
     server_task = asyncio.create_task(runner_lifecycle._serve_http(server), name="http-server")
@@ -193,6 +212,11 @@ async def start_http_serve(*, lifespan: tuple[str, ...]) -> dict[str, Any]:
 
     server_task.add_done_callback(observe_server_exit)
     runner.http_bound_at_ms = int(time.time() * 1000)
+    # The lifespan set the hook manager before the bind. The prewarm runs in the background;
+    # the ordered stop cancels and awaits it (stop_restart_recovery).
+    runner._skill_prewarm_task = runner_lifecycle_subsystems._schedule_workflow_skill_prewarm(
+        runner
+    )
     return _ran("http_serve", {"bound": True})
 
 
@@ -224,8 +248,9 @@ async def start_terminal_host() -> dict[str, Any]:
     from gobby.runner_lifecycle_startup import timed_startup_phase
 
     runner = _runner()
-    await timed_startup_phase("terminal_host", subsystems._start_terminal_host(runner, _tracker()))
-    return _ran("terminal_host")
+    tracker = _op_tracker()
+    await timed_startup_phase("terminal_host", subsystems._start_terminal_host(runner, tracker))
+    return _reported(_ran("terminal_host"), tracker, "terminal_host")
 
 
 async def start_websocket_server() -> dict[str, Any]:
@@ -246,10 +271,9 @@ async def start_mcp_connections() -> dict[str, Any]:
     from gobby.runner_lifecycle_startup import timed_startup_phase
 
     runner = _runner()
-    await timed_startup_phase(
-        "mcp_connections", subsystems._connect_mcp_servers(runner, _tracker())
-    )
-    return _ran("mcp_connections")
+    tracker = _op_tracker()
+    await timed_startup_phase("mcp_connections", subsystems._connect_mcp_servers(runner, tracker))
+    return _reported(_ran("mcp_connections"), tracker, "mcp_servers")
 
 
 async def start_code_index_bm25() -> dict[str, Any]:
@@ -261,10 +285,11 @@ async def start_code_index_bm25() -> dict[str, Any]:
     if _skips_hub_only(runner, "code_index_bm25"):
         # Not ready, so the code index tasks are skipped too.
         return _not_run("code_index_bm25", False)
+    tracker = _op_tracker()
     ready = await timed_startup_phase(
-        "code_index_bm25", subsystems._repair_code_index_bm25(runner, _tracker())
+        "code_index_bm25", subsystems._repair_code_index_bm25(runner, tracker)
     )
-    return _ran("code_index_bm25", bool(ready))
+    return _reported(_ran("code_index_bm25", bool(ready)), tracker, "code_index_bm25")
 
 
 async def start_embedding_check() -> dict[str, Any]:
@@ -273,10 +298,11 @@ async def start_embedding_check() -> dict[str, Any]:
     from gobby.runner_lifecycle_startup import timed_startup_phase
 
     runner = _runner()
+    tracker = _op_tracker()
     await timed_startup_phase(
-        "embedding_check", subsystems._check_embedding_service(runner, _tracker())
+        "embedding_check", subsystems._check_embedding_service(runner, tracker)
     )
-    return _ran("embedding_check")
+    return _reported(_ran("embedding_check"), tracker, "embeddings")
 
 
 async def start_expansion_cleanup() -> dict[str, Any]:
@@ -316,11 +342,11 @@ async def start_code_index_tasks(*, bm25_ready: bool) -> dict[str, Any]:
     from gobby import runner_lifecycle_subsystems as subsystems
 
     runner = _runner()
-    tracker = _tracker()
+    tracker = _op_tracker()
     subsystems._run_tracked_start(
         lambda: subsystems._start_code_index_tasks(runner, tracker), "Code index tasks", tracker
     )
-    return _ran("code_index_tasks")
+    return _reported(_ran("code_index_tasks"), tracker, "code_index_tasks")
 
 
 async def start_ui_development_server() -> dict[str, Any]:
@@ -329,15 +355,16 @@ async def start_ui_development_server() -> dict[str, Any]:
     from gobby.runner_lifecycle_startup import timed_startup_phase
 
     runner = _runner()
+    tracker = _op_tracker()
     await timed_startup_phase(
         "ui_development_server",
         subsystems._run_tracked_start_async(
             lambda: asyncio.to_thread(subsystems._maybe_start_ui_dev_server, runner),
             "UI development server",
-            _tracker(),
+            tracker,
         ),
     )
-    return _ran("ui_development_server")
+    return _reported(_ran("ui_development_server"), tracker, "ui_development_server")
 
 
 async def start_startup_ready() -> dict[str, Any]:
@@ -352,24 +379,26 @@ async def start_startup_ready() -> dict[str, Any]:
     return _ran("startup_ready")
 
 
-async def communications_start() -> None:
+async def communications_start() -> dict[str, Any] | None:
     """Hold inbound communications, then start the communications manager.
 
     Outbound setup completes, so the barrier's replay can send; inbound polling and pushed
-    deliveries wait for ``communications_inbound_open``. A start failure is recorded on the
-    startup tracker and returns normally, as Python mode's tracked start does. A node runner
-    skips it, as Python mode's hub_only_phase does.
+    deliveries wait for ``communications_inbound_open``. A start failure is logged and returns
+    ``{"errors": ["communications"]}`` normally, as Python mode's tracked start does. A node
+    runner skips it, as Python mode's hub_only_phase does.
     """
     from gobby import runner_lifecycle_subsystems as subsystems
 
     runner = _runner()
     if _skips_hub_only(runner, "communications_start"):
-        return
+        return None
     manager = getattr(runner, "communications_manager", None)
     if manager is None:
-        return
+        return None
     manager._lifecycle.hold_inbound()
-    await subsystems._start_tracked_service(manager, "Communications manager", _tracker())
+    tracker = _op_tracker()
+    await subsystems._start_tracked_service(manager, "Communications manager", tracker)
+    return {"errors": ["communications"]} if tracker.errors else None
 
 
 def communications_inbound_open() -> None:

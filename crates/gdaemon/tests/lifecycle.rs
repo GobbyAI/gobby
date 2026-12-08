@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use super::common::fixture_isolation::{BACKEND_COMMAND, isolated_command};
 use super::lease::{LIFETIME_OPEN, hub_lock};
+use super::native_ws_transport::OpenSocket;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
@@ -47,6 +48,7 @@ use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::routes::terminal_route_latch;
 use gobby_daemon::lease::LeaseState;
 use gobby_daemon::state::RuntimeState;
+use gobby_daemon::websocket::transport::NativeWs;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tokio::sync::Notify;
@@ -458,7 +460,7 @@ async fn terminal_drain_marker_reaches_runtime_owner() -> Result<()> {
                 stop.send(true)?;
                 assert_eq!(supervisor.run(rx).await?, SupervisorExit::Stopped);
             }
-            // The PID artifact persists; a fresh claim proves that stop released ownership.
+            // A fresh claim proves that stop released ownership.
             let successor = claim_pid_file(&pid_file, Role::Daemon)?
                 .context("stopped supervisor retained native PID ownership")?;
             drop(successor);
@@ -1656,7 +1658,7 @@ async fn start_runtime(
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
 ) -> Result<Runtime> {
-    start_runtime_serving(db, machine, script, None, tune, family).await
+    start_runtime_serving(db, machine, script, (None, None), tune, family).await
 }
 
 fn hub_bootstrap() -> HubDatabaseBootstrap {
@@ -1670,16 +1672,17 @@ fn hub_bootstrap() -> HubDatabaseBootstrap {
         bind_host: "127.0.0.1".into(),
         daemon_port: 0,
         websocket_port: 0,
+        ui_port: 0,
         front_door: Default::default(),
     }
 }
 
-/// [`start_runtime`] with the families' serve pool.
+/// [`start_runtime`] with the families' serve pool and the public sockets.
 async fn start_runtime_serving(
     db: &TestDb,
     machine: &str,
     script: &str,
-    serve_pool: Option<Arc<Pool>>,
+    (serve_pool, native_ws): (Option<Arc<Pool>>, Option<NativeWs>),
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
 ) -> Result<Runtime> {
@@ -1733,7 +1736,13 @@ async fn start_runtime_serving(
     let task = tokio::spawn(async move {
         runner
             .run(
-                supervisor, shutdown, bootstrap, terminals, owner_home, families,
+                supervisor,
+                shutdown,
+                bootstrap,
+                terminals,
+                owner_home,
+                (families, Default::default()),
+                native_ws,
             )
             .await
     });
@@ -1960,7 +1969,7 @@ async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> 
             db,
             "serve-pool-owner",
             READY_UNTIL_EOF,
-            Some(Arc::clone(&pool)),
+            (Some(Arc::clone(&pool)), None),
             |_| {},
             move |lease| {
                 Box::leak(Box::new(PausesHooks {
@@ -2147,6 +2156,31 @@ async fn a_restart_of_the_terminals_hands_the_lease_to_the_next_lifetime_at_the_
         assert_eq!(body["mode"], "active", "{body}");
         runtime.stop.send(true)?;
         timeout(Duration::from_secs(30), runtime.task).await???;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_restart_of_the_terminals_keeps_the_sockets_open_until_the_stop() -> Result<()> {
+    database_case(async |db| {
+        let mut socket = OpenSocket::start().await;
+        let runtime = start_runtime_serving(
+            db,
+            "restart-sockets-owner",
+            RESTARTS_TERMINALS_ONCE,
+            (None, Some(socket.native())),
+            |_| {},
+            |lease| Box::leak(Box::new(PausesHooks::new(lease))),
+        )
+        .await?;
+        let _abort = AbortOnDrop(runtime.task.abort_handle());
+        // Only the second start writes `ready`.
+        wait_for_file(&runtime.home.path().join("ready")).await?;
+        socket.relays().await;
+        runtime.stop.send(true)?;
+        timeout(Duration::from_secs(30), runtime.task).await???;
+        assert_eq!(socket.closed().await, (1001, "Server shutting down".into()));
         Ok(())
     })
     .await

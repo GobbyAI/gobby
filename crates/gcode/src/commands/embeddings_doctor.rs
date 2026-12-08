@@ -296,10 +296,7 @@ fn fetch_daemon_peer(
         return PeerDoctorOutcome::Absent;
     };
     let url = format!("{}{}", daemon_url.trim_end_matches('/'), DAEMON_DOCTOR_PATH);
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    {
+    let client = match doctor_client() {
         Ok(client) => client,
         Err(error) => {
             return PeerDoctorOutcome::TransportError(format!("build HTTP client: {error}"));
@@ -340,6 +337,15 @@ fn fetch_daemon_peer(
     }
 }
 
+fn doctor_client() -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        // reqwest keeps custom headers on a redirect, so following one could send
+        // the grant and identity headers to another origin.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 fn daemon_doctor_request(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -377,6 +383,9 @@ fn daemon_doctor_request(
 mod tests {
     use super::*;
     use gobby_core::config::embedding_keys;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
 
     fn details(api_key: Option<&str>) -> EmbeddingConfigDetails {
         EmbeddingConfigDetails {
@@ -618,5 +627,80 @@ mod tests {
                 .expect("session header"),
             "session-1"
         );
+    }
+
+    /// reqwest keeps custom headers on a redirect to another origin.
+    #[test]
+    fn doctor_request_does_not_follow_redirects() {
+        let connections =
+            gobby_core::grant::DirectConnections::postgres("postgresql://unused/gobby");
+        let mut grant =
+            gobby_core::grant::managed_direct_grant("caller-project", "machine-1", &connections);
+        grant.principal.session_id = Some("session-1".to_string());
+        let (sender, requests) = mpsc::channel();
+        let target = answer_once("target", "200 OK", "", sender.clone());
+        let daemon = answer_once(
+            "daemon",
+            "307 Temporary Redirect",
+            &format!("Location: {target}/redirected\r\n"),
+            sender,
+        );
+
+        let status = daemon_doctor_request(
+            &doctor_client().expect("build the doctor client"),
+            &format!("{daemon}{DAEMON_DOCTOR_PATH}"),
+            "synthetic-token",
+            Some(&grant),
+        )
+        .send()
+        .map(|response| response.status().as_u16())
+        .ok();
+
+        assert_eq!(
+            (status, requests.try_iter().collect::<Vec<_>>()),
+            (Some(307), vec![("daemon", 6)]),
+            "(status returned, credential and identity headers sent to each listener)"
+        );
+    }
+
+    /// Answers one request. Before answering, it sends `name` and how many credential and
+    /// identity headers the request had.
+    fn answer_once(
+        name: &'static str,
+        status: &str,
+        headers: &str,
+        sender: mpsc::Sender<(&'static str, usize)>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let response =
+            format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept a request");
+            let sent = BufReader::new(&stream)
+                .lines()
+                .map(|line| line.expect("read a header line"))
+                .take_while(|line| !line.is_empty())
+                .filter(|line| {
+                    line.split_once(':').is_some_and(|(header, _)| {
+                        [
+                            AUTHORIZATION_HEADER,
+                            gobby_core::grant::GRANT_HEADER,
+                            gobby_core::grant::MACHINE_HEADER,
+                            gobby_core::grant::CALLER_PROJECT_HEADER,
+                            gobby_core::grant::TARGET_PROJECT_HEADER,
+                            gobby_core::grant::SESSION_HEADER,
+                        ]
+                        .iter()
+                        .any(|expected| header.eq_ignore_ascii_case(expected))
+                    })
+                })
+                .count();
+            sender.send((name, sent)).expect("record the request");
+            stream
+                .write_all(response.as_bytes())
+                .expect("write the response");
+        });
+        url
     }
 }

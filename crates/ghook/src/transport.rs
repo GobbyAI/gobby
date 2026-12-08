@@ -318,7 +318,12 @@ fn post_as(
     endpoint: &str,
     body: &str,
 ) -> DeliveryReport {
-    let mut req = ureq::post(endpoint)
+    // ureq keeps custom headers on a redirect, so following one would send the hook's
+    // identity headers to another origin. A 3xx is an HTTP failure and stays spooled.
+    let mut req = ureq::AgentBuilder::new()
+        .redirects(0)
+        .build()
+        .post(endpoint)
         .timeout(post_timeout(&envelope.hook_type))
         .set("Content-Type", "application/json");
     for (k, v) in &envelope.headers {

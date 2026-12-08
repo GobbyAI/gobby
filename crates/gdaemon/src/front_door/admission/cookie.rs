@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::SystemTime;
 
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -26,9 +26,6 @@ pub const BROWSER_COOKIE_PREFIX: &str = "browser-testing.";
 /// front door's existing form for an unavailable hub pool.
 const LOOKUP_UNAVAILABLE_CODE: &str = "key_resolver_unavailable";
 const LOOKUP_UNAVAILABLE_MESSAGE: &str = "API key resolver unavailable";
-
-/// The deadline on each statement, as the front door's API key resolver uses.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `gobby_session` value as Starlette's `request.cookies` reads it: every `Cookie`
 /// header is parsed in order, and the last value for the name wins.
@@ -98,15 +95,26 @@ pub async fn verify_cookie(verifier: Option<&SessionCookieVerifier>, token: &str
     }
 }
 
-/// Verifies class A tokens against `auth_sessions` through the hub pool.
+/// Verifies class A tokens against `auth_sessions` through the hub pool. Its statements have
+/// no time bound: Python's hub bounds a statement only under an active operation deadline
+/// (`src/gobby/storage/hub/postgres_pool.py:405-425`), and request authentication opens none.
 pub struct SessionCookieVerifier {
     pool: Arc<Pool>,
+    clock: Clock,
 }
 
+/// The host clock a session's expiry is compared against.
+type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
 impl SessionCookieVerifier {
-    /// A verifier reading through `pool`.
+    /// A verifier reading through `pool`, comparing expiry against the host clock.
     pub fn new(pool: Arc<Pool>) -> Self {
-        Self { pool }
+        Self::with_clock(pool, Arc::new(SystemTime::now))
+    }
+
+    /// A verifier reading through `pool`, comparing expiry against `clock`.
+    pub fn with_clock(pool: Arc<Pool>, clock: Clock) -> Self {
+        Self { pool, clock }
     }
 
     /// The admission for a class A token: the session's user when its row is live, and a
@@ -136,34 +144,30 @@ impl SessionCookieVerifier {
 
     async fn lookup(&self, hash: &str) -> anyhow::Result<Admission> {
         let client = self.pool.get().await?;
-        // Python compares `utc_now() > expires_at`; here the comparison runs on the hub's
-        // clock, and the user is read in the same statement.
-        let row = tokio::time::timeout(
-            STATEMENT_TIMEOUT,
-            client.query_opt(
-                "SELECT user_id::text, clock_timestamp() > expires_at \
-                 FROM auth_sessions WHERE token_hash = $1",
+        let row = client
+            .query_opt(
+                "SELECT user_id::text, expires_at FROM auth_sessions WHERE token_hash = $1",
                 &[&hash],
-            ),
-        )
-        .await??;
+            )
+            .await?;
         // The read's checkout goes back before the delete takes its own.
         drop(client);
         let Some(row) = row else {
             return Ok(session_invalid());
         };
-        let expired: bool = row.try_get(1)?;
-        if expired {
+        // Python's `utc_now() > expires_at`: strictly past expiry on the daemon host's clock,
+        // whatever the hub's clock reads.
+        let expires_at: SystemTime = row.try_get(1)?;
+        if (self.clock)() > expires_at {
             // `AuthStore.delete_session`: the row named by the hash is removed on read.
-            let deleted = tokio::time::timeout(
-                STATEMENT_TIMEOUT,
-                self.pool.transaction(None, async |txn| {
+            let deleted = self
+                .pool
+                .transaction(None, async |txn| {
                     txn.execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash])
                         .await
                         .map(drop)
-                }),
-            )
-            .await?;
+                })
+                .await;
             match deleted {
                 // A standby or superseded daemon still refuses the expired session; only the
                 // delete, a write, waits for the lease.
@@ -196,7 +200,7 @@ pub(super) fn lookup_unavailable() -> Admission {
 }
 
 /// The header value decoded as latin-1, as Starlette's `Headers` decodes it.
-pub(super) fn latin1(value: &HeaderValue) -> String {
+pub(crate) fn latin1(value: &HeaderValue) -> String {
     value
         .as_bytes()
         .iter()

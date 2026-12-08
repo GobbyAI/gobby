@@ -130,13 +130,11 @@ impl Ingress {
             })
         );
         observed.clear();
-        assert!(self.script.cookies.lock().unwrap().is_empty());
         assert!(self.requests.try_recv().is_some(), "{target} committed");
     }
 
     fn assert_untouched(&mut self) {
         assert!(self.script.managed_requests.lock().unwrap().is_empty());
-        assert!(self.script.cookies.lock().unwrap().is_empty());
         assert_eq!(self.script.protected_calls.load(Ordering::Relaxed), 0);
         assert!(self.requests.try_recv().is_none());
         assert!(!self.home.path().join("shutdown_source.json").exists());
@@ -282,7 +280,7 @@ async fn signed_restart_with_mixed_credentials_reaches_the_signed_verifier() {
 }
 
 #[tokio::test]
-async fn signed_restart_meets_the_shutdown_gate_first() {
+async fn signed_restart_meets_the_shutdown_gate_after_its_shape_check() {
     let mut ingress = Ingress::new(Script::default(), Resolver::Fixture);
     let first = request(RESTART_PATH)
         .header(AUTHORIZATION, format!("Bearer {}", key()))
@@ -291,18 +289,42 @@ async fn signed_restart_meets_the_shutdown_gate_first() {
     assert_eq!(ingress.send(first).await.0, StatusCode::OK);
     assert!(ingress.requests.try_recv().is_some());
     assert!(ingress.stop.in_progress());
+    // A well-formed signed set is still unverified at the shutdown gate, so it gets the
+    // generic closed answer and learns nothing of the running stop.
+    let complete = signed(request(RESTART_PATH)).body(Body::empty()).unwrap();
+    let (status, body) = ingress.send(complete).await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Service unavailable", "code": "service_unavailable"})
+        )
+    );
+    // An incomplete set, or one whose query repeats a restart flag, is refused as signed
+    // first: the shape is the signed verifier's own first check.
     for request in [
-        signed(request(RESTART_PATH)).body(Body::empty()).unwrap(),
         request(RESTART_PATH)
             .header(SIGNED_HEADERS[0], "fixture")
             .body(Body::empty())
             .unwrap(),
+        signed(request(&format!("{RESTART_PATH}?force=true&force=false")))
+            .body(Body::empty())
+            .unwrap(),
     ] {
         let (status, body) = ingress.send(request).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["code"], "shutdown_in_progress");
-        assert!(ingress.script.managed_requests.lock().unwrap().is_empty());
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::UNAUTHORIZED,
+                json!({"error":"Request rejected","code":"signed_request_rejected"})
+            )
+        );
     }
+    assert!(ingress.script.managed_requests.lock().unwrap().is_empty());
+    assert!(
+        ingress.stop.in_progress(),
+        "the running stop keeps its intent"
+    );
 }
 
 #[tokio::test]

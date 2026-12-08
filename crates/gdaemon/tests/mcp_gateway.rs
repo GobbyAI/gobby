@@ -58,6 +58,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use crate::common::fixture_args::fixture_args;
 use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use crate::http_replay::corpus::{Case, Kind, load_manifest};
 use crate::http_replay::mcp_session::{
@@ -98,6 +99,8 @@ struct FixtureFamily {
     dispatched: Shared<Vec<Value>>,
 }
 
+fixture_args!(FixtureArgs { "text", "x" });
+
 impl ToolFamily for FixtureFamily {
     fn server(&self) -> ToolServer {
         let dispatched = Arc::clone(&self.dispatched);
@@ -107,7 +110,7 @@ impl ToolFamily for FixtureFamily {
             vec![ToolDefinition::new(
                 FIXTURE_TOOL,
                 "Fixture tool",
-                move |_ctx: ToolContext, arguments: Value| {
+                move |_ctx: ToolContext, FixtureArgs(arguments)| {
                     dispatched.lock().expect("dispatches").push(arguments);
                     async move { Ok(json!({"success": true, "echo": "fixture"})) }
                 },
@@ -150,10 +153,7 @@ impl CallerSessions for FixtureSessions {
     ) -> BoxFut<'a, Option<CallContext>> {
         Box::pin(async move {
             (reference == CALLER_REF && project.is_none_or(|project| project == CALLER_PROJECT))
-                .then(|| CallContext {
-                    session_id: CALLER_SESSION.into(),
-                    project_id: Some(CALLER_PROJECT.into()),
-                })
+                .then(|| CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into())))
         })
     }
 }
@@ -270,6 +270,7 @@ impl Native {
                 home: self.signing_home.path().to_owned(),
                 authority: Arc::new(EveryAgentLive),
                 bearer: agent_run_bearer(),
+                identity: agent_run_identity(),
             })
         } else {
             Presents::AsRecorded
@@ -281,17 +282,32 @@ impl Native {
 /// The key [`agent_run_bearer`] is signed with.
 const SIGNING_KEY: [u8; 32] = [9; 32];
 
+/// The session, project and run [`agent_run_bearer`] claims.
+const AGENT_SESSION: &str = "4d000000-0000-4000-8000-000000000001";
+const AGENT_PROJECT: &str = "4d000000-0000-4000-8000-000000000002";
+const AGENT_RUN: &str = "4d000000-0000-4000-8000-000000000004";
+
+/// The identity headers the recorder sends beside an agent-run token: its run, its session
+/// and its caller project.
+fn agent_run_identity() -> Vec<(&'static str, String)> {
+    vec![
+        ("x-gobby-agent-run-id", AGENT_RUN.to_owned()),
+        ("x-gobby-session-id", AGENT_SESSION.to_owned()),
+        ("x-gobby-project-id", AGENT_PROJECT.to_owned()),
+    ]
+}
+
 /// A well-signed agent-run bearer, live for years, as Python issues one for a run.
 fn agent_run_bearer() -> String {
     let token = mint_agent_token(
         &SIGNING_KEY,
         &AgentTokenClaims {
-            session_id: "4d000000-0000-4000-8000-000000000001",
-            project_id: "4d000000-0000-4000-8000-000000000002",
+            session_id: AGENT_SESSION,
+            project_id: AGENT_PROJECT,
             machine_id: "4d000000-0000-4000-8000-000000000003",
             iat: 1_700_000_000,
             exp: 4_000_000_000,
-            agent_run_id: Some("4d000000-0000-4000-8000-000000000004"),
+            agent_run_id: Some(AGENT_RUN),
             managed_execution_id: None,
             kind: Some("agent_run"),
         },
@@ -632,6 +648,37 @@ async fn a_fixture_tool_call_is_served_natively_in_a_session_the_relayed_initial
     assert!(
         count(&native.probes) >= 1,
         "the session is probed live before the call is served"
+    );
+}
+
+#[tokio::test]
+async fn the_call_tool_wrapper_preserves_omitted_null_and_present_arguments() {
+    let native = Native::new().await;
+    let (stub, _) = counting_stub(json!({})).await;
+    let home = tempfile::tempdir().expect("home");
+    let (addr, task) = session_door(&native.door(Presents::ReplayKey), stub, home.path()).await;
+    let host = format!("127.0.0.1:{}", addr.port());
+    let rows = [json!({}), json!({"x": null}), json!({"x": 1})];
+    for arguments in &rows {
+        let invocation = json!({
+            "tool": "call_tool",
+            "arguments": {
+                "server_name": FIXTURE_SERVER,
+                "tool_name": FIXTURE_TOOL,
+                "arguments": arguments,
+                "session_id": CALLER_REF,
+            },
+        });
+        let answer = session_call_as(addr, &host, &invocation)
+            .await
+            .expect("the wrapped call answers");
+        assert_eq!(answer["result"]["isError"], false, "{arguments}: {answer}");
+    }
+    task.abort();
+    assert_eq!(
+        *native.dispatched.lock().expect("dispatches"),
+        rows,
+        "the handler receives no x key, x as null, and x as 1, respectively"
     );
 }
 

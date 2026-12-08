@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 
-use super::transport::{Bridge, Public, RESTART};
+use super::transport::{Bridge, Public};
 
 const PRIVATE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -28,7 +28,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Validates the upgrade request as tungstenite does, plus the checks it
 /// leaves out: no duplicated handshake header, version 13 (426 otherwise), and
 /// a key that decodes to 16 bytes. Every other failure is 400.
-pub(super) fn handshake(request: &Request<Body>) -> Result<Response<Body>, Box<Response<Body>>> {
+pub(crate) fn handshake(request: &Request<Body>) -> Result<Response<Body>, Box<Response<Body>>> {
     let headers = request.headers();
     let duplicated = [
         UPGRADE,
@@ -74,10 +74,12 @@ pub(super) fn close_after_upgrade(upgrade: OnUpgrade, frame: CloseFrame) {
     });
 }
 
-/// Closes a connection that lost its generation before it registered. Both
-/// sides close 1012, as if the connection had been retired.
-pub(super) async fn close_unregistered(mut sink: SplitSink<Public, Message>, mut leg: Bridge) {
-    let frame = close_frame(CloseCode::Restart, RESTART);
+/// Sends the selected retirement close to both sides before registration.
+pub(super) async fn close_unregistered(
+    mut sink: SplitSink<Public, Message>,
+    mut leg: Bridge,
+    frame: CloseFrame,
+) {
     let _ = sink.send(Message::Close(Some(frame.clone()))).await;
     let _ = sink.close().await;
     let _ = timeout(CLOSE_TIMEOUT, leg.close(Some(frame))).await;
@@ -94,7 +96,7 @@ pub(super) async fn close_leg(leg: &mut SplitSink<Bridge, Message>, frame: Close
     let _ = timeout(CLOSE_TIMEOUT, leg.send(Message::Close(Some(frame)))).await;
 }
 
-pub(super) fn close_frame(code: CloseCode, reason: &'static str) -> CloseFrame {
+pub(crate) fn close_frame(code: CloseCode, reason: &'static str) -> CloseFrame {
     CloseFrame {
         code,
         reason: reason.into(),
@@ -102,7 +104,7 @@ pub(super) fn close_frame(code: CloseCode, reason: &'static str) -> CloseFrame {
 }
 
 /// A response with no body, for refusals that carry only a status.
-pub(super) fn status_only(status: StatusCode) -> Response<Body> {
+pub(crate) fn status_only(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
     response

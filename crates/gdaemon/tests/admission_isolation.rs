@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -33,7 +33,7 @@ use gobby_core::admission::{
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
-    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
+    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily, first_segment,
 };
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness, route_allowed, upgrade_allowed,
@@ -43,6 +43,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::{FAMILIES, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::surface::GatewayMount;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
@@ -115,10 +116,11 @@ impl KeyResolver for AnyKey {
 }
 
 /// The objects the scoped routes address, each with the project it belongs to.
-fn stored_object(id: &str) -> Option<(String, String)> {
+fn stored_object(id: &str) -> Option<(String, Option<String>)> {
     match id {
-        "obj-a" => Some(("obj-a".into(), PROJECT.into())),
-        "obj-b" => Some(("obj-b".into(), "other-project".into())),
+        "obj-a" => Some(("obj-a".into(), Some(PROJECT.into()))),
+        "obj-b" => Some(("obj-b".into(), Some("other-project".into()))),
+        "obj-global" => Some(("obj-global".into(), None)),
         _ => None,
     }
 }
@@ -130,6 +132,7 @@ struct Probe {
     runs: AtomicUsize,
     lookups: AtomicUsize,
     asked: Mutex<Vec<ListScope>>,
+    global_list_row: AtomicBool,
 }
 
 impl Probe {
@@ -179,9 +182,14 @@ impl Probe {
         let rows = scoped_list(&parts, |scope| async move {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             self.asked.lock().expect("asked scopes").push(scope);
+            let global = self
+                .global_list_row
+                .load(Ordering::SeqCst)
+                .then_some("obj-global");
             Ok::<_, Infallible>(
                 ["obj-a", "obj-b"]
                     .into_iter()
+                    .chain(global)
                     .filter_map(stored_object)
                     .collect::<Vec<_>>(),
             )
@@ -482,6 +490,16 @@ fn door(
     families: &[&'static dyn RouteFamily<FrontDoorState>],
     registry: Option<&Arc<BrowserTestingRegistry>>,
 ) -> FrontDoor {
+    let state = door_state(backend, registry);
+    let table = RouteTable::new(families, &BTreeMap::new(), &state);
+    FrontDoor::new(state, table)
+}
+
+/// The front door state [`door`] serves under.
+fn door_state(
+    backend: SocketAddr,
+    registry: Option<&Arc<BrowserTestingRegistry>>,
+) -> FrontDoorState {
     let auth = Arc::new(
         AuthState::new(
             "boot-secret".into(),
@@ -496,8 +514,7 @@ fn door(
         state =
             state.with_browser_testing(BrowserTestingOwner::Native, Arc::clone(registry), liveness);
     }
-    let table = RouteTable::new(families, &BTreeMap::new(), &state);
-    FrontDoor::new(state, table)
+    state
 }
 
 fn registry() -> Arc<BrowserTestingRegistry> {
@@ -662,6 +679,10 @@ async fn an_object_route_serves_a_confined_caller_only_its_own_projects_object()
     // Every admitted caller's object was looked up exactly once.
     assert_eq!(families.scoped_table.probe.lookups(), 5);
     assert_eq!(backend_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        get_from(&native, "/api/scope-table/objects/obj-global", &confined).await,
+        served("obj-global"),
+    );
 }
 
 /// On an `Object` list route a confined caller's lookup is asked for its own project and
@@ -695,6 +716,15 @@ async fn an_object_list_serves_a_confined_caller_only_its_own_projects_rows() {
             ],
             vec![ListScope::Project(PROJECT.to_owned()), ListScope::All],
         )
+    );
+    families
+        .scoped_table
+        .probe
+        .global_list_row
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        get_from(&native, path, &[HOST, ("cookie", cookie.as_str())]).await,
+        served("obj-a,obj-global"),
     );
 }
 
@@ -736,16 +766,80 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// The routes Python serves to a confined caller today that a registered family answers
 /// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
-/// takes a class B upgrade. Every other registered route a confined caller reaches is one
-/// Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 2] = [
+/// takes a class B upgrade. Under `/api/auth/` its allowlist names status and logout alone
+/// (`src/gobby/servers/browser_sessions.py:81-84`). Python's source-control GET routes
+/// serve a confined caller its own project. Python's web UI serves GET on every other
+/// path, its SPA in production and its Vite proxy in development, and HEAD in development
+/// and under its `/assets` mount; no mode serves OPTIONS
+/// (`src/gobby/servers/_app_ui.py:274-285,313-316`). Every other registered route a
+/// confined caller reaches is one Python does not serve it.
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 14] = [
+    ("auth", "GET", "/api/auth/status"),
+    ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
+    ("mcp_gateway", "GET", "/api/mcp/tools"),
+    ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
+    ("source_control", "GET", "/api/source-control/status"),
+    ("source_control", "GET", "/api/source-control/branches"),
+    ("source_control", "GET", "/api/source-control/branches/"),
+    ("source_control", "GET", "/api/source-control/diff"),
+    ("ui", "GET", "/"),
+    ("ui", "HEAD", "/"),
+    ("ui", "GET", "/assets/"),
+    ("ui", "HEAD", "/assets/"),
     ("ws_native", "GET", "/ws"),
 ];
 
-/// The methods a confined caller may send: Python's class B route allowlist admits only
-/// these outside its auth and user routes.
-const CONFINED_METHODS: [Method; 3] = [Method::GET, Method::HEAD, Method::OPTIONS];
+/// The first path segments the daemon serves itself, which the web UI's catch-all row never
+/// matches.
+const DAEMON_OWNED: [&str; 10] = [
+    "__gobby__",
+    "admin",
+    "api",
+    "health",
+    "mcp",
+    "memories",
+    "sessions",
+    "skills",
+    "tasks",
+    "ws",
+];
+
+/// The plain requests a confined caller sends on a daemon-owned path that no claim row
+/// takes: no row matches a plain `/ws` or `/ws/x` (the native WebSocket row takes upgrades
+/// alone), so the request is unclaimed and relayed, and the class B step confines it to
+/// its project before Python decides
+/// (`tests/ui_dispatch/class_b.rs::class_b_daemon_owned_paths_answer_alike_with_the_ui_mounted_or_unregistered`).
+const UNCLAIMED_DAEMON_OWNED: [(Method, &str); 6] = [
+    (Method::GET, "/ws"),
+    (Method::HEAD, "/ws"),
+    (Method::OPTIONS, "/ws"),
+    (Method::GET, "/ws/x"),
+    (Method::HEAD, "/ws/x"),
+    (Method::OPTIONS, "/ws/x"),
+];
+
+/// Who claims each method of a confined caller on each of `paths`, plain and as an upgrade,
+/// as (method, path, upgrade, claim owner).
+fn probe_owners<'a>(
+    table: &RouteTable,
+    paths: &[&'a str],
+) -> Vec<(Method, &'a str, bool, Option<&'static str>)> {
+    let mut owners = Vec::new();
+    for &path in paths {
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            for upgrade in [false, true] {
+                let owner = table.claim_owner(&method, path, upgrade);
+                owners.push((method.clone(), path, upgrade, owner));
+            }
+        }
+    }
+    owners
+}
+
+/// The methods a confined caller may send: Python's class B route allowlist admits these, and
+/// POST for logout alone (`src/gobby/servers/browser_sessions.py:81-87`).
+const CONFINED_METHODS: [Method; 4] = [Method::GET, Method::HEAD, Method::OPTIONS, Method::POST];
 
 /// The paths a claim row matching every path is walked at: the WebSocket entries a native
 /// family takes upgrades on, Python's publish bridge, and a plain API route.
@@ -758,10 +852,18 @@ const ANY_PATH_PROBES: [&str; 5] = ["/ws", "/ws/x", "/_gobby/ws/bridge", "/api/h
 /// upgrade, and every other row where its HTTP route allowlist admits the method. A row
 /// that checks no credential computes no admission, so no caller is confined there, and
 /// Python refuses a class B upgrade on any path but `/ws`, its publish bridge included.
-fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
+/// A claim row is reached only where `table` gives it the request: a family that yields
+/// to the route table loses every path an entry claims, and a more specific row wins.
+/// `RouteTable::claim_owner` does not consult `claim_enabled`, so a row its family turns
+/// off at runtime still reads as reached, which only widens the walk.
+fn confined_reach(
+    families: impl IntoIterator<Item = &'static dyn RouteFamily<FrontDoorState>>,
+    table: &RouteTable,
+) -> Vec<(&'static str, Method, &'static str)> {
     let mut reach = Vec::new();
-    for family in FAMILIES.iter().copied().chain(surfaces()) {
-        let mut candidates: Vec<(Option<Method>, &'static str, bool)> = Vec::new();
+    for family in families {
+        // (method the row names, path, upgrade-only, a claim row rather than a prefix)
+        let mut candidates: Vec<(Option<Method>, &'static str, bool, bool)> = Vec::new();
         for prefix in family.prefixes() {
             let mut request = Request::builder().uri(*prefix).body(()).expect("a request");
             request
@@ -775,7 +877,7 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
                 })));
             let (parts, ()) = request.into_parts();
             if family.claims(&parts) {
-                candidates.push((None, prefix, false));
+                candidates.push((None, prefix, false, false));
             }
         }
         for claim in family.route_claims() {
@@ -783,16 +885,18 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
                 continue;
             }
             let paths = match claim.path {
-                PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => {
-                    vec![path]
-                }
-                PathMatch::Any => ANY_PATH_PROBES.to_vec(),
+                PathMatch::Exact(path)
+                | PathMatch::Segment(path)
+                | PathMatch::RawPrefix(path)
+                | PathMatch::Template(path) => vec![path],
+                PathMatch::Any | PathMatch::AnyExcept(_) => ANY_PATH_PROBES.to_vec(),
             };
             for path in paths {
-                candidates.push((claim.method.clone(), path, claim.kind == Kind::UpgradeOnly));
+                let upgrade = claim.kind == Kind::UpgradeOnly;
+                candidates.push((claim.method.clone(), path, upgrade, true));
             }
         }
-        for (claimed, path, upgrade) in candidates {
+        for (claimed, path, upgrade, row) in candidates {
             if path.starts_with("/api/internal/") {
                 continue;
             }
@@ -802,7 +906,8 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
                 } else {
                     route_allowed(method, path)
                 };
-                if claimed.as_ref().is_none_or(|claimed| claimed == method) && allowed {
+                let wins = !row || table.claim_owner(method, path, upgrade) == Some(family.name());
+                if claimed.as_ref().is_none_or(|claimed| claimed == method) && allowed && wins {
                     reach.push((family.name(), method.clone(), path));
                 }
             }
@@ -812,11 +917,28 @@ fn confined_reach() -> Vec<(&'static str, Method, &'static str)> {
 }
 
 /// Every route Python serves to a confined caller today declares a scope in the family
-/// that answers it natively, so the native gate narrows nothing Python serves. Every
-/// other registered route a confined caller reaches reads as refused.
+/// that answers it natively, so the native gate narrows nothing Python serves. Every other
+/// registered route a confined caller reaches reads as refused. The UI's catch-all row never
+/// matches a daemon-owned first segment, so no daemon-owned path is reached through the UI
+/// family at all: each daemon-owned probe is claimed as it is with the UI family removed,
+/// and a plain request there that no row claims is relayed under the class B confinement.
 #[test]
 fn every_route_python_serves_a_confined_caller_declares_a_scope() {
-    let reach = confined_reach();
+    let by_name: BTreeMap<_, _> = GatewayMount::Native
+        .families(FAMILIES)
+        .into_iter()
+        .chain(surfaces())
+        .map(|family| (family.name(), family))
+        .collect();
+    // Every walked family is served natively, so its rows compete in the claim phases.
+    let mounted = GatewayMount::Native.families(FAMILIES);
+    let routes = mounted
+        .iter()
+        .map(|family| (family.name().to_owned(), RouteBackend::Native))
+        .collect();
+    let state = door_state(SocketAddr::from(([127, 0, 0, 1], 9)), None);
+    let table = RouteTable::new(&mounted, &routes, &state);
+    let reach = confined_reach(by_name.values().copied(), &table);
     let walked: Vec<(&str, String, &str)> = reach
         .iter()
         .map(|(family, method, path)| (*family, method.to_string(), *path))
@@ -831,12 +953,6 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
         .collect();
     assert_eq!(missing, Vec::<&(&str, &str, &str)>::new());
 
-    let by_name: BTreeMap<&str, &'static dyn RouteFamily<FrontDoorState>> = FAMILIES
-        .iter()
-        .copied()
-        .chain(surfaces())
-        .map(|family| (family.name(), family))
-        .collect();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for (name, method, path) in reach {
@@ -855,4 +971,53 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
         expected.push((row, if served { "declared" } else { "refused" }));
     }
     assert_eq!(actual, expected);
+
+    // Each daemon-owned probe is claimed exactly as it is with the UI family removed, and
+    // never by the UI.
+    let owned_probes: Vec<&str> = ANY_PATH_PROBES
+        .into_iter()
+        .filter(|path| DAEMON_OWNED.contains(&first_segment(path)))
+        .collect();
+    assert_eq!(owned_probes, ["/ws", "/ws/x", "/api/health"]);
+    let without_ui: Vec<_> = mounted
+        .iter()
+        .copied()
+        .filter(|family| family.name() != "ui")
+        .collect();
+    assert_eq!(
+        without_ui.len() + 1,
+        mounted.len(),
+        "the UI family is mounted"
+    );
+    let with_ui_owners = probe_owners(&table, &owned_probes);
+    assert!(
+        with_ui_owners
+            .iter()
+            .all(|(.., owner)| *owner != Some("ui")),
+        "{with_ui_owners:?}"
+    );
+    let without_ui_table = RouteTable::new(&without_ui, &routes, &state);
+    assert_eq!(
+        with_ui_owners,
+        probe_owners(&without_ui_table, &owned_probes)
+    );
+
+    // No row claims a plain request on these daemon-owned paths, so it is relayed; the
+    // class B route allowlist admits the confined caller there, and its confinement applies.
+    let unclaimed: Vec<_> = UNCLAIMED_DAEMON_OWNED
+        .iter()
+        .map(|(method, path)| {
+            (
+                method.as_str(),
+                *path,
+                table.claim_owner(method, path, false),
+                route_allowed(method, path),
+            )
+        })
+        .collect();
+    let expected: Vec<_> = UNCLAIMED_DAEMON_OWNED
+        .iter()
+        .map(|(method, path)| (method.as_str(), *path, None, true))
+        .collect();
+    assert_eq!(unclaimed, expected);
 }

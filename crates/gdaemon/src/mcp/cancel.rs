@@ -25,7 +25,9 @@
 //!
 //! [`CallEntry`] is the call entry a scoped route binds: it resolves the caller context,
 //! runs the policy pass of a Native call, admits the call, and only then invokes the Native
-//! handler or sends the call upstream.
+//! handler or sends the call upstream. An admitted Native call, and a REST call sent through
+//! the Proxy backend, runs in its own task, so a request that goes away stops neither its
+//! dispatch nor the steps after it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -36,13 +38,20 @@ use gobby_core::admission::{Admission, Caller};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
+use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, EffectAuthority};
+use super::compat_client::CompatError;
+use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
-use super::intercept::{self, Invoked, NativeTools};
-use super::routing::Dispatch;
+use super::in_process::{self, BoundDispatch};
+use super::intercept::{self, Invoked, NativeTools, Target};
+use super::preflight::Served;
+use super::proxy_backend::{self, ProxyCall, RestAnswer, Surface};
+use super::routing::{Backend, Dispatch};
 
 /// The request header naming a call's client-chosen id.
 pub const CALL_ID_HEADER: &str = "x-gobby-call-id";
@@ -430,6 +439,7 @@ impl CallEntry {
             .resolve(call.inbound, call.session_ref, call.project)
             .await?;
         let canonical = call.call;
+        let caller = canonical.clone();
         let policy = match self
             .tools
             .table()
@@ -440,228 +450,382 @@ impl CallEntry {
         };
         let canonical = match &policy {
             Some(policy) => {
+                let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
                 match intercept::policy_pass(self.tools.table(), &**policy, &context, canonical)
                     .await
                 {
                     Ok(canonical) => canonical,
-                    Err(payload) => return Some(payload),
+                    Err(payload) => {
+                        // An invalid-call answer's lease derives from the policy's reply, so
+                        // it is written only while that decision's generation stands.
+                        if let Some(leases) = self.tools.leases()
+                            && intercept::latches_schema_lease(&payload)
+                        {
+                            if intercept::admits_effect(&**policy, &context) {
+                                leases.record(&context.session_id, &server, &tool).await;
+                            } else {
+                                leases.skip(&server, &tool);
+                            }
+                        }
+                        return Some(payload);
+                    }
                 }
             }
             None => canonical,
         };
-        let _running = match self.cancel.admit(call.scope, call.call_id) {
+        let running = match self.cancel.admit(call.scope, call.call_id) {
             Ok(running) => running,
             Err(refused) => return Some(refused.payload(&canonical.server, &canonical.tool)),
         };
+        // A decision made under a generation since replaced authorizes no effect.
+        if policy
+            .as_ref()
+            .is_some_and(|policy| !intercept::admits_effect(&**policy, &context))
+        {
+            return Some(super::call_tool::failure("policy evaluation unavailable"));
+        }
         if policy.is_none() {
             return Some(self.upstream.send(call.inbound, &context, &canonical).await);
         }
-        let tool_context = ToolContext {
-            session_id: Some(context.session_id.clone()),
-            project_id: context.project_id.clone(),
-            ..ToolContext::default()
+        let bound = context
+            .authorized_scope
+            .get()
+            .and_then(|scope| in_process::bind_verified_dispatch(call.inbound, scope).ok());
+        let leg = NativeLeg {
+            served: Served::RestCall,
+            caller,
+            call: canonical,
+            enforce: true,
+            offload: true,
+            cli_internal: false,
+            intent: None,
+            bound,
         };
-        let result = match intercept::invoke(
-            self.tools.registry(),
-            &canonical.server,
-            &canonical.tool,
-            tool_context,
-            Value::Object(canonical.arguments.clone()),
-            self.metrics_pool.as_deref(),
-        )
-        .await
-        {
-            Invoked::Dispatched(result) => {
-                self.tools
-                    .post_dispatch()
-                    .after(&context, &canonical, &result)
-                    .await;
-                result
-            }
-            Invoked::Refused(refusal) => refusal,
-        };
-        if let Some(leases) = self.tools.leases()
-            && intercept::latches_schema_lease(&result)
-        {
-            leases
-                .record(&context.session_id, &canonical.server, &canonical.tool)
-                .await;
-        }
-        Some(result)
+        Some(self.native(context, leg, running).await)
     }
+
+    /// The result of `call`, made in process by daemon-owned execution.
+    ///
+    /// The call carries its authority, so its authorized scope is built here from that
+    /// authority and the step's session and project; no policy pass runs, nothing is
+    /// registered for cancel, the result is never offloaded and no schema lease is written.
+    /// Only a Native tool is served in process.
+    pub async fn call_in_process(&self, call: InProcessCall<'_>) -> Value {
+        let canonical = call.call;
+        if !matches!(
+            self.tools
+                .table()
+                .dispatch(&canonical.server, &canonical.tool),
+            Dispatch::Native(_)
+        ) {
+            return super::call_tool::failure(format!(
+                "{}:{} is not served in process",
+                canonical.server, canonical.tool
+            ));
+        }
+        let (session, project) = (
+            call.session_id.map(str::to_owned),
+            call.project_id.map(str::to_owned),
+        );
+        let authority = EffectAuthority::daemon_owned(call.authority);
+        let context = CallContext::new(session.clone().unwrap_or_default(), project.clone())
+            .with_authority(authority.clone());
+        // The authorized scope of an in-process call: the step's pair, and the step's
+        // project as the dispatch project of the Native handler.
+        let scope = AuthorizedScope::new(authority, session, project.clone(), project);
+        if context.authorized_scope.set(scope).is_err() {
+            return super::call_tool::failure("the in-process call has no single scope");
+        }
+        let running = match self.cancel.admit(None, None) {
+            Ok(running) => running,
+            Err(refused) => return refused.payload(&canonical.server, &canonical.tool),
+        };
+        let leg = NativeLeg {
+            served: Served::InProcess,
+            caller: canonical.clone(),
+            call: canonical,
+            enforce: false,
+            offload: false,
+            cli_internal: false,
+            intent: None,
+            bound: None,
+        };
+        self.native(context, leg, running).await
+    }
+
+    /// The result of a REST route's `call`, in the context the route built.
+    ///
+    /// The policy pass runs first when the route says it runs: the table's policy for a
+    /// Native tool, the Proxy backend's resolving policy for any other. Then the call is
+    /// admitted, a decision under a replaced generation authorizes nothing, and the call is
+    /// dispatched natively or through the Proxy backend. A Proxy call with no pass is sent
+    /// undecided, and its scope is the pair the endpoint dispatched in. Under the pass, an
+    /// `INVALID_ARGUMENTS` result carrying a schema records the tool's schema lease. From the
+    /// dispatch to the lease the call runs in its own task, which holds its registration.
+    pub async fn call_rest(&self, call: RestEntryCall<'_>) -> RestAnswer {
+        let RestEntryCall {
+            inbound,
+            scope,
+            call_id,
+            context,
+            served,
+            pass_runs,
+            offload,
+            cli_internal,
+            intent,
+            timeout,
+            body,
+            call: canonical,
+        } = call;
+        let caller = canonical.clone();
+        let table = self.tools.table();
+        let proxy = self.tools.proxy();
+        let (policy, native) = match table.backend(&canonical.server, &canonical.tool) {
+            Backend::Native => match table.dispatch(&canonical.server, &canonical.tool) {
+                Dispatch::Native(policy) => (Some(policy), true),
+                Dispatch::Proxy => (None, true),
+            },
+            Backend::Compare | Backend::Proxy => {
+                (proxy.map(|proxy| Arc::clone(proxy.policy())), false)
+            }
+        };
+        let Some(policy) = policy else {
+            return RestAnswer::plain(proxy_backend::error_answer(
+                &canonical,
+                &CompatError::Unavailable,
+            ));
+        };
+        let (canonical, target) = if pass_runs {
+            let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
+            match intercept::policy_route(table, &*policy, &context, canonical, proxy.is_some())
+                .await
+            {
+                Ok(routed) => routed,
+                Err(payload) => {
+                    // An invalid-call answer's lease derives from the policy's reply, so it
+                    // is written only while that decision's generation stands.
+                    if let Some(leases) = self.tools.leases()
+                        && intercept::latches_schema_lease(&payload)
+                    {
+                        if intercept::admits_effect(&*policy, &context) {
+                            leases.record(&context.session_id, &server, &tool).await;
+                        } else {
+                            leases.skip(&server, &tool);
+                        }
+                    }
+                    return RestAnswer::plain(payload);
+                }
+            }
+        } else if native {
+            (canonical, Target::Native)
+        } else {
+            (canonical, Target::Proxy)
+        };
+        let running = match self.cancel.admit(scope, call_id) {
+            Ok(running) => running,
+            Err(refused) => {
+                return RestAnswer::plain(refused.payload(&canonical.server, &canonical.tool));
+            }
+        };
+        // A decision made under a generation since replaced authorizes no effect.
+        if !intercept::admits_effect(&*policy, &context) {
+            return RestAnswer::plain(super::call_tool::failure("policy evaluation unavailable"));
+        }
+        match (target, proxy) {
+            (Target::Proxy, Some(proxy)) => {
+                let (tools, proxy) = (Arc::clone(&self.tools), Arc::clone(proxy));
+                let (inbound, body) = (inbound.clone(), body.clone());
+                let intent = intent.map(str::to_owned);
+                let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
+                let work = async move {
+                    let _running = running;
+                    let leg = proxy_backend::RestLeg {
+                        proxy: ProxyCall {
+                            inbound: &inbound,
+                            context: &context,
+                            call: &canonical,
+                            session_ref: "",
+                            project_ref: None,
+                            timeout,
+                            surface: Surface::Rest {
+                                body: &body,
+                                cli_internal,
+                            },
+                        },
+                        caller: &caller,
+                        served,
+                        enforce: pass_runs,
+                        offload,
+                        intent: intent.as_deref(),
+                    };
+                    let compared = tools.table().backend(&canonical.server, &canonical.tool)
+                        == Backend::Compare;
+                    let answer = match tools.compare.as_ref().filter(|_| compared) {
+                        Some(compare) => compare.rest(&tools, &proxy, leg).await,
+                        None => {
+                            proxy_backend::dispatch_rest(&proxy, &**tools.post_dispatch(), leg)
+                                .await
+                        }
+                    };
+                    if pass_runs
+                        && let Some(leases) = tools.leases()
+                        && intercept::latches_schema_lease(&answer.result)
+                    {
+                        leases
+                            .record(&context.session_id, &canonical.server, &canonical.tool)
+                            .await;
+                    }
+                    answer
+                };
+                intercept::detached(&server, &tool, work)
+                    .await
+                    .unwrap_or_else(RestAnswer::plain)
+            }
+            (Target::Proxy, None) => RestAnswer::plain(proxy_backend::error_answer(
+                &canonical,
+                &CompatError::Unavailable,
+            )),
+            (Target::Native, _) => {
+                let bound = context
+                    .authorized_scope
+                    .get()
+                    .and_then(|scope| in_process::bind_verified_dispatch(inbound, scope).ok());
+                let leg = NativeLeg {
+                    served,
+                    caller,
+                    call: canonical,
+                    enforce: pass_runs,
+                    offload,
+                    cli_internal,
+                    intent: intent.map(str::to_owned),
+                    bound,
+                };
+                RestAnswer::plain(self.native(context, leg, running).await)
+            }
+        }
+    }
+
+    /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
+    /// handler is given the authorized scope's session and dispatch project when the call
+    /// carries a scope, else the context's pair, and that pair is what completion checks.
+    /// Its principal is the one the `/mcp` intercept gives for the same authority. The
+    /// post-dispatch hook runs only for a call past Python's own argument check.
+    ///
+    /// The call runs in its own task, which holds `running` until the call has completed and
+    /// its schema lease is recorded.
+    async fn native(&self, context: CallContext, leg: NativeLeg, running: Running) -> Value {
+        let (tools, metrics_pool) = (Arc::clone(&self.tools), self.metrics_pool.clone());
+        let (server, tool) = (leg.call.server.clone(), leg.call.tool.clone());
+        let work = async move {
+            let _running = running;
+            let (session_id, project_id) = intercept::handler_pair(&context);
+            let tool_context = ToolContext {
+                session_id: session_id.clone(),
+                project_id: project_id.clone(),
+                principal: intercept::handler_principal(&context),
+                caller: intercept::handler_caller(&context),
+                intent: leg.intent.clone(),
+                dispatch_authority: leg.bound.as_ref().map(|bound| bound.authority().clone()),
+                ..ToolContext::default()
+            };
+            let invoked = intercept::invoke(
+                tools.registry(),
+                &leg.call.server,
+                &leg.call.tool,
+                tool_context,
+                Value::Object(leg.call.arguments.clone()),
+                metrics_pool.as_deref(),
+            );
+            let result = match invoked.await {
+                Invoked::Dispatched(result) => {
+                    let finish = Finish {
+                        served: leg.served,
+                        context: &context,
+                        caller: &leg.caller,
+                        fin: &leg.call,
+                        dispatched_pair: DispatchedPair {
+                            session_id: session_id.as_deref(),
+                            project_id: project_id.as_deref(),
+                        },
+                        enforce: leg.enforce,
+                        offload: leg.offload,
+                        cli_internal: leg.cli_internal,
+                        intent: leg.intent.as_deref(),
+                        form: ResultForm::Plain,
+                    };
+                    completion::finish(&**tools.post_dispatch(), finish, result).await
+                }
+                Invoked::Refused(refusal) => refusal,
+            };
+            if leg.enforce
+                && let Some(leases) = tools.leases()
+                && intercept::latches_schema_lease(&result)
+            {
+                leases
+                    .record(&context.session_id, &leg.call.server, &leg.call.tool)
+                    .await;
+            }
+            result
+        };
+        intercept::detached(&server, &tool, work)
+            .await
+            .unwrap_or_else(|failure| failure)
+    }
+}
+
+/// One call daemon-owned execution makes in process.
+pub struct InProcessCall<'a> {
+    /// The daemon-owned authority the call runs under.
+    pub authority: DaemonOwnedAuthority,
+    /// The step's session.
+    pub session_id: Option<&'a str>,
+    /// The step's project.
+    pub project_id: Option<&'a str>,
+    /// The call.
+    pub call: CanonicalCall,
+}
+
+/// One call a REST route presents to a [`CallEntry`].
+pub struct RestEntryCall<'a> {
+    /// The inbound request the call arrived on.
+    pub inbound: &'a Parts,
+    /// The caller's cancel namespace.
+    pub scope: Option<&'a Scope>,
+    /// The call's client-chosen id.
+    pub call_id: Option<&'a str>,
+    /// The call's context: its authority, and the scope when no pass runs on a Native call.
+    pub context: CallContext,
+    /// The route the call arrived on.
+    pub served: Served,
+    /// Whether the policy pass runs.
+    pub pass_runs: bool,
+    /// Whether a large result is offloaded.
+    pub offload: bool,
+    /// Whether the call is a CLI's internal call.
+    pub cli_internal: bool,
+    /// The intent the call names.
+    pub intent: Option<&'a str>,
+    /// The tool timeout a Proxy call is sent with, in seconds.
+    pub timeout: Option<f64>,
+    /// The route's request body.
+    pub body: &'a Value,
+    /// The call.
+    pub call: CanonicalCall,
+}
+
+/// How a call entry dispatches one Native call.
+struct NativeLeg {
+    served: Served,
+    caller: CanonicalCall,
+    call: CanonicalCall,
+    enforce: bool,
+    offload: bool,
+    cli_internal: bool,
+    intent: Option<String>,
+    /// The call's dispatch receipt, held until the handler's task completes.
+    bound: Option<BoundDispatch>,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn is_tombstoned_reads_only_a_live_tombstone_in_its_own_namespace() {
-        let registry = Arc::new(Registry::new());
-        let (a, b) = (Scope::new("session-a"), Scope::new("session-b"));
-        registry.cancel(&a, "stone");
-        let running = registry.admit(Some(&a), Some("running"));
-        registry.admit(Some(&a), Some("done")).map(drop).ok();
-        let shape =
-            |registry: &Registry| (registry.held(&a), registry.held(&b), registry.buckets());
-        let before = shape(&registry);
-        let reads = [
-            registry.is_tombstoned(Some(&a), "stone"),
-            registry.is_tombstoned(None, "stone"),
-            registry.is_tombstoned(Some(&b), "stone"),
-            registry.is_tombstoned(Some(&a), "running"),
-            registry.is_tombstoned(Some(&a), "done"),
-            registry.is_tombstoned(Some(&a), "unknown"),
-            registry.is_tombstoned(Some(&b), "unknown"),
-        ];
-        let after = shape(&registry);
-        let still_refused = registry.admit(Some(&a), Some("stone")).map(drop);
-        tokio::time::advance(RETENTION - Duration::from_secs(1)).await;
-        let before_expiry = registry.is_tombstoned(Some(&a), "stone");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let at_expiry = registry.is_tombstoned(Some(&a), "stone");
-        let unpruned = registry.buckets();
-        drop(running);
-        assert_eq!(
-            (
-                reads,
-                before,
-                after,
-                still_refused,
-                before_expiry,
-                at_expiry,
-                unpruned
-            ),
-            (
-                [true, false, false, false, false, false, false],
-                (2, 0, 1),
-                (2, 0, 1),
-                Err(Refused::Cancelled),
-                true,
-                false,
-                1,
-            )
-        );
-    }
-
-    /// A call id of `len` bytes that differs from every other `index` only in its last
-    /// eight bytes.
-    fn sized_id(index: usize, len: usize) -> String {
-        let suffix = format!("{index:08}");
-        let mut id = "p".repeat(len.saturating_sub(suffix.len()));
-        id.push_str(&suffix);
-        id
-    }
-
-    /// Fills `scope` with `marks` tombstones of ids `len` bytes long, retires one call to a
-    /// Completed marker and leaves one Running, then answers how many marks the namespace
-    /// holds and the bytes it retains for its call ids.
-    fn filled(registry: &Arc<Registry>, scope: &Scope, marks: usize, len: usize) -> (usize, usize) {
-        for index in 0..marks {
-            registry.cancel(scope, &sized_id(index, len));
-        }
-        registry
-            .admit(Some(scope), Some(&sized_id(marks, len)))
-            .map(drop)
-            .ok();
-        let running = registry.admit(Some(scope), Some(&sized_id(marks + 1, len)));
-        let shape = (registry.held(scope), registry.retained_id_bytes(scope));
-        drop(running);
-        shape
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_namespaces_retained_call_ids_hold_a_fixed_size_whatever_the_ids_length() {
-        const MIB: usize = 1 << 20;
-        let registry = Arc::new(Registry::new());
-        let few =
-            [16, 1024, MIB].map(|len| filled(&registry, &Scope::new(format!("few-{len}")), 4, len));
-        let full = [16, 4096].map(|len| {
-            filled(
-                &registry,
-                &Scope::new(format!("full-{len}")),
-                PER_SCOPE + 16,
-                len,
-            )
-        });
-        let (few_short, full_short) = (few[0], full[0]);
-        assert_eq!(
-            (few, full),
-            ([few_short; 3], [full_short; 2]),
-            "a namespace's retained call-id bytes depend only on how many ids it holds"
-        );
-        assert_eq!(
-            (few_short.0, full_short.0),
-            (5, PER_SCOPE),
-            "every live tombstone and Completed marker is held up to the bound"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn long_call_ids_keep_their_namespace_and_duplicate_answers_at_a_fixed_size() {
-        let answers = |len: usize| {
-            let registry = Arc::new(Registry::new());
-            let (a, b) = (Scope::new("session-a"), Scope::new("session-b"));
-            let (stone, twin, done) = (sized_id(0, len), sized_id(1, len), sized_id(2, len));
-            let cancelled_unknown = registry.cancel(&a, &stone);
-            let twin_running = registry.admit(Some(&a), Some(&twin));
-            let twin_admitted = twin_running.is_ok();
-            let stone_admit = registry.admit(Some(&a), Some(&stone)).map(drop);
-            let running_again = registry.admit(Some(&a), Some(&twin)).map(drop);
-            let cancel_running = registry.cancel(&a, &twin);
-            registry.admit(Some(&a), Some(&done)).map(drop).ok();
-            let completed_again = registry.admit(Some(&a), Some(&done)).map(drop);
-            let cancel_completed = registry.cancel(&a, &done);
-            let other_namespace = registry.admit(Some(&b), Some(&stone)).map(drop);
-            let other_cancel = registry.cancel(&b, &twin);
-            let tombstones = (
-                registry.is_tombstoned(Some(&a), &stone),
-                registry.is_tombstoned(Some(&a), &twin),
-                registry.is_tombstoned(Some(&b), &twin),
-            );
-            let retained = (
-                registry.retained_id_bytes(&a),
-                registry.retained_id_bytes(&b),
-            );
-            drop(twin_running);
-            (
-                (
-                    cancelled_unknown,
-                    twin_admitted,
-                    stone_admit,
-                    running_again,
-                    cancel_running,
-                    completed_again,
-                    cancel_completed,
-                    other_namespace,
-                    other_cancel,
-                ),
-                tombstones,
-                (registry.held(&a), registry.held(&b)),
-                retained,
-            )
-        };
-        let short = answers(16);
-        assert_eq!(
-            (answers(1 << 20), short.0, short.1, short.2),
-            (
-                short,
-                (
-                    true,
-                    true,
-                    Err(Refused::Cancelled),
-                    Err(Refused::DuplicateCallId),
-                    false,
-                    Err(Refused::DuplicateCallId),
-                    false,
-                    Ok(()),
-                    true,
-                ),
-                (true, false, true),
-                (3, 2),
-            ),
-            "ids sharing all but their last bytes keep their answers, and only their count \
-             sets the bytes retained"
-        );
-    }
-}
+#[path = "cancel/tests.rs"]
+mod tests;

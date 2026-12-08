@@ -74,7 +74,7 @@ static ROWS: &[Row] = &[
     Row("session-process", 0, 5 * MINUTE, None, &[S::CoreServices], Some(&[S::NodeMachineLocalLifecycle]), false, &[Seg::Python(&["transcript-processing"])]),
     Row("session-kg", 0, 30 * MINUTE, None, &[S::CoreServices], None, true, &[Seg::Python(&["graph-queue"])]),
     Row("agent-monitor", 5_000, 30_000, None, &[S::AgentLifecycleMonitor], None, false, &[
-        Seg::Python(&["credential-rotation"]),
+        Seg::Native("credential-rotation", true, "reconcile-callback"),
         Seg::Native("reconciliation-pending-reclassify", true, "reconcile-callback"),
         Seg::Python(&[
             "closed-team-teardown", "parked-non-task-resume", "reconcile-pending-terminations",
@@ -91,7 +91,7 @@ static ROWS: &[Row] = &[
     Row("model-metadata-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["fetch-models", "replace-model-metadata", "coverage-audit"])]),
     Row("provider-capability-refresh", 0, DAY, None, &[], None, true, &[Seg::Python(&["provider-capability-refresh"])]),
     Row("mcp-oauth-keepalive", 0, MINUTE, None, &[], None, false, &[Seg::Python(&["oauth-keepalive"])]),
-    Row("code-index-maintenance", 0, HOUR, None, &[], None, true, &[Seg::Python(&["code-index-maintenance"])]),
+    Row("code-index-maintenance", HOUR, HOUR, None, &[], None, true, &[Seg::Python(&["code-index-maintenance"])]),
 ];
 
 impl Row {

@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -23,17 +24,21 @@ use axum::http::response::Parts as ResponseParts;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
 use bytes::Bytes;
 use futures_util::FutureExt;
-use gobby_core::admission::{Admission, Refusal};
+use gobby_core::admission::{Admission, Refusal, SignedOperation};
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::route_family::{Credential, Gate, PathMatch, ProxiedCheck, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
+use gobby_terminals::ws::TerminalWs;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower_service::Service;
 
+use crate::websocket::registry::WsRegistry;
+
 use super::FrontDoorState;
 use super::browser_testing::{self, Step};
-use super::compare::{Outcome, Record};
+use super::compare::{self, NativeFailure, Outcome, Record};
 use super::internal_call::VerifiedCredential;
 use super::proxy::{self, ForwardError};
 use super::registry::surfaces;
@@ -43,6 +48,8 @@ pub use gobby_core::route_family::RouteFamily;
 
 pub use super::registry::FAMILIES;
 
+mod terminal_inventory;
+
 /// The lifecycle is native; terminal upgrades retain the existing proxy transport.
 pub(super) struct TerminalFamily;
 
@@ -51,10 +58,21 @@ impl RouteFamily<FrontDoorState> for TerminalFamily {
         "terminal_ws"
     }
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &["/api/terminals"]
     }
     fn router(&self) -> Router<FrontDoorState> {
-        Router::new()
+        terminal_inventory::router()
+    }
+    fn claims(&self, parts: &Parts) -> bool {
+        let path = parts.uri.path();
+        parts.method == Method::GET
+            && (path == "/api/terminals"
+                || path
+                    .strip_prefix("/api/terminals/")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+    }
+    fn websocket(&self, state: &FrontDoorState) -> WsFamilyPorts {
+        TerminalWs::ports(Arc::clone(&state.context))
     }
 }
 
@@ -107,23 +125,30 @@ impl Entry {
     }
 }
 
-/// Exact rows beat segment rows, which beat raw prefixes, which beat rows that match
-/// every path.
+/// Exact rows beat template rows, which beat segment rows, which beat raw prefixes, which
+/// beat rows that match every path.
 fn specificity(path: PathMatch) -> u8 {
     match path {
-        PathMatch::Exact(_) => 3,
+        PathMatch::Exact(_) => 4,
+        PathMatch::Template(_) => 3,
         PathMatch::Segment(_) => 2,
         PathMatch::RawPrefix(_) => 1,
-        PathMatch::Any => 0,
+        PathMatch::Any | PathMatch::AnyExcept(_) => 0,
     }
 }
 
 /// The routing table for one listener.
 pub struct RouteTable {
     entries: Vec<Entry>,
+    websocket: Arc<WsRegistry>,
 }
 
 impl RouteTable {
+    /// WebSocket ports for the selected family entries.
+    pub fn websocket(&self) -> &Arc<WsRegistry> {
+        &self.websocket
+    }
+
     pub fn new(
         families: &[&'static dyn RouteFamily<FrontDoorState>],
         routes: &BTreeMap<String, RouteBackend>,
@@ -140,9 +165,14 @@ impl RouteTable {
         let native_surfaces = surfaces()
             .into_iter()
             .map(|family| Entry::new(family, RouteBackend::Native, state));
-        Self {
-            entries: selected.chain(native_surfaces).collect(),
-        }
+        let entries: Vec<_> = selected.chain(native_surfaces).collect();
+        let websocket = Arc::new(WsRegistry::new(
+            entries
+                .iter()
+                .filter(|entry| entry.backend == RouteBackend::Native)
+                .map(|entry| (entry.family.name(), entry.family.websocket(state))),
+        ));
+        Self { entries, websocket }
     }
 
     /// Serve one non-upgrade request.
@@ -161,15 +191,12 @@ impl RouteTable {
         // Under the Python owner the step declines every candidate, which is forwarded.
         let request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
-            Step::Decline(request) => return unclaimed(state, request).await,
+            Step::Decline(request) => return unclaimed(state, request, false).await,
             Step::Answer(response) => return response,
         };
-        let Some(entry) = entry else {
-            return unclaimed(state, request).await;
+        let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
+            return unclaimed(state, request, entry.is_some()).await;
         };
-        if entry.backend == RouteBackend::Proxy {
-            return proxy::forward(state, request).await;
-        }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
         // unchanged, since the proxy forwards no extension. The family and its router see
@@ -193,22 +220,25 @@ impl RouteTable {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
             (RouteBackend::Native, true, None) => call(&entry.router, request).await,
             (RouteBackend::Compare, true, refusal) => compare(entry, state, request, refusal).await,
-            _ => unclaimed(state, request).await,
+            _ => unclaimed(state, request, false).await,
         }
     }
 
     /// The family whose claim row answers this request, if any. Only Native entries are
-    /// consulted. The most specific matching row wins; at equal specificity the family
-    /// with the lower `start_rank` wins, and an equal rank keeps the earlier entry.
+    /// consulted, and fallback families yield to a route-table entry. The most specific
+    /// matching row wins, then the lower `start_rank`, then the earlier entry.
     pub fn claim_owner(&self, method: &Method, path: &str, upgrade: bool) -> Option<&'static str> {
-        self.best_claim(|_, claim| claim.matches(method, path, upgrade))
-            .map(|(family, _)| family.name())
+        self.best_claim(self.lookup(path).is_some(), |_, claim| {
+            claim.matches(method, path, upgrade)
+        })
+        .map(|(family, _)| family.name())
     }
 
     /// The family and row that answer this request in one claim phase, if any. A row
     /// qualifies when its gate and credential are the phase's, it matches the request,
-    /// and its family's `claim_enabled` holds for `state`. Only Native entries are
-    /// consulted, and the most specific qualifying row wins, with ties in start order.
+    /// and its family's `claim_enabled` holds for `state`. Among Native families, a
+    /// fallback family yields to any route-table entry for the path. The most specific
+    /// qualifying row wins, with ties in start order.
     pub fn claimant(
         &self,
         state: &FrontDoorState,
@@ -218,7 +248,26 @@ impl RouteTable {
         gate: Gate,
         credential: Credential,
     ) -> Option<ClaimRow> {
-        self.best_claim(|family, claim| {
+        self.claimant_for_phase(
+            state,
+            method,
+            path,
+            upgrade,
+            (gate, credential),
+            self.lookup(path).is_some(),
+        )
+    }
+
+    fn claimant_for_phase(
+        &self,
+        state: &FrontDoorState,
+        method: &Method,
+        path: &str,
+        upgrade: bool,
+        (gate, credential): (Gate, Credential),
+        has_entry: bool,
+    ) -> Option<ClaimRow> {
+        self.best_claim(has_entry, |family, claim| {
             claim.gate == gate
                 && claim.credential == credential
                 && claim.matches(method, path, upgrade)
@@ -227,12 +276,12 @@ impl RouteTable {
     }
 
     /// Whether the front door answers a CORS preflight for `method` on `path` itself: a
-    /// claim would serve that method in one of the four claim phases, or the path's
-    /// Native or Compare route-table family declares the preflight its own.
+    /// winning claim family owns the preflight in a claim phase, or the path's Native or
+    /// Compare route-table family owns it. A fallback family yields to any route-table
+    /// entry for the path.
     ///
-    /// `None` is a requested method that is no HTTP method. Only a row that answers every
-    /// method could serve it, so such a row owns the preflight; no route-table family can
-    /// be asked about it, so Python answers the rest.
+    /// With an unparseable requested method (`None`), only a row that matches every method
+    /// can win. If its family declines or no row wins, Python answers the preflight.
     pub fn preflight_owned(
         &self,
         state: &FrontDoorState,
@@ -240,27 +289,30 @@ impl RouteTable {
         path: &str,
         upgrade: bool,
     ) -> bool {
+        let entry = self.lookup(path);
+        let has_entry = entry.is_some();
         let Some(method) = method else {
             // The row names no method, so the method `matches` is given is never compared.
             return self
-                .best_claim(|family, claim| {
+                .best_claim(has_entry, |family, claim| {
                     claim.method.is_none()
                         && claim.matches(&Method::OPTIONS, path, upgrade)
                         && family.claim_enabled(state)
                 })
-                .is_some();
+                .is_some_and(|(family, _)| family.claim_preflight(state, None, path));
         };
-        claims::PHASES.into_iter().any(|(gate, credential)| {
-            self.claimant(state, method, path, upgrade, gate, credential)
-                .is_some()
-        }) || self.lookup(path).is_some_and(|entry| {
+        claims::PHASES.into_iter().any(|phase| {
+            self.claimant_for_phase(state, method, path, upgrade, phase, has_entry)
+                .is_some_and(|(family, _)| family.claim_preflight(state, Some(method), path))
+        }) || entry.is_some_and(|entry| {
             entry.backend != RouteBackend::Proxy && entry.family.preflight_owned(method, path)
         })
     }
 
     /// Whether a native serving point would take this request: a claim row of any phase
-    /// that names a path, or a Native route-table entry. A path that does not decode
-    /// unambiguously is refused there rather than served on a guess.
+    /// that names a path and does not yield to a route-table entry, or a Native entry.
+    /// A path that does not decode unambiguously is refused there rather than served
+    /// on a guess.
     pub fn native_path(
         &self,
         state: &FrontDoorState,
@@ -268,15 +320,14 @@ impl RouteTable {
         path: &str,
         upgrade: bool,
     ) -> bool {
-        self.best_claim(|family, claim| {
-            !matches!(claim.path, PathMatch::Any)
+        let entry = self.lookup(path);
+        self.best_claim(entry.is_some(), |family, claim| {
+            claim.path.names_path()
                 && claim.matches(method, path, upgrade)
                 && family.claim_enabled(state)
         })
         .is_some()
-            || self
-                .lookup(path)
-                .is_some_and(|entry| entry.backend == RouteBackend::Native)
+            || entry.is_some_and(|entry| entry.backend == RouteBackend::Native)
     }
 
     /// The most specific row that `accepts`, among Native entries. At equal specificity
@@ -284,6 +335,7 @@ impl RouteTable {
     /// to start order.
     fn best_claim(
         &self,
+        has_entry: bool,
         accepts: impl Fn(&'static dyn RouteFamily<FrontDoorState>, &RouteClaim) -> bool,
     ) -> Option<ClaimRow> {
         let mut best: Option<((u8, Reverse<u8>), ClaimRow)> = None;
@@ -293,6 +345,9 @@ impl RouteTable {
             .filter(|entry| entry.backend == RouteBackend::Native)
         {
             let family = entry.family;
+            if has_entry && family.claims_yield_to_route_table() {
+                continue;
+            }
             for claim in family.route_claims() {
                 if !accepts(family, claim) {
                     continue;
@@ -347,17 +402,19 @@ fn claims(prefix: &str, path: &str) -> bool {
 }
 
 async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
-    unclaimed(&state, request).await
+    unclaimed(&state, request, false).await
 }
 
-/// A request no route claims: the worker form proxies it, and the no-worker form, which has
-/// no backend to dial, answers Python's 404, after refusing a credential the request
-/// presents that admission refuses, as Python's middleware refuses it before routing.
-async fn unclaimed(state: &FrontDoorState, mut request: Request) -> Response<Body> {
+/// A request no route claims, or one a Proxy row claims (`matched`): the worker form proxies it.
+/// The no-worker form first refuses a presented credential admission refuses, as Python's
+/// middleware does before routing, then answers Python's 404, or the forward's 503 if `matched`.
+async fn unclaimed(state: &FrontDoorState, mut request: Request, matched: bool) -> Response<Body> {
     if state.client.forwards() {
         proxy::forward(state, request).await
     } else if let Some(refusal) = admission::presented_refusal(state, &mut request).await {
         refusal.into_response()
+    } else if matched {
+        proxy::forward(state, request).await
     } else {
         super::health::not_found(&request)
     }
@@ -378,7 +435,8 @@ async fn call(router: &Router, request: Request) -> Response<Body> {
 ///
 /// The admission reaches the native leg only. A GET or HEAD whose admission was refused
 /// runs no native leg: its observed native answer is the rendered `refusal`. A write is
-/// proxied once whatever its admission.
+/// proxied once whatever its admission. Only an admitted GET or HEAD with no refusal
+/// reaches the family's read-point probe (`compare::paired`).
 async fn compare(
     entry: &Entry,
     state: &FrontDoorState,
@@ -407,39 +465,34 @@ async fn compare(
         if let Some(credential) = parts.extensions.get::<VerifiedCredential>() {
             native_request.extensions_mut().insert(credential.clone());
         }
-        let (native, proxied) = tokio::join!(
-            native_leg(&entry.router, native_request, refusal),
-            proxied_leg(state, proxied_request)
-        );
-        let (proxied_parts, proxied_body) = match proxied {
-            Ok(proxied) => proxied,
-            Err(error) => return unanswered(entry, state, &parts, error),
+        if let Some(operation) = parts.extensions.get::<SignedOperation>() {
+            native_request.extensions_mut().insert(*operation);
+        }
+        // Only an admitted caller with no scope refusal reaches the read-point probe.
+        let admitted = matches!(gobby_core::admission::of(&parts), Admission::Admitted(_));
+        let probe = (admitted && refusal.is_none()).then_some((entry.family, &parts));
+        let legs = async {
+            tokio::join!(
+                native_leg(&entry.router, native_request, refusal),
+                proxied_leg(state, proxied_request)
+            )
         };
-        let (outcome, native_status, detail) = match native {
-            Ok((native_parts, native_body)) => {
-                let detail = difference(&native_parts, &native_body, &proxied_parts, &proxied_body);
-                let outcome = if detail.is_some() {
-                    Outcome::Diff
-                } else {
-                    Outcome::Match
-                };
-                (outcome, Some(native_parts.status), detail)
-            }
-            Err(NativeFailure::Body(status)) => {
-                (Outcome::NativeError, Some(status), Some("body".to_owned()))
-            }
-            Err(NativeFailure::Panic) => (Outcome::NativeError, None, Some("panic".to_owned())),
-        };
+        let (pair, (proxied_parts, proxied_body)) =
+            match compare::paired(probe, legs, difference).await {
+                Ok(paired) => paired,
+                Err(error) => return unanswered(entry, state, &parts, error).await,
+            };
         let proxied_status = Some(proxied_parts.status);
         record(
             entry,
             state,
             &parts,
-            outcome,
-            native_status,
+            pair.outcome,
+            pair.native_status,
             proxied_status,
-            detail,
-        );
+            pair.detail,
+        )
+        .await;
         return Response::from_parts(proxied_parts, Body::from(proxied_body));
     }
 
@@ -447,7 +500,7 @@ async fn compare(
     // answer against the request bytes.
     let (proxied_parts, proxied_body) = match proxied_leg(state, proxied_request).await {
         Ok(proxied) => proxied,
-        Err(error) => return unanswered(entry, state, &parts, error),
+        Err(error) => return unanswered(entry, state, &parts, error).await,
     };
     let check = entry
         .family
@@ -459,7 +512,7 @@ async fn compare(
         ProxiedCheck::Mismatch(detail) => (Outcome::Mismatch, Some(detail)),
     };
     let proxied_status = Some(proxied_parts.status);
-    record(entry, state, &parts, outcome, None, proxied_status, detail);
+    record(entry, state, &parts, outcome, None, proxied_status, detail).await;
     Response::from_parts(proxied_parts, Body::from(proxied_body))
 }
 
@@ -471,14 +524,6 @@ fn copy_request(parts: &Parts, body: Bytes) -> Request {
     *request.version_mut() = parts.version;
     *request.headers_mut() = parts.headers.clone();
     request
-}
-
-/// Why the native leg produced no comparable response.
-enum NativeFailure {
-    /// The body failed to collect after the handler answered `StatusCode`.
-    Body(StatusCode),
-    /// The handler panicked.
-    Panic,
 }
 
 /// Runs the native leg to a collected body, or renders `refusal` in its place. A panic
@@ -520,7 +565,7 @@ async fn proxied_leg(
 
 /// Python gave no answer to compare: record `skipped` and return the response
 /// `proxy::forward` builds for the same failure.
-fn unanswered(
+async fn unanswered(
     entry: &Entry,
     state: &FrontDoorState,
     parts: &Parts,
@@ -538,7 +583,8 @@ fn unanswered(
         None,
         None,
         Some(detail.to_owned()),
-    );
+    )
+    .await;
     error.into_response(state)
 }
 
@@ -609,8 +655,9 @@ fn first_difference(native: &Value, proxied: &Value, pointer: String) -> Option<
     }
 }
 
-/// Appends one compare record; the path drops its query and no body value is kept.
-fn record(
+/// Appends one compare record on the blocking pool; the path drops its query and no body
+/// value is kept.
+async fn record(
     entry: &Entry,
     state: &FrontDoorState,
     parts: &Parts,
@@ -627,7 +674,7 @@ fn record(
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
         });
-    log.append(&Record {
+    log.write(Record {
         ts,
         family: entry.family.name().to_owned(),
         method: parts.method.to_string(),
@@ -638,7 +685,8 @@ fn record(
         detail,
         waiver: None,
         ledger_key: None,
-    });
+    })
+    .await;
 }
 
 #[cfg(test)]

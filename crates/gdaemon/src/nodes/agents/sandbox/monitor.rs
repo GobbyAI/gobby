@@ -8,6 +8,7 @@ mod tests;
 
 use super::{paths, verify::SRT_RELEASE, wait_bounded};
 use anyhow::{Context, Result, bail};
+use gobby_core::durable_file::FileLock;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -151,7 +152,7 @@ fn ensure_private_directory(directory: &Path) -> Result<()> {
 
 /// Holds `violations.lock` for the caller's scope. The lock serializes every writer of
 /// the directory, so it is held until `ensure` returns.
-fn lock_directory(directory: &Path) -> Result<File> {
+fn lock_directory(directory: &Path) -> Result<FileLock> {
     let lock = OpenOptions::new()
         .read(true)
         .append(true)
@@ -162,7 +163,7 @@ fn lock_directory(directory: &Path) -> Result<File> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error()).context("lock SRT violation directory");
     }
-    Ok(lock)
+    Ok(FileLock::from_locked(lock))
 }
 
 fn validate_run_key(run_key: &str) -> Result<()> {

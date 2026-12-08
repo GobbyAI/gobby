@@ -13,7 +13,7 @@ import contextlib
 import logging
 import socket
 import threading
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,6 +23,7 @@ import pytest
 from fastapi import FastAPI
 
 from gobby.app_context import ServiceContainer, clear_app_context, set_app_context
+from gobby.config.app import DaemonConfig
 from gobby.runner import GobbyRunner, run_gobby
 from gobby.runner_init.services import _build_message_processor
 from gobby.runner_lifecycle_shutdown import _cancel_periodic_tasks
@@ -33,7 +34,7 @@ from gobby.storage.workspace_pane_labels import clear_pane_label
 from gobby.worker import services
 from gobby.worker.channel import WorkerBoot
 from gobby.worker.decode import Bool, StrArray
-from gobby.worker.gate import owner_scope
+from gobby.worker.gate import clear_in_worker, mark_in_worker, owner_scope
 from gobby.worker.ops import OPS, resolve
 
 pytestmark = pytest.mark.unit
@@ -45,6 +46,16 @@ SETTLE_SECONDS = 1.0
 SERVE_WINDOW_SECONDS = 0.5
 # Far above the lowest free descriptor; the worker branch never opens it here.
 UNUSED_DESCRIPTOR = 1023
+
+
+@pytest.fixture(autouse=True)
+def _restore_uvicorn_error_filters() -> Iterator[None]:
+    """http_serve installs a process-wide uvicorn.error filter; put the original list back."""
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    original = list(uvicorn_error.filters)
+    yield
+    uvicorn_error.filters[:] = original
+
 
 SUBSYSTEMS = "gobby.runner_lifecycle_subsystems"
 # Entries whose op wraps one Python start function unchanged: entry -> (patch target, async).
@@ -163,6 +174,46 @@ async def test_each_start_op_calls_its_function_once_and_no_other(
         assert outcome["result"] is True
 
 
+# Start ops whose tracked failure the reply reports: entry -> the declared subsystem id.
+REPORTED_ENTRIES: dict[str, str] = {
+    "terminal_host": "terminal_host",
+    "mcp_connections": "mcp_servers",
+    "code_index_bm25": "code_index_bm25",
+    "embedding_check": "embeddings",
+    "code_index_tasks": "code_index_tasks",
+    "ui_development_server": "ui_development_server",
+}
+_PYTHON_TEXT = "connection refused by a private host"
+
+
+def _record_failure(*args: object) -> object:
+    tracker = args[1] if len(args) > 1 else None
+    if isinstance(tracker, StartupTracker):
+        tracker.error("Some subsystem", _PYTHON_TEXT)
+    return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", sorted(REPORTED_ENTRIES))
+async def test_a_tracked_start_failure_reaches_the_reply_as_its_id_without_text(
+    start_spies: dict[str, MagicMock], entry: str
+) -> None:
+    runner = _delegating_runner()
+    params: dict[str, object] = {"bm25_ready": True} if entry == "code_index_tasks" else {}
+    clean = await _invoke(runner, entry, **params)
+    assert "errors" not in clean
+
+    if entry == "ui_development_server":
+        start_spies[entry].side_effect = RuntimeError(_PYTHON_TEXT)
+    else:
+        start_spies[entry].side_effect = _record_failure
+    failed = await _invoke(runner, entry, **params)
+
+    assert failed["ran"] is True
+    assert failed.get("errors") == [REPORTED_ENTRIES[entry]]
+    assert _PYTHON_TEXT not in repr(failed)
+
+
 @pytest.mark.asyncio
 async def test_code_index_tasks_runs_only_when_bm25_is_ready(
     start_spies: dict[str, MagicMock],
@@ -176,6 +227,58 @@ async def test_code_index_tasks_runs_only_when_bm25_is_ready(
     started = await _invoke(runner, "code_index_tasks", bm25_ready=True)
     assert started["ran"] is True
     start_spies["code_index_tasks"].assert_called_once()
+
+
+@pytest.fixture
+def marked_worker() -> Iterator[None]:
+    mark_in_worker()
+    try:
+        yield
+    finally:
+        clear_in_worker()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("marked_worker")
+async def test_code_index_tasks_start_the_sync_worker_and_no_maintenance_loop_in_a_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker runs maintenance as its periodic group, so this entry starts no second loop."""
+    started: list[str] = []
+
+    def recording(name: str) -> Callable[..., Awaitable[None]]:
+        async def loop(**_kwargs: object) -> None:
+            started.append(name)
+
+        return loop
+
+    monkeypatch.setattr(
+        "gobby.code_index.maintenance.code_index_maintenance_loop", recording("maintenance")
+    )
+    monkeypatch.setattr("gobby.code_index.sync_worker.sync_worker_loop", recording("sync"))
+    active = DaemonConfig()
+    runner = SimpleNamespace(
+        _shutdown_requested=False,
+        http_server=SimpleNamespace(
+            services=SimpleNamespace(shutdown_in_progress=False, startup_ready=True)
+        ),
+        bootstrap_config=_run_mode_config(),
+        config_runtime=SimpleNamespace(
+            capture=lambda: SimpleNamespace(snapshot=SimpleNamespace(active=active))
+        ),
+        code_indexer=SimpleNamespace(storage=object(), run_db=object()),
+        text_generation_service=None,
+    )
+
+    outcome = await _invoke(runner, "code_index_tasks", bm25_ready=True)
+    await asyncio.gather(
+        *(task for task in (runner._code_index_task, runner._sync_worker_task) if task is not None)
+    )
+
+    assert outcome["ran"] is True
+    assert "errors" not in outcome
+    assert started == ["sync"]
+    assert runner._code_index_task is None
 
 
 HUB_ONLY_ENTRIES = frozenset({"code_index_bm25", "expansion_cleanup", "vector_store"})
@@ -690,6 +793,75 @@ async def test_http_serve_stores_the_lifespan_list_binds_and_installs_no_signal_
 
 
 @pytest.mark.asyncio
+async def test_http_serve_installs_the_uvicorn_shutdown_filter_tied_to_the_shutdown_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gobby.servers.uvicorn_shutdown import UvicornShutdownLogFilter
+
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    before = list(uvicorn_error.filters)
+    assert not [f for f in before if isinstance(f, UvicornShutdownLogFilter)]
+    runner = _http_runner()
+    server = FakeServer()
+    monkeypatch.setattr(services, "build_worker_server", lambda _runner: server)
+    try:
+        await _invoke(runner, "http_serve", lifespan=LIFESPAN)
+        added = [f for f in uvicorn_error.filters if f not in before]
+        assert [type(f) for f in added] == [UvicornShutdownLogFilter]
+        installed = cast(UvicornShutdownLogFilter, added[0])
+        cancelled = logging.LogRecord(
+            "uvicorn.error", logging.ERROR, __file__, 1, "request failed", None, None
+        )
+        cancelled.exc_info = (
+            asyncio.CancelledError,
+            asyncio.CancelledError("timeout graceful shutdown exceeded"),
+            None,
+        )
+        assert installed.filter(cancelled) and cancelled.levelno == logging.ERROR
+        runner.http_server.services.shutdown_in_progress = True
+        assert installed.filter(cancelled) and cancelled.levelno == logging.INFO
+    finally:
+        runner._shutdown_requested = True
+        server.release.set()
+
+
+@pytest.mark.asyncio
+async def test_http_serve_schedules_the_skill_prewarm_after_the_bind_without_waiting_on_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    project_ids: list[str | None] = []
+
+    async def prewarm_skill_scripts(*, project_id: str | None) -> None:
+        project_ids.append(project_id)
+        started.set()
+        await asyncio.Event().wait()
+
+    runner = _http_runner()
+    runner.http_server.services.project_id = "project-id"
+    engine = SimpleNamespace(prewarm_skill_scripts=prewarm_skill_scripts)
+    runner.http_server._hook_manager = SimpleNamespace(
+        _workflow_handler=SimpleNamespace(rule_engine=engine)
+    )
+    server = FakeServer()
+    monkeypatch.setattr(services, "build_worker_server", lambda _runner: server)
+    try:
+        outcome = await _invoke(runner, "http_serve", lifespan=LIFESPAN)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        prewarm = runner._skill_prewarm_task
+        assert outcome["result"] == {"bound": True}
+        assert project_ids == ["project-id"]
+        assert isinstance(prewarm, asyncio.Task) and not prewarm.done()
+    finally:
+        runner._shutdown_requested = True
+        server.release.set()
+        task = getattr(runner, "_skill_prewarm_task", None)
+        if isinstance(task, asyncio.Task):
+            task.cancel()
+            await asyncio.wait({task})
+
+
+@pytest.mark.asyncio
 async def test_http_serve_with_the_port_held_fails_before_bind_and_arms_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -853,16 +1025,14 @@ async def test_communications_start_holds_inbound_before_it_starts_once() -> Non
 
 
 @pytest.mark.asyncio
-async def test_communications_start_records_a_failure_and_a_missing_manager_is_a_no_op(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tracker = StartupTracker()
-    monkeypatch.setattr("gobby.runner_lifecycle._startup_tracker", tracker)
+async def test_communications_start_reports_a_failure_by_id_and_a_missing_manager_is_a_no_op() -> (
+    None
+):
     with owner_scope(
         SimpleNamespace(communications_manager=None, bootstrap_config=_run_mode_config())
     ):
-        await services.communications_start()
-    assert tracker.errors == []
+        missing = await services.communications_start()
+    assert missing is None
 
     hold = MagicMock()
     manager = SimpleNamespace(
@@ -872,12 +1042,10 @@ async def test_communications_start_records_a_failure_and_a_missing_manager_is_a
     with owner_scope(
         SimpleNamespace(communications_manager=manager, bootstrap_config=_run_mode_config())
     ):
-        await services.communications_start()
+        failed = await services.communications_start()
 
     hold.assert_called_once_with()
-    assert tracker.errors == [
-        {"subsystem": "Communications manager", "error": "comms start failed"}
-    ]
+    assert failed == {"errors": ["communications"]}
 
 
 @pytest.mark.asyncio

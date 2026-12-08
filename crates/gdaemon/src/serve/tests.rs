@@ -29,6 +29,79 @@ async fn bind_host_family_matches_the_python_backend() -> Result<()> {
     Ok(())
 }
 
+/// Bind `host` on a free port in each way a start does: the hub start's HTTP and WebSocket
+/// listeners through [`bind`], and both of the node start's through [`bind_listeners`].
+async fn bind_each_way(host: &str, tls_mode: TlsMode) -> [(&'static str, Result<()>); 3] {
+    let http = bind(host, 0, tls_mode, 1, false).await.map(drop);
+    let ws = bind(host, 0, tls_mode, 1, true).await.map(drop);
+    let node = bind_listeners(host, 0, tls_mode).await.map(drop);
+    [("hub HTTP", http), ("hub WebSocket", ws), ("node", node)]
+}
+
+/// With TLS off, the address that would be bound decides, not the text of the host: a
+/// `bind_host` such as `localhost` is accepted by name, and a resolver can answer it with any
+/// address. `0x0` stands in for such a name. It is the old numeric spelling of `0.0.0.0`,
+/// which the system resolver reads without DNS or the hosts file.
+///
+/// The refusal names the host and the address. It comes before the bind, so no operating
+/// system error is in it, also for `192.0.2.1`, a documentation address.
+///
+/// Python has no such check: it passes `bind_host` on to the bind
+/// (`src/gobby/runner_lifecycle.py:236-239`, `src/gobby/servers/websocket/server.py:721-724`).
+#[tokio::test]
+async fn plaintext_bind_refuses_an_address_that_is_not_loopback() {
+    let mut wrong = Vec::new();
+    for (host, address) in [
+        ("0x0", "0.0.0.0"),
+        ("0.0.0.0", "0.0.0.0"),
+        ("::", "::"),
+        ("::ffff:0.0.0.0", "::ffff:0.0.0.0"),
+        ("192.0.2.1", "192.0.2.1"),
+    ] {
+        for (way, bound) in bind_each_way(host, TlsMode::Off).await {
+            let Err(error) = bound else {
+                wrong.push(format!("{way}: {host} was bound"));
+                continue;
+            };
+            let message = format!("{error:#}");
+            let bind_tried = error.chain().any(|cause| cause.is::<std::io::Error>());
+            if bind_tried || !message.contains(host) || !message.contains(address) {
+                wrong.push(format!("{way}: {host} failed with: {message}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused before the bind with host and address: {wrong:#?}"
+    );
+}
+
+/// What a plaintext front door goes on binding, and that TLS lifts the restriction. Passes
+/// without the refusal. It fails if the refusal forgets IPv4-mapped loopback or ignores the
+/// TLS mode.
+#[tokio::test]
+async fn loopback_binds_in_plaintext_and_any_address_with_tls() {
+    for (host, tls_mode) in [
+        ("127.0.0.1", TlsMode::Off),
+        ("::1", TlsMode::Off),
+        ("::ffff:127.0.0.1", TlsMode::Off),
+        ("0.0.0.0", TlsMode::SelfSigned),
+        ("0.0.0.0", TlsMode::Files),
+    ] {
+        // `::ffff:127.0.0.1` also gets a companion listener on `::1`.
+        if host.contains(':')
+            && (TcpListener::bind((host, 0)).await.is_err()
+                || TcpListener::bind(("::1", 0)).await.is_err())
+        {
+            println!("{host} or its companion is unavailable here; skipping it");
+            continue;
+        }
+        for (way, bound) in bind_each_way(host, tls_mode).await {
+            assert!(bound.is_ok(), "{way}: {host} with {tls_mode:?}: {bound:?}");
+        }
+    }
+}
+
 #[test]
 fn missing_bootstrap_serves_default_ports() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -470,6 +543,7 @@ async fn start_with_an_unreadable_configuration(logs: std::path::PathBuf) {
         settings: crate::logging::LogSettings::defaults(logs.clone()),
         backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
+        diagnostics: Default::default(),
         config: started.ctx.subscribe_config(),
     };
     let (applier, first_read) = routed
@@ -609,6 +683,7 @@ async fn start_at_an_error_floor(logs: std::path::PathBuf, readable_at_start: bo
         settings: crate::logging::LogSettings::defaults(logs),
         backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
+        diagnostics: Default::default(),
         config: started.ctx.subscribe_config(),
     };
     let (applier, first_read) = routed
@@ -739,6 +814,7 @@ async fn start_with_an_unusable_default_directory(dir: std::path::PathBuf) {
         settings: crate::logging::LogSettings::defaults(blocked.join("logs")),
         backend_command: Some("fixture-backend".to_owned()),
         start_warnings: started.start_warnings.clone(),
+        diagnostics: Default::default(),
         config: started.ctx.subscribe_config(),
     };
     match routed.start(started.config_read).await {
@@ -935,3 +1011,7 @@ async fn signal_task_leaves_a_held_reservation_and_python_mode_alone() {
     signal_stop(std::future::ready(()), None).await;
     assert!(requests.try_recv().is_none() && !control.in_progress());
 }
+
+/// The shutdown order of the owner and the doors.
+#[cfg(unix)]
+mod shutdown_order;

@@ -813,6 +813,7 @@
       "config_values_patch",
       "mcp_http_gobby_list_tools",
       "mcp_stdio_gobby_list_tools",
+      "mcp_stdio_gobby_list_tools_bound",
       "voice_mcp_add_vocab",
       "voice_mcp_clear_vocab",
       "voice_mcp_list_vocab",
@@ -1402,6 +1403,44 @@
       "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
     }
   ],
+  "multipart_part_allowed": [
+    {
+      "file": "tests/contracts/v3/templates/files_hub_upload_traversal_filename.json",
+      "pointer": "/request/multipart/0",
+      "sha256": "a1bf35dd5c1e02e77556f314e149b05b3eac0b5718bfb01cac7c7d055fb4cdd1",
+      "reason": "the file name with parent segments (content 'name only') is the input of the daemon's traversal refusal this case records; a name sent, never a host path read"
+    },
+    {
+      "file": "tests/contracts/v3/templates/files_hub_upload_invalid_utf8_text.json",
+      "pointer": "/request/multipart/0",
+      "sha256": "19e5be54760ae66b198452ce1e8e977a47ae69ce0a0eacf334d7f48ba14604af",
+      "reason": "6 text/plain bytes that are not UTF-8 are the input of the daemon's UTF-8 refusal this case records"
+    },
+    {
+      "file": "tests/contracts/v3/templates/files_hub_upload_late_invalid_utf8.json",
+      "pointer": "/request/multipart/0",
+      "sha256": "a23727fbfd0dbc03562cdd866ef9e381e9b196c67a9083f67f4330b948ff7ffc",
+      "reason": "601 text/plain bytes that turn invalid UTF-8 late are the input of the daemon's late UTF-8 refusal this case records"
+    },
+    {
+      "file": "tests/contracts/v3/templates/files_hub_upload_png.json",
+      "pointer": "/request/multipart/0",
+      "sha256": "a50cc7e2fca7aecf478a7fea8e6d003303df6d0bc3a46205444c9ee155cf3cdd",
+      "reason": "a 16-byte synthetic PNG header the case uploads inline from the committed case; no seed file holds it"
+    },
+    {
+      "file": "tests/contracts/v3/templates/files_hub_upload_mismatched_mime.json",
+      "pointer": "/request/multipart/0",
+      "sha256": "2a45a5056c2a9074e15fd66959e72d78cca9bd351a74d700a1bb64e1e5f4930c",
+      "reason": "10 synthetic GIF bytes declared image/png, the input of the MIME mismatch this case records; uploaded inline, no seed file holds them"
+    },
+    {
+      "file": "tests/contracts/v3/templates/files_hub_upload_nul_bytes_declared_png.json",
+      "pointer": "/request/multipart/0",
+      "sha256": "949da96f141bae6f334edbda7a53f7193314d7ae7717efd2f3f963df7b2c1349",
+      "reason": "15 synthetic HTML bytes with NULs declared image/png, the input of the content check this case records; uploaded inline, no seed file holds them"
+    }
+  ],
   "after_pass_observation": {
     "cases": [
       "gateway_rest_after_fails",
@@ -1623,6 +1662,7 @@
         "a1_config_secret_delete_ok",
         "a1_config_secret_delete_referenced",
         "a1_config_prompt_put_ok",
+        "a1_config_prompt_put_inherits",
         "a1_config_prompt_delete_ok",
         "a1_config_generation_activate_ok",
         "a1_config_yaml11_bool",

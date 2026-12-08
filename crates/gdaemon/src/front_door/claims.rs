@@ -10,6 +10,7 @@
 //! through the routing table.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::body::Body;
 #[cfg(unix)]
@@ -61,7 +62,7 @@ pub async fn run_claims(
 ) -> Flow {
     match claim_phases(table, state, peer, request).await {
         Ok(request) => Flow::Continue(request),
-        Err(response) => Flow::Answer(response),
+        Err(response) => Flow::Answer(*response),
     }
 }
 
@@ -70,7 +71,7 @@ async fn claim_phases(
     state: &mut FrontDoorState,
     peer: SocketAddr,
     request: Request<Body>,
-) -> Result<Request<Body>, Response<Body>> {
+) -> Result<Request<Body>, Box<Response<Body>>> {
     let mut authenticated = false;
     let request = serve_phase(
         table,
@@ -91,7 +92,7 @@ async fn claim_phases(
     )
     .await?;
     if let Some(response) = refusal_gate(state) {
-        return Err(response);
+        return Err(Box::new(response));
     }
     let request = serve_phase(
         table,
@@ -123,7 +124,7 @@ async fn serve_phase(
     request: Request<Body>,
     phase: Phase,
     authenticated: &mut bool,
-) -> Result<Request<Body>, Response<Body>> {
+) -> Result<Request<Body>, Box<Response<Body>>> {
     let (gate, credential) = phase;
     let upgrade = ws::is_upgrade(request.headers());
     let Some((family, claim)) = table.claimant(
@@ -137,12 +138,12 @@ async fn serve_phase(
         return Ok(request);
     };
     if !peer_admitted(claim.peer, peer.ip()) {
-        return Err(internal_api::not_found());
+        return Err(Box::new(internal_api::not_found()));
     }
     let request = match browser_testing::step(state, request).await {
         Step::Proceed(request) => request,
         Step::Decline(request) => return Ok(request),
-        Step::Answer(response) => return Err(response),
+        Step::Answer(response) => return Err(Box::new(response)),
     };
     let request = if credential == Credential::AfterAuthenticate {
         let mut request = authenticate_once(state, request, authenticated).await?;
@@ -153,7 +154,7 @@ async fn serve_phase(
         // here is refused on every claim, upgrades included.
         if let Some(refusal) = admission::attach(state, &mut request).await {
             if claim.kind != Kind::UpgradeOnly {
-                return Err(refusal.into_response());
+                return Err(Box::new(refusal.into_response()));
             }
         } else if let Some(refusal) = admission::scope_refusal(
             family.browser_scope(),
@@ -161,14 +162,20 @@ async fn serve_phase(
             &request_path::of(&request),
             request.extensions(),
         ) {
-            return Err(refusal.into_response());
+            return Err(Box::new(refusal.into_response()));
         }
         request
     } else {
         request
     };
     // The handler reads the decoded path; a request it passes on gets its raw target back.
-    let request = request_path::for_native(request);
+    let mut request = request_path::for_native(request);
+    if upgrade {
+        // The WebSocket transport dispatches the selected Native claims from this copy.
+        request
+            .extensions_mut()
+            .insert(Arc::clone(table.websocket()));
+    }
     let (mut parts, body) = family.serve_claim(state, peer, request).await?.into_parts();
     request_path::restore(&mut parts.uri, &mut parts.extensions);
     Ok(Request::from_parts(parts, body))
@@ -188,13 +195,9 @@ async fn authenticate_once(
     state: &FrontDoorState,
     mut request: Request<Body>,
     authenticated: &mut bool,
-) -> Result<Request<Body>, Response<Body>> {
+) -> Result<Request<Body>, Box<Response<Body>>> {
     if !*authenticated {
-        state
-            .auth
-            .authenticate(&mut request)
-            .await
-            .map_err(|response| *response)?;
+        state.auth.authenticate(&mut request).await?;
         *authenticated = true;
     }
     Ok(request)

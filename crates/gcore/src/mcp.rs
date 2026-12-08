@@ -3,10 +3,13 @@
 //! Family crates depend inward on this module. The hub gateway owns registry
 //! composition, caller authentication, policy, and backend selection.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fmt::Write;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use jsonschema::{Draft, JSONSchema};
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -22,10 +25,82 @@ pub struct ToolContext {
     pub session_id: Option<String>,
     pub project_id: Option<String>,
     pub principal: Option<String>,
+    /// The verified caller. A handler that decides by caller refuses a call without one.
+    pub caller: Option<ToolCaller>,
     pub agent_run_id: Option<String>,
     pub machine_id: Option<String>,
     pub intent: Option<String>,
     pub origin: Option<String>,
+    /// The receipt of the verified invocation this call runs in, which a nested in-process
+    /// call passes on. Only the gateway fills it; a family never builds one.
+    pub dispatch_authority: Option<DispatchAuthority>,
+}
+
+/// The class and user of a call's verified caller, set by the gateway from the authority it
+/// authorized the call with and never from a header, a body field or a tool argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCaller {
+    /// An API key, with the key's user.
+    ApiKey { user_id: String },
+    /// An unconfined browser session, with the signed-in user.
+    Browser { user_id: String },
+    /// A session's own bearer, the token kind `session`. `session_id` is the session its
+    /// verified claims name, which can differ from [`ToolContext::session_id`], the session
+    /// the call is dispatched for. `user_id` is the owner of the machine the claims name; no
+    /// user means that owner is unknown, which grants no ownership. `project_id` is the
+    /// project the claims name, which can differ from [`ToolContext::project_id`].
+    Session {
+        session_id: String,
+        user_id: Option<String>,
+        project_id: String,
+    },
+    /// An agent bearer of any other token kind, with the same facts as `Session` and the
+    /// agent run its claims name. A managed token that names only its execution has no run.
+    Agent {
+        session_id: String,
+        user_id: Option<String>,
+        project_id: String,
+        agent_run_id: Option<String>,
+    },
+    /// Execution the daemon owns, with the caller scope of the request that launched it.
+    DaemonOwned { launcher: LauncherScope },
+}
+
+/// The caller scope daemon-owned work inherits from the request that launched it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherScope {
+    /// No caller scope is bound: no request launched the work, or its caller binds none.
+    Unbound,
+    /// The launching request bound a caller scope, with this user or with none.
+    Bound {
+        /// The bound user, or `None` when the scope is bound with no user.
+        user_id: Option<String>,
+    },
+}
+
+/// The opaque authority of one verified invocation, carried to an in-process call. It
+/// holds a receipt whose type only the gateway can name, so an empty carrier, a carrier
+/// holding any other value, and a context a family builds itself confer nothing.
+#[derive(Clone, Default)]
+pub struct DispatchAuthority(Option<Arc<dyn Any + Send + Sync>>);
+
+impl DispatchAuthority {
+    /// A carrier holding `receipt`.
+    pub fn new<R: Any + Send + Sync>(receipt: R) -> Self {
+        Self(Some(Arc::new(receipt)))
+    }
+
+    /// The receipt, when the carrier holds one of type `R`.
+    pub fn receipt<R: Any + Send + Sync>(&self) -> Option<&R> {
+        self.0.as_deref()?.downcast_ref()
+    }
+}
+
+/// Redacted: a receipt binds a verified credential.
+impl fmt::Debug for DispatchAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DispatchAuthority(..)")
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +143,7 @@ pub struct ToolDefinition {
     output_schema: Option<Value>,
     context_in_schema: bool,
     read_only: bool,
+    terminal_control: bool,
     handler: Handler,
 }
 
@@ -87,6 +163,7 @@ impl ToolDefinition {
             output_schema: None,
             context_in_schema,
             read_only: false,
+            terminal_control: false,
             handler: Box::new(move |ctx, arguments| {
                 // The registry validates first. Serde can still reject custom
                 // constraints that JSON Schema cannot express.
@@ -115,6 +192,12 @@ impl ToolDefinition {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Classify terminal access in the registry, including read-only access.
+    pub fn terminal_control(mut self, terminal_control: bool) -> Self {
+        self.terminal_control = terminal_control;
         self
     }
 }
@@ -167,6 +250,9 @@ impl RegisteredTool {
     }
     pub fn read_only(&self) -> bool {
         self.definition.read_only
+    }
+    pub fn terminal_control(&self) -> bool {
+        self.definition.terminal_control
     }
     pub fn definition_hash(&self) -> &str {
         &self.definition_hash

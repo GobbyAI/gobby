@@ -882,11 +882,19 @@ async fn ingress_sweeps_receipts_first() -> anyhow::Result<()> {
 #[tokio::test]
 async fn ingress_session_start_bumps_epoch() -> anyhow::Result<()> {
     let hub = FakeHub::start().await?;
-    let node = NodeHome::new(&hub)?;
-    let ledger = &node.node.hook_ledger;
-    assert!(ledger.read_stop_epoch().await?.is_none());
-    for hook in ["session_start", "SessionStart"] {
+    for hook in ["session_start", "SessionStart", "session-start"] {
+        let node = NodeHome::new(&hub)?;
+        let ledger = &node.node.hook_ledger;
+        assert!(ledger.read_stop_epoch().await?.is_none());
         let before = OffsetDateTime::now_utc();
+        write_marker(
+            ledger,
+            "earlier-stop",
+            json!({
+                "status":"processed", "processed_at":iso(before - Duration::seconds(1)),
+                "hook_type":"stop", "response":{"decision":"block"},
+            }),
+        );
         hub.script(
             "/api/hooks/execute",
             vec![(StatusCode::OK, json!({"decision":"allow"}))],
@@ -898,11 +906,11 @@ async fn ingress_session_start_bumps_epoch() -> anyhow::Result<()> {
         .await;
         assert_eq!(answer.status(), StatusCode::OK);
         let epoch = ledger.read_stop_epoch().await?;
+        let replayed = ledger.terminal_response("earlier-stop", None).await?;
         assert!(
-            epoch.is_some(),
-            "successful session start must bump STOP epoch"
+            epoch.is_some_and(|epoch| epoch >= before) && replayed.is_none(),
+            "{hook} must advance the STOP epoch past earlier blocks: {epoch:?}, {replayed:?}"
         );
-        assert!(epoch.unwrap() >= before);
     }
     hub.shutdown().await;
     Ok(())

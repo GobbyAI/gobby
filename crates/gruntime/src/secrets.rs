@@ -19,6 +19,8 @@ use tokio::sync::OnceCell;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use crate::secret_write::{self, SecretWriteError};
+
 const KEY_MATERIAL_ID: &str = "default";
 const KEY_MATERIAL_QUERY: &str = "SELECT wrapped_dek, kek_posture, kek_salt, kek_kdf_n, \
      kek_kdf_r, kek_kdf_p FROM secret_key_material WHERE id = $1";
@@ -160,6 +162,28 @@ impl SecretStore {
             return Ok(None);
         };
         self.stored_envelope().await?.decrypt(&encrypted).map(Some)
+    }
+
+    /// Stores `value` as the secret `name` of `project_id`, or as the global one for `None`.
+    /// Only the global scope is written yet: a project's secret is refused.
+    pub async fn set_in(
+        &self,
+        name: &str,
+        value: &str,
+        category: &str,
+        description: Option<&str>,
+        project_id: Option<Uuid>,
+    ) -> Result<(), SecretWriteError> {
+        if project_id.is_some() {
+            return Err(SecretWriteError::Invalid(
+                "Project-scoped secrets cannot be written yet".to_string(),
+            ));
+        }
+        self.pool
+            .transaction(None, async |tx| {
+                secret_write::set(tx, self, name, value, category, description).await
+            })
+            .await
     }
 
     /// The plaintext of a stored `encrypted_value`.
@@ -443,7 +467,8 @@ fn read_kek_file(path: &Path) -> Result<Option<String>, SecretError> {
     }
     // Python only warns when the chmod fails; keep reading the same way.
     if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        log::warn!(
+        tracing::warn!(
+            target: "gobby.runtime",
             "could not restrict {} to mode 0600: {error}",
             path.display()
         );
@@ -508,12 +533,17 @@ fn publish_with(
             if !published {
                 return Err(error);
             }
-            log::warn!("could not remove temp file {}: {error}", temp.display());
+            tracing::warn!(
+                target: "gobby.runtime",
+                "could not remove temp file {}: {error}",
+                temp.display()
+            );
         }
         _ => {}
     }
     if published && let Err(error) = sync(directory) {
-        log::warn!(
+        tracing::warn!(
+            target: "gobby.runtime",
             "could not sync directory {} after publishing {}: {error}",
             directory.display(),
             path.display()

@@ -35,6 +35,7 @@ use deadpool_postgres::tokio_postgres::{Client, Error};
 use gobby_core::postgres_pool::{Pool, PoolError};
 use gobby_core::route_family::BoxFut;
 
+use super::authority::EffectAuthority;
 use crate::front_door::admission::cookie::{is_py_space, py_strip};
 use crate::front_door::admission::session_ref;
 
@@ -77,8 +78,18 @@ impl CallerSessions for HubCallerSessions {
                     return None;
                 }
             };
-            match context(&client, inbound, reference, project).await {
-                Ok(context) => context,
+            let resolved = context(&client, inbound, reference, project).await;
+            drop(client);
+            match resolved {
+                // The call's authority comes from the credential the front door verified;
+                // a request with no outbound form carries none, and the policy refuses it.
+                Ok(Some(context)) => Some(
+                    match EffectAuthority::from_verified(inbound, &self.pool).await {
+                        Ok(authority) => context.with_authority(authority),
+                        Err(_) => context,
+                    },
+                ),
+                Ok(None) => None,
                 Err(Unread::Hub(error)) => {
                     warn_unresolved(error.code().map(|state| state.code()));
                     None
@@ -158,10 +169,10 @@ async fn context(
     let Some(session_project) = session_project(client, &session_id).await? else {
         return Ok(None);
     };
-    Ok(Some(CallContext {
+    Ok(Some(CallContext::new(
         session_id,
-        project_id: Some(call_project.unwrap_or(session_project)),
-    }))
+        Some(call_project.unwrap_or(session_project)),
+    )))
 }
 
 /// Refuses, as a doubt, text the shared resolver reads where this port does not follow

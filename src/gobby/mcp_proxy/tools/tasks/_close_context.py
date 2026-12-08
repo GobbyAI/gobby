@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from gobby.mcp_proxy.tools._task_query_pagination import collect_task_query_pages
 from gobby.mcp_proxy.tools.tasks._context import RegistryContext
@@ -19,7 +20,7 @@ from gobby.workflows.commit_guard import (
 )
 from gobby.workflows.ledger_reconcile import session_dirty_file_set_for_checkout
 from gobby.workflows.task_claim_state import (
-    task_edit_path_covers,
+    overlapping_task_edit_paths,
     task_edited_checkout_paths,
     task_edited_file_set,
     task_live_checkout_files,
@@ -92,18 +93,13 @@ async def capture_attribution(
             root=checkout_root,
         ):
             logger.debug(
-                "Ignoring unregistered non-checkout root %s for %s", checkout_root, task.id
+                "Ignoring root %s for %s: it cannot hold task work", checkout_root, task.id
             )
             continue
         paths = frozenset(await committable_task_paths_async(checkout_paths, checkout_root))
-        dirty = session_dirty_file_set_for_checkout(variables, checkout_root)
-        committed = frozenset(
-            path
-            for path in paths
-            if not any(
-                task_edit_path_covers(path, item) or task_edit_path_covers(item, path)
-                for item in dirty
-            )
+        # Both ledgers can hold thousands of paths; keep their comparison off the event loop.
+        committed = await asyncio.to_thread(
+            _paths_clear_of_session_dirt, variables, paths, checkout_root
         )
         if committed:
             try:
@@ -122,3 +118,11 @@ async def capture_attribution(
                 paths -= foreign
         clean_checkouts[checkout_root] = paths
     return CloseAttributionSnapshot(clean_checkouts, complete)
+
+
+def _paths_clear_of_session_dirt(
+    variables: dict[str, Any], paths: frozenset[str], checkout_root: str
+) -> frozenset[str]:
+    """Return the task paths that no session-dirty entry in this checkout overlaps."""
+    dirty = session_dirty_file_set_for_checkout(variables, checkout_root)
+    return paths - overlapping_task_edit_paths(paths, dirty)

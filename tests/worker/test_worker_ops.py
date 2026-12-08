@@ -243,6 +243,7 @@ def test_dataclass_string_target_resolves_lazily() -> None:
 def test_op_table_at_this_head() -> None:
     assert isinstance(ops.OPS, MappingProxyType)
     assert set(ops.OPS) == {
+        "mcp_tool_policy",
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
@@ -259,6 +260,18 @@ def test_op_table_at_this_head() -> None:
         "recovery.agent_lifecycle_monitor",
         "recovery.pipeline_recovery",
         "cron.startup_reconcile",
+        "cron.pipeline_failure",
+        "cron.agent_spawn",
+        "cron.pipeline_dispatch",
+        "cron.code_index_nightly_repair",
+        "cron.code_index_prune",
+        "cron.memory_dream",
+        "cron.agent_workspaces",
+        "cron.feedback_review",
+        "cron.action_poll",
+        "cron.pipeline_continue",
+        "cron.pipeline_poll",
+        "cron.action_release",
         "periodic.schedule",
         "periodic.start",
         "periodic.poll",
@@ -286,6 +299,16 @@ def test_op_table_at_this_head() -> None:
         "restart_notice",
         "restart_start_proof",
         "admit_managed_activation",
+        # The terminal lifecycle ops of the native terminal WebSocket family.
+        "spawn_web_terminal",
+        "terminate_terminal",
+        "resize_terminal",
+        "terminal_inventory_processes",
+        "terminal_operator_write",
+        "send_keys_target_refusal",
+        "recipient_policy",
+        "capture_terminal",
+        "write_terminal",
     }
 
 

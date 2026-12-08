@@ -5,6 +5,7 @@
 //! that finds the lock busy keeps its record instead of reading a half-removed tree as dirty.
 
 use anyhow::{Context, Result, bail};
+use gobby_core::durable_file::FileLock;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct RemovalLock {
     tree: PathBuf,
-    /// The lock file and its descriptor; `None` when the tree's parent does not exist, so no
+    /// The lock file and its held lock; `None` when the tree's parent does not exist, so no
     /// removal can race for the tree.
-    held: Option<(PathBuf, File)>,
+    held: Option<(PathBuf, FileLock)>,
 }
 
 impl RemovalLock {
@@ -43,19 +44,19 @@ impl RemovalLock {
             }
         };
         let lock_path = parent.join(format!(".{name}.removal.lock"));
-        let Some(file) = lock_current(&lock_path)? else {
+        let Some(lock) = lock_current(&lock_path)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             tree: tree.to_owned(),
-            held: Some((lock_path, file)),
+            held: Some((lock_path, lock)),
         }))
     }
 }
 
 impl Drop for RemovalLock {
     fn drop(&mut self) {
-        let Some((lock_path, file)) = self.held.take() else {
+        let Some((lock_path, lock)) = self.held.take() else {
             return;
         };
         // Unlink while still locked, and only once the tree is gone. A waiter that opened the
@@ -64,12 +65,12 @@ impl Drop for RemovalLock {
         {
             let _ = fs::remove_file(&lock_path);
         }
-        drop(file);
+        drop(lock);
     }
 }
 
 /// Opens and locks the lock file, or returns `Ok(None)` when another remover holds it.
-fn lock_current(lock_path: &Path) -> Result<Option<File>> {
+fn lock_current(lock_path: &Path) -> Result<Option<FileLock>> {
     loop {
         let file = OpenOptions::new()
             .read(true)
@@ -81,10 +82,11 @@ fn lock_current(lock_path: &Path) -> Result<Option<File>> {
         if !try_lock(&file).with_context(|| format!("lock {}", lock_path.display()))? {
             return Ok(None);
         }
+        let lock = FileLock::from_locked(file);
         match fs::metadata(lock_path) {
             Ok(current) => {
-                if same_file(&current, &file)? {
-                    return Ok(Some(file));
+                if same_file(&current, lock.file())? {
+                    return Ok(Some(lock));
                 }
                 // The holder unlinked the name after this open, so lock the file that holds it now.
             }
@@ -126,4 +128,30 @@ fn same_file(current: &fs::Metadata, file: &File) -> Result<bool> {
 #[cfg(not(unix))]
 fn same_file(_current: &fs::Metadata, _file: &File) -> Result<bool> {
     Ok(true)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::RemovalLock;
+    use crate::nodes::mid_spawn::MidSpawnChild;
+
+    /// Dropping a removal lock frees it even while a child still holds a copy of its
+    /// description, so the next remover is never refused because this process was starting a
+    /// child. The tree still exists, so the drop keeps the lock's name.
+    #[test]
+    fn dropping_a_removal_lock_frees_it_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let tree = directory.path().join("tree");
+        std::fs::create_dir(&tree)?;
+        let held = RemovalLock::acquire(&tree)?.expect("first remover owns the lock");
+        let child = MidSpawnChild::start()?;
+        drop(held);
+        let again = RemovalLock::acquire(&tree)?.is_some();
+        child.finish()?;
+        assert!(
+            again,
+            "the dropped removal lock stayed held through the child's copy"
+        );
+        Ok(())
+    }
 }

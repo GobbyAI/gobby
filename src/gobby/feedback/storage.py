@@ -6,11 +6,14 @@ import json
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, overload
 from uuid import uuid4
 
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.utils.json_helpers import json_dumps
+
+if TYPE_CHECKING:
+    from uuid import UUID
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,10 +77,26 @@ class FeedbackReviewStore:
     def __init__(self, db: HubDatabase) -> None:
         self.db = db
 
-    def freeze_batch(self, limit: int, *, dry_run: bool) -> tuple[str, list[FeedbackRow]] | None:
-        """Admit one review and freeze exactly its inputs before launching a reader."""
+    @overload
+    def freeze_batch(
+        self, limit: int, *, dry_run: bool
+    ) -> tuple[str, list[FeedbackRow]] | None: ...
+
+    @overload
+    def freeze_batch(
+        self, limit: int, *, dry_run: bool, review_id: UUID | None
+    ) -> tuple[str, list[FeedbackRow]] | FeedbackReviewRun | None: ...
+
+    def freeze_batch(
+        self, limit: int, *, dry_run: bool, review_id: UUID | None = None
+    ) -> tuple[str, list[FeedbackRow]] | FeedbackReviewRun | None:
+        """Freeze a new review's inputs or return the existing review for an exact ID."""
         with self.db.transaction() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('feedback-review', 0))")
+            if review_id is not None:
+                existing = self.get_run(str(review_id))
+                if existing is not None:
+                    return existing
             if conn.execute(
                 "SELECT 1 FROM feedback_review_runs WHERE status = 'running' LIMIT 1"
             ).fetchone():
@@ -91,6 +110,7 @@ class FeedbackReviewStore:
                 window_end=rows[-1].created_at,
                 rows_considered=len(rows),
                 observations=rows,
+                review_id=review_id,
             )
             return run_id, rows
 
@@ -168,9 +188,10 @@ class FeedbackReviewStore:
         window_end: datetime | None,
         rows_considered: int,
         observations: list[FeedbackRow] | None = None,
+        review_id: UUID | None = None,
     ) -> str:
         """Insert a `running` run row and return its id."""
-        run_id = str(uuid4())
+        run_id = str(review_id if review_id is not None else uuid4())
         self.db.execute(
             """
             INSERT INTO feedback_review_runs (

@@ -1,0 +1,312 @@
+//! Compiled user patterns use the linear regex engine first.
+
+use std::error::Error;
+use std::fmt;
+use std::ops::Range;
+
+/// The engine selected when compiling a user pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternEngine {
+    Linear,
+    Fancy,
+}
+
+enum CompiledEngine {
+    Linear(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+/// A reusable user pattern with its selected engine and flag metadata.
+pub struct CompiledPattern {
+    engine: CompiledEngine,
+    verbose: bool,
+}
+
+impl fmt::Debug for CompiledPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledPattern")
+            .field("engine", &self.engine())
+            .field("verbose", &self.verbose)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Byte spans for the indexed groups of a successful capture search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternCaptures {
+    spans: Vec<Option<Range<usize>>>,
+}
+
+impl PatternCaptures {
+    fn from_spans(count: usize, span: impl FnMut(usize) -> Option<Range<usize>>) -> Self {
+        Self {
+            spans: (0..count).map(span).collect(),
+        }
+    }
+
+    /// Group 0 is the whole match. Other groups can be absent from the match.
+    pub fn span(&self, index: usize) -> Option<Range<usize>> {
+        self.spans.get(index).cloned().flatten()
+    }
+}
+
+/// Why the linear engine rejected the pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearCompileErrorKind {
+    Syntax,
+    CompiledTooBig,
+    Other,
+}
+
+/// The stage at which the fallback engine rejected the pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackCompileErrorKind {
+    Parse,
+    Compile,
+    Other,
+}
+
+/// Both engines rejected the pattern. The error retains only source-free details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternIncompatible {
+    pub linear: LinearCompileErrorKind,
+    pub fallback: FallbackCompileErrorKind,
+    pub verbose: bool,
+}
+
+impl fmt::Display for PatternIncompatible {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "pattern rejected by both regex engines (linear {:?}, fallback {:?})",
+            self.linear, self.fallback
+        )
+    }
+}
+
+impl Error for PatternIncompatible {}
+
+/// A failure while searching with a compiled pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternRuntimeError {
+    InvalidStart,
+    BacktrackLimitExceeded,
+    StackOverflow,
+    Other,
+}
+
+impl fmt::Display for PatternRuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidStart => "pattern search start is not a UTF-8 boundary",
+            Self::BacktrackLimitExceeded => "pattern search exceeded the backtracking limit",
+            Self::StackOverflow => "pattern search exhausted the backtracking stack",
+            Self::Other => "fallback pattern search failed",
+        })
+    }
+}
+
+impl Error for PatternRuntimeError {}
+
+/// Compile the exact user pattern, trying the fallback only on a linear-engine error.
+pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
+    let verbose = uses_verbose_flag(pattern);
+    let engine = match regex::Regex::new(pattern) {
+        Ok(regex) => CompiledEngine::Linear(regex),
+        Err(linear) => {
+            let regex =
+                fancy_regex::Regex::new(pattern).map_err(|fallback| PatternIncompatible {
+                    linear: match linear {
+                        regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
+                        regex::Error::CompiledTooBig(_) => LinearCompileErrorKind::CompiledTooBig,
+                        _ => LinearCompileErrorKind::Other,
+                    },
+                    fallback: match fallback {
+                        fancy_regex::Error::ParseError(..) => FallbackCompileErrorKind::Parse,
+                        fancy_regex::Error::CompileError(_) => FallbackCompileErrorKind::Compile,
+                        _ => FallbackCompileErrorKind::Other,
+                    },
+                    verbose,
+                })?;
+            CompiledEngine::Fancy(regex)
+        }
+    };
+    Ok(CompiledPattern { engine, verbose })
+}
+
+impl CompiledPattern {
+    /// The engine that accepted the pattern.
+    pub fn engine(&self) -> PatternEngine {
+        match self.engine {
+            CompiledEngine::Linear(_) => PatternEngine::Linear,
+            CompiledEngine::Fancy(_) => PatternEngine::Fancy,
+        }
+    }
+
+    /// Whether an inline flag group enables verbose mode.
+    pub fn uses_verbose_flag(&self) -> bool {
+        self.verbose
+    }
+
+    /// Return the number of capture groups, excluding the whole match at index 0.
+    pub fn group_count(&self) -> usize {
+        let count = match &self.engine {
+            CompiledEngine::Linear(regex) => regex.captures_len(),
+            CompiledEngine::Fancy(regex) => regex.captures_len(),
+        };
+        count - 1
+    }
+
+    /// Return the index of a named capture group, if the pattern defines it.
+    pub fn group_index(&self, name: &str) -> Option<usize> {
+        match &self.engine {
+            CompiledEngine::Linear(regex) => regex
+                .capture_names()
+                .position(|candidate| candidate == Some(name)),
+            CompiledEngine::Fancy(regex) => regex
+                .capture_names()
+                .position(|candidate| candidate == Some(name)),
+        }
+    }
+
+    /// Search the subject using the engine selected at compile time.
+    pub fn search(&self, subject: &str) -> Result<bool, PatternRuntimeError> {
+        self.search_with_fallback(subject, fancy_regex::Regex::is_match)
+    }
+
+    fn search_with_fallback(
+        &self,
+        subject: &str,
+        fallback_search: impl FnOnce(&fancy_regex::Regex, &str) -> fancy_regex::Result<bool>,
+    ) -> Result<bool, PatternRuntimeError> {
+        match &self.engine {
+            CompiledEngine::Linear(regex) => Ok(regex.is_match(subject)),
+            CompiledEngine::Fancy(regex) => {
+                fallback_search(regex, subject).map_err(fallback_runtime_error)
+            }
+        }
+    }
+
+    /// Exercise the fallback error mapping without changing search limits.
+    #[doc(hidden)]
+    pub fn search_with_injected_fallback_error(
+        &self,
+        subject: &str,
+        error: fancy_regex::Error,
+    ) -> Result<bool, PatternRuntimeError> {
+        self.search_with_fallback(subject, |_, _| Err(error))
+    }
+
+    /// Search the full subject from a UTF-8 byte boundary and return its capture spans.
+    /// The portion before `start` remains visible to anchors and lookbehind.
+    pub fn captures_at(
+        &self,
+        subject: &str,
+        start: usize,
+    ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
+        self.captures_at_with_fallback(subject, start, |regex| {
+            regex.captures_from_pos(subject, start)
+        })
+    }
+
+    fn captures_at_with_fallback<'subject>(
+        &self,
+        subject: &'subject str,
+        start: usize,
+        fallback_captures: impl FnOnce(
+            &fancy_regex::Regex,
+        )
+            -> fancy_regex::Result<Option<fancy_regex::Captures<'subject>>>,
+    ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
+        if !subject.is_char_boundary(start) {
+            return Err(PatternRuntimeError::InvalidStart);
+        }
+        match &self.engine {
+            CompiledEngine::Linear(regex) => {
+                Ok(regex.captures_at(subject, start).map(|captures| {
+                    PatternCaptures::from_spans(captures.len(), |index| {
+                        captures.get(index).map(|found| found.range())
+                    })
+                }))
+            }
+            CompiledEngine::Fancy(regex) => Ok(fallback_captures(regex)
+                .map_err(fallback_runtime_error)?
+                .map(|captures| {
+                    PatternCaptures::from_spans(captures.len(), |index| {
+                        captures.get(index).map(|found| found.start()..found.end())
+                    })
+                })),
+        }
+    }
+
+    /// Exercise capture error mapping without changing search limits.
+    #[doc(hidden)]
+    pub fn captures_at_with_injected_fallback_error(
+        &self,
+        subject: &str,
+        start: usize,
+        error: fancy_regex::Error,
+    ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
+        self.captures_at_with_fallback(subject, start, |_| Err(error))
+    }
+}
+
+fn fallback_runtime_error(error: fancy_regex::Error) -> PatternRuntimeError {
+    match error {
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded) => {
+            PatternRuntimeError::BacktrackLimitExceeded
+        }
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::StackOverflow) => {
+            PatternRuntimeError::StackOverflow
+        }
+        _ => PatternRuntimeError::Other,
+    }
+}
+
+// Scan flag-group syntax because an engine may reject the pattern before
+// exposing flags. Ignore escaped text, character classes and group comments.
+fn uses_verbose_flag(pattern: &str) -> bool {
+    let mut rest = pattern.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = match (byte, tail) {
+            (b'\\', [_, rest @ ..]) => rest,
+            (b'[', tail) => {
+                let tail = tail.strip_prefix(b"^").unwrap_or(tail);
+                let tail = tail.strip_prefix(b"]").unwrap_or(tail);
+                after_unescaped(tail, b']')
+            }
+            (b'(', [b'?', b'#', comment @ ..]) => after_unescaped(comment, b')'),
+            (b'(', [b'?', flags @ ..]) if enables_verbose(flags) => return true,
+            _ => tail,
+        };
+    }
+    false
+}
+
+fn enables_verbose(flags: &[u8]) -> bool {
+    let tail = after_flag_letters(flags);
+    let enabled = &flags[..flags.len() - tail.len()];
+    let tail = tail.strip_prefix(b"-").map_or(tail, after_flag_letters);
+    enabled.contains(&b'x') && matches!(tail.first(), Some(b')' | b':'))
+}
+
+fn after_flag_letters(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .position(|byte| !b"aiLmRsUux".contains(byte))
+        .unwrap_or(bytes.len());
+    &bytes[end..]
+}
+
+fn after_unescaped(mut bytes: &[u8], delimiter: u8) -> &[u8] {
+    while let Some((&byte, tail)) = bytes.split_first() {
+        if byte == delimiter {
+            return tail;
+        }
+        bytes = match (byte, tail) {
+            (b'\\', [_, rest @ ..]) => rest,
+            _ => tail,
+        };
+    }
+    bytes
+}

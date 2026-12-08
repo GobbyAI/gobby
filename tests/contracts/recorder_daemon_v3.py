@@ -181,11 +181,15 @@ def _backend_port_is_free(port: int) -> bool:
 
 
 def _free_port_pair() -> tuple[int, int]:
-    """Return two distinct front-door ports, each with its backend port free (as e2e_config)."""
+    """Return two front-door ports, each with its backend port free (as e2e_config).
+
+    The four ports, each public port and its backend at +100, must be distinct: a public port
+    on the other's backend puts the front door's listener on the worker's bind.
+    """
     ports: list[int] = []
     while len(ports) < 2:
         port = e2e.find_free_port()
-        if any(abs(port - taken) < 100 for taken in ports) or not _backend_port_is_free(port):
+        if any(abs(port - taken) <= 100 for taken in ports) or not _backend_port_is_free(port):
             continue
         ports.append(port)
     return ports[0], ports[1]
