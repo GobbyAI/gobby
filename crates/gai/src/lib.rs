@@ -30,6 +30,7 @@ pub struct AiState {
     secrets: Arc<dyn SecretSource>,
     host: Arc<dyn AiHost>,
     version_gate: VersionGate,
+    pub(crate) embedding_cache: llm::embed_cache::EmbeddingCache,
 }
 
 impl AiState {
@@ -43,6 +44,7 @@ impl AiState {
             secrets,
             host,
             version_gate: VersionGate::default(),
+            embedding_cache: llm::embed_cache::EmbeddingCache::default(),
         })
     }
 

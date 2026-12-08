@@ -4,20 +4,20 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 
 use crate::AiState;
+use crate::llm::embed::{BODY_LIMIT, generate_embeddings};
 use crate::llm::status::{embedding_status, embeddings_doctor};
 
 pub fn handlers(state: Arc<AiState>) -> Router {
     Router::new()
-        .route("/api/embeddings", post(not_implemented))
+        .route(
+            "/api/embeddings",
+            post(generate_embeddings).layer(DefaultBodyLimit::max(BODY_LIMIT)),
+        )
         .route("/api/embeddings/status", get(embedding_status))
         .route("/api/embeddings/doctor", get(embeddings_doctor))
         .with_state(state)
-}
-
-async fn not_implemented() -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
 }

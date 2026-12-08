@@ -2504,11 +2504,13 @@ name = "gobby-ai"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "base64",
  "bytes",
  "gobby-core",
  "gobby-runtime",
  "gobby-test-support",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
  "tower-service",
  "winapi-util",

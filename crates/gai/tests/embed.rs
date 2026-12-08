@@ -463,7 +463,7 @@ async fn embed_cache_and_rate_limit_match_python() {
     .await;
     let (app, host, _tx) = router(
         Some(configured_values()),
-        (0..6).map(|_| {
+        (0..18).map(|_| {
             reply(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"error":{"message":"synthetic rate limit"}}),
@@ -482,12 +482,28 @@ async fn embed_cache_and_rate_limit_match_python() {
     .await;
     {
         let calls = host.calls.lock().unwrap();
-        assert_eq!(calls.len(), 6);
+        assert_eq!(calls.len(), 18);
         let intervals: Vec<_> = calls
             .windows(2)
             .map(|window| window[1].0.duration_since(window[0].0))
             .collect();
-        assert_eq!(intervals, [1, 2, 4, 8, 16].map(Duration::from_secs));
+        // Each of six application attempts contains the SDK's two retries.
+        // The scripted jitter midpoint is .875 for SDK and 1.0 for application.
+        let mut expected = Vec::new();
+        for attempt in 0..6 {
+            expected.extend([Duration::from_micros(437_500), Duration::from_millis(875)]);
+            if attempt < 5 {
+                expected.push(Duration::from_secs(1 << attempt));
+            }
+        }
+        assert_eq!(intervals.len(), expected.len());
+        for (actual, expected) in intervals.into_iter().zip(expected) {
+            // Tokio's timer wheel has millisecond granularity.
+            assert!(
+                actual.abs_diff(expected) <= Duration::from_millis(1),
+                "retry interval {actual:?} vs {expected:?}"
+            );
+        }
     }
     let (app, host, tx) = router(
         Some(configured_values()),
@@ -554,6 +570,18 @@ async fn embed_cache_and_rate_limit_match_python() {
     assert_response(app, &input, &expected, "changed endpoint").await;
     assert_eq!(host.recorded().len(), 6);
     assert_eq!(host.recorded()[5]["path"], "/other/embeddings");
+    let (app, host, _tx) = router(Some(configured_values()), [pair()]);
+    assert_response(
+        app,
+        &json!({"input":["first","second","first"]}),
+        &envelope(200, json!({"embeddings":[[0.25,0.5],[0.75,1.0],[0.25,0.5]],"model":"synthetic-embed","dim":2})),
+        "same-batch duplicate mapping",
+    ).await;
+    assert_eq!(host.recorded().len(), 1);
+    assert_eq!(
+        host.recorded()[0]["body"]["input"],
+        json!(["first", "second"])
+    );
 }
 
 #[tokio::test]
