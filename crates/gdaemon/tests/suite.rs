@@ -120,6 +120,9 @@ mod http_contracts;
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
 
+#[path = "sessions_ports.rs"]
+mod sessions_ports;
+
 #[path = "http_replay/mod.rs"]
 mod http_replay;
 
