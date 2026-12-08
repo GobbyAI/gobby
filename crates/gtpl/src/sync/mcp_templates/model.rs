@@ -17,6 +17,8 @@ pub(super) struct Template {
     pub params: Vec<Param>,
     require_one_of: Vec<Vec<String>>,
     require_when: Vec<RequireWhen>,
+    browser_policy: Option<Value>,
+    runtime_launch: Option<Value>,
 }
 
 pub(super) struct Param {
@@ -114,11 +116,13 @@ impl Template {
             params,
             require_one_of,
             require_when,
+            browser_policy: fields.get("browser_policy").cloned(),
+            runtime_launch: fields.get("runtime_launch").cloned(),
         })
     }
 
     pub(super) fn definition(&self) -> Value {
-        json!({
+        let mut definition = json!({
             "name": self.name,
             "description": self.description,
             "version": self.version,
@@ -137,7 +141,17 @@ impl Template {
             })).collect::<Vec<_>>(),
             "runtime_hook": self.config.runtime_hook,
             "override": self.override_bundled,
-        })
+        });
+        // Preserve declared metadata without interpreting it during publication.
+        for (key, value) in [
+            ("browser_policy", &self.browser_policy),
+            ("runtime_launch", &self.runtime_launch),
+        ] {
+            if let Some(value) = value {
+                definition[key] = value.clone();
+            }
+        }
+        definition
     }
 
     pub(super) fn reference_names(&self, values: &TextMap) -> BTreeSet<String> {

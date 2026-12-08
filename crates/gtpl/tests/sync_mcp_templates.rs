@@ -492,6 +492,41 @@ fn template_yaml(name: &str, version: u32, extra: &str) -> String {
 }
 
 #[test]
+fn mcp_template_sync_preserves_inert_definition_metadata() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    fixture.apply_files(&json!({
+        format!("{TEMPLATE_ROOT}/fields.yaml"): template_yaml(
+            "synth-fields", 1,
+            "browser_policy:\n  denied_tools: [synthetic-tool]\nruntime_launch:\n  config_file:\n    content: {label: inert}\n"
+        ),
+        format!("{TEMPLATE_ROOT}/legacy.yaml"): template_yaml("synth-legacy", 1, ""),
+    }));
+    let result = fixture.sync(&Value::Null);
+    assert_eq!(result["synced"], 2);
+    assert_eq!(result["errors"], json!([]));
+    let rows = fixture.rows();
+    let templates = rows["mcp_server_templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 2);
+    assert_eq!(templates[0]["name"], "synth-fields");
+    let definition = &templates[0]["definition"];
+    assert_eq!(
+        definition["browser_policy"],
+        json!({"denied_tools": ["synthetic-tool"]}),
+    );
+    assert_eq!(
+        definition["runtime_launch"],
+        json!({"config_file": {"content": {"label": "inert"}}}),
+    );
+    assert_eq!(templates[1]["name"], "synth-legacy");
+    assert!(templates[1]["definition"].get("browser_policy").is_none());
+    assert!(templates[1]["definition"].get("runtime_launch").is_none());
+    assert_eq!(rows["mcp_servers"], json!([]));
+}
+
+#[test]
 fn stale_fence_refuses_mcp_template_publication_and_orphan_cleanup() {
     let Some(database) = isolated_database() else {
         return;
