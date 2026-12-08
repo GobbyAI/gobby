@@ -382,9 +382,13 @@ fn user_pattern_end_anchor_matches_python() {
     let fixture = matching_fixture();
     let rows = fixture["end_anchor"].as_array().expect("end-anchor rows");
     assert_eq!(rows.len(), 17, "recorded end-anchor rows");
+    // A row whose pattern the handler rejects (it panics) is a mismatch, never a skip.
     let mismatches: Vec<&str> = rows
         .iter()
-        .filter(|row| observe_row(run, row) != row["expect"])
+        .filter(|row| {
+            !std::panic::catch_unwind(|| observe_row(run, row))
+                .is_ok_and(|observed| observed == row["expect"])
+        })
         .map(|row| row["id"].as_str().expect("row id"))
         .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
