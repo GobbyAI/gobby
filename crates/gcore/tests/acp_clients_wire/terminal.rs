@@ -138,6 +138,12 @@ mod tree {
     /// Runs the dialogue; a live tree's wait for exit (102) times out after two seconds, so a
     /// kill or release that follows it finds the tree recorded.
     async fn run(leave: bool, keep: &[i64], extra: &[(i64, &str)]) -> Run {
+        let in_dialogue = keep.contains(&KILL) || keep.contains(&RELEASE);
+        observe(leave, keep, extra, in_dialogue).await
+    }
+
+    /// [`run`], judging the reap before the client stops when `before_stop` is set.
+    async fn observe(leave: bool, keep: &[i64], extra: &[(i64, &str)], before_stop: bool) -> Run {
         let fixture = Fixture::new("grok_terminal_lifecycle");
         fs::write(fixture.cwd.join("hold"), b"").expect("tree hold marker");
         lifecycle(&fixture, leave, keep, extra);
@@ -150,12 +156,11 @@ mod tree {
             .expect("start ACP");
         let events = prompt(&mut client).await;
         let tree = recorded(&fixture.cwd).await;
-        let in_dialogue = keep.contains(&KILL) || keep.contains(&RELEASE);
-        let before_stop = in_dialogue && gone(&tree).await;
+        let early = before_stop && gone(&tree).await;
         client.stop().await;
         events.expect("finish ACP prompt");
-        let reaped = if in_dialogue {
-            before_stop
+        let reaped = if before_stop {
+            early
         } else {
             gone(&tree).await
         };
@@ -226,6 +231,21 @@ mod tree {
         );
     }
 
+    /// One containment model (ruling 420de903): a process the command backgrounds ends when
+    /// the command exits, with no kill, release or stop.
+    #[tokio::test]
+    async fn leader_exit_ends_what_it_backgrounded() {
+        let run = observe(true, &[101, 102], &[], true).await;
+        assert_eq!(
+            response(&run.capture, 102)["result"],
+            json!({"exitCode": 0, "signal": null})
+        );
+        assert!(
+            run.reaped,
+            "the leader's exit left its backgrounded descendant running"
+        );
+    }
+
     #[tokio::test]
     async fn spawn_failures_keep_the_python_error_text() {
         use std::os::unix::fs::PermissionsExt;
@@ -250,6 +270,35 @@ mod tree {
             assert_eq!(error["code"], -32000, "{name}");
             assert_eq!(error["message"], expected, "{name}");
         }
+    }
+}
+
+/// A NUL in an argument or an env value keeps std's own refusal text, which carries no OS
+/// error number.
+#[tokio::test]
+async fn nul_in_terminal_inputs_keeps_the_std_error_text() {
+    let fixture = Fixture::new("grok_terminal_refuses_relative_cwd");
+    let mut script = fixture.expected.clone();
+    for (args, env) in [
+        (json!(["-c", "pass", "nul\u{0}byte"]), Value::Null),
+        (
+            json!(["-c", "pass"]),
+            json!({"FIXTURE_VALUE": "nul\u{0}byte"}),
+        ),
+    ] {
+        let create = script["lines"]
+            .as_array_mut()
+            .expect("fixture dialogue")
+            .iter_mut()
+            .find(|line| line["json"]["method"] == "terminal/create")
+            .expect("terminal create");
+        create["json"]["params"]["args"] = args;
+        create["json"]["params"]["env"] = env;
+        create["json"]["params"]["cwd"] = json!("@ROOT@/work");
+        fixture.write_script(&script);
+        let error = create_error(&fixture).await;
+        assert_eq!(error["code"], -32000);
+        assert_eq!(error["message"], "nul byte found in provided data");
     }
 }
 
