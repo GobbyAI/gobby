@@ -1051,6 +1051,7 @@ async def test_frame_queue_overflow_closes_socket_for_all_attachments(
     att_b = await _attach(harness, ws, second_native, request_id="qb")
     await _until(lambda: len(harness.frame_list) == 2)
     frame_a = _frame_for(harness, harness.native_row)
+    frame_b = _frame_for(harness, second_native)
     ws.gate = asyncio.Event()
     for index in range(80):
         await frame_a.queue.put(
@@ -1072,6 +1073,7 @@ async def test_frame_queue_overflow_closes_socket_for_all_attachments(
     )
     assert harness.server.lease_registry.get(att_a) is None
     assert harness.server.lease_registry.get(att_b) is None
+    await _until(lambda: frame_a.closed and frame_b.closed, timeout=8.0)
 
 
 @pytest.mark.asyncio

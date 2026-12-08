@@ -131,6 +131,7 @@ class _Attachment:
     resize_seq: int = 0
     viewport: tuple[int, int] | None = None
     scroll_offset: int = 0
+    closing: bool = False
     finalized: bool = False
     write_high_water: int = -1
     writes: OrderedDict[int, _WriteRecord] = field(default_factory=OrderedDict)
@@ -416,12 +417,25 @@ class TerminalLeaseRegistry:
 
     def get(self, attachment_id: str) -> _Attachment | None:
         record = self._attachments.get(attachment_id)
-        if record is None or record.finalized:
+        if record is None or record.closing or record.finalized:
             return None
         return record
 
+    def begin_finalization(self, attachment_id: str) -> None:
+        """Revoke new work while transport closes and locked cleanup waits."""
+        record = self.get(attachment_id)
+        if record is not None:
+            record.closing = True
+
+    def begin_websocket_finalization(self, websocket: object) -> None:
+        for attachment_id in self._by_websocket.get(websocket, ()):
+            self.begin_finalization(attachment_id)
+
     def holder(self, terminal_id: str) -> str | None:
-        return self._lease(terminal_id).holder
+        attachment_id = self._lease(terminal_id).holder
+        if attachment_id is not None and self.get(attachment_id) is not None:
+            return attachment_id
+        return None
 
     def holder_info(self, terminal_id: str) -> dict[str, str | None] | None:
         attachment_id = self.holder(terminal_id)
@@ -701,7 +715,7 @@ class TerminalLeaseRegistry:
         # its grid. A native terminal that nothing but web viewers watch has no
         # such client to protect and no lease holder to size it, so its watchers
         # size it and the latest resize wins.
-        holder = self._lease(terminal_id).holder
+        holder = self.holder(terminal_id)
         sized = [
             record for record in self._live_viewers(terminal_id) if record.geometry is not None
         ]
@@ -733,7 +747,7 @@ class TerminalLeaseRegistry:
         return [
             record
             for record in self._attachments.values()
-            if record.terminal_id == terminal_id and not record.finalized
+            if record.terminal_id == terminal_id and not record.closing and not record.finalized
         ]
 
     def _bump(self, lease: _Lease) -> None:

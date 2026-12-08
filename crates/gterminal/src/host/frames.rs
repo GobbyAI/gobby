@@ -154,10 +154,11 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<HostState>) {
                         host_terminal_id,
                         reservation_id,
                     } => {
-                        match state.attach(
+                        match state.replace_attachment(
+                            attachment_id,
                             &host_terminal_id,
                             reservation_id,
-                                encoding,
+                            encoding,
                             viewport.0,
                             viewport.1,
                         )

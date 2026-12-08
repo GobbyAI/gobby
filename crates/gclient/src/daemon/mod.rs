@@ -282,6 +282,10 @@ pub enum DaemonEvent {
         attachment_id: String,
         payload: Value,
     },
+    AttachmentProtocolError {
+        attachment_id: String,
+        error: DaemonError,
+    },
     Output(Value),
     Frame(Value),
     AttachHistory(Value),

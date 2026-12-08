@@ -547,8 +547,22 @@ impl HostState {
         self.events.subscribe(since).await
     }
 
+    #[cfg(test)]
     pub async fn attach(
         &self,
+        host_terminal_id: &str,
+        reservation_id: Option<String>,
+        encoding: RenderEncoding,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(u64, FrameMailbox), &'static str> {
+        self.replace_attachment(None, host_terminal_id, reservation_id, encoding, rows, cols)
+            .await
+    }
+
+    pub(super) async fn replace_attachment(
+        &self,
+        previous_id: Option<u64>,
         host_terminal_id: &str,
         reservation_id: Option<String>,
         encoding: RenderEncoding,
@@ -566,16 +580,21 @@ impl HostState {
             .get(host_terminal_id)
             .cloned()
             .ok_or("not_found")?;
+        let previous = previous_id.and_then(|id| inner.attachments.get(&id));
+        let replacing_user_here = previous.is_some_and(|attachment| {
+            attachment.host_terminal_id == host_terminal_id && attachment.reservation_id.is_none()
+        });
         let user_count = inner
             .terminals
             .get(&identity)
             .map(|s| s.user_attachments.len())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_sub(usize::from(replacing_user_here));
         if reservation_id.is_none() {
             if user_count as u32 >= self.config.max_attachments_per_terminal {
                 return Err("capacity");
             }
-            let queue_used = inner.attachments.len() as u32;
+            let queue_used = (inner.attachments.len() - usize::from(previous.is_some())) as u32;
             if queue_used
                 >= self
                     .config
@@ -594,6 +613,9 @@ impl HostState {
         let mailbox = FrameMailbox::new();
         let id = inner.next_attachment;
         inner.next_attachment = id.checked_add(1).ok_or("capacity")?;
+        if let Some(previous_id) = previous_id {
+            Self::detach_locked(&mut inner, previous_id);
+        }
         inner.attachments.insert(
             id,
             Attachment {
@@ -633,6 +655,10 @@ impl HostState {
 
     pub async fn detach(&self, attachment_id: u64) {
         let mut inner = self.inner.lock().await;
+        Self::detach_locked(&mut inner, attachment_id);
+    }
+
+    fn detach_locked(inner: &mut Inner, attachment_id: u64) {
         let Some(att) = inner.attachments.remove(&attachment_id) else {
             return;
         };

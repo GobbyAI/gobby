@@ -95,7 +95,7 @@ where
     check_safe_int(&value).map_err(serde::de::Error::custom)
 }
 
-fn walk_safe_ints(payload: &Value) -> Result<(), WsCodecError> {
+pub(super) fn walk_safe_ints(payload: &Value) -> Result<(), WsCodecError> {
     match payload {
         Value::Object(map) => {
             for (key, value) in map {
@@ -155,11 +155,16 @@ pub fn encode_text(message: &Value) -> Result<String, WsCodecError> {
 
 /// Parse a canonical protocol payload.
 pub fn decode_message(raw: &[u8]) -> Result<Value, WsCodecError> {
+    let parsed = decode_object(raw)?;
+    walk_safe_ints(&parsed)?;
+    Ok(parsed)
+}
+
+pub(super) fn decode_object(raw: &[u8]) -> Result<Value, WsCodecError> {
     let parsed: Value = super::nested_json::from_slice_nested(raw)?;
     if !parsed.is_object() {
         return Err(WsCodecError::NotObject);
     }
-    walk_safe_ints(&parsed)?;
     Ok(parsed)
 }
 

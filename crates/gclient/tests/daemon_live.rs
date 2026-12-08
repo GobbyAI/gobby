@@ -1298,6 +1298,13 @@ async fn malformed_attachment_message_keeps_unrelated_output_on_the_same_socket(
         .expect("connect");
     let (before, mut events) = daemon.subscribe();
     mock.wait_for_websocket().await;
+    for attachment_id in ["bad-attachment", "healthy-attachment"] {
+        mock.send_event(json!({
+            "type": "terminal_attach_result",
+            "success": true,
+            "attachment_id": attachment_id,
+        }));
+    }
     mock.send_event(json!({
         "type": "terminal_control_result",
         "attachment_id": "bad-attachment",
@@ -1312,10 +1319,16 @@ async fn malformed_attachment_message_keeps_unrelated_output_on_the_same_socket(
         "data": "still connected",
     }));
 
-    let next = timeout(Duration::from_secs(2), async {
+    let (next, affected_attachment) = timeout(Duration::from_secs(2), async {
+        let mut affected = None;
         loop {
             match events.recv().await.expect("daemon event") {
-                event @ (DaemonEvent::Output(_) | DaemonEvent::Disconnected { .. }) => break event,
+                DaemonEvent::AttachmentProtocolError { attachment_id, .. } => {
+                    affected = Some(attachment_id);
+                }
+                event @ (DaemonEvent::Output(_) | DaemonEvent::Disconnected { .. }) => {
+                    break (event, affected)
+                }
                 _ => {}
             }
         }
@@ -1327,6 +1340,7 @@ async fn malformed_attachment_message_keeps_unrelated_output_on_the_same_socket(
             if value["attachment_id"] == "healthy-attachment" && value["data"] == "still connected"),
         "a malformed reply interrupted an unrelated attachment: {next:?}",
     );
+    assert_eq!(affected_attachment.as_deref(), Some("bad-attachment"));
     let (after, _) = daemon.subscribe();
     assert!(after.ready);
     assert_eq!(after.generation, before.generation);

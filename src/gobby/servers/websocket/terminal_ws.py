@@ -259,19 +259,36 @@ class TerminalWsMixin(TerminalWriteMixin):
         )
         lease_acquired = time.monotonic()
         locator: AttachLocator | None = None
-        if str(delivery) == "direct":
-            locator, failure = await self._resolve_attach_locator(row)
-            if (
-                failure is None
-                and locator is not None
-                and not locator.is_valid_for_direct(row.backend)
-            ):
-                failure = _log_proxy_attach_failure(row.id, "locator_invalid")
-        else:
-            failure = await self._start_proxy_attach(websocket, row, record, encoding)
-        transport_ready = time.monotonic()
-        if failure is not None:
-            await registry.finalize(record.attachment_id, failure)
+        proxy = self._proxy()
+        try:
+            if str(delivery) == "direct":
+                locator, failure = await self._resolve_attach_locator(row)
+                if (
+                    failure is None
+                    and locator is not None
+                    and not locator.is_valid_for_direct(row.backend)
+                ):
+                    failure = _log_proxy_attach_failure(row.id, "locator_invalid")
+            else:
+                failure = await self._start_proxy_attach(websocket, row, record, encoding)
+            transport_ready = time.monotonic()
+            if failure is not None:
+                await proxy.finalize_attachment(record.attachment_id, failure)
+                await registry.finalize(record.attachment_id, failure)
+                await self._send_json(
+                    websocket,
+                    {
+                        "type": "terminal_attach_result",
+                        "request_id": request_id,
+                        "terminal_id": terminal_id,
+                        "attachment_id": record.attachment_id,
+                        "success": False,
+                        "code": failure,
+                        "reason": PROXY_ATTACH_FAILURE_REASONS[failure],
+                    },
+                )
+                log_slow(failure, row.id, row_loaded, lease_acquired, transport_ready)
+                return
             await self._send_json(
                 websocket,
                 {
@@ -279,40 +296,30 @@ class TerminalWsMixin(TerminalWriteMixin):
                     "request_id": request_id,
                     "terminal_id": terminal_id,
                     "attachment_id": record.attachment_id,
-                    "success": False,
-                    "code": failure,
-                    "reason": PROXY_ATTACH_FAILURE_REASONS[failure],
+                    "rows": row.rows or 24,
+                    "cols": row.cols or 80,
+                    "backend": row.backend,
+                    "frame_delivery": record.frame_delivery,
+                    "direct": None if locator is None else locator.direct_block(),
+                    # Direct clients negotiate with the host behind their locator.
+                    # Proxy clients get the capabilities the daemon relays.
+                    "host_capabilities": (
+                        list(getattr(self.terminal_host_manager, "capabilities", ()))
+                        if locator is not None
+                        else self._relayed_host_capabilities(row.backend)
+                    ),
+                    "lease_generation": registry.generation(terminal_id),
+                    "lease_holder": registry.holder_info(terminal_id),
+                    "success": True,
                 },
             )
-            log_slow(failure, row.id, row_loaded, lease_acquired, transport_ready)
-            return
-        await self._send_json(
-            websocket,
-            {
-                "type": "terminal_attach_result",
-                "request_id": request_id,
-                "terminal_id": terminal_id,
-                "attachment_id": record.attachment_id,
-                "rows": row.rows or 24,
-                "cols": row.cols or 80,
-                "backend": row.backend,
-                "frame_delivery": record.frame_delivery,
-                "direct": None if locator is None else locator.direct_block(),
-                # What the frame host behind `direct` accepts beyond the base
-                # protocol; a direct client sends nothing else on that stream.
-                # A proxied native pane gets what the daemon relays for it
-                # (`terminal_set_theme`).
-                "host_capabilities": (
-                    list(getattr(self.terminal_host_manager, "capabilities", ()))
-                    if locator is not None
-                    else self._relayed_host_capabilities(row.backend)
-                ),
-                "lease_generation": registry.generation(terminal_id),
-                "lease_holder": registry.holder_info(terminal_id),
-                "success": True,
-            },
-        )
-        self._proxy().start_pump(record.attachment_id)
+            proxy.start_pump(record.attachment_id)
+        except (Exception, asyncio.CancelledError):
+            try:
+                await proxy.finalize_attachment(record.attachment_id, "attach_reply_failed")
+            finally:
+                await registry.finalize(record.attachment_id, "attach_reply_failed")
+            raise
         log_slow("success", row.id, row_loaded, lease_acquired, transport_ready)
 
     async def _handle_terminal_detach(self, websocket: Any, data: dict[str, Any]) -> None:
@@ -653,12 +660,16 @@ class TerminalWsMixin(TerminalWriteMixin):
             if getattr(self, "_terminal_shutdown_in_progress", False)
             else "ws_close"
         )
-        events = await self._leases().finalize_websocket(websocket, reason)
+        registry = self._leases()
+        registry.begin_websocket_finalization(websocket)
+        try:
+            hub = getattr(self, "_proxy_hub", None)
+            if hub is not None:
+                await hub.drop_socket(websocket, reason)
+        finally:
+            events = await registry.finalize_websocket(websocket, reason)
         for event in events:
             await self._apply_terminal_sizing(event.terminal_id, event.sizing)
-        hub = getattr(self, "_proxy_hub", None)
-        if hub is not None:
-            await hub.drop_socket(websocket, "ws_close")
 
     async def _cleanup_terminals(self) -> None:
         hub = getattr(self, "_proxy_hub", None)

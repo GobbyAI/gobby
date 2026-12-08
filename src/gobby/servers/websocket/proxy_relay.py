@@ -377,19 +377,28 @@ class ProxyHub:
 
         await self._owner._leases().publish_lifecycle(event, publish)
 
-    async def finalize_attachment(self, attachment_id: str, reason: str) -> None:
+    def _take_attachment(self, attachment_id: str) -> ProxyAttachment | None:
         record = self.attachments.pop(attachment_id, None)
         if record is None:
-            return
+            return None
+        self._owner._leases().begin_finalization(attachment_id)
         owned = self.by_socket.get(record.websocket)
         if owned is not None:
             owned.discard(attachment_id)
-        event = await self._owner._leases().finalize(attachment_id, reason)
         task = record.task
         record.task = None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
-        await close_frame_quietly(record.frame)
+        return record
+
+    async def finalize_attachment(self, attachment_id: str, reason: str) -> None:
+        record = self._take_attachment(attachment_id)
+        if record is None:
+            return
+        try:
+            await close_frame_quietly(record.frame)
+        finally:
+            event = await self._owner._leases().finalize(attachment_id, reason)
         if event is None:
             return
         await self._owner._apply_terminal_sizing(event.terminal_id, event.sizing)
@@ -400,34 +409,37 @@ class ProxyHub:
             "reason": event.reason,
             "lease_generation": event.lease_generation,
         }
-        if reason in {"relay_overflow", "reserve_overflow", "ws_close"}:
+        if reason in {"relay_overflow", "reserve_overflow", "ws_close", "attach_reply_failed"}:
             return
         await self.emit_lifecycle(record.websocket, payload)
 
+    async def _drop_socket_attachments(self, websocket: Any, reason: str) -> None:
+        ids = self.by_socket.pop(websocket, set())
+        records = [record for aid in ids if (record := self._take_attachment(aid)) is not None]
+        try:
+            await asyncio.gather(*(close_frame_quietly(record.frame) for record in records))
+        finally:
+            events = [
+                await self._owner._leases().finalize(record.attachment_id, reason)
+                for record in records
+            ]
+            for event in events:
+                if event is not None:
+                    await self._owner._apply_terminal_sizing(event.terminal_id, event.sizing)
+
     async def drop_socket(self, websocket: Any, reason: str) -> None:
-        ids = list(self.by_socket.pop(websocket, set()))
-        for attachment_id in ids:
-            await self.finalize_attachment(attachment_id, reason)
         relay = self.relays.pop(websocket, None)
-        if relay is not None and not relay.closed:
-            await relay.shutdown(reason)
+        try:
+            await self._drop_socket_attachments(websocket, reason)
+        finally:
+            if relay is not None and not relay.closed:
+                await relay.shutdown(reason)
 
     async def _on_socket_fail(self, websocket: Any, reason: str) -> None:
-        ids = list(self.by_socket.get(websocket, set()))
-        for attachment_id in ids:
-            event = await self._owner._leases().finalize(attachment_id, reason)
-            if event is not None:
-                await self._owner._apply_terminal_sizing(event.terminal_id, event.sizing)
-            record = self.attachments.pop(attachment_id, None)
-            if record is None:
-                continue
-            await close_frame_quietly(record.frame)
-            if record.task is not None and record.task is not asyncio.current_task():
-                record.task.cancel()
-        self.by_socket.pop(websocket, None)
         relay = self.relays.pop(websocket, None)
         if relay is not None:
             relay.closed = True
+        await self._drop_socket_attachments(websocket, reason)
 
     async def _pump(self, record: ProxyAttachment) -> None:
         reconnected = False

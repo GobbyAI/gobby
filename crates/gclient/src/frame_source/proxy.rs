@@ -236,6 +236,12 @@ impl ProxyFrameSource {
                     .to_string(),
             }),
             DaemonEvent::Lagged => Err(FrameError::Lag),
+            DaemonEvent::AttachmentProtocolError {
+                attachment_id,
+                error,
+            } if attachment_id == self.attachment_id => {
+                Err(FrameError::Protocol(error.to_string()))
+            }
             DaemonEvent::Disconnected { error, .. } => Err(FrameError::Protocol(error.to_string())),
             _ => Ok(None),
         }
