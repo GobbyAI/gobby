@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_generation_invalid_config",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:2333c2992aca383bc923f5a845036f3757b1d114"
+  ],
+  "ledger_key": "HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/generation-endpoints/corpus/activate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "protocol": "vllm",
+      "wire_api": "chat-completions",
+      "api_base": "https://generation.corpus.test/v1",
+      "model": "   "
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Value error, model must be set for generation endpoints"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

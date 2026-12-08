@@ -392,11 +392,9 @@ already-created registry continue to use the live per-epoch configuration contra
 | pipelines.nesting_depth_limit | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField number input | live | keep | automation-workflows |  |
 | voice.enabled | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField toggle | live | keep | chat-voice |  |
 | voice.tts_enabled | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField toggle | live | keep | chat-voice |  |
-| voice.tts_provider | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField text/password input | missing-validation | fix | chat-voice | currently supports chatterbox but rendered as free text |
+| voice.tts_provider | DaemonConfig schema via /api/config/schema; save via /api/config/values | Chat Voice Settings provider selector | live | keep | chat-voice | Crane is the available provider |
 | voice.tts_reference_audio | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField text/password input | live | keep | chat-voice |  |
 | voice.tts_reference_text | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField text/password input | live | keep | chat-voice |  |
-| voice.tts_temperature | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField number input | live | keep | chat-voice |  |
-| voice.tts_chatterbox_max_generation_tokens | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField number input | live | keep | chat-voice |  |
 | voice.tts_clause_max_chars | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField number input | live | keep | chat-voice |  |
 | voice.tts_device | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField text/password input | missing-validation | fix | chat-voice | bounded device selector but rendered as free text |
 | voice.stt_enabled | DaemonConfig schema via /api/config/schema; save via /api/config/values | ConfigFormTab -> SchemaField toggle | live | keep | chat-voice |  |
@@ -523,7 +521,6 @@ These are the rows that P13 must either fix before/while building the overlay or
 | ui_settings.defaultChatMode | Backend persists arbitrary strings; frontend normalizes with CHAT_MODES. | chat-voice |
 | search.mode | bounded to keyword/embedding/auto/hybrid but rendered as free text | runtime-infrastructure |
 | ui.mode | bounded to auto/production/dev but rendered as free text | runtime-infrastructure |
-| voice.tts_provider | currently supports chatterbox but rendered as free text | chat-voice |
 | voice.tts_device | bounded device selector but rendered as free text | chat-voice |
 | voice.whisper_model_size | bounded whisper size selector but rendered as free text | chat-voice |
 | voice.whisper_device | bounded device selector but rendered as free text | chat-voice |
