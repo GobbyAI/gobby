@@ -6,11 +6,51 @@
 //! adds one line here, at the position its plan names, in its own commit. No second
 //! composer exists. Rename or reorder a line only together with its owner.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
-use gobby_core::family::Extensions;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::WorkerOps;
+use crate::mcp::intercept::NativeTools;
+
+/// The gateway's `NativeTools`, for a family composed before serve builds them.
+///
+/// `production_registry` puts one empty slot in `ServeDeps::services` before any family
+/// composes, so a family's routes and hooks read it with
+/// `FamilyContext::extension::<NativeToolsSlot>()`. Serve fills it once, before admission,
+/// from the `NativeTools` it inserts in the same bag (`fill_native_tools`). The slot holds
+/// them weakly, because `NativeTools` owns the registry that owns the families: `get` is
+/// `None` before the fill and after serve drops them, and a caller maps `None` to its own
+/// typed refusal.
+#[derive(Clone, Default)]
+pub struct NativeToolsSlot(Arc<OnceLock<Weak<NativeTools>>>);
+
+impl NativeToolsSlot {
+    /// The filled tools, while serve still holds them.
+    pub fn get(&self) -> Option<Arc<NativeTools>> {
+        self.0.get()?.upgrade()
+    }
+
+    /// Points the slot at `tools`. The first fill stays; a later one changes nothing.
+    pub fn fill(&self, tools: &Arc<NativeTools>) {
+        // A second fill is refused by design, so its returned value carries nothing.
+        let _ = self.0.set(Arc::downgrade(tools));
+    }
+}
+
+/// Fills the bag's `NativeToolsSlot` from the bag's `NativeTools`, so the slot reaches the
+/// very instance every route reads. Serve calls it on the start context, before admission.
+pub fn fill_native_tools(ctx: &FamilyContext) {
+    if let (Some(slot), Some(tools)) = (
+        ctx.extension::<NativeToolsSlot>(),
+        ctx.extension::<NativeTools>(),
+    ) {
+        slot.fill(&tools);
+    }
+}
 
 /// What the production composer hands its contributors. A contributor that needs more
 /// adds a field here in its own commit.
@@ -26,14 +66,26 @@ pub struct ServeDeps<'a> {
     /// only be built after the registry (one that needs the registry itself) goes in as a
     /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
     pub services: &'a mut Extensions,
+    #[cfg(unix)]
+    pub worker_ops: WorkerOps,
 }
 
 /// The native tool families of the production gateway, in listing order.
-pub fn production_families(_deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    #[cfg(unix)]
+    return vec![crate::terminal_tools::family(
+        Arc::clone(&deps.pool),
+        deps.worker_ops.clone(),
+    )];
+    #[cfg(not(unix))]
+    let _ = deps;
+    #[cfg(not(unix))]
     Vec::new()
 }
 
-/// The production registry: `production_families` compiled by `ToolRegistry::new`.
+/// The production registry: an empty `NativeToolsSlot` in the bag, then
+/// `production_families` compiled by `ToolRegistry::new`.
 pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, RegistryError> {
+    deps.services.insert(NativeToolsSlot::default());
     ToolRegistry::new(production_families(deps))
 }

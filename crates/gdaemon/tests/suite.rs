@@ -61,6 +61,15 @@ mod admission_signed;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[cfg(unix)]
+mod ag4_checkouts_admission;
+
+#[path = "ai_family_shells.rs"]
+mod ai_family_shells;
+
+#[path = "auth_family.rs"]
+mod auth_family;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
@@ -155,6 +164,10 @@ mod mcp_compare_tools;
 #[path = "mcp_completion.rs"]
 mod mcp_completion;
 
+#[path = "mcp_confined_lists.rs"]
+#[cfg(unix)]
+mod mcp_confined_lists;
+
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
 mod mcp_discovery;
@@ -241,6 +254,15 @@ mod node_internal_route;
 #[path = "nodes.rs"]
 mod nodes;
 
+#[path = "obs_family.rs"]
+mod obs_family;
+
+#[path = "obs_observations.rs"]
+mod obs_observations;
+
+#[path = "obs_periodic.rs"]
+mod obs_periodic;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 
@@ -271,6 +293,8 @@ mod recovery_serve;
 #[path = "release_workflow.rs"]
 mod release_workflow;
 
+mod route_fallback;
+
 #[path = "run_modes.rs"]
 mod run_modes;
 
@@ -283,6 +307,9 @@ mod service_drain;
 
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
+
+#[path = "src_admission.rs"]
+mod src_admission;
 
 #[path = "startup_hub.rs"]
 mod startup_hub;
@@ -304,6 +331,22 @@ mod startup_readiness_config;
 #[path = "startup_sequence.rs"]
 #[cfg(unix)]
 mod startup_sequence;
+
+mod terminal_family_inventory;
+#[cfg(unix)]
+mod terminal_family_tools;
+mod terminal_family_writes;
+mod terminal_family_ws;
+
+#[path = "ui_dispatch.rs"]
+mod ui_dispatch;
+
+#[path = "ui_lifecycle.rs"]
+#[cfg(unix)]
+mod ui_lifecycle;
+
+#[cfg(unix)]
+mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;

@@ -92,7 +92,21 @@ pub fn read_graph_file_facts(
     project_id: &str,
     file_path: &str,
 ) -> anyhow::Result<GraphFileFacts> {
-    let machine_id = id_param(&gobby_core::machine::read_local_machine_id()?)?;
+    read_machine_graph_file_facts(
+        conn,
+        &gobby_core::machine::read_local_machine_id()?,
+        project_id,
+        file_path,
+    )
+}
+
+pub(crate) fn read_machine_graph_file_facts(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    project_id: &str,
+    file_path: &str,
+) -> anyhow::Result<GraphFileFacts> {
+    let machine_id = id_param(machine_id)?;
     let project_uuid = id_param(project_id)?;
     let content_hash: String = conn
         .query_one(
@@ -131,7 +145,21 @@ pub fn mark_graph_sync_attempted(
     project_id: &str,
     file_path: &str,
 ) -> anyhow::Result<Option<GraphSyncAttempt>> {
-    let machine_id = id_param(&gobby_core::machine::read_local_machine_id()?)?;
+    mark_machine_graph_sync_attempted(
+        conn,
+        &gobby_core::machine::read_local_machine_id()?,
+        project_id,
+        file_path,
+    )
+}
+
+pub(crate) fn mark_machine_graph_sync_attempted(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    project_id: &str,
+    file_path: &str,
+) -> anyhow::Result<Option<GraphSyncAttempt>> {
+    let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
     let row = conn.query_opt(
         "UPDATE code_indexed_files cif
@@ -161,7 +189,25 @@ pub fn mark_graph_synced(
     content_hash: &str,
     attempted_at: SystemTime,
 ) -> anyhow::Result<bool> {
-    let machine_id = id_param(&gobby_core::machine::read_local_machine_id()?)?;
+    mark_machine_graph_synced(
+        conn,
+        &gobby_core::machine::read_local_machine_id()?,
+        project_id,
+        file_path,
+        content_hash,
+        attempted_at,
+    )
+}
+
+pub(crate) fn mark_machine_graph_synced(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    project_id: &str,
+    file_path: &str,
+    content_hash: &str,
+    attempted_at: SystemTime,
+) -> anyhow::Result<bool> {
+    let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
     let succeeded: bool = conn
         .query_one(

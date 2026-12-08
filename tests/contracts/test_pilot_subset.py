@@ -396,6 +396,61 @@ def test_compare_ignores_only_the_head_tag(
     assert capsys.readouterr().out == "", "an equal recording printed a difference"
 
 
+def _tagged_after_name(case: dict[str, Any], head: str) -> dict[str, Any]:
+    """``case`` as the recorder writes it now: a head tag between its name and the rest."""
+    name, *rest = case.items()
+    return dict([name, ("tags", [f"head:{head}"]), *rest])
+
+
+@pytest.mark.parametrize(
+    ("status", "pointer"), [(200, None), (201, "/response/status")], ids=["equal", "differs"]
+)
+def test_compare_drops_a_head_only_tags_key_wherever_it_sits(
+    tmp_path: Path, status: int, pointer: str | None
+) -> None:
+    """A committed case with no tags key equals its re-recording that only adds a head tag.
+
+    Where the re-recording differs elsewhere, the true first difference is named, never the
+    position of the added key.
+    """
+    committed_case = {
+        key: value for key, value in _recorded(FIRST, HEAD_ONE).items() if key != "tags"
+    }
+    scratch_case = _tagged_after_name(
+        {**committed_case, "response": {**committed_case["response"], "status": status}},
+        HEAD_TWO,
+    )
+    committed, scratch = _recording_dirs(tmp_path, [committed_case], [scratch_case])
+    report = pilot_compare.compare(committed, scratch, cases=[FIRST])
+    expected = (
+        ()
+        if pointer is None
+        else (pilot_compare.Difference(FIRST, f"first difference at {pointer}"),)
+    )
+    assert report.differences == expected
+
+
+@pytest.mark.parametrize(("empty_side", "pointer"), [("committed", "/tags"), ("scratch", "/name")])
+def test_compare_keeps_an_explicit_empty_tags_key_that_held_no_head_tag(
+    tmp_path: Path, empty_side: str, pointer: str
+) -> None:
+    """Only a removed head tag drops the ``tags`` key; an explicit ``tags: []`` still differs.
+
+    The pointer names the committed case's key where the two key orders part.
+    """
+    untagged = {key: value for key, value in _recorded(FIRST, HEAD_ONE).items() if key != "tags"}
+    first, *rest = untagged.items()
+    empty_tags = dict([first, ("tags", []), *rest])
+    committed_case, scratch_case = (
+        (empty_tags, untagged) if empty_side == "committed" else (untagged, empty_tags)
+    )
+    committed, scratch = _recording_dirs(tmp_path, [committed_case], [scratch_case])
+    report = pilot_compare.compare(committed, scratch, cases=[FIRST])
+    assert report.differences == (
+        pilot_compare.Difference(FIRST, f"first difference at {pointer}"),
+    )
+
+
 def test_compare_names_the_first_differing_pointer(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

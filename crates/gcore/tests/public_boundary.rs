@@ -28,7 +28,7 @@ fn cargo_features_define_public_boundary() {
         "search = []",
         "graph-analytics = []",
         r#"ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]"#,
-        r#"full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]"#,
+        r#"full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]"#,
         r#"serde = { version = "1", features = ["derive"] }"#,
         r#"thiserror = "2""#,
         r#"postgres = { version = "0.19", optional = true, features = ["with-uuid-1"] }"#,
