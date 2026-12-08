@@ -250,11 +250,17 @@ fn server_pid(channel: &File) -> Option<u32> {
     (unsafe { GetNamedPipeServerProcessId(channel.as_raw_handle(), &mut pid) } != 0).then_some(pid)
 }
 
+/// An unnamed job with no limits, whose members outlive its last handle. The caller is not a
+/// member.
+pub(super) fn survivable_job() -> io::Result<OwnedHandle> {
+    // SAFETY: an unnamed job with default, non-inheritable security.
+    owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })
+}
+
 /// An unnamed job that terminates every member when its last handle closes. The caller is not
 /// a member.
 pub(super) fn kill_on_close_job() -> io::Result<OwnedHandle> {
-    // SAFETY: an unnamed job with default, non-inheritable security.
-    let job = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
+    let job = survivable_job()?;
     // SAFETY: an all-zero limit structure is valid; only LimitFlags is set.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -362,6 +368,7 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
             &cwd,
             &env,
             stdio,
+            kill_on_close_job,
             attach_to_job,
         )
         .map_err(Some)

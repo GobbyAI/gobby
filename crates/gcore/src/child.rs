@@ -12,6 +12,8 @@ mod cleanup;
 pub(crate) mod env;
 mod owned;
 mod run;
+mod survive;
+#[cfg(any(windows, test))]
 mod teardown;
 mod watchdog;
 

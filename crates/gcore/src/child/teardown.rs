@@ -7,13 +7,6 @@ use super::run::StopLadder;
 
 /// One stage of a Windows tree's stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Windows stop drives from these stages with pair 9-10"
-    )
-)]
 pub(super) enum Stage {
     /// `CTRL_BREAK_EVENT` to the tree's own console group.
     Break,
@@ -26,21 +19,14 @@ pub(super) enum Stage {
 }
 
 /// The stop `ladder` gives a tree; `console` says whether the tree has a console group of its own
-/// to break.
-///
-/// This mirrors today's Windows stop, `OneShot::stop` in `windows_spawn.rs:246-272`: a graceful
-/// ladder waits its grace without any break, then forces the job and waits the force grace.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Windows stop drives from these stages with pair 9-10"
-    )
-)]
+/// to break. A graceful ladder breaks that group, when there is one, and waits its grace; then
+/// the job is forced and the force grace waited. An immediate force never breaks.
 pub(super) fn stages(ladder: StopLadder, console: bool) -> Vec<Stage> {
-    let _ = console;
     let mut stages = Vec::with_capacity(4);
     if let Some(grace) = ladder.term_grace {
+        if console {
+            stages.push(Stage::Break);
+        }
         stages.push(Stage::Wait(grace));
     }
     stages.push(Stage::Force);

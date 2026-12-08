@@ -1,5 +1,5 @@
 //! Windows one-shot launch: the target starts suspended in a new process group, joins an
-//! unnamed kill-on-close job, and only then runs. It inherits exactly its three standard handles
+//! unnamed job (kill-on-close unless the tree is survivable), and only then runs. It inherits exactly its three standard handles
 //! (a handle list) and runs with exactly the composed environment block. A failed attachment
 //! terminates the suspended root before any of its code runs.
 //!
@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -36,9 +36,16 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+use windows_sys::Win32::System::Console::{
+    CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleProcessList, GetStdHandle,
+    STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+
 use super::cleanup::{Output, Streams};
-use super::run::{ChildError, RunSpec, StopLadder};
-use super::windows::kill_on_close_job;
+use super::owned::{Pipes, StdioSpec};
+use super::run::{ChildError, ChildSpec, RunSpec, StopLadder};
+use super::teardown::{Stage, stages};
+use super::windows::{kill_on_close_job, survivable_job};
 use super::{LookupMode, ProviderEnvironment, resolve_executable};
 
 const CLEANUP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -47,6 +54,9 @@ const ROOT_DISPOSAL_MS: u32 = 5_000;
 
 /// Attaches a suspended process to its job; replaced only by the attachment-failure test.
 pub(super) type Attach = fn(&OwnedHandle, &OwnedHandle) -> io::Result<()>;
+
+/// Makes the job a tree is contained in.
+pub(super) type Job = fn() -> io::Result<OwnedHandle>;
 
 pub(super) fn attach_to_job(job: &OwnedHandle, process: &OwnedHandle) -> io::Result<()> {
     // SAFETY: both handles are owned and open.
@@ -103,6 +113,7 @@ impl OneShot {
             &child.cwd,
             &child.environment(),
             [child_stdin, child_stdout, child_stderr],
+            kill_on_close_job,
             attach,
         )?;
         let file = |handle: OwnedHandle| File::from(handle);
@@ -116,14 +127,15 @@ impl OneShot {
 
     /// Starts `program` suspended in a new process group with exactly `env`, in `cwd`,
     /// inheriting exactly `stdio` (input, output, error) and nothing else, attaches it to a
-    /// fresh kill-on-close job, then resumes it. The caller is never a member of the job. A
-    /// root that cannot be contained is disposed of before any of its code runs.
+    /// fresh job from `job`, then resumes it. The caller is never a member of the job. A root
+    /// that cannot be contained is disposed of before any of its code runs.
     pub(super) fn contained(
         program: &OsStr,
         args: &[OsString],
         cwd: &Path,
         env: &ProviderEnvironment,
         stdio: [OwnedHandle; 3],
+        job: Job,
         attach: Attach,
     ) -> Result<Self, ChildError> {
         if !std::fs::metadata(cwd).is_ok_and(|metadata| metadata.is_dir()) {
@@ -134,7 +146,7 @@ impl OneShot {
         let block = environment_block(env)?;
         let application = wide_z(program.as_os_str())?;
         let cwd = wide_z(cwd.as_os_str())?;
-        let job = kill_on_close_job().map_err(|_| ChildError::ContainmentFailed)?;
+        let job = job().map_err(|_| ChildError::ContainmentFailed)?;
         for handle in &stdio {
             inheritable(handle).map_err(|_| ChildError::IoFailed)?;
         }
@@ -241,24 +253,42 @@ impl OneShot {
         self.status.is_some() && active_processes(&self.job) == Some(0)
     }
 
-    /// The graceful stage waits for voluntary exit (the console break arrives with pair 9–10);
-    /// then the job is terminated and the budget waits for it to empty.
+    /// Runs `ladder`'s stages: a graceful ladder sends `CTRL_BREAK_EVENT` to the tree's own
+    /// console group, when this process shares a console with the root, and waits its grace;
+    /// then the job is terminated and the force grace waits for it to empty. Whether the tree
+    /// was confirmed gone within those budgets.
     pub(super) fn stop(&mut self, ladder: StopLadder) -> bool {
-        if let Some(term_grace) = ladder.term_grace {
-            let deadline = Instant::now() + term_grace;
-            while Instant::now() < deadline {
-                self.reap();
-                if self.tree_gone() {
-                    return true;
+        let group = self.console_group();
+        for stage in stages(ladder, group.is_some()) {
+            match stage {
+                Stage::Break => {
+                    if let Some(group) = group {
+                        // SAFETY: a break to one nonzero process group, the tree's own.
+                        unsafe {
+                            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group);
+                        }
+                    }
                 }
-                std::thread::sleep(CLEANUP_POLL);
+                Stage::Wait(grace) => {
+                    if self.gone_within(grace) {
+                        return true;
+                    }
+                }
+                Stage::Force => {
+                    // SAFETY: the job handle is owned and open.
+                    unsafe {
+                        TerminateJobObject(self.job.as_raw_handle(), 1);
+                    }
+                }
+                Stage::Settle(grace) => return self.gone_within(grace),
             }
         }
-        // SAFETY: the job handle is owned and open.
-        unsafe {
-            TerminateJobObject(self.job.as_raw_handle(), 1);
-        }
-        let deadline = Instant::now() + ladder.force_grace;
+        false
+    }
+
+    /// Whether the tree is gone, checked until `budget` passes.
+    fn gone_within(&mut self, budget: std::time::Duration) -> bool {
+        let deadline = Instant::now() + budget;
         loop {
             self.reap();
             if self.tree_gone() {
@@ -271,7 +301,34 @@ impl OneShot {
         }
     }
 
-    pub(super) fn finish(mut self) {
+    /// The root's process group, which `CREATE_NEW_PROCESS_GROUP` numbered with the root's pid,
+    /// when the root is attached to this process's console; `None` without a console, for a
+    /// root that is gone, and never group 0, which would break every process on the console.
+    fn console_group(&self) -> Option<u32> {
+        // SAFETY: the process handle is owned and open.
+        let root = unsafe { GetProcessId(self.process.as_raw_handle()) };
+        if root == 0 {
+            return None;
+        }
+        let mut attached = vec![0_u32; 64];
+        loop {
+            let capacity = u32::try_from(attached.len()).ok()?;
+            // SAFETY: the buffer holds `capacity` process ids; zero means no console.
+            let count = unsafe { GetConsoleProcessList(attached.as_mut_ptr(), capacity) };
+            if count == 0 {
+                return None;
+            }
+            let count = usize::try_from(count).ok()?;
+            if count <= attached.len() {
+                attached.truncate(count);
+                return attached.contains(&root).then_some(root);
+            }
+            attached.resize(count, 0);
+        }
+    }
+
+    /// Keep forcing the job after a budget overrun until the tree is gone; the root's status.
+    pub(super) fn finish(mut self) -> Option<ExitStatus> {
         while !self.tree_gone() {
             // SAFETY: the job handle is owned and open.
             unsafe {
@@ -280,7 +337,75 @@ impl OneShot {
             self.reap();
             std::thread::sleep(CLEANUP_POLL);
         }
+        self.status
     }
+
+    /// Launch an owned child's `spec` in a job without kill-on-close, so the tree outlives this
+    /// process, with each stream wired as the spec says.
+    pub(super) fn survivable(spec: ChildSpec<'_>) -> Result<(Self, Pipes), ChildError> {
+        let env = spec.environment();
+        let [stdin, stdout, stderr] = spec.stdio;
+        let (child_stdin, parent_stdin) = child_end(stdin, STD_INPUT_HANDLE, true)?;
+        let (child_stdout, parent_stdout) = child_end(stdout, STD_OUTPUT_HANDLE, false)?;
+        let (child_stderr, parent_stderr) = child_end(stderr, STD_ERROR_HANDLE, false)?;
+        let tree = Self::contained(
+            &spec.program,
+            &spec.args,
+            &spec.cwd,
+            &env,
+            [child_stdin, child_stdout, child_stderr],
+            survivable_job,
+            attach_to_job,
+        )?;
+        let pipes = (
+            parent_stdin.map(std::process::ChildStdin::from),
+            parent_stdout.map(std::process::ChildStdout::from),
+            parent_stderr.map(std::process::ChildStderr::from),
+        );
+        Ok((tree, pipes))
+    }
+
+    /// Whether the root has exited.
+    pub(super) fn survey(&mut self) -> bool {
+        self.root_exited_within(0)
+    }
+
+    /// Give up the tree: its job has no kill-on-close, so closing the handles leaves it running.
+    pub(super) fn release(self) {}
+}
+
+/// The child's end of one owned-child stream and, for a pipe, the parent's end. `input` says
+/// which way a pipe runs.
+fn child_end(
+    spec: StdioSpec,
+    id: STD_HANDLE,
+    input: bool,
+) -> Result<(OwnedHandle, Option<OwnedHandle>), ChildError> {
+    let child = match spec {
+        StdioSpec::Piped => {
+            let (read, write) = pipe().map_err(|_| ChildError::IoFailed)?;
+            return Ok(if input {
+                (read, Some(write))
+            } else {
+                (write, Some(read))
+            });
+        }
+        StdioSpec::Null => null_device(),
+        StdioSpec::File(file) => Ok(OwnedHandle::from(file)),
+        StdioSpec::Inherit => {
+            // SAFETY: reading this process's standard handle; it is duplicated, not taken.
+            let raw = unsafe { GetStdHandle(id) };
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                null_device()
+            } else {
+                // SAFETY: the standard handle stays open for this borrow.
+                unsafe { BorrowedHandle::borrow_raw(raw) }.try_clone_to_owned()
+            }
+        }
+    };
+    child
+        .map(|child| (child, None))
+        .map_err(|_| ChildError::IoFailed)
 }
 
 fn active_processes(job: &OwnedHandle) -> Option<u32> {

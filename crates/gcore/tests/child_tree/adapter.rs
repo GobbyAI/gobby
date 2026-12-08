@@ -18,19 +18,14 @@ pub mod owned {
         ChildError, ChildSpec, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog,
     };
 
-    /// The survivable policy. Until it exists this stands in with the watched one, which reaps
-    /// the tree on owner loss.
+    /// The survivable policy.
     pub fn survive() -> OwnerLoss {
-        OwnerLoss::ReapTree {
-            watchdog: Watchdog::new(crate::fixture()),
-        }
+        OwnerLoss::Survive
     }
 
-    /// Hands `child`'s tree over so it outlives the handle. Until it exists this stands in with
-    /// dropping the handle, which reaps the tree.
+    /// Hands `child`'s tree over so it outlives the handle.
     pub fn detach(child: OwnedChild) -> Result<(), ChildError> {
-        drop(child);
-        Ok(())
+        child.detach()
     }
 }
 

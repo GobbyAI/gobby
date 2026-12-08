@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 use super::platform::Watched;
 use super::run::{ChildError, ChildSpec, StopLadder};
+use super::survive::Survivable;
 use super::watchdog::{StdioMode, WATCHDOG_ARG, write_frame};
 
 /// How one standard stream of an owned child is wired.
@@ -76,12 +77,23 @@ pub enum OwnerLoss {
         /// The host of the watchdog dispatch.
         watchdog: Watchdog,
     },
+    /// The tree is contained by this process with no watchdog (on Unix a session of its own, on
+    /// Windows a job without kill-on-close), so it outlives the owner's death. While the handle
+    /// is held, a stop or a dropped handle still stops it; [`OwnedChild::detach`] hands it over.
+    Survive,
 }
 
-/// A running owned child. Dropping it closes the control channel, so the watchdog stops the tree
-/// with the spec's ladder while the parent-side duty reaps the watchdog.
+/// Who holds an owned tree.
+enum Holder {
+    Watched(Watched),
+    Survivable(Survivable),
+}
+
+/// A running owned child. Dropping it stops the tree with the spec's ladder: a watched tree's
+/// control channel closes, so its watchdog stops it while the parent-side duty reaps the
+/// watchdog; a survivable tree's duty stops and reaps it.
 pub struct OwnedChild {
-    watched: Watched,
+    holder: Holder,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
@@ -91,14 +103,22 @@ impl OwnedChild {
     /// Launches `spec` under `loss`. A launch dropped before it completes reaps whatever it had
     /// already started, and no provider starts after its owner is gone.
     pub async fn spawn(spec: ChildSpec<'_>, loss: OwnerLoss) -> Result<Self, ChildError> {
-        let OwnerLoss::ReapTree { watchdog } = loss;
-        let (watched, (stdin, stdout, stderr)) = Watched::launch(spec, watchdog).await?;
+        let (holder, (stdin, stdout, stderr)) = match loss {
+            OwnerLoss::ReapTree { watchdog } => {
+                let (watched, pipes) = Watched::launch(spec, watchdog).await?;
+                (Holder::Watched(watched), pipes)
+            }
+            OwnerLoss::Survive => {
+                let (survivable, pipes) = Survivable::launch(spec)?;
+                (Holder::Survivable(survivable), pipes)
+            }
+        };
         let stdin = stdin.map(ChildStdin::from_std).transpose();
         let stdout = stdout.map(ChildStdout::from_std).transpose();
         let stderr = stderr.map(ChildStderr::from_std).transpose();
         match (stdin, stdout, stderr) {
             (Ok(stdin), Ok(stdout), Ok(stderr)) => Ok(Self {
-                watched,
+                holder,
                 stdin,
                 stdout,
                 stderr,
@@ -124,24 +144,50 @@ impl OwnedChild {
 
     /// The provider's pid, informational only.
     pub fn id(&self) -> Option<u32> {
-        self.watched.provider()
+        match &self.holder {
+            Holder::Watched(watched) => watched.provider(),
+            Holder::Survivable(survivable) => survivable.provider(),
+        }
     }
 
     /// The provider's status once the tree has settled: its exit code, or on Unix the signal
     /// that ended it, whether it exited by itself or through a stop.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, ChildError> {
-        self.watched.try_wait()
+        match &mut self.holder {
+            Holder::Watched(watched) => watched.try_wait(),
+            Holder::Survivable(survivable) => survivable.try_wait(),
+        }
     }
 
     /// Waits for the provider's status once the tree has settled.
     pub async fn wait(&mut self) -> Result<ExitStatus, ChildError> {
-        self.watched.wait().await
+        match &mut self.holder {
+            Holder::Watched(watched) => watched.wait().await,
+            Holder::Survivable(survivable) => survivable.wait().await,
+        }
     }
 
     /// Stops the tree with `ladder`. Ok only once the tree is confirmed gone; otherwise
     /// [`ChildError::CleanupFailed`], and the reap duty continues outside this call.
     pub async fn stop(&mut self, ladder: StopLadder) -> Result<(), ChildError> {
-        self.watched.stop(ladder).await
+        match &mut self.holder {
+            Holder::Watched(watched) => watched.stop(ladder).await,
+            Holder::Survivable(survivable) => survivable.stop(ladder).await,
+        }
+    }
+
+    /// Hands an [`OwnerLoss::Survive`] tree over so it outlives this handle; this process still
+    /// reaps the direct child when it exits. Take any piped stream first: the handle's own ends
+    /// close here. A watched tree cannot be handed over: [`ChildError::InvalidSpec`], and the
+    /// dropped handle stops it.
+    pub fn detach(self) -> Result<(), ChildError> {
+        match self.holder {
+            Holder::Survivable(survivable) => {
+                survivable.detach();
+                Ok(())
+            }
+            Holder::Watched(_) => Err(ChildError::InvalidSpec),
+        }
     }
 }
 

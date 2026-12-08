@@ -11,7 +11,8 @@ use std::time::Instant;
 use super::descendants::{self, Tracked};
 use super::{CLEANUP_POLL, group_alive, signal_tree};
 use crate::child::cleanup::{Output, Streams};
-use crate::child::run::{ChildError, RunSpec, StopLadder};
+use crate::child::owned::{Pipes, stdio};
+use crate::child::run::{ChildError, ChildSpec, RunSpec, StopLadder};
 
 #[cfg(test)]
 mod tests;
@@ -180,9 +181,11 @@ impl OneShot {
         self.group
     }
 
-    /// Record the leader's current descendants while it still holds the group id.
+    /// Record the leader's current descendants while it still holds the group id, dropping
+    /// those that have since exited, so a long-lived tree's record stays bounded.
     pub(in crate::child) fn observe(&mut self) {
         if !self.leader_exited() {
+            self.tracked.retain(Tracked::is_alive);
             descendants::track(self.group, &mut self.tracked);
         }
     }
@@ -254,12 +257,72 @@ impl OneShot {
         }
     }
 
-    /// Keep the reap duty after a budget overrun until the tree is gone.
-    pub(in crate::child) fn finish(mut self) {
+    /// Keep the reap duty after a budget overrun until the tree is gone; the leader's status.
+    pub(in crate::child) fn finish(mut self) -> Option<ExitStatus> {
         while !self.tree_gone() {
             self.signal(libc::SIGKILL);
             self.reap();
             std::thread::sleep(CLEANUP_POLL);
         }
+        self.status
+    }
+
+    /// Launch an owned child's `spec` as the leader of a session of its own, so it outlives this
+    /// process, with SIGXFSZ restored to its default and each stream wired as the spec says.
+    pub(in crate::child) fn survivable(spec: ChildSpec<'_>) -> Result<(Self, Pipes), ChildError> {
+        if spec.program.is_empty() {
+            return Err(ChildError::InvalidSpec);
+        }
+        if !std::fs::metadata(&spec.cwd).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(ChildError::CwdNotFound);
+        }
+        let env = spec.environment();
+        let [stdin, stdout, stderr] = spec.stdio;
+        let mut command = Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .current_dir(&spec.cwd)
+            .env_clear()
+            .envs(env)
+            .stdin(stdio(stdin))
+            .stdout(stdio(stdout))
+            .stderr(stdio(stderr));
+        // SAFETY: the hook runs between fork and exec and only calls setsid(2) and signal(2),
+        // which are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut launched = command.spawn().map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => ChildError::ExecutableNotFound,
+            io::ErrorKind::InvalidInput => ChildError::InvalidSpec,
+            _ => ChildError::LaunchFailed,
+        })?;
+        let pipes = (
+            launched.stdin.take(),
+            launched.stdout.take(),
+            launched.stderr.take(),
+        );
+        let tree = Self::adopt(launched).ok_or(ChildError::LaunchFailed)?;
+        Ok((tree, pipes))
+    }
+
+    /// Whether the leader has exited; while it runs, its current descendants are recorded.
+    pub(in crate::child) fn survey(&mut self) -> bool {
+        if self.leader_exited() {
+            return true;
+        }
+        self.observe();
+        false
+    }
+
+    /// Give up the tree and reap only the leader, whenever it exits.
+    pub(in crate::child) fn release(mut self) {
+        let _ = self.child.wait();
     }
 }
