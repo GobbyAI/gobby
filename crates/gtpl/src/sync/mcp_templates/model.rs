@@ -544,7 +544,40 @@ pub(super) fn string_map(value: &Value, label: &str) -> Result<TextMap, String> 
 
 #[cfg(test)]
 mod tests {
-    use super::validate_endpoint;
+    use super::{Template, validate_endpoint};
+    use serde_json::json;
+
+    #[test]
+    fn mcp_template_definition_preserves_inert_metadata_fields() {
+        let source = json!({
+            "name": "synthetic",
+            "version": 1,
+            "transport": "stdio",
+            "command": "synthetic-command",
+            "browser_policy": {"denied_tools": ["synthetic-tool"]},
+            "runtime_launch": {"config_file": {"content": {"label": "inert"}}},
+        });
+        let definition = Template::parse(&source).unwrap().definition();
+        let fields = ["browser_policy", "runtime_launch"];
+        assert_eq!(
+            fields.map(|key| definition.get(key)),
+            fields.map(|key| source.get(key)),
+        );
+    }
+
+    #[test]
+    fn mcp_template_definition_omits_absent_metadata_fields() {
+        let source = json!({
+            "name": "synthetic",
+            "version": 1,
+            "transport": "stdio",
+            "command": "synthetic-command",
+        });
+        let definition = Template::parse(&source).unwrap().definition();
+        for key in ["browser_policy", "runtime_launch"] {
+            assert!(definition.get(key).is_none(), "{key}");
+        }
+    }
 
     #[test]
     fn mcp_template_endpoints_require_a_transport_scheme_host_and_valid_port() {
