@@ -609,29 +609,32 @@ async fn encoded_and_trailing_slash_voice_paths_pass_the_mounted_ui() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-/// Paths whose first segment is not daemon-owned stay the UI's: a doubled leading slash
-/// leaves an empty first segment, and the root and an SPA route are the UI's own. None of
-/// them reaches Python, and the root and the SPA route serve the SPA.
+/// A path is classified by its first non-empty segment, so a doubled leading slash still
+/// names a daemon-owned path, and the grant-bearing request reaches Python.
+#[tokio::test]
+async fn a_doubled_leading_slash_voice_path_passes_the_mounted_ui() {
+    let site = production_site();
+    let (app, calls, credential, _home) = mounted_with_credential(&site, StartForm::Worker).await;
+    let path = "//api/voice/status";
+    let answer = send(&app, grant_bearing(Method::GET, path, &credential)).await;
+    assert_eq!((path, outcome(&answer)), (path, forwarded()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Paths whose first non-empty segment is not daemon-owned stay the UI's: the root and an
+/// SPA route serve the SPA, and neither reaches Python.
 #[tokio::test]
 async fn paths_that_are_not_daemon_owned_stay_with_the_mounted_ui() {
     let site = production_site();
     let (app, calls, credential, _home) = mounted_with_credential(&site, StartForm::Worker).await;
-    let mut reached_python = Vec::new();
-    for path in ["//api/voice/status", "/", "/some/spa/route"] {
-        let before = calls.load(Ordering::SeqCst);
+    let mut answers = Vec::new();
+    for path in ["/", "/some/spa/route"] {
         let answer = send(&app, grant_bearing(Method::GET, path, &credential)).await;
-        if calls.load(Ordering::SeqCst) != before {
-            reached_python.push(path);
-        }
-        if path != "//api/voice/status" {
-            assert_eq!(
-                outcome(&answer),
-                (StatusCode::OK, INDEX.to_owned()),
-                "{path}"
-            );
-        }
+        answers.push((path, outcome(&answer)));
     }
-    assert_eq!(reached_python, Vec::<&str>::new());
+    let spa = (StatusCode::OK, INDEX.to_owned());
+    assert_eq!(answers, vec![("/", spa.clone()), ("/some/spa/route", spa)]);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 /// A voice preflight is not the UI's to answer: the worker form forwards it to Python.
