@@ -1,10 +1,11 @@
 use std::borrow::Cow;
-use std::net::SocketAddr;
+use std::fmt;
 
 use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, COOKIE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, request::Parts};
+use axum::http::{HeaderMap, HeaderName, Response, StatusCode, request::Parts};
 use bytes::Bytes;
+use gobby_core::admission::{Admission, Caller as Admitted, is_py_space};
 use gobby_core::break_glass;
 use gobby_core::session_credential::SESSION_SELECTOR_HEADERS;
 use serde_json::json;
@@ -14,8 +15,10 @@ use super::handlers::RESTART_FLAGS;
 use super::ports::{AdminLifecyclePorts, ManagedRequest, ManagedVerdict, SignedHeaders};
 use super::{LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use crate::front_door::FrontDoorState;
+use crate::front_door::admission::cookie::bearer_token;
 use crate::front_door::admission::{SIGNED_HEADERS, is_signed_restart};
 use crate::front_door::auth::authenticated_headers;
+use crate::front_door::pre_proof::within_pre_proof_deadline;
 
 const SESSION_COOKIE: &str = "gobby_session";
 const BROWSER_COOKIE_PREFIX: &str = concat!("browser-", "testing.");
@@ -26,10 +29,13 @@ const MANAGED_IDENTITY_HEADERS: [&str; 5] = [
     "x-gobby-agent-run-id",
     "x-gobby-managed-execution-id",
 ];
-const MAX_MANAGED_BODY: usize = 1024 * 1024;
+/// The bound on a signed request's body, which its MAC binds; a larger body is refused 401
+/// `signed_request_rejected` (R6, D124 (3)).
+pub(crate) const MAX_MANAGED_BODY: usize = 1024 * 1024;
 
 /// The authenticated principal and the reusable credential, if any, for the protected-run read.
-#[derive(Debug, PartialEq, Eq)]
+/// Its `Debug` names the variant and never the credential.
+#[derive(PartialEq, Eq)]
 pub enum Caller {
     ApiKey(HeaderMap),
     BreakGlass(String),
@@ -38,26 +44,39 @@ pub enum Caller {
     Managed,
 }
 
+impl fmt::Debug for Caller {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ApiKey(_) => "ApiKey(..)",
+            Self::BreakGlass(_) => "BreakGlass(..)",
+            Self::Cookie(_) => "Cookie(..)",
+            Self::Signed => "Signed",
+            Self::Managed => "Managed",
+        })
+    }
+}
+
 /// Admit an admin row after the front door has authenticated and stamped the request headers.
+///
+/// The principal is the one shared admission verified and attached to the request: this
+/// claim never re-reads a credential admission already decided, so a managed bearer is never
+/// replaced by a cookie beside it and the break-glass file is read once, by admission. A
+/// request with no attached verdict is refused as unauthenticated. The signed restart is the
+/// one credential admission defers, and this claim verifies it.
 pub async fn admit(
     state: &FrontDoorState,
     ports: &AdminLifecyclePorts,
     parts: &Parts,
-    peer: SocketAddr,
     body: Body,
 ) -> Result<Caller, Response<Body>> {
     let headers = &parts.headers;
     let path = parts.uri.path();
-    let cookie = session_cookie(headers);
-    let browser_cookie = cookie
-        .as_deref()
-        .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
-    let authorizations = headers.get_all(AUTHORIZATION);
-    let bearer = authorizations.iter().find_map(agent_bearer);
+    let bearer = agent_bearer(headers);
+    let bearer = bearer.as_deref();
     // Signed first, as Python's middleware selects it: without a browser-testing cookie, any
     // signed header on the signed restart route hands the whole credential decision to the
     // signed verifier. No bearer-presence, selector or ordinary credential rule answers first.
-    if !browser_cookie && has_signed_restart_headers(parts) {
+    if signed_selected(parts) {
         let caller = if bearer.is_some() {
             Caller::Managed
         } else {
@@ -65,20 +84,25 @@ pub async fn admit(
         };
         return admit_managed(state, ports, parts, body, bearer, caller).await;
     }
-    let break_glass = matching_break_glass(state, headers, peer);
-    if bearer.is_some() {
-        let restart_intent = path == RESTART_PATH
-            || (path == SHUTDOWN_PATH
-                && query_arg(parts, "restart_supervisor")
-                    .as_deref()
-                    .and_then(bool_value)
-                    == Some(true));
-        if !restart_intent || authorizations.iter().count() != 1 {
-            return Err(presence_refusal(path));
-        }
+    let cookie = session_cookie(headers);
+    let browser_cookie = cookie
+        .as_deref()
+        .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
+    let principal = principal(parts).map_err(|refusal| *refusal)?;
+    let break_glass = match principal {
+        Some(Principal::BreakGlass) => headers
+            .get(break_glass::HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some(Principal::ApiKey | Principal::Browser | Principal::Agent) | None => None,
+    };
+    // Admission reads only the first `Authorization` value, so a second one could carry a
+    // principal it never verified.
+    let repeated_authorization = headers.get_all(AUTHORIZATION).iter().nth(1).is_some();
+    if repeated_authorization || (bearer.is_some() && !restart_intent(parts)) {
+        return Err(presence_refusal(path));
     }
 
-    let api_key = headers.contains_key("x-gobby-key-id");
+    let api_key = principal == Some(Principal::ApiKey);
     if (api_key || break_glass.is_some())
         && SESSION_SELECTOR_HEADERS
             .iter()
@@ -91,59 +115,122 @@ pub async fn admit(
         ));
     }
     if browser_cookie {
-        return Err(refusal(
-            StatusCode::FORBIDDEN,
-            "Request rejected",
-            "browser_authority_refused",
-        ));
+        return Err(browser_authority_refused());
     }
     if let Some(bearer) = bearer {
-        if let Some(credential) = break_glass {
-            return Ok(Caller::BreakGlass(credential.to_owned()));
-        }
-        return admit_managed(state, ports, parts, body, Some(bearer), Caller::Managed).await;
+        // Managed admission answers only a bearer shared admission verified as an agent, or
+        // one presented beside a verified API key.
+        return match principal {
+            Some(Principal::BreakGlass) => break_glass
+                .map(|credential| Caller::BreakGlass(credential.to_owned()))
+                .ok_or_else(missing_auth),
+            Some(Principal::Agent | Principal::ApiKey) => {
+                admit_managed(state, ports, parts, body, Some(bearer), Caller::Managed).await
+            }
+            Some(Principal::Browser) => Err(presence_refusal(path)),
+            None => Err(missing_auth()),
+        };
     }
-    if api_key {
-        return Ok(Caller::ApiKey(copy_headers(
+    match principal {
+        None => Err(missing_auth()),
+        Some(Principal::ApiKey) => Ok(Caller::ApiKey(copy_headers(
             headers,
             authenticated_headers(),
-        )));
-    }
-    if let Some(credential) = break_glass {
-        return Ok(Caller::BreakGlass(credential.to_owned()));
-    }
-    if let Some(cookie) = cookie {
-        if !cookie.is_empty()
-            && cookie
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        {
-            match ports.cookie.session_live(&cookie).await {
-                Ok(true) => return Ok(Caller::Cookie(cookie)),
-                Ok(false) => {}
-                Err(_) => return Err(unavailable(state)),
+        ))),
+        Some(Principal::BreakGlass) => break_glass
+            .map(|credential| Caller::BreakGlass(credential.to_owned()))
+            .ok_or_else(missing_auth),
+        Some(Principal::Browser) => {
+            let Some(cookie) = cookie else {
+                return Err(missing_auth());
+            };
+            if !cookie.is_empty()
+                && cookie
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            {
+                match ports.cookie.session_live(&cookie).await {
+                    Ok(true) => return Ok(Caller::Cookie(cookie)),
+                    Ok(false) => {}
+                    Err(_) => return Err(unavailable(state)),
+                }
             }
+            Err(refusal(
+                StatusCode::UNAUTHORIZED,
+                LOGIN_GUIDANCE,
+                "session_invalid",
+            ))
         }
-        return Err(refusal(
-            StatusCode::UNAUTHORIZED,
-            LOGIN_GUIDANCE,
-            "session_invalid",
-        ));
+        // An agent principal whose first `Authorization` value is no agent token.
+        Some(Principal::Agent) => Err(presence_refusal(path)),
     }
-    Err(refusal(
+}
+
+/// A caller class shared admission verified that the admin rows serve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Principal {
+    ApiKey,
+    BreakGlass,
+    Browser,
+    Agent,
+}
+
+/// The served principal shared admission attached to the request, `None` when it attached
+/// none or did not admit the request. Every caller class the rows do not serve is refused
+/// here, each by its own arm.
+fn principal(parts: &Parts) -> Result<Option<Principal>, Box<Response<Body>>> {
+    let caller = match parts.extensions.get::<Admission>() {
+        Some(Admission::Admitted(caller)) => caller,
+        Some(Admission::Unauthenticated | Admission::Rejected(_)) | None => return Ok(None),
+    };
+    match caller {
+        Admitted::ApiKey { .. } => Ok(Some(Principal::ApiKey)),
+        Admitted::BreakGlass => Ok(Some(Principal::BreakGlass)),
+        Admitted::Browser { .. } => Ok(Some(Principal::Browser)),
+        Admitted::Agent(_) => Ok(Some(Principal::Agent)),
+        Admitted::BrowserConfined(_) => Err(Box::new(browser_authority_refused())),
+        Admitted::AgentRenewal(_) => Err(Box::new(route_not_permitted())),
+        Admitted::RuntimeGrant(_) => Err(Box::new(route_not_permitted())),
+        Admitted::Internal { .. } => Err(Box::new(route_not_permitted())),
+        Admitted::DaemonOwned { .. } => Err(Box::new(route_not_permitted())),
+    }
+}
+
+/// Whether the row restarts the daemon: the restart route, or a shutdown that asks the
+/// supervisor to restart it.
+fn restart_intent(parts: &Parts) -> bool {
+    let path = parts.uri.path();
+    path == RESTART_PATH
+        || (path == SHUTDOWN_PATH
+            && query_arg(parts, "restart_supervisor")
+                .as_deref()
+                .and_then(bool_value)
+                == Some(true))
+}
+
+fn missing_auth() -> Response<Body> {
+    refusal(StatusCode::UNAUTHORIZED, LOGIN_GUIDANCE, "missing_auth")
+}
+
+fn browser_authority_refused() -> Response<Body> {
+    refusal(
+        StatusCode::FORBIDDEN,
+        "Request rejected",
+        "browser_authority_refused",
+    )
+}
+
+fn route_not_permitted() -> Response<Body> {
+    refusal(
         StatusCode::UNAUTHORIZED,
-        LOGIN_GUIDANCE,
-        "missing_auth",
-    ))
+        "Request rejected",
+        "route_not_permitted",
+    )
 }
 
 fn presence_refusal(path: &str) -> Response<Body> {
     if path == LEASE_HANDOFF_PATH {
-        refusal(
-            StatusCode::UNAUTHORIZED,
-            "Request rejected",
-            "route_not_permitted",
-        )
+        route_not_permitted()
     } else {
         response(
             StatusCode::FORBIDDEN,
@@ -152,22 +239,13 @@ fn presence_refusal(path: &str) -> Response<Body> {
     }
 }
 
-fn agent_bearer(value: &HeaderValue) -> Option<&str> {
-    let (scheme, value) = value.to_str().ok()?.split_once(' ')?;
-    let value = value.trim();
-    (scheme.eq_ignore_ascii_case("bearer") && value.starts_with("gobby-agent-v1.")).then_some(value)
-}
-
-fn matching_break_glass<'a>(
-    state: &FrontDoorState,
-    headers: &'a HeaderMap,
-    peer: SocketAddr,
-) -> Option<&'a str> {
-    if !peer.ip().to_canonical().is_loopback() {
-        return None;
-    }
-    let credential = headers.get(break_glass::HEADER)?.to_str().ok()?;
-    break_glass::matches(&break_glass::path(state.context.home()), credential).then_some(credential)
+/// The agent token in the first `Authorization` value, split as shared admission splits it.
+fn agent_bearer(headers: &HeaderMap) -> Option<String> {
+    let token = bearer_token(headers).flatten()?;
+    let token = token.trim_end_matches(is_py_space);
+    token
+        .starts_with("gobby-agent-v1.")
+        .then(|| token.to_owned())
 }
 
 fn copy_headers(headers: &HeaderMap, names: impl IntoIterator<Item = &'static str>) -> HeaderMap {
@@ -184,6 +262,33 @@ fn copy_headers(headers: &HeaderMap, names: impl IntoIterator<Item = &'static st
 /// requests admission left unread.
 fn has_signed_restart_headers(parts: &Parts) -> bool {
     is_signed_restart(&parts.method, parts.uri.path(), &parts.headers)
+}
+
+/// Whether the signed verifier owns the request's credential decision: a signed header on the
+/// signed restart route, with no browser-testing cookie.
+pub(crate) fn signed_selected(parts: &Parts) -> bool {
+    let browser_cookie = session_cookie(&parts.headers)
+        .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
+    !browser_cookie && has_signed_restart_headers(parts)
+}
+
+/// Refuses a request the signed verifier owns whose signed set is malformed. The shape is the
+/// verifier's first check and reads only the request head, so it answers ahead of the
+/// shutdown gate and the worker readiness check.
+pub(crate) fn refuse_malformed_signed(parts: &Parts) -> Result<(), Box<Response<Body>>> {
+    if signed_selected(parts) && signed_shape(parts).is_none() {
+        return Err(Box::new(signed_rejected()));
+    }
+    Ok(())
+}
+
+/// The signed set's shape: all three headers present and nonempty, and no restart flag
+/// repeated. The MAC binds the sorted query pairs, not the last occurrence the handler reads,
+/// so a repeated restart flag is refused before the proof is checked or its nonce spent.
+/// Python's signer never repeats one. `None` is refused as `signed_rejected`.
+fn signed_shape(parts: &Parts) -> Option<SignedHeaders> {
+    let signed = signed_headers(&parts.headers)?;
+    (!repeats_any(parts, &RESTART_FLAGS)).then_some(signed)
 }
 
 fn signed_headers(headers: &HeaderMap) -> Option<SignedHeaders> {
@@ -208,18 +313,11 @@ async fn admit_managed(
     caller: Caller,
 ) -> Result<Caller, Response<Body>> {
     let (signed, body) = if has_signed_restart_headers(parts) {
-        // The MAC binds the sorted query pairs, not the last occurrence the handler reads, so
-        // a repeated restart flag is refused before the proof is checked or its nonce spent.
-        // Python's signer never repeats one.
-        let Some(signed) = signed_headers(&parts.headers) else {
-            return Err(signed_rejected());
-        };
-        if repeats_any(parts, &RESTART_FLAGS) {
-            return Err(signed_rejected());
-        }
-        let body = to_bytes(body, MAX_MANAGED_BODY)
+        let signed = signed_shape(parts).ok_or_else(signed_rejected)?;
+        let body = within_pre_proof_deadline(to_bytes(body, MAX_MANAGED_BODY))
             .await
-            .map_err(|_| signed_rejected())?;
+            .and_then(Result::ok)
+            .ok_or_else(signed_rejected)?;
         (Some(signed), body)
     } else {
         // Bearer verification reads only the header and request target.

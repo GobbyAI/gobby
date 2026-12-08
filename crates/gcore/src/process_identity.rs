@@ -88,8 +88,9 @@ fn parent_pid() -> Option<u32> {
     None
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(target_os = "macos")]
-fn process_info(pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     let (parent, name) = macos::bsd_info(pid)?;
     Some(ProcessInfo {
         parent: parent.filter(|parent| *parent != 0),
@@ -98,8 +99,9 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(target_os = "linux")]
-fn process_info(pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (name, parent) = parse_stat(&stat)?;
     let argv = std::fs::read(format!("/proc/{pid}/cmdline"))
@@ -112,8 +114,9 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_info(_pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(_pid: u32) -> Option<ProcessInfo> {
     None
 }
 

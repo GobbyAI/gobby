@@ -2,7 +2,8 @@
 //!
 //! The worker is a fake channel that records every frame it reads through a shared handle and
 //! answers each one by its scripted answer. A held answer waits on a gate the test opens, and a
-//! wedged one never answers. Op names are synthetic.
+//! wedged one never answers. Op names are synthetic, except the one op an unadmitted call may
+//! send.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use tokio::task::{JoinHandle, yield_now};
 use tokio::time::Instant;
 
 use super::*;
-use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH};
+use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH, UNADMITTED_BOUND};
 use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, WorkerSession};
 
 const GENERATION: u64 = 7;
@@ -37,6 +38,8 @@ pub(crate) enum Answer {
     Held(Value),
     /// The frame is read and never answered.
     Wedged,
+    /// The frame is answered with bytes that are no reply envelope.
+    Malformed,
 }
 
 #[derive(Default)]
@@ -113,6 +116,7 @@ impl WorkerChannel for FakeWorker {
                 payload
             }
             Answer::Wedged => return std::future::pending().await,
+            Answer::Malformed => return Ok(b"not json".to_vec()),
             Answer::Error(code, message) => {
                 return Ok(envelope(
                     generation,
@@ -500,4 +504,170 @@ async fn fenced_invoke_lend_writes_at_most_its_admitted_frame() {
         vec!["probe.admitted"],
         "the admitted lend wrote exactly one frame and the fenced one wrote none"
     );
+}
+
+/// An unadmitted call whose reply is held past its caller's deadline answers Deadline without
+/// asking for the worker's replacement, and the same generation serves the next request.
+#[tokio::test(start_paused = true)]
+async fn an_unadmitted_call_past_its_deadline_keeps_the_generation_serving() {
+    let mut rig = rig([
+        Answer::Held(json!({"late": true})),
+        Answer::Reply(json!({"next": true})),
+    ]);
+    let reply = rig
+        .ops
+        .invoke_unadmitted(ADMIT_OP, json!({}), Instant::now() + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    assert_eq!(rig.worker.ops(), vec![ADMIT_OP], "the call was written");
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "an unadmitted call's missed deadline retires nothing"
+    );
+    rig.worker.release();
+    let next = rig
+        .ops
+        .invoke(PROBE_OP, json!({"n": 2}), Instant::now() + FAR)
+        .await;
+    assert_eq!(
+        next,
+        Ok(json!({"next": true})),
+        "the same generation answers the next request"
+    );
+    assert_eq!(rig.worker.ops().len(), 2);
+    assert!(rig.retires.try_recv().is_err());
+}
+
+/// Supervision stays: an unadmitted frame the worker never answers is cut at
+/// [`UNADMITTED_BOUND`] from its write, and its generation retired then.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_unadmitted_frame_is_cut_and_retired_at_its_bound() {
+    let mut rig = rig([Answer::Wedged]);
+    let written = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_unadmitted(ADMIT_OP, json!({}), written + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "nothing retires at the caller's deadline"
+    );
+    assert_eq!(
+        rig.retires.recv().await,
+        Some(Retire {
+            generation: GENERATION
+        }),
+        "the exchange cuts the frame and retires the generation"
+    );
+    assert_eq!(written.elapsed(), UNADMITTED_BOUND);
+}
+
+/// Supervision stays: a malformed reply to an unadmitted frame retires its generation.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_unadmitted_reply_retires_the_generation() {
+    let mut rig = rig([Answer::Malformed]);
+    let reply = rig
+        .ops
+        .invoke_unadmitted(ADMIT_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert!(reply.is_err(), "{reply:?}");
+    settle().await;
+    assert_eq!(
+        rig.retires.try_recv(),
+        Ok(Retire {
+            generation: GENERATION
+        })
+    );
+}
+
+/// The op `invoke_unadmitted` may send: the one admission op whose caller is not yet proven.
+const ADMIT_OP: &str = "admit_managed_activation";
+
+/// A call with less than the minimum write budget left at dispatch writes no frame, answers
+/// Unwritten and retires nothing; one with more left is written.
+#[tokio::test(start_paused = true)]
+async fn a_call_with_under_100_ms_left_at_dispatch_answers_unwritten_with_no_frame() {
+    let mut rig = rig([
+        Answer::Reply(json!("short")),
+        Answer::Reply(json!("enough")),
+    ]);
+    let short = rig
+        .ops
+        .invoke(
+            "probe.short",
+            json!({}),
+            Instant::now() + Duration::from_millis(99),
+        )
+        .await;
+    assert_eq!(short, Err(OpError::Unwritten));
+    assert!(rig.worker.ops().is_empty(), "no frame was written");
+    let enough = rig
+        .ops
+        .invoke(
+            "probe.enough",
+            json!({}),
+            Instant::now() + Duration::from_millis(150),
+        )
+        .await;
+    assert_eq!(
+        enough,
+        Ok(json!("short")),
+        "the first answer goes to the first written frame"
+    );
+    assert_eq!(rig.worker.ops(), vec!["probe.enough"]);
+    assert!(rig.retires.try_recv().is_err(), "nothing retires");
+}
+
+/// `invoke_unadmitted` sends only its fixed op set: any other op is refused with no frame and
+/// retires nothing, while the member op is written.
+#[tokio::test(start_paused = true)]
+async fn an_unadmitted_call_outside_its_fixed_op_set_is_refused_with_no_frame() {
+    let mut rig = rig([
+        Answer::Reply(json!("first")),
+        Answer::Reply(json!("second")),
+    ]);
+    let refused = rig
+        .ops
+        .invoke_unadmitted(PROBE_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(
+        refused,
+        Err(OpError::Inadmissible),
+        "a non-member is refused"
+    );
+    assert!(rig.worker.ops().is_empty(), "a non-member writes no frame");
+    let member = rig
+        .ops
+        .invoke_unadmitted(ADMIT_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(member, Ok(json!("first")));
+    assert_eq!(rig.worker.ops(), vec![ADMIT_OP]);
+    assert!(rig.retires.try_recv().is_err(), "nothing retires");
+}
+
+/// An unanswered unadmitted frame is held 60 s: nothing retires at 59 s, and the exchange cuts
+/// it and retires the generation at 60 s.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_unadmitted_frame_retires_nothing_before_60_s() {
+    let mut rig = rig([Answer::Wedged]);
+    let written = Instant::now();
+    let reply = rig
+        .ops
+        .invoke_unadmitted(ADMIT_OP, json!({}), written + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    tokio::time::sleep_until(written + Duration::from_secs(59)).await;
+    settle().await;
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "nothing retires before 60 s"
+    );
+    assert_eq!(
+        rig.retires.recv().await,
+        Some(Retire {
+            generation: GENERATION
+        })
+    );
+    assert_eq!(written.elapsed(), Duration::from_secs(60));
 }

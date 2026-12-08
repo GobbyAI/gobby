@@ -79,7 +79,9 @@ fn read_credential(path: &Path) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    let mut file = std::fs::OpenOptions::new()
+    use gobby_core::break_glass::MAX_BYTES;
+
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
@@ -90,11 +92,16 @@ fn read_credential(path: &Path) -> Option<String> {
     if !metadata.file_type().is_file()
         || metadata.mode() & 0o077 != 0
         || metadata.uid() != owner_uid
+        || metadata.len() > MAX_BYTES
     {
         return None;
     }
+    // The file can grow after the length check, so the read stops one byte past the bound.
     let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
+    file.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_BYTES {
+        return None;
+    }
     Some(py_strip(&text).to_owned())
 }
 
