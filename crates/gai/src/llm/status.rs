@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use crate::AiState;
@@ -19,7 +19,16 @@ fn endpoint(config: &AiConfigSnapshot) -> String {
         .unwrap_or_else(|| OPENAI_CLOUD_ENDPOINT.into())
 }
 
-pub(crate) async fn embedding_status(State(state): State<Arc<AiState>>) -> Json<Value> {
+fn json_response(status: StatusCode, body: Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+pub(crate) async fn embedding_status(State(state): State<Arc<AiState>>) -> Response {
     let config = state.config();
     let config = config.as_deref();
     let binding = embedding_binding(config);
@@ -37,48 +46,52 @@ pub(crate) async fn embedding_status(State(state): State<Arc<AiState>>) -> Json<
     metadata.insert("api_base_configured".into(), json!(api_base_configured));
     metadata.insert("api_key_configured".into(), json!(api_key_configured));
     let capability = binding.capability.value();
-    Json(json!({
-        "embedding_enabled": binding.available,
-        "capability": capability,
-        "available": binding.available,
-        "state": if binding.available { "available" } else { "unavailable" },
-        "provider": binding.provider,
-        "model": model,
-        "dim": dim,
-        "reason": binding.reason,
-        "endpoint": endpoint,
-        "api_base_configured": api_base_configured,
-        "api_key_configured": api_key_configured,
-        "metadata": metadata,
-        "bindings": [{
+    json_response(
+        StatusCode::OK,
+        json!({
+            "embedding_enabled": binding.available,
             "capability": capability,
-            "provider": binding.provider,
-            "adapter_style": binding.adapter_style.value(),
             "available": binding.available,
+            "state": if binding.available { "available" } else { "unavailable" },
+            "provider": binding.provider,
+            "model": model,
+            "dim": dim,
             "reason": binding.reason,
-            "models": binding.models,
-            "strict_models": binding.strict_models,
-            "metadata": binding.metadata,
-        }],
-    }))
+            "endpoint": endpoint,
+            "api_base_configured": api_base_configured,
+            "api_key_configured": api_key_configured,
+            "metadata": metadata,
+            "bindings": [{
+                "capability": capability,
+                "provider": binding.provider,
+                "adapter_style": binding.adapter_style.value(),
+                "available": binding.available,
+                "reason": binding.reason,
+                "models": binding.models,
+                "strict_models": binding.strict_models,
+                "metadata": binding.metadata,
+            }],
+        }),
+    )
 }
 
-pub(crate) async fn embeddings_doctor(
-    State(state): State<Arc<AiState>>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub(crate) async fn embeddings_doctor(State(state): State<Arc<AiState>>) -> Response {
     let config = state.config();
     let Some((config, model, dim)) = config.as_deref().and_then(|config| {
         let (model, _, dim) = config.embedding_status_fields()?;
         Some((config, model, dim))
     }) else {
-        return Err((
+        return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"detail": "Daemon config not found"})),
-        ));
+            json!({"detail": "Daemon config not found"}),
+        );
     };
-    Ok(Json(json!({
-        "endpoint": endpoint(config),
-        "model": model,
-        "dim": dim,
-    })))
+    json_response(
+        StatusCode::OK,
+        json!({
+            "endpoint": endpoint(config),
+            "model": model,
+            "dim": dim,
+        }),
+    )
 }
