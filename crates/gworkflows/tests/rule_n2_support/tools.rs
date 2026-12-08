@@ -477,7 +477,8 @@ fn wrapper_stays_proxied_until_verified_caller_lands() {
             },
         }),
     );
-    assert_eq!(response.status(), 200);
+    let status = response.status();
+    assert_eq!(status, 200);
     let body = response.into_string().expect("read the MCP response");
     let messages: Vec<&str> = body
         .lines()
@@ -496,7 +497,12 @@ fn wrapper_stays_proxied_until_verified_caller_lands() {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
 
     let receipt = std::fs::read(daemon.home().join("wrapper-receipt.json"))
-        .expect("Python wrapper received the call");
+        .unwrap_or_else(|error| {
+            panic!(
+                "Python wrapper received the call: {error}; HTTP {status}; JSON-RPC error {}; reply {reply}",
+                reply["error"]
+            )
+        });
     let worker = daemon.worker_pid().expect("the Python worker is running");
     assert_eq!(
         serde_json::from_slice::<Value>(&receipt).expect("Python receipt"),
