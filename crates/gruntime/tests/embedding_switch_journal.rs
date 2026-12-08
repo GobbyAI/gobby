@@ -157,7 +157,7 @@ fn legacy_journal(phase: &str) -> Value {
 }
 
 #[test]
-fn terminal_replacement_refuses_aborted_until_cleanup_removes_it() {
+fn new_run_cannot_take_over_an_aborted_journal_until_cleanup_removes_it() {
     // F2 ruling 31ce06a9: Python's ConfigStore refuses any different run id until
     // cleanup deletes the aborted journal, so a new run must not orphan its staged names.
     with_journal(|_, pool, _, writer, runtime| {
@@ -173,15 +173,22 @@ fn terminal_replacement_refuses_aborted_until_cleanup_removes_it() {
                 .await
                 .unwrap();
 
-            assert!(
-                matches!(
-                    writer
-                        .replace_terminal_switch_journal(observed, &previous.run_id, &replacement)
-                        .await,
-                    Err(Error::SwitchJournalConflict)
-                ),
-                "must refuse to replace an aborted run before its cleanup"
-            );
+            for expected_run in [None, Some(previous.run_id.as_str())] {
+                assert!(
+                    matches!(
+                        writer
+                            .compare_and_set_switch_journal(
+                                observed,
+                                expected_run,
+                                Some(&replacement)
+                            )
+                            .await,
+                        Err(Error::SwitchJournalConflict)
+                    ),
+                    "must refuse a new run over an aborted run before its cleanup \
+                     (expected owner {expected_run:?})"
+                );
+            }
             let after = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
             assert_eq!(after.revision, observed);
             assert_eq!(
@@ -208,7 +215,7 @@ fn terminal_replacement_refuses_aborted_until_cleanup_removes_it() {
 }
 
 #[test]
-fn terminal_replacement_refuses_nonterminal_phases_without_writes() {
+fn new_run_cannot_take_over_any_existing_journal_without_writes() {
     with_journal(|_, pool, _, writer, runtime| {
         runtime.block_on(async {
             let mut replacement: SwitchJournal =
@@ -218,26 +225,28 @@ fn terminal_replacement_refuses_nonterminal_phases_without_writes() {
                 .await
                 .unwrap()
                 .revision;
-            for phase in ["staging", "building", "flipping", "active", "gc"] {
+            for phase in ["staging", "building", "flipping", "active", "gc", "aborted"] {
                 let previous: SwitchJournal =
                     serde_json::from_value(legacy_journal(phase)).unwrap();
                 let observed = writer
                     .compare_and_set_switch_journal(revision, None, Some(&previous))
                     .await
                     .unwrap();
-                assert!(
-                    matches!(
-                        writer
-                            .replace_terminal_switch_journal(
-                                observed,
-                                &previous.run_id,
-                                &replacement
-                            )
-                            .await,
-                        Err(Error::SwitchJournalConflict)
-                    ),
-                    "must refuse to replace a {phase} run"
-                );
+                for expected_run in [None, Some(previous.run_id.as_str())] {
+                    assert!(
+                        matches!(
+                            writer
+                                .compare_and_set_switch_journal(
+                                    observed,
+                                    expected_run,
+                                    Some(&replacement)
+                                )
+                                .await,
+                            Err(Error::SwitchJournalConflict)
+                        ),
+                        "must refuse a new run over a {phase} run (expected owner {expected_run:?})"
+                    );
+                }
                 let after = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
                 assert_eq!(after.revision, observed);
                 assert_eq!(
@@ -271,8 +280,8 @@ fn concurrent_starts_refuse_aborted_and_allow_one_winner_after_cleanup() {
                 .unwrap();
 
             let (first_result, second_result) = tokio::join!(
-                writer.replace_terminal_switch_journal(observed, &previous.run_id, &first),
-                writer.replace_terminal_switch_journal(observed, &previous.run_id, &second),
+                writer.compare_and_set_switch_journal(observed, None, Some(&first)),
+                writer.compare_and_set_switch_journal(observed, None, Some(&second)),
             );
             assert!(
                 matches!(
