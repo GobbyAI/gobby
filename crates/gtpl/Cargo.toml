@@ -11,6 +11,7 @@ description = "Bundled content and definition registries for the Gobby daemon"
 [dependencies]
 gobby-assets = { path = "../gassets" }
 gobby-core = { path = "../gcore", default-features = false, features = ["route-family"] }
+axum = { version = "0.8", default-features = false }
 fancy-regex = "0.11"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }

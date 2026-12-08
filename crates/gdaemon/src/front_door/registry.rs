@@ -14,6 +14,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_projects::PROJECTS;
 use gobby_runtime::RuntimeFamily;
+use gobby_templates::http::TEMPLATES;
 
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
@@ -32,6 +33,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HealthFamily,
     &PROJECTS,
     &StartupProgressFamily,
+    &TEMPLATES,
     &TerminalFamily,
 ];
 
