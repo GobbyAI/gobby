@@ -424,6 +424,54 @@ pub fn collect_regex_fields<'a>(
     }
 }
 
+pub(super) async fn retire_missing(
+    pool: &Pool,
+    on_disk: &HashSet<(String, Option<String>)>,
+    tag: &str,
+    project_id: Option<&str>,
+    orphaned: &mut usize,
+) -> Result<(), TransactionError> {
+    let rows = pool
+        .transaction(None, async |txn| {
+            txn.query(
+                "SELECT id::text, name, project_id::text, updated_at::text
+             FROM rule_definitions
+             WHERE deleted_at IS NULL AND source = 'installed' AND tags ? $1
+                 AND (project_id IS NULL OR project_id = $2::text::uuid)
+             ORDER BY name",
+                &[&tag, &project_id],
+            )
+            .await
+        })
+        .await?;
+    for row in rows {
+        if on_disk.contains(&(row.get(1), row.get(2))) {
+            continue;
+        }
+        let id: &str = row.get(0);
+        let stamp: &str = row.get(3);
+        let count = pool
+            .transaction(None, async |txn| {
+                let count = txn
+                    .execute(
+                        "UPDATE rule_definitions
+                 SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
+                 WHERE id = $1::text::uuid AND deleted_at IS NULL
+                     AND updated_at = $2::text::timestamptz",
+                        &[&id, &stamp],
+                    )
+                    .await?;
+                if count > 0 {
+                    touch_revision_in_pool(txn, "rules").await?;
+                }
+                Ok::<_, TransactionError>(count)
+            })
+            .await?;
+        *orphaned += usize::from(count > 0);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod inventory_tests {
     use super::*;
@@ -498,52 +546,4 @@ mod inventory_tests {
             .collect();
         assert_eq!(actual, [("pattern", "label"), ("line_regex[0]", "label")]);
     }
-}
-
-pub(super) async fn retire_missing(
-    pool: &Pool,
-    on_disk: &HashSet<(String, Option<String>)>,
-    tag: &str,
-    project_id: Option<&str>,
-    orphaned: &mut usize,
-) -> Result<(), TransactionError> {
-    let rows = pool
-        .transaction(None, async |txn| {
-            txn.query(
-                "SELECT id::text, name, project_id::text, updated_at::text
-             FROM rule_definitions
-             WHERE deleted_at IS NULL AND source = 'installed' AND tags ? $1
-                 AND (project_id IS NULL OR project_id = $2::text::uuid)
-             ORDER BY name",
-                &[&tag, &project_id],
-            )
-            .await
-        })
-        .await?;
-    for row in rows {
-        if on_disk.contains(&(row.get(1), row.get(2))) {
-            continue;
-        }
-        let id: &str = row.get(0);
-        let stamp: &str = row.get(3);
-        let count = pool
-            .transaction(None, async |txn| {
-                let count = txn
-                    .execute(
-                        "UPDATE rule_definitions
-                 SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
-                 WHERE id = $1::text::uuid AND deleted_at IS NULL
-                     AND updated_at = $2::text::timestamptz",
-                        &[&id, &stamp],
-                    )
-                    .await?;
-                if count > 0 {
-                    touch_revision_in_pool(txn, "rules").await?;
-                }
-                Ok::<_, TransactionError>(count)
-            })
-            .await?;
-        *orphaned += usize::from(count > 0);
-    }
-    Ok(())
 }
