@@ -4306,6 +4306,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-N1 -->
+- Until 0d lands, the dormant shared Git runner kills and reaps only the direct child on timeout. CP-WAVE4-CUT gates all consumers on 0d's child-tree containment.
 <!-- gport:end debt:RULE-N1 -->
 
 ### RULE-N2: RULE-N2: paths, cwd scoping, interpreter classifiers and matching
@@ -7180,6 +7181,7 @@ The exception covers the deletions and the rewrites they required, with no other
 - Confined browser sessions on the gateway's GET routes. When the front door owns class B cookies, the native gateway's browser scope serves the two GET lists. While Python owns those cookies, the requests reach Python. `admission_isolation` and `mcp_confined_lists` pin the native scope and the refused methods.
   - `GET /api/mcp/tools` and `GET /api/mcp/{server_name}/tools` without a project selector serve the caller's own project and global rows. Python's unselected inventory serves global rows only. `scope=global` narrows the native lists to global rows. GW-2 serves internal rows and MUX-2 binds the external source. CP-WAVE5-CUT requires both.
   - HEAD on either list is unclaimed and gets the R6 no-worker 404. Python's GET-only routes answer 405.
+  - The three REST POST rows (`/api/mcp/tools/call`, `/api/mcp/tools/schema`, `/api/mcp/{server_name}/tools/{tool_name}`) answer a confined caller 403 `browser_authority_refused` for every tool, as Python's class B guard does, before the body is read and with nothing dispatched or relayed (GW-2 follow-up #26187, `mcp_rest::confined_rest_calls_refuse_before_body_or_outbound_work`). The front door already refuses those POSTs with the same answer before it admits the caller (`mcp_confined_lists`). The REST seam no longer depends on the relay for that refusal.
   - Metrics requested without `project_id` use the claimed project in both implementations. Python's browser middleware binds the verified project's context before `list_all_mcp_tools` calls `resolve_project_id(None, cwd=None)`.
   - `GET /mcp` without an MCP session id: Python admits the GET and the MCP SDK answers an error, 400 when the request accepts an event stream and 406 when it does not. That is a difference on an error path (source reading).
   - `GET /mcp` with another caller's MCP session id: Python attaches the confined browser to that session's stream: the SDK compares owners only for an `AuthenticatedUser`, which Gobby never sets (`_handle_stateful_request` in the SDK's `streamable_http_manager.py`). The native mount keeps its 403 (Josh, 2026-12-04).
@@ -7271,6 +7273,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### A1-SECRETS
 
 <!-- gport:kept found:A1-SECRETS -->
+- Found and fixed in this chunk, write fence: gobby-daemon `write_fence_scan::pooled_writes_run_inside_the_guarded_transaction` was red on 0.9.0 from train 8 on (the scan and crates/gruntime/src/prompts.rs are byte-identical at 7485680d, 213304d46f and 056f2c2662). prompts.rs `store` (PUT /api/config/prompts/{*path}) and `remove_override` (its DELETE) wrote on a raw pooled checkout outside `Pool::transaction`, so neither write took the write fence's prelude. The scan was outside the test selections of train 8 and of 213304d46f, so neither landing caught it. Red on exact 056f2c2662 (nextest run 7b3d3b62). The fix runs both inside `state.hub()?.transaction(None, ...)`, as config_write.rs does; the record reads they share with the detail route go through a private `RecordSource` read, on a pooled client for the read routes and on the guarded transaction for the writes. No allowlist entry and no scan change. Behavior is covered by the gruntime suite's DB-backed `prompts::` route tests.
 <!-- gport:end found:A1-SECRETS -->
 
 ### B0-READ
@@ -7358,6 +7361,10 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### AI-1A
 
 <!-- gport:kept found:AI-1A -->
+- AI-1A (registration): `crates/gdaemon/src/front_door/registry.rs` gains three FAMILIES lines and their `use` for `gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS}` (crates/gai/src/families.rs). Proxy default, empty routers, `claims` false, no claim rows, no other frozen file changes. `tests/contracts/http/manifest.json` declares `ai`, `ai-embedding-switch` and `providers` with parity "proxy", origin "python".
+- AI-1A (gate on CP-WAVE1-CUT): once `POST /api/embeddings` is Native it refuses a body over 16 MiB with 413, where Python sets no limit. gcode's embedding batcher sends whole batches with no byte budget, so before the cut makes embeddings Native it needs a byte budget and a rule for one oversized symbol. The coordinator adds this gate to CP-WAVE1-CUT by name.
+- AiConfigSnapshot read accessors for AI-1B (coordinator ruling 1b06d1b9): generation profiles, endpoints, sealed endpoint key, and budgets. Paths: `crates/gai/src/config.rs`, `crates/gai/src/config/`, `crates/gai/tests/config*`. Python's `GenerationConfig` (`src/gobby/config/ai.py`) has no default-profile or breaker setting. The generation breaker defaults live in `src/gobby/ai/_text_generation_service.py`, so neither value becomes a snapshot accessor.
+- AI-1A (first red/green pair after this landing): registry model lists miss active per-feature candidate overrides outside the snapshot's `ai.` and `voice.` roots, including `code_index.*`. Python applies profile defaults to feature models and gathers effective candidates across all feature roots (`src/gobby/config/app.py:626–638`, `src/gobby/config/feature_base.py:272–299`, `src/gobby/ai/registry_builder.py:104–121`). AI-1A owns the parity fix because AI-1B consumes `binding.models` for candidate selection.
 <!-- gport:end found:AI-1A -->
 
 ### AI-1B
@@ -7389,6 +7396,8 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### OBS
 
 <!-- gport:kept found:OBS -->
+- OBS (registration): `crates/gdaemon/src/front_door/registry.rs` gains the `gobby_obs::OBS` import and one `FAMILIES` entry. The family defaults to Proxy with empty prefixes and no claim rows. All other frozen files are unchanged.
+- Unproven platform legs (post-port smoke test, ruling 31): Linux `/proc/self/statm` and `/proc/self/fd`, and Windows x64/arm64 `GetProcessMemoryInfo` and `GetFileInformationByHandle` in `crates/gcore/src/host_usage.rs` are desk-checked only; the native tests run on macOS. Owner: post-port smoke test.
 <!-- gport:end found:OBS -->
 
 ### PROJ-2
@@ -7435,6 +7444,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### AG-4
 
 <!-- gport:kept found:AG-4 -->
+- AG-4 (registration): `crates/gdaemon/src/front_door/registry.rs` gains one FAMILIES line and its `use` for `gobby_agents::CHECKOUTS` (crates/gagents/src/family.rs). Proxy default, no prefixes, no claim rows, no browser scope, no other frozen file changes.
 <!-- gport:end found:AG-4 -->
 
 ### AG-3
@@ -7513,6 +7523,15 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### CIX-1
 
 <!-- gport:kept found:CIX-1 -->
+- Change to another chunk's file (CIX-1, CIX-1.15): `crates/gdaemon/tests/admission_grant.rs` belongs to A1-RUNTIME. Its test that no production family binds the runtime-grant class now expects the code-index family's three rows, and none from any other family or surface (`only_the_code_index_family_binds_the_grant_class`).
+- Divergence (CIX-1, encoded slash, CIX-1.12): `GET /api/code-index/graph/file/{path}` with a slash spelled `%2F` answers 400 `{"detail": "Invalid request path"}` under Native, because the front door refuses a path that does not round-trip (crates/gdaemon/src/front_door/request_path.rs:139-146). Python decodes the path and serves the file (src/gobby/servers/routes/code_index.py:138). The web client sends plain slashes (web/src/hooks/useCodeGraph.ts:109). Pinned by `code_index_file_read_takes_plain_slashes_only`.
+- Divergence (CIX-1, unreachable hub, CIX-1.14): `POST /api/code-index/invalidate` with an empty `project_id` while the hub is unreachable answers 503 `{"status": "error", "message": "Hub temporarily unavailable"}` natively, because the handler reads the published configuration first. Python answers 400 `{"detail": "project_id is required"}` before it reads the hub (src/gobby/servers/routes/code_index.py:453). Neither writes anything.
+- Divergence (CIX-1, V1, CIX-1.10): on the three runtime-grant routes, the break-glass credential beside a verified agent bearer is admitted as break-glass, so the request must name its project, and any project it names is used. Python reads the agent bearer again (src/gobby/servers/routes/code_index.py:51-63): it uses the bearer's project when none is named, and answers 403 `Project does not match agent capability` for another. Pinned by `code_index_grant_without_bearer_project_requires_project_id`.
+- Found work (CIX-1, contract manifest): `171b8091e5` registered the code-index family without an entry in `tests/contracts/http/manifest.json`, so `http_contracts::every_native_family_has_corpus_cases` failed. The family's router has routes, so its parity is "native" and it needs a case. `code_index_backend_down` is `POST /api/code-index/graph/path` with Python down: the family does not claim it, and the front door answers its usual 503. It is a POST because the Compare soak scores every GET under a registered family's prefix. The v2 case count goes from 21 to 22 in `crates/gdaemon/tests/http_replay` and `tests/contracts/test_corpus_v3.py`.
+- Found work (CIX-1, gcode Clippy): `cargo clippy -p gobby-code --lib --tests -- -D warnings` failed without `DATABASE_URL` because `sync_after_index` in `crates/gcode/src/projection/sync.rs` was never used. Its only callers are the retire tests in `serial_db.rs` and `serial_db_events.rs`, which compile only under `gcode_postgres_tests`, the cfg that `crates/gcode/build.rs` sets from `DATABASE_URL`. The function's gate is now `#[cfg(all(test, gcode_postgres_tests))]`, and Clippy passes with and without `DATABASE_URL`.
+- Found work (CIX-1, gcodeindex Clippy): `cargo clippy -p gobby-codeindex --lib --tests -- -D warnings` failed with 13 `clippy::result_large_err` errors under Rust 1.97.0. The family handlers in `crates/gcodeindex/src` returned `Result<_, Response>`, and the axum `Response` error is at least 128 bytes. The lint had never run on this crate. The handlers now return `Box<Response>` errors, and each `serve` unboxes once, as gdaemon's front door and gruntime's handshake do. Clippy passes.
+- Found work (CIX-1, v2 corpus counts after the 0.9.0 merge at d8265e854f): CIX-1 added `code_index_backend_down` and Cron (fae5eeb1da) added `cron_list_missing_auth`, both backend-down cases, and each side moved `V2_CASE_COUNT` from 21 to 22, so the merge kept 22 without a conflict. The merged corpus has 23 cases, 10 of them backend-down. `V2_CASE_COUNT` and the http_replay pins (`mod.rs` backend-down and case counts, `corpus.rs`, `soak.rs`, `summary.rs`) now say 23, 10 and 21 excluded. Read on 0.9.0 itself, d8265e854f still pins 21 cases, 8 backend-down and 19 excluded against its 22-case corpus.
+- Divergence (CIX-1, prune writes and the write fence, ruling bce0cbf6): Python's daemon-side prune writes go through the daemon pool and are fenced in an armed worker: the selector delete of a project whose root is gone (src/gobby/code_index/prune.py:221) and the prune-dirty marks and clears (163, 230, 414, 429, 435, 445). Natively, every hub write of `POST /api/code-index/prune` runs on gcode's own connection with no fence (crates/gcode/src/node/hub/job_prune.rs:91, 250, 287, 298; job_prune/reconcile.rs:124-130), on its own thread, and can outlive its request. The rows are code-index rows that a reindex restores, and the prune takes the same decisions whichever gdaemon runs it. gcode also writes these same rows from the CLI with no lease at all, so the fence was never the only writer control for them. The invalidate route's delete, by contrast, runs through the fenced serve pool (`854b46243b`).
 <!-- gport:end found:CIX-1 -->
 
 ### CIX-2
@@ -7584,6 +7603,24 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### RULE-N1
 
 <!-- gport:kept found:RULE-N1 -->
+- Checkpoint A is `71d818f2c2`, after green 4 and its parity fix: the checkout-read seam, the shared Git runner's single-child engine and shell lexical normalization. Nextest `0ddb98ef` (grant 8a6b94dc) passed 34/34 on `--lib --test normalize_corpus`, and clippy `-D warnings` and fmt were clean.
+- Checkpoint B is `1a8b5b04b2`, after green 10 and its review fix: segment classification, operands, Git checkout, UV workspace and literal `git apply` classification, and the confined checked-byte patch read. At that SHA nextest `f9e80e0b` (grant 0bd94d23) passed 73/73 on `--lib --test normalize_corpus` and clippy `-D warnings` was clean. fmt was clean on the identical tree before the commit (grant e0a06847).
+- Green 10 was verified by gobby#23257 (port parity) and by Sol, gobby#23265, for local read admission, platform refusal and delimiter randomness. Sol failed one Medium finding: the apply branch looked up the checkout root under the Denied scope, which is a remote read for a node origin. `1a8b5b04b2` fixed it, and Sol passed the fix by reading the diff and the recorded runs, with no rerun. The regression test `node_git_apply_makes_no_root_lookup` has no pre-fix red receipt: the build queue declined both the lead's and the verifier's red run on the parent `1301074ced`. The coordinator accepted the gap (ruling e3182d94). The pre-fix behavior rests on Sol's source finding at `1301074ced` (`crates/gworkflows/src/normalize/git/mutation.rs:149-161,224-235`), and gobby#23257's post-fix run at `1a8b5b04b2` is the verifier run. That run, nextest `ad101ad4` (grant 04f96201), passed 73/73. gobby#23257 inferred from source, without a run, that on the parent the unscripted test backend returns an error for the unexpected root read, so the test's first `expect("no backend read")` is expected to fail if that error propagates.
+- Checked patch read: a node origin answers Unproven before any backend I/O, the checkout-root lookup included. Only a Granted scope with a local origin reads. The read opens the root, then each component relative to the open directory with `O_NOFOLLOW`. The leaf adds `O_NONBLOCK`. It accepts only a regular file with one link, at most 1 MiB, with no NUL, ending in a newline and valid UTF-8. The operand must stay inside the root by Python's `relative_to` rule, with no parent component. The rewrite embeds the exact bytes read in a quoted heredoc whose delimiter is 16 lowercase hex digits from the OS random source (`secrets.token_hex(8)`). A body line equal to the delimiter yields no rewrite.
+- At checkpoint B no production caller passes the Granted scope: segment classification always passes Denied, and only tests exercise the confined read and the rewrite. RULE-N2's Bash tool metadata (`_bash_shell_metadata`) supplies the grant. Under coordinator ruling d0eafe94 the RULE-N1 lead writes that grant logic when RULE-N2 publishes its entry point.
+- D18 downstream rows: RULE-N1 replays the owned schema-v1 helper vectors, including the Git apply rewrite with a fixed delimiter. The composed facade checks for #24177 (pipeline and cwd) and the two unfiled UV `lock`/`sync` rows stay with RULE-N2, which owns the composed `normalize_tool_fields`.
+- Recorded differences. Each fails closed. A test pins each except the fancy-regex one, whose error conversion (`From<fancy_regex::Error> for ShellParseError` in `crates/gworkflows/src/normalize/shell.rs`) no test reaches:
+  - A `$'...'` escape to U+D800-U+DFFF fails the scan with `UnrepresentableAnsiScalar`. Python forms a lone surrogate, which a Rust `String` cannot hold.
+  - Provider loop-list recursion is bounded at 64, and 65 returns `NestingLimit`. Python recurses until RecursionError.
+  - Where Python would raise, the port returns the unproven or unknown result: a `zip(strict=True)` length mismatch in loop-binding references, and segment or stdin indices out of range.
+  - A fancy-regex error, including the backtrack limit, yields the unknown/write outcome, never parser spans. Python's `re` has no backtrack limit.
+  - The UV `pyproject.toml` read: the `toml` crate speaks TOML 1.1, and a token and value guard refuses what 1.1 added, so the verdict matches `tomllib` (TOML 1.0). The one difference is stricter: the crate refuses nesting 80 deep and dotted keys of 80 or more parts, which `tomllib` accepts. The proof then counts the file as declaring a workspace, which leaves the project unproven. No TOML 1.1 construct is known to pass the guard.
+  - The UV proof treats an ancestor `pyproject.toml` whose metadata fails with anything but not-found as declaring a workspace, which leaves the project unproven. CPython 3.14.3's `Path.is_file` reads every stat error as absent, so Python proves the project (security review gobby#23082, coordinator ruling 4f496dcb; `uv_uninspectable_pyproject_is_unproven`).
+- Retired and dropped: `loop_thread` (`src/gobby/hooks/checkout_reads.py:259-261`) guards a Python event-loop self-deadlock that the blocking Rust seam cannot produce, so it is retired. The two `lru_cache(maxsize=64)` shell caches (`src/gobby/hooks/_normalization_shell.py:146,489`) affect speed only and are dropped.
+- Platforms: macOS (aarch64) runs every test. Linux was not run. On Windows the checked apply read returns Unproven on every path, matching Python without `O_NOFOLLOW` (`src/gobby/hooks/_normalization_apply_rewrite.py:86`). The UV proof keeps the literal `/` check, so a drive-rooted proof stays unproven. The shared Git runner's Windows leg has no pid or process-state test, and neither target below compiled it.
+  - x86_64-pc-windows-msvc: `cargo check --locked --offline -p gobby-workflows` at `1a8b5b04b2` (grant 4039dcf7, the lead's run, not independently repeated) stopped in the vendored `openssl-sys` 0.9.112 build script, whose OpenSSL configure for `VC-WIN64A` fails on this macOS host without a Windows toolchain. gobby-workflows was not compiled for this target.
+  - aarch64-pc-windows-msvc: the same check stopped at the same build script, configuring `VC-WIN64-ARM`. gobby-workflows was not compiled for this target.
+- No ledger row maps to RULE-N1, so none is listed.
 <!-- gport:end found:RULE-N1 -->
 
 ### RULE-N2

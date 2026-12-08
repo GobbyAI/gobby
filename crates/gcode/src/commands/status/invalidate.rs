@@ -59,7 +59,7 @@ pub(crate) fn invalidate_project_locked(
     ctx: &Context,
 ) -> anyhow::Result<ProjectInvalidationResult> {
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
-    indexer::invalidate(&mut conn, &ctx.project_id, ctx.daemon_url.as_deref())?;
+    indexer::invalidate(&mut conn, &ctx.machine_id, &ctx.project_id)?;
     Ok(ProjectInvalidationResult {
         graph_cleared: false,
         qdrant_deleted: None,
