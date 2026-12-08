@@ -496,7 +496,7 @@ fn wrapper_stays_proxied_until_verified_caller_lands() {
     assert_eq!(reply["id"], 2);
     assert_eq!(reply["result"]["isError"], true, "{reply}");
 
-    let receipt = std::fs::read(daemon.home().join("wrapper-receipt.json"))
+    let receipt = std::fs::read(daemon.home().join("home").join("wrapper-receipt.json"))
         .unwrap_or_else(|error| {
             panic!(
                 "Python wrapper received the call: {error}; HTTP {status}; JSON-RPC error {}; reply {reply}",
