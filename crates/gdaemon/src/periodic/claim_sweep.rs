@@ -33,6 +33,7 @@ impl NativeStep for ClaimSweepStep {
             NativeOutcome {
                 ok: false,
                 error: Some("native stale claim sweep is not implemented".to_owned()),
+                count: None,
             }
         })
     }

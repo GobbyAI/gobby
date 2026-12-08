@@ -203,6 +203,7 @@ impl NativeStep for ProbeNative {
                 NativeOutcome {
                     ok: true,
                     error: None,
+                    count: None,
                 }
             })
         }

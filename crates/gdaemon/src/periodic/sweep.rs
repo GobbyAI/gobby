@@ -190,6 +190,7 @@ fn failed(error: String) -> NativeOutcome {
     NativeOutcome {
         ok: false,
         error: Some(error),
+        count: None,
     }
 }
 
@@ -203,7 +204,7 @@ impl NativeStep for SweepStep {
             };
             tokio::select! {
                 status = child.wait() => match status {
-                    Ok(status) if status.success() => NativeOutcome { ok: true, error: None },
+                    Ok(status) if status.success() => NativeOutcome { ok: true, error: None, count: None },
                     Ok(status) => failed(format!("the sweep exited with {status}")),
                     Err(error) => failed(format!("failed to wait for the sweep: {error}")),
                 },

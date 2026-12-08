@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_core::recovery_step::RecoverySlot;
 use tokio::sync::watch;
 
@@ -81,6 +82,8 @@ impl GroupSpec {
 pub struct NativeOutcome {
     pub ok: bool,
     pub error: Option<String>,
+    /// The step's work count, reported in the group status under the step's name.
+    pub count: Option<u64>,
 }
 
 /// The stop signal a native step run receives. It fires at drain and at lease loss, before
@@ -141,6 +144,8 @@ pub struct LastResult {
     pub error: Option<String>,
     pub timed_out: bool,
     pub skipped_rest: bool,
+    /// Each native step's reported count, by step name.
+    pub counts: BTreeMap<String, u64>,
 }
 
 /// A Python segment's start-skew bound: `started_received_at - dispatched_at - start_wait`.
@@ -157,6 +162,12 @@ pub struct GroupStatus {
     pub enabled: bool,
     pub interval: Option<Duration>,
     pub last_result: Option<LastResult>,
+    /// Completed ticks, ok or not.
+    pub tick_count: u64,
+    /// When the latest tick completed.
+    pub last_tick_at: Option<DateTime<Utc>>,
+    /// When the latest ok tick completed.
+    pub last_success_at: Option<DateTime<Utc>>,
     /// `withheld:<slot>` or `withheld:not_built`.
     pub withheld: Option<String>,
     /// `refused:<reason>`.
@@ -172,6 +183,9 @@ impl GroupStatus {
             enabled: false,
             interval: Some(spec.cadence.next),
             last_result: None,
+            tick_count: 0,
+            last_tick_at: None,
+            last_success_at: None,
             withheld: None,
             refused: None,
             held: Vec::new(),

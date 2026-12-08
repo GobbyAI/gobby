@@ -158,6 +158,7 @@ impl NativeStep for CountNative {
             NativeOutcome {
                 ok: true,
                 error: None,
+                count: None,
             }
         })
     }

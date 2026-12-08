@@ -42,7 +42,8 @@ async fn disabled_claim_sweep_needs_no_database() -> Result<()> {
         run_unreachable(Some(json!(false))).await?,
         NativeOutcome {
             ok: true,
-            error: None
+            error: None,
+            count: None
         }
     );
     Ok(())
@@ -72,13 +73,15 @@ async fn nonboolean_claim_sweep_setting_skips_release() -> Result<()> {
         run_unreachable(Some(json!("false"))).await?,
         NativeOutcome {
             ok: true,
-            error: None
+            error: None,
+            count: None
         }
     );
     Ok(())
 }
 
 #[test]
+#[allow(clippy::print_stderr)]
 fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
@@ -133,7 +136,7 @@ fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
             })?;
             let (_stop, stopped) = watch::channel(false);
             let outcome = native.run(NativeStop(stopped)).await;
-            assert_eq!(outcome, NativeOutcome { ok: true, error: None });
+            assert_eq!(outcome, NativeOutcome { ok: true, error: None, count: None });
             let stale: Option<String> = client.query_one(
                 "SELECT claimed_by_session_id::text FROM tasks WHERE id=$1::text::uuid", &[&STALE_TASK],
             ).await?.get(0);
