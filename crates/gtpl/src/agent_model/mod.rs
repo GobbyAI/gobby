@@ -128,6 +128,22 @@ fn omit_type_nones(ty: &schema::Ty, value: &mut Value) {
     }
 }
 
+/// Errors while resolving an embedded, inert agent definition document.
+#[derive(Debug)]
+pub enum EmbeddedDocumentError {
+    InvalidName,
+    Missing,
+    Invalid(FileCheckError),
+}
+
+/// Resolve and validate a document from an immutable asset tree.
+pub fn embedded_document(
+    _assets: &gobby_assets::AssetTree,
+    _name: &str,
+) -> Result<AgentDefinitionBody, EmbeddedDocumentError> {
+    Err(EmbeddedDocumentError::Missing)
+}
+
 #[derive(Debug)]
 pub enum FileCheckError {
     Read(io::Error),

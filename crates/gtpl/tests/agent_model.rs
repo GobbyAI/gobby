@@ -5,7 +5,8 @@ use gobby_core::capabilities::{
     ALL_CAPABILITIES, MERGE_BASE_COMMITS, capabilities_contain, holds_capability,
 };
 use gobby_templates::agent_model::{
-    AgentDefinitionBody, FileCheckError, InputMode, ValidationIssue, check_file,
+    AgentDefinitionBody, EmbeddedDocumentError, FileCheckError, InputMode, ValidationIssue,
+    check_file, embedded_document,
 };
 use serde_json::{Value, json};
 
@@ -244,6 +245,24 @@ fn agent_export_yaml_preserves_document_type_values_and_key_order() {
         serde_json::to_string(&actual).unwrap(),
         serde_json::to_string(&expected).unwrap(),
     );
+}
+
+#[test]
+fn embedded_agent_document_matches_asset_and_defaults_missing_name() {
+    let assets = gobby_assets::AssetTree::new(&[
+        ("workflows/agents/synthetic-one.yaml", b"description: embedded example\nworkflows: {rule_selectors: {}}\n"),
+        ("workflows/agents/synthetic-two.yaml", b"name: synthetic-alias\ndescription: second example\nworkflows: {rule_selectors: {}}\n"),
+    ]);
+    let first = embedded_document(&assets, "synthetic-one").unwrap();
+    assert_eq!(first.normalized()["name"], "synthetic-one");
+    assert_eq!(first.normalized()["description"], "embedded example");
+    let second = embedded_document(&assets, "synthetic-two").unwrap();
+    assert_eq!(second.normalized()["name"], "synthetic-alias");
+    assert_eq!(second.normalized()["description"], "second example");
+    assert!(matches!(
+        embedded_document(&assets, "synthetic-missing"),
+        Err(EmbeddedDocumentError::Missing)
+    ));
 }
 
 #[test]
