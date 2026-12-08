@@ -2510,6 +2510,7 @@ dependencies = [
  "gobby-test-support",
  "serde_json",
  "tokio",
+ "tower-service",
  "winapi-util",
 ]
 

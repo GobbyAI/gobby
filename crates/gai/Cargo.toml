@@ -30,6 +30,7 @@ winapi-util = "0.1.11"
 [dev-dependencies]
 gobby-test-support = { path = "../gtest-support" }
 tokio = { version = "1", features = ["macros"] }
+tower-service = "0.3"
 
 [[test]]
 name = "suite"
