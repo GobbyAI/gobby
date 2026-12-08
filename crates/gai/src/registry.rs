@@ -62,7 +62,7 @@ pub enum AdapterStyle {
 }
 
 impl AdapterStyle {
-    fn value(self) -> &'static str {
+    pub(crate) fn value(self) -> &'static str {
         match self {
             Self::Acp => "acp",
             Self::Cli => "cli",
@@ -261,7 +261,7 @@ fn binding_model<'a>(provider: &str, model: &'a str) -> &'a str {
     native
 }
 
-fn embedding_binding(config: Option<&AiConfigSnapshot>) -> CapabilityBinding {
+pub(crate) fn embedding_binding(config: Option<&AiConfigSnapshot>) -> CapabilityBinding {
     let Some((config, model, api_base, dim)) = config.and_then(|config| {
         let (model, api_base, dim) = config.embedding_status_fields()?;
         Some((config, model, api_base, dim))

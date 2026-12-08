@@ -8,12 +8,13 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 
 use crate::AiState;
+use crate::llm::status::{embedding_status, embeddings_doctor};
 
 pub fn handlers(state: Arc<AiState>) -> Router {
     Router::new()
         .route("/api/embeddings", post(not_implemented))
-        .route("/api/embeddings/status", get(not_implemented))
-        .route("/api/embeddings/doctor", get(not_implemented))
+        .route("/api/embeddings/status", get(embedding_status))
+        .route("/api/embeddings/doctor", get(embeddings_doctor))
         .with_state(state)
 }
 
