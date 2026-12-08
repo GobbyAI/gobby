@@ -497,10 +497,8 @@ warmup statuses are `idle`.
 `voice_status` and `voice_status_want_tts` answer 200. Every key of the status body is masked under
 `/response/body/` except the three flags `enabled`, `stt_enabled` and `tts_enabled`, which a replay
 must match. The masked keys are the engine-naming values (`whisper_model`, `tts_provider`), the
-availability and warmup fields, the TTS provider's detail keys (its reference-audio path, which
-holds the daemon's home, its device and its token cap) and the audio capability flags. A mask hides
-a value, not a key, so a replay must still answer the same key set; the TTS provider's detail key
-names (`tts_chatterbox_max_generation_tokens` among them) are part of the recorded contract.
+availability and warmup fields, the TTS provider's reported capabilities, and the audio
+capability flags. A mask hides a value while still requiring its key in the replayed response.
 `voice_transcribe_missing_file` answers 422 with the request-validation envelope for the missing
 `file` field, before any engine runs.
 

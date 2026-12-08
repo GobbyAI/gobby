@@ -112,6 +112,7 @@ pub struct ToolDefinition {
     output_schema: Option<Value>,
     context_in_schema: bool,
     read_only: bool,
+    terminal_control: bool,
     handler: Handler,
 }
 
@@ -131,6 +132,7 @@ impl ToolDefinition {
             output_schema: None,
             context_in_schema,
             read_only: false,
+            terminal_control: false,
             handler: Box::new(move |ctx, arguments| {
                 // The registry validates first. Serde can still reject custom
                 // constraints that JSON Schema cannot express.
@@ -159,6 +161,12 @@ impl ToolDefinition {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Classify terminal access in the registry, including read-only access.
+    pub fn terminal_control(mut self, terminal_control: bool) -> Self {
+        self.terminal_control = terminal_control;
         self
     }
 }
@@ -211,6 +219,9 @@ impl RegisteredTool {
     }
     pub fn read_only(&self) -> bool {
         self.definition.read_only
+    }
+    pub fn terminal_control(&self) -> bool {
+        self.definition.terminal_control
     }
     pub fn definition_hash(&self) -> &str {
         &self.definition_hash

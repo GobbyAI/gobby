@@ -73,10 +73,6 @@ dependencies = [
     "opentelemetry-exporter-prometheus>=0.49b0",
     # LLM provider instrumentation for OpenTelemetry tracing
     "opentelemetry-instrumentation-openai>=0.34.0",
-    # Interim exact pin until crane replaces chatterbox (#23768). Unpinned, a
-    # uv tool install resolves 0.1.3, which needs pkuseg (no Python 3.14 wheel);
-    # the override comments under [tool.uv] assume 0.1.7.
-    "chatterbox-tts==0.1.7",
 ]
 
 [project.optional-dependencies]
@@ -92,10 +88,7 @@ Documentation = "https://github.com/GobbyAI/gobby#readme"
 Issues = "https://github.com/GobbyAI/gobby/issues"
 
 [tool.uv]
-# tokenizers 0.20.3 fails to build from sdist on Python 3.14
-# (missing project.version in pyproject.toml). Force >=0.21.
 constraint-dependencies = [
-    "tokenizers>=0.21",
     # aiosmtplib <5.1.1 permits SMTP command injection via CR/LF in addresses.
     "aiosmtplib>=5.1.1",
     # idna <3.15 has CVE-2026-45409 (transitive via HTTP clients)
@@ -111,50 +104,11 @@ constraint-dependencies = [
     "authlib>=1.6.12",
     # joserfc <1.6.8 has HMAC empty-key and unencoded-payload limit bypass advisories.
     "joserfc>=1.6.8",
-    # pillow <13.0.0 has multiple 2026 advisories (transitive via the voice stack);
-    # see override-dependencies below.
-    "pillow>=13.0.0",
     # h2 <4.4.1 has PYSEC-2026-3628 / CVE-2026-71554 (duplicate Host header).
     "h2>=4.4.1",
     # brotli <1.2.1 and filelock <4.2.1 carry October 2026 security advisories.
     "brotli>=1.2.1",
     "filelock>=4.2.1",
-    # torch <2.8.0 has GHSA-887c-mr87-cxwp; see override-dependencies below.
-    "torch>=2.8.0",
-]
-# torch, torchaudio, setuptools, diffusers, gradio, and safetensors are pinned by
-# chatterbox-tts==0.1.7 or its dependencies to vulnerable or incompatible versions,
-# so constraints are unsatisfiable on their own; overrides force fixed versions and
-# unify the required local voice stack. Revisit if chatterbox-tts surfaces ABI/API
-# drift at runtime.
-# Voice stack note (gobby-#14569): stable safetensors 0.8.0 was released on
-# 2026-06-09 and resolves with chatterbox-tts==0.1.7, so keep the override on
-# the stable audit floor while chatterbox keeps its exact pin.
-override-dependencies = [
-    # torch <2.13.0 has GHSA-rrmf-rvhw-rf47 (CVE-2025-3000, torch.jit.script memory
-    # corruption). torchaudio 2.11.0 is its final release and declares no torch pin;
-    # its native extension loads and runs (resample, MelSpectrogram, lfilter) against
-    # torch 2.13.0, verified 2026-08-21.
-    "torch==2.13.0",
-    "torchaudio==2.11.0",
-    # The exercised Gobby voice paths do not use the removed pkg_resources API.
-    # Force the security-fixed release over stale transitive pins.
-    "setuptools>=84.1.0",
-    # chatterbox-tts==0.1.7 pins vulnerable voice-stack transitive versions.
-    "onnx>=1.22.0",
-    "transformers>=5.3.0",
-    # diffusers <0.38.0 has CVE-2026-44513 (transitive via chatterbox-tts)
-    "diffusers>=0.38.0",
-    # chatterbox-tts==0.1.7 pins gradio==6.8.0, which keeps Starlette below
-    # the audit-safe floor. Force the current compatible
-    # Gradio line until chatterbox relaxes its pin.
-    "gradio>=6.14.0",
-    # chatterbox-tts==0.1.7 pins safetensors==0.5.3.
-    "safetensors>=0.8.0",
-    # gradio 6.x pins pillow<13.0; pillow 12.3.0 carries nine 2026 advisories
-    # (CVE-2026-112395 and siblings) fixed in 13.0.0. Gobby's exercised paths do
-    # not use Pillow; the voice stack loads it transitively.
-    "pillow>=13.0.0",
 ]
 
 [build-system]
@@ -226,8 +180,6 @@ filterwarnings = [
     "ignore:unclosed database:ResourceWarning",
     # Ignore fork() deprecation warning from embedded spawner tests (expected on macOS)
     "ignore:This process.*is multi-threaded.*use of fork:DeprecationWarning",
-    # Ignore pkg_resources deprecation from voice dependencies (resemble-perth via chatterbox-tts)
-    "ignore:pkg_resources is deprecated as an API\\.:UserWarning",
     # Ignore MCP SDK streamable_http_client deprecation (upstream)
     "ignore:Use `streamable_http_client` instead:DeprecationWarning",
 ]

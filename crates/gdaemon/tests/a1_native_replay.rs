@@ -29,7 +29,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::admission::AgentClaims;
 use gobby_core::admission::CallerClass;
-use gobby_core::admission::grant::{BrokerOperation, GrantRequirement, RequiredCapability};
+use gobby_core::admission::grant::{GrantRequirement, RequiredCapability};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
@@ -110,48 +110,27 @@ const TOOL_TTL_SECONDS: i64 = 300;
 /// `recorder_v3_credentials.EXPIRED_GRANT_MARGIN_SECONDS`.
 const EXPIRED_GRANT_MARGIN_SECONDS: i64 = 60;
 
-/// Every `_GRANT_ROUTES` row (grant_auth.py:85-163) with Python's requirement, for the test
-/// claimant that binds the runtime-grant class on the grant routes (R38.6).
-static GRANT_ROWS: [GrantRequirement; 11] = [
+/// The `_GRANT_ROUTES` rows (grant_auth.py:85-163) with Python's requirement that no live family
+/// binds yet, for the test claimant that binds the runtime-grant class on them (R38.6). The
+/// three code-index rows are left out: the live code-index family declares them itself, and
+/// the replay sends those routes to it.
+static GRANT_ROWS: [GrantRequirement; 8] = [
     grant_row(
         Method::POST,
         "/api/embeddings",
         true,
         "embed",
         Some("daemon"),
-        None,
     ),
-    grant_row(
-        Method::GET,
-        "/api/embeddings/status",
-        false,
-        "embed",
-        None,
-        None,
-    ),
-    grant_row(
-        Method::GET,
-        "/api/embeddings/doctor",
-        false,
-        "embed",
-        None,
-        None,
-    ),
-    grant_row(
-        Method::GET,
-        "/api/llm/status",
-        false,
-        "text_generate",
-        None,
-        None,
-    ),
+    grant_row(Method::GET, "/api/embeddings/status", false, "embed", None),
+    grant_row(Method::GET, "/api/embeddings/doctor", false, "embed", None),
+    grant_row(Method::GET, "/api/llm/status", false, "text_generate", None),
     grant_row(
         Method::POST,
         "/api/llm/generate",
         true,
         "text_generate",
         Some("daemon"),
-        None,
     ),
     grant_row(
         Method::POST,
@@ -159,14 +138,12 @@ static GRANT_ROWS: [GrantRequirement; 11] = [
         true,
         "tool_chat",
         Some("daemon"),
-        None,
     ),
     grant_row(
         Method::GET,
         "/api/voice/status",
         false,
         "audio_transcribe",
-        None,
         None,
     ),
     grant_row(
@@ -175,51 +152,17 @@ static GRANT_ROWS: [GrantRequirement; 11] = [
         true,
         "audio_transcribe",
         Some("daemon"),
-        None,
-    ),
-    grant_row(
-        Method::POST,
-        "/api/code-index/graph/clear",
-        true,
-        "falkordb",
-        None,
-        Some(("clear_projection", "POST")),
-    ),
-    grant_row(
-        Method::POST,
-        "/api/code-index/graph/rebuild",
-        true,
-        "falkordb",
-        None,
-        Some(("rebuild_projection", "POST")),
-    ),
-    grant_row(
-        Method::POST,
-        "/api/code-index/invalidate",
-        true,
-        "qdrant",
-        None,
-        Some(("invalidate_projection", "POST")),
     ),
 ];
 
-/// One grant row; a broker operation (its kind and method) names the row's own path.
+/// One grant row with no broker operation.
 const fn grant_row(
     method: Method,
     path: &'static str,
     effectful: bool,
     name: &'static str,
     mode: Option<&'static str>,
-    operation: Option<(&'static str, &'static str)>,
 ) -> GrantRequirement {
-    let operation = match operation {
-        Some((kind, operation_method)) => Some(BrokerOperation {
-            kind,
-            method: operation_method,
-            path,
-        }),
-        None => None,
-    };
     GrantRequirement {
         method,
         path,
@@ -227,22 +170,18 @@ const fn grant_row(
         required: RequiredCapability {
             name,
             mode,
-            operation,
+            operation: None,
         },
     }
 }
 
 /// A fresh test claimant binding [`GRANT_ROWS`], so its record holds one replay run's admissions
-/// only. No production family binds the runtime-grant class.
+/// only. It stands in for the families that do not bind their grant routes yet; the code-index
+/// routes are the live code-index family's.
 fn grant_claimant() -> &'static GrantClaimant {
     GrantClaimant::leak_with(
         "grant_claimant",
-        &[
-            "/api/embeddings",
-            "/api/llm",
-            "/api/voice",
-            "/api/code-index",
-        ],
+        &["/api/embeddings", "/api/llm", "/api/voice"],
         &GRANT_ROWS,
         &[],
     )
@@ -1407,8 +1346,9 @@ pub(super) fn hub_door(
     door(pool, home, extra, backend, runtime, None, None)
 }
 
-/// [`hub_door`], with `grants` and the grant table of its families in the family context when
-/// `grants` is given, and class B cookies decided natively by `class_b` when it is given.
+/// [`hub_door`], with `grants` and the grant table of its families in the family context and the
+/// code-index family routed Native when `grants` is given, and class B cookies decided natively
+/// by `class_b` when it is given.
 fn door(
     pool: &Arc<Pool>,
     home: &Path,
@@ -1442,13 +1382,19 @@ fn door(
         state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
     }
     let mut families = selectable(Some(pool), home);
+    if grants.is_some() {
+        // The claimant fixture owns the same root as the dormant AI family.
+        families.retain(|family| family.name() != "ai");
+    }
     families.extend_from_slice(extra);
+    let mut routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
     if let Some(grants) = grants {
         let table = GrantTable::build(&families, &surfaces())
             .unwrap_or_else(|error| panic!("the claimants' grant table: {error}"));
         state.context = Arc::new(grant_context(table, grants));
+        // The live code-index family answers its own grant routes, so it is routed Native.
+        routes.insert("code_index".to_owned(), RouteBackend::Native);
     }
-    let routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
     let table = RouteTable::new(&families, &routes, &state);
     FrontDoor::new(state, table)
 }
