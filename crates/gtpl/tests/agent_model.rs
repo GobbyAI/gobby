@@ -113,6 +113,75 @@ fn normalizes_defaults_and_aliases_and_preserves_declared_collection_shapes() {
 }
 
 #[test]
+fn document_body_matches_python_order_and_optional_field_projection() {
+    let body = AgentDefinitionBody::validate(
+        json!({
+            "name": "synthetic-document",
+            "description": "Example",
+            "prompts": {"agent": "Synthetic instructions"},
+            "workflows": {
+                "rule_selectors": {},
+                "variables": {"keep_null": null, "nested": {"x": null}, "list": [null, 1]},
+            },
+        }),
+        InputMode::IgnoreExtras,
+    )
+    .unwrap();
+    // Python model_dump(mode="json", exclude_none=True), in model declaration order.
+    let expected = json!({
+        "name": "synthetic-document",
+        "description": "Example",
+        "surfaces": ["spawn"],
+        "prompts": {"agent": "Synthetic instructions"},
+        "execution_mode": "one_shot",
+        "provider": "inherit",
+        "fallbacks": [],
+        "network": "none",
+        "prewarm_pre_commit_store": true,
+        "checkout_mode": "inherit",
+        "base_branch": "inherit",
+        "timeout": 0.0,
+        "persistent_workspace": false,
+        "read_all_agent_workspaces": false,
+        "workflows": {
+            "rules": [],
+            "rule_selectors": {"include": ["*"], "exclude": []},
+            "variables": {"keep_null": null, "nested": {"x": null}, "list": [null, 1]},
+        },
+        "enabled": true,
+        "spawnable_agents": [],
+        "resumable_team_agents": [],
+        "reviews": [],
+        "blocked_tools": [],
+        "blocked_mcp_tools": [],
+        "send_message_targets": ["parent"],
+        "operator_messaging": false,
+        "communications_admin": false,
+        "capabilities": [],
+        "direct_integration_commit_paths": [],
+        "task_categories": [],
+        "implementation_domains": [],
+        "message_sender_capabilities": [],
+        "spawner_capabilities": [],
+        "monitor_report_recipients": [],
+        "task_attestation_writes": [],
+        "task_attestation_scope": {"own_claim_only": false, "assigned_only": false},
+        "task_attestation_kinds": {},
+        "task_close_scope": {"own_claim_only": false, "assigned_only": false},
+        "task_land_scope": {"own_claim_only": false, "assigned_only": false},
+        "task_claim_scope": {"own_claim_only": false, "assigned_only": false},
+        "respect_task_protections": false,
+        "supplemental_review": false,
+    });
+    let actual = body.document_body();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        serde_json::to_string(&actual).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
+    );
+}
+
+#[test]
 fn stored_body_ignores_extras_and_generic_crud_refuses_them() {
     let raw = definition(json!({"synthetic_unknown": 1}));
     let body = AgentDefinitionBody::validate(raw.clone(), InputMode::IgnoreExtras)

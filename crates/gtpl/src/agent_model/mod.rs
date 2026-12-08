@@ -74,6 +74,11 @@ impl AgentDefinitionBody {
         &self.normalized
     }
 
+    /// Project the validated model into the definition document body.
+    pub fn document_body(&self) -> Value {
+        self.normalized.clone()
+    }
+
     /// Whether this definition passes a restriction check; the wildcard passes every one.
     pub fn holds(&self, capability: &str) -> bool {
         holds_capability(&self.capabilities, capability)
