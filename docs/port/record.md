@@ -4412,6 +4412,9 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:HOOK-ADAPT-1 -->
+- Claude observer rendering (ruling 44): `claude-r44-post-tool-use-block`, `claude-r44-post-tool-use-failure-block`, `claude-r44-post-tool-batch-block`, `claude-r44-pre-compact-block`, `claude-r44-post-compact-block`, `claude-r44-subagent-start-block`, `claude-r44-subagent-stop-block`, and the already-observational `claude-r44-post-model-switch-block` render the complete allow shape. The original block reason is omitted; supported context and system messages survive. Other controls, including SessionStart and SessionEnd, retain their refusal shapes. No recorded corpus vector changes.
+- Origin admission (Q6): `EpochScope` rejects remote machine IDs that are not UUIDs and refuses a delivery when the hub ID cannot be read; Python accepts any remote machine string, and generated IDs are UUID strings. The adapter consumes admitted scope and caller-owned checkout reads; it does not infer authority from the payload.
+- Claude spill notices (Dec 4 ruling 3): slash-absolute paths only, native drive-letter and UNC notices remain unsupported; node delivery preserves the notice without a spill read.
 <!-- gport:end debt:HOOK-ADAPT-1 -->
 
 ### HOOK-ADAPT-2: HOOK-ADAPT-2: Droid, Grok and AGY hook adapters and rtk

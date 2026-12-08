@@ -7,6 +7,8 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapters::Adapter;
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::envelope::AdapterDelivery;
+use gobby_workflows::seams::memory::ScriptedCheckout;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Value, json};
 
 use super::support::{event_expect_json, response_from_row, rows};
@@ -33,7 +35,10 @@ fn claude_cases_replay_equal() {
     let mut mismatches = Vec::new();
     for row in rows("claude.json") {
         let hook = row.hook_type.as_deref().expect("recorded Claude hook type");
-        let adapter = ClaudeAdapter::new(hook, EpochScope::Local);
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let adapter = ClaudeAdapter::new(hook, EpochScope::Local, &mut checkout);
         let actual = match row.kind.as_str() {
             "inbound" => adapter
                 .translate_to_hook_event(&delivery(hook, row.payload.expect("inbound payload")))
@@ -67,7 +72,10 @@ fn site_row_20_claude_node_skips_spill() {
         std::fs::read_to_string(path)
     };
     let mut mismatches = Vec::new();
-    match ClaudeAdapter::new(hook, remote)
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::default();
+    let mut checkout = CheckoutReads::new(remote, "/srv/app", &local, &mut backend);
+    match ClaudeAdapter::new(hook, remote, &mut checkout)
         .with_spill_reader(&reader)
         .translate_to_hook_event(&delivery(
             hook,
@@ -215,7 +223,10 @@ fn check_local_and_remote_spills(mismatches: &mut Vec<String>, remote: EpochScop
             path.display()
         );
         let hook = "post-tool-use";
-        let event = ClaudeAdapter::new(hook, scope)
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(scope, "/", &local, &mut backend);
+        let event = ClaudeAdapter::new(hook, scope, &mut checkout)
             .with_spill_reader(&reader)
             .translate_to_hook_event(&delivery(
                 hook,
@@ -258,7 +269,12 @@ fn claude_decisions_keep_native_shape() {
     let mut mismatches = Vec::new();
     let mut check = |id: &str, hook: &str, response: Value, expected: Value| {
         let response = response_from_row(&json!({"id": id, "response": response}));
-        match ClaudeAdapter::new(hook, EpochScope::Local).translate_from_hook_response(response) {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/", &local, &mut backend);
+        match ClaudeAdapter::new(hook, EpochScope::Local, &mut checkout)
+            .translate_from_hook_response(response)
+        {
             Ok(output) => compare(&mut mismatches, id, Some(Value::Object(output)), &expected),
             Err(error) => mismatches.push(format!("{id}: {error}")),
         }
@@ -467,15 +483,14 @@ fn claude_context_paging_matches_python() {
             "hookEventName": name, "additionalContext": expected_text,
         }});
         let mut effects = Vec::new();
-        let actual = ClaudeAdapter::new(hook, EpochScope::Local).render_with_context(
-            response,
-            Some(pending),
-            limit,
-            |effect| {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/", &local, &mut backend);
+        let actual = ClaudeAdapter::new(hook, EpochScope::Local, &mut checkout)
+            .render_with_context(response, Some(pending), limit, |effect| {
                 effects.push(effect);
                 Ok(())
-            },
-        );
+            });
         match actual {
             Ok(output) => compare(&mut mismatches, id, Some(Value::Object(output)), &expected),
             Err(error) => mismatches.push(format!("{id}: {error}")),
