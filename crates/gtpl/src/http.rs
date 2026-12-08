@@ -1,12 +1,14 @@
 //! The templates route family: the agent-definition routes of Python's `/api/agents` router
 //! (`src/gobby/servers/routes/agents.py`), behind one fail-closed admission gate.
 //!
-//! The family claims the definition routes by method and path and answers each one itself.
-//! Before any route runs, the gate refuses every caller that is not the operator, as Python's
-//! `_require_definition_operator` does (`agents.py:138-144`). A route no handler serves yet
-//! answers a typed unavailable, so no claimed request ever reaches Python while the family is
-//! Native. A request no definition route answers, including a definition path under another
-//! method, goes on to Python unchanged.
+//! The family owns the [`DEFINITIONS`] prefix and claims a request only when its method and
+//! decoded path match one of Python's definition routes, so the front door answers a refused
+//! admission on those routes and nowhere else. Before any route runs, the gate refuses every
+//! caller that is not the operator, as Python's `_require_definition_operator` does
+//! (`agents.py:138-144`). A route no handler serves yet answers a typed unavailable, so no
+//! claimed request ever reaches Python while the family is Native. A request no definition
+//! route matches, including a definition path under another method, goes on to Python
+//! unchanged.
 
 use std::net::SocketAddr;
 
@@ -15,40 +17,22 @@ use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
+use axum::routing::any;
 use gobby_core::admission::{self, Admission, CallerClass, Refusal};
-use gobby_core::route_family::{
-    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
-};
+use gobby_core::route_family::{BoxFut, RouteFamily};
 
-/// The path every definition route sits under.
+/// The path every definition route sits under, and the family's one prefix.
 const DEFINITIONS: &str = "/api/agents/definitions";
+
+/// Every path under [`DEFINITIONS`], for the router. [`route`] has already narrowed a
+/// claimed request to Python's templates.
+const UNDER_DEFINITIONS: &str = "/api/agents/definitions/{*rest}";
 
 /// Python's refusal of a principal that is not the operator (`agents.py:141-144`).
 const NOT_OPERATOR: &str = "Agent API tokens cannot access agent definitions";
 
 /// The code a claimed route answers while no handler serves it.
 const UNWIRED: &str = "definition_route_unavailable";
-
-/// One claim row per method a definition route uses. A row matches every path under
-/// [`DEFINITIONS`]; [`route`] narrows it to Python's templates.
-const CLAIMS: &[RouteClaim] = &[
-    claim(Method::GET),
-    claim(Method::POST),
-    claim(Method::PUT),
-    claim(Method::DELETE),
-    claim(Method::PATCH),
-];
-
-const fn claim(method: Method) -> RouteClaim {
-    RouteClaim {
-        method: Some(method),
-        path: PathMatch::Segment(DEFINITIONS),
-        gate: Gate::AfterRefusal,
-        credential: Credential::AfterAuthenticate,
-        peer: PeerRule::Any,
-        kind: Kind::Any,
-    }
-}
 
 /// The definition routes, in the order Python's router declares them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,12 +127,24 @@ fn not_operator() -> Response<Body> {
 }
 
 /// The answer of a route an admitted operator reached and no handler serves yet.
-fn unwired(_route: Route) -> Response<Body> {
+fn unwired() -> Response<Body> {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(UNWIRED)).into_response()
 }
 
-/// The templates family. It owns no prefix: its claim rows reach it, and only while it is
-/// Native. Its default backend is Proxy.
+/// The answer to a claimed definition request: the gate's refusal, or else the route's. A
+/// claimed request is never handed on, so it fails closed.
+fn answer(parts: &Parts) -> Response<Body> {
+    refuse(parts).unwrap_or_else(unwired)
+}
+
+/// The router's one handler, for every claimed definition request.
+async fn serve(request: Request<Body>) -> Response<Body> {
+    let (parts, _body) = request.into_parts();
+    answer(&parts)
+}
+
+/// The templates family. It owns the [`DEFINITIONS`] prefix and claims only Python's
+/// definition routes there, and only while it is Native. Its default backend is Proxy.
 pub struct TemplatesFamily;
 
 /// The one templates family the daemon registers.
@@ -160,17 +156,23 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TemplatesFamily {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &[DEFINITIONS]
     }
 
     fn router(&self) -> Router<S> {
         Router::new()
+            .route(DEFINITIONS, any(serve))
+            .route(UNDER_DEFINITIONS, any(serve))
     }
 
-    fn route_claims(&self) -> &'static [RouteClaim] {
-        CLAIMS
+    /// Only Python's definition routes. Every other request under the prefix is Python's,
+    /// so a refused admission there is Python's to answer too.
+    fn claims(&self, parts: &Parts) -> bool {
+        route(&parts.method, parts.uri.path()).is_some()
     }
 
+    /// The same answer as the router's, for a request the family is handed directly. A
+    /// request no definition route matches is handed back.
     fn serve_claim<'a>(
         &'a self,
         _state: &'a S,
@@ -178,11 +180,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TemplatesFamily {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
-            let Some(route) = route(request.method(), request.uri().path()) else {
+            if route(request.method(), request.uri().path()).is_none() {
                 return Ok(request);
-            };
+            }
             let (parts, _body) = request.into_parts();
-            Err(refuse(&parts).unwrap_or_else(|| unwired(route)))
+            Err(answer(&parts))
         })
     }
 }
