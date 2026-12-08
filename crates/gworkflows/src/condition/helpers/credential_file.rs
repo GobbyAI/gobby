@@ -21,7 +21,7 @@ use crate::normalize::python_source::{PythonSourceError, parse_module};
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 
 #[path = "credential_file/fold.rs"]
-mod fold;
+pub(super) mod fold;
 
 #[cfg(test)]
 #[path = "credential_file/tests.rs"]
@@ -483,7 +483,9 @@ pub fn credential_verdict<B: NodeCheckoutBackend>(
         let read_data = with(data_dict, "tool_name", text("Read"))?;
         for (resolved, literal) in literals.into_iter().enumerate() {
             if resolved == LITERAL_RESOLUTION_BUDGET {
-                return Ok(CredentialVerdict::protected(Some(CredentialCause::Resource)));
+                return Ok(CredentialVerdict::protected(Some(
+                    CredentialCause::Resource,
+                )));
             }
             let read_input = with(&Dict::new(), "file_path", text(&literal))?;
             let Some(extra) = read_targets(reads, host, &read_data, &read_input)? else {

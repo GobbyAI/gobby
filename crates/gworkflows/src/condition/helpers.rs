@@ -4,6 +4,7 @@
 
 pub mod assistant_response;
 pub mod credential_file;
+pub mod definition_pins;
 pub mod message_delivery;
 pub mod paths;
 pub mod posix_glob;

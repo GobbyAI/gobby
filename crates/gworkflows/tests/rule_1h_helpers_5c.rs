@@ -16,7 +16,39 @@ type Seam<'a> = &'a mut dyn FnMut(&str, Value) -> Outcome;
 #[path = "rule_1h_support/paths_native.rs"]
 mod native;
 
-fn run(helper: &str, input: Value, _seam: Seam<'_>) -> Outcome {
+fn run(helper: &str, input: Value, seam: Seam<'_>) -> Outcome {
+    use gobby_workflows::condition::helpers::definition_pins::projection::{
+        ProjectionFailure, SourceFiles, projected_definition_pins,
+    };
+    use gobby_workflows::condition::value::Value as Native;
+
+    struct Scripted<'s>(Seam<'s>);
+    impl SourceFiles for Scripted<'_> {
+        fn read(&mut self, path: &str, limit: usize) -> Result<Option<Vec<u8>>, ProjectionFailure> {
+            match (self.0)("read_source", json!({"path": path, "limit": limit})) {
+                Ok(Value::String(text)) => Ok(Some(text.into_bytes())),
+                Ok(Value::Null) => Ok(None),
+                _ => Err(ProjectionFailure::Unavailable),
+            }
+        }
+    }
+    if helper == "projected_definition_pins" {
+        let names = input["names"]
+            .as_array()
+            .expect("synthetic names")
+            .iter()
+            .map(|name| name.as_str().expect("synthetic name").to_owned())
+            .collect();
+        let native = |value: &Value| Native::from_json(value).expect("fixture JSON is shallow");
+        let pins = projected_definition_pins(
+            &mut Scripted(seam),
+            input["checkout"].as_str(),
+            &native(&input["tool_input"]),
+            &native(&input["event_data"]),
+            || Some(std::sync::Arc::new(names)),
+        );
+        return Ok(json!(pins));
+    }
     match native::run(helper, &input, None) {
         Some(Ok(value)) => Ok(value),
         Some(Err(_)) | None => Err(Failure::Unavailable),
@@ -190,12 +222,28 @@ fn patch_projection_reads_the_checkout_targeted_by_the_tool() {
 
 // Each green driver counts calls to its own scripted cache loader. Keys are
 // synthetic catalog snapshot identities or synthetic distinctive-name sets.
-fn catalog_misses(_keys: &[usize]) -> Option<usize> {
-    None
+fn catalog_misses(keys: &[usize]) -> Option<usize> {
+    use gobby_workflows::condition::helpers::definition_pins::CatalogCache;
+    let mut cache = CatalogCache::default();
+    let mut loads = 0;
+    for key in keys {
+        let snapshot = [(format!("/synthetic/catalog/{key}.yaml"), 0, 0)];
+        let load = || {
+            loads += 1;
+            Ok::<_, ()>(std::collections::BTreeSet::new())
+        };
+        cache.names(&snapshot, load).ok()?;
+    }
+    Some(loads)
 }
 
-fn distinctive_pattern_misses(_keys: &[usize]) -> Option<usize> {
-    None
+fn distinctive_pattern_misses(keys: &[usize]) -> Option<usize> {
+    use gobby_workflows::condition::helpers::definition_pins::PatternCache;
+    let mut cache = PatternCache::default();
+    for key in keys {
+        cache.pattern(&[format!("name-{key}")].into()).ok()?;
+    }
+    Some(cache.compiled())
 }
 
 #[test]
