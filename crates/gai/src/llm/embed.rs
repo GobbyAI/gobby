@@ -26,6 +26,14 @@ pub(crate) const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const APP_MAX_RETRIES: u32 = 5;
 const HEALTH_MAX_RETRIES: u32 = 1;
 
+/// Whether a failed local connection may start LM Studio recovery. The readiness health probe
+/// passes `Off`: it runs inside readiness, so its own recovery would re-enter readiness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Allowed,
+    Off,
+}
+
 #[derive(Clone)]
 pub(crate) enum EmbedError {
     Detail(String),
@@ -410,13 +418,14 @@ async fn fetch(
     prepared: &PreparedEmbedding,
     input: Vec<String>,
     max_retries: u32,
+    recovery: Recovery,
 ) -> Result<Vec<Vec<f64>>, EmbedError> {
     let base = prepared.base();
     for attempt in 0..=max_retries {
         let response = match post_embeddings(state, prepared, &input).await {
             Ok(response) => response,
             Err(failure @ (TransportFailure::Connection | TransportFailure::Timeout)) => {
-                if !is_lm_studio_endpoint(base) {
+                if recovery == Recovery::Off || !is_lm_studio_endpoint(base) {
                     return Err(transport_error(failure));
                 }
                 if !recover_lm_studio(state, prepared).await {
@@ -499,20 +508,27 @@ async fn retry_once(
 }
 
 /// Python's `EmbeddingService.health_check`: one cached embedding of `health` with a single
-/// rate-limit retry. Any failure is unhealthy.
+/// rate-limit retry. Any failure is unhealthy. The probe runs inside readiness, which may run
+/// inside a request's fill of this same text, so it neither joins an in-flight fill nor starts
+/// LM Studio recovery: either would wait on, or re-enter, the pass that called it.
 pub(crate) async fn health_check(state: &AiState, prepared: &PreparedEmbedding) -> bool {
     let text = prefixed("health", false, prepared.model(), None);
-    state
-        .embedding_cache
-        .generate(
-            &[text],
-            prepared.model(),
-            prepared.endpoint_id(),
-            prepared.dim() as usize,
-            |misses| fetch(state, prepared, misses, HEALTH_MAX_RETRIES),
-        )
-        .await
-        .is_ok_and(|vectors| vectors.first().is_some_and(|vector| !vector.is_empty()))
+    let cache = &state.embedding_cache;
+    let (model, endpoint) = (prepared.model(), prepared.endpoint_id());
+    let dim = prepared.dim() as usize;
+    if let Some(vector) = cache.cached(&text, model, endpoint, dim) {
+        return !vector.is_empty();
+    }
+    let input = vec![text.clone()];
+    let fetched = fetch(state, prepared, input, HEALTH_MAX_RETRIES, Recovery::Off).await;
+    let Some(vector) = fetched.ok().and_then(|vectors| vectors.into_iter().next()) else {
+        return false;
+    };
+    if vector.is_empty() || vector.len() != dim {
+        return false;
+    }
+    cache.store(&text, model, endpoint, vector);
+    true
 }
 
 pub(crate) async fn generate_embeddings(
@@ -573,7 +589,15 @@ pub(crate) async fn generate_embeddings(
             prepared.model(),
             prepared.endpoint_id(),
             prepared.dim() as usize,
-            |misses| fetch(&state, &prepared, misses, APP_MAX_RETRIES),
+            |misses| {
+                fetch(
+                    &state,
+                    &prepared,
+                    misses,
+                    APP_MAX_RETRIES,
+                    Recovery::Allowed,
+                )
+            },
         )
         .await;
     match embeddings {

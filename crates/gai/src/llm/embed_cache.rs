@@ -60,9 +60,65 @@ struct Inner {
     next_order: u64,
 }
 
+impl Inner {
+    fn insert(&mut self, key: Key, vector: Vector, expires: Instant) {
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        self.entries.insert(
+            key,
+            Entry {
+                vector,
+                expires,
+                order,
+            },
+        );
+    }
+
+    fn evict(&mut self) {
+        if self.entries.len() <= MAX_ENTRIES {
+            return;
+        }
+        let excess = self.entries.len() - MAX_ENTRIES;
+        let mut oldest: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.expires, entry.order, key.clone()))
+            .collect();
+        oldest.sort_unstable_by_key(|(expires, order, _)| (*expires, *order));
+        for (_, _, key) in oldest.into_iter().take(excess) {
+            self.entries.remove(&key);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EmbeddingCache {
     inner: Mutex<Inner>,
+}
+
+impl EmbeddingCache {
+    /// The fresh stored vector of `text`, if any, of the expected dimension. It never joins an
+    /// in-flight fill.
+    pub(crate) fn cached(
+        &self,
+        text: &str,
+        model: &str,
+        endpoint: &EndpointId,
+        dim: usize,
+    ) -> Option<Vector> {
+        let inner = self.inner.lock().expect("embedding cache lock");
+        let entry = inner.entries.get(&Key::new(text, model, endpoint))?;
+        (entry.expires > Instant::now() && entry.vector.len() == dim).then(|| entry.vector.clone())
+    }
+
+    /// Stores a vector fetched outside any fill. A fill in flight for the same key still
+    /// publishes its own result when it completes.
+    pub(crate) fn store(&self, text: &str, model: &str, endpoint: &EndpointId, vector: Vec<f64>) {
+        let mut inner = self.inner.lock().expect("embedding cache lock");
+        let expires = Instant::now() + TTL;
+        inner.insert(Key::new(text, model, endpoint), vector.into(), expires);
+        inner.evict();
+    }
 }
 
 // The owner alone may publish these fills. Drop synchronously abandons them
@@ -86,31 +142,11 @@ impl FillGuard<'_> {
                         .is_some_and(|current| current.same_channel(&fill))
                     {
                         inner.inflight.remove(&key);
-                        let order = inner.next_order;
-                        inner.next_order = inner.next_order.wrapping_add(1);
-                        inner.entries.insert(
-                            key,
-                            Entry {
-                                vector: vector.clone(),
-                                expires,
-                                order,
-                            },
-                        );
+                        inner.insert(key, vector.clone(), expires);
                     }
                     fill.send_replace(FillState::Ready(Ok(vector)));
                 }
-                if inner.entries.len() > MAX_ENTRIES {
-                    let excess = inner.entries.len() - MAX_ENTRIES;
-                    let mut oldest: Vec<_> = inner
-                        .entries
-                        .iter()
-                        .map(|(key, entry)| (entry.expires, entry.order, key.clone()))
-                        .collect();
-                    oldest.sort_unstable_by_key(|(expires, order, _)| (*expires, *order));
-                    for (_, _, key) in oldest.into_iter().take(excess) {
-                        inner.entries.remove(&key);
-                    }
-                }
+                inner.evict();
                 Ok(())
             }
             Err(error) => {
