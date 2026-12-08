@@ -564,6 +564,39 @@ fn credential_fold_limit_disposition_protects_with_fixed_cause() {
 }
 
 #[test]
+fn credential_literal_limit_counts_characters() {
+    // Coordinator a158308c: ordinary bounded literal data, including Unicode.
+    // The interpreter command is classified only; it is never executed.
+    for character in ['x', 'é'] {
+        for (length, expected) in [
+            (65_536, json!({"protected": false})),
+            (65_537, json!({"protected": true, "cause": "fold"})),
+        ] {
+            let body = format!("\"{}\"", character.to_string().repeat(length));
+            check(
+                HelperCase::CredentialPaths,
+                json!({"command": format!("python -c '{body}'"), "home": "/synthetic/home"}),
+                [],
+                Ok(expected),
+            );
+        }
+    }
+}
+
+#[test]
+fn credential_literal_body_limit_accumulates_plain_values() {
+    // Ordinary, bounded literal values: no nested expansion or execution.
+    let item = format!("\"{}\"", "x".repeat(60_000));
+    let body = format!("({})", [item.as_str(); 5].join(", "));
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": format!("python -c '{body}'"), "home": "/synthetic/home"}),
+        [],
+        Ok(json!({"protected": true, "cause": "fold"})),
+    );
+}
+
+#[test]
 fn credential_empty_root_set_protects_with_fixed_cause() {
     // Coordinator b8db7954: absence of a trusted root must fail closed.
     check(
