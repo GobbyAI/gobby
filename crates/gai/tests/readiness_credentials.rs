@@ -253,6 +253,21 @@ fn binding(api_base: &str) -> EmbeddingBinding {
     }
 }
 
+const OPTION_MODEL_WAIVER: &str = "ai.embeddings.local-recovery.option-like-model";
+
+/// D48 form: the lane's copy of the waiver entries its cases cite. The entries move to
+/// docs/contracts/parity-waivers.json in the activation commit of their surface (D84).
+fn assert_waived(id: &str) {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/ai_1a/waivers.json")).expect("waivers");
+    let cited = fixture["waivers"]
+        .as_array()
+        .expect("waiver entries")
+        .iter()
+        .any(|entry| entry["id"] == id);
+    assert!(cited, "no lane waiver {id}");
+}
+
 async fn embed(state: Arc<AiState>, body: Value) -> (StatusCode, Value) {
     let mut router = handlers(state);
     let request = Request::post("/api/embeddings")
@@ -363,7 +378,9 @@ async fn local_actions_refuse_remote_and_wrong_port_endpoints() {
         }
     }
 
-    // A request model that reads as an option never reaches a command line.
+    // A request model that reads as an option never reaches a command line. Python passes
+    // it to `ollama pull`; the divergence is the lane's D48 waiver.
+    assert_waived(OPTION_MODEL_WAIVER);
     let host = Host::new(vec![pull()], vec![]);
     let (status, body) = embed(
         state(OLLAMA, true, host.clone()),
