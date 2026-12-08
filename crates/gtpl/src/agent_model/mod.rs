@@ -82,6 +82,11 @@ impl AgentDefinitionBody {
         body
     }
 
+    /// Serialize a validated body as an agent definition document.
+    pub fn export_yaml(&self) -> Result<String, serde_yaml::Error> {
+        serde_yaml::to_string(&self.document_body())
+    }
+
     /// Whether this definition passes a restriction check; the wildcard passes every one.
     pub fn holds(&self, capability: &str) -> bool {
         holds_capability(&self.capabilities, capability)

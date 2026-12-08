@@ -220,6 +220,33 @@ fn document_body_projects_nested_typed_models_without_mutating_storage() {
 }
 
 #[test]
+fn agent_export_yaml_preserves_document_type_values_and_key_order() {
+    let body = AgentDefinitionBody::validate(
+        definition(json!({
+            "description": "Café — example\nsecond line",
+            "workflows": {
+                "rule_selectors": {},
+                "variables": {"word": "yes", "number": "0123", "empty": null},
+            },
+        })),
+        InputMode::IgnoreExtras,
+    )
+    .unwrap();
+    let mut expected = json!({"type": "agent"});
+    expected
+        .as_object_mut()
+        .unwrap()
+        .extend(body.document_body().as_object().unwrap().clone());
+    let yaml = body.export_yaml().unwrap();
+    let actual: Value = serde_yaml::from_str(&yaml).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        serde_json::to_string(&actual).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
+    );
+}
+
+#[test]
 fn stored_body_ignores_extras_and_generic_crud_refuses_them() {
     let raw = definition(json!({"synthetic_unknown": 1}));
     let body = AgentDefinitionBody::validate(raw.clone(), InputMode::IgnoreExtras)
