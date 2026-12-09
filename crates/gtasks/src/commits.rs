@@ -9,6 +9,7 @@ use serde::Serialize;
 
 mod authority;
 mod history;
+mod service;
 
 /// Inputs to a task-filtered or project-wide commit history scan.
 ///
