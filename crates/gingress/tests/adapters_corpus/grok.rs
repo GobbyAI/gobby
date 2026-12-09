@@ -282,6 +282,46 @@ fn grok_spill_requires_complete_valid_bounded_json() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn grok_spill_hydrates_a_complete_scalar_document() {
+    let fixture = SpillFixture::new();
+    let path = fixture.spill_path();
+    let (notice, input) = spill_input(path.to_str().unwrap());
+    let native = delivery("post_tool_use", input.clone());
+    let reader = fixture.reader();
+    // A whole scalar spill normalizes exactly as the same text delivered inline.
+    for scalar in ["123", "-4.5e3", "\"text\"", "true", "false", "null", " 7\n"] {
+        fs::write(&path, scalar).unwrap();
+        let mut inline = input.clone();
+        inline["toolResult"]["output"]["OkayOutput"] = json!(scalar);
+        let expected = translate(EpochScope::Local, &delivery("post_tool_use", inline), None)
+            .expect("inline scalar output");
+        let event = translate(EpochScope::Local, &native, Some(&reader))
+            .expect("complete scalar spill is hydrated");
+        assert_eq!(
+            event.data["tool_output"], expected.data["tool_output"],
+            "{scalar:?}"
+        );
+        assert_eq!(
+            event.data["tool_output_completeness"], "complete",
+            "{scalar:?}"
+        );
+        assert_eq!(event.data.get("tool_output_reference"), None, "{scalar:?}");
+    }
+    // An incomplete or invalid scalar keeps the truncated text, marked incomplete.
+    for refused in ["tru", "\"open", "1 2", "12abc", " \n"] {
+        fs::write(&path, refused).unwrap();
+        let event = translate(EpochScope::Local, &native, Some(&reader))
+            .expect("invalid scalar spill retains the original output");
+        assert_eq!(event.data["tool_output"], notice, "{refused:?}");
+        assert_eq!(
+            event.data["tool_output_completeness"], "incomplete",
+            "{refused:?}"
+        );
+    }
+}
+
 #[test]
 fn grok_pre_tool_denial_beats_allow_and_rewrite() {
     let response = HookResponse {

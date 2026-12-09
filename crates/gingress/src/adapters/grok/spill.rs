@@ -398,19 +398,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_whole_object_or_array_is_a_document() {
-        for whole in ["{\"a\": [1, 2]}", "[1, {\"b\": null}]", " \n{}\n "] {
-            assert!(whole_document(whole), "{whole:?}");
-        }
-        for refused in [
+    fn only_one_whole_json_value_is_a_document() {
+        for whole in [
+            "{\"a\": [1, 2]}",
+            "[1, {\"b\": null}]",
+            " \n{}\n ",
             "123",
+            "-4.5e3",
             "\"text\"",
             "true",
             "null",
+        ] {
+            assert!(whole_document(whole), "{whole:?}");
+        }
+        for refused in [
             "{\"a\": 1",
             "[1, 2",
             "{} {}",
             "",
+            " \n",
+            "tru",
+            "\"open",
+            "1 2",
+            "12abc",
         ] {
             assert!(!whole_document(refused), "{refused:?}");
         }
