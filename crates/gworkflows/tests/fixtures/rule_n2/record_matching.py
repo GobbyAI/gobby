@@ -447,6 +447,61 @@ def fixed_regex_rows() -> list[dict[str, Any]]:
 # A user pattern's `$` matches before a final newline. An unclosed quote leaves the command
 # whole as its one subject, newline included. Each row states the reading it pins; the
 # recorder refuses a recording that disagrees.
+# A user pattern reads Unicode classes, case folding and verbose mode as stdlib re does on
+# the pinned CPython (Unicode 16.0.0), one or more rows per audited regex category. Rows
+# in the digit, digit-fold and fold-version categories pin where re and the lane already
+# agree. Each row states the reading it pins; the recorder refuses a recording that
+# disagrees.
+REGEX_CATEGORIES = (
+    # re digit shorthand: a Unicode-16 decimal digit, and a Unicode-17 one re lacks.
+    ("re-digit-arabic-indic", "printf ٣", r"^printf \d$", None, True),
+    ("re-digit-unicode-17", "printf \U00011de0", r"^printf \d$", None, False),
+    # re word boundary: `²` is a word character, a combining mark is not.
+    ("re-word-boundary-superscript", "printf a²", r"^printf a\b", None, False),
+    ("re-word-boundary-mark-exemption", "printf á", r"^printf", r"a\b", False),
+    # re word shorthand: numeric `²` is a word character; a mark or a connector is not.
+    ("re-word-superscript", "printf X²", r"^printf \w+$", None, True),
+    ("re-word-mark-exemption", "printf X́", r"^printf", r"^printf \w+$", True),
+    ("re-word-connector-exemption", "printf a‿", r"^printf", r"^printf \w+$", True),
+    # regex digit shorthand under IGNORECASE: the third-party module's Unicode-17 sets.
+    ("regex-digit-fold-unicode-17", "printf \U00011de0", r"(?i)^printf \d$", None, False),
+    ("regex-word-fold-unicode-17", "printf ࢏", r"(?i)^printf \w$", None, False),
+    # regex inline IGNORECASE: re folds dotted and dotless i onto [a-z].
+    ("regex-fold-dotted-i", "printf İ", r"(?i)^printf [a-z]$", None, True),
+    ("regex-fold-dotless-i-exemption", "printf ı", r"^printf", r"(?i)^printf [a-z]$", False),
+    # regex inline IGNORECASE on caseless symbols, as 3.14 reads them.
+    ("regex-fold-version-ellipsis-class", "printf …", r"(?i)^printf [.…]$", None, True),
+    ("regex-fold-version-box-class", "printf ━", r"(?i)^printf [─━]$", None, True),
+    ("regex-fold-version-ellipsis", "printf …", r"(?i)^printf …$", None, True),
+    # regex word boundary and word shorthand under IGNORECASE.
+    ("regex-word-boundary-fold-superscript", "printf a²", r"(?i)^printf A\b", None, False),
+    ("regex-word-fold-superscript", "printf X²", r"(?i)^printf \w+$", None, True),
+    # Whitespace: re's `\s` includes the information separators \x1c-\x1f.
+    ("whitespace-separator", "printf a\x1cb", r"^printf a\sb", None, True),
+    ("whitespace-separator-exemption", "printf a\x1fb", r"^printf", r"a\sb", False),
+    # Verbose mode keeps a space inside a character class.
+    ("verbose-class-space", "printf x", r"(?x)^printf[ a]x", None, True),
+    ("verbose-class-space-exemption", "printf x", r"^printf", r"(?x)printf[ a]x", False),
+)
+
+
+def regex_category_rows() -> list[dict[str, Any]]:
+    rows = []
+    disagreements = []
+    for key, command, pattern, not_pattern, reading in REGEX_CATEGORIES:
+        selectors = {"pattern": pattern}
+        if not_pattern is not None:
+            selectors["not_pattern"] = not_pattern
+        row = record(f"regex-category-{key}", matching.command_patterns_match, command, **selectors)
+        print(f"{row['id']}: {row['expect']}")
+        if row["expect"] is not reading:
+            disagreements.append(row["id"])
+        rows.append(row)
+    if disagreements:
+        raise ValueError(f"CPython disagrees with the stated reading: {disagreements}")
+    return rows
+
+
 END_ANCHOR = (
     ("block", "printf 'sample\n", r"^printf 'sample$", None, True),
     ("block-no-newline", "printf 'sample", r"^printf 'sample$", None, True),
@@ -534,6 +589,7 @@ def main() -> None:
         "fixed_regex": fixed_regex_rows(),
         "end_anchor": end_anchor_rows(),
         "end_anchor_spans": end_anchor_span_rows(),
+        "regex_categories": regex_category_rows(),
     }
     destination = Path(__file__).with_name("matching.json")
     sections = [f'  "python": {json.dumps(python)}']

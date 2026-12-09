@@ -303,20 +303,23 @@ fn fixed_regex_python_parity() {
         .as_array()
         .expect("fixed regex probes");
     assert_eq!(patterns.len(), 53, "fixed regex and flag inventory");
+    // Every probe of every pattern runs; a probe the handler rejects (it panics) is a
+    // mismatch of its pattern, never a skip.
+    let mut mismatches = Vec::new();
     for pattern in patterns {
         let id = pattern["id"].as_str().expect("fixed regex ID");
         let probes = pattern["probes"].as_array().expect("fixed regex contrasts");
         assert!(probes.iter().any(|probe| probe["matched"] == true), "{id}");
         assert!(probes.iter().any(|probe| probe["matched"] == false), "{id}");
-        for probe in probes {
-            assert_eq!(
-                run(&json!({"id": id, "subject": probe["subject"]})),
-                probe["matched"],
-                "{id}: {}",
-                probe["subject"]
-            );
+        let agrees = probes.iter().all(|probe| {
+            std::panic::catch_unwind(|| run(&json!({"id": id, "subject": probe["subject"]})))
+                .is_ok_and(|observed| observed == probe["matched"])
+        });
+        if !agrees {
+            mismatches.push(id);
         }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 fn exhaust_fallback(pattern: &CompiledPattern, subject: &str) -> Result<bool, PatternRuntimeError> {
@@ -425,5 +428,27 @@ fn end_anchor_capture_spans_match_python() {
             mismatches.push(id);
         }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A user pattern reads Unicode classes, case folding and verbose mode as stdlib re does,
+/// one or more rows per audited regex category, in the block and the exemption direction.
+#[test]
+fn user_pattern_regex_categories_match_python() {
+    let run = require_handler("command_matching");
+    let fixture = matching_fixture();
+    let rows = fixture["regex_categories"]
+        .as_array()
+        .expect("regex category rows");
+    assert_eq!(rows.len(), 20, "recorded regex category rows");
+    // A row whose pattern the handler rejects (it panics) is a mismatch, never a skip.
+    let mismatches: Vec<&str> = rows
+        .iter()
+        .filter(|row| {
+            !std::panic::catch_unwind(|| observe_row(run, row))
+                .is_ok_and(|observed| observed == row["expect"])
+        })
+        .map(|row| row["id"].as_str().expect("row id"))
+        .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
