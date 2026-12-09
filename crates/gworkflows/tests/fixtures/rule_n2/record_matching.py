@@ -19,6 +19,21 @@ from gobby.workflows.engine import command_matching_uv as uv
 from gobby.workflows.engine import command_matching_variables as variables
 
 STDIN_SHELL_WAIVER = "rule-engine.command-match.stdin-fed-shell"
+BACKREF_FOLD_WAIVER = "rule-engine.command-match.case-insensitive-backreference"
+# Rust refuses to compile these regex category patterns: each backreference sits under
+# case-insensitive matching. Each row keeps Python's reading beside the native refusal.
+BACKREF_FOLD_REFUSALS = (
+    "backref-fold",
+    "backref-fold-exemption",
+    "backref-named-fold",
+    "backref-named-fold-exemption",
+    "backref-fold-kelvin",
+    "backref-ascii-fold",
+    "backref-ascii-fold-kelvin",
+    "backref-ascii-fold-kelvin-exemption",
+    "backref-scoped-fold",
+    "backref-scoped-reference-fold",
+)
 
 
 def record(row_id: str, entry: Callable[..., Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -155,6 +170,10 @@ NATIVE_DIVERGENCES: dict[str, tuple[Any, str]] = {
     **{
         f"launch-divergent-{index}": (True, STDIN_SHELL_WAIVER)
         for index in range(1, len(LAUNCH_DIVERGENT) + 1)
+    },
+    **{
+        f"regex-category-{key}": ({"error": "case_insensitive_backreference"}, BACKREF_FOLD_WAIVER)
+        for key in BACKREF_FOLD_REFUSALS
     },
 }
 
@@ -550,6 +569,17 @@ REGEX_CATEGORIES = (
     ),
     ("backref-case", "printf kK", r"^printf (k)\1$", None, False),
     ("backref-case-exemption", "printf kK", r"^printf", r"^printf (k)\1$", True),
+    # A case-sensitive reference compiles and matches; a scoped i flag over the reference
+    # is refused like a global one. A group folded only inside its own scope leaves the
+    # reference outside it, comparing case-sensitively against the captured text.
+    ("backref-case-match", "printf kk", r"^printf (k)\1$", None, True),
+    ("backref-case-match-exemption", "printf kk", r"^printf", r"^printf (k)\1$", False),
+    ("backref-named-case", "printf ss", r"^printf (?P<x>s)(?P=x)$", None, True),
+    ("backref-named-case-exemption", "printf ss", r"^printf", r"^printf (?P<x>s)(?P=x)$", False),
+    ("backref-scoped-fold", "printf kK", r"^printf (?i:(k)\1)$", None, True),
+    ("backref-scoped-reference-fold", "printf kK", r"^printf (k)(?i:\1)$", None, True),
+    ("backref-scoped-group-fold", "printf Kk", r"^printf (?i:(k))\1$", None, False),
+    ("backref-scoped-group-fold-match", "printf KK", r"^printf (?i:(k))\1$", None, True),
     # regex inline IGNORECASE on caseless symbols, as 3.14 reads them.
     ("regex-fold-version-ellipsis-class", "printf …", r"(?i)^printf [.…]$", None, True),
     ("regex-fold-version-box-class", "printf ━", r"(?i)^printf [─━]$", None, True),

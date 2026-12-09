@@ -440,15 +440,39 @@ fn user_pattern_regex_categories_match_python() {
     let rows = fixture["regex_categories"]
         .as_array()
         .expect("regex category rows");
-    assert_eq!(rows.len(), 85, "recorded regex category rows");
+    assert_eq!(rows.len(), 93, "recorded regex category rows");
+    let refused = rows
+        .iter()
+        .filter(|row| row.get("native").is_some())
+        .count();
+    assert_eq!(refused, 10, "case-insensitive backreference refusals");
+    let waivers = waiver_ids();
     // A row whose pattern the handler rejects (it panics) is a mismatch, never a skip.
     let mismatches: Vec<&str> = rows
         .iter()
-        .filter(|row| {
-            !std::panic::catch_unwind(|| observe_row(run, row))
-                .is_ok_and(|observed| observed == row["expect"])
+        .filter(|row| match row.get("native") {
+            Some(native) => !refuses_case_insensitive_backreference(row, native, &waivers),
+            None => !std::panic::catch_unwind(|| observe_row(run, row))
+                .is_ok_and(|observed| observed == row["expect"]),
         })
         .map(|row| row["id"].as_str().expect("row id"))
         .collect();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A native refusal row cites its waiver, and compiling the row's backreference pattern (its
+/// exemption pattern when it has one) fails with an error that names the reason. The row's
+/// native expect is the declared refusal code, checked here as declared, not observed.
+fn refuses_case_insensitive_backreference(row: &Value, native: &Value, waivers: &[String]) -> bool {
+    let kwargs = &row["input"]["kwargs"];
+    let pattern = kwargs
+        .get("not_pattern")
+        .unwrap_or(&kwargs["pattern"])
+        .as_str()
+        .expect("backreference pattern");
+    native["expect"] == json!({"error": "case_insensitive_backreference"})
+        && native["waiver"] == "rule-engine.command-match.case-insensitive-backreference"
+        && waivers.iter().any(|id| *id == native["waiver"])
+        && compile(pattern)
+            .is_err_and(|error| error.to_string().contains("case-insensitive backreference"))
 }

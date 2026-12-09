@@ -9,6 +9,13 @@
       "replacement": "Stricter only: the native matcher blocks more and never less."
     },
     {
+      "id": "rule-engine.command-match.case-insensitive-backreference",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "Rust refuses to compile a user pattern whose numbered or named backreference sits under case-insensitive matching (global, inline or scoped i, including (?ai)), with a visible error naming the pattern and the reason; Python's re compared the reference case-insensitively.",
+      "decision": "#26018",
+      "replacement": "A case-sensitive backreference compiles and matches as in Python."
+    },
+    {
       "id": "provider-launch.inline-python-parse-refusal",
       "surface": "HTTP POST /api/hooks/execute",
       "behaviour": "The native launch guard refuses `python -c` source that Ruff (Python 3.14 grammar) cannot parse, with the typed reason, where Python's guard allowed a CPython SyntaxError. Fed-stdin sources keep Python's reading, so a fed source Ruff rejects is allowed as Python allows a SyntaxError; a CPython-valid source Ruff wrongly rejected would be allowed too. A trailing unexpanded shell expansion after a launch call in a fed-stdin body parses as a syntax error and is allowed (task 26203).",
