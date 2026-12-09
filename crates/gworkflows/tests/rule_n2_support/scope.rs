@@ -310,3 +310,117 @@ fn read_limits_preserve_exact_edges() {
     check_local_prefix_refusal();
     super::navigation::check_navigation_limits();
 }
+
+/// `path_execution` on a local file: null, or its script fields.
+const PATH_EXECUTION: Option<Handler> = None;
+/// Lane-local waiver for a header read that cuts the first line.
+const HEADER_CUT: &str = "shell-execution.script-header-cut-line";
+
+/// How `path_execution` reads a header.
+enum Header {
+    Opaque,
+    Native,
+    /// A shell script, with its `pipeline_subshell`.
+    Script(bool),
+}
+
+struct LocalHeaderDir(PathBuf);
+
+impl Drop for LocalHeaderDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A path-invoked script whose first line has no newline within the 512-byte header read,
+/// where the read filled the bound, is opaque; Python judged the cut line. A native
+/// executable stays native, and a whole first line reads as before.
+#[test]
+fn script_header_cut_line_is_opaque() {
+    let run = PATH_EXECUTION.expect("missing RULE-N2 path execution probe");
+    let waivers: Value =
+        serde_json::from_str(include_str!("../fixtures/rule_n2/waivers.json")).expect("waivers");
+    assert!(
+        waivers["waivers"]
+            .as_array()
+            .expect("waiver entries")
+            .iter()
+            .any(|entry| entry["id"] == HEADER_CUT),
+        "{HEADER_CUT}"
+    );
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("test clock after the Unix epoch")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("rule-n2-header-{}-{nonce}", std::process::id()));
+    fs::create_dir(&path).expect("create isolated script directory");
+    let directory = LocalHeaderDir(path);
+    let root = directory
+        .0
+        .canonicalize()
+        .expect("resolve script directory");
+    let line = |head: &str, length: usize| format!("{head}{}", "x".repeat(length - head.len()));
+    let rows = [
+        // 1. A 600-byte #! line: the read holds only its first 512 bytes.
+        (
+            "long-shell-line",
+            format!("{}\nprintf sample\n", line("#!/bin/sh ", 600)).into_bytes(),
+            Header::Opaque,
+        ),
+        // 2. `lastpipe` starts at byte 520, past the read.
+        (
+            "cut-lastpipe",
+            format!("#!/bin/bash -O {}lastpipe\n", " ".repeat(505)).into_bytes(),
+            Header::Opaque,
+        ),
+        // 3. A 300-byte file with no newline: the read holds the whole line.
+        (
+            "short-no-newline",
+            line("#!/bin/sh ", 300).into_bytes(),
+            Header::Script(true),
+        ),
+        // 4. A 511-byte first line ending in a newline, inside the read.
+        (
+            "newline-at-511",
+            format!("{}\nprintf sample\n", line("#!/bin/sh ", 510)).into_bytes(),
+            Header::Script(true),
+        ),
+        // 5. A two-byte character straddles byte 512.
+        (
+            "cut-multibyte",
+            format!("{}é\nprintf sample\n", line("#!/bin/sh ", 511)).into_bytes(),
+            Header::Opaque,
+        ),
+        // 6. A native executable header that fills the read with no newline.
+        (
+            "native-executable",
+            [b"\x7fELF\0".as_slice(), &[b'x'; 600]].concat(),
+            Header::Native,
+        ),
+        // 7. A NUL in a header with no native magic, filling the read with no newline.
+        (
+            "non-native-nul",
+            [b"abcd\0".as_slice(), &[b'x'; 600]].concat(),
+            Header::Opaque,
+        ),
+    ];
+    for (id, bytes, reading) in rows {
+        let file = root.join(format!("{id}.sh"));
+        fs::write(&file, bytes).expect("write inert script header");
+        let word = file.to_string_lossy().into_owned();
+        let expected = match reading {
+            Header::Opaque => {
+                json!({"script_file":true, "script_word":null, "pipeline_subshell":false})
+            }
+            Header::Native => Value::Null,
+            Header::Script(subshell) => {
+                json!({"script_file":true, "script_word":word, "pipeline_subshell":subshell})
+            }
+        };
+        let observed = run(&json!({
+            "query":{"origin":"local", "argv":[word], "cwd":root},
+            "script":[],
+        }));
+        assert_eq!(observed["result"], expected, "{id}");
+    }
+}

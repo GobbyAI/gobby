@@ -16,6 +16,13 @@
       "replacement": "Stricter only: a refused pattern blocks and never exempts, so a native refusal never allows a call Python blocked and never grants an exemption Python withheld. A case-sensitive backreference compiles and matches as in Python."
     },
     {
+      "id": "shell-execution.script-header-cut-line",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "A script whose first line has no newline within the 512-byte header read is opaque, where Python judged the cut line. A native executable header and a first line the read holds whole read as in Python.",
+      "decision": "#26018",
+      "replacement": "Stricter only: an opaque script proves nothing about its program, so the native reading never allows a call Python blocked."
+    },
+    {
       "id": "provider-launch.inline-python-parse-refusal",
       "surface": "HTTP POST /api/hooks/execute",
       "behaviour": "The native launch guard refuses `python -c` source that Ruff (Python 3.14 grammar) cannot parse, with the typed reason, where Python's guard allowed a CPython SyntaxError. Fed-stdin sources keep Python's reading, so a fed source Ruff rejects is allowed as Python allows a SyntaxError; a CPython-valid source Ruff wrongly rejected would be allowed too. A trailing unexpanded shell expansion after a launch call in a fed-stdin body parses as a syntax error and is allowed (task 26203).",
