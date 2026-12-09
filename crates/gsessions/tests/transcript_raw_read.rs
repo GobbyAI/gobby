@@ -113,7 +113,9 @@ fn hex(bytes: &[u8]) -> String {
 fn bytes(hex: &str) -> Result<Vec<u8>> {
     anyhow::ensure!(hex.len().is_multiple_of(2), "receipt hex has odd length");
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|byte| Ok(u8::from_str_radix(std::str::from_utf8(byte)?, 16)?))
         .collect()
 }

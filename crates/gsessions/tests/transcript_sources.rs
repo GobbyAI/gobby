@@ -105,8 +105,9 @@ fn provider_paths_match_corpus() -> Result<()> {
             "find" => {
                 for row in case["expect"]["answers"].as_array().context("find rows")? {
                     let query = &row["query"];
+                    // Green 6 covers the foreign/absent owner refusals in fixed state.
                     // Red 5 sessions_transcripts::admission_and_owner_fail_before_io
-                    // replays the owner-dependent find rows.
+                    // includes a synthetic matching-owner positive control.
                     if query.get("owner_machine_id").is_some() {
                         continue;
                     }
