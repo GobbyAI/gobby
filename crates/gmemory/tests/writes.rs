@@ -675,7 +675,7 @@ async fn python_create_and_native_restore_share_lock_order() {
     }
 }
 
-struct ProjectionTransport {
+pub(super) struct ProjectionTransport {
     base: String,
     writes: Arc<Mutex<Vec<VectorWrite>>>,
     on_embed: Arc<Mutex<Option<EmbeddingEffect>>>,
@@ -816,6 +816,18 @@ async fn projection_context(
     let mut extensions = Extensions::new();
     extensions.insert(slot);
     (context_with_extensions(pool, epoch, extensions), lease)
+}
+
+/// `write_corpus`'s projection context without a graph, shared with the MCP write parity
+/// test: a won reindex reaches the fake Qdrant and clears `vector_needs_reindex`, as the
+/// recorder's vector store did. Keep the transport alive for the family's lifetime.
+pub(super) async fn vector_projection_context(
+    db: &Arc<RunDatabase>,
+) -> (FamilyContext, ProjectionTransport) {
+    let transport = projection_transport(Arc::clone(db)).await;
+    let epoch = write_epoch(db, &transport, None).await;
+    let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
+    (context, transport)
 }
 
 struct GraphTransport {

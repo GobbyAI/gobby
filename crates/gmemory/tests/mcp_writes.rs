@@ -167,7 +167,7 @@ fn calling_session(source: &str) -> String {
 
 #[tokio::test]
 async fn write_tools_match_python() {
-    let db = database(false).await;
+    let db = std::sync::Arc::new(database(false).await);
     execute(
         &db,
         [
@@ -191,7 +191,11 @@ async fn write_tools_match_python() {
         .join("\n"),
     )
     .await;
-    let family = started(&db).await;
+    // The recorder's vector store answered, so its replies clear vector_needs_reindex; this
+    // family reaches the same fake Qdrant and embedding endpoint the HTTP write tests use.
+    let (context, _transport) = super::writes::vector_projection_context(&db).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context).await.unwrap();
     for (project, fixture) in [
         (
             "022fb328-aa03-5dcd-87e3-92ad7b370828",
@@ -536,7 +540,6 @@ async fn write_tools_update_persists_rationale_like_python() {
         .expect("updated row");
     assert_eq!(row["rationale"], "Revised durable claim.");
 }
-
 
 // ---- (2) source_task_id: a canonical UUID or #N in the scoped project; a miss is null.
 const TASK: &str = "5e55a0f1-0000-4000-8000-0000000000f1";
