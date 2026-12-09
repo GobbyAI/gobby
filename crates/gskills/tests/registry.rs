@@ -206,6 +206,35 @@ async fn live_name_slot_null_scope_and_restore_conflict() -> Result<()> {
 }
 
 #[tokio::test]
+async fn project_override_precedes_global_in_lookup_and_list() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = Uuid::new_v4();
+    fixture
+        .client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'skills-override')",
+            &[&project],
+        )
+        .await?;
+    let name = "nested/topic";
+    let global = fixture.skill(name, None).await?;
+    let own = fixture.skill(name, Some(project)).await?;
+    assert_ne!(global, own);
+    let registry = fixture.registry(|_| {})?;
+    let rows = registry.list(Some(project)).await?;
+    let matches: Vec<_> = rows.iter().filter(|row| row.name == name).collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, own);
+    let found = registry.delivery_lookup(Some(project), name).await?;
+    assert_eq!(found.map(|row| row.id), Some(own));
+    let found = registry.delivery_lookup(None, name).await?;
+    assert_eq!(found.map(|row| row.id), Some(global));
+    Ok(())
+}
+
+#[tokio::test]
 async fn http_update_retains_absent_fields() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
