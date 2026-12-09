@@ -169,8 +169,9 @@ pub fn row(
     name: &str,
     priority: i32,
     project_id: Option<Uuid>,
-    definition: Value,
+    mut definition: Value,
 ) -> StoredRule {
+    definition["mandatory"] = json!(true);
     RuleDefinitionBody::parse(&definition).unwrap_or_else(|error| panic!("{name}: {error}"));
     StoredRule {
         id: Uuid::from_u128(id),

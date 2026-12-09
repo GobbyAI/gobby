@@ -270,9 +270,9 @@ async fn effect_when_keeps_block_on_error_and_matches_python() {
 #[tokio::test]
 async fn scoped_selection_and_policy_errors_match_python() {
     let mut included = block("Included sample");
-    included["agent_scope"] = json!(["fixture-*"]);
+    included["agent_scope"] = json!(["*"]);
     let mut excluded = block("Excluded sample");
-    excluded["agent_scope"] = json!(["fixture-*", "!fixture-agent"]);
+    excluded["agent_scope"] = json!(["*", "!fixture-agent"]);
     let mut helper = block("Flagged sample");
     helper["when"] = json!("fixture_read()");
     let mut repo = Repository::new(vec![
