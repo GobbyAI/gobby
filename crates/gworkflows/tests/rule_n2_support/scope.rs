@@ -385,6 +385,23 @@ fn script_header_cut_line_is_opaque() {
             format!("{}\nprintf sample\n", line("#!/bin/sh ", 510)).into_bytes(),
             Header::Script(true),
         ),
+        // The exact bound, in bytes: a newline as the 512th byte completes the line; a
+        // 512-byte file with no newline fills the read, which cannot tell it from a longer one.
+        (
+            "newline-at-512",
+            format!("{}\nprintf sample\n", line("#!/bin/sh ", 511)).into_bytes(),
+            Header::Script(true),
+        ),
+        (
+            "exactly-512-no-newline",
+            line("#!/bin/sh ", 512).into_bytes(),
+            Header::Opaque,
+        ),
+        (
+            "513-no-newline",
+            line("#!/bin/sh ", 513).into_bytes(),
+            Header::Opaque,
+        ),
         // 5. A two-byte character straddles byte 512.
         (
             "cut-multibyte",
