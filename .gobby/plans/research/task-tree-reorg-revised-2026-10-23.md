@@ -146,7 +146,7 @@ Key:
 | #23669 | Staleness check on #22643 plan | #22949 | #22643 | Travels with its plan epic |
 | #22819 | Atomic description append | #22949 | RT | Task tools |
 | #22606 | Memory community detection | #22949 | PC | Blocked by #21563, a port item; becomes Rust work |
-| #23768 | chatterbox-tts to crane | #22949 | PC | Off path |
+| #23768 | Embedded Python TTS to Crane | #22949 | PC | Off path |
 
 ### From #23378 Lane 6 - Everything else (32)
 

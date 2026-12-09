@@ -1,0 +1,30 @@
+{
+  "chunk": "SES-3A",
+  "rows": [
+    {
+      "row": "HTTP GET /api/sessions/{session_id}/transcript",
+      "status": "partial",
+      "evidence": "Built dormant: the sessions family defaults to Proxy, so Python serves the route until activation. Red 7c8e3e7dd178bb251cf8766c9db967f089e52c33 with harness fixes 9a7c843b049039c61e1bcd1154e48982bc1ea3c0, 4b5f3c965139b44920c7ae49bcf9a7939d02dc74 and 1132a0eeafc02824bd29a71587e4ad0512e10b31; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_transcripts::/)'."
+    },
+    {
+      "row": "HTTP GET /api/sessions/{session_id}/transcript/status",
+      "status": "partial",
+      "evidence": "Built dormant: the sessions family defaults to Proxy, so Python serves the route until activation. Red 7c8e3e7dd178bb251cf8766c9db967f089e52c33 with harness fixes 9a7c843b049039c61e1bcd1154e48982bc1ea3c0, 4b5f3c965139b44920c7ae49bcf9a7939d02dc74 and 1132a0eeafc02824bd29a71587e4ad0512e10b31; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_transcripts::/)'."
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_id}/restore-transcript",
+      "status": "partial",
+      "evidence": "Built dormant: the sessions family defaults to Proxy, so Python serves the route until activation. Red 7c8e3e7dd178bb251cf8766c9db967f089e52c33 with harness fixes 9a7c843b049039c61e1bcd1154e48982bc1ea3c0, 4b5f3c965139b44920c7ae49bcf9a7939d02dc74 and 1132a0eeafc02824bd29a71587e4ad0512e10b31; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_transcripts::/)'."
+    },
+    {
+      "row": "MCP gobby-sessions:get_transcript_status",
+      "status": "partial",
+      "evidence": "Built dormant: the compiled default backend table proxies the tool until activation. Red 7c8e3e7dd178bb251cf8766c9db967f089e52c33 with harness fixes 9a7c843b049039c61e1bcd1154e48982bc1ea3c0, 4b5f3c965139b44920c7ae49bcf9a7939d02dc74 and 1132a0eeafc02824bd29a71587e4ad0512e10b31; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_transcripts::/)'."
+    },
+    {
+      "row": "MCP gobby-sessions:restore_session_transcript",
+      "status": "partial",
+      "evidence": "Built dormant: the compiled default backend table proxies the tool until activation. Red 7c8e3e7dd178bb251cf8766c9db967f089e52c33 with harness fixes 9a7c843b049039c61e1bcd1154e48982bc1ea3c0, 4b5f3c965139b44920c7ae49bcf9a7939d02dc74 and 1132a0eeafc02824bd29a71587e4ad0512e10b31; the green is the commit that carries this row. Proof: cargo nextest run -p gobby-daemon --test suite -E 'test(/^sessions_transcripts::/)'."
+    }
+  ]
+}

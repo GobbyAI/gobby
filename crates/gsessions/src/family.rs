@@ -6,10 +6,11 @@ use axum::http::request::Parts;
 use chrono::Utc;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::websocket::WsFamilyPorts;
-use gobby_core::family::{FamilyContext, FramePublisher};
+use gobby_core::family::{ConfigEpoch, FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::composer::ComposerReleasePort;
@@ -19,6 +20,7 @@ use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
 use crate::ports::{DefinitionCapabilities, NativeTerminalRepairPort};
 use crate::stop_ws::StopWebSocket;
+use crate::transcript_service::TranscriptHost;
 
 /// Hands one op and its parameters to the Python worker. The daemon inserts it as a
 /// context extension.
@@ -33,6 +35,8 @@ pub struct SessionServices {
     repair: Option<Arc<NativeTerminalRepairPort>>,
     composer_release: Option<Arc<ComposerReleasePort>>,
     publisher: Arc<dyn FramePublisher>,
+    transcripts: Option<Arc<TranscriptHost>>,
+    config: watch::Receiver<ConfigEpoch>,
 }
 
 impl SessionServices {
@@ -53,6 +57,8 @@ impl SessionServices {
             repair: ctx.extension::<NativeTerminalRepairPort>(),
             composer_release: ctx.extension::<ComposerReleasePort>(),
             publisher,
+            transcripts: ctx.extension::<TranscriptHost>(),
+            config: ctx.subscribe_config(),
         })
     }
 
@@ -104,6 +110,16 @@ impl SessionServices {
             message["project_id"] = json!(project_id);
         }
         publish_frame(self.publisher.as_ref(), &message);
+    }
+
+    /// `None` until the daemon inserts the transcript host.
+    pub(crate) fn transcripts(&self) -> Option<Arc<TranscriptHost>> {
+        self.transcripts.clone()
+    }
+
+    /// The configuration published now.
+    pub(crate) fn config_epoch(&self) -> ConfigEpoch {
+        self.config.borrow().clone()
     }
 }
 

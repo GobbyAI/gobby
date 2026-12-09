@@ -19,6 +19,7 @@ use crate::route_family::BoxFut;
 pub mod grant;
 mod json_body;
 mod node;
+mod peer;
 mod selectors;
 
 pub use json_body::{
@@ -28,6 +29,10 @@ pub use node::{
     ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
     NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,
     NodeAdmitted, NodeCredential, NodeCredentialKind, NodeTransportError, browser_route_allowed,
+};
+pub use peer::{
+    PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe, VerifiedCredentialIssuer,
+    VerifiedSocketPeer, verified_credential_issuer, verified_socket_peer,
 };
 pub use selectors::{query_pairs, selectors_match};
 
@@ -375,6 +380,22 @@ const LOGIN_CODES: [&str; 3] = ["missing_auth", "invalid_token", "session_invali
 /// `admission_unavailable` refusal.
 pub fn of(parts: &Parts) -> &Admission {
     parts.extensions.get::<Admission>().unwrap_or(&UNAVAILABLE)
+}
+
+/// The signed operation a request proved, attached by the front door beside an admitted
+/// [`Caller::Agent`] only after the signed-request store verified the proof and spent its
+/// nonce. The value is Python's `signed_route_operation` (`restart` or `protected-runs`).
+/// A family that admits a signed caller reads it with [`signed_operation`]; an agent bearer
+/// carries none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedOperation(pub &'static str);
+
+/// The operation a verified signed request proved, or `None` for any other request.
+pub fn signed_operation(parts: &Parts) -> Option<&'static str> {
+    parts
+        .extensions
+        .get::<SignedOperation>()
+        .map(|operation| operation.0)
 }
 
 impl Admission {

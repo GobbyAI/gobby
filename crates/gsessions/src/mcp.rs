@@ -20,9 +20,11 @@ use crate::ports::{ProjectScope, TaskRead};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
+use crate::transcript_service::TranscriptHost;
 
 mod control;
 mod handoff;
+mod transcripts;
 mod writes;
 
 pub const SERVER: &str = "gobby-sessions";
@@ -44,6 +46,7 @@ pub struct SessionsTools {
     tasks: Arc<dyn TaskRead>,
     flusher: Arc<TranscriptFlusher>,
     composer_release: Option<ComposerReleasePort>,
+    transcripts: Option<Arc<TranscriptHost>>,
 }
 
 impl SessionsTools {
@@ -53,7 +56,15 @@ impl SessionsTools {
             tasks,
             flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
             composer_release: None,
+            transcripts: None,
         }
+    }
+
+    /// Bind the transcript service the HTTP routes share. Unbound, the tools use the
+    /// family's.
+    pub fn with_transcripts(mut self, host: Arc<TranscriptHost>) -> Self {
+        self.transcripts = Some(host);
+        self
     }
 
     pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
@@ -110,6 +121,7 @@ impl ToolFamily for SessionsTools {
             "Search rendered transcript messages by substring. Accepts <project>#N, local #N/N, UUID, or prefix for session_id. Each call scans a bounded number of messages; when truncated, pass next_cursor back as cursor to continue.",
             move |ctx, args| crate::message_search::search_session_messages(Arc::clone(&pool), ctx, args),
         ).read_only(true));
+        tools.extend(transcripts::tools(&self.pool, self.transcripts.clone()));
         ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }

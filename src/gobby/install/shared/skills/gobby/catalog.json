@@ -845,7 +845,7 @@
           "name": "tts",
           "description": "Prepare speech providers and interrupt playback",
           "path": "references/voice/tts.md",
-          "when": "Setting up Chatterbox or Crane and verifying speech output"
+          "when": "Setting up Crane and verifying speech output"
         },
         {
           "name": "diagnostics",

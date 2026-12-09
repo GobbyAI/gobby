@@ -4,6 +4,7 @@ mod claim_hold;
 pub mod clear_lineage;
 pub mod composer;
 pub mod events;
+pub mod execution_chain;
 mod family;
 mod feedback;
 pub mod handoff_read;
@@ -33,6 +34,10 @@ pub mod store;
 pub mod terminal_kill;
 pub mod token_events;
 pub mod transcript_mirror;
+pub mod transcript_restore;
+pub mod transcript_service;
+mod transcript_store;
+pub mod transcripts;
 pub mod turn_interrupt;
 pub mod variables;
 
