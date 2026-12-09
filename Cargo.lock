@@ -2589,6 +2589,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-chat"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gobby-core",
+ "gobby-test-support",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-client"
 version = "0.1.152"
 dependencies = [
@@ -2907,6 +2923,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -3020,19 +3037,27 @@ dependencies = [
  "gobby-runtime",
  "gobby-templates",
  "gobby-test-support",
+ "gobby-workflows",
+ "icu_casemap",
  "minijinja",
  "minijinja-contrib",
+ "nix 0.29.0",
  "num-bigint",
  "num-integer",
  "num-traits",
+ "rand 0.8.6",
  "regex",
  "ruff_python_ast",
  "ruff_python_parser",
+ "rustix",
  "serde",
  "serde_json",
  "stacker",
+ "tempfile",
  "time",
  "tokio",
+ "toml",
+ "toml_parser",
  "tracing",
  "tracing-subscriber",
  "uuid",

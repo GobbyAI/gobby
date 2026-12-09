@@ -124,7 +124,7 @@ impl Scope for FixtureScope<'_, '_> {
 
     fn call<'c>(&'c mut self, _name: &'c str, _args: Args) -> HelperFuture<'c> {
         let result = (self.helper)()
-            .map(|value| native::Value::from_json(&value))
+            .map(|value| native::Value::from_json(&value).expect("helper JSON is shallow"))
             .map_err(|failure| match failure {
                 HelperFailure::Exception => HelperError::Exception,
                 HelperFailure::Seam => HelperError::Seam,

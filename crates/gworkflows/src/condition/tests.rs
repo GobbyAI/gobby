@@ -422,3 +422,44 @@ fn errors_carry_no_expression_text() {
         &Value::Opaque(super::value::OpaqueKind::generator())
     ));
 }
+
+/// A host that offers every helper and answers each call `True`.
+struct EveryHelper(usize);
+
+impl Scope for EveryHelper {
+    fn variable(&self, _name: &str) -> Option<Value> {
+        None
+    }
+
+    fn has_function(&self, _name: &str) -> bool {
+        true
+    }
+
+    fn call<'a>(&'a mut self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
+        self.0 += 1;
+        Box::pin(std::future::ready(Ok(Value::Bool(true))))
+    }
+}
+
+#[test]
+fn unbound_helpers_fail_closed_whatever_the_host_answers() {
+    let evaluate = |name: &str| {
+        let condition =
+            Condition::prepare(&format!("{name}()"), &super::helpers::is_helper).expect("prepares");
+        let mut scope = EveryHelper(0);
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime")
+            .block_on(condition.evaluate(&mut scope))
+            .map(|value| value.to_json());
+        (result, scope.0)
+    };
+    let unbound = super::helpers::INVENTORY
+        .iter()
+        .find(|name| super::helpers::unbound(name).is_some())
+        .expect("an unbound helper");
+    let (result, calls) = evaluate(unbound);
+    assert_eq!(cause(result), Some(Cause::Helper));
+    assert_eq!(calls, 0);
+    assert_eq!(evaluate("has_pending_messages"), (Ok(json!(true)), 1));
+}

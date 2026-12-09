@@ -1,19 +1,17 @@
 //! The chat-completions probes: a port of `gobby.llm.local_provider_adapters` and of the
 //! vLLM catalog lookup in `gobby.agents.local_model`.
 
-use std::collections::BTreeSet;
 use std::error::Error;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use openssl::x509::X509;
 use reqwest::header::{AUTHORIZATION, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
-use reqwest::{Certificate, ClientBuilder, RequestBuilder, StatusCode, Url};
+use reqwest::{RequestBuilder, StatusCode, Url};
 use serde_json::{Value, json};
 
+use super::tls::trusted;
 use super::{
     Failure, ProbeEndpoint, ProbeImage, TEXT_PROMPT, TEXT_TOKEN, VISION_PROMPT, member,
     shown_hiding, text_member, truthy,
@@ -263,86 +261,6 @@ fn client(
         .redirect(redirects)
         .build()
         .map_err(transport_text)
-}
-
-/// Trusts what Python's HTTP library trusts: the certificates in `SSL_CERT_FILE` when it is
-/// set, else the ones OpenSSL's lookup can find in the `SSL_CERT_DIR` directories, else the
-/// bundled roots. Both are read from this process's environment, as the proxy is.
-fn trusted(builder: ClientBuilder) -> Result<ClientBuilder, Failure> {
-    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let certificates = if let Some(file) = set("SSL_CERT_FILE") {
-        let file = PathBuf::from(file);
-        let pem = std::fs::read(&file)
-            .map_err(|error| format!("Cannot read SSL_CERT_FILE {}: {error}", file.display()))?;
-        Certificate::from_pem_bundle(&pem)
-            .map_err(|error| format!("Cannot load certificates from {}: {error}", file.display()))?
-    } else if let Some(directories) = set("SSL_CERT_DIR") {
-        std::env::split_paths(&directories)
-            .flat_map(|directory| hashed(&directory))
-            .collect()
-    } else {
-        return Ok(builder);
-    };
-    let mut builder = builder.tls_built_in_root_certs(false);
-    for certificate in certificates {
-        builder = builder.add_root_certificate(certificate);
-    }
-    Ok(builder)
-}
-
-/// The certificates that OpenSSL's directory lookup (`crypto/x509/by_dir.c`) can find in
-/// `directory`. For each subject hash that names a file there, it reads `<hash>.0`,
-/// `<hash>.1`, ... up to the first file that is missing or holds no certificate, and finds
-/// only the certificates whose subject has that hash. A directory that cannot be listed
-/// holds none.
-fn hashed(directory: &Path) -> Vec<Certificate> {
-    let hashes: BTreeSet<String> = std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .and_then(subject_hash)
-                .map(str::to_owned)
-        })
-        .collect();
-    let mut certificates = Vec::new();
-    for hash in hashes {
-        for index in 0_u32.. {
-            let Some(found) = std::fs::read(directory.join(format!("{hash}.{index}")))
-                .ok()
-                .and_then(|pem| X509::stack_from_pem(&pem).ok())
-                .filter(|found| !found.is_empty())
-            else {
-                break;
-            };
-            certificates.extend(
-                found
-                    .iter()
-                    .filter(|certificate| {
-                        format!("{:08x}", certificate.subject_name_hash()) == hash
-                    })
-                    .filter_map(|certificate| certificate.to_der().ok())
-                    .filter_map(|der| Certificate::from_der(&der).ok()),
-            );
-        }
-    }
-    certificates
-}
-
-/// The subject hash in `name`, when it is one with a sequence number, as `c_rehash` names
-/// files.
-fn subject_hash(name: &str) -> Option<&str> {
-    let (hash, number) = name.split_once('.')?;
-    let named = hash.len() == 8
-        && hash
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && !number.is_empty()
-        && number.bytes().all(|byte| byte.is_ascii_digit());
-    named.then_some(hash)
 }
 
 /// Adds the endpoint's key, and no header for a keyless endpoint.

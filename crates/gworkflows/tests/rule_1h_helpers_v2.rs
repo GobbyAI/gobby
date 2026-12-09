@@ -1,4 +1,4 @@
-#[path = "rule_1h_support/helpers.rs"]
+#[path = "rule_1h_support/helpers_v2.rs"]
 mod helpers;
 
 use std::collections::VecDeque;
@@ -521,14 +521,11 @@ fn interpreter_paths_retains_syntax_fallback_and_protects_resource_failures() {
         [],
         Ok(json!({"protected": true, "cause": "nul"})),
     );
-    for (failure, cause) in [(Failure::Resource, "resource"), (Failure::Opaque, "opaque")] {
+    for cause in ["resource", "opaque"] {
         check(
             HelperCase::CredentialPaths,
-            json!({"command": "node -e '42'"}),
-            [(
-                Invocation::Parse(json!({"source": "42", "mode": "module"})),
-                Err(failure),
-            )],
+            json!({"command": "node -e '42'", "parse_fixture": cause}),
+            [],
             Ok(json!({"protected": true, "cause": cause})),
         );
     }
@@ -538,6 +535,135 @@ fn interpreter_paths_retains_syntax_fallback_and_protects_resource_failures() {
         json!({"command": format!("node -e '{source}'")}),
         [],
         Ok(json!({"protected": true, "cause": "depth"})),
+    );
+}
+
+#[test]
+fn credential_parser_dispositions_protect_with_fixed_causes() {
+    // Coordinator b8db7954: inject the typed production disposition rather than
+    // generating malformed source. The benign interpreter operand is data only.
+    for cause in ["unsupported", "decode", "value"] {
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": "node -e '42'", "home": "/synthetic/home", "parse_fixture": cause}),
+            [],
+            Ok(json!({"protected": true, "cause": cause})),
+        );
+    }
+}
+
+#[test]
+fn credential_fold_limit_disposition_protects_with_fixed_cause() {
+    // Coordinator b8db7954: typed fold-budget failure, no amplified expression.
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": "node -e '42'", "home": "/synthetic/home", "fold_fixture": "limit"}),
+        [],
+        Ok(json!({"protected": true, "cause": "fold"})),
+    );
+}
+
+#[test]
+fn credential_literal_limit_counts_characters() {
+    // Coordinator a158308c: ordinary bounded literal data, including Unicode.
+    // The interpreter command is classified only; it is never executed.
+    for character in ['x', 'é'] {
+        for (length, expected) in [
+            (65_536, json!({"protected": false})),
+            (65_537, json!({"protected": true, "cause": "fold"})),
+        ] {
+            let body = format!("\"{}\"", character.to_string().repeat(length));
+            check(
+                HelperCase::CredentialPaths,
+                json!({"command": format!("python -c '{body}'"), "home": "/synthetic/home"}),
+                [],
+                Ok(expected),
+            );
+        }
+    }
+}
+
+#[test]
+fn credential_literal_nested_fold_depth_counts_characters() {
+    // Real-input pair mirroring the Python car pin in
+    // tests/hooks/test_credential_literal_fold_cap.py: each level of the synthetic two-slot format doubles the folded value, so depth N folds
+    // 2^N characters. Depth 16 folds 65,536 (at the cap); depth 17 folds 131,072.
+    // The interpreter command is classified only; it is never executed.
+    for (depth, expected) in [
+        (16, json!({"protected": false})),
+        (17, json!({"protected": true, "cause": "fold"})),
+    ] {
+        let mut body = String::from("\"x\"");
+        for _ in 0..depth {
+            body = format!("\"{{0}}{{0}}\".format({body})");
+        }
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": format!("python -c '{body}'"), "home": "/synthetic/home"}),
+            [],
+            Ok(expected),
+        );
+    }
+}
+
+#[test]
+fn credential_literal_body_limit_accumulates_plain_values() {
+    // Ordinary, bounded literal values: no nested expansion or execution.
+    let item = format!("\"{}\"", "x".repeat(60_000));
+    let body = format!("({})", [item.as_str(); 5].join(", "));
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": format!("python -c '{body}'"), "home": "/synthetic/home"}),
+        [],
+        Ok(json!({"protected": true, "cause": "fold"})),
+    );
+}
+
+#[test]
+fn credential_literal_resolution_budget_is_shared_across_bodies() {
+    // Coordinator 83c18efc/4078d530: bounded, ordinary synthetic path data.
+    // The classifier never executes these commands or opens a real file.
+    let body = |start: usize, count: usize| {
+        (start..start + count)
+            .map(|index| format!("\"/synthetic/p{index}\""))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    for (command, expected) in [
+        (
+            format!("python -c '{}'", body(0, 64)),
+            json!({"protected": false}),
+        ),
+        (
+            format!("python -c '{}'", body(0, 65)),
+            json!({"protected": true, "cause": "resource"}),
+        ),
+        (
+            format!("python -c '{}'; python -c '{}'", body(0, 32), body(32, 32)),
+            json!({"protected": false}),
+        ),
+        (
+            format!("python -c '{}'; python -c '{}'", body(0, 33), body(33, 33)),
+            json!({"protected": true, "cause": "resource"}),
+        ),
+    ] {
+        check(
+            HelperCase::CredentialPaths,
+            json!({"command": command, "home": "/synthetic/home"}),
+            [],
+            Ok(expected),
+        );
+    }
+}
+
+#[test]
+fn credential_empty_root_set_protects_with_fixed_cause() {
+    // Coordinator b8db7954: absence of a trusted root must fail closed.
+    check(
+        HelperCase::CredentialPaths,
+        json!({"command": "node -e '42'", "home": "/synthetic/home", "roots": []}),
+        [],
+        Ok(json!({"protected": true, "cause": "roots"})),
     );
 }
 
@@ -557,15 +683,16 @@ fn definition_pin_parser_keeps_syntax_fallback_and_refuses_resource_failure() {
             Ok(pins),
         );
     }
-    for failure in [Failure::Depth, Failure::Resource, Failure::Opaque] {
+    for (fixture, failure) in [
+        ("depth", Failure::Depth),
+        ("resource", Failure::Resource),
+        ("opaque", Failure::Opaque),
+    ] {
         let source = "agent: 'quartz'";
         check(
             HelperCase::DefinitionPins,
-            json!({"source": source, "names": ["quartz"]}),
-            [(
-                Invocation::Parse(json!({"source": source, "mode": "module"})),
-                Err(failure),
-            )],
+            json!({"source": source, "names": ["quartz"], "parse_fixture": fixture}),
+            [],
             Err(failure),
         );
     }
@@ -611,14 +738,11 @@ fn regex_extraction_parse_failure_refuses_admission() {
         );
     }
     let source = "write_paths_match(event.data, tool_input, '/synthetic/.*')";
-    for failure in [Failure::Depth, Failure::Resource] {
+    for (fixture, failure) in [("depth", Failure::Depth), ("resource", Failure::Resource)] {
         check(
             HelperCase::AdmitRegexes,
-            json!({"when": source}),
-            [(
-                Invocation::Parse(json!({"field": "when", "mode": "expression"})),
-                Err(failure),
-            )],
+            json!({"when": source, "parse_fixture": fixture}),
+            [],
             Err(failure),
         );
     }
@@ -688,10 +812,10 @@ fn regex_traversal_distinguishes_pattern_keys_and_jinja_filters() {
         HelperCase::AdmitRegexes,
         definition,
         [
-            (Invocation::Compile(raw.clone()), Ok(json!("raw"))),
             (Invocation::Compile(template.clone()), Ok(json!("jinja"))),
+            (Invocation::Compile(raw.clone()), Ok(json!("raw"))),
         ],
-        Ok(json!([raw, template])),
+        Ok(json!([template, raw])),
     );
 }
 
