@@ -282,3 +282,135 @@ fn usage_instants_match_python_isoformat() {
         );
     }
 }
+
+struct HeldReporter {
+    calls: AtomicUsize,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+    report: UsageReport,
+}
+
+impl UsageReporter for HeldReporter {
+    fn report(&self) -> BoxFut<'_, Result<UsageReport, TransientFailure>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            Ok(self.report.clone())
+        })
+    }
+}
+
+#[tokio::test]
+async fn usage_refresh_is_single_flight() {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/fixtures/ai_1c/quota.json"
+    ))
+    .unwrap();
+    let case = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == "capacity_single_flight")
+        .expect("recorded single-flight case");
+    let inputs = &case["kwargs"];
+    let expected = &case["expect"]["result"]["steps"][0]["answer"];
+    let now = instant(inputs["start"].as_str().unwrap());
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url()).unwrap();
+        client.batch_execute(SEED).unwrap();
+        Some(database)
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 3,
+                application_name: "gobby-gdaemon-ai-single-flight-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap(),
+    );
+    let reporter = Arc::new(HeldReporter {
+        calls: AtomicUsize::new(0),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+        report: UsageReport {
+            provider: "agy".into(),
+            observed_at: now,
+            supported: true,
+            windows: inputs["reporters"]["agy"][0]["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|spec| window(spec, spec["label"].as_str().unwrap()))
+                .collect(),
+        },
+    });
+    let service = Arc::new(
+        UsageService::new(pool, MACHINE_ID)
+            .with_clock(Arc::new(StepClock(Mutex::new(now))))
+            .with_reporter("agy", Arc::<HeldReporter>::clone(&reporter))
+            .with_support(
+                "agy",
+                Arc::new(ScriptedSupport(SupportRecord {
+                    installed_version: Some("1.1.20".into()),
+                    supported: true,
+                    reason: "supported".into(),
+                })),
+            ),
+    );
+    let first_service = Arc::clone(&service);
+    let first = tokio::spawn(async move { first_service.get("agy").await });
+    tokio::time::timeout(Duration::from_secs(5), reporter.entered.acquire())
+        .await
+        .expect("first reporter starts")
+        .unwrap()
+        .forget();
+
+    let ready = Arc::new(tokio::sync::Barrier::new(3));
+    let peers: Vec<_> = (0..2)
+        .map(|_| {
+            let service = Arc::clone(&service);
+            let ready = Arc::clone(&ready);
+            tokio::spawn(async move {
+                ready.wait().await;
+                service.get("agy").await
+            })
+        })
+        .collect();
+    ready.wait().await;
+    // Keep the first report held until either duplicate reporters enter or a
+    // bounded interval gives the two peers time to join the same refresh.
+    if let Ok(permit) =
+        tokio::time::timeout(Duration::from_secs(2), reporter.entered.acquire_many(2)).await
+    {
+        permit.unwrap().forget();
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    reporter.release.add_permits(3);
+    let mut results = Vec::new();
+    for peer in peers {
+        results.push(
+            tokio::time::timeout(Duration::from_secs(5), peer)
+                .await
+                .expect("peer completes after the first waiter is cancelled")
+                .unwrap()
+                .unwrap()
+                .to_json(),
+        );
+    }
+    assert_eq!(
+        reporter.calls.load(Ordering::SeqCst),
+        expected["reporter_calls_while_waiting"].as_u64().unwrap() as usize,
+        "concurrent gets share one reporter invocation"
+    );
+    assert_eq!(results, expected["results"].as_array().unwrap()[1..]);
+}
