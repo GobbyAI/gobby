@@ -213,7 +213,9 @@ fn grok_local_matching_spill_replaces_mcp_output() {
     let native = delivery("post_tool_use", input);
     let actual = translate(EpochScope::Local, &native, Some(&reader))
         .expect("local trusted spill emits the full output");
-    assert_eq!(actual.data["tool_output"], full);
+    // Shared MCP normalization parses the hydrated object text, as Python does.
+    assert_eq!(actual.data["tool_output"], json!({"complete": true}));
+    assert_eq!(actual.data["tool_output_completeness"], "complete");
 
     for (origin, binding) in [(EpochScope::Local, None), (remote_origin(), Some(&reader))] {
         let event = translate(origin, &native, binding).expect("no admitted local read");
@@ -263,14 +265,12 @@ fn grok_spill_requires_complete_valid_bounded_json() {
     let native = delivery("post_tool_use", input);
     let reader = fixture.reader();
     let mut valid = vec![b' '; CAP];
-    valid[0] = b'0';
+    valid[..2].copy_from_slice(b"{}");
     fs::write(&path, &valid).unwrap();
     let event = translate(EpochScope::Local, &native, Some(&reader))
         .expect("cap-inclusive valid JSON is hydrated");
-    assert_eq!(
-        event.data["tool_output"].as_str().unwrap().as_bytes(),
-        valid
-    );
+    assert_eq!(event.data["tool_output"], json!({}));
+    assert_eq!(event.data["tool_output_completeness"], "complete");
     valid.push(b' ');
     for bytes in [valid.as_slice(), b"not JSON", &[0xff]] {
         fs::write(&path, bytes).unwrap();
