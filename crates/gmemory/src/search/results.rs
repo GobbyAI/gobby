@@ -40,7 +40,16 @@ pub(super) fn materialize(
                     .is_some_and(|similarity| similarity >= 0.92)
             })
         });
-        if duplicate.is_none() {
+        if let Some(representative) = duplicate {
+            let id = ranked[index].id.clone();
+            let row = &mut ranked[representative].row;
+            let duplicates = row["collapsed_duplicates"].as_array_mut();
+            if let Some(duplicates) = duplicates {
+                duplicates.push(json!(id));
+            } else {
+                row["collapsed_duplicates"] = json!([id]);
+            }
+        } else {
             result.push(index);
         }
     }
@@ -93,6 +102,9 @@ fn score(
     });
     if let Some(raw) = raw {
         row["raw_semantic_score"] = json!(raw);
+    }
+    if let Some(confidence) = confidence {
+        row["graph_confidence"] = json!(confidence);
     }
     let sources = [
         (in_semantic, "semantic"),
@@ -160,8 +172,13 @@ fn result_order(hits: &[Scored]) -> Vec<usize> {
         .collect()
 }
 
-// The HTTP projection historically uses the shared materialized rows unchanged.
-pub(super) fn http_rows(rows: Vec<Value>) -> Vec<Value> {
+// Python HTTP Memory.to_dict omits these two MCP-only fields.
+pub(super) fn http_rows(mut rows: Vec<Value>) -> Vec<Value> {
+    for row in &mut rows {
+        if let Some(fields) = row.as_object_mut() {
+            fields.retain(|key, _| key != "graph_confidence" && key != "collapsed_duplicates");
+        }
+    }
     rows
 }
 

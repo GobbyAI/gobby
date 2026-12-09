@@ -34,7 +34,12 @@ macro_rules! seed {
     };
 }
 
-async fn assert_case(family: &MemoryFamily, project: &str, fixture: &str, redacted: bool) {
+async fn case_pair(
+    family: &MemoryFamily,
+    project: &str,
+    fixture: &str,
+    redacted: bool,
+) -> (Value, Value, Value) {
     let fixture: Value = serde_json::from_str(fixture).unwrap();
     let invocation = &fixture["invocation"];
     let actual = family
@@ -56,7 +61,7 @@ async fn assert_case(family: &MemoryFamily, project: &str, fixture: &str, redact
         assert_eq!(expected["success"], false);
         expected["error"] = json!("Internal server error");
     }
-    assert_eq!(actual, expected, "{}", fixture["name"]);
+    (actual, expected, fixture["name"].clone())
 }
 
 #[tokio::test]
@@ -76,7 +81,8 @@ async fn plain_list_and_search_match_python() {
         (LIST_PROJECT, corpus!("list_memories_invalid_type")),
         (SEARCH_PROJECT, corpus!("search_memories_invalid_type")),
     ] {
-        assert_case(&family, project, fixture, false).await;
+        let (actual, expected, name) = case_pair(&family, project, fixture, false).await;
+        assert_eq!(actual, expected, "{name}");
     }
 }
 
@@ -113,7 +119,9 @@ async fn plain_stats_match_python() {
     RouteFamily::<()>::start(&family, &context_with_config(pool(db.url()), epoch))
         .await
         .unwrap();
-    assert_case(&family, STATS_PROJECT, corpus!("memory_stats_ok"), false).await;
+    let (actual, expected, name) =
+        case_pair(&family, STATS_PROJECT, corpus!("memory_stats_ok"), false).await;
+    assert_eq!(actual, expected, "{name}");
     server.abort();
     let _ = server.await;
 }
@@ -142,7 +150,8 @@ async fn plain_read_faults_are_redacted() {
             corpus!("search_memories_internal_error"),
         ),
     ] {
-        assert_case(&family, project, fixture, true).await;
+        let (actual, expected, name) = case_pair(&family, project, fixture, true).await;
+        assert_eq!(actual, expected, "{name}");
     }
 }
 
@@ -219,6 +228,19 @@ async fn tags_filter_before_limiting_plain_reads() {
                     "threshold_axis":"undecayed_similarity","score_range":null
                 })
             );
+            for field in [
+                "similarity",
+                "undecayed_similarity",
+                "search_via",
+                "ranking_score",
+                "raw_semantic_score",
+                "temporal_decay_factor",
+                "graph_confidence",
+                "ranking_mode",
+                "collapsed_duplicates",
+            ] {
+                assert_eq!(hits[0][field], Value::Null, "{field}");
+            }
         }
     }
 }

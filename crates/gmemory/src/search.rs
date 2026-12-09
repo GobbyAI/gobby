@@ -57,19 +57,33 @@ pub fn retrieve_candidate_vectors(
 }
 
 pub(crate) async fn search(store: &MemoryStore, request: &Search<'_>) -> Result<Vec<Value>> {
+    Ok(results::http_rows(
+        search_with_metadata(store, request).await?,
+    ))
+}
+
+pub(crate) async fn search_with_metadata(
+    store: &MemoryStore,
+    request: &Search<'_>,
+) -> Result<Vec<Value>> {
     if request.limit == 0 {
         return Ok(Vec::new());
     }
     let mut settings = store.settings();
     let rows = if request.query.is_empty() {
         let listed = store
-            .list(ListFilter {
-                project_id: request.project_id,
-                memory_type: request.memory_type,
-                limit: i64::try_from(request.limit).unwrap_or(i64::MAX),
-                offset: 0,
-                visibility: Visibility::Active,
-            })
+            .list_with_tags(
+                ListFilter {
+                    project_id: request.project_id,
+                    memory_type: request.memory_type,
+                    limit: i64::try_from(request.limit).unwrap_or(i64::MAX),
+                    offset: 0,
+                    visibility: Visibility::Active,
+                },
+                request.tags_all,
+                request.tags_any,
+                request.tags_none,
+            )
             .await?;
         listed["memories"].as_array().cloned().unwrap_or_default()
     } else if let Some(vector) = settings.vector(store.pool()).await
@@ -106,7 +120,7 @@ pub(crate) async fn search(store: &MemoryStore, request: &Search<'_>) -> Result<
     {
         log::warn!("Memory surfaced statistics transaction failed");
     }
-    Ok(results::http_rows(rows))
+    Ok(rows)
 }
 
 async fn keyword_only(store: &MemoryStore, request: &Search<'_>) -> Result<Vec<Value>> {

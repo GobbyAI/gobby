@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use chrono::{DateTime, Duration, Utc};
 use gobby_core::{
     embedding_generation::EmbeddingGenerationError,
     family::FamilyContext,
@@ -179,6 +180,16 @@ impl MemoryStore {
     }
 
     pub(crate) async fn list(&self, filter: ListFilter<'_>) -> Result<Value> {
+        self.list_with_tags(filter, &[], &[], &[]).await
+    }
+
+    pub(crate) async fn list_with_tags(
+        &self,
+        filter: ListFilter<'_>,
+        tags_all: &[String],
+        tags_any: &[String],
+        tags_none: &[String],
+    ) -> Result<Value> {
         let connection = self.pool.get().await?;
         let visibility = filter.visibility.predicate();
         let memory_type = filter.memory_type.map(MemoryType::as_str);
@@ -190,6 +201,9 @@ impl MemoryStore {
                  SELECT m.* FROM memories AS m
                  WHERE {PROJECT_VISIBLE} AND {visibility}
                    AND ($2::text IS NULL OR m.memory_type = $2)
+                   AND COALESCE(m.tags, '[]'::jsonb) ?& $5::text[]
+                   AND (cardinality($6::text[]) = 0 OR COALESCE(m.tags, '[]'::jsonb) ?| $6)
+                   AND NOT (COALESCE(m.tags, '[]'::jsonb) ?| $7::text[])
              ), page AS (
                  SELECT {RECORD} AS record, m.is_global, m.updated_at
                  FROM filtered AS m ORDER BY m.is_global, m.updated_at DESC
@@ -202,7 +216,18 @@ impl MemoryStore {
                     (SELECT count(*) FROM filtered) AS total"
         );
         let row = connection
-            .query_one(&sql, &[&filter.project_id, &memory_type, &limit, &offset])
+            .query_one(
+                &sql,
+                &[
+                    &filter.project_id,
+                    &memory_type,
+                    &limit,
+                    &offset,
+                    &tags_all,
+                    &tags_any,
+                    &tags_none,
+                ],
+            )
             .await?;
         let mut records: Vec<Value> = serde_json::from_str(row.try_get("records")?)?;
         for record in &mut records {
@@ -240,8 +265,47 @@ impl MemoryStore {
             "project_id": project_id,
         });
         drop(connection);
+        self.add_vector_count(&mut result, total > 0).await;
+        Ok(result)
+    }
+
+    /// The MCP statistics contract materializes the same records as list before counting.
+    pub(crate) async fn stats_for_mcp(&self, project_id: &str) -> Result<Value> {
+        let mut listed = self
+            .list(ListFilter {
+                project_id: Some(project_id),
+                memory_type: None,
+                limit: 10000,
+                offset: 0,
+                visibility: Visibility::Active,
+            })
+            .await?;
+        let records: Vec<Value> = serde_json::from_value(listed["memories"].take())?;
+        let cutoff = Utc::now() - Duration::hours(24);
+        let mut by_type = serde_json::Map::new();
+        let mut recent = 0usize;
+        for row in &records {
+            let memory_type: String = serde_json::from_value(row["memory_type"].clone())?;
+            let count = by_type.entry(memory_type).or_insert(json!(0));
+            *count = json!(count.as_u64().unwrap_or_default() + 1);
+            let created_at =
+                DateTime::parse_from_rfc3339(row["created_at"].as_str().unwrap_or_default())?;
+            recent += usize::from(created_at > cutoff);
+        }
+        let mut result = json!({
+            "total_count": records.len(),
+            "by_type": by_type,
+            "recent_count": recent,
+            "project_id": project_id,
+        });
+        self.add_vector_count(&mut result, !records.is_empty())
+            .await;
+        Ok(result)
+    }
+
+    async fn add_vector_count(&self, result: &mut Value, nonempty: bool) {
         let mut settings = self.settings();
-        if total > 0 && settings.has_vector_store() {
+        if nonempty && settings.has_vector_store() {
             let mut vector_count = json!(-1);
             if let Some(vector) = settings.vector(self.pool()).await
                 && let Ok(Ok(count)) = tokio::task::spawn_blocking(move || {
@@ -253,7 +317,6 @@ impl MemoryStore {
             }
             result["vector_count"] = vector_count;
         }
-        Ok(result)
     }
 
     pub(crate) async fn keyword(
