@@ -6,7 +6,6 @@ use gobby_core::{
     domain_error::DomainError,
     postgres_pool::{Pool, RowError, TransactionError},
 };
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::write::policy::py_strip;
@@ -50,14 +49,18 @@ pub async fn summary_context(pool: &Pool, session_id: Uuid) -> String {
         } else {
             Cow::Borrowed(content)
         };
-        let mut tags = tags.unwrap_or_default();
-        if let Ok(Value::Array(values)) = serde_json::from_str::<Value>(&tags) {
-            let Some(strings) = values.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
-                log::debug!("Failed to format session memory tags");
-                return String::new();
-            };
-            tags = strings.join(", ");
-        }
+        // The schema admits only SQL NULL or a JSONB array. Python's join
+        // fails the whole summary when any element is not a string.
+        let tags = match tags {
+            None => String::new(),
+            Some(tags) => match serde_json::from_str::<Vec<String>>(&tags) {
+                Ok(strings) => strings.join(", "),
+                Err(_) => {
+                    log::debug!("Failed to format session memory tags");
+                    return String::new();
+                }
+            },
+        };
         let memory_type = memory_type
             .as_deref()
             .filter(|s| !s.is_empty())
