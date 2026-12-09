@@ -279,20 +279,34 @@ async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
     let fixture = Fixture::open().await?;
     let mut revisions = fixture.watch_revisions().await?;
     let before = stored(&fixture).await?;
+    let waivers: Value = serde_json::from_str(include_str!(
+        "../../../../tests/contracts/rule2/waivers_fixture.json"
+    ))?;
+    let waiver = &waivers["waivers"][0];
+    assert_eq!(waiver["id"], "rules.create.expression-parser-diagnostic");
+    assert_eq!(waiver["surface"], "HTTP POST /api/rules");
+    assert_eq!(
+        waiver["cases"],
+        json!(["expression syntax", "expression tokenization"])
+    );
+    let syntax = waiver["native_diagnostic"]
+        .as_str()
+        .context("native syntax diagnostic")?;
+    assert_eq!(syntax, "syntax");
     for (label, field, source, path, reason) in [
         (
             "expression syntax",
             "/when",
             "assistant_response_matches_any(, regex=True)",
             "when",
-            "syntax",
+            syntax,
         ),
         (
             "expression tokenization",
             "/when",
             "assistant_response_matches_any(",
             "when",
-            "token",
+            syntax,
         ),
         (
             "template syntax",
@@ -391,18 +405,52 @@ async fn regex_extraction_parser_failures_follow_field_use() -> Result<()> {
     assert!(revisions.through_fence().await?.is_empty());
     assert!(fixture.frames().is_empty());
 
-    let mut inert = definition("synthetic-group");
-    inert["description"] = json!("{{ 'x' | regex_search( }}");
+    // Python HTTP witness: test_python_rule_inert_metadata_shape in
+    // tests/servers/routes/test_rules_routes.py.
+    let description = "{{ 'x' | regex_search( }}";
+    let body = definition("synthetic-group");
+    let mut nested = body.clone();
+    nested["description"] = json!(description);
     let reply = fixture
         .send(
             Method::POST,
             RULES,
-            &json!({"name": PROBE, "definition": inert}),
+            &json!({"name": PROBE, "definition": nested}),
             None,
         )
         .await?;
-    status(&reply, 201, "inert metadata");
+    status(&reply, 400, "nested description is not rule body");
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(fixture.frames().is_empty());
+
+    let reply = fixture
+        .send(
+            Method::POST,
+            RULES,
+            &json!({"name": PROBE, "definition": body}),
+            None,
+        )
+        .await?;
+    status(&reply, 201, "valid create");
+    let created = stored(&fixture).await?;
+    let reply = fixture
+        .send(
+            Method::PUT,
+            DETAIL,
+            &json!({"description": description}),
+            None,
+        )
+        .await?;
+    status(&reply, 200, "inert update metadata");
+    assert_eq!(reply.body["rule"]["description"], description);
     assert_eq!(reply.body["rule"]["warnings"], json!([]));
+    let updated = stored(&fixture).await?;
+    assert_eq!(updated["rules"][0]["description"], description);
+    assert_eq!(
+        updated["rules"][0]["definition_json"],
+        created["rules"][0]["definition_json"]
+    );
     Ok(())
 }
 

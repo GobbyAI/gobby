@@ -1,0 +1,18 @@
+{
+  "about": "D48 test-local copy of the approved diagnostic-only waiver; activation owns the ledger entry and recorded citation.",
+  "waivers": [
+    {
+      "id": "rules.create.expression-parser-diagnostic",
+      "surface": "HTTP POST /api/rules",
+      "plan_entry": {
+        "leaf": "2.7",
+        "decision": "#26021 (coordinator ruling 4f2fd279)",
+        "text": "The lexical and syntax failure cases share the native typed Syntax class; only diagnostic wording may differ."
+      },
+      "python_answer": "Python skips SyntaxError and tokenize.TokenError in regex extraction and the dry run reports the exception text as an expression issue.",
+      "native_answer": "Both malformed expressions return 400 with an expression syntax issue at the same field; stored rows, revision and notifications remain unchanged.",
+      "cases": ["expression syntax", "expression tokenization"],
+      "native_diagnostic": "syntax"
+    }
+  ]
+}
