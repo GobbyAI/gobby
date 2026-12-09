@@ -210,9 +210,70 @@ impl Mailbox {
     /// Queue a recovery notice from daemon-held run facts. Returns whether inserted.
     pub async fn write_agent_recovery(
         &self,
-        _notice: AgentRecoveryNotice<'_>,
+        notice: AgentRecoveryNotice<'_>,
     ) -> Result<bool, DomainError> {
-        Ok(false)
+        let mut payload = format!("{{\"child_session_id\": \"{}\", ", notice.child_session_id);
+        if let Some(key) = notice.dedupe_key {
+            payload.push_str(&format!("\"dedupe_key\": {}, ", python_json_string(key)?));
+        }
+        payload.push_str(&format!(
+            "\"event\": {}, \"run_id\": \"{}\"}}",
+            python_json_string(notice.event)?,
+            notice.run_id
+        ));
+        let id = match notice.dedupe_key {
+            Some(_) => Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!(
+                    "gobby:agent-recovery:{}:{payload}",
+                    notice.parent_session_id
+                )
+                .as_bytes(),
+            ),
+            None => Uuid::new_v4(),
+        };
+        let metadata: Value = serde_json::from_str(&payload).map_err(DomainError::internal)?;
+        let row = Message {
+            id,
+            from_session: notice.child_session_id,
+            to_session: notice.parent_session_id,
+            content: notice.content.to_owned(),
+            priority: "normal".to_owned(),
+            sent_at: Utc::now(),
+            message_type: "agent_recovery".to_owned(),
+            metadata: Some(metadata),
+            delivered_at: None,
+        };
+        self.pool
+            .transaction(None, async |tx| {
+                if notice.dedupe_key.is_none() {
+                    insert_in(tx, &row).await?;
+                    return Ok(true);
+                }
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO inter_session_messages
+                        (id, from_session, to_session, content, priority, sent_at,
+                         message_type, metadata_json, delivered_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (id) DO NOTHING",
+                        &[
+                            &row.id,
+                            &row.from_session,
+                            &row.to_session,
+                            &row.content,
+                            &row.priority,
+                            &row.sent_at,
+                            &row.message_type,
+                            &row.metadata,
+                            &row.delivered_at,
+                        ],
+                    )
+                    .await?;
+                Ok::<_, TransactionError>(inserted == 1)
+            })
+            .await
+            .map_err(DomainError::internal)
     }
 
     /// Persist already-resolved rows atomically, then dispatch committed wakes.
@@ -271,6 +332,23 @@ impl Mailbox {
                 .collect()),
         }
     }
+}
+
+// Python json.dumps defaults to ensure_ascii=True; UUID5 hashes these exact bytes.
+fn python_json_string(value: &str) -> Result<String, DomainError> {
+    let encoded = serde_json::to_string(value).map_err(DomainError::internal)?;
+    let mut result = String::with_capacity(encoded.len());
+    for ch in encoded.chars() {
+        if ch.is_ascii() && ch != '\u{7f}' {
+            result.push(ch);
+        } else {
+            let mut units = [0; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                result.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    Ok(result)
 }
 
 impl FromRow for Message {
