@@ -5,17 +5,25 @@
 //! `workflows/task_claim_state.py::assert_task_edit_paths_available`) and the auto-link lanes
 //! of tasks-family Q13b. Python's auto-link tool checks no lane (D10); that defect is not
 //! ported: a task filter needs claim authority over the task, and a project-wide scan is
-//! the daemon's session-end lane only until a verified coordinator capability exists.
+//! the daemon's session-end lane or a verified Operator only, until a verified coordinator
+//! capability exists.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use gobby_core::mcp::ToolContext;
+use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
+use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::postgres_pool::Transaction;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 
 use super::{AutoLinkRequest, CommitError};
+use crate::detail::resolve_mcp_task_reference;
+use crate::git::{
+    CheckoutScope, ProjectCheckoutScope, RepoPathRefusal, lexical_normal,
+    resolve_project_repo_path, resolve_task_repo_path,
+};
 
 /// `TaskToolErrorCode.SESSION_REQUIRED`.
 pub(crate) const SESSION_REQUIRED: &str = "SESSION_REQUIRED";
@@ -39,6 +47,12 @@ pub(crate) const COMMIT_PATHS: &str = "COMMIT_PATHS";
 /// `SANCTIONED_PATH` (`mcp_proxy/tools/tasks/_authorization.py:25-27`).
 pub(crate) const SANCTIONED_PATH: &str =
     "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.";
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const CALLER_MISSING: &str = "auto_link_commits needs a verified caller.";
+const COORDINATOR_ONLY: &str = "Cannot auto_link_commits: a project-wide scan is coordinator-lane \
+                                only, and no verified coordinator capability is available.";
+const UNPROVEN_DISCOVERY: &str = "Cannot prove automatically discovered commit path ownership.";
 
 /// Who asks for an auto-link.
 #[derive(Debug, Clone, Copy)]
@@ -83,53 +97,629 @@ pub(crate) struct AuthorizedAutoLink {
     pub(crate) claim_actor: ClaimActor,
 }
 
-fn pending() -> CommitError {
+fn refused(code: &'static str, message: impl Into<String>) -> CommitError {
     CommitError::Refused {
-        code: "PENDING",
-        message: "commit authority is not implemented".to_owned(),
+        code,
+        message: message.into(),
         details: None,
     }
 }
 
+fn path_refusal(refusal: RepoPathRefusal) -> CommitError {
+    match refusal {
+        RepoPathRefusal::MachineMismatch(message) => refused(MACHINE_MISMATCH, message),
+        RepoPathRefusal::Path(message) => refused(REPO_PATH, message),
+    }
+}
+
+/// A session's project and machine, `None` when no such session exists.
+async fn session_scope(
+    client: &Client,
+    session: &str,
+) -> Result<Option<(Option<String>, Option<String>)>, CommitError> {
+    let row = client
+        .query_opt(
+            "SELECT project_id::text, machine_id::text FROM sessions WHERE id::text = $1",
+            &[&session],
+        )
+        .await?;
+    Ok(match row {
+        Some(row) => Some((row.try_get(0)?, row.try_get(1)?)),
+        None => None,
+    })
+}
+
+/// Python's `session_machine_id` refusal.
+fn missing_machine(session: &str) -> CommitError {
+    refused(
+        REPO_PATH,
+        format!("session {session} has no machine_id for project checkout"),
+    )
+}
+
+async fn project_name(client: &Client, project: &str) -> Result<String, CommitError> {
+    let row = client
+        .query_opt("SELECT name FROM projects WHERE id::text = $1", &[&project])
+        .await?;
+    match row {
+        Some(row) => Ok(row.try_get(0)?),
+        None => Err(refused(
+            SCOPE_MISMATCH,
+            format!("Project {project} not found."),
+        )),
+    }
+}
+
+/// The claim decision of `require_claim_authority`, once owner and delegation are known.
+fn claim_decision(
+    action: &str,
+    task_ref: &str,
+    owner: Option<&str>,
+    caller: Option<&str>,
+    delegated: bool,
+) -> Result<(), CommitError> {
+    let Some(owner) = owner.filter(|owner| !owner.is_empty()) else {
+        return Ok(());
+    };
+    let Some(caller) = caller else {
+        return Err(CommitError::Refused {
+            code: SESSION_REQUIRED,
+            message: format!(
+                "Cannot {action}: task {task_ref} is claimed by session '{owner}' and no \
+                 session context is available."
+            ),
+            details: Some(json!({"claimed_by": owner})),
+        });
+    };
+    if caller == owner || delegated {
+        return Ok(());
+    }
+    // `can_manage_task_claims` has no native resolver: the bypass fails closed.
+    Err(CommitError::Refused {
+        code: TASK_CLAIM_CONFLICT,
+        message: format!("Cannot {action}: task {task_ref} is claimed by session '{owner}'."),
+        details: Some(json!({"claimed_by": owner, "message": SANCTIONED_PATH})),
+    })
+}
+
+/// `has_delegated_agent_run`: an active run for the task links caller and owner.
+const DELEGATED: &str = "SELECT 1 FROM agent_runs WHERE task_id::text = $1
+     AND status IN ('pending', 'running')
+     AND ((child_session_id::text = $2 AND parent_session_id::text = $3)
+       OR (child_session_id::text = $3 AND parent_session_id::text = $2))
+     LIMIT 1";
+
+fn display_ref(id: &str, seq: Option<i32>) -> String {
+    seq.map_or_else(|| id.to_owned(), |seq| format!("#{seq}"))
+}
+
+/// The verified identity an external call acts with.
+enum Verified<'a> {
+    /// A session principal: the gateway-verified session and its project.
+    Session { session: &'a str, project: &'a str },
+    /// A sessionless operator key or browser cookie, scoped by its dispatcher.
+    Operator { project: &'a str, machine: &'a str },
+    /// A verified caller with neither a verified session nor Operator standing.
+    Unscoped,
+}
+
+fn verified(ctx: &ToolContext) -> Result<Verified<'_>, CommitError> {
+    let Some(caller) = &ctx.caller else {
+        return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
+    };
+    Ok(match caller {
+        ToolCaller::Session {
+            session_id,
+            project_id,
+            ..
+        }
+        | ToolCaller::Agent {
+            session_id,
+            project_id,
+            ..
+        } => Verified::Session {
+            session: session_id.as_str(),
+            project: project_id.as_str(),
+        },
+        // A call carrying a session is a Session principal, never Operator (tasks-family
+        // "Principals"); a key or cookie call's session is unverified, so it stays Unscoped.
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } if ctx.session_id.is_none() => {
+            // The dispatcher's project and machine are the Operator's scope; without them
+            // the call has no proven scope.
+            let (Some(project), Some(machine)) = (&ctx.project_id, &ctx.machine_id) else {
+                return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
+            };
+            Verified::Operator {
+                project: project.as_str(),
+                machine: machine.as_str(),
+            }
+        }
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } | ToolCaller::DaemonOwned { .. } => {
+            Verified::Unscoped
+        }
+    })
+}
+
 /// Admit an auto-link before any scan: the actor's lane, the scope and the checkout.
 pub(crate) async fn authorize_auto_link(
-    _client: &Client,
-    _actor: Actor<'_>,
-    _request: &AutoLinkRequest<'_>,
+    client: &Client,
+    actor: Actor<'_>,
+    request: &AutoLinkRequest<'_>,
 ) -> Result<AuthorizedAutoLink, CommitError> {
-    Err(pending())
+    let project = request.project_id;
+    let current = request.machine_id;
+    let cwd = request.cwd.and_then(Path::to_str);
+    if request.cwd.is_some() && cwd.is_none() {
+        return Err(refused(REPO_PATH, "project_path is not valid UTF-8"));
+    }
+    let ctx = match actor {
+        Actor::HookSessionEnd => {
+            let session = request.session_id;
+            if request.task_id.is_some() {
+                return Err(refused(
+                    SCOPE_MISMATCH,
+                    "The session-end auto-link takes no task filter.",
+                ));
+            }
+            let Some((session_project, session_machine)) = session_scope(client, session).await?
+            else {
+                return Err(refused(
+                    SCOPE_MISMATCH,
+                    format!("Session {session} not found."),
+                ));
+            };
+            if session_project.as_deref() != Some(project) {
+                return Err(refused(
+                    SCOPE_MISMATCH,
+                    format!("Session {session} does not belong to project {project}."),
+                ));
+            }
+            let Some(machine) = session_machine else {
+                return Err(missing_machine(session));
+            };
+            return project_scan(
+                client,
+                project,
+                current,
+                &machine,
+                cwd,
+                ClaimActor::DaemonLane,
+            )
+            .await;
+        }
+        Actor::External(ctx) => ctx,
+    };
+    let (session, verified_project, operator_machine) = match verified(ctx)? {
+        Verified::Session { session, project } => (Some(session), Some(project), None),
+        Verified::Operator { project, machine } => (None, Some(project), Some(machine)),
+        Verified::Unscoped => (None, None, None),
+    };
+    if let Some(session) = session
+        && session != request.session_id
+    {
+        return Err(refused(
+            SCOPE_MISMATCH,
+            format!(
+                "Verified session {session} cannot act for session {}.",
+                request.session_id
+            ),
+        ));
+    }
+    if let Some(verified) = verified_project
+        && verified != project
+    {
+        return Err(refused(
+            SCOPE_MISMATCH,
+            format!("Verified project {verified} cannot act in project {project}."),
+        ));
+    }
+    let Some(reference) = request.task_id else {
+        let Some(machine) = operator_machine else {
+            return Err(refused(COORDINATOR_LANE, COORDINATOR_ONLY));
+        };
+        return project_scan(client, project, current, machine, cwd, ClaimActor::Operator).await;
+    };
+    let id = match resolve_mcp_task_reference(client, reference, Some(project)).await? {
+        Ok(id) => id,
+        Err(message) => {
+            return Err(refused(INVALID_TASK, format!("Invalid task_id: {message}")));
+        }
+    };
+    let Some(row) = client
+        .query_opt(
+            "SELECT project_id::text, seq_num, claimed_by_session_id::text
+             FROM tasks WHERE id::text = $1",
+            &[&id],
+        )
+        .await?
+    else {
+        return Err(refused(
+            INVALID_TASK,
+            format!("Invalid task_id: Task {reference} not found"),
+        ));
+    };
+    let task_project: String = row.try_get(0)?;
+    if task_project != project {
+        return Err(refused(
+            SCOPE_MISMATCH,
+            format!("Task {reference} belongs to another project."),
+        ));
+    }
+    let seq: Option<i32> = row.try_get(1)?;
+    let owner: Option<String> = row.try_get(2)?;
+    let machine = match session {
+        Some(session) => match session_scope(client, session).await? {
+            Some((_, Some(machine))) => Some(machine),
+            _ => return Err(missing_machine(session)),
+        },
+        None => operator_machine.map(str::to_owned),
+    };
+    let scope = CheckoutScope {
+        task_id: &id,
+        project_id: project,
+        current_machine: current,
+        caller_machine: machine.as_deref(),
+        project_path: cwd,
+    };
+    let checkout = resolve_task_repo_path(client, &scope)
+        .await?
+        .map_err(path_refusal)?;
+    let task_ref = display_ref(&id, seq);
+    let claim_actor = if operator_machine.is_some() {
+        ClaimActor::Operator
+    } else {
+        let delegated = match (owner.as_deref(), session) {
+            (Some(owner), Some(caller)) if owner != caller => client
+                .query_opt(DELEGATED, &[&id, &caller, &owner])
+                .await?
+                .is_some(),
+            _ => false,
+        };
+        claim_decision(
+            "auto_link_commits",
+            &task_ref,
+            owner.as_deref(),
+            session,
+            delegated,
+        )?;
+        ClaimActor::Caller(session.map(str::to_owned))
+    };
+    let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), id.clone()].into();
+    if let Some(seq) = seq {
+        accepted_refs.insert(format!("#{seq}"));
+        accepted_refs.insert(seq.to_string());
+    }
+    Ok(AuthorizedAutoLink {
+        project_id: project.to_owned(),
+        project_name: project_name(client, project).await?,
+        task: Some(AuthorizedTask {
+            id,
+            display_ref: task_ref,
+            accepted_refs,
+        }),
+        cwd: checkout,
+        claim_actor,
+    })
+}
+
+/// Admit a project-wide scan in the project's validated checkout.
+async fn project_scan(
+    client: &Client,
+    project: &str,
+    current: &str,
+    caller_machine: &str,
+    cwd: Option<&str>,
+    claim_actor: ClaimActor,
+) -> Result<AuthorizedAutoLink, CommitError> {
+    let name = project_name(client, project).await?;
+    let scope = ProjectCheckoutScope {
+        project_id: project,
+        current_machine: current,
+        caller_machine: Some(caller_machine),
+        project_path: cwd,
+    };
+    let checkout = resolve_project_repo_path(client, &scope)
+        .await?
+        .map_err(path_refusal)?;
+    Ok(AuthorizedAutoLink {
+        project_id: project.to_owned(),
+        project_name: name,
+        task: None,
+        cwd: checkout,
+        claim_actor,
+    })
 }
 
 /// Refuse a mutation of a task claimed by another session, inside the writer's transaction.
 pub(crate) async fn require_claim_authority(
-    _tx: &Transaction<'_>,
-    _task_id: &str,
-    _actor: &ClaimActor,
-    _action: &str,
+    tx: &Transaction<'_>,
+    task_id: &str,
+    actor: &ClaimActor,
+    action: &str,
 ) -> Result<(), CommitError> {
-    Err(pending())
+    // FOR SHARE holds the claim still until the writer's link commits.
+    let Some(row) = tx
+        .query_opt(
+            "SELECT seq_num, claimed_by_session_id::text FROM tasks WHERE id::text = $1
+             FOR SHARE",
+            &[&task_id],
+        )
+        .await?
+    else {
+        return Err(refused(
+            INVALID_TASK,
+            format!("Invalid task_id: Task {task_id} not found"),
+        ));
+    };
+    let caller = match actor {
+        ClaimActor::DaemonLane | ClaimActor::Operator => return Ok(()),
+        ClaimActor::Caller(caller) => caller.as_deref(),
+    };
+    let seq: Option<i32> = row.try_get(0)?;
+    let owner: Option<String> = row.try_get(1)?;
+    let delegated = match (owner.as_deref(), caller) {
+        (Some(owner), Some(caller)) if owner != caller => tx
+            .query_opt(DELEGATED, &[&task_id, &caller, &owner])
+            .await?
+            .is_some(),
+        _ => false,
+    };
+    claim_decision(
+        action,
+        &display_ref(task_id, seq),
+        owner.as_deref(),
+        caller,
+        delegated,
+    )
+}
+
+/// `normalize_task_checkout_root`: absolute, `~` expanded, resolved without requiring the
+/// path to exist (`Path.resolve(strict=False)`).
+fn normalize_checkout_root(value: &str) -> Option<String> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    let expanded = match (value.strip_prefix('~'), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            PathBuf::from(home).join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(value),
+    };
+    if !expanded.is_absolute() {
+        return None;
+    }
+    let normal = lexical_normal(&expanded);
+    let mut existing = normal.as_path();
+    let mut rest = Vec::new();
+    let resolved = loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            break rest
+                .iter()
+                .rev()
+                .fold(canonical, |path: PathBuf, part| path.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => break normal.clone(),
+        }
+    };
+    resolved.to_str().map(str::to_owned)
+}
+
+/// `task_edit_path_covers`.
+fn covers(parent: &str, child: &str) -> bool {
+    parent == "."
+        || parent == child
+        || child.starts_with(&format!("{}/", parent.trim_end_matches('/')))
+}
+
+fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    value.and_then(Value::as_object)
 }
 
 /// `assert_task_edit_paths_available` over the claim owner's session variables: refuse
 /// paths live-attributed to another task the owner holds.
 pub(crate) fn commit_paths_available(
-    _owner_variables: &Map<String, Value>,
-    _task_id: &str,
-    _paths: &BTreeSet<String>,
-    _checkout_root: Option<&str>,
-    _commit_path_times: Option<&BTreeMap<String, f64>>,
+    owner_variables: &Map<String, Value>,
+    task_id: &str,
+    paths: &BTreeSet<String>,
+    checkout_root: Option<&str>,
+    commit_path_times: Option<&BTreeMap<String, f64>>,
 ) -> Result<(), CommitError> {
-    Err(pending())
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let root = checkout_root
+        .and_then(normalize_checkout_root)
+        .unwrap_or_default();
+    let Some(claimed) = object(owner_variables.get("claimed_tasks")) else {
+        return Ok(());
+    };
+    let live = object(owner_variables.get("task_live_edit_starts"));
+    for (other, reference) in claimed {
+        if other == task_id {
+            continue;
+        }
+        let by_checkout = object(live.and_then(|live| live.get(other)));
+        let starts = object(by_checkout.and_then(|checkouts| checkouts.get(&root)));
+        let owned: BTreeSet<&str> = match checkout_root {
+            Some(_) => starts
+                .into_iter()
+                .flat_map(Map::keys)
+                .map(String::as_str)
+                .collect(),
+            None => by_checkout
+                .into_iter()
+                .flat_map(Map::values)
+                .filter_map(Value::as_object)
+                .flat_map(Map::keys)
+                .map(String::as_str)
+                .collect(),
+        };
+        let overlap: Vec<&str> = owned
+            .into_iter()
+            .filter(|path| {
+                paths
+                    .iter()
+                    .any(|other| covers(path, other) || covers(other, path))
+            })
+            .filter(|path| {
+                let Some(times) = commit_path_times else {
+                    return true;
+                };
+                let start = starts
+                    .and_then(|starts| starts.get(*path))
+                    .and_then(Value::as_f64);
+                // Git timestamps cover a whole second; same-second order is unproven.
+                !matches!(
+                    (start, times.get(*path)),
+                    (Some(start), Some(commit)) if start >= commit + 1.0
+                )
+            })
+            .collect();
+        if !overlap.is_empty() {
+            let reference = match reference {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            return Err(refused(
+                COMMIT_PATHS,
+                format!(
+                    "Cannot link or close this commit; split changes by task. Paths {} are \
+                     live-attributed to {reference}; select {reference} with claim_task or \
+                     finish that task before editing them.",
+                    overlap.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn git_show(checkout: &Path, args: &[&str]) -> Option<String> {
+    match DaemonGit::new()
+        .run(GitRequest::new(checkout, args.iter().copied(), GIT_TIMEOUT))
+        .await
+    {
+        GitOutcome::Exited {
+            code: 0, stdout, ..
+        } => String::from_utf8(stdout).ok(),
+        _ => None,
+    }
 }
 
 /// `assert_auto_link_commit_available`: check one discovered commit before it is linked.
 pub(crate) async fn auto_link_commit_available(
-    _tx: &Transaction<'_>,
-    _task_id: &str,
-    _commit_sha: &str,
-    _checkout: &Path,
+    tx: &Transaction<'_>,
+    task_id: &str,
+    commit_sha: &str,
+    checkout: &Path,
 ) -> Result<(), CommitError> {
-    Err(pending())
+    let Some(row) = tx
+        .query_opt(
+            "SELECT claimed_by_session_id::text FROM tasks WHERE id::text = $1 FOR SHARE",
+            &[&task_id],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let Some(owner) = row.try_get::<_, Option<String>>(0)? else {
+        return Ok(());
+    };
+    // A Git argument, never an option: only a hex object name is proof material.
+    if !(4..=64).contains(&commit_sha.len()) || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(refused(COMMIT_PATHS, UNPROVEN_DISCOVERY));
+    }
+    let root = std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_owned());
+    let Some(listed) = git_show(
+        &root,
+        &[
+            "show",
+            "--first-parent",
+            "--format=",
+            "--name-only",
+            "-z",
+            commit_sha,
+        ],
+    )
+    .await
+    else {
+        return Err(refused(COMMIT_PATHS, UNPROVEN_DISCOVERY));
+    };
+    let paths: BTreeSet<String> = listed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let variables = owner_variables(tx, &owner).await?;
+    let root_text = root.to_string_lossy();
+    let Err(conflict) = commit_paths_available(&variables, task_id, &paths, Some(&root_text), None)
+    else {
+        return Ok(());
+    };
+    // `assert_task_commit_paths_available_async`: an edit begun after the commit is free.
+    let unproven = || {
+        refused(
+            COMMIT_PATHS,
+            format!("{conflict} Cannot prove overlapping paths' commit chronology."),
+        )
+    };
+    let Some(dated) = git_show(
+        &root,
+        &[
+            "show",
+            "--first-parent",
+            "--no-renames",
+            "--format=%ct",
+            "--name-only",
+            "-z",
+            commit_sha,
+        ],
+    )
+    .await
+    else {
+        return Err(unproven());
+    };
+    let mut fields = dated.split('\0');
+    let Some(stamp) = fields
+        .next()
+        .and_then(|field| field.trim().parse::<f64>().ok())
+    else {
+        return Err(unproven());
+    };
+    let mut times = BTreeMap::new();
+    for field in fields {
+        let path = field.strip_prefix('\n').unwrap_or(field);
+        if paths.contains(path) {
+            let entry = times.entry(path.to_owned()).or_insert(stamp);
+            *entry = entry.max(stamp);
+        }
+    }
+    commit_paths_available(&variables, task_id, &paths, Some(&root_text), Some(&times))
+}
+
+/// The claim owner's stored session variables.
+async fn owner_variables(
+    tx: &Transaction<'_>,
+    owner: &str,
+) -> Result<Map<String, Value>, CommitError> {
+    let row = tx
+        .query_opt(
+            "SELECT variables FROM session_variables WHERE session_id::text = $1",
+            &[&owner],
+        )
+        .await?;
+    Ok(match row {
+        Some(row) => match row.try_get::<_, Option<Value>>(0)? {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        },
+        None => Map::new(),
+    })
 }
 
 #[cfg(test)]

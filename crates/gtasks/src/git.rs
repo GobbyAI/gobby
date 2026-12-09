@@ -19,6 +19,7 @@ pub(crate) const CHECKOUT_FREE_PROJECT_IDS: [&str; 4] = [
 
 const OUTSIDE_MESSAGE: &str = "project_path is outside the task project repo and registered \
                                task/ancestor worktree or clone paths";
+const PROJECT_OUTSIDE_MESSAGE: &str = "project_path is not a registered project repository";
 
 /// The caller-independent inputs that select a task's Git working directory.
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +73,45 @@ pub async fn resolve_task_repo_path(
         ))));
     };
     let project: String = row.try_get(0)?;
+    let project_scope = ProjectCheckoutScope {
+        project_id: &project,
+        current_machine: scope.current_machine,
+        caller_machine: scope.caller_machine,
+        project_path: scope.project_path,
+    };
+    resolve_checkout(client, Some(scope.task_id), &project_scope).await
+}
+
+/// The inputs that select a project's Git working directory for a project-scoped
+/// operation (`resolve_project_repo_path`).
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectCheckoutScope<'a> {
+    pub project_id: &'a str,
+    /// This daemon's machine.
+    pub current_machine: &'a str,
+    /// The machine the caller's session runs on, when known.
+    pub caller_machine: Option<&'a str>,
+    /// An explicit `project_path` argument.
+    pub project_path: Option<&'a str>,
+}
+
+/// Return the validated, symlink-free working directory of `scope`'s project: its checkout
+/// root on this machine, or an explicit path under that root or a registered overlay of it.
+/// Python also admits any other project's root on the machine; a project-scoped scan never
+/// reads another project's repository here.
+pub async fn resolve_project_repo_path(
+    client: &Client,
+    scope: &ProjectCheckoutScope<'_>,
+) -> Refusable<PathBuf> {
+    resolve_checkout(client, None, scope).await
+}
+
+async fn resolve_checkout(
+    client: &Client,
+    task_id: Option<&str>,
+    scope: &ProjectCheckoutScope<'_>,
+) -> Refusable<PathBuf> {
+    let project = scope.project_id;
     // `require_local_machine_id`: an explicit foreign caller machine is refused.
     if let Some(caller) = scope.caller_machine
         && caller != scope.current_machine
@@ -83,23 +123,23 @@ pub async fn resolve_task_repo_path(
     }
     let machine = scope.current_machine;
     let Some(project_path) = scope.project_path.filter(|path| !path.is_empty()) else {
-        let root = match require_root(client, &project, machine).await? {
+        let root = match require_root(client, project, machine).await? {
             Ok(root) => root,
             Err(error) => {
-                return Ok(Err(RepoPathRefusal::Path(error.message(&project, machine))));
+                return Ok(Err(RepoPathRefusal::Path(error.message(project, machine))));
             }
         };
         return Ok(
             resolve_existing_dir(&root, "project checkout root").map_err(RepoPathRefusal::Path)
         );
     };
-    validated_explicit_path(client, scope.task_id, &project, machine, project_path).await
+    validated_explicit_path(client, task_id, project, machine, project_path).await
 }
 
 /// `_validated_explicit_path`.
 async fn validated_explicit_path(
     client: &Client,
-    task_id: &str,
+    task_id: Option<&str>,
     project: &str,
     machine: &str,
     project_path: &str,
@@ -121,6 +161,11 @@ async fn validated_explicit_path(
     if let Some(registered) = registered_overlay(client, machine, project, project_path).await? {
         return Ok(Ok(PathBuf::from(registered)));
     }
+    let Some(task_id) = task_id else {
+        return Ok(Err(RepoPathRefusal::Path(
+            PROJECT_OUTSIDE_MESSAGE.to_owned(),
+        )));
+    };
     let mut roots: Vec<String> = primary.into_iter().collect();
     roots.extend(task_allowed_roots(client, task_id, machine).await?);
     Ok(if is_under_any_root(&candidate, &roots) {
@@ -261,7 +306,7 @@ async fn task_allowed_roots(
 }
 
 /// `os.path.normpath`: drop `.` and fold `..` lexically.
-fn lexical_normal(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normal(path: &Path) -> PathBuf {
     let mut parts: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {
