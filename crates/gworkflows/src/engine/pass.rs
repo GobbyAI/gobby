@@ -12,6 +12,8 @@ use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperFuture, Scope};
 use crate::definitions::{EffectType, RuleTriggerEvent};
 use crate::event::{ContextPart, HookDecision, HookResponse};
+use crate::normalize::normalize_tool_fields;
+use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::{RenderError, TemplateMode};
 
 use super::PassError;
@@ -43,6 +45,8 @@ pub struct PassInput<'a> {
     pub is_spawned_agent: bool,
     pub tool_classes: &'a ToolClassPolicy,
     pub host: &'a dyn HelperHost,
+    /// Whether the provider runs a rewritten input, as normalization needs to know.
+    pub can_rewrite_input: bool,
 }
 
 /// How the pass ended, by precedence: Block, then Mutating, then MatchedAllow.
@@ -84,11 +88,22 @@ impl PassDriver {
         self.rules.load(source, event, project_id).await
     }
 
-    pub async fn evaluate<S: CompiledRuleSource>(
+    /// Run the pass. The event data is first normalized with the caller's checkout reads, so
+    /// provider field names (`function_name`, `toolArgs`, ...) reach rules as their canonical
+    /// fields; a normalization failure fails the pass closed.
+    pub async fn evaluate<S: CompiledRuleSource, B: NodeCheckoutBackend>(
         &self,
         source: &S,
         input: &PassInput<'_>,
+        reads: &mut CheckoutReads<'_, B>,
     ) -> Result<PassOutcome, PassError> {
+        let mut data = input.data.clone();
+        normalize_tool_fields(reads, &mut data, input.can_rewrite_input)
+            .map_err(|_| PassError::InputUnavailable)?;
+        let input = &PassInput {
+            data: &data,
+            ..*input
+        };
         let load = self.load(source, input.event, input.project_id).await?;
         let mut run = Run {
             rules: &self.rules,

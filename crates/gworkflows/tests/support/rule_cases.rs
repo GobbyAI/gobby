@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use gobby_core::hook_ledger::EpochScope;
 use gobby_workflows::condition::value::Value as ConditionValue;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::definitions::{
@@ -17,6 +18,8 @@ use gobby_workflows::engine::pass::{
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::HookResponse;
+use gobby_workflows::seams::memory::ScriptedCheckout;
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use gobby_workflows::templates::Templates;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -240,6 +243,7 @@ fn pass_error(error: EnginePassError) -> PassError {
     match error {
         EnginePassError::DefinitionsUnavailable => PassError::DefinitionsUnavailable,
         EnginePassError::DeadlineExceeded => PassError::DeadlineExceeded,
+        EnginePassError::InputUnavailable => panic!("fixture tool input failed normalization"),
     }
 }
 
@@ -281,6 +285,10 @@ impl RulePass for EngineRulePass {
         let source = RepositorySource(Mutex::new(repo));
         let tool_classes = ToolClassPolicy::new(input.tool_classes.iter().map(String::as_str));
         let host = FixtureHost(input.helper_error);
+        // A hub-local delivery: normalization reads the local checkout, never a node.
+        let local = LocalCheckout::default();
+        let mut node = ScriptedCheckout::new(std::iter::empty());
+        let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
         let pass_input = EnginePassInput {
             event: input.event,
             project_id: project_id(input),
@@ -290,10 +298,11 @@ impl RulePass for EngineRulePass {
             is_spawned_agent: input.is_spawned_agent,
             tool_classes: &tool_classes,
             host: &host,
+            can_rewrite_input: false,
         };
         let result = self
             .driver
-            .evaluate(&source, &pass_input)
+            .evaluate(&source, &pass_input, &mut reads)
             .await
             .map_err(pass_error)?;
         Ok(PassResult {

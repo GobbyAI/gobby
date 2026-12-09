@@ -19,6 +19,8 @@ pub enum PassError {
     DefinitionsUnavailable,
     /// A condition, helper or template hit its deadline or was cancelled.
     DeadlineExceeded,
+    /// The event's tool input could not be normalized, so no rule can read it.
+    InputUnavailable,
 }
 
 impl fmt::Display for PassError {
@@ -26,6 +28,7 @@ impl fmt::Display for PassError {
         formatter.write_str(match self {
             Self::DefinitionsUnavailable => "rule definitions are unavailable",
             Self::DeadlineExceeded => "rule pass deadline exceeded",
+            Self::InputUnavailable => "rule pass tool input could not be normalized",
         })
     }
 }
