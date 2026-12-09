@@ -700,6 +700,17 @@ mod engine {
         invalid(error.to_string())
     }
 
+    #[test]
+    fn capture_runtime_error_retains_typed_source() {
+        let failure = patterns::PatternRuntimeError::Other;
+        let error = runtime(failure);
+        assert_eq!(
+            std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<patterns::PatternRuntimeError>()),
+            Some(&failure),
+        );
+    }
+
     pub(super) fn first(
         pattern: &patterns::CompiledPattern,
         subject: &str,
