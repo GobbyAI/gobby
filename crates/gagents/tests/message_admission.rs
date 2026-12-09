@@ -943,3 +943,41 @@ async fn durable_seats_admit_by_row_for_both_caller_variants() -> Result<()> {
     );
     Ok(())
 }
+
+/// A session caller sends only as the session its own bearer names; naming another sender
+/// is refused before anything is written. Python admits the claim
+/// (`mcp_proxy/tools/agent_messaging.py:321-335`); native refuses it (decision #26208, D84).
+#[tokio::test]
+async fn session_caller_sends_as_itself_only() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-capable-sender"));
+    let other = seat(Some("synthetic-capable-sender"));
+    let recipient = seat(Some("synthetic-open-recipient"));
+    let (me, them, to) = (sender.session_id, other.session_id, recipient.session_id);
+    let seats = vec![sender, other, recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, direct(to), machine);
+    let result = service
+        .send(request(
+            session_caller(me),
+            them,
+            Target::Session(to.to_string()),
+        ))
+        .await?;
+    assert_eq!(result.error_code, Some(SENDER_MISMATCH));
+    assert_eq!(
+        result.error.as_deref(),
+        Some("Sessions can send messages only as their own session.")
+    );
+    assert!(rows(&fixture.client).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    let own = service
+        .send(request(
+            session_caller(me),
+            me,
+            Target::Session(to.to_string()),
+        ))
+        .await?;
+    assert_eq!(own.error_code, None, "{:?}", own.error);
+    Ok(())
+}
