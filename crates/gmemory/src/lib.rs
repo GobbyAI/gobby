@@ -1,5 +1,6 @@
 //! Native memory route family.
 
+mod backup;
 mod config;
 pub mod graph;
 mod http;
@@ -76,20 +77,34 @@ impl MemoryFamily {
     #[doc(hidden)]
     pub async fn backup_file_fixture(
         &self,
-        _path: &std::path::Path,
-        _project: Option<&str>,
-        _after_first_page: impl std::future::Future<Output = ()> + Send,
+        path: &std::path::Path,
+        project: Option<&str>,
+        after_first_page: impl std::future::Future<Output = ()> + Send,
     ) -> Result<usize, BackupFixtureError> {
-        Err(BackupFixtureError::Unavailable)
+        let store = self
+            .state()
+            .get()
+            .filter(|_| self.records_bound)
+            .ok_or(BackupFixtureError::Unavailable)?;
+        backup::export(store, path, project, after_first_page)
+            .await
+            .map_err(|_| BackupFixtureError::Failed)
     }
 
     /// Restore a private test file through the isolated fixture.
     #[doc(hidden)]
     pub async fn restore_file_fixture(
         &self,
-        _path: &std::path::Path,
+        path: &std::path::Path,
     ) -> Result<usize, BackupFixtureError> {
-        Err(BackupFixtureError::Unavailable)
+        let store = self
+            .state()
+            .get()
+            .filter(|_| self.records_bound)
+            .ok_or(BackupFixtureError::Unavailable)?;
+        backup::restore(store, path)
+            .await
+            .map_err(|_| BackupFixtureError::Failed)
     }
 
     /// Invoke the shared restore transaction using validated backup records.
