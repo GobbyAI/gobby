@@ -1,0 +1,2203 @@
+{
+  "expiry.empty_expiry_failure": {
+    "effects": [
+      {
+        "failed": false,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": false,
+        "step": "expire-orphaned-handoffs"
+      },
+      {
+        "failed": false,
+        "step": "compact-workflow-prune"
+      },
+      {
+        "failed": false,
+        "step": "expired-session-state"
+      },
+      {
+        "failed": false,
+        "step": "expire-stale-sessions"
+      },
+      {
+        "failed": false,
+        "step": "retire-hook-effects"
+      },
+      {
+        "failed": false,
+        "step": "prune-startup-marks"
+      },
+      {
+        "failed": false,
+        "step": "prune-thread-hosts"
+      },
+      {
+        "failed": true,
+        "step": "expire-empty-sessions"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": "expire-empty-sessions",
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 13,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.empty_expiry_threshold_equality": {
+    "effects": [
+      {
+        "state": {
+          "sessions": {
+            "synthetic-empty-old-+0": "active",
+            "synthetic-empty-old-+1": "expired",
+            "synthetic-empty-old--1": "active"
+          }
+        },
+        "transitions": [
+          [
+            "synthetic-empty-old-+1",
+            "expired"
+          ]
+        ]
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "arguments": {
+        "timeout_hours": 2
+      },
+      "id": "expiry_empty_sessions",
+      "kind": "expiry",
+      "operation": "empty_expire",
+      "sessions": [
+        {
+          "last_activity_minutes_ago": 119,
+          "message_count": 0,
+          "name": "synthetic-empty-old--1",
+          "status": "active"
+        },
+        {
+          "last_activity_minutes_ago": 120,
+          "message_count": 0,
+          "name": "synthetic-empty-old-+0",
+          "status": "active"
+        },
+        {
+          "last_activity_minutes_ago": 121,
+          "message_count": 0,
+          "name": "synthetic-empty-old-+1",
+          "status": "active"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": 1,
+        "state": {
+          "sessions": {
+            "synthetic-empty-old-+0": "active",
+            "synthetic-empty-old-+1": "expired",
+            "synthetic-empty-old--1": "active"
+          }
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.empty_prune_failure": {
+    "effects": [
+      {
+        "failed": false,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": false,
+        "step": "expire-orphaned-handoffs"
+      },
+      {
+        "failed": false,
+        "step": "compact-workflow-prune"
+      },
+      {
+        "failed": false,
+        "step": "expired-session-state"
+      },
+      {
+        "failed": false,
+        "step": "expire-stale-sessions"
+      },
+      {
+        "failed": false,
+        "step": "retire-hook-effects"
+      },
+      {
+        "failed": false,
+        "step": "prune-startup-marks"
+      },
+      {
+        "failed": false,
+        "step": "prune-thread-hosts"
+      },
+      {
+        "failed": false,
+        "step": "expire-empty-sessions"
+      },
+      {
+        "failed": true,
+        "step": "prune-empty-sessions"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": "prune-empty-sessions",
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 14,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.empty_prune_threshold_equality": {
+    "effects": [
+      {
+        "state": {
+          "sessions": {
+            "synthetic-ghost-+0": "expired",
+            "synthetic-ghost-+1": "absent",
+            "synthetic-ghost--1": "expired"
+          }
+        },
+        "transitions": [
+          [
+            "synthetic-ghost-+1",
+            "deleted"
+          ]
+        ]
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "arguments": {
+        "min_age_hours": 1
+      },
+      "id": "expiry_prune_empty_keeps_retained",
+      "kind": "expiry",
+      "operation": "empty_prune",
+      "sessions": [
+        {
+          "message_count": 0,
+          "name": "synthetic-ghost--1",
+          "status": "expired",
+          "updated_minutes_ago": 59
+        },
+        {
+          "message_count": 0,
+          "name": "synthetic-ghost-+0",
+          "status": "expired",
+          "updated_minutes_ago": 60
+        },
+        {
+          "message_count": 0,
+          "name": "synthetic-ghost-+1",
+          "status": "expired",
+          "updated_minutes_ago": 61
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": 1,
+        "state": {
+          "sessions": {
+            "synthetic-ghost-+0": "expired",
+            "synthetic-ghost-+1": "absent",
+            "synthetic-ghost--1": "expired"
+          }
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.guarded_variable_deletion": {
+    "effects": [
+      {
+        "state": {
+          "session_variables": [
+            "synthetic-held-seat"
+          ],
+          "sessions": {
+            "synthetic-held-seat": "expired",
+            "synthetic-lapsed-seat": "expired",
+            "synthetic-operator": "active",
+            "synthetic-unheld-seat": "expired"
+          }
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "id": "expiry_cleanup_keeps_live_operator_hold",
+      "kind": "expiry",
+      "operation": "cleanup_state",
+      "session_variables": [
+        {
+          "operator_hold": {
+            "actor": "synthetic-operator",
+            "placed_minutes_before_clock": 60,
+            "reason": "synthetic parked seat"
+          },
+          "session": "synthetic-held-seat"
+        },
+        {
+          "operator_hold": {
+            "actor": "synthetic-operator",
+            "placed_minutes_before_clock": 1560,
+            "reason": "synthetic parked seat"
+          },
+          "session": "synthetic-lapsed-seat"
+        },
+        {
+          "session": "synthetic-unheld-seat",
+          "variables": {
+            "synthetic_flag": true
+          }
+        }
+      ],
+      "sessions": [
+        {
+          "name": "synthetic-operator",
+          "status": "active"
+        },
+        {
+          "name": "synthetic-held-seat",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-lapsed-seat",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        },
+        {
+          "name": "synthetic-unheld-seat",
+          "status": "expired",
+          "updated_minutes_ago": 1560
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": {
+          "pending_interactions": 0,
+          "session_variables": 2
+        },
+        "state": {
+          "session_variables": [
+            "synthetic-held-seat"
+          ],
+          "sessions": {
+            "synthetic-held-seat": "expired",
+            "synthetic-lapsed-seat": "expired",
+            "synthetic-operator": "active",
+            "synthetic-unheld-seat": "expired"
+          }
+        },
+        "transitions": []
+      },
+      "status": 200
+    }
+  },
+  "expiry.guarded_variable_deletion_failure": {
+    "effects": [
+      {
+        "failed": false,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": false,
+        "step": "expire-orphaned-handoffs"
+      },
+      {
+        "failed": false,
+        "step": "compact-workflow-prune"
+      },
+      {
+        "failed": true,
+        "step": "expired-session-state"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": "expired-session-state",
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 8,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.idle_failure": {
+    "effects": [
+      {
+        "failed": true,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": "idle-inactive-sessions",
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 5,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.idle_threshold_equality": {
+    "effects": [
+      {
+        "state": {
+          "sessions": {
+            "synthetic-idle-stale-+0": "active",
+            "synthetic-idle-stale-+1": "idle",
+            "synthetic-idle-stale--1": "active"
+          }
+        },
+        "transitions": [
+          [
+            "synthetic-idle-stale-+1",
+            "idle"
+          ]
+        ]
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "arguments": {
+        "timeout_minutes": 30
+      },
+      "id": "expiry_idle_inactive_active",
+      "kind": "expiry",
+      "operation": "idle",
+      "sessions": [
+        {
+          "last_activity_minutes_ago": 29,
+          "name": "synthetic-idle-stale--1",
+          "status": "active"
+        },
+        {
+          "last_activity_minutes_ago": 30,
+          "name": "synthetic-idle-stale-+0",
+          "status": "active"
+        },
+        {
+          "last_activity_minutes_ago": 31,
+          "name": "synthetic-idle-stale-+1",
+          "status": "active"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": 1,
+        "state": {
+          "sessions": {
+            "synthetic-idle-stale-+0": "active",
+            "synthetic-idle-stale-+1": "idle",
+            "synthetic-idle-stale--1": "active"
+          }
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_agent_runs_child": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "child_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "agent_runs"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_agent_runs_claimed": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "claimed_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "agent_runs"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_agent_runs_parent": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "parent_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "agent_runs"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_memories_source": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "source_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "memories"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_pending_approvals_when_present": {
+    "effects": [
+      {
+        "column_present": false,
+        "control_kept": false,
+        "reference_preserved": false,
+        "reference_source": null,
+        "target_kept": false
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "pending_approvals"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 2
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_sessions_parent": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "parent_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "sessions"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_tasks_claimed_by": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "claimed_by_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "tasks"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_tasks_closed_in": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "closed_in_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "tasks"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_tasks_created_in": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "created_in_session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "tasks"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.keep_workflow_audit_log": {
+    "effects": [
+      {
+        "column_present": true,
+        "control_kept": false,
+        "reference_preserved": true,
+        "reference_source": "synthetic-reference-target",
+        "target_kept": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "column": "session_id",
+      "min_age_hours": 1,
+      "sessions": [
+        {
+          "name": "synthetic-reference-target",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-control",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "name": "synthetic-child",
+          "status": "active"
+        }
+      ],
+      "table": "workflow_audit_log"
+    },
+    "response": {
+      "body": {
+        "deleted_count": 1
+      },
+      "status": 200
+    }
+  },
+  "expiry.orphan_handoff_failure": {
+    "effects": [
+      {
+        "failed": false,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": true,
+        "step": "expire-orphaned-handoffs"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": "expire-orphaned-handoffs",
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 6,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.orphan_handoff_threshold_equality": {
+    "effects": [
+      {
+        "state": {
+          "sessions": {
+            "synthetic-handoff-untracked-+0": "awaiting_handoff",
+            "synthetic-handoff-untracked-+1": "expired",
+            "synthetic-handoff-untracked--1": "awaiting_handoff"
+          }
+        },
+        "transitions": [
+          [
+            "synthetic-handoff-untracked-+1",
+            "expired"
+          ]
+        ]
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "arguments": {
+        "timeout_minutes": 30
+      },
+      "id": "expiry_orphaned_handoff_released_terminals",
+      "kind": "expiry",
+      "operation": "orphaned_handoff",
+      "sessions": [
+        {
+          "name": "synthetic-handoff-untracked--1",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 29
+        },
+        {
+          "name": "synthetic-handoff-untracked-+0",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 30
+        },
+        {
+          "name": "synthetic-handoff-untracked-+1",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 31
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": 1,
+        "state": {
+          "sessions": {
+            "synthetic-handoff-untracked-+0": "awaiting_handoff",
+            "synthetic-handoff-untracked-+1": "expired",
+            "synthetic-handoff-untracked--1": "awaiting_handoff"
+          }
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.owned_step_order": {
+    "effects": [
+      {
+        "failed": false,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": false,
+        "step": "expire-orphaned-handoffs"
+      },
+      {
+        "failed": false,
+        "step": "compact-workflow-prune"
+      },
+      {
+        "failed": false,
+        "step": "expired-session-state"
+      },
+      {
+        "failed": false,
+        "step": "expire-stale-sessions"
+      },
+      {
+        "failed": false,
+        "step": "retire-hook-effects"
+      },
+      {
+        "failed": false,
+        "step": "prune-startup-marks"
+      },
+      {
+        "failed": false,
+        "step": "prune-thread-hosts"
+      },
+      {
+        "failed": false,
+        "step": "expire-empty-sessions"
+      },
+      {
+        "failed": false,
+        "step": "prune-empty-sessions"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": null,
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 14,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.prune_unreferenced_control": {
+    "effects": [
+      {
+        "state": {
+          "sessions": {
+            "synthetic-ghost": "absent",
+            "synthetic-ghost-child": "active",
+            "synthetic-ghost-parent": "expired",
+            "synthetic-ghost-recent": "expired",
+            "synthetic-ghost-with-messages": "expired",
+            "synthetic-ghost-with-transcript": "expired"
+          }
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "arguments": {
+        "min_age_hours": 1
+      },
+      "id": "expiry_prune_empty_keeps_retained",
+      "kind": "expiry",
+      "operation": "empty_prune",
+      "sessions": [
+        {
+          "message_count": 0,
+          "name": "synthetic-ghost",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "message_count": 0,
+          "name": "synthetic-ghost-parent",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        },
+        {
+          "message_count": 3,
+          "name": "synthetic-ghost-child",
+          "parent": "synthetic-ghost-parent",
+          "status": "active"
+        },
+        {
+          "message_count": 0,
+          "name": "synthetic-ghost-with-transcript",
+          "status": "expired",
+          "transcript_path": "transcripts/synthetic-ghost.jsonl",
+          "updated_minutes_ago": 120
+        },
+        {
+          "message_count": 0,
+          "name": "synthetic-ghost-recent",
+          "status": "expired",
+          "updated_minutes_ago": 30
+        },
+        {
+          "message_count": 2,
+          "name": "synthetic-ghost-with-messages",
+          "status": "expired",
+          "updated_minutes_ago": 120
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": 1,
+        "state": {
+          "sessions": {
+            "synthetic-ghost": "absent",
+            "synthetic-ghost-child": "active",
+            "synthetic-ghost-parent": "expired",
+            "synthetic-ghost-recent": "expired",
+            "synthetic-ghost-with-messages": "expired",
+            "synthetic-ghost-with-transcript": "expired"
+          }
+        },
+        "transitions": [
+          [
+            "synthetic-ghost",
+            "deleted"
+          ]
+        ]
+      },
+      "status": 200
+    }
+  },
+  "expiry.released_handoff_only": {
+    "effects": [
+      {
+        "state": {
+          "sessions": {
+            "synthetic-handoff-exited": "expired",
+            "synthetic-handoff-foreign-terminal": "awaiting_handoff",
+            "synthetic-handoff-held": "awaiting_handoff",
+            "synthetic-handoff-recent": "awaiting_handoff",
+            "synthetic-handoff-system": "awaiting_handoff",
+            "synthetic-handoff-untracked": "expired"
+          }
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "arguments": {
+        "timeout_minutes": 30
+      },
+      "id": "expiry_orphaned_handoff_released_terminals",
+      "kind": "expiry",
+      "operation": "orphaned_handoff",
+      "sessions": [
+        {
+          "name": "synthetic-handoff-untracked",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-handoff-exited",
+          "status": "awaiting_handoff",
+          "terminal_context": {
+            "gobby_terminal": "synthetic-exited-terminal"
+          },
+          "updated_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-handoff-held",
+          "status": "awaiting_handoff",
+          "terminal_context": {
+            "gobby_terminal": "synthetic-held-terminal"
+          },
+          "updated_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-handoff-foreign-terminal",
+          "status": "awaiting_handoff",
+          "terminal_context": {
+            "gobby_terminal": "synthetic-remote-terminal"
+          },
+          "updated_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-handoff-recent",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 10
+        },
+        {
+          "name": "synthetic-handoff-system",
+          "source": "system",
+          "status": "awaiting_handoff",
+          "updated_minutes_ago": 45
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-exited-terminal",
+          "state": "exited"
+        },
+        {
+          "name": "synthetic-held-terminal",
+          "state": "exited"
+        },
+        {
+          "name": "synthetic-pending-terminal",
+          "session": "synthetic-handoff-held",
+          "state": "pending"
+        },
+        {
+          "machine": "remote",
+          "name": "synthetic-remote-terminal",
+          "state": "exited"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": 2,
+        "state": {
+          "sessions": {
+            "synthetic-handoff-exited": "expired",
+            "synthetic-handoff-foreign-terminal": "awaiting_handoff",
+            "synthetic-handoff-held": "awaiting_handoff",
+            "synthetic-handoff-recent": "awaiting_handoff",
+            "synthetic-handoff-system": "awaiting_handoff",
+            "synthetic-handoff-untracked": "expired"
+          }
+        },
+        "transitions": [
+          [
+            "synthetic-handoff-exited",
+            "expired"
+          ],
+          [
+            "synthetic-handoff-untracked",
+            "expired"
+          ]
+        ]
+      },
+      "status": 200
+    }
+  },
+  "expiry.retire_hook_effects_continues": {
+    "effects": [
+      {
+        "failed": false,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": false,
+        "step": "expire-orphaned-handoffs"
+      },
+      {
+        "failed": false,
+        "step": "compact-workflow-prune"
+      },
+      {
+        "failed": false,
+        "step": "expired-session-state"
+      },
+      {
+        "failed": false,
+        "step": "expire-stale-sessions"
+      },
+      {
+        "failed": true,
+        "step": "retire-hook-effects"
+      },
+      {
+        "failed": false,
+        "step": "prune-startup-marks"
+      },
+      {
+        "failed": false,
+        "step": "prune-thread-hosts"
+      },
+      {
+        "failed": false,
+        "step": "expire-empty-sessions"
+      },
+      {
+        "failed": false,
+        "step": "prune-empty-sessions"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": "retire-hook-effects",
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 14,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.stale_failure": {
+    "effects": [
+      {
+        "failed": false,
+        "step": "idle-inactive-sessions"
+      },
+      {
+        "failed": false,
+        "step": "expire-orphaned-handoffs"
+      },
+      {
+        "failed": false,
+        "step": "compact-workflow-prune"
+      },
+      {
+        "failed": false,
+        "step": "expired-session-state"
+      },
+      {
+        "failed": true,
+        "step": "expire-stale-sessions"
+      },
+      {
+        "failed": false,
+        "step": "soft-deleted-definition-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-hidden-purge"
+      },
+      {
+        "failed": false,
+        "step": "dream-run-history-prune"
+      },
+      {
+        "failed": false,
+        "step": "prompt-file-cleanup"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "failure": "expire-stale-sessions",
+      "group": "session-expire"
+    },
+    "response": {
+      "body": {
+        "effects_observed": 9,
+        "result": {
+          "start_wait_ms": 0,
+          "status": "started"
+        }
+      },
+      "status": 200
+    }
+  },
+  "expiry.stale_threshold_equality": {
+    "effects": [
+      {
+        "state": {
+          "sessions": {
+            "synthetic-stale-paused-+0": "paused",
+            "synthetic-stale-paused-+1": "expired",
+            "synthetic-stale-paused--1": "paused"
+          }
+        },
+        "transitions": [
+          [
+            "synthetic-stale-paused-+1",
+            "expired"
+          ]
+        ]
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "arguments": {
+        "timeout_hours": 24
+      },
+      "id": "expiry_stale_sessions_thresholds",
+      "kind": "expiry",
+      "operation": "stale",
+      "sessions": [
+        {
+          "last_activity_minutes_ago": 1439,
+          "message_count": 3,
+          "name": "synthetic-stale-paused--1",
+          "status": "paused"
+        },
+        {
+          "last_activity_minutes_ago": 1440,
+          "message_count": 3,
+          "name": "synthetic-stale-paused-+0",
+          "status": "paused"
+        },
+        {
+          "last_activity_minutes_ago": 1441,
+          "message_count": 3,
+          "name": "synthetic-stale-paused-+1",
+          "status": "paused"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "returned": 1,
+        "state": {
+          "sessions": {
+            "synthetic-stale-paused-+0": "paused",
+            "synthetic-stale-paused-+1": "expired",
+            "synthetic-stale-paused--1": "paused"
+          }
+        }
+      },
+      "status": 200
+    }
+  },
+  "processing.ascending_page_order": {
+    "effects": [
+      [
+        "synthetic-pending-first",
+        "synthetic-pending-second"
+      ],
+      [
+        "synthetic-pending-third",
+        "synthetic-pending-retrying"
+      ],
+      [],
+      []
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "id": "processing_pending_page_order",
+      "kind": "processing",
+      "operation": "pending",
+      "queries": [
+        {
+          "limit": 2
+        },
+        {
+          "after": "previous",
+          "limit": 2
+        },
+        {
+          "after": "previous",
+          "limit": 2
+        },
+        {
+          "limit": 0
+        }
+      ],
+      "sessions": [
+        {
+          "created_minutes_ago": 50,
+          "name": "synthetic-pending-first",
+          "status": "expired"
+        },
+        {
+          "created_minutes_ago": 40,
+          "name": "synthetic-pending-second",
+          "status": "expired"
+        },
+        {
+          "created_minutes_ago": 30,
+          "name": "synthetic-pending-third",
+          "status": "expired"
+        },
+        {
+          "created_minutes_ago": 45,
+          "name": "synthetic-pending-processed",
+          "status": "expired",
+          "transcript_processed": true
+        },
+        {
+          "created_minutes_ago": 35,
+          "name": "synthetic-pending-quarantined",
+          "status": "expired",
+          "transcript_processing_failure_count": 3
+        },
+        {
+          "created_minutes_ago": 20,
+          "name": "synthetic-pending-retrying",
+          "status": "expired",
+          "transcript_processing_failure_count": 2
+        },
+        {
+          "created_minutes_ago": 48,
+          "machine": "remote",
+          "name": "synthetic-pending-remote",
+          "status": "expired"
+        },
+        {
+          "created_minutes_ago": 47,
+          "name": "synthetic-pending-live",
+          "status": "active"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "pages": [
+          [
+            "synthetic-pending-first",
+            "synthetic-pending-second"
+          ],
+          [
+            "synthetic-pending-third",
+            "synthetic-pending-retrying"
+          ],
+          [],
+          []
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processing.failure_limit_three": {
+    "effects": [
+      {
+        "eligible": true,
+        "failure_count": 1
+      },
+      {
+        "eligible": true,
+        "failure_count": 2
+      },
+      {
+        "eligible": false,
+        "failure_count": 3
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "attempts": 3,
+      "error_code": "invalid_summary"
+    },
+    "response": {
+      "body": {
+        "eligible": false,
+        "failure_count": 3
+      },
+      "status": 200
+    }
+  },
+  "processing.low_turn_fallback": {
+    "effects": [
+      {
+        "args": [],
+        "collaborator": "session_manager",
+        "kwargs": {
+          "after": null,
+          "limit": 10
+        },
+        "method": "get_pending_transcript_sessions",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "@synthetic-proc-missing@",
+          "<home>/transcripts/synthetic-proc-missing.jsonl"
+        ],
+        "collaborator": "lifecycle",
+        "kwargs": {},
+        "method": "_process_session_transcript",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "@synthetic-proc-missing@"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "get",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "@synthetic-proc-missing@",
+          "<session_summary config>"
+        ],
+        "collaborator": "lifecycle",
+        "kwargs": {
+          "allow_llm": false,
+          "archive_dir": null
+        },
+        "method": "_generate_artifacts_if_needed",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "@synthetic-proc-missing@"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {
+          "error": "Transcript file not found",
+          "error_code": "missing_source",
+          "expected_session": "session:@synthetic-proc-missing@"
+        },
+        "method": "record_transcript_processing_failure",
+        "outcome": "ok"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "config": {
+        "transcript_processing_batch_size": 10
+      },
+      "id": "processing_cycle_outcomes",
+      "kind": "processing",
+      "operation": "cycle",
+      "pages": [
+        [
+          "synthetic-proc-missing"
+        ]
+      ],
+      "sessions": [
+        {
+          "artifacts": {
+            "source_context_hash": "synthetic-hash",
+            "success": true
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-success"
+        },
+        {
+          "artifacts": {
+            "source_context_hash": "synthetic-hash",
+            "success": true
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "marked": false,
+          "name": "synthetic-proc-unmarked"
+        },
+        {
+          "artifacts": {
+            "error": "Transcript file not found",
+            "success": false
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 1
+          },
+          "name": "synthetic-proc-missing",
+          "transcript": false
+        },
+        {
+          "artifacts": {
+            "generation_error": "synthetic provider timeout",
+            "success": false
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "pipeline",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-deferred"
+        },
+        {
+          "artifacts": {
+            "error": "Unable to generate a valid session summary",
+            "success": false
+          },
+          "current": {
+            "agent_depth": 1,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-child"
+        },
+        {
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "active",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-revived",
+          "stats": "raise"
+        },
+        {
+          "current": null,
+          "name": "synthetic-proc-vanished"
+        },
+        {
+          "artifacts": "raise",
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-raising"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "calls": [
+          {
+            "args": [],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "after": null,
+              "limit": 10
+            },
+            "method": "get_pending_transcript_sessions",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "@synthetic-proc-missing@",
+              "<home>/transcripts/synthetic-proc-missing.jsonl"
+            ],
+            "collaborator": "lifecycle",
+            "kwargs": {},
+            "method": "_process_session_transcript",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "@synthetic-proc-missing@"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "get",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "@synthetic-proc-missing@",
+              "<session_summary config>"
+            ],
+            "collaborator": "lifecycle",
+            "kwargs": {
+              "allow_llm": false,
+              "archive_dir": null
+            },
+            "method": "_generate_artifacts_if_needed",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "@synthetic-proc-missing@"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "error": "Transcript file not found",
+              "error_code": "missing_source",
+              "expected_session": "session:@synthetic-proc-missing@"
+            },
+            "method": "record_transcript_processing_failure",
+            "outcome": "ok"
+          }
+        ],
+        "cursor": [
+          "2026-11-23T12:03:00+00:00",
+          "@synthetic-proc-missing@"
+        ],
+        "processed": 0
+      },
+      "status": 200
+    }
+  },
+  "processing.nonhuman_fallback": {
+    "effects": [
+      {
+        "args": [],
+        "collaborator": "session_manager",
+        "kwargs": {
+          "after": null,
+          "limit": 10
+        },
+        "method": "get_pending_transcript_sessions",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "@synthetic-proc-deferred@",
+          "<home>/transcripts/synthetic-proc-deferred.jsonl"
+        ],
+        "collaborator": "lifecycle",
+        "kwargs": {},
+        "method": "_process_session_transcript",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "@synthetic-proc-deferred@"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "get",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "@synthetic-proc-deferred@",
+          "<session_summary config>"
+        ],
+        "collaborator": "lifecycle",
+        "kwargs": {
+          "allow_llm": false,
+          "archive_dir": null
+        },
+        "method": "_generate_artifacts_if_needed",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-proc-deferred",
+          "<home>/transcripts/synthetic-proc-deferred.jsonl",
+          null
+        ],
+        "collaborator": "transcript_processing",
+        "kwargs": {},
+        "method": "backup_transcript",
+        "outcome": "ok"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "config": {
+        "transcript_processing_batch_size": 10
+      },
+      "id": "processing_cycle_outcomes",
+      "kind": "processing",
+      "operation": "cycle",
+      "pages": [
+        [
+          "synthetic-proc-deferred"
+        ]
+      ],
+      "sessions": [
+        {
+          "artifacts": {
+            "source_context_hash": "synthetic-hash",
+            "success": true
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-success"
+        },
+        {
+          "artifacts": {
+            "source_context_hash": "synthetic-hash",
+            "success": true
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "marked": false,
+          "name": "synthetic-proc-unmarked"
+        },
+        {
+          "artifacts": {
+            "error": "Transcript file not found",
+            "success": false
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 1
+          },
+          "name": "synthetic-proc-missing",
+          "transcript": false
+        },
+        {
+          "artifacts": {
+            "generation_error": "synthetic provider timeout",
+            "success": false
+          },
+          "current": {
+            "agent_depth": 0,
+            "source": "pipeline",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-deferred"
+        },
+        {
+          "artifacts": {
+            "error": "Unable to generate a valid session summary",
+            "success": false
+          },
+          "current": {
+            "agent_depth": 1,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-child"
+        },
+        {
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "active",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-revived",
+          "stats": "raise"
+        },
+        {
+          "current": null,
+          "name": "synthetic-proc-vanished"
+        },
+        {
+          "artifacts": "raise",
+          "current": {
+            "agent_depth": 0,
+            "source": "claude",
+            "status": "expired",
+            "turn_count": 5
+          },
+          "name": "synthetic-proc-raising"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "calls": [
+          {
+            "args": [],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "after": null,
+              "limit": 10
+            },
+            "method": "get_pending_transcript_sessions",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "@synthetic-proc-deferred@",
+              "<home>/transcripts/synthetic-proc-deferred.jsonl"
+            ],
+            "collaborator": "lifecycle",
+            "kwargs": {},
+            "method": "_process_session_transcript",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "@synthetic-proc-deferred@"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "get",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "@synthetic-proc-deferred@",
+              "<session_summary config>"
+            ],
+            "collaborator": "lifecycle",
+            "kwargs": {
+              "allow_llm": false,
+              "archive_dir": null
+            },
+            "method": "_generate_artifacts_if_needed",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-proc-deferred",
+              "<home>/transcripts/synthetic-proc-deferred.jsonl",
+              null
+            ],
+            "collaborator": "transcript_processing",
+            "kwargs": {},
+            "method": "backup_transcript",
+            "outcome": "ok"
+          }
+        ],
+        "cursor": [
+          "2026-11-23T12:04:00+00:00",
+          "@synthetic-proc-deferred@"
+        ],
+        "processed": 0
+      },
+      "status": 200
+    }
+  },
+  "processing.remote_unchanged": {
+    "effects": [
+      {
+        "unchanged": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "ownership": "remote"
+    },
+    "response": {
+      "body": {
+        "selected": [
+          "synthetic-local",
+          "synthetic-retry"
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processing.reported_run_timestamp_gate": {
+    "effects": [
+      {
+        "incoming_at": "2026-01-01T00:00:01+00:00",
+        "incoming_cost": "2",
+        "stored_at": "2026-01-01T00:00:01+00:00",
+        "stored_cost": "2"
+      },
+      {
+        "incoming_at": "2026-01-01T00:00:00+00:00",
+        "incoming_cost": "1",
+        "stored_at": "2026-01-01T00:00:01+00:00",
+        "stored_cost": "2"
+      },
+      {
+        "incoming_at": "2026-01-01T00:00:01+00:00",
+        "incoming_cost": "3",
+        "stored_at": "2026-01-01T00:00:01+00:00",
+        "stored_cost": "2"
+      },
+      {
+        "incoming_at": "2026-01-01T00:00:02+00:00",
+        "incoming_cost": "4",
+        "stored_at": "2026-01-01T00:00:02+00:00",
+        "stored_cost": "4"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "run_key": "synthetic-run"
+    },
+    "response": {
+      "body": {
+        "incoming_at": "2026-01-01T00:00:02+00:00",
+        "incoming_cost": "4",
+        "stored_at": "2026-01-01T00:00:02+00:00",
+        "stored_cost": "4"
+      },
+      "status": 200
+    }
+  },
+  "processing.retry_without_duplicate_events": {
+    "effects": [
+      {
+        "retry_eligible": true
+      },
+      {
+        "first_insert": false
+      },
+      {
+        "duplicate_insert": false
+      },
+      {
+        "rows": 0
+      },
+      {
+        "failure_count": 0
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "message_id": "synthetic-event",
+      "prior_failures": 1
+    },
+    "response": {
+      "body": {
+        "marked": true,
+        "transcript_processed": true
+      },
+      "status": 200
+    }
+  },
+  "processing.stale_source_refusal": {
+    "effects": [
+      {
+        "row_unchanged": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "current_source": "replacement.jsonl",
+      "expected_source": "original.jsonl"
+    },
+    "response": {
+      "body": {
+        "marked": false
+      },
+      "status": 200
+    }
+  },
+  "processing.unassigned_unchanged": {
+    "effects": [
+      {
+        "unchanged": true
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "attempted_machine_id": null
+    },
+    "response": {
+      "body": {
+        "sqlstate": "23502"
+      },
+      "status": 200
+    }
+  },
+  "processing.usage_ledger_dedupe": {
+    "effects": [
+      {
+        "first_insert": false
+      },
+      {
+        "duplicate_insert": false
+      },
+      {
+        "rows": 0
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "message_id": "synthetic-event",
+      "origin": "transcript"
+    },
+    "response": {
+      "body": {
+        "rows": 0
+      },
+      "status": 200
+    }
+  }
+}

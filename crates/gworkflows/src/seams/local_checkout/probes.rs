@@ -8,6 +8,15 @@ use std::path::{Component, Path, PathBuf};
 /// Symbolic links followed in one resolution before the rest is kept literally.
 const MAX_LINKS: usize = 40;
 
+/// `find_project_root` (`utils/project_context.py:67-86`): resolve first, then the nearest
+/// directory holding `.gobby/project.json`. No other marker counts.
+pub(super) fn project_root(cwd: &Path) -> Option<PathBuf> {
+    resolve_lenient(cwd)
+        .ancestors()
+        .find(|directory| directory.join(".gobby").join("project.json").exists())
+        .map(Path::to_path_buf)
+}
+
 /// `checkout_root`: the nearest directory holding a `.git` entry.
 pub(super) fn checkout_root(path: &Path) -> Option<PathBuf> {
     let start = search_start(path);
@@ -206,4 +215,17 @@ fn dot_if_empty(path: &Path) -> &Path {
     } else {
         path
     }
+}
+
+/// `os.path.isdir(path) and os.access(path, os.X_OK)`: `cd` into `path` certainly succeeds.
+#[cfg(unix)]
+pub(super) fn enterable(path: &Path) -> bool {
+    use nix::unistd::{AccessFlags, access};
+    path.is_dir() && access(path, AccessFlags::X_OK).is_ok()
+}
+
+/// `ntpath` grants `os.X_OK` to every existing path.
+#[cfg(windows)]
+pub(super) fn enterable(path: &Path) -> bool {
+    path.is_dir()
 }

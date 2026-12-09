@@ -19,6 +19,7 @@ pub mod lookup;
 pub mod mcp;
 pub mod model;
 pub mod mutate;
+pub mod open_tool_errors;
 mod operator;
 pub mod ports;
 pub mod progress;
@@ -29,6 +30,8 @@ pub mod stop;
 mod stop_ws;
 pub mod store;
 pub mod terminal_kill;
+pub mod transcript_restore;
+pub mod transcript_service;
 pub mod transcripts;
 pub mod variables;
 

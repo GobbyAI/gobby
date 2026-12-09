@@ -229,6 +229,17 @@ fn git_ignored<B: NodeCheckoutBackend>(
 static SYMBOL_AT_POSITION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r":\d+(?::\d+)?(\n?)\z").expect("symbol-at position pattern"));
 
+/// Whether a recovery fixed pattern accepts `subject`; `None` for another id.
+#[cfg(feature = "test-support")]
+pub(crate) fn fixed_regex(id: &str, subject: &str) -> Option<bool> {
+    match id {
+        "navigation_line_suffix" => Some(SYMBOL_AT_POSITION.is_match(subject)),
+        // The glob metacharacters an allowlist pattern's literal prefix stops at.
+        "navigation_glob" => Some(subject.contains(['*', '?', '['])),
+        _ => None,
+    }
+}
+
 /// `gcode_targets`: a gcode command's path operands, never a search query or an
 /// option value.
 pub(crate) fn gcode_targets(parts: &[String], command: &str) -> Vec<String> {

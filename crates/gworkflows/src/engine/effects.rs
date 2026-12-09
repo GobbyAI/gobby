@@ -1,0 +1,225 @@
+//! Non-block effect application (`effects.py`). External effects (`mcp_call`, `run_command`,
+//! `load_skill`, `proxy_hook`, `observe`) are pair 3 and are not executed here.
+
+use serde_json::{Map, Value as Json};
+
+use crate::definitions::{EffectType, RuleEffect};
+
+use super::PassError;
+use super::compiled::{CompiledEffect, CompiledRule};
+use super::pass::Run;
+use super::selection::tool_input;
+
+/// `_TOOL_INPUT_FIELD_ALIASES`: provider field, canonical field.
+const TOOL_INPUT_FIELD_ALIASES: [(&str, &str); 6] = [
+    ("cmd", "command"),
+    ("CommandLine", "command"),
+    ("Cwd", "cwd"),
+    ("TargetFile", "file_path"),
+    ("AbsolutePath", "file_path"),
+    ("DirectoryPath", "file_path"),
+];
+
+/// Substrings that mark a `set_variable` string value as an expression.
+const EXPRESSION_MARKERS: [&str; 11] = [
+    "assistant_response_matches_any(",
+    "variables.",
+    "event.",
+    "tool_input.",
+    " + ",
+    " - ",
+    " and ",
+    " or ",
+    " not ",
+    ".get(",
+    "len(",
+];
+
+impl Run<'_, '_> {
+    /// Apply one selected non-block effect; true when it took effect.
+    pub(super) async fn apply(
+        &mut self,
+        rule: &CompiledRule,
+        compiled: &CompiledEffect,
+    ) -> Result<bool, PassError> {
+        let effect = &compiled.effect;
+        match effect.effect_type {
+            EffectType::SetVariable => self.set_variable(effect).await,
+            EffectType::InjectContext => {
+                let Some(template) = &effect.template else {
+                    return Ok(false);
+                };
+                let text = self.render(template)?;
+                if text.trim().is_empty() {
+                    return Ok(false);
+                }
+                self.context.push((format!("rule:{}", rule.name), text));
+                Ok(true)
+            }
+            EffectType::SetDisplayContent => {
+                let Some(template) = &effect.template else {
+                    return Ok(false);
+                };
+                self.response.display_content = Some(self.render(template)?);
+                Ok(true)
+            }
+            EffectType::RewriteInput => {
+                if let Some(updates) = &effect.input_updates {
+                    self.rewrite_input(updates)?;
+                }
+                self.response.auto_approve |= effect.auto_approve;
+                Ok(true)
+            }
+            EffectType::SetPermissionResponse => {
+                if effect.permission_decision.is_some() {
+                    self.response.permission_decision = effect.permission_decision;
+                }
+                if let Some(updates) = &effect.input_updates {
+                    self.rewrite_input(updates)?;
+                }
+                if let Some(permissions) = &effect.updated_permissions {
+                    let mut rendered = Vec::with_capacity(permissions.len());
+                    for permission in permissions {
+                        rendered.push(self.render_map(permission)?);
+                    }
+                    self.response.updated_permissions = Some(rendered);
+                }
+                Ok(true)
+            }
+            EffectType::SetRetry => {
+                self.response.retry = effect.retry;
+                Ok(true)
+            }
+            EffectType::SetWatchPaths => {
+                let mut paths = Vec::new();
+                for path in effect.watch_paths.iter().flatten() {
+                    paths.push(self.render(path)?);
+                }
+                self.response.watch_paths = Some(paths);
+                Ok(true)
+            }
+            EffectType::SetWorktreePath => {
+                let Some(path) = &effect.worktree_path else {
+                    return Ok(false);
+                };
+                self.response.worktree_path = Some(self.render(path)?);
+                Ok(true)
+            }
+            EffectType::SetElicitation => {
+                self.response.elicitation_action = effect.elicitation_action;
+                if let Some(content) = &effect.elicitation_content {
+                    self.response.elicitation_content = Some(self.render_map(content)?);
+                }
+                if let Some(error) = &effect.elicitation_error {
+                    self.response.elicitation_error = Some(self.render(error)?);
+                }
+                Ok(true)
+            }
+            // Blocks become gates in the pass; external effects are pair 3.
+            EffectType::Block
+            | EffectType::McpCall
+            | EffectType::Observe
+            | EffectType::LoadSkill
+            | EffectType::RunCommand
+            | EffectType::ProxyHook => Ok(false),
+        }
+    }
+
+    async fn set_variable(&mut self, effect: &RuleEffect) -> Result<bool, PassError> {
+        let Some(name) = &effect.variable else {
+            return Ok(false);
+        };
+        let value = match &effect.value {
+            Json::String(text) if text.contains("{{") => coerce(self.render(text)?),
+            Json::String(text) if EXPRESSION_MARKERS.iter().any(|mark| text.contains(mark)) => {
+                match self.expression(text).await? {
+                    Some(value) => value,
+                    None => return Ok(false),
+                }
+            }
+            literal => literal.clone(),
+        };
+        self.variables.insert(name.clone(), value.clone());
+        self.eager_changes.insert(name.clone(), value);
+        Ok(true)
+    }
+
+    /// `modified_input = {**base, **provider_native_input_updates(raw, updates)}`, where the
+    /// base is the input an earlier effect already rewrote, else the event's tool input.
+    fn rewrite_input(&mut self, updates: &Map<String, Json>) -> Result<(), PassError> {
+        let updates = self.render_map(updates)?;
+        let data = self.data();
+        let raw = data
+            .get("_raw_tool_input")
+            .and_then(Json::as_object)
+            .or_else(|| tool_input(data))
+            .cloned()
+            .unwrap_or_default();
+        let native = provider_native_input_updates(&raw, updates);
+        let mut modified = self.response.modified_input.take().unwrap_or(raw);
+        modified.extend(native);
+        self.response.modified_input = Some(modified);
+        Ok(())
+    }
+
+    fn render_map(&self, map: &Map<String, Json>) -> Result<Map<String, Json>, PassError> {
+        let mut rendered = Map::with_capacity(map.len());
+        for (key, value) in map {
+            rendered.insert(key.clone(), self.render_value(value)?);
+        }
+        Ok(rendered)
+    }
+
+    fn render_value(&self, value: &Json) -> Result<Json, PassError> {
+        Ok(match value {
+            Json::String(text) => Json::String(self.render(text)?),
+            Json::Array(items) => Json::Array(
+                items
+                    .iter()
+                    .map(|item| self.render_value(item))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Json::Object(map) => Json::Object(self.render_map(map)?),
+            other => other.clone(),
+        })
+    }
+}
+
+/// A rendered `set_variable` value: booleans and numbers keep their type.
+fn coerce(text: String) -> Json {
+    if text.eq_ignore_ascii_case("true") {
+        return Json::Bool(true);
+    }
+    if text.eq_ignore_ascii_case("false") {
+        return Json::Bool(false);
+    }
+    if let Ok(number) = text.parse::<i64>() {
+        return Json::from(number);
+    }
+    if let Some(number) = text
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+    {
+        return Json::Number(number);
+    }
+    Json::String(text)
+}
+
+/// Canonical updates moved onto the field names the CLI sent; an update that already names
+/// the provider field wins.
+fn provider_native_input_updates(
+    raw: &Map<String, Json>,
+    mut updates: Map<String, Json>,
+) -> Map<String, Json> {
+    for (provider, canonical) in TOOL_INPUT_FIELD_ALIASES {
+        if updates.contains_key(canonical)
+            && raw.contains_key(provider)
+            && !raw.contains_key(canonical)
+            && let Some(value) = updates.remove(canonical)
+        {
+            updates.entry(provider).or_insert(value);
+        }
+    }
+    updates
+}

@@ -1,12 +1,100 @@
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
+use gobby_workflows::matching::command_probes;
 use gobby_workflows::matching::patterns::{CompiledPattern, PatternRuntimeError};
+use gobby_workflows::matching::selectors::{
+    RuleFacts, binds_named_definition, is_mandatory_rule, resolve_rules_for_agent,
+    rule_matches_agent,
+};
 use serde_json::{Value, json};
 
 use crate::rule_n2_support::Handler;
 
-const HANDLERS: &[(&str, Handler)] = &[];
+const HANDLERS: &[(&str, Handler)] = &[
+    ("command_matching", |row| {
+        command_probes::command_matching(row).expect("command matching row")
+    }),
+    ("command_environment", |row| {
+        command_probes::command_environment(row).expect("command environment row")
+    }),
+    ("rule_matches_agent", rule_matches_agent_row),
+    ("resolve_rules_for_agent", resolve_rules_row),
+    ("is_mandatory_rule", is_mandatory_row),
+    ("binds_named_definition", binds_named_row),
+    ("fixed_regex", |probe| {
+        gobby_workflows::normalize::regex_probes::fixed_regex(probe).expect("fixed regex probe")
+    }),
+];
 type Search = fn(&CompiledPattern, &str) -> Result<bool, PatternRuntimeError>;
 type MatchWithSearch = fn(&Value, Search) -> Value;
-const MATCH_WITH_SEARCH: Option<MatchWithSearch> = None;
+const MATCH_WITH_SEARCH: Option<MatchWithSearch> = Some(|request, search| {
+    command_probes::match_with_search(request, search).expect("match request")
+});
+
+/// The validated, normalized agent body, as `AgentDefinitionBody.model_validate` reads it.
+fn agent_body(raw: &Value) -> Value {
+    AgentDefinitionBody::validate(raw.clone(), InputMode::IgnoreExtras)
+        .expect("valid agent definition")
+        .normalized()
+        .clone()
+}
+
+/// A rule row's selector facts: name, source, tags and definition JSON.
+fn rule_tags(row: &Value) -> Vec<String> {
+    row["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tag| tag.as_str().expect("rule tag").to_owned())
+        .collect()
+}
+
+fn rule_facts<'a>(row: &'a Value, tags: &'a [String], definition: &'a Value) -> RuleFacts<'a> {
+    RuleFacts {
+        name: row["name"].as_str().expect("rule name"),
+        source: row["source"].as_str().unwrap_or("installed"),
+        tags,
+        definition,
+    }
+}
+
+fn rule_matches_agent_row(row: &Value) -> Value {
+    let agent = agent_body(&row["construct"][0]["data"]);
+    let rule = &row["construct"][1]["data"];
+    let tags = rule_tags(rule);
+    Value::Bool(rule_matches_agent(
+        &agent,
+        &rule_facts(rule, &tags, &rule["definition_json"]),
+    ))
+}
+
+/// `{"agent": body, "rules": [row]}`: `resolve_rules_for_agent`'s names, sorted. The body is
+/// read as stored, so it carries every selector field (`workflows.rules`, `rule_selectors`).
+fn resolve_rules_row(request: &Value) -> Value {
+    let rows = request["rules"].as_array().expect("rule rows");
+    let tags: Vec<Vec<String>> = rows.iter().map(rule_tags).collect();
+    let rules: Vec<RuleFacts<'_>> = rows
+        .iter()
+        .zip(&tags)
+        .map(|(row, tags)| rule_facts(row, tags, &row["definition_json"]))
+        .collect();
+    json!(resolve_rules_for_agent(&request["agent"], &rules))
+}
+
+/// `{"rule": row}`: `is_mandatory_rule`.
+fn is_mandatory_row(request: &Value) -> Value {
+    let rule = &request["rule"];
+    let tags = rule_tags(rule);
+    Value::Bool(is_mandatory_rule(&rule_facts(
+        rule,
+        &tags,
+        &rule["definition_json"],
+    )))
+}
+
+/// `{"agent_type": name or null}`: `binds_named_definition`.
+fn binds_named_row(request: &Value) -> Value {
+    Value::Bool(binds_named_definition(request["agent_type"].as_str()))
+}
 
 const MATCH_ENTRY: &str = "gobby.workflows.engine.command_matching.command_patterns_match";
 const SELECTOR_ENTRY: &str = "gobby.workflows.selectors.rule_matches_agent";
@@ -36,6 +124,7 @@ fn observe_row(run: Handler, row: &Value) -> Value {
         "entry": row["entry"],
         "input": row["input"],
         "construct": row["construct"],
+        "scan_budget": row["scan_budget"],
     }))
 }
 
@@ -68,9 +157,55 @@ fn command_vectors_equal() {
 
     let fixture = matching_fixture();
     let controls = fixture["command"].as_array().expect("command controls");
-    assert_eq!(controls.len(), 9);
+    assert_eq!(controls.len(), 50);
     for row in controls {
-        assert_eq!(observe_row(run, row), row["expect"], "{}", row["id"]);
+        assert_eq!(
+            observe_row(run, row),
+            *native_or_python(row),
+            "{}",
+            row["id"]
+        );
+    }
+}
+
+/// A declared divergence's native value, else the CPython recording.
+fn native_or_python(row: &Value) -> &Value {
+    row.get("native")
+        .map_or(&row["expect"], |native| &native["expect"])
+}
+
+/// D48 form: the lane's copy of the waiver entries its rows cite. The entries move to
+/// docs/contracts/parity-waivers.json in the activation commit of their surface.
+fn waiver_ids() -> Vec<String> {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/rule_n2/waivers.json")).expect("waivers");
+    fixture["waivers"]
+        .as_array()
+        .expect("waiver entries")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("waiver id").to_owned())
+        .collect()
+}
+
+#[test]
+fn native_divergences_cite_a_waiver() {
+    let waivers = waiver_ids();
+    let fixture = matching_fixture();
+    let divergent: Vec<_> = fixture["command"]
+        .as_array()
+        .expect("command controls")
+        .iter()
+        .filter_map(|row| row.get("native").map(|native| (row, native)))
+        .collect();
+    assert_eq!(divergent.len(), 23, "declared native divergences");
+    for (row, native) in divergent {
+        assert_ne!(native["expect"], row["expect"], "{}", row["id"]);
+        let waiver = native["waiver"].as_str().expect("waiver id");
+        assert!(
+            waivers.iter().any(|id| id == waiver),
+            "{}: {waiver}",
+            row["id"]
+        );
     }
 }
 
@@ -123,81 +258,23 @@ fn rule_matches_agent_vectors_equal() {
     }
 }
 
+fn selector_fixture() -> Value {
+    serde_json::from_str(include_str!("../fixtures/rule_n2/selectors.json"))
+        .expect("CPython selector fixture")
+}
+
 #[test]
 fn selector_preserves_mandatory_and_empty() {
-    let run = require_handler("select_rules");
-    let rules = json!([
-        {"name": "fixture-baseline", "tags": ["default"]},
-        {"name": "fixture-mandatory", "mandatory": true},
-        {"name": "fixture-included", "tags": ["example"]},
-        {"name": "fixture-excluded", "tags": ["example"]},
-        {"name": "fixture-explicit"},
-        {"name": "fixture-local", "tags": ["example"], "project_id": "alpha"},
-        {"name": "fixture-foreign", "tags": ["example"], "project_id": "beta"},
-    ]);
-    let configured = json!({
-        "name": "fixture-agent",
-        "workflows": {
-            "rules": ["fixture-explicit", "fixture-excluded"],
-            "rule_selectors": {
-                "include": ["tag:example"],
-                "exclude": ["name:fixture-excluded", "name:fixture-mandatory"],
-            },
-        },
-    });
-    let empty = json!({
-        "name": "fixture-agent",
-        "workflows": {"rules": [], "rule_selectors": {"include": [], "exclude": []}},
-    });
-    for (agent_type, agent, project_id, expected) in [
-        (
-            Value::Null,
-            Value::Null,
-            "alpha",
-            json!(["fixture-baseline", "fixture-mandatory"]),
-        ),
-        (
-            json!("fixture-agent"),
-            Value::Null,
-            "alpha",
-            json!(["fixture-mandatory"]),
-        ),
-        (
-            json!("fixture-agent"),
-            empty,
-            "alpha",
-            json!(["fixture-mandatory"]),
-        ),
-        (
-            json!("fixture-agent"),
-            configured.clone(),
-            "alpha",
-            json!([
-                "fixture-mandatory",
-                "fixture-included",
-                "fixture-explicit",
-                "fixture-local",
-            ]),
-        ),
-        (
-            json!("fixture-agent"),
-            configured,
-            "beta",
-            json!([
-                "fixture-mandatory",
-                "fixture-included",
-                "fixture-explicit",
-                "fixture-foreign",
-            ]),
-        ),
-    ] {
+    let fixture = selector_fixture();
+    let rows = fixture["rows"].as_array().expect("selector rows");
+    assert_eq!(rows.len(), 20, "recorded selector rows");
+    for row in rows {
+        let handler = row["handler"].as_str().expect("row handler");
         assert_eq!(
-            run(&json!({
-                "agent_type": agent_type, "agent_definition": agent,
-                "project_id": project_id, "rules": rules,
-            })),
-            expected,
-            "agent {agent_type}, project {project_id}"
+            require_handler(handler)(&row["request"]),
+            row["expect"],
+            "{}",
+            row["id"]
         );
     }
 }
