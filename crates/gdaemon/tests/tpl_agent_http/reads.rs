@@ -73,11 +73,12 @@ static TEMPLATES: AssetTree = AssetTree::new(&[
     (
         "workflows/agents/synthetic-alpha.yaml",
         b"name: synthetic-alpha\ndescription: global alpha\nsources:\n- catalog\n\
-          workflows:\n  rule_selectors: {}\n",
+          prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n",
     ),
     (
         "workflows/agents/synthetic-renamed.yaml",
-        b"name: synthetic-elsewhere\ndescription: drifted\nworkflows:\n  rule_selectors: {}\n",
+        b"name: synthetic-elsewhere\ndescription: drifted\n\
+          prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n",
     ),
     (
         "workflows/agents/synthetic-gone.yaml",
@@ -85,17 +86,24 @@ static TEMPLATES: AssetTree = AssetTree::new(&[
     ),
     (
         "workflows/agents/nested/synthetic-beta.yaml",
-        b"name: synthetic-beta\ndescription: nested\nworkflows:\n  rule_selectors: {}\n",
+        b"name: synthetic-beta\ndescription: nested\n\
+          prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n",
     ),
     (
         "workflows/agents/synthetic-beta.yml",
-        b"name: synthetic-beta\ndescription: not yaml\nworkflows:\n  rule_selectors: {}\n",
+        b"name: synthetic-beta\ndescription: not yaml\n\
+          prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n",
     ),
 ]);
 
-/// A stored body: a valid minimal definition named `name`, with `extra` over it.
+/// A stored body: a valid minimal definition named `name`, with `extra` over it. The
+/// default `spawn` surface needs the agent prompt block.
 fn body(name: &str, extra: Value) -> Value {
-    let mut body = json!({"name": name, "workflows": {"rule_selectors": {}}});
+    let mut body = json!({
+        "name": name,
+        "prompts": {"agent": "Synthetic agent prompt."},
+        "workflows": {"rule_selectors": {}},
+    });
     let (Value::Object(target), Value::Object(extra)) = (&mut body, extra) else {
         panic!("a fixture body is an object");
     };
@@ -126,7 +134,13 @@ fn project_alpha() -> Value {
 
 /// The beta body as stored: no step workflow, which its child row carries.
 fn beta() -> Value {
-    body("synthetic-beta", json!({"surfaces": ["chat"]}))
+    body(
+        "synthetic-beta",
+        json!({
+            "surfaces": ["persona"],
+            "prompts": {"persona": "Synthetic persona prompt."},
+        }),
+    )
 }
 
 /// The step workflow stored in beta's child row.
@@ -586,7 +600,7 @@ async fn agent_definition_list_scopes_projects_deletions_and_filters() {
             listing(all_live()),
         ),
         (
-            "/api/agents/definitions?surface_filter=chat".to_owned(),
+            "/api/agents/definitions?surface_filter=persona".to_owned(),
             listing(vec![beta_item()]),
         ),
         (
