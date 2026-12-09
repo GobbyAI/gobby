@@ -39,6 +39,11 @@ pub fn hub_application_prefix(token: &str) -> String {
     format!("gobby-hub-{token}-")
 }
 
+/// Mirror Python `Path(p).expanduser().resolve()`.
+pub fn resolve_user_path(path: &Path) -> PathBuf {
+    resolve_lenient(&expand_user(path))
+}
+
 /// Python's `expanduser`: a leading `~` names the user's home.
 fn expand_user(path: &Path) -> PathBuf {
     let mut components = path.components();
