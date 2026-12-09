@@ -535,3 +535,19 @@ fn agy_first_and_repeated_start_banner() {
         assert_eq!(output, json!({"injectSteps":[{"userMessage":expected}]}));
     }
 }
+
+#[test]
+fn agy_inbound_hook_names_match_exact_provider_spelling() {
+    for (hook, expected) in [
+        ("PostInvocation", HookEventType::AfterAgent),
+        ("after_agent", HookEventType::Notification),
+    ] {
+        let event = translate_without_transcript(
+            EpochScope::Local,
+            &invocation(hook, Some("Summarize the notes."), 0),
+        )
+        .expect("ordinary completion event");
+        assert_eq!(event.event_type, expected, "{hook}");
+        assert_eq!(event.metadata.get("_native_hook_type"), Some(&json!(hook)));
+    }
+}
