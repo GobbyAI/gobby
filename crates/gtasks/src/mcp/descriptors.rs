@@ -81,3 +81,20 @@ pub(super) const REMOVE_DEPENDENCY_DESCRIPTION: &str = r#"Remove a dependency be
 pub(super) const REMOVE_DEPENDENCY_BRIEF: &str =
     r#"Remove a dependency between tasks. Requires: task_id, depends_on"#;
 pub(super) const REMOVE_DEPENDENCY_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"The dependent task: #N, N (seq_num), path (1.2.3), or UUID"},"depends_on":{"type":"string","description":"The blocker task to unlink: #N, N (seq_num), path (1.2.3), or UUID"}},"required":["task_id","depends_on"]}"#;
+
+// ---- gobby-tasks-ops operator extensions (no Python MCP equivalent; dormant)
+pub(super) const DOCTOR_TASKS_DESCRIPTION: &str = r#"Check task integrity across all projects. Reports orphan dependencies, tasks whose project is gone and dependency cycles, and fails when any is found. Operator only."#;
+pub(super) const DOCTOR_TASKS_BRIEF: &str = r#"Check task integrity across all projects."#;
+pub(super) const DOCTOR_TASKS_SCHEMA: &str =
+    r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+pub(super) const GET_TASK_STATS_DESCRIPTION: &str = r#"Count a project's tasks. Returns totals by state, priority and type, with claimed, unclaimed, closed, escalated, ready and blocked counts. Operator only."#;
+pub(super) const GET_TASK_STATS_BRIEF: &str = r#"Count a project's tasks. Requires: project"#;
+pub(super) const GET_TASK_STATS_SCHEMA: &str = r#"{"type":"object","properties":{"project":{"type":"string","description":"Project name or UUID"}},"required":["project"],"additionalProperties":false}"#;
+pub(super) const GET_VALIDATION_HISTORY_DESCRIPTION: &str = r#"Get a task's validation history. Returns each iteration's status, feedback, issues and time in iteration order. Operator only."#;
+pub(super) const GET_VALIDATION_HISTORY_BRIEF: &str =
+    r#"Get a task's validation history. Requires: task_id"#;
+pub(super) const GET_VALIDATION_HISTORY_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"}},"required":["task_id"],"additionalProperties":false}"#;
+pub(super) const RESTORE_TASKS_DESCRIPTION: &str = r#"Restore a project's tasks from its backup. Reads only the project's default hub backup, <gobby home>/backups/<project-uuid>/tasks.jsonl; an existing task changes only when the backup copy is newer, recorded evidence is kept, and a missing backup file is an error. Operator only."#;
+pub(super) const RESTORE_TASKS_BRIEF: &str =
+    r#"Restore a project's tasks from its backup. Requires: project"#;
+pub(super) const RESTORE_TASKS_SCHEMA: &str = r#"{"type":"object","properties":{"project":{"type":"string","description":"Project name or UUID"}},"required":["project"],"additionalProperties":false}"#;

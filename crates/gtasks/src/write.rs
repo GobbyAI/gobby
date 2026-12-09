@@ -7,6 +7,7 @@
 //! proxied to Python until their shared contracts land (plan sections 2 and 8).
 
 use std::fmt;
+use std::path::PathBuf;
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
@@ -15,11 +16,13 @@ use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
 
 pub mod annotations;
+pub mod backup;
 pub mod claims;
 pub mod comments;
 pub mod create;
 pub mod crud;
 pub mod dependencies;
+pub mod ops;
 pub mod sweep;
 pub(crate) mod task_history;
 pub mod transitions;
@@ -74,6 +77,14 @@ pub enum WriteError {
     /// The claimant has unclaimed edits a claim would adopt; adoption is not ported (S8).
     /// Nothing is written.
     UnadoptedEdits { session_id: String },
+    /// A backup could not be written (`TaskBackupError`); the text is Python's message.
+    Backup(String),
+    /// A backup file failed validation or could not be applied (`TaskRestoreError`); the
+    /// text is Python's message. Nothing is restored.
+    Restore(String),
+    /// The restore found no backup file at its path. Python's restore returns zero here;
+    /// the public tool refuses instead.
+    BackupMissing(PathBuf),
     /// The transaction itself failed, including a stale write fence.
     Transaction(TransactionError),
 }
@@ -139,6 +150,10 @@ impl fmt::Display for WriteError {
                 "Session {session_id} has unclaimed edits; native claims cannot adopt them \
                  until the shared edit ledger lands"
             ),
+            Self::Backup(message) | Self::Restore(message) => f.write_str(message),
+            Self::BackupMissing(path) => {
+                write!(f, "No task backup file found at {}", path.display())
+            }
             Self::Transaction(error) => error.fmt(f),
         }
     }

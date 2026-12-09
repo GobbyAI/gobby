@@ -62,6 +62,10 @@ pub enum Slot {
     OpsAffectedFiles,
     OpsArtifacts,
     OpsReindex,
+    OpsDoctor,
+    OpsStats,
+    OpsValidationHistory,
+    OpsRestore,
     OpsLanding,
     HubIdentity,
     HubProjects,
@@ -170,6 +174,26 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
         fragment(Slot::TasksCrud, write::crud),
         fragment(Slot::TasksLifecycle, write::lifecycle),
         fragment(Slot::TasksDependency, write::dependency),
+    ]
+}
+
+/// The operator extensions on `gobby-tasks-ops`. They have no Python MCP equivalent, so no
+/// production listing composes them; each admits only the operator.
+pub fn operator_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    let fragment = |slot, build| Fragment {
+        slot,
+        family: Box::new(Reads {
+            server: OPS_SERVER,
+            description: OPS_DESCRIPTION,
+            pool: Arc::clone(&pool),
+            build,
+        }),
+    };
+    vec![
+        fragment(Slot::OpsDoctor, write::doctor),
+        fragment(Slot::OpsStats, write::stats),
+        fragment(Slot::OpsValidationHistory, write::validation_history),
+        fragment(Slot::OpsRestore, write::restore),
     ]
 }
 

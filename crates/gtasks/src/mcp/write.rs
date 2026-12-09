@@ -5,6 +5,9 @@
 //! `delete_task` act for the calling session (its project, claim and authority checks), and
 //! no native source of caller provenance has landed yet: each refuses the whole call and
 //! names that wait rather than run a subset of Python's checks.
+//!
+//! The four operator extensions on `gobby-tasks-ops` (doctor, stats, validation history,
+//! restore) have no Python MCP equivalent and are composed by no production listing.
 
 use std::sync::Arc;
 
@@ -21,10 +24,62 @@ recorded!(CreateTask, CREATE_TASK_SCHEMA);
 recorded!(DeleteTask, DELETE_TASK_SCHEMA);
 recorded!(AddDependency, ADD_DEPENDENCY_SCHEMA);
 recorded!(RemoveDependency, REMOVE_DEPENDENCY_SCHEMA);
+recorded!(DoctorTasks, DOCTOR_TASKS_SCHEMA);
+recorded!(GetTaskStats, GET_TASK_STATS_SCHEMA);
+recorded!(GetValidationHistory, GET_VALIDATION_HISTORY_SCHEMA);
+recorded!(RestoreTasks, RESTORE_TASKS_SCHEMA);
 
 /// The refusal of a write that needs the caller's session.
 const CALLER_WAIT: &str = "waits on S1 caller provenance: the native daemon cannot yet \
                            establish the calling session, so this write stays with Python";
+
+/// `doctor_tasks`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn doctor(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<DoctorTasks, _, _>(
+        pool,
+        "doctor_tasks",
+        DOCTOR_TASKS_DESCRIPTION,
+        DOCTOR_TASKS_BRIEF,
+        |_, _, _| async { operator_stub("doctor_tasks") },
+    )]
+}
+
+/// `get_task_stats`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn stats(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<GetTaskStats, _, _>(
+        pool,
+        "get_task_stats",
+        GET_TASK_STATS_DESCRIPTION,
+        GET_TASK_STATS_BRIEF,
+        |_, _, _| async { operator_stub("get_task_stats") },
+    )]
+}
+
+/// `get_validation_history`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn validation_history(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<GetValidationHistory, _, _>(
+        pool,
+        "get_validation_history",
+        GET_VALIDATION_HISTORY_DESCRIPTION,
+        GET_VALIDATION_HISTORY_BRIEF,
+        |_, _, _| async { operator_stub("get_validation_history") },
+    )]
+}
+
+/// `restore_tasks`, an operator extension on `gobby-tasks-ops`.
+pub(super) fn restore(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<RestoreTasks, _, _>(
+        pool,
+        "restore_tasks",
+        RESTORE_TASKS_DESCRIPTION,
+        RESTORE_TASKS_BRIEF,
+        |_, _, _| async { operator_stub("restore_tasks") },
+    )]
+}
+
+fn operator_stub(name: &'static str) -> Result<Value, ToolError> {
+    Err(raised(WriteError::NotImplemented(name)))
+}
 
 pub(super) fn crud(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     vec![tool::<CreateTask, _, _>(
