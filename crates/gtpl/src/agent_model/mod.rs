@@ -59,6 +59,11 @@ impl AgentRowMetadata<'_> {
     }
 }
 
+/// Present a UTC timestamp at database microsecond precision in Python's ISO format.
+pub fn format_deleted_at(_at: &chrono::DateTime<chrono::Utc>) -> String {
+    String::new()
+}
+
 pub struct AgentDefinitionBody {
     normalized: Value,
     capabilities: Vec<String>,

@@ -2921,6 +2921,7 @@ name = "gobby-templates"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "chrono",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",

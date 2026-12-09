@@ -6,11 +6,32 @@ use gobby_core::capabilities::{
 };
 use gobby_templates::agent_model::{
     AgentDefinitionBody, AgentRowMetadata, EmbeddedDocumentError, FileCheckError, InputMode,
-    ValidationIssue, check_file, embedded_document,
+    ValidationIssue, check_file, embedded_document, format_deleted_at,
 };
 use serde_json::{Value, json};
 
 const BEHAVIOR_FLAG: &str = "synthetic_behavior";
+
+#[test]
+fn deleted_at_uses_python_utc_isoformat_microseconds() {
+    for (input, expected) in [
+        ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05+00:00"),
+        (
+            "2024-02-29T23:59:59.12Z",
+            "2024-02-29T23:59:59.120000+00:00",
+        ),
+        (
+            "1969-12-31T23:59:59.000001Z",
+            "1969-12-31T23:59:59.000001+00:00",
+        ),
+        ("2026-01-02T03:04:05.000000Z", "2026-01-02T03:04:05+00:00"),
+    ] {
+        let timestamp = chrono::DateTime::parse_from_rfc3339(input)
+            .unwrap()
+            .to_utc();
+        assert_eq!(format_deleted_at(&timestamp), expected);
+    }
+}
 
 #[test]
 fn ordinary_row_metadata_preserves_nullable_fields() {
