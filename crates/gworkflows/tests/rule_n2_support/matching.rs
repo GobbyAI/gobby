@@ -30,7 +30,7 @@ const MATCH_WITH_SEARCH: Option<MatchWithSearch> = Some(|request, search| {
     command_probes::match_with_search(request, search).expect("match request")
 });
 type ExactWordForm = fn(&CompiledPattern, &str) -> bool;
-const EXACT_WORD_FORM: Option<ExactWordForm> = None;
+const EXACT_WORD_FORM: Option<ExactWordForm> = Some(CompiledPattern::uses_exact_word_form);
 
 /// The validated, normalized agent body, as `AgentDefinitionBody.model_validate` reads it.
 fn agent_body(raw: &Value) -> Value {
