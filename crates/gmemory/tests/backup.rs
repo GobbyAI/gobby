@@ -191,6 +191,107 @@ async fn empty_export_keeps_existing_backup() {
     assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
 }
 
+#[cfg(unix)]
+struct PythonLock(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for PythonLock {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn atomic_export_and_python_sidecar_lock() {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+        time::Duration,
+    };
+
+    const SCRIPT: &str = r#"
+import sys
+from pathlib import Path
+from gobby.sync.jsonl_io import export_file_lock
+
+with export_file_lock(Path(sys.argv[1])):
+    print('ready', flush=True)
+    sys.stdin.read()
+"#;
+    let db = database(true).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let lock_path = path.with_file_name(".memories.jsonl.lock");
+    fs::write(&path, b"previous snapshot\n").unwrap();
+    fs::write(&lock_path, b"").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+    let write_open = fs::OpenOptions::new().write(true).open(&lock_path);
+    assert_eq!(
+        write_open.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut holder = PythonLock(
+        Command::new("uv")
+            .args(["run", "--no-sync", "python", "-c", SCRIPT])
+            .arg(&path)
+            .current_dir(&repository)
+            .env("PYTHONPATH", repository.join("src"))
+            .env("GOBBY_HOME", &backup.0)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("DATABASE_URL", db.url())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = holder.0.stdout.take().unwrap();
+    let ready = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        line
+    });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), ready)
+            .await
+            .unwrap()
+            .unwrap(),
+        "ready\n"
+    );
+
+    let mut export = Box::pin(family.backup_file_fixture(&path, Some(PROJECT), ready(())));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut export).await;
+    assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
+    drop(holder.0.stdin.take());
+    let status = holder.0.wait().unwrap();
+    assert!(status.success());
+    assert!(
+        early.is_err(),
+        "export must wait on the Python lock: {early:?}"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), export)
+            .await
+            .unwrap(),
+        Ok(1)
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    let row: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(row["id"], MEMORY);
+}
+
 fn incoming(id: &str, content: &str) -> Value {
     json!({
         "id": id, "project_id": PROJECT, "is_global": false, "type": "fact",
