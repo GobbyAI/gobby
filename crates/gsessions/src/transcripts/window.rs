@@ -45,23 +45,27 @@ pub fn render_window(
     format: CliFormat,
     session_id: &str,
     request: WindowRequest,
+    cache: Option<&Path>,
 ) -> io::Result<WindowResult> {
-    render_window_with_clock(path, format, session_id, request, Utc::now)
+    render_window_with_clock(path, format, session_id, request, cache, Utc::now)
 }
 
-/// Render a page with the same fallback clock for indexing and replay.
+/// Render a page with the same fallback clock for indexing and replay, keeping the index in
+/// `cache` when one is given and building it in memory otherwise. The caller names the
+/// cache directory, so nothing here writes under the Gobby home unasked.
 pub fn render_window_with_clock(
     path: &Path,
     format: CliFormat,
     session_id: &str,
     request: WindowRequest,
+    cache: Option<&Path>,
     clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
 ) -> io::Result<WindowResult> {
-    let index = if let Ok(home) = gobby_core::gobby_home() {
-        let cache = home.join("cache/transcript-indexes");
-        get_or_build_index_with_clock(path, &cache, format, session_id, clock.clone())?
-    } else {
-        build_index_with_clock(path, format, session_id, clock.clone())?
+    let index = match cache {
+        Some(cache) => {
+            get_or_build_index_with_clock(path, cache, format, session_id, clock.clone())?
+        }
+        None => build_index_with_clock(path, format, session_id, clock.clone())?,
     };
     let mut result = WindowResult {
         groups: Vec::new(),

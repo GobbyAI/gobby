@@ -87,11 +87,13 @@ fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_pr
                 "feedback",
                 "get_handoff",
                 "set_handoff",
+                "get_transcript_status",
+                "restore_session_transcript",
             ]
         )]
     );
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(table.entries().count(), 9);
+    assert_eq!(table.entries().count(), 11);
     assert!(
         table
             .entries()

@@ -330,14 +330,14 @@ fn resolve_path(path: &Path) -> Result<PathBuf, TranscriptReferenceError> {
 }
 
 /// The archive file name for a session, when its external id names one file.
-fn archive_file_name(external_id: &str) -> Option<String> {
+pub(crate) fn archive_file_name(external_id: &str) -> Option<String> {
     let admitted =
         !matches!(external_id, "" | "." | "..") && !external_id.contains(['/', '\\', '\0']);
     admitted.then(|| format!("{external_id}.jsonl.gz"))
 }
 
 /// Open a file for reading and admit it only when the handle is a regular file.
-fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError> {
+pub(crate) fn open_regular(path: &Path) -> Result<File, TranscriptReferenceError> {
     let mut options = File::options();
     options.read(true);
     // A FIFO opened without O_NONBLOCK waits for a writer; the handle check below

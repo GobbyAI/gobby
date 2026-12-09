@@ -26,6 +26,17 @@ pub struct TranscriptCounts {
     pub unparseable: bool,
 }
 
+/// The parser for an effective source; an unknown source reads as Claude.
+pub(crate) fn cli_format(source: &str) -> CliFormat {
+    match source {
+        "codex" => CliFormat::Codex,
+        "droid" => CliFormat::Droid,
+        "grok" => CliFormat::Grok,
+        "agy" => CliFormat::Agy,
+        _ => CliFormat::Claude,
+    }
+}
+
 pub fn strict_live_counts(
     path: &Path,
     stored_source: Option<&str>,
@@ -44,14 +55,7 @@ pub fn strict_live_counts(
         let refs: Vec<_> = sample.iter().map(String::as_str).collect();
         let source = resolve_effective_source(stored_source, Some(path), &refs)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        let format = match source.effective.as_str() {
-            "codex" => CliFormat::Codex,
-            "droid" => CliFormat::Droid,
-            "grok" => CliFormat::Grok,
-            "agy" => CliFormat::Agy,
-            _ => CliFormat::Claude,
-        };
-        let index = build_index(path, format, session_id)?;
+        let index = build_index(path, cli_format(&source.effective), session_id)?;
         Ok(TranscriptCounts {
             raw_record_count: index.raw_record_count,
             parsed_message_count: index.parsed_message_count,

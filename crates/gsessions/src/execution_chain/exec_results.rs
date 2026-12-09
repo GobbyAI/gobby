@@ -154,6 +154,20 @@ pub(super) fn decoded_results(value: &Value, serialized: bool) -> Vec<Map<String
             })
             .collect();
     }
+    result_objects(value, |nested| decoded_results(nested, false))
+}
+
+pub(super) fn structured_results(value: &Value) -> Vec<Map<String, Value>> {
+    if let Some(items) = value.as_array() {
+        return items.iter().flat_map(structured_results).collect();
+    }
+    result_objects(value, structured_results)
+}
+
+fn result_objects(
+    value: &Value,
+    visit: impl Fn(&Value) -> Vec<Map<String, Value>>,
+) -> Vec<Map<String, Value>> {
     let Some(result) = value.as_object() else {
         return Vec::new();
     };
@@ -170,7 +184,7 @@ pub(super) fn decoded_results(value: &Value, serialized: bool) -> Vec<Map<String
     WRAPPER_KEYS
         .into_iter()
         .filter_map(|key| result.get(key))
-        .map(|nested| decoded_results(nested, false))
+        .map(visit)
         .find(|nested| !nested.is_empty())
         .unwrap_or_default()
 }
@@ -183,7 +197,7 @@ pub(super) fn result_session_id(result: &Map<String, Value>) -> Option<String> {
     )
 }
 
-pub(crate) fn definitive_exit_code(result: &Map<String, Value>) -> Option<i64> {
+pub fn definitive_exit_code(result: &Map<String, Value>) -> Option<i64> {
     same_field(result, &EXIT_KEYS, Value::as_i64)
 }
 
