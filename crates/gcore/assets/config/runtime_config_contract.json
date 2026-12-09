@@ -6738,18 +6738,6 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 1000,
-      "description": "Maximum Turbo speech tokens to generate per utterance. Gobby defaults to the upstream 1000-token cap and relies on clause-level chunking to bound individual synthesis calls.",
-      "key": "voice.tts_chatterbox_max_generation_tokens",
-      "machineExport": false,
-      "namespace": "voice",
-      "secrecy": "none",
-      "type": "integer",
-      "visibility": "public"
-    },
-    {
-      "activation": "live",
-      "daemonKey": true,
       "default": 180,
       "description": "Maximum text characters per TTS synthesis chunk before splitting on clause boundaries or whitespace.",
       "key": "voice.tts_clause_max_chars",
@@ -6798,20 +6786,8 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 12.0,
-      "description": "Absolute torch-MPS memory cap (GB) for TTS, converted to an allocator fraction of Metal's recommended working set at model load.",
-      "key": "voice.tts_mps_memory_limit_gb",
-      "machineExport": false,
-      "namespace": "voice",
-      "secrecy": "none",
-      "type": "number",
-      "visibility": "public"
-    },
-    {
-      "activation": "live",
-      "daemonKey": true,
-      "default": "chatterbox",
-      "description": "TTS provider id: 'chatterbox' or 'crane' (external voice cloning).",
+      "default": "crane",
+      "description": "TTS provider ID. Crane uses an external service.",
       "key": "voice.tts_provider",
       "machineExport": false,
       "namespace": "voice",
@@ -6823,7 +6799,7 @@
       "activation": "live",
       "daemonKey": true,
       "default": "~/.gobby/voice/reference.wav",
-      "description": "Path to voice clone reference audio (10-20s WAV for supported providers).",
+      "description": "Path to a readable, nonempty WAV for voice cloning.",
       "key": "voice.tts_reference_audio",
       "machineExport": false,
       "namespace": "voice",
@@ -6835,7 +6811,7 @@
       "activation": "live",
       "daemonKey": true,
       "default": null,
-      "description": "Optional transcript of the reference audio. Providers that support higher-fidelity cloning can use it; others ignore it.",
+      "description": "Exact transcript of the reference audio, required by Crane for synthesis.",
       "key": "voice.tts_reference_text",
       "machineExport": false,
       "namespace": "voice",
@@ -6844,18 +6820,6 @@
         "string",
         "null"
       ],
-      "visibility": "public"
-    },
-    {
-      "activation": "live",
-      "daemonKey": true,
-      "default": 0.55,
-      "description": "TTS sampling randomness (0.1–1.0, Chatterbox).",
-      "key": "voice.tts_temperature",
-      "machineExport": false,
-      "namespace": "voice",
-      "secrecy": "none",
-      "type": "number",
       "visibility": "public"
     },
     {
@@ -7581,7 +7545,10 @@
       "memory.recall_signal_log_path",
       "memory.recall_signal_logging",
       "memory.shadow_relevance_judging",
-      "memory.use_fitted_recall_constants"
+      "memory.use_fitted_recall_constants",
+      "voice.tts_chatterbox_max_generation_tokens",
+      "voice.tts_mps_memory_limit_gb",
+      "voice.tts_temperature"
     ],
     "sections": [
       "memory_usefulness"

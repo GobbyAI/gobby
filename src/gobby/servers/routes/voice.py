@@ -78,8 +78,6 @@ def _audio_config_marker(config: Any) -> tuple[Any, ...]:
         getattr(voice, "tts_crane_url", None),
         getattr(voice, "tts_reference_audio", None),
         getattr(voice, "tts_reference_text", None),
-        getattr(voice, "tts_temperature", None),
-        getattr(voice, "tts_chatterbox_max_generation_tokens", None),
         getattr(voice, "tts_clause_max_chars", None),
         getattr(voice, "tts_device", None),
         getattr(voice, "stt_enabled", None),

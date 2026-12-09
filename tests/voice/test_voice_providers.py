@@ -12,7 +12,7 @@ from gobby.voice.tts import TTSProviderStatus
 pytestmark = pytest.mark.unit
 
 
-def _enabled_config(provider: str = "chatterbox") -> VoiceConfig:
+def _enabled_config(provider: str = "crane") -> VoiceConfig:
     return VoiceConfig(enabled=True, tts_provider=provider)
 
 
@@ -27,7 +27,7 @@ def test_provider_module_import_failure_has_actionable_public_reason(
     fields = providers.get_tts_provider_status(_enabled_config()).as_status_fields()
 
     assert fields["tts_available"] is False
-    assert fields["tts_reason"] == ("TTS provider module import failed: gobby.voice.tts_chatterbox")
+    assert fields["tts_reason"] == "TTS provider module import failed: gobby.voice.tts_crane"
 
 
 def test_missing_provider_class_has_actionable_public_reason(
@@ -43,7 +43,7 @@ def test_missing_provider_class_has_actionable_public_reason(
 
     assert fields["tts_available"] is False
     assert fields["tts_reason"] == (
-        "TTS provider class missing: gobby.voice.tts_chatterbox.ChatterboxTurboProvider"
+        "TTS provider class missing: gobby.voice.tts_crane.CraneTTSProvider"
     )
 
 
@@ -61,7 +61,7 @@ def test_unknown_provider_retains_existing_reason_without_importing(
 
 
 def test_successful_provider_retains_factory_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    expected = TTSProviderStatus(provider="chatterbox", available=True, reason="ready")
+    expected = TTSProviderStatus(provider="crane", available=True, reason="ready")
 
     class FakeProvider:
         def __init__(self, _config: VoiceConfig) -> None:
@@ -73,7 +73,7 @@ def test_successful_provider_retains_factory_status(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(
         providers,
         "import_module",
-        lambda _module_name: SimpleNamespace(ChatterboxTurboProvider=FakeProvider),
+        lambda _module_name: SimpleNamespace(CraneTTSProvider=FakeProvider),
     )
 
     assert providers.get_tts_provider_status(_enabled_config()) is expected

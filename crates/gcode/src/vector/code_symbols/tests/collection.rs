@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::sync::mpsc;
 
 #[test]
 fn collection_name_is_stable() {
@@ -81,4 +82,101 @@ fn delete_project_collection_rejects_invalid_collection_name() {
         err,
         VectorLifecycleError::InvalidCollectionName(_)
     ));
+}
+
+/// reqwest keeps a custom header such as `api-key` on a redirect to another origin.
+/// The module functions and the lifecycle each build their own client, so both are called.
+#[test]
+fn requests_with_the_api_key_do_not_follow_redirects() {
+    const KEY_HEADER: &str = "api-key: synthetic-qdrant-key";
+    type Call = fn(&QdrantConfig) -> Result<(), VectorLifecycleError>;
+    let calls: [(&str, Call); 2] = [
+        ("list collections", |qdrant| {
+            list_code_symbol_collections(qdrant).map(drop)
+        }),
+        ("lifecycle get collection", |qdrant| {
+            CodeSymbolVectorLifecycle::new(
+                "project-1".to_string(),
+                qdrant.clone(),
+                EmbeddingConfig {
+                    api_base: "http://127.0.0.1:9/v1".to_string(),
+                    model: "unused".to_string(),
+                    api_key: None,
+                    query_prefix: None,
+                    timeout_seconds: 10,
+                },
+                CodeVectorSettings::with_vector_dim(Some(3)),
+            )?
+            .collection_exists()
+            .map(drop)
+        }),
+    ];
+
+    let observed = calls.map(|(name, call)| {
+        let (target, redirected) = recording_target();
+        let (url, first) = redirect_once(format!("{target}/redirected"));
+        let refused = call(&QdrantConfig {
+            url: Some(url),
+            api_key: Some("synthetic-qdrant-key".to_string()),
+        })
+        .is_err_and(|error| matches!(error, VectorLifecycleError::QdrantHttp { status: 307, .. }));
+
+        let sent_key = first
+            .join()
+            .expect("join the first listener")
+            .contains(KEY_HEADER);
+        let redirected: Vec<String> = redirected.try_iter().collect();
+        let leaked_key = redirected
+            .iter()
+            .any(|request| request.contains(KEY_HEADER));
+        (name, sent_key, redirected.len(), leaked_key, refused)
+    });
+
+    assert_eq!(
+        observed,
+        calls.map(|(name, _)| (name, true, 0, false, true)),
+        "(call, key sent to Qdrant, redirected requests, key sent to the target, 307 returned)"
+    );
+}
+
+/// Answers one request with a 307 to `location` and returns that request.
+fn redirect_once(location: String) -> (String, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the first listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set the first listener nonblocking");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let handle = thread::spawn(move || {
+        let mut stream =
+            accept_with_timeout(&listener, Duration::from_secs(5)).expect("accept request");
+        let request = read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write redirect");
+        request
+    });
+    (url, handle)
+}
+
+/// Records each request before answering it, so a followed redirect is always seen.
+fn recording_target() -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the redirect target");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept redirected request");
+            if sender.send(read_http_request(&mut stream)).is_err() {
+                break;
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .expect("write response");
+        }
+    });
+    (url, receiver)
 }

@@ -1,0 +1,25 @@
+{
+  "chunk": "A1-RUNTIME",
+  "rows": [
+    {
+      "row": "HTTP GET /api/runtime/config",
+      "status": "done",
+      "evidence": "red 11a2c73c9a495a4ad077577e341c17d8e645cc72 green b8ab21dc8a6d02ad604ddf8549cc75c7d37a59c5 test cargo nextest run -p gobby-runtime -E 'binary(suite) & test(/^(config|grant)::/)'"
+    },
+    {
+      "row": "HTTP POST /api/runtime/handshake",
+      "status": "done",
+      "evidence": "red ed58365f5b1a95ecb647dc37e6bf0948899eb93a green dcdbd25c5b14d7196096608f1a6a7f8849117e66 test cargo nextest run -p gobby-runtime -p gobby-daemon -E '(package(gobby-runtime) & binary(suite) & test(/^handshake_managed::/)) | (package(gobby-daemon) & binary(suite) & test(/^admission_renewal::/))'"
+    },
+    {
+      "row": "HTTP POST /api/runtime/handshake/challenge",
+      "status": "done",
+      "evidence": "red fc1347ad8f684ca8418f88da36e763dcd625b6d2 green 1dd86d863b84286096693d6b447e0b9ebbad21d2 test cargo nextest run -p gobby-runtime -p gobby-daemon -E '(package(gobby-runtime) & binary(suite) & test(/^challenge::/)) | (package(gobby-daemon) & binary(suite) & test(/^admission_runtime_public::/))'"
+    },
+    {
+      "row": "HTTP POST /api/runtime/signed-request/nonce",
+      "status": "partial",
+      "evidence": "Built dormant: the runtime_signed family claims the route only while gruntime::signed::native_owner() is true, so the shipped default proxies it to Python (admission_signed::nonce_route_proxied_while_dormant). Reds 22ca58c6a141e67429d130f08e718c9aeec2299d and a3c9a71e2b92c86d376179fb69c7c660071adb44, green 87802fdb0c05c913c11dc478d7f56eecb3350f13; JSON encodings red 3f9514be006884edf6e6a3587de012b72b4c513f, green 57dc331bfc234848a62334c85003e11fc6243037. Done when the CP-WAVE1-CUT carrier commit flips runtime_signed's owner flag together with both spenders (gobby#23088 rulings 6eec50db, 7a077021). Proof: cargo nextest run -p gobby-runtime -p gobby-daemon -E '(package(gobby-runtime) & binary(suite) & test(/^signed::/)) | (package(gobby-daemon) & binary(suite) & test(/^admission_signed::/))'."
+    }
+  ]
+}

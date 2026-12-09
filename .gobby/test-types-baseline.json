@@ -5641,16 +5641,6 @@
       "test_name": ""
     },
     {
-      "fingerprint": "tests/voice/test_tts_chatterbox.py::::mypy:override",
-      "issue_code": "mypy:override",
-      "line": 376,
-      "message": "Return type \"Coroutine[Any, Any, bool]\" of \"acquire\" incompatible with return type \"Coroutine[Any, Any, Literal[True]]\" in supertype \"asyncio.locks.Lock\"",
-      "occurrences": 1,
-      "path": "tests/voice/test_tts_chatterbox.py",
-      "severity": "high",
-      "test_name": ""
-    },
-    {
       "fingerprint": "tests/voice/test_voice_config.py::::mypy:no-untyped-def",
       "issue_code": "mypy:no-untyped-def",
       "line": 14,

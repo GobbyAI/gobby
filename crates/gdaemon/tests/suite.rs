@@ -61,6 +61,12 @@ mod admission_signed;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[cfg(unix)]
+mod ag4_checkouts_admission;
+
+#[path = "ai_family_shells.rs"]
+mod ai_family_shells;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
@@ -151,6 +157,10 @@ mod mcp_compare_tools;
 #[path = "mcp_completion.rs"]
 mod mcp_completion;
 
+#[path = "mcp_confined_lists.rs"]
+#[cfg(unix)]
+mod mcp_confined_lists;
+
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
 mod mcp_discovery;
@@ -237,6 +247,15 @@ mod node_internal_route;
 #[path = "nodes.rs"]
 mod nodes;
 
+#[path = "obs_family.rs"]
+mod obs_family;
+
+#[path = "obs_observations.rs"]
+mod obs_observations;
+
+#[path = "obs_periodic.rs"]
+mod obs_periodic;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 
@@ -279,6 +298,9 @@ mod service_drain;
 
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
+
+#[path = "src_admission.rs"]
+mod src_admission;
 
 #[path = "startup_hub.rs"]
 mod startup_hub;

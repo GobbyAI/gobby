@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess  # nosec B404 # exceptions from fixed Git inspection commands
 from typing import Any, Literal, cast
 
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
@@ -16,6 +17,7 @@ from gobby.mcp_proxy.tools.worktrees._landing_fork import (
 from gobby.mcp_proxy.tools.worktrees._merge_fallback import (
     _non_gobby_dirty_paths,
     _non_gobby_status_lines,
+    gobby_stash_needed,
     land_by_fast_forward,
     staged_paths,
 )
@@ -524,9 +526,27 @@ def create_sync_registry(ctx: RegistryContext) -> InternalToolRegistry:
 
             # Fast-forward landing preserves staged entries without modifying the target.
             # Avoid stashing when a staged .gobby/ path selected that landing.
-            if not any(
+            should_stash = not any(
                 path == ".gobby" or path.startswith(".gobby/") for path in target_staged_paths
-            ):
+            )
+            if should_stash:
+                try:
+                    should_stash = await run_to_completion(
+                        gobby_stash_needed(resolved_git_mgr, merge_cwd)
+                    )
+                except subprocess.CalledProcessError as error:
+                    detail = error.stderr or error.output or str(error)
+                    return {
+                        "success": False,
+                        "error": f"Failed to inspect target checkout .gobby files: {detail}",
+                        "step": "stash",
+                        "worktree_path": wt_path,
+                        "project_path": repo_path,
+                        "target_worktree_path": target_worktree_path,
+                        "source_branch": effective_source,
+                        "target_branch": merge_target,
+                    }
+            if should_stash:
                 # Stash dirty .gobby/ sync files and retain the exact object identity.
                 stash_marker = new_stash_marker("merge-worktree")
                 stash_head_before = await run_to_completion(

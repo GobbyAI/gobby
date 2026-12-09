@@ -43,7 +43,7 @@ pub struct LookedUpProject {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct GlobalPruneOutcome {
     #[serde(default)]
     pub completed: Vec<String>,
@@ -185,7 +185,7 @@ pub fn post_code_index_prune(
     retention_days: u32,
 ) -> Result<GlobalPruneOutcome, CliError> {
     let url = join_daemon_url("/api/code-index/prune")?;
-    let request = apply_bearer_header(ureq::post(&url).timeout(PRUNE_TIMEOUT));
+    let request = apply_bearer_header(daemon_agent().post(&url).timeout(PRUNE_TIMEOUT));
     let response = request
         .send_json(json!({
             "force": force,
@@ -197,11 +197,17 @@ pub fn post_code_index_prune(
 
 fn fetch_projects() -> Result<Vec<ProjectListing>, CliError> {
     let url = join_daemon_url("/api/projects")?;
-    let request = apply_bearer_header(ureq::get(&url).timeout(REQUEST_TIMEOUT));
+    let request = apply_bearer_header(daemon_agent().get(&url).timeout(REQUEST_TIMEOUT));
     let response = request
         .call()
         .map_err(|error| classify_transport(error, DaemonRequestKind::Projects))?;
     read_json(response, DaemonRequestKind::Projects)
+}
+
+/// A client of the daemon follows no redirect: ureq keeps custom headers on one.
+/// A 3xx then reaches `read_json`'s status error.
+fn daemon_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).build()
 }
 
 fn join_daemon_url(path: &str) -> Result<String, CliError> {
@@ -432,6 +438,72 @@ mod tests {
                     assert_eq!(error.exit_status, 2);
                 }
             },
+        );
+    }
+
+    /// Answers one request with `status` and `headers`, after sending `name`.
+    fn answer_once(
+        name: &'static str,
+        status: &str,
+        headers: String,
+        sender: std::sync::mpsc::Sender<&'static str>,
+    ) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let response =
+            format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept a request");
+            BufReader::new(&stream)
+                .lines()
+                .map(|line| line.expect("read a header line"))
+                .take_while(|line| !line.is_empty())
+                .for_each(drop);
+            sender.send(name).expect("record the request");
+            stream
+                .write_all(response.as_bytes())
+                .expect("write the response");
+        });
+        url
+    }
+
+    /// ureq keeps custom headers on a redirect, and a daemon client follows none.
+    #[test]
+    fn daemon_requests_do_not_follow_redirects() {
+        let home = tempfile::tempdir().unwrap();
+        let outcomes = ["/api/projects", "/api/code-index/prune"].map(|path| {
+            let (sender, requests) = std::sync::mpsc::channel();
+            let target = answer_once("target", "200 OK", String::new(), sender.clone());
+            let daemon = answer_once(
+                "daemon",
+                "302 Found",
+                format!("Location: {target}{path}\r\n"),
+                sender,
+            );
+            temp_env::with_vars(
+                [
+                    ("GOBBY_HOME", Some(home.path().as_os_str())),
+                    ("GOBBY_DAEMON_URL", Some(std::ffi::OsStr::new(&daemon))),
+                ],
+                || {
+                    let code = match path {
+                        "/api/projects" => list_projects().err().map(|error| error.code),
+                        _ => post_code_index_prune(false, 30)
+                            .err()
+                            .map(|error| error.code),
+                    };
+                    (code, requests.try_iter().collect::<Vec<_>>())
+                },
+            )
+        });
+        assert_eq!(
+            outcomes,
+            [
+                (Some("project_request"), vec!["daemon"]),
+                (Some("prune_request"), vec!["daemon"]),
+            ],
+            "(error code returned, listeners each request reached)"
         );
     }
 }

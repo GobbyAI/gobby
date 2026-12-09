@@ -37,14 +37,17 @@ def _index_snapshot(repo: Path, path: str) -> tuple[str, str, bytes]:
     )
 
 
-def _repo_with_feature(tmp_path: Path) -> tuple[Path, Path, WorktreeGitManager, MagicMock]:
+def _repo_with_feature(
+    tmp_path: Path, *, track_gobby: bool = True
+) -> tuple[Path, Path, WorktreeGitManager, MagicMock]:
     repo = tmp_path / "repo"
     source_path = tmp_path / "feature-worktree"
     repo.mkdir()
     _init_git_repo(repo)
     _commit_file(repo, "base.txt", "base\n")
-    (repo / ".gobby").mkdir()
-    _commit_file(repo, ".gobby/project.json", "{}\n")
+    if track_gobby:
+        (repo / ".gobby").mkdir()
+        _commit_file(repo, ".gobby/project.json", "{}\n")
     _git(repo, "branch", "-M", "main")
     _git(repo, "worktree", "add", "-b", "feature/path", str(source_path), "main")
     _commit_file(source_path, "feature.txt", "feature\n")
@@ -132,14 +135,33 @@ async def test_overlapping_staged_target_file_is_rejected(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_clean_target_keeps_no_ff_merge_landing(tmp_path: Path) -> None:
-    repo, _, git_manager, ctx = _repo_with_feature(tmp_path)
+@pytest.mark.parametrize("track_gobby", [True, False])
+async def test_clean_target_keeps_no_ff_merge_landing(tmp_path: Path, track_gobby: bool) -> None:
+    repo, _, git_manager, ctx = _repo_with_feature(tmp_path, track_gobby=track_gobby)
 
     result = await _merge(ctx, git_manager)
 
     assert result["success"] is True
     assert result["landing"] == "merge"
     assert len(_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 3
+    assert (repo / "feature.txt").read_text(encoding="utf-8") == "feature\n"
+    assert _git(repo, "stash", "list") == ""
+
+
+@pytest.mark.asyncio
+async def test_clean_target_merges_with_untracked_gobby_path(tmp_path: Path) -> None:
+    repo, _, git_manager, ctx = _repo_with_feature(tmp_path, track_gobby=False)
+    (repo / ".gobby").mkdir()
+    (repo / ".gobby/project.json").write_text('{"local": true}\n', encoding="utf-8")
+
+    result = await _merge(ctx, git_manager)
+
+    assert result["success"] is True, result
+    assert result["landing"] == "merge"
+    assert len(_git(repo, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 3
+    assert (repo / "feature.txt").read_text(encoding="utf-8") == "feature\n"
+    assert (repo / ".gobby/project.json").read_text(encoding="utf-8") == '{"local": true}\n'
+    assert _git(repo, "stash", "list") == ""
 
 
 @pytest.mark.asyncio

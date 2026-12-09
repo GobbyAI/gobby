@@ -1,7 +1,7 @@
 # Crane TTS setup and recovery
 
-Crane is an optional external TTS provider. The repository default remains
-`chatterbox`. Gobby sends each normalized sentence and its reference audio to the
+Crane is Gobby's default TTS provider. Gobby sends each normalized sentence,
+its reference audio, and the reference transcript to the
 manually started service, then uses the existing WebSocket PCM playback path.
 Gobby never starts or stops the Crane process.
 
