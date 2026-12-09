@@ -49,7 +49,7 @@ pub(crate) const SANCTIONED_PATH: &str =
     "Message the owner via gobby-agents:send_message; claim_task if the claim is stale.";
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
-const CALLER_MISSING: &str = "auto_link_commits needs a verified caller.";
+const AUTO_LINK: &str = "auto_link_commits";
 const COORDINATOR_ONLY: &str = "Cannot auto_link_commits: a project-wide scan is coordinator-lane \
                                 only, and no verified coordinator capability is available.";
 const UNPROVEN_DISCOVERY: &str = "Cannot prove automatically discovered commit path ownership.";
@@ -203,9 +203,14 @@ enum Verified<'a> {
     Operator { project: &'a str, machine: &'a str },
 }
 
-fn verified(ctx: &ToolContext) -> Result<Verified<'_>, CommitError> {
+/// The Rust-only refusal for a call without verified provenance, under the tool's name.
+fn caller_missing(tool: &str) -> CommitError {
+    refused(CALLER_REQUIRED, format!("{tool} needs a verified caller."))
+}
+
+fn verified<'a>(ctx: &'a ToolContext, tool: &str) -> Result<Verified<'a>, CommitError> {
     let Some(caller) = &ctx.caller else {
-        return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
+        return Err(caller_missing(tool));
     };
     Ok(match caller {
         ToolCaller::Session {
@@ -227,7 +232,7 @@ fn verified(ctx: &ToolContext) -> Result<Verified<'_>, CommitError> {
             // The dispatcher's project and machine are the Operator's scope; without them
             // the call has no proven scope.
             let (Some(project), Some(machine)) = (&ctx.project_id, &ctx.machine_id) else {
-                return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
+                return Err(caller_missing(tool));
             };
             Verified::Operator {
                 project: project.as_str(),
@@ -235,7 +240,7 @@ fn verified(ctx: &ToolContext) -> Result<Verified<'_>, CommitError> {
             }
         }
         ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } | ToolCaller::DaemonOwned { .. } => {
-            return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
+            return Err(caller_missing(tool));
         }
     })
 }
@@ -249,11 +254,12 @@ async fn session_provenance(
     session: &str,
     project: &str,
     current: &str,
+    tool: &str,
 ) -> Result<String, CommitError> {
     let (Some(dispatched_session), Some(dispatched_project), Some(dispatched_machine)) =
         (&ctx.session_id, &ctx.project_id, &ctx.machine_id)
     else {
-        return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
+        return Err(caller_missing(tool));
     };
     if dispatched_session.as_str() != session {
         return Err(refused(
@@ -353,7 +359,7 @@ pub(crate) async fn authorize_auto_link(
         }
         Actor::External(ctx) => ctx,
     };
-    let principal = verified(ctx)?;
+    let principal = verified(ctx, AUTO_LINK)?;
     let (session, verified_project) = match principal {
         Verified::Session { session, project } => (Some(session), project),
         Verified::Operator { project, .. } => (None, project),
@@ -378,7 +384,7 @@ pub(crate) async fn authorize_auto_link(
     // Provenance holds before any lane, for every operation.
     let caller_machine = match principal {
         Verified::Session { session, project } => {
-            session_provenance(client, ctx, session, project, current).await?
+            session_provenance(client, ctx, session, project, current, AUTO_LINK).await?
         }
         Verified::Operator { machine, .. } => machine.to_owned(),
     };
@@ -396,6 +402,56 @@ pub(crate) async fn authorize_auto_link(
         )
         .await;
     };
+    let task = named_task(
+        client,
+        reference,
+        project,
+        current,
+        &caller_machine,
+        cwd,
+        "Invalid task_id: ",
+    )
+    .await?;
+    let claim_actor = caller_claim(client, &task, session, AUTO_LINK).await?;
+    let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), task.id.clone()].into();
+    if let Some(seq) = task.seq {
+        accepted_refs.insert(format!("#{seq}"));
+        accepted_refs.insert(seq.to_string());
+    }
+    Ok(AuthorizedAutoLink {
+        project_id: project.to_owned(),
+        project_name: project_name(client, project).await?,
+        task: Some(AuthorizedTask {
+            id: task.id,
+            display_ref: task.display_ref,
+            accepted_refs,
+        }),
+        cwd: task.checkout,
+        claim_actor,
+    })
+}
+
+/// A task a verified caller named, inside its verified project, with its validated checkout.
+#[derive(Debug)]
+struct NamedTask {
+    id: String,
+    seq: Option<i32>,
+    display_ref: String,
+    owner: Option<String>,
+    checkout: PathBuf,
+}
+
+/// Resolve the caller's task reference in its project, then the task's checkout, in
+/// Python's order. `missing` prefixes the refusal for a task gone after resolution.
+async fn named_task(
+    client: &Client,
+    reference: &str,
+    project: &str,
+    current: &str,
+    caller_machine: &str,
+    project_path: Option<&str>,
+    missing: &str,
+) -> Result<NamedTask, CommitError> {
     let id = match resolve_mcp_task_reference(client, reference, Some(project)).await? {
         Ok(id) => id,
         Err(message) => {
@@ -412,7 +468,7 @@ pub(crate) async fn authorize_auto_link(
     else {
         return Err(refused(
             INVALID_TASK,
-            format!("Invalid task_id: Task {reference} not found"),
+            format!("{missing}Task {reference} not found"),
         ));
     };
     let task_project: String = row.try_get(0)?;
@@ -428,49 +484,42 @@ pub(crate) async fn authorize_auto_link(
         task_id: &id,
         project_id: project,
         current_machine: current,
-        caller_machine: Some(&caller_machine),
-        project_path: cwd,
+        caller_machine: Some(caller_machine),
+        project_path,
     };
     let checkout = resolve_task_repo_path(client, &scope)
         .await?
         .map_err(path_refusal)?;
-    let task_ref = display_ref(&id, seq);
-    let claim_actor = match session {
-        None => ClaimActor::Operator,
-        Some(session) => {
-            let delegated = match owner.as_deref() {
-                Some(owner) if owner != session => client
-                    .query_opt(DELEGATED, &[&id, &session, &owner])
-                    .await?
-                    .is_some(),
-                _ => false,
-            };
-            claim_decision(
-                "auto_link_commits",
-                &task_ref,
-                owner.as_deref(),
-                Some(session),
-                delegated,
-            )?;
-            ClaimActor::Caller(Some(session.to_owned()))
-        }
-    };
-    let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), id.clone()].into();
-    if let Some(seq) = seq {
-        accepted_refs.insert(format!("#{seq}"));
-        accepted_refs.insert(seq.to_string());
-    }
-    Ok(AuthorizedAutoLink {
-        project_id: project.to_owned(),
-        project_name: project_name(client, project).await?,
-        task: Some(AuthorizedTask {
-            id,
-            display_ref: task_ref,
-            accepted_refs,
-        }),
-        cwd: checkout,
-        claim_actor,
+    Ok(NamedTask {
+        display_ref: display_ref(&id, seq),
+        id,
+        seq,
+        owner,
+        checkout,
     })
+}
+
+/// The caller's claim standing on `task` for `tool`: an Operator holds every task in its
+/// project; a session needs the claim, no claim, or a delegation from the holder.
+async fn caller_claim(
+    client: &Client,
+    task: &NamedTask,
+    session: Option<&str>,
+    tool: &str,
+) -> Result<ClaimActor, CommitError> {
+    let Some(session) = session else {
+        return Ok(ClaimActor::Operator);
+    };
+    let owner = task.owner.as_deref();
+    let delegated = match owner {
+        Some(owner) if owner != session => client
+            .query_opt(DELEGATED, &[&task.id, &session, &owner])
+            .await?
+            .is_some(),
+        _ => false,
+    };
+    claim_decision(tool, &task.display_ref, owner, Some(session), delegated)?;
+    Ok(ClaimActor::Caller(Some(session.to_owned())))
 }
 
 /// Admit a project-wide scan in the project's validated checkout.

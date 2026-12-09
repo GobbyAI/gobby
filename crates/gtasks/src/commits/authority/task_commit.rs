@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use gobby_core::mcp::ToolContext;
 use tokio_postgres::Client;
 
-use super::{ClaimActor, refused};
+use super::{
+    ClaimActor, REPO_PATH, SESSION_REQUIRED, Verified, caller_claim, named_task, refused,
+    session_provenance, verified,
+};
 use crate::commits::CommitError;
 
 /// `TaskToolErrorCode.SESSION_REQUIRED` text for an unlink without a session.
@@ -65,11 +68,47 @@ pub(crate) async fn authorize_task_commit(
     ctx: &ToolContext,
     request: &TaskCommitRequest<'_>,
 ) -> Result<AuthorizedTaskCommit, CommitError> {
-    let _ = (client, ctx, request);
-    Err(refused(
-        "PENDING",
-        "Task commit admission is not implemented.",
-    ))
+    let tool = request.action.name();
+    let current = request.current_machine;
+    let project_path = match request.project_path {
+        Some(path) => Some(
+            path.to_str()
+                .ok_or_else(|| refused(REPO_PATH, "project_path is not valid UTF-8"))?,
+        ),
+        None => None,
+    };
+    // Provenance holds before any lane, as for auto-link.
+    let (session, project, caller_machine) = match verified(ctx, tool)? {
+        Verified::Session { session, project } => (
+            Some(session),
+            project,
+            session_provenance(client, ctx, session, project, current, tool).await?,
+        ),
+        Verified::Operator { project, machine } => (None, project, machine.to_owned()),
+    };
+    // `_get_task_and_repo_path`: the task, then its checkout.
+    let task = named_task(
+        client,
+        request.task_ref,
+        project,
+        current,
+        &caller_machine,
+        project_path,
+        "",
+    )
+    .await?;
+    // Unlink needs a session before claim authority, even on an unclaimed task.
+    if request.action == CommitAction::Unlink && session.is_none() {
+        return Err(refused(SESSION_REQUIRED, UNLINK_SESSION));
+    }
+    let claim_actor = caller_claim(client, &task, session, tool).await?;
+    Ok(AuthorizedTaskCommit {
+        task_id: task.id,
+        display_ref: task.display_ref,
+        checkout: task.checkout,
+        claim_actor,
+        session: session.map(str::to_owned),
+    })
 }
 
 #[cfg(test)]
