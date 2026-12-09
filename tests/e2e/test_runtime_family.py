@@ -143,6 +143,7 @@ class ManagedFlow:
     generations: tuple[int, int, int] | None = None
     capability_valid: bool = False
     presented: int | None = None
+    refusal: str | None = None
 
 
 @pytest.fixture
@@ -179,6 +180,9 @@ def managed(
         run_id=str(uuid.uuid4()),
     )
     runs.start(run.id)
+    # Managed issuance admits a session only when its agent_run_id names the claimed run.
+    linked = sessions.update_terminal_pickup_metadata(child.id, agent_run_id=run.id)
+    assert linked is not None and linked.agent_run_id == run.id
     signing_key = read_managed_signing_key(daemon_instance.gobby_home / "bootstrap.yaml")
     assert signing_key
     token = issue_agent_api_token(
@@ -423,6 +427,7 @@ def test_managed_handshake_and_rotation_survive_backend_kill(
             first = client.post(HANDSHAKE, json=body, headers=managed.headers())
             observed = ManagedFlow(_managed_challenge(client, managed), first.status_code)
             if first.status_code != 200:
+                observed.refusal = first.text
                 return observed
             g1 = GrantBundle.model_validate(first.json()["grant"])
             observed.execution_dir = execution.is_dir()
@@ -432,6 +437,7 @@ def test_managed_handshake_and_rotation_survive_backend_kill(
             second = client.post(HANDSHAKE, json=body, headers=managed.headers())
             observed.second = second.status_code
             if second.status_code != 200:
+                observed.refusal = second.text
                 return observed
             g2 = GrantBundle.model_validate(second.json()["grant"])
             rewritten = GrantBundle.model_validate_json((execution / "grant.json").read_bytes())
