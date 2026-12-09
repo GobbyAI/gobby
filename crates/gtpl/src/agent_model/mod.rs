@@ -31,6 +31,25 @@ pub struct ValidationIssue {
     pub message: String,
 }
 
+/// Ordinary presentation metadata supplied by a row reader.
+/// This projection neither reads the definition body nor decides access.
+pub struct AgentRowMetadata<'a> {
+    pub source: &'a str,
+    pub enabled: bool,
+    pub db_id: &'a str,
+    pub deleted_at: Option<&'a str>,
+    pub tags: Option<&'a [String]>,
+    pub sources: Option<&'a [String]>,
+    pub has_template_update: bool,
+}
+
+impl AgentRowMetadata<'_> {
+    /// Project row metadata independently of the definition document.
+    pub fn document(&self) -> Value {
+        Value::Null
+    }
+}
+
 pub struct AgentDefinitionBody {
     normalized: Value,
     capabilities: Vec<String>,

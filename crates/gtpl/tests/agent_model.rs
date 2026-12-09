@@ -5,12 +5,49 @@ use gobby_core::capabilities::{
     ALL_CAPABILITIES, MERGE_BASE_COMMITS, capabilities_contain, holds_capability,
 };
 use gobby_templates::agent_model::{
-    AgentDefinitionBody, EmbeddedDocumentError, FileCheckError, InputMode, ValidationIssue,
-    check_file, embedded_document,
+    AgentDefinitionBody, AgentRowMetadata, EmbeddedDocumentError, FileCheckError, InputMode,
+    ValidationIssue, check_file, embedded_document,
 };
 use serde_json::{Value, json};
 
 const BEHAVIOR_FLAG: &str = "synthetic_behavior";
+
+#[test]
+fn ordinary_row_metadata_preserves_nullable_fields() {
+    let tags = ["sample".to_owned()];
+    let sources: [String; 0] = [];
+    let metadata = AgentRowMetadata {
+        source: "installed",
+        enabled: true,
+        db_id: "synthetic-row",
+        deleted_at: None,
+        tags: Some(&tags),
+        sources: Some(&sources),
+        has_template_update: false,
+    };
+    assert_eq!(
+        metadata.document(),
+        json!({
+            "source": "installed", "enabled": true, "db_id": "synthetic-row",
+            "deleted_at": null, "tags": ["sample"], "sources": [], "has_template_update": false,
+        })
+    );
+    let deleted = AgentRowMetadata {
+        deleted_at: Some("2026-01-02T03:04:05+00:00"),
+        tags: None,
+        sources: None,
+        enabled: false,
+        has_template_update: true,
+        ..metadata
+    };
+    assert_eq!(
+        deleted.document(),
+        json!({
+            "source": "installed", "enabled": false, "db_id": "synthetic-row",
+            "deleted_at": "2026-01-02T03:04:05+00:00", "tags": null, "sources": null, "has_template_update": true,
+        })
+    );
+}
 
 fn definition(fields: Value) -> Value {
     let mut raw = json!({
