@@ -360,3 +360,70 @@ fn agent_run_terminal_outcomes_with_mock_port() {
         );
     }
 }
+
+#[test]
+fn processor_registration_contract_with_mock_port() {
+    use std::{
+        cell::RefCell,
+        path::{Path, PathBuf},
+    };
+
+    use super::{processor::SessionProcessor, session_end::LifecycleError};
+    use uuid::Uuid;
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Call {
+        Register(Uuid, PathBuf, String),
+        Unregister(Uuid),
+    }
+
+    struct FakeProcessor {
+        calls: RefCell<Vec<Call>>,
+        outcome: Result<(), LifecycleError>,
+    }
+    impl SessionProcessor for FakeProcessor {
+        fn register_session(
+            &self,
+            session_id: Uuid,
+            transcript_path: &Path,
+            source: &str,
+        ) -> Result<(), LifecycleError> {
+            self.calls.borrow_mut().push(Call::Register(
+                session_id,
+                transcript_path.to_owned(),
+                source.to_owned(),
+            ));
+            self.outcome
+        }
+
+        fn unregister_session(&self, session_id: Uuid) -> Result<(), LifecycleError> {
+            self.calls.borrow_mut().push(Call::Unregister(session_id));
+            self.outcome
+        }
+    }
+
+    let session_id = Uuid::from_u128(42);
+    let transcript_path = Path::new("/example/transcript.jsonl");
+    for outcome in [Ok(()), Err(LifecycleError::Unavailable)] {
+        let port = FakeProcessor {
+            calls: RefCell::new(Vec::new()),
+            outcome,
+        };
+        assert_eq!(
+            port.register_session(session_id, transcript_path, "example"),
+            outcome
+        );
+        assert_eq!(port.unregister_session(session_id), outcome);
+        assert_eq!(
+            port.calls.borrow().as_slice(),
+            &[
+                Call::Register(
+                    session_id,
+                    transcript_path.to_owned(),
+                    "example".to_owned(),
+                ),
+                Call::Unregister(session_id),
+            ]
+        );
+    }
+}
