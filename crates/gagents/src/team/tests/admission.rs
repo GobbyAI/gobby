@@ -387,9 +387,11 @@ fn admission_rechecks_its_caller_under_the_lock() {
     let fixture = RecordedAdmission::base();
     fixture.edit(|state| {
         state.on_lock = Some(|state| {
-            if let Some(execution) = state.executions.get_mut(E1) {
-                execution.status = "failed".to_owned();
-            }
+            state
+                .executions
+                .get_mut(E1)
+                .expect("the base fixture holds E1")
+                .status = "failed".to_owned();
         });
     });
     assert_eq!(
@@ -405,10 +407,12 @@ fn admission_rechecks_its_caller_under_the_lock() {
     let fixture = RecordedAdmission::base();
     fixture.edit(|state| {
         state.on_lock = Some(|state| {
-            if let Some(mut row) = state.steps.remove(ADMIT_ROW) {
-                row.id = "step-admit-2".to_owned();
-                state.steps.insert(row.id.clone(), row);
-            }
+            let mut row = state
+                .steps
+                .remove(ADMIT_ROW)
+                .expect("the base fixture holds E1's admit row");
+            row.id = "step-admit-2".to_owned();
+            state.steps.insert(row.id.clone(), row);
         });
     });
     assert_eq!(
@@ -416,6 +420,31 @@ fn admission_rechecks_its_caller_under_the_lock() {
         refused(
             Code::TeamCallerInvalid,
             "admit_team runs only from the calling execution's own admit step"
+        )
+    );
+    assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]));
+}
+
+#[test]
+fn admission_rechecks_its_caller_before_its_task_under_the_lock() {
+    // The caller stops and the task closes during one wait: the caller refusal wins, in the
+    // caller-then-task order admission checks before the lock.
+    let fixture = RecordedAdmission::base();
+    fixture.edit(|state| {
+        state.close_on_lock = Some("t-leaf".to_owned());
+        state.on_lock = Some(|state| {
+            state
+                .executions
+                .get_mut(E1)
+                .expect("the base fixture holds E1")
+                .status = "failed".to_owned();
+        });
+    });
+    assert_eq!(
+        block_on(admit_team(&fixture, &request())),
+        refused(
+            Code::TeamCallerInvalid,
+            format!("pipeline execution {E1} is not running")
         )
     );
     assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]));
