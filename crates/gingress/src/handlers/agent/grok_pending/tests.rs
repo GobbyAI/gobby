@@ -121,3 +121,60 @@ fn grok_paging_legacy_parts_mismatch_uses_complete_text() {
     assert_eq!(pages[0].text, entry.text);
     assert_eq!(pages[0].message_ids, entry.message_ids);
 }
+
+#[test]
+fn grok_paging_selects_ordered_prefix_and_reports_withheld_count() {
+    let mut briefing = PendingQueue::default();
+    let mut turn = PendingQueue::default();
+    for index in 0..65 {
+        briefing.enqueue(component(index, format!("briefing {index}")));
+    }
+    for index in 65..67 {
+        turn.enqueue(component(index, format!("turn {index}")));
+    }
+    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
+    assert_eq!(selected.pieces.len(), 64);
+    assert_eq!(selected.queued_after, 3);
+    for (index, (id, piece)) in selected.pieces.iter().enumerate() {
+        assert_eq!(id, &format!("context:example:{index}"));
+        assert_eq!(piece.part, "context");
+        assert_eq!(piece.body, format!("briefing {index}"));
+        assert_eq!((piece.number, piece.total), (0, 0));
+    }
+    assert_eq!(briefing.pending().len(), 65);
+    assert_eq!(turn.pending().len(), 2);
+}
+
+#[test]
+fn grok_paging_turn_budget_defers_first_nonfitting_and_suffix() {
+    let mut briefing = PendingQueue::default();
+    briefing.enqueue(component(0, "briefing".to_owned()));
+    let mut turn = PendingQueue::default();
+    turn.enqueue(component(1, "a".repeat(8_000)));
+    turn.enqueue(component(2, "b".repeat(8_000)));
+    turn.enqueue(component(3, "c".repeat(1_000)));
+    turn.enqueue(component(4, "small".to_owned()));
+    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
+    assert_eq!(selected.pieces.len(), 3);
+    assert_eq!(selected.queued_after, 2);
+    assert_eq!(selected.pieces[2].0, "context:example:2");
+    assert_eq!(turn.pending().len(), 4);
+
+    let mut turn = PendingQueue::default();
+    turn.enqueue(component(5, "例".repeat(3_000)));
+    turn.enqueue(component(6, "small".to_owned()));
+    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
+    assert_eq!(selected.pieces.len(), 1);
+    assert_eq!(selected.queued_after, 2);
+    assert_eq!(turn.pending().len(), 2);
+
+    let mut turn = PendingQueue::default();
+    for index in 7..40 {
+        turn.enqueue(component(index, "small".to_owned()));
+    }
+    let selected = super::paging::select_prefix(&briefing, &turn).unwrap();
+    assert_eq!(selected.pieces.len(), 33);
+    assert_eq!(selected.queued_after, 1);
+    assert_eq!(selected.pieces[32].0, "context:example:38");
+    assert_eq!(turn.pending().len(), 33);
+}
