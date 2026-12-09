@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use anyhow::{Result, ensure};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response, request::Parts};
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::{Admission, Caller, Confinement};
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, Extensions, FamilyContext, FramePublisher, PublishRefused,
@@ -409,6 +410,335 @@ fn rendered_http_keeps_python_large_page() -> Result<()> {
     assert_eq!(
         actual, expected,
         "large page must retain the recorded degraded rendered window"
+    );
+    Ok(())
+}
+
+const REMOTE: &str = "21000000-0000-4000-8000-0000000000a7";
+const RECORDED_LOCAL: &str = "21000000-0000-4000-8000-000000000002";
+const OWNER_ID: &str = "7a9ac009-d6b5-5618-9e8a-90a42ce19dc3";
+const TOOL_OWNER_ID: &str = "804b5a52-de07-580b-9b8e-6b645243d46f";
+const TOOL_ID: &str = "aba8107c-a762-5bbd-895a-991ba20007c9";
+const MALFORMED_ID: &str = "4ba2a9d5-3496-56f2-a282-6aab728e0fa7";
+const SAME_ID: &str = "ec143495-dd3d-52c7-bc1f-6e0187d4b041";
+const FOREIGN_REMOTE_ID: &str = "58100000-0000-4000-9000-000000000021";
+const FOREIGN_PROJECT: &str = "58100000-0000-4000-9000-000000000022";
+
+/// A recorded case whose native answer differs from Python's on purpose (D84). The
+/// test reads the candidate answer from the record and checks Python's recorded status.
+struct DeclaredDivergence {
+    case: &'static str,
+    python_status: u64,
+    candidate: &'static str,
+}
+
+/// B9: Python answers a remote-owned session with 500; the native route names the owner.
+const REMOTE_OWNER: DeclaredDivergence = DeclaredDivergence {
+    case: "messages.remote_owner",
+    python_status: 500,
+    candidate: "candidate_response",
+};
+
+/// B9 with no local machine identity.
+const UNAVAILABLE_LOCAL: DeclaredDivergence = DeclaredDivergence {
+    case: "messages.unavailable_local_machine",
+    python_status: 500,
+    candidate: "candidate_response",
+};
+
+/// S3: Python serves a confined browser another project's hub-local session; the scoped
+/// native read answers 404. The confined GET stays on Python until the operator decides.
+const CONFINED_FOREIGN: DeclaredDivergence = DeclaredDivergence {
+    case: "messages.confined_foreign_project",
+    python_status: 200,
+    candidate: "candidate_response",
+};
+
+/// The divergence's native answer, after checking Python's recorded status. Recorded
+/// IDs of the synthetic local machine are replaced by this fixture's.
+fn declared(corpus: &Value, divergence: &DeclaredDivergence) -> Result<(u16, Value)> {
+    let case = &corpus[divergence.case];
+    assert_eq!(
+        case["response"]["status"].as_u64(),
+        Some(divergence.python_status),
+        "{}: the recorded Python answer the divergence declares",
+        divergence.case
+    );
+    let candidate = &case[divergence.candidate];
+    let body = candidate["body"]
+        .to_string()
+        .replace(RECORDED_LOCAL, &MACHINE.to_string());
+    Ok((
+        u16::try_from(candidate["status"].as_u64().expect("candidate status"))?,
+        serde_json::from_str(&body)?,
+    ))
+}
+
+/// Reader-I/O probe: a transcript the daemon user cannot open. A route that opens it
+/// fails; one that refuses first never meets it. Stat stays possible and is not observed.
+fn unreadable(home: &Path, name: &str) -> Result<PathBuf> {
+    let path = home.join(name);
+    write_lines(&path, [user_line(0, TIMESTAMP, "Synthetic unreadable.")])?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+    Ok(path)
+}
+
+fn readable(home: &Path, name: &str) -> Result<PathBuf> {
+    let path = home.join(name);
+    write_lines(
+        &path,
+        [
+            user_line(0, TIMESTAMP, "Synthetic question."),
+            user_line(1, "2026-01-01T00:00:05Z", "Synthetic follow-up."),
+        ],
+    )?;
+    Ok(path)
+}
+
+async fn seed_owned(
+    pool: &Pool,
+    id: &str,
+    seq: i32,
+    machine: &str,
+    project: &str,
+    path: &Path,
+) -> Result<()> {
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+         VALUES ('{REMOTE}', 'synthetic-remote', '{USER}') ON CONFLICT (id) DO NOTHING;
+         INSERT INTO projects (id, name)
+         VALUES ('{FOREIGN_PROJECT}', 'synthetic-foreign') ON CONFLICT (id) DO NOTHING;
+         INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                               status, transcript_path, created_at)
+         VALUES ('{id}', '{id}', '{machine}', 'claude', '{project}', {seq}, 'active',
+                 '{path}', '{TIMESTAMP}'::timestamptz);",
+            path = path.to_str().expect("fixture path is UTF-8"),
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn rendered_as(router: &Router, id: &str, caller: Caller) -> Result<(u16, Value)> {
+    let request = Request::builder()
+        .uri(format!("/api/sessions/{id}/messages"))
+        .extension(Admission::Admitted(caller))
+        .body(Body::empty())?;
+    invoke(router.clone(), request).await
+}
+
+/// Masks the per-request timing and aliases `{id}-user-{n}` message IDs as recorded.
+fn as_recorded(mut answer: (u16, Value), id: &str) -> (u16, Value) {
+    if answer.1["response_time_ms"].is_number() {
+        answer.1["response_time_ms"] = json!("@mask@");
+    }
+    if let Some(messages) = answer.1["messages"].as_array_mut() {
+        for (index, message) in messages.iter_mut().enumerate() {
+            if message["id"] == format!("{id}-user-{index}") {
+                message["id"] = json!(format!("@alias:{}@", index + 1));
+            }
+        }
+    }
+    answer
+}
+
+async fn tool(registry: &ToolRegistry, name: &str, args: Value) -> Value {
+    match registry.call(SERVER, name, tool_context(), args).await {
+        Ok(result) => result,
+        Err(error) => json!({"tool_error": error.to_string()}),
+    }
+}
+
+#[test]
+fn messages_remote_owner_returns_explicit_403() -> Result<()> {
+    // sessions.machine_id is NOT NULL, so Python's `unassigned` owner cannot be seeded here.
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let remote = declared(&corpus, &REMOTE_OWNER)?;
+    let unavailable = declared(&corpus, &UNAVAILABLE_LOCAL)?;
+    let (owned, missing_local, control) = with_fixture("active", async |pool, _| {
+        let home = FixtureHome::new()?;
+        let probe = unreadable(&home.0, "remote.jsonl")?;
+        seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
+        seed_owned(
+            &pool,
+            HTTP_ID,
+            11,
+            &MACHINE.to_string(),
+            &PROJECT.to_string(),
+            &probe,
+        )
+        .await?;
+        let pool = Arc::new(pool);
+        let served = router(services(Arc::clone(&pool), &home.0));
+        let owned = rendered_as(&served, OWNER_ID, api_key()).await?;
+        // Control: the local owner's read meets the probe, so the 403 above came first.
+        let control = rendered_as(&served, HTTP_ID, api_key()).await?;
+        // A second daemon home with no machine identity file.
+        let bare = FixtureHome::new()?;
+        fs::remove_file(bare.0.join("machine_id"))?;
+        let bare_router = router(services(Arc::clone(&pool), &bare.0));
+        let missing_local = rendered_as(&bare_router, OWNER_ID, api_key()).await?;
+        Ok((owned, missing_local, control))
+    })?;
+    assert_eq!(
+        owned, remote,
+        "remote owner: explicit 403 before reader I/O"
+    );
+    assert_eq!(
+        missing_local, unavailable,
+        "no local machine identity: explicit 403 naming `unavailable`"
+    );
+    assert!(
+        control.0 >= 500,
+        "probe control: a local owner's read meets the unreadable transcript, got {control:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn messages_confined_foreign_project_returns_not_found() -> Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let not_found = declared(&corpus, &CONFINED_FOREIGN)?;
+    let same = &corpus["messages.confined_same_project"]["response"];
+    let same = (
+        u16::try_from(same["status"].as_u64().expect("recorded status"))?,
+        same["body"].clone(),
+    );
+    let confined = Caller::BrowserConfined(Confinement {
+        user_id: USER.to_string(),
+        project_id: PROJECT.to_string(),
+        session_id: None,
+        run_id: None,
+        expires_at: i64::MAX,
+    });
+    let (foreign, foreign_remote, control) = with_fixture("active", async |pool, _| {
+        let home = FixtureHome::new()?;
+        let live = readable(&home.0, "foreign.jsonl")?;
+        let probe = unreadable(&home.0, "foreign-remote.jsonl")?;
+        let own = readable(&home.0, "same.jsonl")?;
+        // Python serves this readable hub-local transcript to the confined caller.
+        seed_owned(
+            &pool,
+            HTTP_ID,
+            10,
+            &MACHINE.to_string(),
+            FOREIGN_PROJECT,
+            &live,
+        )
+        .await?;
+        // Remote-owned and unreadable too: project scope answers before ownership and I/O.
+        seed_owned(
+            &pool,
+            FOREIGN_REMOTE_ID,
+            11,
+            REMOTE,
+            FOREIGN_PROJECT,
+            &probe,
+        )
+        .await?;
+        seed_owned(
+            &pool,
+            SAME_ID,
+            12,
+            &MACHINE.to_string(),
+            &PROJECT.to_string(),
+            &own,
+        )
+        .await?;
+        let router = router(services(Arc::new(pool), &home.0));
+        let foreign = rendered_as(&router, HTTP_ID, confined.clone()).await?;
+        let foreign_remote = rendered_as(&router, FOREIGN_REMOTE_ID, confined.clone()).await?;
+        let control = rendered_as(&router, SAME_ID, confined.clone()).await?;
+        Ok((foreign, foreign_remote, control))
+    })?;
+    assert_eq!(foreign, not_found, "foreign project: scoped 404");
+    assert_eq!(
+        foreign_remote, not_found,
+        "foreign and remote: scope answers before the machine check and reader I/O"
+    );
+    assert_eq!(
+        as_recorded(control, SAME_ID),
+        same,
+        "same-project control: the confined caller reads its own project's session"
+    );
+    Ok(())
+}
+
+#[test]
+fn message_read_checks_scope_before_reader_io() -> Result<()> {
+    let corpus: Value = serde_json::from_str(CORPUS)?;
+    let body = |name: &str| -> Result<Value> {
+        let text = corpus[name]["response"]["body"]
+            .to_string()
+            .replace(RECORDED_LOCAL, &MACHINE.to_string());
+        Ok(serde_json::from_str(&text)?)
+    };
+    let expected = [
+        body("mcp_get_messages.machine_refusal")?,
+        body("mcp_search_messages.machine_refusal")?,
+        body("mcp_search_messages.foreign_cursor")?,
+        body("mcp_search_messages.malformed_cursor")?,
+        body("mcp_get_messages.limit_low")?["result"].clone(),
+    ];
+    let foreign_cursor = corpus["mcp_search_messages.foreign_cursor"]["request"]["body"].clone();
+    let malformed = corpus["mcp_search_messages.malformed_cursor"]["request"]["arguments"].clone();
+    let (actual, control) = with_fixture("active", async |pool, _| {
+        let home = FixtureHome::new()?;
+        let probe = unreadable(&home.0, "probe.jsonl")?;
+        let live = readable(&home.0, "live.jsonl")?;
+        let local = MACHINE.to_string();
+        let project = PROJECT.to_string();
+        seed_owned(&pool, TOOL_OWNER_ID, 10, REMOTE, &project, &probe).await?;
+        seed_owned(&pool, MALFORMED_ID, 11, &local, &project, &probe).await?;
+        seed_owned(&pool, OLDER_ID, 12, &local, &project, &probe).await?;
+        seed_owned(&pool, TOOL_ID, 13, &local, &project, &live).await?;
+        let registry = ToolRegistry::new(vec![Box::new(SessionsTools::new(
+            Arc::new(pool),
+            Arc::new(NoTaskReads),
+        ))])?;
+        let mut foreign = foreign_cursor.clone();
+        // The recorded cursor names another session; this session's transcript is the probe.
+        foreign["session_id"] = json!(OLDER_ID);
+        let actual = [
+            tool(
+                &registry,
+                "get_session_messages",
+                json!({"session_id": TOOL_OWNER_ID}),
+            )
+            .await,
+            tool(
+                &registry,
+                "search_session_messages",
+                json!({"query": "synthetic", "session_id": TOOL_OWNER_ID}),
+            )
+            .await,
+            tool(&registry, "search_session_messages", foreign).await,
+            tool(&registry, "search_session_messages", malformed.clone()).await,
+            // Unconfined operator behavior is unchanged: the API key reads a local session.
+            tool(
+                &registry,
+                "get_session_messages",
+                json!({"limit": 0, "session_id": TOOL_ID}),
+            )
+            .await,
+        ];
+        // Control: a local session's read meets the probe.
+        let control = tool(
+            &registry,
+            "get_session_messages",
+            json!({"session_id": OLDER_ID}),
+        )
+        .await;
+        Ok((actual, control))
+    })?;
+    assert_eq!(
+        actual, expected,
+        "machine, cursor and operator answers, with refusals before reader I/O"
+    );
+    assert!(
+        control.get("messages").is_none(),
+        "probe control: a local read meets the unreadable transcript, got {control}"
     );
     Ok(())
 }

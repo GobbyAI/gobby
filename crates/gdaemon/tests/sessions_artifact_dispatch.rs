@@ -32,16 +32,16 @@ use serde_json::{Value, json};
 use super::fixture_database::migrated_database;
 
 const CORPUS: &str = include_str!("../../../tests/contracts/sessions_3b/cases/public.json");
-const API_KEY: &str = "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
-const USER: &str = "85000000-0000-4000-8000-000000000001";
-const MACHINE: &str = "85000000-0000-4000-8000-000000000002";
-const PROJECT: &str = "85000000-0000-4000-8000-000000000003";
-const SESSION: &str = "85000000-0000-4000-8000-000000000004";
+pub(super) const API_KEY: &str = "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
+pub(super) const USER: &str = "85000000-0000-4000-8000-000000000001";
+pub(super) const MACHINE: &str = "85000000-0000-4000-8000-000000000002";
+pub(super) const PROJECT: &str = "85000000-0000-4000-8000-000000000003";
+pub(super) const SESSION: &str = "85000000-0000-4000-8000-000000000004";
 const RUN: &str = "85000000-0000-4000-8000-000000000005";
 const KEY_ID: &str = "85000000-0000-4000-8000-000000000006";
-const PEER: &str = "127.0.0.1:4000";
+pub(super) const PEER: &str = "127.0.0.1:4000";
 
-struct FixtureKey;
+pub(super) struct FixtureKey;
 
 impl KeyResolver for FixtureKey {
     fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
@@ -55,7 +55,7 @@ impl KeyResolver for FixtureKey {
     }
 }
 
-struct FixtureCapability;
+pub(super) struct FixtureCapability;
 
 impl AgentAuthority for FixtureCapability {
     fn is_live<'a>(
@@ -92,7 +92,7 @@ impl FramePublisher for RecordingPublisher {
     }
 }
 
-fn claims() -> AgentClaims {
+pub(super) fn claims() -> AgentClaims {
     let now = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
