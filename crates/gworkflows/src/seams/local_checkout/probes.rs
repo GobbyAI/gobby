@@ -36,8 +36,13 @@ pub(super) fn git_common_dir(path: &Path) -> Result<Option<PathBuf>, LinkUnresol
             return resolve_links(&marker).map(Some);
         }
         if !marker.is_file() {
+            // A chain past the kernel's link limit fails stat (ELOOP) though it resolves;
+            // Python read past it to an outer checkout or none.
             if marker.is_symlink() {
-                resolve_links(&marker)?;
+                let resolved = resolve_links(&marker)?;
+                if resolved.is_dir() || resolved.is_file() {
+                    return Err(LinkUnresolved::Unreadable);
+                }
             }
             continue;
         }
