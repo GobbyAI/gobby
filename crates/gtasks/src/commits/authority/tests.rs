@@ -197,6 +197,27 @@ impl Fixture {
             ..ToolContext::default()
         }
     }
+
+    /// A sessionless call the front door verified, in the project it dispatched.
+    fn operator(&self, caller: ToolCaller, project: &str) -> ToolContext {
+        ToolContext {
+            project_id: Some(project.to_owned()),
+            caller: Some(caller),
+            machine_id: Some(MACHINE.to_owned()),
+            ..ToolContext::default()
+        }
+    }
+}
+
+fn operator_kinds() -> [ToolCaller; 2] {
+    [
+        ToolCaller::ApiKey {
+            user_id: "u".into(),
+        },
+        ToolCaller::Browser {
+            user_id: "u".into(),
+        },
+    ]
 }
 
 fn session_caller(session: &str, project: &str) -> ToolCaller {
@@ -320,10 +341,13 @@ async fn agent_run(
 }
 
 async fn authority(pool: &Pool, task: &str, caller: Option<&str>) -> Result<(), CommitError> {
+    authority_as(pool, task, ClaimActor::Caller(caller.map(str::to_owned))).await
+}
+
+async fn authority_as(pool: &Pool, task: &str, actor: ClaimActor) -> Result<(), CommitError> {
     let task = task.to_owned();
-    let caller = caller.map(str::to_owned);
     pool.transaction(None, async move |tx| {
-        require_claim_authority(tx, &task, caller.as_deref(), "link_commit").await
+        require_claim_authority(tx, &task, &actor, "link_commit").await
     })
     .await
 }
@@ -344,6 +368,10 @@ fn claim_authority_admits_unclaimed_owner_and_delegation() -> Result<()> {
         claim(&fx.client, CHILD, CALLER).await?;
         agent_run(&fx.client, OWNER, CALLER, CHILD, "pending").await?;
         authority(&fx.pool, CHILD, Some(OWNER)).await?;
+        // Operator holds claim authority over any task (Q13b); the daemon lane runs no
+        // claim check, so both pass a task another session holds.
+        authority_as(&fx.pool, ROOT, ClaimActor::Operator).await?;
+        authority_as(&fx.pool, ROOT, ClaimActor::DaemonLane).await?;
         Ok(())
     })
 }
@@ -490,19 +518,14 @@ fn external_calls_need_a_verified_caller_and_take_no_project_scan() -> Result<()
             "Cannot auto_link_commits: a project-wide scan is coordinator-lane only, and no \
              verified coordinator capability is available."
         );
-        // No external caller kind reaches the daemon lane, daemon-owned work included.
+        // No external caller kind reaches the daemon lane, daemon-owned work included. A key
+        // or browser call that carries a session is a Session principal, never Operator
+        // (tasks-family.md "Principals"), and without a verified session it holds no scan.
+        let [key, browser] = operator_kinds();
         let launched = ToolCaller::DaemonOwned {
             launcher: gobby_core::mcp::LauncherScope::Unbound,
         };
-        for kind in [
-            ToolCaller::ApiKey {
-                user_id: "u".into(),
-            },
-            ToolCaller::Browser {
-                user_id: "u".into(),
-            },
-            launched,
-        ] {
+        for kind in [key, browser, launched.clone()] {
             let ctx = fx.tool(Some(kind), CALLER);
             let (code, message) = refusal(
                 authorize_auto_link(
@@ -515,6 +538,121 @@ fn external_calls_need_a_verified_caller_and_take_no_project_scan() -> Result<()
             assert_eq!(code, COORDINATOR_LANE);
             assert!(message.starts_with("Cannot auto_link_commits: a project-wide scan"));
         }
+        // Sessionless daemon-owned work is not the plan's Daemon principal either.
+        let ctx = fx.operator(launched, PROJECT);
+        let (code, _) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&ctx),
+                &request(CALLER, None, None),
+            )
+            .await,
+        );
+        assert_eq!(code, COORDINATOR_LANE);
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_scans_the_project_its_call_was_dispatched_to() -> Result<()> {
+    with_fixture(async |fx| {
+        for kind in operator_kinds() {
+            let ctx = fx.operator(kind.clone(), PROJECT);
+            let admitted = authorize_auto_link(
+                &fx.client,
+                Actor::External(&ctx),
+                &request(CALLER, None, None),
+            )
+            .await?;
+            assert_eq!(admitted.project_id, PROJECT);
+            assert_eq!(admitted.project_name, "seed-primary");
+            assert_eq!(admitted.task, None);
+            assert_eq!(admitted.claim_actor, ClaimActor::Operator);
+            assert_eq!(std::fs::canonicalize(&admitted.cwd)?, fx.checkout);
+            // The checkout is still validated: no path outside the registered roots.
+            let (code, message) = refusal(
+                authorize_auto_link(
+                    &fx.client,
+                    Actor::External(&ctx),
+                    &request(CALLER, None, Some(&fx.outside)),
+                )
+                .await,
+            );
+            assert_eq!(code, REPO_PATH);
+            assert_eq!(
+                message,
+                "project_path is not a registered project repository"
+            );
+            // The dispatched project bounds the scan; a request field cannot widen it.
+            let elsewhere = fx.operator(kind.clone(), FOREIGN_PROJECT);
+            let (code, message) = refusal(
+                authorize_auto_link(
+                    &fx.client,
+                    Actor::External(&elsewhere),
+                    &request(CALLER, None, None),
+                )
+                .await,
+            );
+            assert_eq!(code, SCOPE_MISMATCH);
+            assert_eq!(
+                message,
+                format!("Verified project {FOREIGN_PROJECT} cannot act in project {PROJECT}.")
+            );
+            // No dispatched project proves no scope.
+            let unscoped = ToolContext {
+                project_id: None,
+                ..fx.operator(kind, PROJECT)
+            };
+            let (code, _) = refusal(
+                authorize_auto_link(
+                    &fx.client,
+                    Actor::External(&unscoped),
+                    &request(CALLER, None, None),
+                )
+                .await,
+            );
+            assert_eq!(code, CALLER_REQUIRED);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn claimed_capabilities_without_a_resolver_grant_nothing() -> Result<()> {
+    with_fixture(async |fx| {
+        claim(&fx.client, ROOT, OWNER).await?;
+        // The caller's session names a definition and its call names a coordinator
+        // principal and intent; with no capability resolver none of it is a grant.
+        fx.client
+            .execute(
+                "INSERT INTO session_variables(session_id, variables)
+                 VALUES ($1::text::uuid, $2)",
+                &[&CALLER, &json!({"_agent_type": "synthetic-claim-manager"})],
+            )
+            .await?;
+        let ctx = ToolContext {
+            principal: Some("coordinator".into()),
+            intent: Some("coordinate_tasks".into()),
+            ..fx.tool(Some(session_caller(CALLER, PROJECT)), CALLER)
+        };
+        let (code, _) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&ctx),
+                &request(CALLER, None, None),
+            )
+            .await,
+        );
+        assert_eq!(code, COORDINATOR_LANE);
+        let (code, _) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&ctx),
+                &request(CALLER, Some("#1"), None),
+            )
+            .await,
+        );
+        assert_eq!(code, TASK_CLAIM_CONFLICT);
         Ok(())
     })
 }
@@ -628,8 +766,9 @@ fn external_claim_authority_uses_the_verified_session() -> Result<()> {
             admitted.claim_actor,
             ClaimActor::Caller(Some(OWNER.to_owned()))
         );
-        // A session-less caller may filter by an unclaimed task only.
-        let operator = fx.tool(
+        // A caller with no verified session may filter by an unclaimed task only. A key call
+        // carrying a session is a Session principal, so it is not Operator.
+        let unverified = fx.tool(
             Some(ToolCaller::ApiKey {
                 user_id: "u".into(),
             }),
@@ -637,7 +776,7 @@ fn external_claim_authority_uses_the_verified_session() -> Result<()> {
         );
         let admitted = authorize_auto_link(
             &fx.client,
-            Actor::External(&operator),
+            Actor::External(&unverified),
             &request(CALLER, Some("#2"), None),
         )
         .await?;
@@ -645,11 +784,26 @@ fn external_claim_authority_uses_the_verified_session() -> Result<()> {
         let (code, message) = refusal(
             authorize_auto_link(
                 &fx.client,
-                Actor::External(&operator),
+                Actor::External(&unverified),
                 &request(CALLER, Some("#1"), None),
             )
             .await,
         );
+        // A sessionless verified key or cookie is Operator: claim authority over #1.
+        for kind in operator_kinds() {
+            let operator = fx.operator(kind, PROJECT);
+            let admitted = authorize_auto_link(
+                &fx.client,
+                Actor::External(&operator),
+                &request(CALLER, Some("#1"), None),
+            )
+            .await?;
+            assert_eq!(admitted.claim_actor, ClaimActor::Operator);
+            assert_eq!(
+                admitted.task.map(|task| task.display_ref),
+                Some("#1".into())
+            );
+        }
         assert_eq!(code, SESSION_REQUIRED);
         assert_eq!(
             message,

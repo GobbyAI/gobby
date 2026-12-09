@@ -55,6 +55,9 @@ pub(crate) enum Actor<'a> {
 pub(crate) enum ClaimActor {
     /// The session-end lane: no claim check, path ownership still applies.
     DaemonLane,
+    /// A sessionless call the front door verified with an operator key or an unconfined
+    /// browser cookie (tasks-family Q13b): claim authority over every task in its project.
+    Operator,
     /// A verified caller, with its session when it has one.
     Caller(Option<String>),
 }
@@ -101,7 +104,7 @@ pub(crate) async fn authorize_auto_link(
 pub(crate) async fn require_claim_authority(
     _tx: &Transaction<'_>,
     _task_id: &str,
-    _caller_session: Option<&str>,
+    _actor: &ClaimActor,
     _action: &str,
 ) -> Result<(), CommitError> {
     Err(pending())
