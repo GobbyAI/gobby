@@ -2,6 +2,7 @@
 
 pub mod health;
 pub mod list;
+pub mod usage;
 pub mod version_gate;
 
 use std::sync::Arc;

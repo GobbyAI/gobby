@@ -1,42 +1,222 @@
-//! Ordinary capacity snapshots replayed against the recorded Python oracle.
+//! Ordinary capacity snapshots replayed against the recorded Python oracle, on the
+//! isolated test hub.
 
-use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Test-local representation of the baseline without a native capacity service.
-/// Replace this adapter with the native service in the green commit.
-fn usage_scenario(inputs: &Value) -> Vec<Value> {
-    inputs["steps"]
-        .as_array()
-        .expect("recorded scenario steps")
-        .iter()
-        .filter_map(|step| {
-            let provider = step["provider"].as_str()?.trim().to_lowercase();
-            if provider.is_empty() {
-                return None;
-            }
-            Some(json!({
-                "step": step,
-                "answer": {
-                    "provider": provider,
-                    "supported": false,
-                    "state": "unknown",
-                    "observed_at": null,
-                    "windows": [],
-                    "reason": "provider capacity service unavailable",
-                    "source_version": null,
-                    "details": {},
-                },
-            }))
-        })
-        .collect()
+use gobby_ai::providers::usage::{
+    Clock, ComponentState, Instant, QuotaComponent, QuotaObservation, SupportRecord,
+    SupportResolver, TransientFailure, UsageError, UsageReport, UsageReporter, UsageService,
+    UsageWindow, component_key,
+};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value, json};
+
+use super::config::isolated_database;
+
+const MACHINE_ID: &str = "dddddddd-dddd-4ddd-8ddd-00000000a1a1";
+const SEED: &str = "
+    INSERT INTO users (id, email, name, password_hash)
+    VALUES ('eeeeeeee-eeee-4eee-8eee-00000000a1a1', 'capacity@test.local', 'capacity-test', 'x');
+    INSERT INTO machines (id, hostname, owner_user_id)
+    VALUES ('dddddddd-dddd-4ddd-8ddd-00000000a1a1', 'capacity-test',
+            'eeeeeeee-eeee-4eee-8eee-00000000a1a1');
+";
+
+/// The service clock; steps move it.
+struct StepClock(Mutex<Instant>);
+
+impl Clock for StepClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
 }
 
-#[test]
-fn usage_matches_python() {
+fn instant(text: &str) -> Instant {
+    Instant::parse(text).expect("recorded instant")
+}
+
+/// Python's harness `_window`.
+fn window(spec: &Value, label: &str) -> UsageWindow {
+    UsageWindow {
+        label: label.to_owned(),
+        used: spec["used"].as_f64().expect("recorded used"),
+        limit: spec
+            .get("limit")
+            .map_or(100.0, |limit| limit.as_f64().unwrap()),
+        unit: spec
+            .get("unit")
+            .map_or("percent", |unit| unit.as_str().unwrap())
+            .to_owned(),
+        resets_at: spec["resets_at"].as_str().map(str::to_owned),
+    }
+}
+
+/// Answers each report from the case's readings in turn; the last one repeats.
+struct ScriptedReporter {
+    provider: String,
+    readings: Vec<Value>,
+    clock: Arc<StepClock>,
+    calls: AtomicUsize,
+}
+
+impl UsageReporter for ScriptedReporter {
+    fn report(&self) -> BoxFut<'_, Result<UsageReport, TransientFailure>> {
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst);
+        let reading = &self.readings[calls.min(self.readings.len() - 1)];
+        let answer = match reading.get("transient") {
+            Some(failure) => Err(TransientFailure {
+                code: failure["code"].as_str().unwrap().to_owned(),
+                reason: failure["reason"].as_str().unwrap().to_owned(),
+            }),
+            None => Ok(UsageReport {
+                provider: self.provider.clone(),
+                observed_at: self.clock.now(),
+                supported: true,
+                windows: reading["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|spec| window(spec, spec["label"].as_str().unwrap()))
+                    .collect(),
+            }),
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+struct ScriptedSupport(SupportRecord);
+
+impl SupportResolver for ScriptedSupport {
+    fn resolve(&self) -> BoxFut<'_, SupportRecord> {
+        let record = self.0.clone();
+        Box::pin(async move { record })
+    }
+}
+
+/// Python's harness `_observation`: one provider-wide percent component per window.
+fn observation(step: &Value, at: Instant) -> QuotaObservation {
+    let provider = step["provider"].as_str().unwrap();
+    let components = step["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|spec| {
+            let limit_id = spec["limit_id"].as_str().unwrap();
+            let window = window(spec, limit_id);
+            QuotaComponent {
+                key: component_key(provider, "provider", limit_id, "window:percent"),
+                provider: provider.to_owned(),
+                limit_id: limit_id.to_owned(),
+                scope: "provider".to_owned(),
+                scope_known: true,
+                state: if window.used >= window.limit {
+                    ComponentState::Exhausted
+                } else {
+                    ComponentState::Available
+                },
+                source_observed_at: at,
+                occurrence: format!("{limit_id}@{at}:{}", window.used),
+                resets_at: Some(instant(spec["resets_at"].as_str().unwrap())),
+                window: Some(window),
+                verified_recovery: false,
+                metadata: Map::new(),
+            }
+        })
+        .collect();
+    QuotaObservation {
+        provider: provider.to_owned(),
+        components,
+        source_version: step
+            .get("source_version")
+            .map_or("1.0.0", |version| version.as_str().unwrap())
+            .to_owned(),
+    }
+}
+
+/// Python's harness `capacity_scenario`, answering each step that returned a snapshot.
+async fn usage_scenario(pool: &Arc<Pool>, inputs: &Value) -> Vec<Value> {
+    let clock = Arc::new(StepClock(Mutex::new(instant(
+        inputs["start"].as_str().unwrap(),
+    ))));
+    let mut service =
+        UsageService::new(Arc::clone(pool), MACHINE_ID).with_clock(Arc::<StepClock>::clone(&clock));
+    let empty = Map::new();
+    for (provider, readings) in inputs["reporters"].as_object().unwrap_or(&empty) {
+        let reporter = ScriptedReporter {
+            provider: provider.clone(),
+            readings: readings.as_array().unwrap().clone(),
+            clock: Arc::clone(&clock),
+            calls: AtomicUsize::new(0),
+        };
+        service = service.with_reporter(provider, Arc::new(reporter));
+    }
+    for (provider, spec) in inputs["support"].as_object().unwrap_or(&empty) {
+        let record = SupportRecord {
+            installed_version: spec["installed_version"].as_str().map(str::to_owned),
+            supported: spec["supported"].as_bool().unwrap_or(true),
+            reason: spec
+                .get("reason")
+                .map_or("supported", |reason| reason.as_str().unwrap())
+                .to_owned(),
+        };
+        service = service.with_support(provider, Arc::new(ScriptedSupport(record)));
+    }
+    let mut answers = Vec::new();
+    for step in inputs["steps"].as_array().unwrap() {
+        if let Some(at) = step["at"].as_str() {
+            *clock.0.lock().unwrap() = instant(at);
+        }
+        let provider = step["provider"].as_str().unwrap();
+        let result = match step["op"].as_str().unwrap() {
+            "get" => service.get(provider).await,
+            "refresh" => service.refresh(provider).await,
+            "observe" => service.observe(&observation(step, clock.now())).await,
+            op => panic!("unknown step op {op:?}"),
+        };
+        match result {
+            Ok(snapshot) => answers.push(json!({"step": step, "answer": snapshot.to_json()})),
+            // The recorded Python step raised; the replay compares answers only.
+            Err(UsageError::EmptyProvider) => {}
+            Err(error) => panic!("step {step} failed: {error:?}"),
+        }
+    }
+    answers
+}
+
+#[tokio::test]
+async fn usage_matches_python() {
     let corpus: Value = serde_json::from_str(include_str!(
         "../../../tests/contracts/fixtures/ai_1c/quota.json"
     ))
     .expect("recorded quota corpus");
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client =
+            connect_readwrite_without_grant(database.url()).expect("connect to seed the machine");
+        client
+            .batch_execute(SEED)
+            .expect("seed the fixture machine");
+        Some(database)
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ai-usage-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("build the isolated fixture pool"),
+    );
     let cases = corpus["cases"].as_array().expect("quota cases");
     let mut expected = Vec::new();
     let mut actual = Vec::new();
@@ -58,7 +238,14 @@ fn usage_matches_python() {
             .collect();
         assert!(!answers.is_empty(), "positive results for {id}");
         expected.push((id, answers));
-        actual.push((id, usage_scenario(&case["kwargs"])));
+        // Each case starts with no rows, as the Python harness's fresh storage does.
+        pool.get()
+            .await
+            .expect("acquire the fixture pool")
+            .execute("DELETE FROM provider_capacity_snapshots", &[])
+            .await
+            .expect("clear the capacity rows");
+        actual.push((id, usage_scenario(&pool, &case["kwargs"]).await));
     }
     assert_eq!(actual, expected, "ordinary capacity snapshot replay");
 }
