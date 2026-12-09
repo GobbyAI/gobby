@@ -3,14 +3,18 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chrono::Utc;
 use gobby_core::capabilities::holds_capability;
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::mcp::ToolCaller;
+use gobby_core::postgres_pool::{LockTarget, Transaction, TransactionError};
+use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::mailbox::{Mailbox, WakeOutcome};
+use super::mailbox::{Mailbox, Message, WakeOutcome};
 
 /// The error code of a direct send the recipient definition refuses (`RECIPIENT_REFUSED`).
 pub const RECIPIENT_REFUSED: &str = "message_recipient_not_allowed";
@@ -102,6 +106,25 @@ pub const SENDER_MISMATCH: &str = "send_message_sender_mismatch";
 /// The error code of a fanout that resolved no recipient.
 pub const NO_RECIPIENTS: &str = "no_recipients";
 
+const SYSTEM_SENDER_REFUSAL: &str = "Only daemon-owned execution can send as the system session.";
+const SPAWNED_SENDER_REFUSAL: &str = "Spawned agents can send messages only as their own session.";
+const NO_RECIPIENTS_ERROR: &str = "No recipients matched the target selector.";
+
+/// Serializes the system session bootstrap (Python `SystemSessionBootstrap`), with the key
+/// `hub_identity::ensure_system_session` locks.
+struct SystemSessionBootstrap;
+
+impl LockTarget for SystemSessionBootstrap {
+    /// Python's `SystemSessionBootstrap.PRIORITY`.
+    fn priority(&self) -> i32 {
+        800
+    }
+
+    fn keys(&self) -> Vec<String> {
+        vec!["system_session_bootstrap".to_owned()]
+    }
+}
+
 /// A send's target selector as the caller names it; references are `#N`,
 /// `<project>#N` or a UUID.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,9 +204,231 @@ impl MessagingService {
         }
     }
 
-    /// Resolve, admit and durably write one send, then dispatch its owed wakes.
+    /// Resolve, admit and durably write one send, then dispatch its owed wakes (Python
+    /// `MailboxService.send` behind the `send_message` sender checks). A refusal is a result
+    /// with its `error_code`; `Err` is a validation or storage failure.
     pub async fn send(&self, request: SendMessage) -> Result<SendResult, DomainError> {
-        let _ = (&self.mailbox, &self.facts, self.machine_id, request);
-        Ok(SendResult::default())
+        let SendMessage {
+            caller,
+            from_session,
+            target,
+            content,
+            wake,
+            priority,
+            message_type,
+            metadata,
+            project_id,
+        } = request;
+        let content = content.trim();
+        if content.is_empty() {
+            return Err(DomainError::new(
+                DomainErrorClass::Validation,
+                "content is required",
+            ));
+        }
+        let system = system_session_id(self.machine_id);
+        // The system sender and daemon-owned execution are the daemon (`recipient_policy`).
+        let daemon_owned = matches!(caller, ToolCaller::DaemonOwned { .. });
+        let daemon = from_session == system || daemon_owned;
+        if from_session == system && !daemon_owned {
+            return Ok(refused(SENDER_MISMATCH, SYSTEM_SENDER_REFUSAL));
+        }
+        if let ToolCaller::Agent { session_id, .. } = &caller
+            && session_id.parse::<Uuid>().ok() != Some(from_session)
+        {
+            return Ok(refused(SENDER_MISMATCH, SPAWNED_SENDER_REFUSAL));
+        }
+
+        let Resolution {
+            target,
+            target_id,
+            mut recipients,
+            fanout,
+            mut selector,
+        } = self
+            .facts
+            .resolve(from_session, &target, project_id)
+            .await?;
+        let withheld = if daemon {
+            HashSet::new()
+        } else {
+            let ids: Vec<Uuid> = std::iter::once(from_session)
+                .chain(recipients.iter().copied())
+                .collect();
+            let seats = self.facts.seats(&ids).await?;
+            withheld_recipients(Sender::Session(from_session), &seats, &recipients)
+        };
+        if !withheld.is_empty() {
+            if !fanout {
+                return Ok(SendResult {
+                    target,
+                    target_id,
+                    selector_metadata: selector,
+                    ..refused(RECIPIENT_REFUSED, REFUSAL)
+                });
+            }
+            recipients.retain(|recipient| !withheld.contains(recipient));
+            selector.insert("withheld_recipients".into(), json!(withheld.len()));
+        }
+        let wake = wake.unwrap_or(!fanout || target == "global");
+        let broadcast_id = fanout.then(Uuid::new_v4);
+        if fanout && recipients.is_empty() {
+            return Ok(SendResult {
+                broadcast_id,
+                target,
+                target_id,
+                selector_metadata: selector,
+                ..refused(NO_RECIPIENTS, NO_RECIPIENTS_ERROR)
+            });
+        }
+
+        // Fanout identity and operator comms are system-assigned; caller metadata never claims them.
+        let mut base = metadata.unwrap_or_default();
+        for key in ["broadcast_id", "broadcast", "operator_comms"] {
+            base.remove(key);
+        }
+        let sent_at = Utc::now();
+        let messages: Vec<Message> = recipients
+            .iter()
+            .map(|&recipient| {
+                let mut row = base.clone();
+                if target == "session"
+                    && let Some(original) = target_id
+                    && original != recipient
+                {
+                    row.insert("redirected_from".into(), json!(original.to_string()));
+                }
+                row.insert("wake_requested".into(), json!(wake));
+                if let Some(broadcast_id) = broadcast_id {
+                    row.insert("broadcast_id".into(), json!(broadcast_id.to_string()));
+                    row.insert(
+                        "broadcast".into(),
+                        json!({
+                            "target": target,
+                            "target_id": target_id.map(|id| id.to_string()),
+                            "selector": selector,
+                        }),
+                    );
+                }
+                Message {
+                    id: Uuid::new_v4(),
+                    from_session,
+                    to_session: recipient,
+                    content: content.to_owned(),
+                    priority: priority.clone(),
+                    sent_at,
+                    message_type: message_type.clone(),
+                    metadata: Some(Value::Object(row)),
+                    delivered_at: None,
+                }
+            })
+            .collect();
+
+        // The system sender's session row exists before its messages reference it.
+        if from_session == system && !messages.is_empty() {
+            self.mailbox
+                .pool()
+                .transaction(Some(&SystemSessionBootstrap), async |tx| {
+                    ensure_system_session_in(tx, self.machine_id).await
+                })
+                .await
+                .map_err(BootstrapError::into_domain)?;
+        }
+        let wakes = self.mailbox.persist_and_dispatch(&messages).await?;
+        Ok(SendResult {
+            message_ids: messages.iter().map(|message| message.id).collect(),
+            wake_session_ids: if wake { recipients.clone() } else { Vec::new() },
+            recipient_session_ids: recipients,
+            broadcast_id,
+            target,
+            target_id,
+            selector_metadata: selector,
+            wakes,
+            error_code: None,
+            error: None,
+        })
     }
+}
+
+/// A send refused before any row: `code` with its `error`.
+fn refused(code: &'static str, error: &str) -> SendResult {
+    SendResult {
+        error_code: Some(code),
+        error: Some(error.to_owned()),
+        ..SendResult::default()
+    }
+}
+
+/// Why the system session bootstrap did not commit.
+enum BootstrapError {
+    Transaction(TransactionError),
+    Identity(String),
+}
+
+impl From<TransactionError> for BootstrapError {
+    fn from(error: TransactionError) -> Self {
+        Self::Transaction(error)
+    }
+}
+
+impl BootstrapError {
+    fn into_domain(self) -> DomainError {
+        match self {
+            Self::Transaction(error) => DomainError::internal(error),
+            Self::Identity(message) => DomainError::new(DomainErrorClass::Internal, message),
+        }
+    }
+}
+
+/// Python `ensure_system_session` (`storage/sessions/_constants.py`) under
+/// [`SystemSessionBootstrap`]: create the machine's system session in the personal project
+/// when it is missing, then refuse a row another machine or identity owns.
+async fn ensure_system_session_in(
+    tx: &Transaction<'_>,
+    machine_id: Uuid,
+) -> Result<(), BootstrapError> {
+    let session_id = system_session_id(machine_id);
+    let external_id = system_session_external_id(machine_id);
+    let select = "SELECT machine_id, external_id FROM sessions WHERE id = $1";
+    if tx.query_opt(select, &[&session_id]).await?.is_none() {
+        if tx
+            .query_opt(
+                "SELECT id FROM projects WHERE id = $1::text::uuid",
+                &[&PERSONAL_PROJECT_ID],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(BootstrapError::Identity(format!(
+                "Missing required _personal project for system session bootstrap \
+                 ({PERSONAL_PROJECT_ID})"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO sessions \
+             (id, external_id, machine_id, source, project_id, status, agent_depth) \
+             VALUES ($1, $2, $3, 'system', $4::text::uuid, 'active', 0) \
+             ON CONFLICT (id) DO NOTHING",
+            &[&session_id, &external_id, &machine_id, &PERSONAL_PROJECT_ID],
+        )
+        .await?;
+    }
+    let row = tx.query_opt(select, &[&session_id]).await?.ok_or_else(|| {
+        BootstrapError::Identity(format!(
+            "Failed to recreate missing system session {session_id}"
+        ))
+    })?;
+    let owner: Uuid = row.try_get(0).map_err(TransactionError::from)?;
+    if owner != machine_id {
+        return Err(BootstrapError::Identity(format!(
+            "system session {session_id} is owned by machine {owner}, not {machine_id}"
+        )));
+    }
+    let stored: String = row.try_get(1).map_err(TransactionError::from)?;
+    if stored != external_id {
+        return Err(BootstrapError::Identity(format!(
+            "System session {session_id} has an invalid external identity"
+        )));
+    }
+    Ok(())
 }
