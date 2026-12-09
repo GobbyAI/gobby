@@ -687,7 +687,6 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "runtime_signed",
             "source_control",
             "startup_progress",
-            "tasks",
             "terminal_ws",
             "ui",
         ]
@@ -750,9 +749,9 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
-/// Only the Tasks reads declare preflight ownership, so every other route-table family's
-/// preflights, and those of the task writes, still reach Python. A family that answers its
-/// own preflights overrides `preflight_owned` and changes this list in the same commit.
+/// No registered family declares preflight ownership, so every route-table family's
+/// preflights still reach Python. A family that answers its own preflights overrides
+/// `preflight_owned` and changes this list in the same commit.
 #[test]
 fn no_registered_family_owns_its_route_table_preflights() {
     let methods: Vec<Method> = [
@@ -778,9 +777,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             }
         }
     }
-    let expected =
-        ["GET", "HEAD", "OPTIONS"].map(|method| ("tasks", method.to_owned(), "/api/tasks"));
-    assert_eq!(owning, expected);
+    assert_eq!(owning, Vec::<(&str, String, &str)>::new());
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie
@@ -805,7 +802,6 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "health",
             "projects",
             "source_control",
-            "tasks",
             "ui",
             "ws_native"
         ]
@@ -833,7 +829,6 @@ fn families_list_holds_no_surface() {
             "runtime_signed",
             "source_control",
             "startup_progress",
-            "tasks",
             "terminal_ws",
             "ui",
         ]
@@ -1338,7 +1333,6 @@ fn activation_plan_excludes_surfaces() {
             "runtime_signed",
             "source_control",
             "startup_progress",
-            "tasks",
             "terminal_ws",
             "ui",
         ],
@@ -1391,7 +1385,6 @@ async fn composition_preserves_startup() {
             "runtime_signed",
             "source_control",
             "startup_progress",
-            "tasks",
             "terminal_ws",
             "ui",
         ],
@@ -1429,7 +1422,6 @@ async fn composition_preserves_startup() {
                 "runtime_signed",
                 "source_control",
                 "startup_progress",
-                "tasks",
                 "terminal_ws",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
