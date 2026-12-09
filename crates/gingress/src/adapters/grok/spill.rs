@@ -6,9 +6,10 @@
 //! the caller bound, through `files_home`'s descriptor-confined, single-link admission.
 //! Every refusal keeps the truncated text, and no content is logged.
 
-use std::{io, path::Path, path::PathBuf};
+use std::{io, path::Path, path::PathBuf, time::SystemTime};
 
-use gobby_core::files_home::{ReadOnlyFilesHome, RelPath};
+use gobby_core::files_home::{Identity, ReadOnlyFilesHome, RelPath};
+use serde_json::{Map, Value};
 
 /// The largest spill file hydrated, inclusive.
 pub const GROK_SPILL_LIMIT: u64 = 16 * 1024 * 1024;
@@ -66,9 +67,78 @@ impl GrokSpillReader {
             return None;
         }
         let full = String::from_utf8(bytes).ok()?;
-        serde_json::from_str::<serde::de::IgnoredAny>(&full).ok()?;
-        Some(full)
+        whole_document(&full).then_some(full)
     }
+}
+
+/// Descriptor metadata observed around the read. A field a platform cannot observe
+/// through `std` is `None`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "red: the stable descriptor read lands with the fix"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Snapshot {
+    len: u64,
+    identity: Option<Identity>,
+    modified: Option<SystemTime>,
+    changed: Option<(i64, i64)>,
+    links: Option<u64>,
+}
+
+/// Whether one read of `read` bytes saw a single stable, complete file: the snapshots taken
+/// before and after the read match each other and the admission, the read returned exactly
+/// the admitted length, and no byte followed it.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "red: the stable descriptor read lands with the fix"
+    )
+)]
+fn stable(
+    admitted: &Snapshot,
+    before: &Snapshot,
+    after: &Snapshot,
+    read: u64,
+    excess: bool,
+) -> bool {
+    let _ = (before, after, excess);
+    read == admitted.len
+}
+
+/// Whether `text` is one whole JSON document, so a strict prefix of it cannot pass.
+fn whole_document(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// How complete the hook's tool output is (coordinator ruling 2d908f36). The reference is
+/// provenance only and grants no read.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "red: the completeness encoding lands with the fix"
+    )
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Completeness {
+    Complete,
+    Incomplete { reference: String },
+}
+
+/// The tool output for Grok's delivered MCP `text`: the hydrated full output when there is
+/// one, else the delivered text unchanged, notice included, with its completeness.
+pub(super) fn resolve(text: String, hydrated: Option<String>) -> (String, Option<Completeness>) {
+    (hydrated.unwrap_or(text), None)
+}
+
+/// Write `completeness` as the event data's wire fields; `None` writes nothing (Unknown).
+pub(super) fn record(completeness: Option<Completeness>, data: &mut Map<String, Value>) {
+    let _ = (completeness, data);
 }
 
 /// The path in Grok's spill notice, as Python's anchored pattern finds it:
@@ -110,7 +180,13 @@ fn notice_path(text: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::notice_path;
+    use std::time::{Duration, SystemTime};
+
+    #[cfg(not(windows))]
+    use gobby_core::files_home::Identity;
+    use serde_json::{Map, Value, json};
+
+    use super::{Completeness, Snapshot, notice_path, record, resolve, stable, whole_document};
 
     fn notice(path: &str) -> String {
         format!(
@@ -143,5 +219,173 @@ mod tests {
         ] {
             assert_eq!(notice_path(&refused), None, "{refused:?}");
         }
+    }
+
+    /// Admission records only the length and identity; the read's snapshots add the rest.
+    fn admitted() -> Snapshot {
+        Snapshot {
+            len: 10,
+            identity: None,
+            modified: None,
+            changed: None,
+            links: None,
+        }
+    }
+
+    fn observed() -> Snapshot {
+        Snapshot {
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(5)),
+            changed: Some((5, 7)),
+            links: Some(1),
+            ..admitted()
+        }
+    }
+
+    #[test]
+    fn stable_read_hydrates() {
+        assert!(stable(&admitted(), &observed(), &observed(), 10, false));
+    }
+
+    #[test]
+    fn short_or_excess_read_is_refused() {
+        assert!(!stable(&admitted(), &observed(), &observed(), 9, false));
+        assert!(!stable(&admitted(), &observed(), &observed(), 10, true));
+    }
+
+    #[test]
+    fn change_between_admission_and_read_is_refused() {
+        let grown = Snapshot {
+            len: 11,
+            ..observed()
+        };
+        assert!(!stable(&admitted(), &grown, &grown, 10, false));
+    }
+
+    #[test]
+    fn change_during_read_is_refused() {
+        let base = observed();
+        for after in [
+            Snapshot { len: 11, ..base },
+            Snapshot {
+                modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(6)),
+                ..base
+            },
+            Snapshot {
+                changed: Some((5, 8)),
+                ..base
+            },
+            Snapshot {
+                links: Some(2),
+                ..base
+            },
+        ] {
+            assert!(!stable(&admitted(), &base, &after, 10, false), "{after:?}");
+        }
+    }
+
+    #[test]
+    fn second_link_is_refused() {
+        let linked = Snapshot {
+            links: Some(2),
+            ..observed()
+        };
+        assert!(!stable(&admitted(), &linked, &linked, 10, false));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn identity_change_is_refused() {
+        let held = Identity { dev: 1, ino: 2 };
+        let admitted = Snapshot {
+            identity: Some(held),
+            ..admitted()
+        };
+        let same = Snapshot {
+            identity: Some(held),
+            ..observed()
+        };
+        assert!(stable(&admitted, &same, &same, 10, false));
+        let swapped = Snapshot {
+            identity: Some(Identity { dev: 1, ino: 3 }),
+            ..observed()
+        };
+        assert!(!stable(&admitted, &swapped, &swapped, 10, false));
+        assert!(!stable(&admitted, &same, &swapped, 10, false));
+    }
+
+    #[test]
+    fn only_a_whole_object_or_array_is_a_document() {
+        for whole in ["{\"a\": [1, 2]}", "[1, {\"b\": null}]", " \n{}\n "] {
+            assert!(whole_document(whole), "{whole:?}");
+        }
+        for refused in [
+            "123",
+            "\"text\"",
+            "true",
+            "null",
+            "{\"a\": 1",
+            "[1, 2",
+            "{} {}",
+            "",
+        ] {
+            assert!(!whole_document(refused), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn unhydrated_notice_is_incomplete_and_keeps_its_text() {
+        let text = notice("/s/mcp/call_7.json");
+        let (output, completeness) = resolve(text.clone(), None);
+        assert_eq!(output, text);
+        assert_eq!(
+            completeness,
+            Some(Completeness::Incomplete {
+                reference: "/s/mcp/call_7.json".into()
+            })
+        );
+    }
+
+    #[test]
+    fn hydrated_notice_is_complete() {
+        let full = "{\"complete\": true}".to_owned();
+        let (output, completeness) = resolve(notice("/s/mcp/call_7.json"), Some(full.clone()));
+        assert_eq!(output, full);
+        assert_eq!(completeness, Some(Completeness::Complete));
+    }
+
+    #[test]
+    fn text_without_notice_carries_no_completeness() {
+        let (output, completeness) = resolve("{\"short\": true}".into(), None);
+        assert_eq!(output, "{\"short\": true}");
+        assert_eq!(completeness, None);
+    }
+
+    #[test]
+    fn completeness_wire_fields() {
+        let mut data = Map::new();
+        record(
+            Some(Completeness::Incomplete {
+                reference: "/s/mcp/call_7.json".into(),
+            }),
+            &mut data,
+        );
+        assert_eq!(
+            Value::Object(data),
+            json!({
+                "tool_output_completeness": "incomplete",
+                "tool_output_reference": "/s/mcp/call_7.json",
+            })
+        );
+
+        let mut data = Map::new();
+        record(Some(Completeness::Complete), &mut data);
+        assert_eq!(
+            Value::Object(data),
+            json!({"tool_output_completeness": "complete"})
+        );
+
+        let mut data = Map::new();
+        record(None, &mut data);
+        assert!(data.is_empty());
     }
 }

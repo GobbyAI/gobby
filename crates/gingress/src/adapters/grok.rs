@@ -125,7 +125,9 @@ fn grok_data(data: &mut Map<String, Value>, spill: Option<&GrokSpillReader>) {
         let full = spill
             .zip(tool_use_id)
             .and_then(|(reader, id)| reader.hydrate(&text, id));
-        data.insert("tool_output".into(), Value::String(full.unwrap_or(text)));
+        let (output, completeness) = spill::resolve(text, full);
+        data.insert("tool_output".into(), Value::String(output));
+        spill::record(completeness, data);
     }
     for (from, to) in [("subagent_id", "agent_id"), ("subagent_type", "agent_type")] {
         if let Some(value) = data.get(from).cloned() {
