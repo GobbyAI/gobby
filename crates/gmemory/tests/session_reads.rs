@@ -31,6 +31,10 @@ async fn seed(db: &gobby_test_support::database::RunDatabase) {
         SELECT gen_random_uuid(), '{HOME}', '{SESSION}', 'fact', 'older-' || n,
                '[]'::jsonb, '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
         FROM generate_series(1, 20) AS n;
+        UPDATE memories SET content = chr(31) || 'x' || chr(31), tags = NULL
+        WHERE source_session_id = '{SESSION}' AND content = 'older-20';
+        UPDATE memories SET content = repeat('é', 200), tags = '["quote\"tag"]'
+        WHERE source_session_id = '{SESSION}' AND content = 'older-19';
         INSERT INTO memories (id, project_id, source_session_id, memory_type, content, tags, created_at, deleted_at)
         VALUES
             (gen_random_uuid(), '{HOME}', '{SESSION}', 'fact', repeat('é', 201), '[]', '2026-01-02T00:00:00Z', NULL),
@@ -50,10 +54,23 @@ async fn summary_memory_snippets_match_python() {
         "- [fact] deleted (tags: alpha, beta)".to_owned(),
         "- [fact] foreign".to_owned(),
         format!("- [fact] {}...", "é".repeat(197)),
+        "- [fact] x".to_owned(),
+        format!("- [fact] {} (tags: quote\"tag)", "é".repeat(200)),
     ];
-    lines.extend((4..=20).rev().map(|n| format!("- [fact] older-{n}")));
+    lines.extend((4..=18).rev().map(|n| format!("- [fact] older-{n}")));
     assert_eq!(summary_context(&pool, id(SESSION)).await, lines.join("\n"));
     assert_eq!(summary_context(&pool, id(EMPTY)).await, "");
+    execute(
+        &db,
+        format!(
+            r#"
+        UPDATE memories SET tags = '[1]' WHERE source_session_id = '{SESSION}'
+        AND content = 'older-4';
+    "#
+        ),
+    )
+    .await;
+    assert_eq!(summary_context(&pool, id(SESSION)).await, "");
 }
 
 #[tokio::test]
