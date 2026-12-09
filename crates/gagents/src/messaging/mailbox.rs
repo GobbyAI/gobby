@@ -69,57 +69,120 @@ pub async fn get_in(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Message>, T
     .await
 }
 
+/// Pending mailbox in send order, with ID breaking equal timestamps.
 pub async fn pending_in(
-    _tx: &Transaction<'_>,
-    _session_id: Uuid,
+    tx: &Transaction<'_>,
+    session_id: Uuid,
 ) -> Result<Vec<Message>, TransactionError> {
-    Ok(Vec::new())
+    tx.query_as::<Message>(
+        "SELECT * FROM inter_session_messages
+         WHERE to_session = $1 AND delivered_at IS NULL
+         ORDER BY sent_at ASC, id ASC",
+        &[&session_id],
+    )
+    .await
 }
 
 pub async fn pending_count_in(
-    _tx: &Transaction<'_>,
-    _session_id: Uuid,
+    tx: &Transaction<'_>,
+    session_id: Uuid,
 ) -> Result<i64, TransactionError> {
-    Ok(0)
+    let row = tx
+        .query_one(
+            "SELECT COUNT(*) FROM inter_session_messages
+             WHERE to_session = $1 AND delivered_at IS NULL",
+            &[&session_id],
+        )
+        .await?;
+    Ok(row.try_get(0).map_err(RowError::from)?)
 }
 
 pub async fn has_pending_in(
-    _tx: &Transaction<'_>,
-    _session_id: Uuid,
+    tx: &Transaction<'_>,
+    session_id: Uuid,
 ) -> Result<bool, TransactionError> {
-    Ok(false)
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM inter_session_messages
+             WHERE to_session = $1 AND delivered_at IS NULL LIMIT 1",
+            &[&session_id],
+        )
+        .await?
+        .is_some())
 }
 
 pub async fn pending_wakes_in(
-    _tx: &Transaction<'_>,
-    _session_id: Uuid,
+    tx: &Transaction<'_>,
+    session_id: Uuid,
 ) -> Result<Vec<Message>, TransactionError> {
-    Ok(Vec::new())
+    tx.query_as::<Message>(
+        "SELECT * FROM inter_session_messages
+         WHERE to_session = $1 AND delivered_at IS NULL
+           AND metadata_json ->> 'wake_requested' = 'true'
+         ORDER BY sent_at ASC, id ASC",
+        &[&session_id],
+    )
+    .await
 }
 
-pub async fn wake_recipients_in(_tx: &Transaction<'_>) -> Result<Vec<Uuid>, TransactionError> {
-    Ok(Vec::new())
+pub async fn wake_recipients_in(tx: &Transaction<'_>) -> Result<Vec<Uuid>, TransactionError> {
+    let rows = tx
+        .query(
+            "SELECT to_session, MIN(sent_at) AS first_sent_at
+             FROM inter_session_messages
+             WHERE delivered_at IS NULL
+               AND metadata_json ->> 'wake_requested' = 'true'
+             GROUP BY to_session ORDER BY first_sent_at ASC, to_session ASC",
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get("to_session").map_err(RowError::from))
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 pub async fn latest_from_sender_in(
-    _tx: &Transaction<'_>,
-    _session_id: Uuid,
+    tx: &Transaction<'_>,
+    session_id: Uuid,
 ) -> Result<Option<Message>, TransactionError> {
-    Ok(None)
+    tx.query_opt_as::<Message>(
+        "SELECT * FROM inter_session_messages WHERE from_session = $1
+         ORDER BY sent_at DESC, id DESC LIMIT 1",
+        &[&session_id],
+    )
+    .await
 }
 
+/// Remove a bounded oldest-first batch, never deleting pending messages.
 pub async fn delete_delivered_before_in(
-    _tx: &Transaction<'_>,
-    _cutoff: DateTime<Utc>,
-    _limit: i64,
+    tx: &Transaction<'_>,
+    cutoff: DateTime<Utc>,
+    limit: i64,
 ) -> Result<u64, TransactionError> {
-    Ok(0)
+    tx.execute(
+        "DELETE FROM inter_session_messages WHERE id IN (
+             SELECT id FROM inter_session_messages WHERE delivered_at < $1
+             ORDER BY delivered_at ASC, id ASC LIMIT $2
+         )",
+        &[&cutoff, &limit],
+    )
+    .await
 }
 
+/// Mark old dead-recipient messages delivered; their normal retention follows.
 pub async fn expire_zombies_in(
-    _tx: &Transaction<'_>,
-    _now: DateTime<Utc>,
-    _cutoff: DateTime<Utc>,
+    tx: &Transaction<'_>,
+    now: DateTime<Utc>,
+    cutoff: DateTime<Utc>,
 ) -> Result<u64, TransactionError> {
-    Ok(0)
+    tx.execute(
+        "UPDATE inter_session_messages SET delivered_at = $1
+         WHERE delivered_at IS NULL AND to_session IN (
+             SELECT id FROM sessions WHERE status IN ('closed', 'expired')
+               AND COALESCE(updated_at, created_at) < $2
+         )",
+        &[&now, &cutoff],
+    )
+    .await
 }
