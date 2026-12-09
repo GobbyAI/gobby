@@ -2499,6 +2499,7 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-test-support",
+ "gobby-workflows",
  "serde_json",
  "tokio",
  "tokio-postgres",
