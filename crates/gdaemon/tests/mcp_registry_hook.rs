@@ -72,7 +72,10 @@ fn the_production_hook_contributes_the_sessions_then_terminal_tools_all_on_proxy
     ];
     let mut expected = SESSIONS_TOOLS.to_vec();
     expected.extend(terminal_tools);
-    assert_eq!(contributed(&registry), [("gobby-sessions", expected)]);
+    assert_eq!(
+        contributed(&registry),
+        [("gobby-sessions", SESSIONS_DESCRIPTION, expected)]
+    );
 
     let recorded_schemas = [
         include_str!("../../../tests/contracts/v3/sessions_mcp_schema_capture_output.json"),
@@ -120,7 +123,11 @@ fn the_production_hook_contributes_only_the_sessions_tools_off_unix() {
     let registry = production_registry(&mut deps).expect("registry");
     assert_eq!(
         contributed(&registry),
-        [("gobby-sessions", SESSIONS_TOOLS.to_vec())]
+        [(
+            "gobby-sessions",
+            SESSIONS_DESCRIPTION,
+            SESSIONS_TOOLS.to_vec()
+        )]
     );
     let table = BackendTable::compiled_default(&registry);
     assert_eq!(table.entries().count(), SESSIONS_TOOLS.len());
@@ -130,6 +137,10 @@ fn the_production_hook_contributes_only_the_sessions_tools_off_unix() {
             .all(|(_, backend)| backend == Backend::Proxy)
     );
 }
+
+/// The canonical Python Sessions server description.
+const SESSIONS_DESCRIPTION: &str =
+    "Session management and message querying - CRUD, retrieval, search";
 
 /// The Sessions family's tools, in discovery order.
 const SESSIONS_TOOLS: [&str; 11] = [
@@ -146,13 +157,13 @@ const SESSIONS_TOOLS: [&str; 11] = [
     "mark_loop_complete",
 ];
 
-/// Every server the registry lists, with its tools in discovery order.
-fn contributed(registry: &ToolRegistry) -> Vec<(&str, Vec<&str>)> {
+/// Every listed server, its description, and its tools in discovery order.
+fn contributed(registry: &ToolRegistry) -> Vec<(&str, &str, Vec<&str>)> {
     registry
         .servers()
-        .map(|(server, _)| {
+        .map(|(server, description)| {
             let tools = registry.tools(server).map(|tool| tool.name()).collect();
-            (server, tools)
+            (server, description, tools)
         })
         .collect()
 }
