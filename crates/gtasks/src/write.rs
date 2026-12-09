@@ -21,6 +21,7 @@ pub mod create;
 pub mod crud;
 pub mod dependencies;
 pub mod sweep;
+pub(crate) mod task_history;
 pub mod transitions;
 
 pub(crate) use crate::model::isoformat;
