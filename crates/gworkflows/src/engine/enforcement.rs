@@ -45,6 +45,25 @@ pub enum ToolPolicyDecision {
     Deny(PolicyDenial),
 }
 
+/// What the caller could establish about the path a call writes, before any write is admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathEvidence {
+    /// The caller verified the path lies inside the authorized scope.
+    VerifiedInside,
+    /// The path lies outside the authorized scope.
+    Outside,
+    /// The caller could not establish where the path lies.
+    Unavailable,
+}
+
+impl PathEvidence {
+    /// Only verified evidence admits a path-scoped write; unavailable evidence refuses like an
+    /// outside path (`enforcement_checks.py` keeps fail-closed refusal of denied path evidence).
+    pub fn admits(self) -> bool {
+        matches!(self, Self::VerifiedInside)
+    }
+}
+
 /// Decide one call with Python's precedence (`src/gobby/workflows/engine/enforcement_checks.py`).
 ///
 /// Agent restrictions run before any step check (`:378-527` precede `:543`). A step's explicit
