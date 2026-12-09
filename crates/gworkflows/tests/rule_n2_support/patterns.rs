@@ -1,6 +1,9 @@
 use gobby_workflows::matching::patterns::{
     PatternEngine, PatternRuntimeError, compile as compile_pattern,
 };
+use std::collections::HashSet;
+
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 use serde_json::{Value, json};
 
 use super::rule_n2_support::{Handler, require_handler};
@@ -283,12 +286,27 @@ fn case_insensitive_literals_fold_as_python() {
                 .then(|| format!("{pattern:?}: lane {folds}, Python {}", row["folds"]))
         })
         .collect();
+    // The native tables may fold a code point Python reads as uncased, so every code point
+    // with a native simple-fold partner must be a recorded candidate.
+    let recorded: HashSet<&str> = candidates.iter().copied().collect();
+    let unrecorded: Vec<String> = (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter(|&code_point| {
+            let single = ClassUnicodeRange::new(code_point, code_point);
+            let mut class = ClassUnicode::new([single]);
+            class.case_fold_simple();
+            class.ranges() != [single] && !recorded.contains(code_point.to_string().as_str())
+        })
+        .map(|code_point| format!("U+{:04X}", u32::from(code_point)))
+        .collect();
     assert!(
-        mismatches.is_empty(),
-        "{} of {} fold rows differ:\n{}",
+        mismatches.is_empty() && unrecorded.is_empty(),
+        "{} of {} fold rows differ:\n{}\n{} natively cased code points are not candidates, first: {}",
         mismatches.len(),
         rows.len(),
-        mismatches.join("\n")
+        mismatches.join("\n"),
+        unrecorded.len(),
+        unrecorded[..unrecorded.len().min(20)].join(" ")
     );
 }
 
