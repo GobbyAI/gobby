@@ -14,23 +14,14 @@ const TURN_MAX_COMPONENTS: usize = 32;
 const TURN_MAX_COMPONENT_BYTES: usize = 8_192;
 const TURN_MAX_TOTAL_BYTES: usize = 16_384;
 
-fn staged_page(id: &str) -> bool {
-    let Some((length, tail)) = id.strip_prefix("page:").and_then(|s| s.split_once(':')) else {
-        return false;
-    };
-    let Ok(length) = length.parse::<usize>() else {
-        return false;
-    };
-    let Some((_, suffix)) = tail.split_at_checked(length) else {
-        return false;
-    };
-    let Some((number, total)) = suffix.strip_prefix(':').and_then(|s| s.split_once(':')) else {
-        return false;
-    };
-    matches!(
-        (number.parse::<usize>(), total.parse::<usize>()),
-        (Ok(number), Ok(total)) if total > 1 && (1..=total).contains(&number)
-    )
+pub(super) fn page_origin(id: &str) -> Option<&str> {
+    let (length, tail) = id.strip_prefix("page:")?.split_once(':')?;
+    let length = length.parse::<usize>().ok()?;
+    let (origin, suffix) = tail.split_at_checked(length)?;
+    let (number, total) = suffix.strip_prefix(':')?.split_once(':')?;
+    let number = number.parse::<usize>().ok()?;
+    let total = total.parse::<usize>().ok()?;
+    (total > 1 && (1..=total).contains(&number)).then_some(origin)
 }
 
 fn stored_parts(component: &PendingComponent) -> Vec<(&str, &str)> {
@@ -61,7 +52,7 @@ pub fn stage_component(
     limit: usize,
     mut split: impl FnMut(&str, &str, usize) -> Result<Vec<ContextPiece>, ContextError>,
 ) -> Result<Vec<PendingComponent>, ContextError> {
-    if staged_page(&component.id) {
+    if page_origin(&component.id).is_some() {
         return Ok(vec![component.clone()]);
     }
     let mut pieces = Vec::new();

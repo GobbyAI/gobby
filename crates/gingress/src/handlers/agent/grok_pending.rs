@@ -25,7 +25,11 @@ pub struct PendingQueue {
 
 impl PendingQueue {
     pub fn enqueue(&mut self, component: PendingComponent) {
-        if !self.components.iter().any(|item| item.id == component.id) {
+        let original = paging::page_origin(&component.id).is_none();
+        if !self.components.iter().any(|item| {
+            item.id == component.id
+                || (original && paging::page_origin(&item.id) == Some(component.id.as_str()))
+        }) {
             self.components.push(component);
         }
     }
