@@ -4436,6 +4436,11 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - `rtk-ascii-suffix-char`: Rust refuses a non-ASCII or control character in the version suffix.
 - `rtk-ascii-c0-wrap`: Rust refuses a version line wrapped in U+001C through U+001F.
 - The six ASCII version limits treat the candidate as unsupported with `executable identity probe failed`.
+- `hooks.execute.grok-trusted-spill-hydration` (lane fixture `crates/gingress/tests/fixtures/hook_adapt_2/waivers.json`, D48): native Grok MCP spill hydration uses the notice path only as a predicate. Its file name must be `<toolUseId>.json`, and its parent must be named `mcp` and equal the spill directory the caller bound. The one file opened is `<toolUseId>.json` below that held root, through a read-only single-link admission. The file must be at most 16 MiB inclusive and hold whole, valid UTF-8 JSON. Every other case keeps the truncated text. Python opens whatever path the notice names. The option A Python guard candidate 491c6083a6 disables live spill hydration until the native cutover; it returns the truncated text and reads no spill file.
+- Site row 20, `grok-node-spill-pointer`: a Node-origin delivery, or a local delivery with no bound spill directory, reads no file and keeps the truncated text.
+- The spill notice pattern is slash-only, as in Python, so a drive-native Windows notice never hydrates. The spill tests run on Unix only.
+- `grok-r44-subagent_stop-block`: a SubagentStop block renders as its allow rendering (ruling 44). The controls `grok-ctl-stop-block` and `grok-ctl-user_prompt_submit-block` keep Python's block rendering.
+- `GrokAdapter::translate_response` has no paging queue. When context overflows, it records a `GracefulError` degradation and renders the response without `additionalContext`, keeping the decision; a refusal never becomes an allow. Production callers use `render_with_context`, and HOOK-3 binds it to the real paging queue and surfaces its failure.
 <!-- gport:end debt:HOOK-ADAPT-2 -->
 
 ### CP-WAVE3-REVIEW: Checkpoint review: Stage 2 wave 3 and the engine lanes, with the mid-port calibration

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "hooks.execute.grok-trusted-spill-hydration",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "Native Grok MCP spill hydration reads only `<toolUseId>.json` below the spill directory the caller bound for a local delivery, through a read-only single-link admission, when the notice names that file in that directory, the file is at most 16 MiB, and its whole content is valid UTF-8 JSON. Every other case keeps the truncated text, and a Node-origin delivery or a missing binding reads no file. Python opens whatever path the notice names. The option A Python guard (491c6083a6) returns the truncated text and reads no spill file until the native cutover.",
+      "decision": "#26024",
+      "replacement": "Stricter only: native hydration reads fewer files, never more."
+    }
+  ]
+}

@@ -121,11 +121,9 @@ fn site_row_20_grok_node_skips_spill() {
 }
 
 #[cfg(unix)]
-
 struct SpillFixture(PathBuf);
 
 #[cfg(unix)]
-
 impl SpillFixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -163,7 +161,6 @@ impl SpillFixture {
 }
 
 #[cfg(unix)]
-
 impl Drop for SpillFixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -171,7 +168,6 @@ impl Drop for SpillFixture {
 }
 
 #[cfg(unix)]
-
 fn spill_input(path: &str) -> (String, Value) {
     let notice = format!(
         "partial\n\n[MCP output truncated: 10 of 20 bytes shown. Full output written to: {path}. The full output is valid JSON]"
@@ -185,8 +181,29 @@ fn spill_input(path: &str) -> (String, Value) {
 }
 
 #[cfg(unix)]
+const SPILL_WAIVER: &str = "hooks.execute.grok-trusted-spill-hydration";
+
+/// D48 form: the lane's copy of the waiver entries its cases cite. The entries move to
+/// docs/contracts/parity-waivers.json in the activation commit of their surface (D84).
+#[cfg(unix)]
+fn assert_waived(id: &str) {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/hook_adapt_2/waivers.json"))
+            .expect("waivers");
+    let cited = fixture["waivers"]
+        .as_array()
+        .expect("waiver entries")
+        .iter()
+        .any(|entry| entry["id"] == id);
+    assert!(cited, "no lane waiver {id}");
+}
+
+#[cfg(unix)]
 #[test]
 fn grok_local_matching_spill_replaces_mcp_output() {
+    // Native hydration is stricter than Python's open of any named path; the divergence
+    // is the lane's D48 waiver.
+    assert_waived(SPILL_WAIVER);
     let fixture = SpillFixture::new();
     let path = fixture.spill_path();
     let full = r#"{"complete":true}"#;
