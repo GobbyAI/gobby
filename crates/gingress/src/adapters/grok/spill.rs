@@ -355,6 +355,15 @@ mod tests {
     }
 
     #[test]
+    fn missing_modified_time_is_refused() {
+        let unobserved = Snapshot {
+            modified: None,
+            ..observed()
+        };
+        assert!(!stable(&admitted(), &unobserved, &unobserved, 10, false));
+    }
+
+    #[test]
     fn second_link_is_refused() {
         let linked = Snapshot {
             links: Some(2),
@@ -458,5 +467,29 @@ mod tests {
         let mut data = Map::new();
         record(None, &mut data);
         assert!(data.is_empty());
+    }
+
+    #[test]
+    fn record_replaces_payload_completeness() {
+        let payload = || {
+            Map::from_iter([
+                ("tool_output_completeness".into(), json!("complete")),
+                ("tool_output_reference".into(), json!("/provider/said.json")),
+                ("tool_name".into(), json!("mcp__example__read")),
+            ])
+        };
+        let mut data = payload();
+        record(None, &mut data);
+        assert_eq!(
+            Value::Object(data),
+            json!({"tool_name": "mcp__example__read"})
+        );
+
+        let mut data = payload();
+        record(Some(Completeness::Complete), &mut data);
+        assert_eq!(
+            Value::Object(data),
+            json!({"tool_output_completeness": "complete", "tool_name": "mcp__example__read"})
+        );
     }
 }
