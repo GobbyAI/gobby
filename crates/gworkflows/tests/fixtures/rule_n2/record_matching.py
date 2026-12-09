@@ -498,6 +498,19 @@ REGEX_CATEGORIES = (
             (f"ascii-fold-{key}-exemption", f"printf {kept}", r"^printf", pattern, True),
         )
     ),
+    # ASCII scope on the negated shorthands: é and ٣ are non-word and non-digit, U+001C is
+    # non-space, and é borders a non-word character with no word boundary.
+    ("ascii-scope-nonword", "printf é", r"(?a)^printf \W$", None, True),
+    ("ascii-scope-nonword-exemption", "printf é", r"^printf", r"(?a)^printf \w$", True),
+    ("ascii-scope-scoped-nonword", "printf é", r"^printf (?a:\W)$", None, True),
+    ("ascii-scope-nondigit", "printf ٣", r"(?a)^printf \D$", None, True),
+    ("ascii-scope-nondigit-exemption", "printf ٣", r"^printf", r"(?a)^printf \d$", True),
+    ("ascii-scope-nonspace", "printf 'a\x1cb'", r"(?a)^printf 'a\Sb'", None, True),
+    ("ascii-scope-nonspace-exemption", "printf 'a\x1cb'", r"^printf", r"(?a)^printf 'a\sb'", True),
+    ("ascii-scope-nonboundary", "printf é.", r"(?a)^printf é\B", None, True),
+    ("ascii-scope-scoped-nonboundary", "printf é.", r"^printf (?a:é\B)", None, True),
+    ("ascii-scope-nonboundary-exemption", "printf é.", r"^printf", r"(?a)^printf é\b", True),
+    ("ascii-scope-boundary-exemption", "printf aé", r"^printf", r"(?a)^printf a\b", False),
     # regex inline IGNORECASE on caseless symbols, as 3.14 reads them.
     ("regex-fold-version-ellipsis-class", "printf …", r"(?i)^printf [.…]$", None, True),
     ("regex-fold-version-box-class", "printf ━", r"(?i)^printf [─━]$", None, True),

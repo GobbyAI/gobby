@@ -440,7 +440,7 @@ fn user_pattern_regex_categories_match_python() {
     let rows = fixture["regex_categories"]
         .as_array()
         .expect("regex category rows");
-    assert_eq!(rows.len(), 50, "recorded regex category rows");
+    assert_eq!(rows.len(), 61, "recorded regex category rows");
     // A row whose pattern the handler rejects (it panics) is a mismatch, never a skip.
     let mismatches: Vec<&str> = rows
         .iter()
