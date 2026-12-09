@@ -44,3 +44,7 @@ path = "tests/suite.rs"
 [[test]]
 name = "local_context"
 path = "tests/local_context.rs"
+
+[[test]]
+name = "local_context_keyed"
+path = "tests/local_context_keyed.rs"
