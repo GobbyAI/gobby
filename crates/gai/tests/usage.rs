@@ -636,3 +636,152 @@ async fn opaque_details_survive_native_cas() {
     );
     assert_eq!(row.get::<_, i64>(1), peer_revision + 1);
 }
+
+/// The first native clock read occurs after its initial row read and merge,
+/// but before CAS. Coordinate exactly one competing ordinary peer write there.
+struct CasRendezvousClock {
+    at: Instant,
+    calls: AtomicUsize,
+    entered: std::sync::mpsc::Sender<()>,
+    peer_committed: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Clock for CasRendezvousClock {
+    fn now(&self) -> Instant {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.send(()).unwrap();
+            self.peer_committed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))
+                .expect("peer commits between native read and compare-and-set");
+        }
+        self.at
+    }
+}
+
+fn cas_reading(label: &str, used: u32, at: Instant) -> QuotaObservation {
+    observation(
+        &json!({
+            "op": "observe",
+            "provider": "codex",
+            "source_version": "0.150.0",
+            "windows": [{
+                "limit_id": label,
+                "used": used,
+                "resets_at": "2026-09-06T12:00:00+00:00"
+            }]
+        }),
+        at,
+    )
+}
+
+#[tokio::test]
+async fn quota_cas_retries_and_preserves_peer_writes() {
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url()).unwrap();
+        client.batch_execute(SEED).unwrap();
+        Some(database)
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ai-usage-cas-native".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap(),
+    );
+    let at = instant("2026-08-30T12:00:00+00:00");
+    let mut expected_windows = std::collections::BTreeMap::new();
+    // First iteration races the insert of an absent row. Second iteration
+    // races an update with a prior row; each pair contributes independent limits.
+    for (native_label, native_used, peer_label, peer_used, expected_revision) in [
+        ("weekly", 55, "five_hour", 20, at.micros() + 1),
+        ("daily", 30, "monthly", 45, at.micros() + 3),
+    ] {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (peer_committed, committed_rx) = std::sync::mpsc::channel();
+        let clock = Arc::new(CasRendezvousClock {
+            at,
+            calls: AtomicUsize::new(0),
+            entered,
+            peer_committed: Mutex::new(committed_rx),
+        });
+        let native =
+            UsageService::new(Arc::clone(&pool), MACHINE_ID)
+                .with_clock(Arc::<CasRendezvousClock>::clone(&clock));
+        let url = database.url().to_owned();
+        let peer_reading = cas_reading(peer_label, peer_used, at);
+        // A separate fixture runtime lets the synchronous test clock hold the
+        // native operation without blocking the peer's database I/O.
+        let peer = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("native reaches its CAS rendezvous");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let pool = Arc::new(
+                        Pool::build(
+                            &url,
+                            PoolSettings {
+                                max_size: 2,
+                                application_name: "gobby-gdaemon-ai-usage-cas-peer".into(),
+                                acquire_timeout: Duration::from_secs(5),
+                            },
+                        )
+                        .unwrap(),
+                    );
+                    let service = UsageService::new(pool, MACHINE_ID)
+                        .with_clock(Arc::new(StepClock(Mutex::new(at))));
+                    service.observe(&peer_reading).await.unwrap();
+                });
+            peer_committed.send(()).unwrap();
+        });
+        let snapshot = native
+            .observe(&cas_reading(native_label, native_used, at))
+            .await
+            .unwrap();
+        peer.join().unwrap();
+        assert_eq!(
+            clock.calls.load(Ordering::SeqCst),
+            2,
+            "one lost CAS and one retry"
+        );
+        expected_windows.insert(peer_label.to_owned(), f64::from(peer_used));
+        expected_windows.insert(native_label.to_owned(), f64::from(native_used));
+        let actual_windows: std::collections::BTreeMap<_, _> = snapshot
+            .windows
+            .into_iter()
+            .map(|window| (window.label, window.used))
+            .collect();
+        assert_eq!(
+            actual_windows, expected_windows,
+            "both writers' readings survive"
+        );
+        let revision: i64 = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT (extract(epoch FROM observed_at) * 1000000)::bigint
+                 FROM provider_capacity_snapshots
+                 WHERE machine_id = $1::text::uuid AND provider = 'codex'",
+                &[&MACHINE_ID],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(revision, expected_revision);
+    }
+}
