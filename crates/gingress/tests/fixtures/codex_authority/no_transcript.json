@@ -1,0 +1,428 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "pre-node-literal-cd",
+      "scope": "node",
+      "hook_type": "PreToolUse",
+      "transcript": null,
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "cd /srv/app/task && git status --short"
+        }
+      },
+      "transcript_text": null,
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "cd /srv/app/task && git status --short",
+              "workdir": "/srv/app/task"
+            },
+            "_raw_tool_input": {
+              "command": "cd /srv/app/task && git status --short",
+              "workdir": "/srv/app/task"
+            },
+            "command": "cd /srv/app/task && git status --short",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_read_only": true,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "raw_tool_input": {
+              "command": "cd /srv/app/task && git status --short"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-node-no-literal-cd",
+      "scope": "node",
+      "hook_type": "PreToolUse",
+      "transcript": null,
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "transcript_path": "<transcript>",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "cd /srv/app/task && cd b && git status --short"
+        }
+      },
+      "transcript_text": null,
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "transcript_path": "<path>",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "cd /srv/app/task && cd b && git status --short"
+            },
+            "_raw_tool_input": {
+              "command": "cd /srv/app/task && cd b && git status --short"
+            },
+            "command": "cd /srv/app/task && cd b && git status --short",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_read_only": true,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_cwd_unproven": true,
+            "_native_shell_read_only": true,
+            "raw_tool_input": {
+              "command": "cd /srv/app/task && cd b && git status --short"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-no-transcript-unproven",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": null,
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "uv run ruff format file.py"
+        }
+      },
+      "transcript_text": null,
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "_raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            },
+            "command": "uv run ruff format file.py",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_formatter_mutation": true,
+            "canonical_read_only": false,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_cwd_unproven": true,
+            "_native_shell_read_only": false,
+            "raw_tool_input": {
+              "command": "uv run ruff format file.py"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-no-transcript-read-only",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": null,
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "git status --short"
+        }
+      },
+      "transcript_text": null,
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "git status --short"
+            },
+            "_raw_tool_input": {
+              "command": "git status --short"
+            },
+            "command": "git status --short",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_read_only": true,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_cwd_unproven": true,
+            "_native_shell_read_only": true,
+            "raw_tool_input": {
+              "command": "git status --short"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-explicit-workdir",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": null,
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": {
+          "command": "uv run ruff format file.py",
+          "workdir": "/srv/app/task"
+        }
+      },
+      "transcript_text": null,
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            },
+            "_raw_tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            },
+            "command": "uv run ruff format file.py",
+            "canonical_tool_kind": "execute",
+            "canonical_tool_confidence": "high",
+            "canonical_formatter_mutation": true,
+            "canonical_read_only": false,
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "raw_tool_input": {
+              "command": "uv run ruff format file.py",
+              "workdir": "/srv/app/task"
+            }
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    },
+    {
+      "id": "pre-local-text-input-unproven",
+      "scope": "local",
+      "hook_type": "PreToolUse",
+      "transcript": null,
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "0c6f2c8e-5a1b-4c1d-9e1f-2a3b4c5d6e7f",
+        "turn_id": "turn-1",
+        "cwd": "/srv/app",
+        "model": "gpt-5-codex",
+        "tool_name": "Bash",
+        "tool_use_id": "exec-inner",
+        "tool_input": "git status --short"
+      },
+      "transcript_text": null,
+      "expect": {
+        "event": {
+          "event_type": "before_tool",
+          "session_id": "<uuid>",
+          "source": "codex",
+          "timestamp": "<volatile>",
+          "data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": "<uuid>",
+            "turn_id": "turn-1",
+            "cwd": "/srv/app",
+            "model": "gpt-5-codex",
+            "tool_name": "Bash",
+            "tool_use_id": "exec-inner",
+            "tool_input_error": {
+              "field": "tool_input",
+              "code": "invalid_json"
+            },
+            "canonical_code_navigation_segments": [],
+            "tool_outcome": {
+              "status": "unknown"
+            }
+          },
+          "machine_id": null,
+          "cwd": "/srv/app",
+          "user_id": null,
+          "project_id": null,
+          "task_id": null,
+          "workflow_id": null,
+          "metadata": {
+            "_native_hook_type": "PreToolUse",
+            "_native_shell_cwd_unproven": true,
+            "_native_shell_read_only": false
+          },
+          "turn_disposition": "unknown",
+          "wait_kind": null,
+          "wait_token": "exec-inner",
+          "wait_resolution": null,
+          "provider_turn_key": "turn-1",
+          "request_id": "exec-inner",
+          "protocol_cursor": null
+        }
+      }
+    }
+  ]
+}

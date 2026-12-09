@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use self::commands::{preserves_directory, starts_elsewhere};
+use self::commands::preserves_directory;
+pub(crate) use self::commands::starts_elsewhere;
 use super::commands::{
     CommandInputs, execution_context_is_read_only, literal_assignment_bindings,
     literal_assignment_values, loop_binding_variable_is_stable, raw_shell_word_is_literal,

@@ -33,7 +33,7 @@ pub(super) fn preserves_directory(words: &[String]) -> bool {
 
 /// `starts_elsewhere`: whether a wrapper may start the segment's program in another
 /// directory.
-pub(super) fn starts_elsewhere(words: &[String]) -> bool {
+pub(crate) fn starts_elsewhere(words: &[String]) -> bool {
     let command = unwrap(words, UnwrapOptions::default()).words;
     let head = command
         .first()
