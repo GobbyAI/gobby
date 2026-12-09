@@ -20,12 +20,18 @@
 //!   characters escaped.
 //! - Verbose whitespace. Python's verbose flag skips only ASCII whitespace, and never inside a
 //!   class. The regex crates skip all Unicode whitespace, inside classes too.
+//! - Word characters. Python's Unicode word set differs from the crates' (see `word`). `\w` and
+//!   `\W` become Python's classes with case folding off. `\b`, `\B`, and a class holding `\w`
+//!   or `\W` where IGNORECASE applies (the crates fold a class as a whole) have no exact
+//!   linear spelling, so the pattern gets a second, exact form; the compiled pattern runs it
+//!   only on a subject holding a code point the two word sets disagree on.
 //!
 //! A `$` or escape inside a comment, and the text of a group name, are left as Python reads them.
 
 use std::borrow::Cow;
 
 use super::after_unescaped;
+use super::word::{BOUNDARY, NOT_BOUNDARY, NOT_WORD, NOT_WORD_CLASS, WORD, WORD_CLASS};
 
 const LOOKAHEAD_END: &str = r"(?=\n?\z)";
 const HIDDEN_FINAL_NEWLINE: &str = r")(\n)?\z";
@@ -47,6 +53,8 @@ const VERBOSE_SKIPPED: [char; 6] = [' ', '\t', '\n', '\r', '\x0B', '\x0C'];
 /// A pattern spelled for the native engines.
 pub(super) struct Translated<'a> {
     pub(super) pattern: Cow<'a, str>,
+    /// The form that reads every word test as Python does, when `pattern` reads one natively.
+    pub(super) exact: Option<Cow<'a, str>>,
     /// The pattern's last group is the hidden final newline of a trailing `$`.
     pub(super) final_newline: bool,
     /// A backreference sits where IGNORECASE applies, which the native engines cannot read
@@ -82,17 +90,26 @@ impl Edit {
 }
 
 pub(super) fn translate(pattern: &str) -> Translated<'_> {
-    let Scan {
-        edits,
-        branch_ends,
+    let native = scan(pattern, false);
+    let case_insensitive_backreference = native.case_insensitive_backreference;
+    let exact = native.dual.then(|| rewrite(pattern, scan(pattern, true)).0);
+    let (pattern, final_newline) = rewrite(pattern, native);
+    Translated {
+        pattern,
+        exact,
+        final_newline,
         case_insensitive_backreference,
-    } = scan(pattern);
+    }
+}
+
+/// `pattern` with the edits of `scan` applied, and whether it ends in a hidden final newline
+/// group.
+fn rewrite(pattern: &str, scan: Scan) -> (Cow<'_, str>, bool) {
+    let Scan {
+        edits, branch_ends, ..
+    } = scan;
     if edits.is_empty() {
-        return Translated {
-            pattern: Cow::Borrowed(pattern),
-            final_newline: false,
-            case_insensitive_backreference,
-        };
+        return (Cow::Borrowed(pattern), false);
     }
     let mut ends = edits.iter().filter_map(|edit| match *edit {
         Edit::End { at, top_level } => Some((at, top_level)),
@@ -128,11 +145,7 @@ pub(super) fn translate(pattern: &str) -> Translated<'_> {
     if final_newline {
         rewritten.push_str(HIDDEN_FINAL_NEWLINE);
     }
-    Translated {
-        pattern: Cow::Owned(rewritten),
-        final_newline,
-        case_insensitive_backreference,
-    }
+    (Cow::Owned(rewritten), final_newline)
 }
 
 struct Scan {
@@ -140,16 +153,20 @@ struct Scan {
     /// Where each top-level branch ends: at each top-level `|`, then at the end of the pattern.
     branch_ends: Vec<usize>,
     case_insensitive_backreference: bool,
+    /// A word test reads natively here and exactly only in the other form (see `word`).
+    dual: bool,
 }
 
-/// The edits of `pattern` in order, its top-level branch ends, and whether a backreference
-/// sits where IGNORECASE applies.
-fn scan(pattern: &str) -> Scan {
+/// The edits of `pattern` in order, its top-level branch ends, whether a backreference sits
+/// where IGNORECASE applies, and whether a word test has a separate exact form. `exact` spells
+/// those word tests exactly, for the fallback engine.
+fn scan(pattern: &str, exact: bool) -> Scan {
     let bytes = pattern.as_bytes();
     let after = |tail: &[u8]| bytes.len() - tail.len();
     let mut edits = Vec::new();
     let mut branch_ends = Vec::new();
     let mut case_insensitive_backreference = false;
+    let mut dual = false;
     let mut scopes = vec![Flags::default()];
     let mut at = 0;
     while let Some(c) = pattern[at..].chars().next() {
@@ -158,14 +175,16 @@ fn scan(pattern: &str) -> Scan {
         at = match (c, &bytes[next..]) {
             ('\\', tail) => {
                 case_insensitive_backreference |= flags.ignore_case && backreference(tail);
-                let (len, text) = escape(&pattern[at..], flags);
+                dual |= !flags.ascii && matches!(tail.first(), Some(b'b' | b'B'));
+                let (len, text) = escape(&pattern[at..], flags, exact);
                 if let Some(text) = text {
                     edits.push(Edit::Replace { at, len, text });
                 }
                 at + len
             }
             ('[', _) => {
-                let (len, text) = class(&pattern[at..], flags);
+                let (len, text, word_dual) = class(&pattern[at..], flags, exact);
+                dual |= word_dual;
                 if let Some(text) = text {
                     edits.push(Edit::Replace {
                         at,
@@ -250,6 +269,7 @@ fn scan(pattern: &str) -> Scan {
         edits,
         branch_ends,
         case_insensitive_backreference,
+        dual,
     }
 }
 
@@ -323,8 +343,8 @@ fn native_flags(head: &str, found: &FlagGroup) -> String {
 }
 
 /// The byte length of the escape at the start of `text`, and its native text outside a class
-/// if Python reads it differently.
-fn escape(text: &str, flags: Flags) -> (usize, Option<Cow<'static, str>>) {
+/// if Python reads it differently. `exact` spells a Unicode word boundary as Python reads it.
+fn escape(text: &str, flags: Flags, exact: bool) -> (usize, Option<Cow<'static, str>>) {
     let Some(c) = text[1..].chars().next() else {
         return (1, None);
     };
@@ -341,6 +361,10 @@ fn escape(text: &str, flags: Flags) -> (usize, Option<Cow<'static, str>>) {
         ('D', true) => "(?-i:[^0-9])",
         ('b', true) => r"(?-u:\b)",
         ('B', true) => r"(?-u:\B)",
+        ('w', false) => WORD,
+        ('W', false) => NOT_WORD,
+        ('b', false) if exact => BOUNDARY,
+        ('B', false) if exact => NOT_BOUNDARY,
         ('N', _) if text[len..].starts_with('{') => {
             return (len + after_brace(&text[len..]), None);
         }
@@ -390,6 +414,8 @@ fn class_escape(text: &str, flags: Flags) -> (usize, Cow<'_, str>) {
         ('S', true) => r"[^\t\n\x0B\x0C\r\x20]",
         ('w', true) => ASCII_WORD,
         ('W', true) => "[^0-9A-Za-z_]",
+        ('w', false) => WORD_CLASS,
+        ('W', false) => NOT_WORD_CLASS,
         ('d', true) => ASCII_DIGIT,
         ('D', true) => "[^0-9]",
         _ => return (len, Cow::Borrowed(&text[..len])),
@@ -397,9 +423,14 @@ fn class_escape(text: &str, flags: Flags) -> (usize, Cow<'_, str>) {
     (len, Cow::Borrowed(replacement))
 }
 
-/// The byte length of the class at the start of `text`, and its native text if Python reads
-/// it differently. An unclosed class runs to the end and is left for the engines to refuse.
-fn class(text: &str, flags: Flags) -> (usize, Option<String>) {
+/// The byte length of the class at the start of `text`, its native text if Python reads it
+/// differently, and whether it has a separate exact form, which `exact` spells. An unclosed
+/// class runs to the end and is left for the engines to refuse.
+///
+/// Where IGNORECASE applies, the crates fold a class as a whole, so a `\w` or `\W` item would
+/// gain or lose a character whose case partner is a word character (U+0345). The native form
+/// keeps those items in the class; the exact form tests them apart, with folding off.
+fn class(text: &str, flags: Flags, exact: bool) -> (usize, Option<String>, bool) {
     let mut head = 1;
     if text[head..].starts_with('^') {
         head += 1;
@@ -407,20 +438,28 @@ fn class(text: &str, flags: Flags) -> (usize, Option<String>) {
     // Python's items in order: a `-` is a range only between two items, and every other
     // character is literal, so each is spelled for the crates' class syntax.
     let mut body = String::new();
+    let mut words = String::new();
     let mut at = head;
     loop {
         if at > head && text[at..].starts_with(']') {
             break;
         }
         let Some((len, item)) = class_item(&text[at..], flags) else {
-            return (text.len(), None);
+            return (text.len(), None, false);
         };
-        body.push_str(&item);
+        let word =
+            folds_dotted_i(flags) && matches!(&text.as_bytes()[at..], [b'\\', b'w' | b'W', ..]);
         at += len;
         let rest = &text[at..];
-        if rest.starts_with('-') && !rest[1..].starts_with(']') {
+        let range = rest.starts_with('-') && !rest[1..].starts_with(']');
+        if word && !range {
+            words.push_str(&item);
+            continue;
+        }
+        body.push_str(&item);
+        if range {
             let Some((len, end)) = class_item(&rest[1..], flags) else {
-                return (text.len(), None);
+                return (text.len(), None, false);
             };
             body.push('-');
             body.push_str(&end);
@@ -428,7 +467,34 @@ fn class(text: &str, flags: Flags) -> (usize, Option<String>) {
         }
     }
     let head_text = &text[..head];
-    let changed = body != text[head..at];
+    if words.is_empty() {
+        return (
+            at + 1,
+            spelled(head_text, &body, &text[head..at], flags),
+            false,
+        );
+    }
+    let spell = |body: &str| {
+        spelled(head_text, body, "", flags).unwrap_or_else(|| format!("{head_text}{body}]"))
+    };
+    let native = if !exact {
+        spell(&format!("{body}{words}"))
+    } else {
+        let words = format!("(?-i:[{words}])");
+        let rest = (!body.is_empty()).then(|| spell(&body));
+        match (head, rest) {
+            (1, Some(rest)) => format!("(?:{words}|{rest})"),
+            (1, None) => words,
+            (_, rest) => format!("(?:(?!{words}){})", rest.as_deref().unwrap_or("(?s:.)")),
+        }
+    };
+    (at + 1, Some(native), true)
+}
+
+/// The native text of a class with this head and spelled body, if it differs from the
+/// `original` body Python read.
+fn spelled(head_text: &str, body: &str, original: &str, flags: Flags) -> Option<String> {
+    let changed = body != original;
     let nested = format!("[{body}]");
     let folded = if folds_dotted_i(flags) {
         let holds = members(&format!("(?i:{nested})"), &DOTTED_I)
@@ -450,12 +516,11 @@ fn class(text: &str, flags: Flags) -> (usize, Option<String>) {
     } else {
         None
     };
-    let native = match folded {
+    match folded {
         // The body nests as its own class, so the added letters never join one of its ranges.
         Some(added) => Some(format!("{head_text}{nested}{added}]")),
         None => changed.then(|| format!("{head_text}{body}]")),
-    };
-    (at + 1, native)
+    }
 }
 
 /// One Python class item at the start of `text`: its byte length and native text, or `None`
@@ -529,7 +594,12 @@ fn flag_group(group: &[u8], flags: Flags) -> Option<FlagGroup> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::translate;
+    use crate::matching::patterns::word::{
+        BOUNDARY, NOT_BOUNDARY, NOT_WORD, NOT_WORD_CLASS, WORD, WORD_CLASS,
+    };
 
     fn translated(pattern: &str) -> (String, bool) {
         let translated = translate(pattern);
@@ -652,5 +722,37 @@ mod tests {
         assert!(!folded(r"(?i)(a)\101"));
         assert!(!folded(r"(?i)\0"));
         assert!(!folded(r"(?i)(a)[\1]"));
+    }
+
+    #[test]
+    fn unicode_word_tests_read_pythons_word_set() {
+        let forms = |pattern| {
+            let translated = translate(pattern);
+            (
+                translated.pattern.into_owned(),
+                translated.exact.map(Cow::into_owned),
+            )
+        };
+        assert_eq!(forms(r"\w\W"), (format!("{WORD}{NOT_WORD}"), None));
+        assert_eq!(forms(r"[\w-]"), (format!(r"[{WORD_CLASS}\-]"), None));
+        assert_eq!(forms(r"a\b"), (r"a\b".into(), Some(format!("a{BOUNDARY}"))));
+        assert_eq!(
+            forms(r"a\B"),
+            (r"a\B".into(), Some(format!("a{NOT_BOUNDARY}")))
+        );
+        assert_eq!(
+            forms(r"(?i)[\wk]"),
+            (
+                format!("(?i)[[k{WORD_CLASS}]\u{130}\u{131}]"),
+                Some(format!("(?i)(?:(?-i:[{WORD_CLASS}])|[k])"))
+            )
+        );
+        assert_eq!(
+            forms(r"(?i)[^\W]"),
+            (
+                format!("(?i)[^{NOT_WORD_CLASS}]"),
+                Some(format!("(?i)(?:(?!(?-i:[{NOT_WORD_CLASS}]))(?s:.))"))
+            )
+        );
     }
 }

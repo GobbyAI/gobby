@@ -1,6 +1,7 @@
 //! Compiled user patterns use the linear regex engine first.
 
 mod python;
+mod word;
 
 use std::error::Error;
 use std::fmt;
@@ -21,6 +22,9 @@ enum CompiledEngine {
 /// A reusable user pattern with its selected engine and flag metadata.
 pub struct CompiledPattern {
     engine: CompiledEngine,
+    /// The form that reads every word test as Python does, run on a subject whose word tests
+    /// the native form may misread (see `word`).
+    exact: Option<CompiledEngine>,
     verbose: bool,
     /// The last native group is the hidden final newline of a trailing `$` (see `python`).
     final_newline: bool,
@@ -134,6 +138,7 @@ pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
     let verbose = uses_verbose_flag(pattern);
     let python::Translated {
         pattern,
+        exact,
         final_newline,
         case_insensitive_backreference,
     } = python::translate(pattern);
@@ -143,11 +148,23 @@ pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
             verbose,
         });
     }
-    let engine = match regex::Regex::new(&pattern) {
+    Ok(CompiledPattern {
+        engine: compile_engine(&pattern, verbose)?,
+        exact: exact
+            .map(|exact| compile_engine(&exact, verbose))
+            .transpose()?,
+        verbose,
+        final_newline,
+    })
+}
+
+/// The linear engine for a translated pattern, or the fallback on a linear-engine error.
+fn compile_engine(pattern: &str, verbose: bool) -> Result<CompiledEngine, PatternIncompatible> {
+    Ok(match regex::Regex::new(pattern) {
         Ok(regex) => CompiledEngine::Linear(regex),
         Err(linear) => {
             let regex =
-                fancy_regex::Regex::new(&pattern).map_err(|fallback| PatternIncompatible {
+                fancy_regex::Regex::new(pattern).map_err(|fallback| PatternIncompatible {
                     reason: IncompatibleReason::Engines {
                         linear: match linear {
                             regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
@@ -168,11 +185,6 @@ pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
                 })?;
             CompiledEngine::Fancy(regex)
         }
-    };
-    Ok(CompiledPattern {
-        engine,
-        verbose,
-        final_newline,
     })
 }
 
@@ -182,6 +194,21 @@ impl CompiledPattern {
         match self.engine {
             CompiledEngine::Linear(_) => PatternEngine::Linear,
             CompiledEngine::Fancy(_) => PatternEngine::Fancy,
+        }
+    }
+
+    /// Whether a search of `subject` runs the exact word form: the pattern has a word test the
+    /// native engines read differently from Python, and `subject` holds a code point the two
+    /// word sets disagree on.
+    pub fn uses_exact_word_form(&self, subject: &str) -> bool {
+        self.exact.is_some() && word::holds_difference(subject)
+    }
+
+    /// The form that reads `subject` as Python does.
+    fn form(&self, subject: &str) -> &CompiledEngine {
+        match &self.exact {
+            Some(exact) if word::holds_difference(subject) => exact,
+            _ => &self.engine,
         }
     }
 
@@ -221,7 +248,7 @@ impl CompiledPattern {
         subject: &str,
         fallback_search: impl FnOnce(&fancy_regex::Regex, &str) -> fancy_regex::Result<bool>,
     ) -> Result<bool, PatternRuntimeError> {
-        match &self.engine {
+        match self.form(subject) {
             CompiledEngine::Linear(regex) => Ok(regex.is_match(subject)),
             CompiledEngine::Fancy(regex) => {
                 fallback_search(regex, subject).map_err(fallback_runtime_error)
@@ -263,7 +290,7 @@ impl CompiledPattern {
         if !subject.is_char_boundary(start) {
             return Err(PatternRuntimeError::InvalidStart);
         }
-        match &self.engine {
+        match self.form(subject) {
             CompiledEngine::Linear(regex) => {
                 Ok(regex.captures_at(subject, start).map(|captures| {
                     self.visible_spans(captures.len(), |index| {
