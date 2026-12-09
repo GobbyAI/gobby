@@ -23,4 +23,5 @@ pub mod startup;
 pub mod state;
 #[cfg(unix)]
 mod state_services;
+pub mod tree_adoption;
 pub mod websocket;

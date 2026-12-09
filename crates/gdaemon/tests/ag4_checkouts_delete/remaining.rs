@@ -574,3 +574,102 @@ async fn unregistered_clone_path_reports_deferred_adoption() -> Result<()> {
     assert_eq!(fixture.row_status().await?, Some("active".into()));
     Ok(())
 }
+
+async fn generated_project_json_recovery(
+    fixture: &Fixture,
+    source_id: Option<&str>,
+    generated_id: &str,
+) -> Result<()> {
+    // Python's porcelain reader must see the metadata file itself, not the
+    // collapsed untracked .gobby/ directory entry.
+    git(
+        &fixture.source,
+        &["config", "status.showUntrackedFiles", "all"],
+    )?;
+    if let Some(source_id) = source_id {
+        let source_metadata = fixture.source.join(".gobby/project.json");
+        std::fs::create_dir_all(source_metadata.parent().context("source metadata parent")?)?;
+        std::fs::write(
+            &source_metadata,
+            serde_json::to_vec(&json!({"id": source_id}))?,
+        )?;
+    }
+    let worktree_metadata = fixture.checkout.join(".gobby/project.json");
+    std::fs::create_dir_all(
+        worktree_metadata
+            .parent()
+            .context("worktree metadata parent")?,
+    )?;
+    std::fs::write(
+        &worktree_metadata,
+        serde_json::to_vec(&json!({
+            "id": generated_id,
+            "parent_project_id": generated_id,
+            "parent_project_path": fixture.source,
+        }))?,
+    )?;
+    anyhow::ensure!(
+        git(&fixture.checkout, &["status", "--porcelain"])?
+            .lines()
+            .any(|line| line == "?? .gobby/project.json"),
+        "metadata file must be visible to the Python status reader"
+    );
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET status='deleting' WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn generated_project_json_matching_source_id_is_clean() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let source_id = Uuid::new_v4().to_string();
+    generated_project_json_recovery(&fixture, Some(&source_id), &source_id).await?;
+    let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
+    assert_eq!(
+        report.completed, 1,
+        "generated metadata uses main's id, not the checkout row's project id"
+    );
+    fixture.assert_deleted().await?;
+    assert!(fixture.source.join(".gobby/project.json").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn generated_project_json_matching_parent_id_without_source_metadata_is_clean() -> Result<()>
+{
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let generated_id = Uuid::new_v4().to_string();
+    anyhow::ensure!(!fixture.source.join(".gobby/project.json").exists());
+    generated_project_json_recovery(&fixture, None, &generated_id).await?;
+    let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
+    assert_eq!(
+        report.completed, 1,
+        "without main's metadata, matching nonempty ids are generated"
+    );
+    fixture.assert_deleted().await
+}
+
+#[tokio::test]
+async fn generated_project_json_matching_row_id_but_not_source_is_dirty() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let source_id = Uuid::new_v4().to_string();
+    let row_id = fixture.project.to_string();
+    generated_project_json_recovery(&fixture, Some(&source_id), &row_id).await?;
+    let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
+    assert_eq!(
+        report.completed, 0,
+        "metadata inconsistent with main is dirty"
+    );
+    assert_eq!(report.refused, 1);
+    assert_eq!(fixture.row_status().await?, Some("deleting".into()));
+    assert!(fixture.checkout.join(".gobby/project.json").is_file());
+    assert!(fixture.source.join(".gobby/project.json").is_file());
+    Ok(())
+}
