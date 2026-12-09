@@ -254,6 +254,44 @@ fn recorded_pattern_differences_match_locked_engines() {
     assert!(measured > 0, "missing recorded engine differences");
 }
 
+#[test]
+fn case_insensitive_literals_fold_as_python() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/rule_n2/folds.json"))
+        .expect("valid recorded fold fixture");
+    assert_eq!(fixture["cpython_version"], "3.14.3");
+    let rows = fixture["rows"].as_array().expect("recorded fold rows");
+    let candidates: Vec<&str> = rows
+        .iter()
+        .map(|row| row["char"].as_str().expect("fold candidate"))
+        .collect();
+    // Each subject is one character and each pattern one literal, so a search is a fullmatch.
+    let mismatches: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            let pattern = row["pattern"].as_str().expect("fold pattern");
+            let folds = match compile_pattern(pattern) {
+                Ok(compiled) => json!(
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|subject| compiled.search(subject).expect("fold search"))
+                        .collect::<Vec<_>>()
+                ),
+                Err(_) => json!("refused"),
+            };
+            (folds != row["folds"])
+                .then(|| format!("{pattern:?}: lane {folds}, Python {}", row["folds"]))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} fold rows differ:\n{}",
+        mismatches.len(),
+        rows.len(),
+        mismatches.join("\n")
+    );
+}
+
 fn capture_fixtures() -> Value {
     let rows: Value = serde_json::from_str(include_str!("../fixtures/rule_n2/captures.json"))
         .expect("valid recorded capture fixtures");
