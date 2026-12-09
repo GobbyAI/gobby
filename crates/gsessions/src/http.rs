@@ -41,7 +41,7 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
         .merge(session_artifacts::router())
         .route(
             "/api/sessions/{session_id}/messages",
-            get(mutations::unavailable),
+            get(|| async { mutations::unavailable() }),
         )
 }
 
