@@ -1,0 +1,206 @@
+use std::fs;
+use std::io::{self, Cursor};
+use std::path::{Path, PathBuf};
+
+use super::{PublishOps, RestoreError, StdPublishOps, link_unsupported, restore_transcript};
+use crate::transcripts::gzip_seek::write_blocked_gzip;
+
+const TEXT: &str = "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n";
+
+/// A private directory under the system temporary directory, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tempdir() -> TempDir {
+    let path = std::env::temp_dir().join(format!(
+        "gsessions-restore-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir(&path).expect("tempdir");
+    TempDir(path)
+}
+
+fn archive(dir: &Path) -> PathBuf {
+    let path = dir.join("fixture.jsonl.gz");
+    write_blocked_gzip(&mut Cursor::new(TEXT.as_bytes()), &path, 65536).expect("archive");
+    path
+}
+
+/// Every entry of `dir` other than the named ones: staged names must never remain.
+fn leftovers(dir: &Path, keep: &[&str]) -> Vec<String> {
+    fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| !keep.contains(&name.as_str()))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn links_and_non_regular_destinations_are_refused_without_effect() {
+    let temp = tempdir();
+    let archive = archive(temp.path());
+    let before = fs::read(&archive).expect("archive bytes");
+    let target = temp.path().join("target.jsonl");
+    fs::write(&target, b"kept").expect("target");
+    let linked = temp.path().join("linked.jsonl");
+    std::os::unix::fs::symlink(&target, &linked).expect("symlink");
+    let dangling = temp.path().join("dangling.jsonl");
+    std::os::unix::fs::symlink(temp.path().join("absent.jsonl"), &dangling).expect("dangling");
+    let directory = temp.path().join("directory.jsonl");
+    fs::create_dir(&directory).expect("directory");
+    for destination in [&linked, &dangling, &directory] {
+        let outcome = restore_transcript(&archive, destination, &StdPublishOps);
+        assert!(
+            matches!(outcome, Err(RestoreError::UnsafeDestination)),
+            "{destination:?}: {outcome:?}"
+        );
+    }
+    assert!(!temp.path().join("absent.jsonl").exists());
+    assert_eq!(fs::read(&target).expect("target"), b"kept");
+    assert_eq!(fs::read(&archive).expect("archive"), before);
+    let keep = [
+        "fixture.jsonl.gz",
+        "target.jsonl",
+        "linked.jsonl",
+        "dangling.jsonl",
+        "directory.jsonl",
+    ];
+    assert_eq!(leftovers(temp.path(), &keep), Vec::<String>::new());
+}
+
+#[test]
+fn restore_creates_missing_parent_directories() {
+    let temp = tempdir();
+    let archive = archive(temp.path());
+    let destination = temp
+        .path()
+        .join("new")
+        .join("nested")
+        .join("restored.jsonl");
+    let outcome = restore_transcript(&archive, &destination, &StdPublishOps).expect("restored");
+    assert_eq!(outcome.bytes, TEXT.len() as u64);
+    assert_eq!(fs::read_to_string(&destination).expect("restored"), TEXT);
+    let parent = destination.parent().expect("parent");
+    assert_eq!(leftovers(parent, &["restored.jsonl"]), Vec::<String>::new());
+}
+
+/// Hard links that fail for any reason but an unsupported filesystem.
+struct LinkFails;
+
+impl PublishOps for LinkFails {
+    fn hard_link(&self, _staged: &Path, _destination: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+
+    fn copy_new(&self, _staged: &Path, _destination: &Path) -> io::Result<u64> {
+        panic!("only an unsupported filesystem takes the copy fallback")
+    }
+}
+
+#[test]
+fn other_link_errors_fail_without_the_fallback() {
+    let temp = tempdir();
+    let archive = archive(temp.path());
+    let destination = temp.path().join("restored.jsonl");
+    let outcome = restore_transcript(&archive, &destination, &LinkFails);
+    assert!(matches!(outcome, Err(RestoreError::Io(_))), "{outcome:?}");
+    assert!(!destination.exists());
+    assert_eq!(
+        leftovers(temp.path(), &["fixture.jsonl.gz"]),
+        Vec::<String>::new()
+    );
+}
+
+/// A writer creates the destination between the refusal check and publication.
+struct Racing {
+    link_supported: bool,
+}
+
+impl PublishOps for Racing {
+    fn hard_link(&self, staged: &Path, destination: &Path) -> io::Result<()> {
+        fs::write(destination, b"racer")?;
+        if self.link_supported {
+            fs::hard_link(staged, destination)
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    fn copy_new(&self, staged: &Path, destination: &Path) -> io::Result<u64> {
+        StdPublishOps.copy_new(staged, destination)
+    }
+}
+
+#[test]
+fn a_racing_writer_keeps_its_bytes_on_both_paths() {
+    for link_supported in [true, false] {
+        let temp = tempdir();
+        let archive = archive(temp.path());
+        let destination = temp.path().join("restored.jsonl");
+        let outcome = restore_transcript(&archive, &destination, &Racing { link_supported });
+        assert!(
+            matches!(outcome, Err(RestoreError::DestinationExists)),
+            "{link_supported}: {outcome:?}"
+        );
+        assert_eq!(fs::read(&destination).expect("racer"), b"racer");
+        let keep = ["fixture.jsonl.gz", "restored.jsonl"];
+        assert_eq!(leftovers(temp.path(), &keep), Vec::<String>::new());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_fallback_copy_removes_the_destination_it_created() {
+    let temp = tempdir();
+    let staged = temp.path().join("staged");
+    fs::create_dir(&staged).expect("staged directory");
+    let destination = temp.path().join("restored.jsonl");
+    assert!(StdPublishOps.copy_new(&staged, &destination).is_err());
+    assert!(!destination.exists());
+}
+
+#[test]
+fn only_unsupported_link_errors_take_the_fallback() {
+    assert!(link_unsupported(&io::Error::from(
+        io::ErrorKind::Unsupported
+    )));
+    assert!(!link_unsupported(&io::Error::from(
+        io::ErrorKind::PermissionDenied
+    )));
+    assert!(!link_unsupported(&io::Error::from(
+        io::ErrorKind::AlreadyExists
+    )));
+    #[cfg(target_os = "macos")]
+    {
+        assert!(link_unsupported(&io::Error::from_raw_os_error(
+            libc::ENOTSUP
+        )));
+        assert!(link_unsupported(&io::Error::from_raw_os_error(
+            libc::EOPNOTSUPP
+        )));
+        assert!(!link_unsupported(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!link_unsupported(&io::Error::from_raw_os_error(
+            libc::EXDEV
+        )));
+    }
+}

@@ -30,6 +30,7 @@ pub mod store;
 pub mod terminal_kill;
 pub mod transcript_restore;
 pub mod transcript_service;
+mod transcript_store;
 pub mod transcripts;
 pub mod variables;
 

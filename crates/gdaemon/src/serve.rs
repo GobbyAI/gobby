@@ -404,6 +404,10 @@ where
         extensions.insert(crate::front_door::sessions::status_worker(
             supervisor.exchange_watch(),
         ));
+        extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
+            Arc::clone(&pool),
+            home.to_owned(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());

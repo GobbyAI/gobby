@@ -5,16 +5,18 @@ use axum::Router;
 use axum::http::request::Parts;
 use chrono::Utc;
 use gobby_core::family::lifecycle::HookError;
-use gobby_core::family::{FamilyContext, FramePublisher};
+use gobby_core::family::{ConfigEpoch, FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
 use crate::ports::{DefinitionCapabilities, NativeTerminalRepairPort};
+use crate::transcript_service::TranscriptHost;
 
 /// Hands one op and its parameters to the Python worker. The daemon inserts it as a
 /// context extension.
@@ -27,6 +29,8 @@ pub struct SessionServices {
     home: PathBuf,
     sink: StatusSink,
     repair: Option<Arc<NativeTerminalRepairPort>>,
+    transcripts: Option<Arc<TranscriptHost>>,
+    config: watch::Receiver<ConfigEpoch>,
 }
 
 impl SessionServices {
@@ -44,6 +48,8 @@ impl SessionServices {
             home: ctx.home().to_path_buf(),
             sink,
             repair: ctx.extension::<NativeTerminalRepairPort>(),
+            transcripts: ctx.extension::<TranscriptHost>(),
+            config: ctx.subscribe_config(),
         })
     }
 
@@ -62,6 +68,16 @@ impl SessionServices {
     /// `None` until the terminal owner publishes it.
     pub(crate) fn terminal_repair(&self) -> Option<&NativeTerminalRepairPort> {
         self.repair.as_deref()
+    }
+
+    /// `None` until the daemon inserts the transcript host.
+    pub(crate) fn transcripts(&self) -> Option<Arc<TranscriptHost>> {
+        self.transcripts.clone()
+    }
+
+    /// The configuration published now.
+    pub(crate) fn config_epoch(&self) -> ConfigEpoch {
+        self.config.borrow().clone()
     }
 }
 

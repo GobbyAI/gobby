@@ -308,7 +308,7 @@ fn gzip_encoder(dest: File) -> flate2::write::GzEncoder<File> {
 }
 
 /// Read verified gzip members while tolerating the zero padding permitted by Python gzip.
-pub(super) struct GzipReader<R: BufRead> {
+pub(crate) struct GzipReader<R: BufRead> {
     state: GzipReadState<R>,
 }
 
@@ -320,7 +320,7 @@ enum GzipReadState<R: BufRead> {
 }
 
 impl<R: BufRead> GzipReader<R> {
-    pub(super) fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self {
             state: GzipReadState::Start(reader),
         }

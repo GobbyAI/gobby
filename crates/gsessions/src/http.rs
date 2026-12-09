@@ -28,6 +28,8 @@ use crate::family::SessionsHost;
 mod dirty_paths;
 pub(crate) mod mutations;
 mod terminal_binding;
+mod transcript_bodies;
+mod transcripts;
 mod variables;
 
 /// The routes the family serves.
@@ -36,6 +38,7 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
         .merge(variables::router())
         .merge(dirty_paths::router())
         .merge(terminal_binding::router())
+        .merge(transcripts::router())
 }
 
 /// Whether the family answers this request itself.
@@ -44,6 +47,7 @@ pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
         || variables::claims(parts)
         || dirty_paths::claims(parts)
         || terminal_binding::claims(parts)
+        || transcripts::claims(parts)
 }
 
 const FIND_CURRENT: &str = "/api/sessions/find_current";
