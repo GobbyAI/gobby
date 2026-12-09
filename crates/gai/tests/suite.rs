@@ -4,3 +4,6 @@ mod config;
 mod providers;
 #[path = "registry.rs"]
 mod registry;
+
+#[path = "usage.rs"]
+mod usage;
