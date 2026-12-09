@@ -58,13 +58,15 @@ def _cases(root: Path) -> dict[str, list[dict[str, Any]]]:
     }
 
 
+def _assert_required_ids(group: str, required: set[str], ids: set[str]) -> None:
+    assert not (missing := required - ids), f"{group}: missing required vectors {sorted(missing)}"
+
+
 def _assert_inventory(groups: dict[str, list[dict[str, Any]]]) -> None:
     for group, required in REQUIRED.items():
         cases = groups[group]
         ids = {case["id"] for case in cases}
-        assert not (missing := required - ids), (
-            f"{group}: missing required vectors {sorted(missing)}"
-        )
+        _assert_required_ids(group, required, ids)
         assert len(ids) == len(cases), f"{group}: duplicate vector ID"
         for case in cases:
             assert case["target"].startswith("tests.contracts.catalog.catalog_ai.") or case[
@@ -83,6 +85,15 @@ def test_ai_1c_recordings_use_synthetic_edges_only() -> None:
     removed = incomplete["collectors"].pop(0)
     with pytest.raises(AssertionError, match=f"missing required vectors.*{removed['id']}"):
         _assert_inventory(incomplete)
+
+
+def test_ai_1c_missing_vector_fails_inventory() -> None:
+    # Exercise the exact inventory guard on IDs only. No corpus loading or replay.
+    required = REQUIRED["collectors"]
+    _assert_required_ids("collectors", required, set(required))
+    removed = "refresh_prepare_seed"
+    with pytest.raises(AssertionError, match=f"missing required vectors.*{removed}"):
+        _assert_required_ids("collectors", required, required - {removed})
 
 
 def test_ai_1c_recording_matches_python() -> None:
