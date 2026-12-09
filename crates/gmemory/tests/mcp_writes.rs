@@ -644,3 +644,101 @@ async fn write_tools_create_resolves_session_refs_like_python() {
     );
     assert_eq!(memory_rows(&db).await, before, "the forgery wrote nothing");
 }
+
+const GOBBY_PROJECT: &str = "5e55a0f1-0000-4000-8000-0000000000d3";
+const RETIRED_GOBBY_PROJECT: &str = "5e55a0f1-0000-4000-8000-0000000000d4";
+const PERSONAL_PROJECT: &str = "00000000-0000-0000-0000-000000060887";
+
+/// (a) Python's update_memory resolves within the current project's visible rows, its own
+/// and the globals, and updates through update_memory_scoped(project_visible)
+/// (memory_write.py:384-393; memories_crud.py:616-638), so an operator key in one project
+/// edits another project's global row.
+#[tokio::test]
+async fn write_tools_update_reaches_visible_globals_like_python() {
+    let db = database(false).await;
+    execute(&db, foreign_memory()).await;
+    let family = started(&db).await;
+    let reply = call(
+        &family,
+        "update_memory",
+        &api_key_caller(CALLER_PROJECT),
+        json!({"memory_id":FOREIGN_MEMORY,"tags":["probe"]}),
+    )
+    .await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(reply["memory"]["project_id"], OWNER_PROJECT, "{reply}");
+    assert_eq!(reply["memory"]["is_global"], true, "{reply}");
+    let rows = memory_rows(&db).await;
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == FOREIGN_MEMORY)
+        .expect("updated row");
+    assert_eq!(row["tags"], json!(["probe"]));
+    assert_eq!(row["project_id"], OWNER_PROJECT, "the owner is unchanged");
+}
+
+/// (b) Python's delete_memory_scoped deletes an owned row, or a global row when the caller's
+/// project is the live project named gobby (memories_crud.py:800-828).
+#[tokio::test]
+async fn write_tools_delete_lets_the_gobby_project_remove_globals_like_python() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{} INSERT INTO projects (id,name) VALUES ('{GOBBY_PROJECT}','gobby'); \
+             INSERT INTO projects (id,name,deleted_at) \
+                 VALUES ('{RETIRED_GOBBY_PROJECT}','gobby','2026-01-02 00:00:00+00');",
+            foreign_memory()
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let before = memory_rows(&db).await;
+    for project in [CALLER_PROJECT, RETIRED_GOBBY_PROJECT] {
+        assert_eq!(
+            call(
+                &family,
+                "delete_memory",
+                &api_key_caller(project),
+                json!({"memory_id":FOREIGN_MEMORY}),
+            )
+            .await,
+            json!({"success":false,"error":format!("Memory {FOREIGN_MEMORY} not found")}),
+            "{project}"
+        );
+        assert_eq!(memory_rows(&db).await, before, "{project} left no effect");
+    }
+    assert_eq!(
+        call(
+            &family,
+            "delete_memory",
+            &api_key_caller(GOBBY_PROJECT),
+            json!({"memory_id":FOREIGN_MEMORY}),
+        )
+        .await,
+        json!({"success":true})
+    );
+    let rows = memory_rows(&db).await;
+    assert!(
+        rows.iter().all(|row| row["id"] != FOREIGN_MEMORY),
+        "the gobby project deleted the global row"
+    );
+}
+
+/// (e) Python's get_current_project_id gives no project for an unusable context id, and the
+/// tools fall back to the personal project (memory_scope.py:20-33); a malformed id is never a
+/// refusal.
+#[tokio::test]
+async fn write_tools_read_a_malformed_project_as_none_like_python() {
+    let db = database(false).await;
+    let family = started(&db).await;
+    let reply = call(
+        &family,
+        "create_memory",
+        &api_key_caller("not-a-project-id"),
+        json!({"content":"Malformed project case.","rationale":"Scope probe."}),
+    )
+    .await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(reply["memory"]["project_id"], PERSONAL_PROJECT, "{reply}");
+}
