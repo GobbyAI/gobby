@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::session_ref::py_int;
 use serde_json::Value;
 
 use super::authority::{AuthorizedAutoLink, auto_link_commit_available, require_claim_authority};
@@ -110,7 +111,9 @@ async fn resolve_ref(
 ) -> Result<Option<String>, CommitError> {
     let Some(number) = reference
         .strip_prefix('#')
+        .and_then(|n| py_int(n).ok())
         .and_then(|n| n.parse::<i32>().ok())
+        .filter(|n| *n > 0)
     else {
         return Ok(None);
     };
