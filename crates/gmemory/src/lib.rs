@@ -50,6 +50,18 @@ pub enum RestoreFixtureError {
     Failed,
 }
 
+/// Failure from an isolated JSONL backup or restore fixture.
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BackupFixtureError {
+    /// The fixture is unavailable.
+    #[error("memory backup fixture unavailable")]
+    Unavailable,
+    /// The file operation or restore transaction failed.
+    #[error("memory backup operation failed")]
+    Failed,
+}
+
 impl MemoryFamily {
     /// Bind the record handlers for an isolated contract fixture that supplies admission.
     #[doc(hidden)]
@@ -58,6 +70,26 @@ impl MemoryFamily {
             state: OnceLock::new(),
             records_bound: true,
         }
+    }
+
+    /// Export to a private test file, with a test-owned page boundary.
+    #[doc(hidden)]
+    pub async fn backup_file_fixture(
+        &self,
+        _path: &std::path::Path,
+        _project: Option<&str>,
+        _after_first_page: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<usize, BackupFixtureError> {
+        Err(BackupFixtureError::Unavailable)
+    }
+
+    /// Restore a private test file through the isolated fixture.
+    #[doc(hidden)]
+    pub async fn restore_file_fixture(
+        &self,
+        _path: &std::path::Path,
+    ) -> Result<usize, BackupFixtureError> {
+        Err(BackupFixtureError::Unavailable)
     }
 
     /// Invoke the shared restore transaction using validated backup records.
