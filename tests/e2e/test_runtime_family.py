@@ -32,6 +32,7 @@ from gobby.runtime_grants.schema import GrantBundle
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions import SessionManager
+from gobby.sync_registry import sync_bundled_content_to_db
 from gobby.utils.local_token import (
     AgentApiTokenClaims,
     issue_agent_api_token,
@@ -105,6 +106,9 @@ def e2e_pre_daemon_setup(postgres_db: HubDatabase, postgres_schema: str) -> None
         "INSERT INTO machines (id, owner_user_id) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
         (MACHINE_ID, TEST_USER_ID),
     )
+    # The prompt list and detail read the registry, which the isolated hub starts empty.
+    synced = sync_bundled_content_to_db(postgres_db, only=["prompts"])
+    assert synced["errors"] == [], synced["errors"]
 
 
 @dataclasses.dataclass(frozen=True)
