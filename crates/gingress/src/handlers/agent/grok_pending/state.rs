@@ -179,5 +179,22 @@ pub fn acknowledge_variables(
     Ok(changed)
 }
 
+/// Adapt a queue operation to the scoped variable mutation closure contract.
+/// The caller provides storage atomicity; a read or codec failure requests no write.
+pub fn mutate_state<T>(
+    variables: &mut Map<String, Value>,
+    mutator: impl FnOnce(&mut PendingState) -> (T, bool),
+) -> (Result<T, QueueCodecError>, bool) {
+    let mut state = match PendingState::from_variables(variables) {
+        Ok(state) => state,
+        Err(error) => return (Err(error), false),
+    };
+    let (value, changed) = mutator(&mut state);
+    if changed && let Err(error) = state.write_variables(variables) {
+        return (Err(error), false);
+    }
+    (Ok(value), changed)
+}
+
 #[cfg(test)]
 mod tests;
