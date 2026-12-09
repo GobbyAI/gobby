@@ -10,11 +10,13 @@ use anyhow::{Result, anyhow};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
-use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
+use gobby_core::grant::{DirectConnections, managed_direct_grant};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::admission::browser::BROWSER_COOKIE_PREFIX;
@@ -818,5 +820,67 @@ async fn history_projection_leaves_malformed_or_unrelated_json_intact() -> Resul
     assert_eq!(body["messages"][1]["content_blocks"], not_a_list);
     assert_eq!(body["messages"][2]["content_blocks"], json!([]));
     assert_eq!(stored_blocks(&db).await?, malformed);
+    Ok(())
+}
+
+/// The two admitted callers that carry no history authority, with a label each.
+fn bearer_only_callers() -> Vec<(&'static str, Caller)> {
+    let claims = AgentClaims {
+        kind: "agent_run".into(),
+        session_id: "chat-bearer-session".into(),
+        project_id: "chat-bearer-project".into(),
+        machine_id: "chat-bearer-machine".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    };
+    let grant = managed_direct_grant(
+        "chat-bearer-project",
+        "chat-bearer-machine",
+        &DirectConnections::postgres("postgresql://grant@127.0.0.1:1/grant"),
+    );
+    vec![
+        ("agent renewal", Caller::AgentRenewal(claims.clone())),
+        (
+            "runtime grant",
+            Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+                principal: grant.principal.clone(),
+                grant,
+                bearer: GrantBearer::Agent(claims),
+            })),
+        ),
+    ]
+}
+
+// A renewal bearer and a runtime grant carry no history authority: the family claims
+// neither, and its router answers them the shared not-found before any pool access
+// (with no pool, a served request would answer 503).
+#[tokio::test]
+async fn history_renewal_and_grant_callers_get_no_native_history() -> Result<()> {
+    let harness = Harness::native(None, AttachmentNamespace::Legacy).await?;
+    let family: &dyn RouteFamily<FrontDoorState> = &CHAT;
+    for (label, caller) in bearer_only_callers() {
+        for method in [Method::GET, Method::DELETE] {
+            let mut request = request(method.clone(), FULL_PATH)?;
+            request
+                .extensions_mut()
+                .insert(Admission::Admitted(caller.clone()));
+            let (parts, body) = request.into_parts();
+            assert!(
+                !family.claims(&parts),
+                "{method} must stay on Python for the {label} caller"
+            );
+            let mut router = family.router().with_state(harness.state.clone());
+            let response =
+                timeout(TIMEOUT, router.call(Request::from_parts(parts, body))).await??;
+            assert_eq!(
+                reply(response).await?,
+                (StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
+                "{method} for the {label} caller"
+            );
+        }
+    }
+    assert_eq!(harness.python.calls(), 0);
     Ok(())
 }
