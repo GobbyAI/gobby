@@ -262,3 +262,34 @@ fn grok_paging_promotes_oversized_turn_suffix_for_bounded_delivery() {
     assert!(state.briefing.pending().is_empty());
     assert!(state.turn_context.pending().is_empty());
 }
+
+#[test]
+fn grok_paging_retry_preserves_remaining_page_family() {
+    use crate::adapters::degradation::ContextPiece;
+
+    let mut original = component(0, "alpha beta".to_owned());
+    original.id = "context:例".to_owned();
+    let pages = super::paging::stage_component(&original, 100, |part, _, _| {
+        Ok(["alpha ", "beta"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, body)| ContextPiece {
+                part: part.to_owned(),
+                body: body.to_owned(),
+                number: index + 1,
+                total: 2,
+            })
+            .collect())
+    })
+    .unwrap();
+    let mut queue = PendingQueue::default();
+    for page in &pages {
+        queue.enqueue(page.clone());
+    }
+    assert_eq!(queue.pending(), pages.as_slice());
+    assert!(queue.acknowledge(&[pages[0].id.clone()]));
+    let mut retry = original;
+    retry.text = "replacement".to_owned();
+    queue.enqueue(retry);
+    assert_eq!(queue.pending(), &pages[1..]);
+}
