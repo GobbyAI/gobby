@@ -423,3 +423,46 @@ fn processor_registration_contract_with_mock_port() {
         );
     }
 }
+
+#[test]
+fn summary_generation_contract_with_mock_port() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::Mutex,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::{session_end::LifecycleError, summary::SessionSummaryGenerator};
+    use uuid::Uuid;
+
+    struct FakeSummaryGenerator {
+        calls: Mutex<Vec<Uuid>>,
+        outcome: Result<(), LifecycleError>,
+    }
+    impl SessionSummaryGenerator for FakeSummaryGenerator {
+        async fn generate_session_summary(&self, session_id: Uuid) -> Result<(), LifecycleError> {
+            self.calls.lock().unwrap().push(session_id);
+            self.outcome
+        }
+    }
+
+    fn sendable_mock_future(
+        port: &impl SessionSummaryGenerator,
+        session_id: Uuid,
+    ) -> impl Future<Output = Result<(), LifecycleError>> + Send {
+        port.generate_session_summary(session_id)
+    }
+
+    let session_id = Uuid::from_u128(43);
+    let mut context = Context::from_waker(Waker::noop());
+    for outcome in [Ok(()), Err(LifecycleError::Unavailable)] {
+        let port = FakeSummaryGenerator {
+            calls: Mutex::new(Vec::new()),
+            outcome,
+        };
+        let mut future = pin!(sendable_mock_future(&port, session_id));
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(outcome));
+        assert_eq!(port.calls.lock().unwrap().as_slice(), &[session_id]);
+    }
+}
