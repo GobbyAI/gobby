@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::DateTime;
 use gobby_core::admission::py_strip;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
+use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -24,6 +24,25 @@ pub struct ContextOverrides<'a> {
     pub server: Overrides<'a>,
     /// Read only when there is no `server` configuration.
     pub services: Overrides<'a>,
+}
+
+/// Keep `row`'s parent for a caller confined to `project` only when that parent is a
+/// session in `project`; otherwise the row names no parent.
+pub(crate) async fn confine_parent(
+    tx: &Transaction<'_>,
+    row: &mut SessionRow,
+    project: Uuid,
+) -> Result<(), TransactionError> {
+    if let Some(parent) = row.parent_session_id {
+        let held = tx
+            .query_opt(
+                "SELECT 1 FROM sessions WHERE id = $1 AND project_id = $2",
+                &[&parent, &project],
+            )
+            .await?;
+        row.parent_session_id = held.map(|_| parent);
+    }
+    Ok(())
 }
 
 /// One session with its task refs, effective context window and activity counts. A
@@ -45,15 +64,7 @@ pub async fn session_detail(
                 if row.project_id != project {
                     return Ok(None);
                 }
-                if let Some(parent) = row.parent_session_id {
-                    let held = tx
-                        .query_opt(
-                            "SELECT 1 FROM sessions WHERE id = $1 AND project_id = $2",
-                            &[&parent, &project],
-                        )
-                        .await?;
-                    row.parent_session_id = held.map(|_| parent);
-                }
+                confine_parent(tx, &mut row, project).await?;
             }
             Ok(Some(row))
         })

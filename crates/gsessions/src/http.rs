@@ -24,7 +24,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::detail::{ContextOverrides, py_int, session_detail};
+use crate::detail::{ContextOverrides, confine_parent, py_int, session_detail};
 use crate::git_views::{
     CheckoutRead, CheckoutSession, Workspace, changed_files, file_diff, resolve_changes_workspace,
 };
@@ -550,23 +550,24 @@ fn truthy(value: Option<&Value>) -> bool {
 /// Admission, then the JSON object body. A non-object or malformed body is
 /// Python's `body.get` failing inside the route's catch-all: a 500. A confined
 /// caller's project is checked against the body before any hub access.
-async fn admitted_body(request: Request) -> Result<(Map<String, Value>, Confined), Response<Body>> {
+async fn admitted_body(request: Request) -> Result<(Map<String, Value>, Confined), Stopped> {
     let (parts, body) = request.into_parts();
-    let confined = admit(admission::of(&parts)).map_err(Refusal::into_response)?;
+    let confined =
+        admit(admission::of(&parts)).map_err(|refusal| Box::new(refusal.into_response()))?;
     let bytes = to_bytes(body, usize::MAX)
         .await
-        .map_err(|_| internal_error())?;
+        .map_err(|_| Box::new(internal_error()))?;
     let parsed = admission::json_text(&bytes).and_then(|text| serde_json::from_str(&text).ok());
     let Some(Value::Object(mut body)) = parsed else {
-        return Err(internal_error());
+        return Err(Box::new(internal_error()));
     };
     if let Some(project) = &confined {
         if truthy(body.get("project_id")) {
             if body.get("project_id").and_then(Value::as_str) != Some(project.as_str()) {
-                return Err(
+                return Err(Box::new(
                     Refusal::new(StatusCode::FORBIDDEN, Some("browser_authority_refused"))
                         .into_response(),
-                );
+                ));
             }
         } else {
             body.insert("project_id".into(), Value::String(project.clone()));
@@ -578,7 +579,7 @@ async fn admitted_body(request: Request) -> Result<(Map<String, Value>, Confined
 async fn current_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
     let (body, confined) = match admitted_body(request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !truthy(body.get("external_id")) || !truthy(body.get("source")) {
         return detail(
@@ -614,9 +615,16 @@ async fn current_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
     ) else {
         return internal_error();
     };
+    // A confined body's project is the caller's own (admitted_body), so project_id is it.
     let found = pool
         .transaction(None, async |tx| {
-            find_current(tx, external_id, project_id, source).await
+            let mut row = find_current(tx, external_id, project_id, source).await?;
+            if confined.is_some()
+                && let Some(row) = &mut row
+            {
+                confine_parent(tx, row, project_id).await?;
+            }
+            Ok::<_, LookupError>(row)
         })
         .await;
     match found {
@@ -626,9 +634,9 @@ async fn current_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
 }
 
 async fn terminal_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
-    let (body, _) = match admitted_body(request).await {
+    let (body, confined) = match admitted_body(request).await {
         Ok(admitted) => admitted,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !truthy(body.get("project_id")) {
         return detail(StatusCode::BAD_REQUEST, "Required field: project_id");
@@ -658,9 +666,16 @@ async fn terminal_route(pool: Arc<Pool>, request: Request) -> Response<Body> {
         return internal_error();
     };
     let context = body.get("terminal_context").and_then(Value::as_object);
+    // A confined body's project is the caller's own (admitted_body), so project_id is it.
     let found = pool
         .transaction(None, async |tx| {
-            find_by_terminal_context(tx, project_id, parent_pid, context).await
+            let mut row = find_by_terminal_context(tx, project_id, parent_pid, context).await?;
+            if confined.is_some()
+                && let Some(row) = &mut row
+            {
+                confine_parent(tx, row, project_id).await?;
+            }
+            Ok::<_, LookupError>(row)
         })
         .await;
     match found {
