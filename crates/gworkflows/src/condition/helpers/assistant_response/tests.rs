@@ -82,7 +82,7 @@ fn response_text_prefers_event_data_then_variables() {
 /// Masking a long response with many cited spans stays linear in the text.
 #[test]
 fn many_cited_spans_mask_in_linear_time() {
-    let text = "\"a\" ".repeat(250_000);
+    let text = "\"a\" ".repeat(400_000);
     let started = std::time::Instant::now();
     let found = first_response_match(&text, [Pattern::Text("zzz")], false);
     let elapsed = started.elapsed();
@@ -93,8 +93,8 @@ fn many_cited_spans_mask_in_linear_time() {
 /// A long near-miss pattern over a long response stays linear in the text.
 #[test]
 fn near_miss_pattern_finds_in_linear_time() {
-    let text = "a".repeat(1_000_000);
-    let needle = format!("{}b", "a".repeat(1_000));
+    let text = "a".repeat(2_000_000);
+    let needle = format!("{}b", "a".repeat(20_000));
     let started = std::time::Instant::now();
     let found = first_response_match(&text, [Pattern::Text(&needle)], false);
     let elapsed = started.elapsed();
