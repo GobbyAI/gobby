@@ -51,7 +51,14 @@ pub trait AgyStartEffects {
 #[derive(Debug)]
 pub enum AgyError {
     Io(io::Error),
-    Context(ContextError),
+    /// The response could not render without losing context. `response` is the complete
+    /// response that failed to render, exactly as the success path would have rendered it:
+    /// for a first PreInvocation, the merged start and original response with the
+    /// original's decision. Effects already staged stay with the caller.
+    Context {
+        response: Box<HookResponse>,
+        cause: ContextError,
+    },
     Dispatch(String),
 }
 
@@ -59,7 +66,7 @@ impl fmt::Display for AgyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "{error}"),
-            Self::Context(error) => write!(formatter, "{error}"),
+            Self::Context { cause, .. } => write!(formatter, "{cause}"),
             Self::Dispatch(message) => formatter.write_str(message),
         }
     }
@@ -69,7 +76,7 @@ impl std::error::Error for AgyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::Context(error) => Some(error),
+            Self::Context { cause, .. } => Some(cause),
             Self::Dispatch(_) => None,
         }
     }
@@ -78,12 +85,6 @@ impl std::error::Error for AgyError {
 impl From<io::Error> for AgyError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
-    }
-}
-
-impl From<ContextError> for AgyError {
-    fn from(error: ContextError) -> Self {
-        Self::Context(error)
     }
 }
 
@@ -312,7 +313,12 @@ impl<'a> AgyAdapter<'a> {
             return Ok(Value::Object(Map::new()));
         };
         let render = |hook: &str, response: HookResponse| -> Result<Value, AgyError> {
-            Ok(Value::Object(self.translate_response(hook, response)?))
+            self.translate_response(hook, response)
+                .map(Value::Object)
+                .map_err(|cause| AgyError::Context {
+                    response: Box::default(),
+                    cause,
+                })
         };
         let name = contract::hook(hook_type).map(|hook| hook.hook_name);
         if !matches!(name, Some("SessionStart" | "PreInvocation")) {

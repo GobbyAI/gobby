@@ -3,8 +3,10 @@ use std::io::Cursor;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapters::agy::{
-    AgyAdapter, AgyAdmission, AgyDispatch, AgyStartEffects, AgyStartupClaim,
+    AgyAdapter, AgyAdmission, AgyDispatch, AgyError, AgyStartEffects, AgyStartupClaim,
 };
+use gobby_ingress::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
+use gobby_ingress::adapters::degradation::ContextError;
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::envelope::AdapterDelivery;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
@@ -209,6 +211,116 @@ fn agy_pre_invocation_orders_start_and_original() {
             {"userMessage":"Start message.\n\nTurn message."}
         ]}),
     );
+}
+
+#[test]
+fn agy_context_overflow_retains_merged_response() {
+    let adapter = AgyAdapter::new(EpochScope::Local, admission(), &NoHelp);
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::new([]);
+    let mut checkout = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
+    let trace = RefCell::new(Vec::new());
+    let mut effects = TraceEffects(&trace);
+    let start_context = "s".repeat(ADDITIONAL_CONTEXT_LIMIT);
+    let original_response = HookResponse {
+        decision: HookDecision::Deny,
+        reason: Some("Original reason.".into()),
+        context: Some("Turn context.".into()),
+        system_message: Some("Turn message.".into()),
+        ..HookResponse::default()
+    };
+    let error = adapter
+        .handle_invocation(
+            &invocation("PreInvocation", Some("Summarize the notes."), 0),
+            &mut checkout,
+            None::<&mut Cursor<Vec<u8>>>,
+            |event| {
+                let (label, response, platform_session_id) = match event.event_type {
+                    HookEventType::SessionStart => (
+                        "start",
+                        HookResponse {
+                            decision: HookDecision::Allow,
+                            context: Some(start_context.clone()),
+                            system_message: Some("Start message.".into()),
+                            ..HookResponse::default()
+                        },
+                        Some("fixture-session".to_owned()),
+                    ),
+                    HookEventType::BeforeAgent => ("original", original_response.clone(), None),
+                    kind => panic!("unexpected event {kind:?}"),
+                };
+                trace.borrow_mut().push(label.into());
+                Ok(AgyDispatch {
+                    response,
+                    platform_session_id,
+                })
+            },
+            Some(&mut effects),
+        )
+        .expect_err("merged context exceeds one delivery without a queue");
+    let AgyError::Context { response, cause } = error else {
+        panic!("expected a context error, got {error:?}");
+    };
+    assert!(
+        matches!(cause, ContextError::QueueUnavailable(_)),
+        "{cause:?}"
+    );
+    let expected = HookResponse {
+        context: Some(format!("{start_context}\n\nTurn context.")),
+        system_message: Some("Start message.\n\nTurn message.".into()),
+        ..original_response
+    };
+    assert_eq!(*response, expected);
+    assert_eq!(
+        response.context_contributors(),
+        [
+            ("response.context".to_owned(), start_context),
+            ("response.context".to_owned(), "Turn context.".to_owned()),
+        ]
+    );
+    assert_eq!(
+        *trace.borrow(),
+        ["start", "effect:fixture-session", "original"]
+    );
+}
+
+#[test]
+fn agy_single_dispatch_overflow_retains_response() {
+    let adapter = AgyAdapter::new(EpochScope::Local, admission(), &NoHelp);
+    let local = LocalCheckout::default();
+    let mut backend = ScriptedCheckout::new([]);
+    let mut checkout = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
+    let dispatched = HookResponse {
+        decision: HookDecision::Allow,
+        context: Some("s".repeat(ADDITIONAL_CONTEXT_LIMIT + 1)),
+        system_message: Some("Start message.".into()),
+        ..HookResponse::default()
+    };
+    let mut dispatches = 0;
+    let error = adapter
+        .handle_invocation(
+            &invocation("SessionStart", Some("Summarize the notes."), 0),
+            &mut checkout,
+            None::<&mut Cursor<Vec<u8>>>,
+            |_| {
+                dispatches += 1;
+                Ok(AgyDispatch {
+                    response: dispatched.clone(),
+                    platform_session_id: None,
+                })
+            },
+            None,
+        )
+        .expect_err("start context exceeds one delivery without a queue");
+    let AgyError::Context { response, cause } = error else {
+        panic!("expected a context error, got {error:?}");
+    };
+    assert!(
+        matches!(cause, ContextError::QueueUnavailable(_)),
+        "{cause:?}"
+    );
+    assert_eq!(*response, dispatched);
+    assert_eq!(dispatches, 1);
 }
 
 struct SyntheticHelp;
