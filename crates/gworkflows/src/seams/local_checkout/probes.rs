@@ -1,12 +1,14 @@
 //! Hub-local path probes ported from `src/gobby/hooks/_path_scope.py:208-281`.
+//!
+//! Links resolve through gobby-core's port of Python's `realpath(strict=False)`, which follows
+//! a chain of any length. Where Python keeps a link literally because it loops or cannot be
+//! read, these probes answer [`LinkUnresolved`] instead, which the checkout reads refuse.
 
 use crate::normalize::pyre::{py_splitlines, py_strip};
+use gobby_core::deployment::{LinkUnresolved, resolve_links};
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-
-/// Symbolic links followed in one resolution before the rest is kept literally.
-const MAX_LINKS: usize = 40;
+use std::path::{Path, PathBuf};
 
 /// `checkout_root`: the nearest directory holding a `.git` entry.
 pub(super) fn checkout_root(path: &Path) -> Option<PathBuf> {
@@ -18,96 +20,78 @@ pub(super) fn checkout_root(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// `_git_common_dir`: a checkout's Git common dir, read without spawning Git.
-pub(super) fn git_common_dir(path: &Path) -> Option<PathBuf> {
+/// `_git_common_dir`: a checkout's Git common dir, read without spawning Git. A `.git` link
+/// that loops or cannot be read refuses; Python reads past it to an outer checkout or none.
+pub(super) fn git_common_dir(path: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
     let start = search_start(path);
     for directory in start.ancestors().map(dot_if_empty) {
         let marker = directory.join(".git");
         if marker.is_dir() {
-            return Some(resolve_lenient(&marker));
+            return resolve_links(&marker).map(Some);
         }
         if !marker.is_file() {
+            if marker.is_symlink() {
+                resolve_links(&marker)?;
+            }
             continue;
         }
-        let git_dir = linked_git_dir(&marker)?;
+        let Some(git_dir) = linked_git_dir(&marker)? else {
+            return Ok(None);
+        };
         let Some(raw) = read_text(&git_dir.join("commondir")) else {
-            return Some(resolve_lenient(&git_dir));
+            return resolve_links(&git_dir).map(Some);
         };
         let raw = py_strip(&raw);
         if raw.is_empty() {
-            return Some(resolve_lenient(&git_dir));
+            return resolve_links(&git_dir).map(Some);
         }
-        return Some(resolve_lenient(&git_dir.join(raw)));
+        return resolve_links(&git_dir.join(raw)).map(Some);
     }
-    None
+    Ok(None)
 }
 
 /// `_linked_git_dir`: the `gitdir:` target named by the first line of a `.git` file.
-fn linked_git_dir(marker: &Path) -> Option<PathBuf> {
-    let text = read_text(marker)?;
-    let first_line = *py_splitlines(&text).first()?;
-    let rest = strip_prefix_ignoring_case(first_line, "gitdir:")?;
+fn linked_git_dir(marker: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
+    let Some(text) = read_text(marker) else {
+        return Ok(None);
+    };
+    let Some(rest) = py_splitlines(&text)
+        .first()
+        .and_then(|first_line| strip_prefix_ignoring_case(first_line, "gitdir:"))
+    else {
+        return Ok(None);
+    };
     let raw = py_strip(rest);
     if raw.is_empty() {
-        return None;
+        return Ok(None);
     }
     let parent = marker.parent().map_or(Path::new("."), dot_if_empty);
-    Some(resolve_lenient(&parent.join(raw)))
+    resolve_links(&parent.join(raw)).map(Some)
 }
 
 /// `resolve_tool_path` on the hub: expand `~`, join a relative path onto `cwd`, resolve.
-pub(super) fn resolve_tool_path(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn resolve_tool_path(
+    path: &str,
+    cwd: Option<&Path>,
+) -> Result<Option<PathBuf>, LinkUnresolved> {
     if py_strip(path).is_empty() {
-        return None;
+        return Ok(None);
     }
-    let candidate = expand_user(path)?;
-    let candidate = if candidate.is_absolute() {
-        candidate
-    } else {
-        cwd?.join(candidate)
+    let Some(candidate) = expand_user(path) else {
+        return Ok(None);
     };
-    Some(resolve_lenient(&candidate))
+    let candidate = match cwd {
+        _ if candidate.is_absolute() => candidate,
+        Some(cwd) => cwd.join(candidate),
+        None => return Ok(None),
+    };
+    resolve_lenient(&candidate).map(Some)
 }
 
-/// `Path.resolve(strict=False)`: follow every link that exists, keep the rest literally.
-pub(super) fn resolve_lenient(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(path),
-            Err(_) => path.to_path_buf(),
-        }
-    };
-    let mut links = 0;
-    resolve_from(PathBuf::new(), &absolute, &mut links)
-}
-
-fn resolve_from(mut resolved: PathBuf, rest: &Path, links: &mut usize) -> PathBuf {
-    for component in rest.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => resolved.push(component),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                let next = resolved.join(name);
-                if let Ok(canonical) = fs::canonicalize(&next) {
-                    resolved = canonical;
-                    continue;
-                }
-                match fs::read_link(&next) {
-                    Ok(target) if *links < MAX_LINKS => {
-                        *links += 1;
-                        resolved = resolve_from(resolved, &target, links);
-                    }
-                    _ => resolved = next,
-                }
-            }
-        }
-    }
-    resolved
+/// `Path.resolve(strict=False)`: follow every link, keep a missing name literally, and refuse
+/// a link Python would keep unresolved.
+pub(super) fn resolve_lenient(path: &Path) -> Result<PathBuf, LinkUnresolved> {
+    resolve_links(path)
 }
 
 /// pathlib `Path.expanduser`; `None` where Python raises `RuntimeError`.
