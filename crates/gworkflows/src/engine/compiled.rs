@@ -103,6 +103,28 @@ pub fn rule_functions(name: &str) -> bool {
     helpers::is_helper(name)
 }
 
+/// The condition helpers a closure-event rule may name: the non-builtin entries of Python's
+/// closure-policy helper contract (`build_closure_condition_helpers` in
+/// `src/gobby/tasks/closure_policy.py`). Declared for validation only; closure evaluation stays
+/// fail-closed until a native implementation exists.
+pub fn closure_functions(name: &str) -> bool {
+    matches!(
+        name,
+        "latest_attestation" | "paths_match" | "holds_capability" | "timestamp"
+    )
+}
+
+/// The helper vocabulary for a rule's conditions, chosen by its trigger event as Python's
+/// `_condition_functions` routes it: closure events use the closure-policy set, every other
+/// event the rule set.
+pub fn condition_functions(event: RuleTriggerEvent) -> fn(&str) -> bool {
+    if event.is_closure() {
+        closure_functions
+    } else {
+        rule_functions
+    }
+}
+
 /// A condition as compiled at load. A source the compiler refuses stays on the rule and
 /// evaluates as an error, so a block effect still fails closed as Python's lazy evaluation does.
 pub type CompiledCondition = Result<Condition, ConditionError>;
