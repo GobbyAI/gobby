@@ -70,6 +70,13 @@ fn inert_agent_descriptor_data_matches_names_schemas_and_projection_shapes() {
             full["inputSchema"],
             json!({"type":"object","properties": properties,"required": required})
         );
+        assert!(
+            full["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .eq(properties.as_object().unwrap().keys())
+        );
         assert_eq!(descriptor["result_fields"], result_fields);
     }
     let encoded = serde_json::to_string(&descriptors).unwrap();
