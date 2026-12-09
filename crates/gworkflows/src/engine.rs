@@ -5,8 +5,11 @@
 //! loaded and compiled here but not executed.
 
 pub mod compiled;
+pub mod driver;
 mod effects;
+pub mod external_commands;
 pub mod pass;
+pub mod receipt_effects;
 mod selection;
 pub mod tool_class;
 
