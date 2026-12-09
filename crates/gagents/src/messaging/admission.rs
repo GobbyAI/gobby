@@ -478,6 +478,39 @@ pub async fn durable_seats(
     definitions: &dyn DefinitionSource,
     ids: &[Uuid],
 ) -> Result<Vec<SeatFacts>, DomainError> {
-    let _ = (pool, definitions, ids);
-    Ok(Vec::new())
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = pool
+        .transaction(None, async |tx| {
+            tx.query(
+                "SELECT s.id, s.project_id, s.agent_run_id IS NOT NULL, \
+                 COALESCE(s.agent_depth, 0) <> 0, v.variables ->> '_agent_type' \
+                 FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id \
+                 WHERE s.id = ANY($1)",
+                &[&ids],
+            )
+            .await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    let mut seats = Vec::with_capacity(rows.len());
+    for row in rows {
+        let session_id: Uuid = row.try_get(0).map_err(DomainError::internal)?;
+        let project_id: Uuid = row.try_get(1).map_err(DomainError::internal)?;
+        let run: bool = row.try_get(2).map_err(DomainError::internal)?;
+        let deep: bool = row.try_get(3).map_err(DomainError::internal)?;
+        let role: Option<String> = row.try_get(4).map_err(DomainError::internal)?;
+        let operator_terminal = !run && !deep && matches!(role.as_deref(), None | Some("default"));
+        let definition = match role.as_deref() {
+            Some(role) if !role.is_empty() => definitions.enabled(role, project_id).await?,
+            _ => None,
+        };
+        seats.push(SeatFacts {
+            session_id,
+            operator_terminal,
+            definition,
+        });
+    }
+    Ok(seats)
 }
