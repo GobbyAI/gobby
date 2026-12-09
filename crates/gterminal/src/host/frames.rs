@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::net::UnixStream;
 
 use super::backpressure::FrameMailbox;
-use super::state::HostState;
+use super::state::{AttachmentOwner, HostState};
 use super::write::NativeInput;
 use crate::protocol::{
     check_client_version, read_message, validate_dimensions, write_message, ClientMessage,
@@ -150,14 +150,23 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<HostState>) {
                     continue;
                 }
                 match msg {
-                    ClientMessage::AttachTerminal {
-                        host_terminal_id,
-                        reservation_id,
-                    } => {
+                    message @ (ClientMessage::AttachTerminal { .. }
+                    | ClientMessage::AttachProxyTerminal { .. }) => {
+                        let (host_terminal_id, owner) = match message {
+                            ClientMessage::AttachTerminal { host_terminal_id, reservation_id } => (
+                                host_terminal_id,
+                                reservation_id.map_or(AttachmentOwner::Direct, AttachmentOwner::Observer),
+                            ),
+                            ClientMessage::AttachProxyTerminal { host_terminal_id } => (
+                                host_terminal_id,
+                                AttachmentOwner::Proxy,
+                            ),
+                            _ => unreachable!(),
+                        };
                         match state.replace_attachment(
                             attachment_id,
                             &host_terminal_id,
-                            reservation_id,
+                            owner,
                             encoding,
                             viewport.0,
                             viewport.1,

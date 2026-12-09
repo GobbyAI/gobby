@@ -826,6 +826,19 @@ fn second_attach_on_the_same_frame_socket_retires_the_previous_id() {
             previous = host_attachment_id;
         }
     }
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(ping["attachment_counts"]["total"], 1);
+    embed_support::write_msg(
+        &mut frames,
+        &ClientMessage::AttachTerminal {
+            host_terminal_id: "missing-pane".into(),
+            reservation_id: None,
+        },
+    );
+    let reply = frame_reply(&mut frames);
+    assert!(matches!(reply, ServerMessage::Error { code, .. } if code == "not_found"));
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(ping["attachment_counts"]["total"], 1);
 }
 
 #[test]
@@ -1208,6 +1221,18 @@ fn ping_counts_live_frame_attachments_by_owner_kind() {
         "exec sleep 60",
     );
     let (mut direct, _) = attach_input_frames(&child, &pane.host_terminal_id);
+    let mut proxy = connect_ansi_frames(&child);
+    embed_support::write_msg(
+        &mut proxy,
+        &ClientMessage::AttachProxyTerminal {
+            host_terminal_id: pane.host_terminal_id.clone(),
+        },
+    );
+    let attached = frame_reply(&mut proxy);
+    assert!(
+        matches!(attached, ServerMessage::Attached { .. }),
+        "{attached:?}"
+    );
     let mut observer = connect_ansi_frames(&child);
     embed_support::write_msg(
         &mut observer,
@@ -1225,7 +1250,7 @@ fn ping_counts_live_frame_attachments_by_owner_kind() {
     let ping = rpc(&mut requests, "ping", json!({}));
     assert_eq!(
         ping["attachment_counts"],
-        json!({"total": 2, "direct": 1, "proxy": 0, "observer": 1})
+        json!({"total": 3, "direct": 1, "proxy": 1, "observer": 1})
     );
 
     embed_support::write_msg(&mut direct, &ClientMessage::Detach);
@@ -1243,7 +1268,7 @@ fn ping_counts_live_frame_attachments_by_owner_kind() {
     let ping = rpc(&mut requests, "ping", json!({}));
     assert_eq!(
         ping["attachment_counts"],
-        json!({"total": 1, "direct": 0, "proxy": 0, "observer": 1})
+        json!({"total": 2, "direct": 0, "proxy": 1, "observer": 1})
     );
 }
 

@@ -107,6 +107,12 @@ pub(crate) struct TerminalSlot {
     pub(crate) observer_generation: u64,
 }
 
+pub(super) enum AttachmentOwner {
+    Direct,
+    Proxy,
+    Observer(String),
+}
+
 pub struct Attachment {
     pub id: u64,
     pub host_terminal_id: String,
@@ -116,6 +122,7 @@ pub struct Attachment {
     pub scroll: u32,
     pub(crate) view_revision: u64,
     pub reservation_id: Option<String>,
+    pub(super) is_proxy: bool,
     /// Daemon attachment name this stream bound with `BindAttachment`. It names
     /// the stream for input attribution and theme relay.
     pub client_attachment_id: Option<String>,
@@ -294,6 +301,20 @@ impl HostState {
     }
 
     pub async fn ping_json(&self) -> Value {
+        let (direct, proxy, observer) = {
+            let inner = self.inner.lock().await;
+            let mut counts = (0, 0, 0);
+            for attachment in inner.attachments.values() {
+                if attachment.reservation_id.is_some() {
+                    counts.2 += 1;
+                } else if attachment.is_proxy {
+                    counts.1 += 1;
+                } else {
+                    counts.0 += 1;
+                }
+            }
+            counts
+        };
         self.with_upgrade(json!({
             "ok": true,
             "host_epoch": self.host_epoch,
@@ -301,6 +322,12 @@ impl HostState {
             "binary_version": self.version,
             "binary_sha256": self.image.sha256,
             "host_pid": self.host_pid,
+            "attachment_counts": {
+                "total": direct + proxy + observer,
+                "direct": direct,
+                "proxy": proxy,
+                "observer": observer,
+            },
         }))
     }
 
@@ -556,7 +583,8 @@ impl HostState {
         rows: u16,
         cols: u16,
     ) -> Result<(u64, FrameMailbox), &'static str> {
-        self.replace_attachment(None, host_terminal_id, reservation_id, encoding, rows, cols)
+        let owner = reservation_id.map_or(AttachmentOwner::Direct, AttachmentOwner::Observer);
+        self.replace_attachment(None, host_terminal_id, owner, encoding, rows, cols)
             .await
     }
 
@@ -564,7 +592,7 @@ impl HostState {
         &self,
         previous_id: Option<u64>,
         host_terminal_id: &str,
-        reservation_id: Option<String>,
+        owner: AttachmentOwner,
         encoding: RenderEncoding,
         rows: u16,
         cols: u16,
@@ -590,7 +618,14 @@ impl HostState {
             .map(|s| s.user_attachments.len())
             .unwrap_or(0)
             .saturating_sub(usize::from(replacing_user_here));
-        if reservation_id.is_none() {
+        let is_proxy = matches!(owner, AttachmentOwner::Proxy);
+        let reservation_id = if let AttachmentOwner::Observer(rid) = owner {
+            let res = inner.reservations.get(&rid).ok_or("invalid_reservation")?;
+            if res.identity.as_ref() != Some(&identity) && res.terminal_id != identity.terminal_id {
+                return Err("invalid_reservation");
+            }
+            Some(rid)
+        } else {
             if user_count as u32 >= self.config.max_attachments_per_terminal {
                 return Err("capacity");
             }
@@ -603,13 +638,8 @@ impl HostState {
             {
                 return Err("capacity");
             }
-        } else {
-            let rid = reservation_id.as_deref().unwrap();
-            let res = inner.reservations.get(rid).ok_or("invalid_reservation")?;
-            if res.identity.as_ref() != Some(&identity) && res.terminal_id != identity.terminal_id {
-                return Err("invalid_reservation");
-            }
-        }
+            None
+        };
         let mailbox = FrameMailbox::new();
         let id = inner.next_attachment;
         inner.next_attachment = id.checked_add(1).ok_or("capacity")?;
@@ -627,6 +657,7 @@ impl HostState {
                 scroll: 0,
                 view_revision: 0,
                 reservation_id: reservation_id.clone(),
+                is_proxy,
                 client_attachment_id: None,
                 mailbox: mailbox.clone(),
                 last_send: Instant::now(),
