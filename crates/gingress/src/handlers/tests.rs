@@ -417,11 +417,7 @@ fn processor_registration_contract_with_mock_port() {
         assert_eq!(
             port.calls.borrow().as_slice(),
             &[
-                Call::Register(
-                    session_id,
-                    transcript_path.to_owned(),
-                    "example".to_owned(),
-                ),
+                Call::Register(session_id, transcript_path.to_owned(), "example".to_owned(),),
                 Call::Unregister(session_id),
             ]
         );
