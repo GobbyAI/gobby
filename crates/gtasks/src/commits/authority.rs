@@ -719,8 +719,8 @@ pub(crate) fn commit_paths_available(
     Ok(())
 }
 
-async fn git_show(checkout: &Path, args: &[&str]) -> Option<String> {
-    match DaemonGit::new()
+async fn git_show(git: &DaemonGit, checkout: &Path, args: &[&str]) -> Option<String> {
+    match git
         .run(GitRequest::new(checkout, args.iter().copied(), GIT_TIMEOUT))
         .await
     {
@@ -738,16 +738,7 @@ pub(crate) async fn auto_link_commit_available(
     commit_sha: &str,
     checkout: &Path,
 ) -> Result<(), CommitError> {
-    let Some(row) = tx
-        .query_opt(
-            "SELECT claimed_by_session_id::text FROM tasks WHERE id::text = $1 FOR SHARE",
-            &[&task_id],
-        )
-        .await?
-    else {
-        return Ok(());
-    };
-    let Some(owner) = row.try_get::<_, Option<String>>(0)? else {
+    let Some(owner) = claim_holder(tx, task_id).await? else {
         return Ok(());
     };
     // A Git argument, never an option: only a hex object name is proof material.
@@ -755,7 +746,9 @@ pub(crate) async fn auto_link_commit_available(
         return Err(refused(COMMIT_PATHS, UNPROVEN_DISCOVERY));
     }
     let root = std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_owned());
+    let git = DaemonGit::new();
     let Some(listed) = git_show(
+        &git,
         &root,
         &[
             "show",
@@ -775,9 +768,38 @@ pub(crate) async fn auto_link_commit_available(
         .filter(|path| !path.is_empty())
         .map(str::to_owned)
         .collect();
-    let variables = owner_variables(tx, &owner).await?;
+    held_paths_available(tx, &owner, task_id, commit_sha, &root, &paths, &git).await
+}
+
+/// The task's claim holder under a shared row lock; `None` when unclaimed or absent.
+async fn claim_holder(tx: &Transaction<'_>, task_id: &str) -> Result<Option<String>, CommitError> {
+    let row = tx
+        .query_opt(
+            "SELECT claimed_by_session_id::text FROM tasks WHERE id::text = $1 FOR SHARE",
+            &[&task_id],
+        )
+        .await?;
+    Ok(match row {
+        Some(row) => row.try_get::<_, Option<String>>(0)?,
+        None => None,
+    })
+}
+
+/// `assert_task_commit_paths_available_async`: `commit_sha`'s `paths` may not overlap a path
+/// the claim holder `owner` is live-editing for another task, unless that edit began a full
+/// second after the commit.
+async fn held_paths_available(
+    tx: &Transaction<'_>,
+    owner: &str,
+    task_id: &str,
+    commit_sha: &str,
+    root: &Path,
+    paths: &BTreeSet<String>,
+    git: &DaemonGit,
+) -> Result<(), CommitError> {
+    let variables = owner_variables(tx, owner).await?;
     let root_text = root.to_string_lossy();
-    let Err(conflict) = commit_paths_available(&variables, task_id, &paths, Some(&root_text), None)
+    let Err(conflict) = commit_paths_available(&variables, task_id, paths, Some(&root_text), None)
     else {
         return Ok(());
     };
@@ -789,7 +811,8 @@ pub(crate) async fn auto_link_commit_available(
         )
     };
     let Some(dated) = git_show(
-        &root,
+        git,
+        root,
         &[
             "show",
             "--first-parent",
@@ -819,7 +842,7 @@ pub(crate) async fn auto_link_commit_available(
             *entry = entry.max(stamp);
         }
     }
-    commit_paths_available(&variables, task_id, &paths, Some(&root_text), Some(&times))
+    commit_paths_available(&variables, task_id, paths, Some(&root_text), Some(&times))
 }
 
 /// The claim owner's stored session variables.
