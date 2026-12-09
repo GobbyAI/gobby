@@ -333,14 +333,24 @@ def _generation(grant: GrantBundle) -> int:
 
 
 def _typed_backend_down(response: httpx.Response) -> bool:
-    """Whether `response` is the 503 that front_door_backend_down.json pins."""
+    """Whether `response` is the 503 that front_door_backend_down.json pins.
+
+    The live front door may add the supervisor's `wait` reason and the worker `admission`
+    report to `backend` (front_door/health.rs); the replay pin has neither. Every pinned
+    field must match and no other key may appear.
+    """
     pinned = json.loads(BACKEND_DOWN_CASE.read_text())["response"]
     if response.status_code != pinned["status"]:
         return False
     if any(response.headers.get(name) != value for name, value in pinned["headers"].items()):
         return False
     body = response.json()
-    body.get("backend", {})["target"] = "@mask@"
+    backend = body.get("backend")
+    if not isinstance(backend, dict):
+        return False
+    for live_only in ("wait", "admission"):
+        backend.pop(live_only, None)
+    backend["target"] = "@mask@"
     return bool(body == pinned["body"])
 
 
@@ -390,7 +400,15 @@ def test_native_routes_survive_backend_kill(daemon_instance: DaemonInstance) -> 
             return _native_reads(client, home, prompt), client.get("/api/sessions")
 
         statuses, sessions = _with_backend_down(daemon_instance, reads)
-    assert len(statuses) == 7 and set(statuses.values()) == {200}, statuses
+    assert set(statuses) == {
+        f"POST {HANDSHAKE}",
+        "GET /api/runtime/config",
+        "GET /api/config/effective",
+        "GET /api/config/prompts",
+        f"GET /api/config/prompts/{prompt}",
+        "GET /api/config/secrets",
+    }, statuses
+    assert set(statuses.values()) == {200}, statuses
     assert _typed_backend_down(sessions), sessions.text
 
 
