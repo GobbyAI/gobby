@@ -581,3 +581,40 @@ fn hub_edit_notifies_the_trigger() {
         );
     }
 }
+
+#[test]
+fn neutral_observation_returns_empty_response() {
+    use gobby_workflows::event::{HookEventType, HookResponse};
+    use serde_json::json;
+
+    use super::misc::neutral_observation_response;
+
+    let cases = [
+        (
+            HookEventType::InstructionsLoaded,
+            json!({"_platform_session_id": "session-example"}),
+            "INSTRUCTIONS_LOADED",
+            Some("session-example"),
+        ),
+        (
+            HookEventType::ConfigChange,
+            json!({}),
+            "CONFIG_CHANGE",
+            None,
+        ),
+        (
+            HookEventType::InstructionsLoaded,
+            json!({"_platform_session_id": ""}),
+            "INSTRUCTIONS_LOADED",
+            None,
+        ),
+    ];
+    for (event_type, metadata, expected_name, expected_session) in cases {
+        let metadata = metadata.as_object().unwrap();
+        let (name, session, response) = neutral_observation_response(event_type, metadata);
+        assert_eq!(name, expected_name);
+        assert_eq!(session, expected_session);
+        assert_eq!(response, HookResponse::default());
+        assert!(response.context_parts.is_empty());
+    }
+}
