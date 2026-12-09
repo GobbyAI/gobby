@@ -34,8 +34,6 @@ pub use crate::policy::{ProtectionRefusal, protection_refusal};
 /// variant.
 #[derive(Debug)]
 pub enum WriteError {
-    /// The entry point exists but its implementation has not landed.
-    NotImplemented(&'static str),
     /// An artifact batch would leave the row violating one of Python's artifact
     /// rules (`TaskArtifactConstraintError`); `predicate` names the rule and the
     /// display is Python's message.
@@ -92,9 +90,6 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotImplemented(entry) => {
-                write!(f, "native task write {entry} is not implemented")
-            }
             Self::ArtifactConstraint { message, .. } => f.write_str(message),
             Self::Invalid(message) => f.write_str(message),
             // src/gobby/storage/tasks/_models.py:179-182

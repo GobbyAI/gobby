@@ -36,9 +36,24 @@ const IDENTITY_MISMATCH: &str = "attestation identity disagrees with stored prov
 pub(crate) fn stored_record(row: &Row) -> Result<Value, ReadError> {
     let invalid = || ReadError::Integrity("stored attestation body is invalid".to_owned());
     let body: String = row.try_get("body")?;
-    let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(&body) else {
+    let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&body) else {
         return Err(invalid());
     };
+    let record = attestation_record(record).ok_or_else(invalid)?;
+    let provenance: [String; 3] = [row.try_get(0)?, row.try_get(1)?, row.try_get(2)?];
+    if ["id", "task_id", "session_id"]
+        .iter()
+        .zip(&provenance)
+        .any(|(key, stored)| record[*key] != stored.as_str())
+    {
+        return Err(ReadError::Integrity(IDENTITY_MISMATCH.to_owned()));
+    }
+    Ok(record)
+}
+
+/// One attestation as `model_dump(mode="json")`: the shape its model needs, absent defaults
+/// filled, in the model's field order. `None` when the shape is invalid.
+pub(crate) fn attestation_record(mut record: Map<String, Value>) -> Option<Value> {
     for key in [
         "kind",
         "result",
@@ -51,7 +66,7 @@ pub(crate) fn stored_record(row: &Row) -> Result<Value, ReadError> {
         "created_at",
     ] {
         if !record.get(key).is_some_and(Value::is_string) {
-            return Err(invalid());
+            return None;
         }
     }
     if !record
@@ -62,15 +77,7 @@ pub(crate) fn stored_record(row: &Row) -> Result<Value, ReadError> {
             .get("agent_capabilities")
             .is_some_and(Value::is_array)
     {
-        return Err(invalid());
-    }
-    let provenance: [String; 3] = [row.try_get(0)?, row.try_get(1)?, row.try_get(2)?];
-    if ["id", "task_id", "session_id"]
-        .iter()
-        .zip(&provenance)
-        .any(|(key, stored)| record[*key] != stored.as_str())
-    {
-        return Err(ReadError::Integrity(IDENTITY_MISMATCH.to_owned()));
+        return None;
     }
     for (key, default) in [
         ("evidence", json!({})),
@@ -105,7 +112,7 @@ pub(crate) fn stored_record(row: &Row) -> Result<Value, ReadError> {
         }
     }
     ordered.append(&mut record);
-    Ok(Value::Object(ordered))
+    Some(Value::Object(ordered))
 }
 
 /// `_is_canonical_uuid` (`tasks/attestations.py:168-172`).

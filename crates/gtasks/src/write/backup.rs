@@ -16,6 +16,9 @@ use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
+mod load;
+mod restore;
+
 use super::WriteError;
 use super::task_history;
 use crate::model::{optional, task_projections};
@@ -224,6 +227,12 @@ pub async fn restore(
     project_id: Uuid,
     file: BackupFile<'_>,
 ) -> Result<u64, WriteError> {
-    let _ = (pool, home, project_id, file);
-    Err(WriteError::NotImplemented("restore"))
+    let path = file.path(home, project_id);
+    if !path.exists() {
+        return Err(WriteError::BackupMissing(path));
+    }
+    let records = tokio::task::spawn_blocking(move || load::load(&path))
+        .await
+        .map_err(|error| WriteError::Restore(error.to_string()))??;
+    restore::restore(pool, &records).await
 }
