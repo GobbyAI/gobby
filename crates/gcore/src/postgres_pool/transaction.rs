@@ -209,6 +209,15 @@ impl Pool {
         self.transaction_with_local(None, lock, f).await
     }
 
+    /// Run an observational snapshot against a consistent database view.
+    pub async fn read_snapshot<T, E, F>(&self, _f: F) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        Err(TransactionError::Aborted.into())
+    }
+
     /// [`Self::transaction`] with `local` (`SET LOCAL` statements) run right after `BEGIN`,
     /// ahead of the write fence's prelude, so its bounds cover the fence wait too.
     pub async fn transaction_with_local<T, E, F>(

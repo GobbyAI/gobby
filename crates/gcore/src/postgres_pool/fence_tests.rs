@@ -454,3 +454,65 @@ fn stale_authority_is_not_a_pool_outage() {
         "stale authority never reads as an unavailable pool"
     );
 }
+
+#[tokio::test]
+async fn read_snapshot_reports_database_mode() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let snapshot: Result<(String, String), TransactionError> = pool
+        .read_snapshot(async |txn| {
+            let row = txn
+                .query_one(
+                    "SELECT current_setting('transaction_read_only'), \
+                     current_setting('transaction_isolation')",
+                    &[],
+                )
+                .await?;
+            Ok((row.get(0), row.get(1)))
+        })
+        .await;
+    scratch.close().await?;
+    assert!(snapshot.is_ok(), "snapshot did not open: {snapshot:?}");
+    assert_eq!(snapshot.unwrap(), ("on".to_owned(), "repeatable read".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_keeps_stable_view_across_committed_write() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let reader = scratch.pool()?.with_fence(scratch.fence(1));
+    let writer = scratch.pool()?.with_fence(scratch.fence(1));
+    insert(&writer, "first").await?;
+    let snapshot: Result<(Vec<String>, Vec<String>), TransactionError> = reader
+        .read_snapshot(async |txn| {
+            let before = txn
+                .query("SELECT id FROM writes ORDER BY id", &[])
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            insert(&writer, "later").await?;
+            let after = txn
+                .query("SELECT id FROM writes ORDER BY id", &[])
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            Ok((before, after))
+        })
+        .await;
+    let committed = scratch.written().await?;
+    scratch.close().await?;
+    assert!(snapshot.is_ok(), "snapshot did not open: {snapshot:?}");
+    let (before, after) = snapshot.unwrap();
+    assert_eq!(before, ["first"]);
+    assert_eq!(after, before);
+    assert_eq!(committed, ["first", "later"]);
+    Ok(())
+}
