@@ -70,6 +70,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"request": JsonObject()},
     ),
     DomainOp(
+        name="release_composer",
+        func="gobby.worker.terminal_ops:release_composer",
+        params={"session_id": Str(), "caller_session_id": Optional(Str())},
+    ),
+    DomainOp(
         name="recovery.hook_inbox_drain",
         func="gobby.worker.recovery:hook_inbox_drain",
         params={"restart_horizon_ms": Int()},

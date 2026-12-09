@@ -8,19 +8,23 @@ use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
+use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::admission::local::{BreakGlassRequest, break_glass_admits};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
-use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
+use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
 
 pub fn services() -> Option<&'static SessionServices> {
@@ -248,4 +252,52 @@ impl TaskRead for PoolTaskRead {
     ) -> BoxFut<'_, Result<Option<Worktree>, DomainError>> {
         unbound()
     }
+}
+
+struct WorkerComposer(WorkerOps);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerComposerResult {
+    Released(String),
+    Refused { error_code: String, error: String },
+}
+
+impl ComposerRelease for WorkerComposer {
+    fn release<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller_session_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, DomainError>> {
+        Box::pin(async move {
+            let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
+            let reply = self
+                .0
+                .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        DomainErrorClass::Unavailable,
+                        "Terminal manager not available",
+                    )
+                })?;
+            match serde_json::from_value(reply).map_err(DomainError::internal)? {
+                WorkerComposerResult::Released(terminal) => Ok(terminal),
+                WorkerComposerResult::Refused { error_code, error } => {
+                    let class = match error_code.as_str() {
+                        "self_release" => DomainErrorClass::Forbidden,
+                        "no_live_terminal" => DomainErrorClass::Missing,
+                        "ledger_unavailable" => DomainErrorClass::Unavailable,
+                        _ => DomainErrorClass::Internal,
+                    };
+                    Err(DomainError::new(class, error)
+                        .with_detail(json!({"error_code": error_code})))
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn composer_worker(worker: WorkerOps) -> ComposerReleasePort {
+    ComposerReleasePort(Arc::new(WorkerComposer(worker)))
 }
