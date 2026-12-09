@@ -2,9 +2,9 @@
 
 use std::fmt::Write as _;
 
-use gobby_core::indexing::content_hash;
 use gobby_core::route_family::BoxFut;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::components::{
     ComponentState, QuotaComponent, QuotaObservation, UsageWindow, component_key,
@@ -96,7 +96,7 @@ pub fn normalize_report(report: &UsageReport, source_version: String) -> QuotaOb
                     ComponentState::Available
                 },
                 source_observed_at: report.observed_at,
-                occurrence: content_hash(ascii_json(&reading.to_string()).as_bytes()),
+                occurrence: occurrence_digest(&reading.to_string()),
                 resets_at: window.resets_at.as_deref().and_then(Instant::parse),
                 window: Some(window.clone()),
                 verified_recovery: false,
@@ -109,6 +109,15 @@ pub fn normalize_report(report: &UsageReport, source_version: String) -> QuotaOb
         components,
         source_version,
     }
+}
+
+fn occurrence_digest(reading: &str) -> String {
+    let digest = Sha256::digest(ascii_json(reading).as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Python's default `ensure_ascii`: every non-ASCII character as `\uXXXX` escapes.

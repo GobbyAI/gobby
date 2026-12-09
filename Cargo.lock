@@ -2509,6 +2509,8 @@ dependencies = [
  "gobby-runtime",
  "gobby-test-support",
  "serde_json",
+ "sha2 0.11.0",
+ "time",
  "tokio",
  "winapi-util",
 ]

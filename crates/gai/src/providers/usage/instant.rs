@@ -1,10 +1,10 @@
-//! UTC instants at microsecond precision, read and written the way Python's `datetime` does.
+//! UTC instants at microsecond precision for the Python capacity storage boundary.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MICROS_PER_SECOND: i64 = 1_000_000;
-const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// One UTC instant, in microseconds since the Unix epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,148 +37,60 @@ impl Instant {
         self.0.saturating_sub(earlier.0)
     }
 
-    /// Python's `parse_stored_datetime` for a string: `datetime.fromisoformat`, with a naive
-    /// value read as UTC. `None` when the text is not an ISO 8601 date and time.
+    /// Read the extended ISO timestamps produced by Python and provider reports.
+    /// Legacy naive timestamps are UTC; comma fractions and a space separator are
+    /// accepted by Python. The calendar, offset and fractional parsing use `time`.
     pub fn parse(text: &str) -> Option<Self> {
-        let bytes = text.as_bytes();
-        if bytes.len() < 10 || !matches!(bytes.get(10), None | Some(b'T' | b' ')) {
+        let (date, tail) = text.split_at_checked(10)?;
+        if date.starts_with("0000") {
             return None;
         }
-        let year = digits(bytes, 0, 4)?;
-        let month = digits(bytes, 5, 2)?;
-        let day = digits(bytes, 8, 2)?;
-        if bytes[4] != b'-' || bytes[7] != b'-' || year < 1 || !(1..=12).contains(&month) {
-            return None;
-        }
-        if day < 1 || day > days_in_month(year, month) {
-            return None;
-        }
-        let (of_day, offset) = match bytes.get(11..) {
-            None => (0, 0),
-            Some(time) => parse_time(time)?,
+        let clock_and_zone = match tail.as_bytes().first() {
+            None => "00:00:00",
+            Some(b'T' | b' ') => tail.get(1..)?,
+            _ => return None,
         };
-        Some(Self(
-            days_from_civil(year, month, day) * MICROS_PER_DAY + of_day - offset,
-        ))
+        let zone_start = clock_and_zone
+            .find(['Z', '+', '-'])
+            .unwrap_or(clock_and_zone.len());
+        let (clock, zone) = clock_and_zone.split_at(zone_start);
+        let clock = clock.replace(',', ".");
+        let clock = if clock.len() == 5 {
+            format!("{clock}:00")
+        } else {
+            clock
+        };
+        // RFC 3339 permits leap seconds; Python datetime does not.
+        if clock.get(6..8) == Some("60") {
+            return None;
+        }
+        let zone = if zone.is_empty() { "+00:00" } else { zone };
+        let normalized = format!("{date}T{clock}{zone}");
+        let parsed = OffsetDateTime::parse(&normalized, &Rfc3339).ok()?;
+        let micros = parsed.unix_timestamp_nanos().div_euclid(1_000);
+        Some(Self(i64::try_from(micros).ok()?))
     }
 }
 
-/// Python's `datetime.isoformat()` for a UTC value: `YYYY-MM-DDTHH:MM:SS+00:00`, with a
-/// six-digit fraction only when the microseconds are not zero.
+/// Python's UTC isoformat uses six fractional digits only when microseconds are nonzero.
 impl fmt::Display for Instant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let days = self.0.div_euclid(MICROS_PER_DAY);
-        let of_day = self.0.rem_euclid(MICROS_PER_DAY);
-        let (year, month, day) = civil_from_days(days);
-        let seconds = of_day / MICROS_PER_SECOND;
-        let micros = of_day % MICROS_PER_SECOND;
+        let utc = OffsetDateTime::from_unix_timestamp_nanos(i128::from(self.0) * 1_000)
+            .map_err(|_| fmt::Error)?;
         write!(
             f,
-            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
-            seconds / 3_600,
-            seconds / 60 % 60,
-            seconds % 60
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            utc.year(),
+            u8::from(utc.month()),
+            utc.day(),
+            utc.hour(),
+            utc.minute(),
+            utc.second()
         )?;
+        let micros = utc.microsecond();
         if micros != 0 {
             write!(f, ".{micros:06}")?;
         }
         f.write_str("+00:00")
     }
-}
-
-/// `HH:MM[:SS[.f{1,6}]]` then an optional `Z` or `±HH:MM[:SS]` zone: the microseconds into
-/// the day and the zone's offset in microseconds.
-fn parse_time(time: &[u8]) -> Option<(i64, i64)> {
-    let zone = time
-        .iter()
-        .position(|&c| matches!(c, b'Z' | b'+' | b'-'))
-        .unwrap_or(time.len());
-    let (clock, zone) = time.split_at(zone);
-    let hour = digits(clock, 0, 2)?;
-    let minute = digits(clock, 3, 2)?;
-    if clock.get(2) != Some(&b':') || hour > 23 || minute > 59 {
-        return None;
-    }
-    let mut micros = (hour * 3_600 + minute * 60) * MICROS_PER_SECOND;
-    if clock.len() > 5 {
-        let second = digits(clock, 6, 2)?;
-        if clock[5] != b':' || second > 59 {
-            return None;
-        }
-        micros += second * MICROS_PER_SECOND;
-        if clock.len() > 8 {
-            let fraction = &clock[9..];
-            if !matches!(clock[8], b'.' | b',') || fraction.is_empty() || fraction.len() > 6 {
-                return None;
-            }
-            let value = digits(fraction, 0, fraction.len())?;
-            micros += value * 10_i64.pow(6 - u32::try_from(fraction.len()).ok()?);
-        }
-    }
-    let offset = match zone {
-        [] | [b'Z'] => 0,
-        [sign @ (b'+' | b'-'), rest @ ..] => {
-            let (hours, minutes) = (digits(rest, 0, 2)?, digits(rest, 3, 2)?);
-            let seconds = match rest.len() {
-                5 => 0,
-                8 if rest[5] == b':' => digits(rest, 6, 2)?,
-                _ => return None,
-            };
-            if rest[2] != b':' || hours > 23 || minutes > 59 || seconds > 59 {
-                return None;
-            }
-            let offset = (hours * 3_600 + minutes * 60 + seconds) * MICROS_PER_SECOND;
-            if *sign == b'-' { -offset } else { offset }
-        }
-        _ => return None,
-    };
-    Some((micros, offset))
-}
-
-fn digits(bytes: &[u8], start: usize, len: usize) -> Option<i64> {
-    let slice = bytes.get(start..start + len)?;
-    slice.iter().try_fold(0_i64, |value, &c| {
-        c.is_ascii_digit().then(|| value * 10 + i64::from(c - b'0'))
-    })
-}
-
-fn is_leap(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        2 if is_leap(year) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// Days since the Unix epoch for a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let shifted = if month <= 2 { year - 1 } else { year };
-    let era = shifted.div_euclid(400);
-    let year_of_era = shifted - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-/// H. Hinnant's `civil_from_days`.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
