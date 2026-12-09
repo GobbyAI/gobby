@@ -20,8 +20,8 @@ pub struct PendingQueue {
 }
 
 impl PendingQueue {
-    pub fn enqueue(&mut self, _component: PendingComponent) {
-        // Queue API shape for the tests-first commit.
+    pub fn enqueue(&mut self, component: PendingComponent) {
+        self.components.push(component);
     }
 
     pub fn pending(&self) -> &[PendingComponent] {
