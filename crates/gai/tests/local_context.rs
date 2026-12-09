@@ -47,6 +47,7 @@ struct CollectorGate {
 
 struct LocalHost {
     protocol: &'static str,
+    origin: &'static str,
     requests: Mutex<Vec<HostRequest>>,
     generic_calls: AtomicUsize,
     gate: Option<Arc<CollectorGate>>,
@@ -55,7 +56,10 @@ struct LocalHost {
 
 impl AiHost for LocalHost {
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
-        let path = request.url.strip_prefix(ORIGIN).expect("fixture origin");
+        let path = request
+            .url
+            .strip_prefix(self.origin)
+            .expect("fixture origin");
         let generic = self.protocol == "openai-compatible"
             && request.method == Method::GET
             && path == "/v1/models";
@@ -151,10 +155,14 @@ impl SecretSource for NoSecrets {
 }
 
 fn snapshot(protocol: &str, model: &str, revision: i64) -> Arc<AiConfigSnapshot> {
+    snapshot_at(protocol, model, revision, ORIGIN)
+}
+
+fn snapshot_at(protocol: &str, model: &str, revision: i64, origin: &str) -> Arc<AiConfigSnapshot> {
     let base = if matches!(protocol, "openai-compatible" | "vllm") {
-        format!("{ORIGIN}/v1")
+        format!("{origin}/v1")
     } else {
-        ORIGIN.to_owned()
+        origin.to_owned()
     };
     let document = serde_json::from_value(json!({
         "desired_values": {},
@@ -201,9 +209,20 @@ fn fixture(
     gate: Option<Arc<CollectorGate>>,
     fail_generic: bool,
 ) -> Fixture {
-    let (publisher, config) = watch::channel(Some(snapshot(protocol, MODEL, 41)));
+    fixture_at(protocol, pool, gate, fail_generic, ORIGIN)
+}
+
+fn fixture_at(
+    protocol: &'static str,
+    pool: Option<&Arc<Pool>>,
+    gate: Option<Arc<CollectorGate>>,
+    fail_generic: bool,
+    origin: &'static str,
+) -> Fixture {
+    let (publisher, config) = watch::channel(Some(snapshot_at(protocol, MODEL, 41, origin)));
     let host = Arc::new(LocalHost {
         protocol,
+        origin,
         requests: Mutex::new(Vec::new()),
         generic_calls: AtomicUsize::new(0),
         gate,
@@ -323,7 +342,10 @@ fn transcript(host: &LocalHost) -> Vec<String> {
             format!(
                 "{} {}",
                 request.method,
-                request.url.strip_prefix(ORIGIN).expect("fixture origin")
+                request
+                    .url
+                    .strip_prefix(host.origin)
+                    .expect("fixture origin")
             )
         })
         .collect()
@@ -350,6 +372,91 @@ async fn generation_without_pool_skips_local_context_collectors() {
             "{protocol}: no-pool transcript"
         );
     }
+}
+
+#[tokio::test]
+async fn remote_endpoint_does_not_create_local_observations() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(&database);
+    // TEST-NET-1, simulated entirely by LocalHost, never contacted.
+    let mut fixture = fixture_at(
+        "openai-compatible",
+        Some(&pool),
+        None,
+        false,
+        "http://192.0.2.10:9123",
+    );
+    let response = generate(&mut fixture.router).await;
+    let requests = transcript(&fixture.host);
+    let rows: i64 = pool.get().await.expect("fixture pool").query_one(
+        "SELECT count(*) FROM provider_model_capabilities WHERE starts_with(provider, '__local_context__:')", &[],
+    ).await.expect("local context row count").get(0);
+    drop(fixture);
+    drop(pool);
+    database.teardown().expect("drop remote endpoint fixture");
+    assert_eq!(response["text"], ANSWER);
+    assert_eq!(requests, ["POST /v1/chat/completions"]);
+    assert_eq!(
+        rows, 0,
+        "remote endpoints do not publish local observations"
+    );
+}
+
+#[tokio::test]
+async fn public_base_normalization_preserves_context_identity() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(&database);
+    let fixture = fixture("openai-compatible", Some(&pool), None, false);
+    let mut endpoint = fixture
+        .state
+        .config()
+        .expect("fixture config")
+        .generation_endpoints()
+        .remove("fixture")
+        .expect("fixture endpoint");
+    endpoint.api_base = format!("{ORIGIN}/v1/?view=summary#metadata");
+    let route = LocalContextRoute::from_endpoint(MACHINE, "fixture", &endpoint, MODEL, None);
+    // Exercise only public metadata addressing, keeping generation transport unchanged.
+    if let Some(route) = route.clone() {
+        fixture
+            .state
+            .local_context()
+            .expect("context service")
+            .refresh(route)
+            .await;
+    }
+    let requests = transcript(&fixture.host);
+    let observations = rows(&pool, GENERIC_NAMESPACE).await;
+    drop(fixture);
+    drop(pool);
+    database.teardown().expect("drop public base fixture");
+    assert!(
+        route.is_some(),
+        "public query, fragment and trailing slash normalize for local metadata"
+    );
+    assert_eq!(requests, ["GET /v1/models"]);
+    assert_eq!(
+        observations.len(),
+        1,
+        "same Python-derived namespace as the plain base fixture"
+    );
+    let fact = &observations[0]["provenance"]["context_length"];
+    assert_eq!(fact["source_url"], format!("{ORIGIN}/v1"));
+    assert_eq!(
+        fact["local_context"]["configuration_fingerprint"],
+        GENERIC_FINGERPRINT
+    );
+    assert_eq!(observations[0]["context_length"], 16384);
 }
 
 #[tokio::test]
