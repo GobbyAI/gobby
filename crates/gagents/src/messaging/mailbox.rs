@@ -23,6 +23,16 @@ pub struct Message {
     pub delivered_at: Option<DateTime<Utc>>,
 }
 
+/// Trusted recovery facts from a daemon-held run, never a tool caller.
+pub struct AgentRecoveryNotice<'a> {
+    pub child_session_id: Uuid,
+    pub parent_session_id: Uuid,
+    pub run_id: Uuid,
+    pub content: &'a str,
+    pub event: &'a str,
+    pub dedupe_key: Option<&'a str>,
+}
+
 /// Correlated live-wake result. The backend owns the channel-specific detail.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WakeOutcome {
@@ -195,6 +205,14 @@ impl Mailbox {
             .await
             .map_err(DomainError::internal)?;
         Ok(row.id)
+    }
+
+    /// Queue a recovery notice from daemon-held run facts. Returns whether inserted.
+    pub async fn write_agent_recovery(
+        &self,
+        _notice: AgentRecoveryNotice<'_>,
+    ) -> Result<bool, DomainError> {
+        Ok(false)
     }
 
     /// Persist already-resolved rows atomically, then dispatch committed wakes.

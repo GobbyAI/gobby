@@ -570,3 +570,95 @@ async fn command_result_refuses_reserved_wake_metadata_without_writing() -> Resu
     assert!(wake.seen.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn agent_recovery_deduplicates_by_python_canonical_uuid() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let run_id = Uuid::new_v4();
+    let key = r#"boot "β" 🌍"#;
+    let payload = format!(
+        r#"{{"child_session_id": "{}", "dedupe_key": "boot \"\u03b2\" \ud83c\udf0d", "event": "reconnected", "run_id": "{}"}}"#,
+        base.from_session, run_id
+    );
+    let expected_id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("gobby:agent-recovery:{}:{payload}", base.to_session).as_bytes(),
+    );
+    let notice = |content| super::AgentRecoveryNotice {
+        child_session_id: base.from_session,
+        parent_session_id: base.to_session,
+        run_id,
+        content,
+        event: "reconnected",
+        dedupe_key: Some(key),
+    };
+    assert!(
+        mailbox
+            .write_agent_recovery(notice("first recovery"))
+            .await?
+    );
+    assert!(
+        !mailbox
+            .write_agent_recovery(notice("repeat recovery"))
+            .await?
+    );
+    let row = mailbox.get(expected_id).await?.unwrap();
+    assert_eq!(row.from_session, base.from_session);
+    assert_eq!(row.to_session, base.to_session);
+    assert_eq!(row.content, "first recovery");
+    assert_eq!(row.priority, "normal");
+    assert_eq!(row.message_type, "agent_recovery");
+    assert_eq!(row.delivered_at, None);
+    assert_eq!(row.metadata, Some(serde_json::from_str(&payload)?));
+    assert_eq!(mailbox.pending_count(base.to_session).await?, 1);
+    assert!(mailbox.pending_wakes(base.to_session).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_recovery_without_key_writes_one_queued_row_per_call() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let run_id = Uuid::new_v4();
+    for _ in 0..2 {
+        assert!(
+            mailbox
+                .write_agent_recovery(super::AgentRecoveryNotice {
+                    child_session_id: base.from_session,
+                    parent_session_id: base.to_session,
+                    run_id,
+                    content: "synthetic relaunched notice",
+                    event: "relaunched",
+                    dedupe_key: None,
+                })
+                .await?
+        );
+    }
+    let rows = mailbox.pending(base.to_session).await?;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].id, rows[1].id);
+    for row in rows {
+        assert_eq!(row.from_session, base.from_session);
+        assert_eq!(row.to_session, base.to_session);
+        assert_eq!(row.message_type, "agent_recovery");
+        assert_eq!(row.content, "synthetic relaunched notice");
+        assert_eq!(row.delivered_at, None);
+        assert_eq!(
+            row.metadata,
+            Some(
+                json!({"child_session_id": base.from_session.to_string(), "run_id": run_id.to_string(), "event": "relaunched"})
+            )
+        );
+    }
+    assert!(mailbox.pending_wakes(base.to_session).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
