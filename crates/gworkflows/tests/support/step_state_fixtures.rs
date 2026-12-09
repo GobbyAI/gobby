@@ -1,5 +1,6 @@
 //! Test-owned interfaces for step-state observations and isolated locking.
 
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -112,7 +113,7 @@ impl StepStateSubject for UncheckedStepState {
                 .await
                 .map_err(|error| error.to_string())?
                 .execute(
-                    "UPDATE step_lock_fixture SET observations = observations + 1 WHERE session_id = $1",
+                    "UPDATE agent_step_instances SET step_action_count = step_action_count + 1 WHERE session_id = $1::text::uuid",
                     &[&id],
                 )
                 .await
@@ -120,4 +121,45 @@ impl StepStateSubject for UncheckedStepState {
             Ok(())
         })
     }
+}
+
+/// Seed an ordinary step instance using the same migrated-schema fixture surface as session tests.
+/// The caller supplies only the disposable database URL returned by the guarded harness.
+pub fn seed_step_fixture(url: &str, session_id: Uuid) {
+    let mut client = connect_readwrite_without_grant(url).expect("connect to isolated fixture DB");
+    let user = Uuid::from_u128(43).to_string();
+    let machine = Uuid::from_u128(44).to_string();
+    let project = Uuid::from_u128(45).to_string();
+    let instance = Uuid::from_u128(46).to_string();
+    let session_id = session_id.to_string();
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash) VALUES ($1::text::uuid, 'step-fixture@example.test', 'Synthetic', 'synthetic')",
+            &[&user],
+        )
+        .expect("seed synthetic user");
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1::text::uuid, 'step-fixture', $2::text::uuid)",
+            &[&machine, &user],
+        )
+        .expect("seed synthetic machine");
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'step-fixture')",
+            &[&project],
+        )
+        .expect("seed synthetic project");
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num) VALUES ($1::text::uuid, 'step-fixture', $2::text::uuid, 'codex', $3::text::uuid, 1)",
+            &[&session_id, &machine, &project],
+        )
+        .expect("seed synthetic session");
+    client
+        .execute(
+            "INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json) VALUES ($1::text::uuid, $2::text::uuid, 'synthetic-fixture', '{}'::jsonb)",
+            &[&instance, &session_id],
+        )
+        .expect("seed ordinary step instance");
 }

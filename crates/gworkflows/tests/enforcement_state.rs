@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use step_state_fixtures::{
     Completeness, CompletenessDiagnostic, CompletenessOutcome, CompletionInput, CompletionOutcome,
-    PathFacts, StateField, StepStateSubject, UpdateRefusal, subject,
+    PathFacts, StateField, StepStateSubject, UpdateRefusal, seed_step_fixture, subject,
 };
 use support::{fixture_pool, fixture_runtime, migrated_database};
 use uuid::Uuid;
@@ -136,27 +136,14 @@ fn existing_storage_lock_serializes_fixture_update() {
     let Some(db) = migrated_database() else {
         return;
     };
-    let pool = fixture_pool(db.url());
     let session_id = Uuid::from_u128(42);
+    seed_step_fixture(db.url(), session_id);
+    let pool = fixture_pool(db.url());
     let id = session_id.to_string();
     let key = format!("agent_step_instance:{session_id}");
     let engine = subject();
     fixture_runtime().block_on(async {
         let holder = pool.get().await.expect("fixture lock holder");
-        holder
-            .execute(
-                "CREATE TABLE step_lock_fixture (session_id text PRIMARY KEY, observations bigint NOT NULL)",
-                &[],
-            )
-            .await
-            .expect("create ordinary fixture table in isolated database");
-        holder
-            .execute(
-                "INSERT INTO step_lock_fixture VALUES ($1, 0)",
-                &[&id],
-            )
-            .await
-            .expect("seed fixture row");
         holder
             .execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
             .await
@@ -192,7 +179,7 @@ fn existing_storage_lock_serializes_fixture_update() {
         .await;
         let before_release: i64 = holder
             .query_one(
-                "SELECT observations FROM step_lock_fixture WHERE session_id = $1",
+                "SELECT step_action_count::bigint FROM agent_step_instances WHERE session_id = $1::text::uuid",
                 &[&id],
             )
             .await
@@ -213,7 +200,7 @@ fn existing_storage_lock_serializes_fixture_update() {
         }
         let after_release: i64 = holder
             .query_one(
-                "SELECT observations FROM step_lock_fixture WHERE session_id = $1",
+                "SELECT step_action_count::bigint FROM agent_step_instances WHERE session_id = $1::text::uuid",
                 &[&id],
             )
             .await
