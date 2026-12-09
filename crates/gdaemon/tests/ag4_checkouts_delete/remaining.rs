@@ -374,18 +374,203 @@ async fn recovery_keeps_failed_row_and_attempts_the_next_row() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unregistered_checkout_path_reports_deferred_adoption() -> Result<()> {
+async fn generated_cleanup_removes_only_checkout_entries() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let generated = fixture.checkout.join(".codex").join("fixture");
+    std::fs::create_dir_all(generated.parent().context("generated parent")?)?;
+    std::fs::write(&generated, "generated fixture\n")?;
+    let retained = fixture.source.join("retained-fixture.txt");
+    std::fs::write(&retained, "retain this file\n")?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET status='deleting' WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
+    assert_eq!(report.completed, 1);
+    fixture.assert_deleted().await?;
+
+    assert_eq!(std::fs::read_to_string(retained)?, "retain this file\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_is_scheduled_after_readiness_returns() -> Result<()> {
+    let effects = Arc::new(RecoveryEffects {
+        removals: std::sync::Mutex::new(Vec::new()),
+    });
+    let fixture = {
+        let effects: Arc<dyn MachineEffects> = effects.clone();
+        tokio::task::spawn_blocking(move || Fixture::prepare(Kind::Worktree, Some(effects)))
+            .await??
+    };
+    add_recovery_row(&fixture).await?;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        <CheckoutsFamily as RouteFamily<()>>::start(&fixture.family, &fixture.context),
+    )
+    .await?
+    .map_err(|error| anyhow::anyhow!("checkout family start: {error:?}"))?;
+    assert!(
+        effects.removals.lock().expect("recovery calls").is_empty(),
+        "startup returns before recovery attempts a removal"
+    );
+    let recovery = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if effects.removals.lock().expect("recovery calls").len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        recovery.is_ok(),
+        "the delayed startup recovery must attempt both rows"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_remote_checkout_refuses_unreachable_owner() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let remote = Uuid::new_v4();
+    let recorded = materialize_remote(
+        &remote_case("delete-node-worktree-removed-deletes-the-row"),
+        &fixture,
+        remote,
+    )?;
+    fixture
+        .relocate_to_remote(remote, &recorded["expect"]["frames"][0]["payload"])
+        .await?;
+    let reply = fixture.mcp_delete(&recorded["input"]["args"]).await;
+    // Python hub/machine_routing.py:54 and hub/remote_workspaces.py:266-267.
+    assert_eq!(
+        reply,
+        json!({"success":false,"error":"Target has no live channel","error_code":"node_offline","stage":"none"})
+    );
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+// Python storage/worktrees.py:226-255 resolves unique prefixes and refuses ambiguous/absent ones.
+#[tokio::test]
+async fn worktree_unique_prefix_deletes_registered_checkout() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let reference = fixture.id.to_string();
+    let reply = fixture
+        .mcp_delete(&json!({"worktree_id": &reference[..8]}))
+        .await;
+    assert_eq!(reply["event"]["event_type"], "worktree_deleted");
+    fixture.assert_deleted().await
+}
+
+#[tokio::test]
+async fn worktree_ambiguous_prefix_refuses_with_recorded_text() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let reference = fixture.id.to_string();
+    let prefix = &reference[..8];
+    let other = Uuid::parse_str(&format!("{prefix}{}", &Uuid::new_v4().to_string()[8..]))?;
+    let path = fixture.checkout.with_file_name("other-prefix-fixture");
+    fixture.pool.get().await?.execute("INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path) VALUES ($1,$2,$3,'other-prefix-fixture',$4)", &[&other,&fixture.project,&fixture.machine,&path.to_str().context("fixture path")?]).await?;
+    let mut ids = [fixture.id, other];
+    ids.sort();
+    let reply = fixture.mcp_delete(&json!({"worktree_id": prefix})).await;
+    assert_eq!(
+        reply,
+        json!({"success": false, "error": format!("Ambiguous worktree reference '{prefix}' matches: {}, {}. Pass the full worktree UUID to disambiguate.", ids[0], ids[1])})
+    );
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn worktree_missing_prefix_refuses_with_python_text() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let reference = Uuid::new_v4().to_string();
+    let prefix = &reference[..30];
+    let reply = fixture.mcp_delete(&json!({"worktree_id": prefix})).await;
+    assert_eq!(
+        reply,
+        json!({"success": false, "error": format!("Worktree '{prefix}' not found")})
+    );
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn deletion_requires_exactly_one_selector() -> Result<()> {
+    // Python _lifecycle.py:162-166 and _clones_operations.py:213-214.
     for kind in [Kind::Worktree, Kind::Clone] {
         let fixture = Fixture::open(kind).await?;
-        let (path, code) = match kind {
-            Kind::Worktree => ("worktree_path", "worktree_adoption_not_bound"),
-            Kind::Clone => ("clone_path", "clone_adoption_not_bound"),
+        let (id, path) = match kind {
+            Kind::Worktree => ("worktree_id", "worktree_path"),
+            Kind::Clone => ("clone_id", "clone_path"),
         };
-        let unregistered = fixture.checkout.with_file_name("unregistered-fixture");
-        let reply = fixture.mcp_delete(&json!({(path):unregistered})).await;
-        assert_eq!(reply["structuredContent"]["class"], "unavailable");
-        assert_eq!(reply["structuredContent"]["message"], code);
+        let expected =
+            json!({"success":false,"error":format!("Provide exactly one of {id} or {path}")});
+        assert_eq!(fixture.mcp_delete(&json!({})).await, expected);
+        let arguments = json!({(id):fixture.id,(path):fixture.checkout});
+        assert_eq!(fixture.mcp_delete(&arguments).await, expected);
         assert_eq!(fixture.row_status().await?, Some("active".into()));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_checkout_path_deletes_row_and_tree() -> Result<()> {
+    // Python _lifecycle.py:185-205 and _clones_operations.py:152-206 adopt or reuse by path.
+    for kind in [Kind::Worktree, Kind::Clone] {
+        let fixture = Fixture::open(kind).await?;
+        let path = match kind {
+            Kind::Worktree => "worktree_path",
+            Kind::Clone => "clone_path",
+        };
+        let reply = fixture.mcp_delete(&json!({(path):fixture.checkout})).await;
+        match kind {
+            Kind::Worktree => assert_eq!(reply["event"]["event_type"], "worktree_deleted"),
+            Kind::Clone => assert_eq!(reply["message"], format!("Deleted clone {}", fixture.id)),
+        }
+        fixture.assert_deleted().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unregistered_worktree_path_reports_deferred_adoption() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let unregistered = fixture.checkout.with_file_name("unregistered-fixture");
+    let reply = fixture
+        .mcp_delete(&json!({"worktree_path":unregistered}))
+        .await;
+    assert_eq!(reply["structuredContent"]["class"], "unavailable");
+    assert_eq!(
+        reply["structuredContent"]["message"],
+        "worktree_adoption_not_bound"
+    );
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unregistered_clone_path_reports_deferred_adoption() -> Result<()> {
+    let fixture = Fixture::open(Kind::Clone).await?;
+    let unregistered = fixture.checkout.with_file_name("unregistered-fixture");
+    let reply = fixture
+        .mcp_delete(&json!({"clone_path":unregistered}))
+        .await;
+    assert_eq!(reply["structuredContent"]["class"], "unavailable");
+    assert_eq!(
+        reply["structuredContent"]["message"],
+        "clone_adoption_not_bound"
+    );
+    assert_eq!(fixture.row_status().await?, Some("active".into()));
     Ok(())
 }
