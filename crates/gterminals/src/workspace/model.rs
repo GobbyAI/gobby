@@ -62,7 +62,7 @@ pub(crate) enum Error {
     #[error("{0}")]
     InvalidOp(Cow<'static, str>),
     #[error("{0}")]
-    Busy(&'static str),
+    Busy(Cow<'static, str>),
     // Native serde conversion has no Python storage-error equivalent.
     #[error("Workspace row encoding failed")]
     Encoding(#[from] serde_json::Error),
@@ -85,6 +85,10 @@ impl From<TransactionError> for Error {
 }
 
 impl Error {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+    )]
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "not_found",
@@ -163,6 +167,10 @@ pub(super) struct Node {
     pub(super) hostname: Option<String>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
 impl Target {
     pub(crate) fn require_local(self, local_machine: Uuid) -> Result<Self, Error> {
         if self.node.id != local_machine {

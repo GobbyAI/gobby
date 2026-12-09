@@ -63,7 +63,7 @@ async fn invoke(
                 let (workspace, tab) = repository::select(pool, id("workspace"), id("tab")).await?;
                 json!({"workspace": workspace, "tab": tab})
             }
-            "swap" => json!(repository::swap_panes(pool, id("first"), id("second")).await?),
+            "swap" => json!(repository::swap_panes(pool, id("first"), id("second"), None).await?),
             "add_tab" => json!(repository::create_tab(
                 pool, id("workspace"), id("pane"), PROJECT.parse().unwrap(),
             ).await?),
@@ -77,17 +77,25 @@ async fn invoke(
                     id("tab"),
                     id("workspace"),
                     args["position"].as_i64().unwrap(),
+                    None,
                 )
                 .await?
             ),
             "move_pane" => {
                 let axis = Axis::try_from(args["axis"].as_str().unwrap())?;
                 json!(
-                    repository::move_pane(pool, id("pane"), id("tab"), Some(id("beside")), axis,)
-                        .await?
+                    repository::move_pane(
+                        pool,
+                        id("pane"),
+                        id("tab"),
+                        Some(id("beside")),
+                        axis,
+                        None
+                    )
+                    .await?
                 )
             }
-            "remove_pane" => json!(repository::remove_pane(pool, id("pane")).await?),
+            "remove_pane" => json!(repository::remove_pane(pool, id("pane"), None).await?),
             "close_tab" => {
                 let panes = serde_json::from_value(args["expected_panes"].clone()).unwrap();
                 json!(repository::close_tab(pool, id("tab"), Some(&panes)).await?)

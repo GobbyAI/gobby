@@ -5,10 +5,11 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use super::layout::{Axis, Layout};
+use super::layout::{Arrangement, Axis, Layout};
 use super::model::{
     Error, ExpectedPanes, LayoutChange, Node, Pane, Tab, Target, Workspace, python_repr,
 };
+use super::occupancy::{self, Scope};
 
 // workspaces.py:208–211
 fn missing(kind: &str, reference: impl std::fmt::Display) -> Error {
@@ -23,6 +24,10 @@ fn looks_like_ref(text: &str) -> bool {
     text.contains(':') || (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
 pub(crate) async fn resolve(pool: &Pool, local: Uuid, reference: &str) -> Result<Target, Error> {
     let text = reference.trim();
     pool.transaction(None, async |tx| {
@@ -233,6 +238,10 @@ async fn free_ref(tx: &Transaction<'_>, siblings: Siblings, parent: Uuid) -> Res
     Ok(lowest_free_ref(&refs))
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
 pub(crate) async fn create(
     pool: &Pool,
     machine: Uuid,
@@ -363,24 +372,37 @@ async fn lock_pane_tabs(
     tx: &Transaction<'_>,
     panes: &[Uuid],
     extra_tabs: &[Uuid],
+    expected: Option<&ExpectedPanes>,
 ) -> Result<(Vec<Uuid>, BTreeMap<Uuid, Tab>), Error> {
+    // A pane the guard read and that is gone now changed during its probe.
+    let home = async |pane| match pane_home(tx, pane).await {
+        Err(Error::NotFound(_)) if expected.is_some_and(|read| read.contains_key(&pane)) => {
+            Err(occupancy::changed())
+        }
+        other => other,
+    };
     let mut homes = Vec::with_capacity(panes.len());
     for &pane in panes {
-        homes.push(pane_home(tx, pane).await?);
+        homes.push(home(pane).await?);
     }
     let ids: Vec<_> = homes.iter().chain(extra_tabs).copied().collect();
     let tabs = lock_tabs(tx, &ids).await?;
-    for (&pane, &home) in panes.iter().zip(&homes) {
-        if pane_home(tx, pane).await? != home {
+    for (&pane, &expected_home) in panes.iter().zip(&homes) {
+        if home(pane).await? != expected_home {
             // workspaces.py:308–315
             return Err(Error::NotFound(
                 "A pane moved to another tab concurrently; retry".into(),
             ));
         }
     }
+    occupancy::recheck(tx, Scope::Panes(panes), expected).await?;
     Ok((homes, tabs))
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
 pub(crate) async fn create_tab(
     pool: &Pool,
     workspace: Uuid,
@@ -440,6 +462,10 @@ async fn write_positions(tx: &Transaction<'_>, order: &[Uuid]) -> Result<LayoutC
     })
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
 pub(crate) async fn reorder_tabs(
     pool: &Pool,
     workspace: Uuid,
@@ -465,7 +491,9 @@ pub(crate) async fn reorder_tabs(
             .collect();
         if requested != current {
             // workspaces.py:632
-            return Err(Error::Busy("Tabs changed since the order was read; retry"));
+            return Err(Error::Busy(
+                "Tabs changed since the order was read; retry".into(),
+            ));
         }
         write_positions(tx, order).await
     })
@@ -477,6 +505,7 @@ pub(crate) async fn move_tab(
     tab: Uuid,
     target: Uuid,
     position: i64,
+    expected: Option<&ExpectedPanes>,
 ) -> Result<LayoutChange, Error> {
     pool.transaction(None, async |tx| {
         let source = tab_home(tx, tab).await?;
@@ -494,6 +523,7 @@ pub(crate) async fn move_tab(
             &[&target, &tab],
         )
         .await?;
+        occupancy::recheck(tx, Scope::Tab(tab), expected).await?;
         if home != target {
             let reference = free_ref(tx, Siblings::Tabs, target).await?;
             tx.execute(
@@ -553,11 +583,18 @@ async fn delete_tab(tx: &Transaction<'_>, tab: &Tab) -> Result<(), Error> {
 async fn drop_from_layout(
     tx: &Transaction<'_>,
     tab: Tab,
-    pane: Uuid,
+    panes: &[Uuid],
     change: &mut LayoutChange,
 ) -> Result<(), Error> {
-    if let Some(layout) = tab.layout.clone().without(pane) {
-        if tab.focused_pane_id == Some(pane) {
+    // workspaces.py:269–283
+    let layout = panes
+        .iter()
+        .try_fold(tab.layout.clone(), |layout, &pane| layout.without(pane));
+    if let Some(layout) = layout {
+        if tab
+            .focused_pane_id
+            .is_some_and(|focused| panes.contains(&focused))
+        {
             tx.execute(
                 "UPDATE workspace_tabs SET focused_pane_id = NULL WHERE id = $1",
                 &[&tab.id],
@@ -572,9 +609,14 @@ async fn drop_from_layout(
     Ok(())
 }
 
-pub(crate) async fn swap_panes(pool: &Pool, first: Uuid, second: Uuid) -> Result<Tab, Error> {
+pub(crate) async fn swap_panes(
+    pool: &Pool,
+    first: Uuid,
+    second: Uuid,
+    expected: Option<&ExpectedPanes>,
+) -> Result<Tab, Error> {
     pool.transaction(None, async |tx| {
-        let (homes, mut tabs) = lock_pane_tabs(tx, &[first, second], &[]).await?;
+        let (homes, mut tabs) = lock_pane_tabs(tx, &[first, second], &[], expected).await?;
         if homes[0] != homes[1] {
             // workspaces.py:718
             return Err(Error::InvalidOp(
@@ -587,19 +629,25 @@ pub(crate) async fn swap_panes(pool: &Pool, first: Uuid, second: Uuid) -> Result
     .await
 }
 
+pub(super) fn refuse_beside_itself(pane: Uuid, beside: Option<Uuid>) -> Result<(), Error> {
+    if beside == Some(pane) {
+        // workspaces.py:742
+        return Err(Error::InvalidOp("A pane cannot move beside itself".into()));
+    }
+    Ok(())
+}
+
 pub(crate) async fn move_pane(
     pool: &Pool,
     pane: Uuid,
     target: Uuid,
     beside: Option<Uuid>,
     axis: Axis,
+    expected: Option<&ExpectedPanes>,
 ) -> Result<LayoutChange, Error> {
-    if beside == Some(pane) {
-        // workspaces.py:742
-        return Err(Error::InvalidOp("A pane cannot move beside itself".into()));
-    }
+    refuse_beside_itself(pane, beside)?;
     pool.transaction(None, async |tx| {
-        let (homes, mut tabs) = lock_pane_tabs(tx, &[pane], &[target]).await?;
+        let (homes, mut tabs) = lock_pane_tabs(tx, &[pane], &[target], expected).await?;
         let home = homes[0];
         let tab = take_locked_tab(&mut tabs, target)?;
         let mut change = LayoutChange::default();
@@ -620,7 +668,7 @@ pub(crate) async fn move_pane(
                     &[&target, &reference, &pane],
                 )
                 .await?;
-            drop_from_layout(tx, take_locked_tab(&mut tabs, home)?, pane, &mut change).await?;
+            drop_from_layout(tx, take_locked_tab(&mut tabs, home)?, &[pane], &mut change).await?;
             (Some(tab.layout), row)
         };
         let layout = Layout::place(layout, pane, beside, axis)?;
@@ -634,9 +682,13 @@ pub(crate) async fn move_pane(
     .await
 }
 
-pub(crate) async fn remove_pane(pool: &Pool, pane: Uuid) -> Result<LayoutChange, Error> {
+pub(crate) async fn remove_pane(
+    pool: &Pool,
+    pane: Uuid,
+    expected: Option<&ExpectedPanes>,
+) -> Result<LayoutChange, Error> {
     pool.transaction(None, async |tx| {
-        let (homes, mut tabs) = lock_pane_tabs(tx, &[pane], &[]).await?;
+        let (homes, mut tabs) = lock_pane_tabs(tx, &[pane], &[], expected).await?;
         let row = tx
             .query_opt(
                 "DELETE FROM workspace_panes AS p WHERE id = $1 RETURNING to_jsonb(p)::text",
@@ -648,7 +700,13 @@ pub(crate) async fn remove_pane(pool: &Pool, pane: Uuid) -> Result<LayoutChange,
             removed_panes: vec![decode(row.ok_or_else(|| missing("Pane", pane))?.get(0))?],
             ..LayoutChange::default()
         };
-        drop_from_layout(tx, take_locked_tab(&mut tabs, homes[0])?, pane, &mut change).await?;
+        drop_from_layout(
+            tx,
+            take_locked_tab(&mut tabs, homes[0])?,
+            &[pane],
+            &mut change,
+        )
+        .await?;
         Ok(change)
     })
     .await
@@ -661,20 +719,7 @@ pub(crate) async fn close_tab(
 ) -> Result<LayoutChange, Error> {
     pool.transaction(None, async |tx| {
         let tab = take_locked_tab(&mut lock_tabs(tx, &[id]).await?, id)?;
-        if let Some(expected) = expected {
-            let rows = tx
-                .query(
-                    "SELECT p.id, p.terminal_id FROM workspace_panes p
-                     WHERE p.tab_id = $1 ORDER BY p.id FOR UPDATE OF p",
-                    &[&id],
-                )
-                .await?;
-            let current: ExpectedPanes = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
-            if &current != expected {
-                // workspaces.py:982
-                return Err(Error::Busy("Panes changed since they were read; retry"));
-            }
-        }
+        occupancy::recheck(tx, Scope::Tab(id), expected).await?;
         let rows = tx
             .query(
                 "DELETE FROM workspace_panes AS p WHERE tab_id = $1 RETURNING to_jsonb(p)::text",
@@ -695,6 +740,113 @@ pub(crate) async fn close_tab(
     .await
 }
 
+/// Rearranges a tab without changing any pane or terminal identity (workspaces.py:779).
+pub(crate) async fn rebalance(
+    pool: &Pool,
+    id: Uuid,
+    columns: i64,
+    rows: Option<i64>,
+    arrangement: &str,
+    expected: Option<&ExpectedPanes>,
+) -> Result<Tab, Error> {
+    pool.transaction(None, async |tx| {
+        let tab = take_locked_tab(&mut lock_tabs(tx, &[id]).await?, id)?;
+        occupancy::recheck(tx, Scope::Tab(id), expected).await?;
+        // Python names the arrangement as an argument, so it is checked first.
+        let arrangement = Arrangement::try_from(arrangement)?;
+        let layout = tab.layout.balanced(columns, rows, arrangement)?;
+        write_layout(tx, id, layout).await
+    })
+    .await
+}
+
+/// Deletes a workspace with its tabs and panes; its ref becomes free (workspaces.py close).
+pub(crate) async fn close(
+    pool: &Pool,
+    workspace: Uuid,
+    expected: Option<&ExpectedPanes>,
+) -> Result<Workspace, Error> {
+    pool.transaction(None, async |tx| {
+        lock_workspaces(tx, &[workspace]).await?;
+        tx.query(
+            "SELECT id FROM workspace_tabs WHERE workspace_id = $1 ORDER BY id FOR UPDATE",
+            &[&workspace],
+        )
+        .await?;
+        occupancy::recheck(tx, Scope::Workspace(workspace), expected).await?;
+        let row = tx
+            .query_opt(
+                "DELETE FROM workspaces AS w WHERE id = $1 RETURNING to_jsonb(w)::text",
+                &[&workspace],
+            )
+            .await?;
+        decode(row.ok_or_else(|| missing("Workspace", workspace))?.get(0))
+    })
+    .await
+}
+
+/// Deletes the `dead` panes of a workspace whose terminal is still settled, collapsing
+/// their splits and removing emptied tabs (workspaces.py sweep_dead_panes).
+pub(crate) async fn sweep(
+    pool: &Pool,
+    workspace: Uuid,
+    dead: &[Uuid],
+) -> Result<LayoutChange, Error> {
+    pool.transaction(None, async |tx| {
+        lock_workspaces(tx, &[workspace]).await?;
+        let tabs = tx
+            .query(
+                "SELECT to_jsonb(t)::text FROM workspace_tabs t
+                 WHERE workspace_id = $1 ORDER BY id FOR UPDATE",
+                &[&workspace],
+            )
+            .await?
+            .into_iter()
+            .map(|row| decode::<Tab>(row.get(0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut change = LayoutChange::default();
+        if dead.is_empty() {
+            return Ok(change);
+        }
+        // Re-check liveness in the delete: a spawn that bound its terminal after the
+        // candidates were read survives. A pane that left the workspace is not swept.
+        let removed = tx
+            .query(
+                "DELETE FROM workspace_panes AS p
+                 WHERE p.id = ANY($1)
+                   AND p.tab_id IN (SELECT id FROM workspace_tabs WHERE workspace_id = $2)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM terminals term
+                       WHERE term.id = p.terminal_id
+                         AND term.state IN ('pending', 'live', 'orphaned')
+                   )
+                 RETURNING to_jsonb(p)::text",
+                &[&dead, &workspace],
+            )
+            .await?
+            .into_iter()
+            .map(|row| decode::<Pane>(row.get(0)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for tab in tabs {
+            let gone: Vec<Uuid> = removed
+                .iter()
+                .filter(|pane| pane.tab_id == tab.id)
+                .map(|pane| pane.id)
+                .collect();
+            if !gone.is_empty() {
+                drop_from_layout(tx, tab, &gone, &mut change).await?;
+            }
+        }
+        change.removed_panes = removed;
+        Ok(change)
+    })
+    .await
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
 pub(crate) async fn set_focus_hints(
     pool: &Pool,
     workspace: Uuid,
@@ -708,6 +860,10 @@ pub(crate) async fn set_focus_hints(
     .await
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
 pub(crate) async fn select(
     pool: &Pool,
     workspace: Uuid,

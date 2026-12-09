@@ -1,13 +1,11 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "unbound until S9 commit 5 adds the in-flight guard (coordinator ruling 1c492db0)"
-    )
-)]
-
 mod layout;
 mod model;
+pub(crate) mod occupancy;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TERM-2 commit 9 claims workspace_op")
+)]
+mod ops;
 mod repository;
 
 #[cfg(test)]

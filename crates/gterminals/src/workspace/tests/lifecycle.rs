@@ -5,10 +5,6 @@
 //! re-validated by state. A failed, foreign or stalled probe never reads as "Python
 //! owns nothing": a guard answers busy with no row delta, and the sweep keeps every
 //! unbound candidate while still removing dead bound panes.
-#![expect(
-    dead_code,
-    reason = "the owner double is unread until green 5a binds the adapters"
-)]
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,6 +12,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::super::layout::Axis;
+use super::super::model::Error;
+use super::super::occupancy::{SpawnOwners, Uncertain};
+use super::super::ops;
 use super::fixture::Fixture;
 use super::{FIRST, HOME, LOCAL_MACHINE, PROJECT, SECOND, TAB};
 
@@ -51,10 +51,6 @@ pub(super) enum Reply {
     /// The owner never answers.
     Stall,
 }
-
-/// The owner answered nothing usable.
-#[derive(Debug)]
-pub(super) struct Uncertain;
 
 /// A test-support stand-in for Python's two spawn owner sets.
 pub(super) struct Owners<'a> {
@@ -97,25 +93,6 @@ impl<'a> Owners<'a> {
         self.calls.lock().unwrap().clone()
     }
 
-    /// Python's workspace spawns in flight among `pane_ids`.
-    pub(super) async fn workspace_spawns_in_flight(
-        &self,
-        pane_ids: &[Uuid],
-    ) -> Result<Vec<Uuid>, Uncertain> {
-        let reply = self.panes.clone();
-        self.answer(Probe::Panes(sorted(pane_ids)), reply).await
-    }
-
-    /// Python's terminal spawns in doubt among `terminal_ids`.
-    pub(super) async fn terminal_spawns_in_doubt(
-        &self,
-        terminal_ids: &[Uuid],
-    ) -> Result<Vec<Uuid>, Uncertain> {
-        let reply = self.terminals.clone();
-        self.answer(Probe::Terminals(sorted(terminal_ids)), reply)
-            .await
-    }
-
     async fn answer(&self, probe: Probe, reply: Reply) -> Result<Vec<Uuid>, Uncertain> {
         self.calls.lock().unwrap().push(probe);
         let during = self.during.lock().unwrap().take();
@@ -128,6 +105,22 @@ impl<'a> Owners<'a> {
             Reply::Stranger => Ok(vec![uuid(STRANGER)]),
             Reply::Stall => std::future::pending().await,
         }
+    }
+}
+
+impl SpawnOwners for Owners<'_> {
+    async fn workspace_spawns_in_flight(&self, pane_ids: &[Uuid]) -> Result<Vec<Uuid>, Uncertain> {
+        let reply = self.panes.clone();
+        self.answer(Probe::Panes(sorted(pane_ids)), reply).await
+    }
+
+    async fn terminal_spawns_in_doubt(
+        &self,
+        terminal_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, Uncertain> {
+        let reply = self.terminals.clone();
+        self.answer(Probe::Terminals(sorted(terminal_ids)), reply)
+            .await
     }
 }
 
@@ -145,23 +138,65 @@ fn uuids(ids: &[&str]) -> Vec<Uuid> {
     sorted(&ids.iter().map(|id| uuid(id)).collect::<Vec<_>>())
 }
 
-async fn guarded(
-    _fixture: &Fixture,
-    _owners: &Owners<'_>,
-    _op: &str,
-    _args: Value,
+fn answered<T: serde::Serialize>(
+    result: Result<T, Error>,
 ) -> Result<Value, (&'static str, String)> {
-    // Unbound until green 5a gives the seven guards their owner probe.
-    Err(("native_unavailable", String::new()))
+    result
+        .map(|value| json!(value))
+        .map_err(|error| (error.code(), error.to_string()))
+}
+
+async fn guarded(
+    fixture: &Fixture,
+    owners: &Owners<'_>,
+    op: &str,
+    args: Value,
+) -> Result<Value, (&'static str, String)> {
+    let pool = &fixture.pool;
+    let id = |key: &str| uuid(args[key].as_str().unwrap());
+    match op {
+        "close_workspace" => answered(ops::close_workspace(pool, owners, id("workspace")).await),
+        "move_tab" => answered(
+            ops::move_tab(
+                pool,
+                owners,
+                id("tab"),
+                id("workspace"),
+                args["position"].as_i64().unwrap(),
+            )
+            .await,
+        ),
+        "close_tab" => answered(ops::close_tab(pool, owners, id("tab")).await),
+        "remove_pane" => answered(ops::remove_pane(pool, owners, id("pane")).await),
+        "swap" => answered(ops::swap(pool, owners, id("first"), id("second")).await),
+        "move_pane" => {
+            let axis = Axis::try_from(args["axis"].as_str().unwrap()).unwrap();
+            answered(
+                ops::move_pane(
+                    pool,
+                    owners,
+                    id("pane"),
+                    id("tab"),
+                    Some(id("beside")),
+                    axis,
+                )
+                .await,
+            )
+        }
+        // The case passes only the tab; any viewport that fits two panes reaches the guard.
+        "rebalance" => {
+            answered(ops::rebalance(pool, owners, id("tab"), 80, Some(24), "balanced").await)
+        }
+        _ => panic!("Unknown guarded workspace operation: {op}"),
+    }
 }
 
 async fn sweep(
-    _fixture: &Fixture,
-    _owners: &Owners<'_>,
-    _workspace: &str,
+    fixture: &Fixture,
+    owners: &Owners<'_>,
+    workspace: &str,
 ) -> Result<Value, (&'static str, String)> {
-    // Unbound until green 5a ports the dead-pane sweep with its owner probe.
-    Err(("native_unavailable", String::new()))
+    answered(ops::sweep_dead_panes(&fixture.pool, owners, uuid(workspace)).await)
 }
 
 /// One guarded mutation: its arguments, the panes it touches and their terminals.

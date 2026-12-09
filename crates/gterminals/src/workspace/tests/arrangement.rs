@@ -8,17 +8,26 @@
 
 use serde_json::{Value, json};
 
+use super::super::layout::{Arrangement, Layout};
+use super::super::model::Error;
+
 const CASES: &str = include_str!("arrangement_cases.json");
 const RECORDED_CASES: usize = 134;
 
 fn arrange(
-    _layout: Value,
-    _columns: i64,
-    _rows: Option<i64>,
-    _arrangement: &str,
+    layout: Value,
+    columns: i64,
+    rows: Option<i64>,
+    arrangement: &str,
 ) -> Result<Value, (String, String)> {
-    // Unbound until green binds `Arrangement::try_from` and then `Layout::balanced`.
-    Err(("native_unavailable".to_owned(), String::new()))
+    let refusal = |error: Error| (error.code().to_owned(), error.to_string());
+    // Python resolves the arrangement name before it reads the layout.
+    let arrangement = Arrangement::try_from(arrangement).map_err(refusal)?;
+    let layout: Layout = serde_json::from_value(layout).expect("fixture layout parses");
+    let balanced = layout
+        .balanced(columns, rows, arrangement)
+        .map_err(refusal)?;
+    Ok(serde_json::to_value(balanced).expect("layout serializes"))
 }
 
 fn pane_id(index: u64) -> String {

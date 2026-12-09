@@ -27,6 +27,8 @@ pub mod write;
 pub mod write_api;
 pub mod ws_protocol;
 
+pub use workspace::occupancy::{OWNER_PROBE_BOUND, SpawnOwners, Uncertain};
+
 /// The family key in bootstrap `front_door.routes`.
 pub const FAMILY_NAME: &str = "terminal_ws";
 

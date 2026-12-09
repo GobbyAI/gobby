@@ -31,6 +31,35 @@ impl TryFrom<&str> for Axis {
     }
 }
 
+/// The narrowest and shortest pane an interactive agent needs (workspace_layout.py:37–38).
+const MIN_PANE_COLUMNS: i64 = 80;
+const MIN_PANE_ROWS: i64 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arrangement {
+    Balanced,
+    Tiled,
+}
+
+impl TryFrom<&str> for Arrangement {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self, Error> {
+        match value {
+            "balanced" => Ok(Self::Balanced),
+            "tiled" => Ok(Self::Tiled),
+            // workspace_layout.py:41–47
+            _ => Err(Error::InvalidOp(
+                format!(
+                    "Unknown tab arrangement {}; use balanced or tiled",
+                    python_repr(value)
+                )
+                .into(),
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Layout {
@@ -181,4 +210,110 @@ impl Layout {
             }
         }))
     }
+
+    fn collect_panes(self, panes: &mut Vec<Self>) {
+        match self {
+            pane @ Self::Pane { .. } => panes.push(pane),
+            Self::Split { children, .. } => {
+                let [left, right] = *children;
+                left.collect_panes(panes);
+                right.collect_panes(panes);
+            }
+        }
+    }
+
+    /// Arranges the tab's panes in reading order (workspace_layout.py:50–91).
+    pub(super) fn balanced(
+        self,
+        columns: i64,
+        rows: Option<i64>,
+        arrangement: Arrangement,
+    ) -> Result<Self, Error> {
+        if columns < MIN_PANE_COLUMNS {
+            return Err(Error::InvalidOp(
+                format!("A tab needs at least {MIN_PANE_COLUMNS} columns").into(),
+            ));
+        }
+        let Some(rows) = rows.filter(|rows| *rows >= MIN_PANE_ROWS) else {
+            return Err(Error::InvalidOp(
+                format!("Supply the tab viewport rows (at least {MIN_PANE_ROWS})").into(),
+            ));
+        };
+        let mut panes = Vec::new();
+        self.collect_panes(&mut panes);
+        let total = panes.len();
+        // A count is bounded by the panes in one tab, so it fits every integer type.
+        let wide = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
+        let fit = columns.saturating_add(1) / (MIN_PANE_COLUMNS + 1);
+        let count = total.min(usize::try_from(fit).unwrap_or(usize::MAX));
+        let (per_column, remainder) = (total / count, total % count);
+        let deepest = wide(per_column + usize::from(remainder > 0));
+        let fits_columns = rows >= deepest.saturating_mul(MIN_PANE_ROWS + 1) - 1;
+        if arrangement == Arrangement::Balanced && fits_columns {
+            let mut panes = panes.into_iter();
+            let stacks = (0..count)
+                .map(|index| {
+                    let size = per_column + usize::from(index < remainder);
+                    let stack: Vec<Self> = panes.by_ref().take(size).collect();
+                    join(stack, &even(rows, size), Axis::Vertical)
+                })
+                .collect();
+            return Ok(join(stacks, &even(columns, count), Axis::Horizontal));
+        }
+        let per_row = total.div_ceil((total - 1).isqrt() + 1);
+        let depth = total.div_ceil(per_row);
+        if wide(depth) * 2 - 1 > rows || wide(per_row) * 2 - 1 > columns {
+            return Err(Error::InvalidOp(
+                format!(
+                    "{total} panes cannot fit {columns}x{rows}, even tiled {depth} rows deep. \
+                     Enlarge the tab before retrying."
+                )
+                .into(),
+            ));
+        }
+        let mut panes = panes.into_iter();
+        let tiers = (0..depth)
+            .map(|_| {
+                let tier: Vec<Self> = panes.by_ref().take(per_row).collect();
+                let width = tier.len();
+                join(tier, &even(columns, width), Axis::Horizontal)
+            })
+            .collect();
+        Ok(join(tiers, &even(rows, depth), Axis::Vertical))
+    }
+}
+
+/// Splits `total` cells into `count` extents within one cell of each other
+/// (workspace_layout.py:94–97).
+fn even(total: i64, count: usize) -> Vec<i64> {
+    let divisor = i64::try_from(count).unwrap_or(i64::MAX);
+    let spare = total - divisor + 1;
+    let (size, extra) = (spare.div_euclid(divisor), spare.rem_euclid(divisor));
+    (0..divisor)
+        .map(|index| size + i64::from(index < extra))
+        .collect()
+}
+
+/// Lays `nodes` along `axis` at `sizes` cells, one divider cell between each
+/// (workspace_layout.py:100–111).
+fn join(mut nodes: Vec<Layout>, sizes: &[i64], axis: Axis) -> Layout {
+    if nodes.len() == 1
+        && let Some(node) = nodes.pop()
+    {
+        return node;
+    }
+    let middle = nodes.len() / 2;
+    let span = |sizes: &[i64]| -> i64 {
+        sizes.iter().sum::<i64>() + i64::try_from(sizes.len()).unwrap_or(i64::MAX) - 1
+    };
+    let (first, second) = (span(&sizes[..middle]), span(&sizes[middle..]));
+    let right = nodes.split_off(middle);
+    // Python divides the same two cell counts as floats.
+    let ratio = first as f64 / (first + second) as f64;
+    Layout::split(
+        axis,
+        ratio,
+        join(nodes, &sizes[..middle], axis),
+        join(right, &sizes[middle..], axis),
+    )
 }
