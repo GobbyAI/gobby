@@ -214,10 +214,11 @@ pub fn assistant_response_matches_any(response: &str, args: &Args) -> Result<Val
         Value::Str(text) => assistant_response::Pattern::Text(text),
         _ => assistant_response::Pattern::Other,
     });
-    Ok(
+    // A contrastive find past its backtrack limit raises (D33), so the condition fails closed.
+    let found =
         assistant_response::first_response_match(response, patterns, super::value::truthy(&regex))
-            .map_or(Value::None, |found| Value::Str(Arc::from(found))),
-    )
+            .map_err(|_| HelperError::Exception)?;
+    Ok(found.map_or(Value::None, |found| Value::Str(Arc::from(found))))
 }
 
 /// Call a bound session-backed helper; `None` when `name` is not one of them.

@@ -1,10 +1,14 @@
-//! Bounded shell output and definitive validation outcomes of one tool result.
+//! Shell output and definitive validation outcomes of one tool result.
 //!
 //! Ports `gobby.tasks.transcript_outcomes` (transcript_outcomes.py:28-55, 204-369).
 //!
+//! D33 differences: the walk reaches depth [`MAX_WALK_DEPTH`] (Python stops at 8) and a value
+//! past it makes the answer unknown or the output incomplete; output is never cut (Python
+//! keeps 16,000 code points).
+//!
 //! Map order is significant: the walk visits object values in the map's own order, which
 //! decides whose exit code, `success` or `status` wins, the order and deduplication of the
-//! extracted output (and so what truncation keeps), and where `toolUseResult` lands. Python
+//! extracted output, and where `toolUseResult` lands. Python
 //! walks dicts in insertion order; serde_json matches that only with its `preserve_order`
 //! feature, which gobby-sessions enables for the whole build.
 
@@ -20,10 +24,6 @@ use serde_json::{Map, Value};
 use crate::condition::helpers::paths::casefold;
 use crate::normalize::pyre::py_strip;
 
-/// The default bound on extracted output, in code points (transcript_outcomes.py:34).
-pub const OUTPUT_CHAR_LIMIT: usize = 16_000;
-
-const TRUNCATION_MARKER: &str = "\n...[output truncated]...\n";
 const EXIT_CODE_KEYS: [&str; 2] = ["exit_code", "exitCode"];
 const SUCCESS_STATUSES: [&str; 5] = ["completed", "ok", "passed", "success", "succeeded"];
 const FAILURE_STATUSES: [&str; 3] = ["error", "failed", "failure"];
@@ -31,8 +31,25 @@ const HOOK_BLOCKING_ATTACHMENT: &str = "hook_blocking_error";
 const TOOL_DENIAL_KIND_KEYS: [&str; 2] = ["toolDenialKind", "tool_denial_kind"];
 /// Transcript sources whose contract flags every unexecuted tool call with `is_error`.
 const DENIAL_FLAGGING_SOURCES: [&str; 1] = ["claude"];
-/// `_walk_values` stops below this depth (transcript_outcomes.py:355).
-const MAX_WALK_DEPTH: usize = 8;
+/// The deepest value the walk visits, the same as serde_json's parse recursion limit
+/// (transcript_outcomes.py:355 stops at 8).
+pub const MAX_WALK_DEPTH: usize = 128;
+/// The unknown reason when a value past [`MAX_WALK_DEPTH`] could decide the outcome.
+const BEYOND_WALK: &str = "result nested beyond the walk limit";
+
+/// A value past [`MAX_WALK_DEPTH`] came before the walk found its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkExceeded;
+
+/// Whether a tool call ran, as its result shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolExecution {
+    Executed,
+    /// A user rejection, permission denial or hook block.
+    Unexecuted,
+    /// A value past [`MAX_WALK_DEPTH`] could decide it.
+    Unknown,
+}
 
 /// `_UNEXECUTED_TOOL_PATTERNS` (transcript_outcomes.py:46-53). Python's `\b` and `\S` are
 /// spelled with Python's word and whitespace classes.
@@ -75,15 +92,18 @@ impl EvidenceOutcome {
 }
 
 /// `is_unexecuted_tool_result` (transcript_outcomes.py:204-239): whether a tool result shows
-/// the call never executed (a user rejection, permission denial or hook block).
+/// the call ran, never executed (a user rejection, permission denial or hook block), or is
+/// undecidable because a value past [`MAX_WALK_DEPTH`] could decide it (D33).
 ///
 /// `source` is the transcript provider; for one whose contract flags every unexecuted call
 /// with `is_error`, an unflagged result ran even when it quotes denial text.
-pub fn is_unexecuted_tool_result(result: &Value, source: Option<&str>) -> bool {
-    if find_exit_code(result).is_some() {
-        return false;
+pub fn tool_execution(result: &Value, source: Option<&str>) -> ToolExecution {
+    match find_exit_code(result) {
+        Ok(Some(_)) => return ToolExecution::Executed,
+        Ok(None) => {}
+        Err(WalkExceeded) => return ToolExecution::Unknown,
     }
-    let flagged = walk_values(result, 0, &mut |value| {
+    let flagged = search(result, |value| {
         let Some(object) = value.as_object() else {
             return ControlFlow::Continue(());
         };
@@ -103,8 +123,10 @@ pub fn is_unexecuted_tool_result(result: &Value, source: Option<&str>) -> bool {
             ControlFlow::Continue(())
         }
     });
-    if flagged.is_break() {
-        return true;
+    match flagged {
+        Ok(Some(())) => return ToolExecution::Unexecuted,
+        Ok(None) => {}
+        Err(WalkExceeded) => return ToolExecution::Unknown,
     }
     // An unflagged result from a flagging source ran; its transport copy may quote denial
     // text without being one. Other parsers coerce a missing flag to false.
@@ -113,11 +135,15 @@ pub fn is_unexecuted_tool_result(result: &Value, source: Option<&str>) -> bool {
         .and_then(Value::as_object)
         .is_some_and(|tool_result| tool_result.get("is_error") == Some(&Value::Bool(false)));
     if source.is_some_and(|source| DENIAL_FLAGGING_SOURCES.contains(&source)) && unflagged {
-        return false;
+        return ToolExecution::Executed;
     }
-    match extract_output(result, OUTPUT_CHAR_LIMIT) {
-        (Some(output), _) if !output.is_empty() => UNEXECUTED_TOOL_PATTERNS.is_match(&output),
-        _ => false,
+    let (output, incomplete) = extract_output(result);
+    if output.is_some_and(|output| UNEXECUTED_TOOL_PATTERNS.is_match(&output)) {
+        ToolExecution::Unexecuted
+    } else if incomplete {
+        ToolExecution::Unknown
+    } else {
+        ToolExecution::Executed
     }
 }
 
@@ -125,19 +151,20 @@ fn is_hook_blocking(kind: Option<&Value>) -> bool {
     kind.and_then(Value::as_str) == Some(HOOK_BLOCKING_ATTACHMENT)
 }
 
-/// `extract_output` (transcript_outcomes.py:242-279): the bounded command output needed to
-/// classify validation failures, and whether it was truncated.
+/// `extract_output` (transcript_outcomes.py:242-279): the command output needed to classify
+/// validation failures, and whether the walk skipped a value past [`MAX_WALK_DEPTH`].
 ///
-/// Every distinct stripped string in walk order, joined by newlines. Over `max_chars` code
-/// points, the head and tail halves are kept around a truncation marker. A result's
-/// `outcome_provenance` is dropped, and of a provider `raw_json` record only its
-/// `toolUseResult` transport is kept, less its copy of the tool result.
-pub fn extract_output(result: &Value, max_chars: usize) -> (Option<String>, bool) {
+/// Every distinct stripped string in walk order, joined by newlines, kept whole (D33: Python
+/// keeps the head and tail of 16,000 code points). A result's `outcome_provenance` is
+/// dropped, and of a provider `raw_json` record only its `toolUseResult` transport is kept,
+/// less its copy of the tool result.
+pub fn extract_output(result: &Value) -> (Option<String>, bool) {
     let prepared = prepare_output_source(result);
     let source = prepared.as_ref().unwrap_or(result);
     let mut parts: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let _ = walk_values(source, 0, &mut |value| {
+    let mut skipped = false;
+    let _ = walk_values(source, 0, &mut skipped, &mut |value| {
         if let Some(text) = value.as_str().map(py_strip)
             && !text.is_empty()
             && seen.insert(text.to_owned())
@@ -146,20 +173,7 @@ pub fn extract_output(result: &Value, max_chars: usize) -> (Option<String>, bool
         }
         ControlFlow::<()>::Continue(())
     });
-    if parts.is_empty() {
-        return (None, false);
-    }
-    let output = parts.join("\n");
-    let length = output.chars().count();
-    if length <= max_chars {
-        return (Some(output), false);
-    }
-    let marker = TRUNCATION_MARKER.chars().count();
-    // Python floor division; `max_chars` below the marker's length slices as Python does.
-    let half = (max_chars as i128 - marker as i128).div_euclid(2);
-    let head = py_slice(&output, length, 0, py_stop(half, length));
-    let tail = py_slice(&output, length, py_start(-half, length), length);
-    (Some(format!("{head}{TRUNCATION_MARKER}{tail}")), true)
+    ((!parts.is_empty()).then(|| parts.join("\n")), skipped)
 }
 
 /// The shallow copy `extract_output` walks, or `None` when the result is walked as given.
@@ -197,54 +211,29 @@ fn prepare_output_source(result: &Value) -> Option<Value> {
     Some(Value::Object(copy))
 }
 
-/// Python's `s[:stop]` bound for a possibly negative `stop`, in code points.
-fn py_stop(stop: i128, length: usize) -> usize {
-    let length = length as i128;
-    let stop = if stop < 0 {
-        (length + stop).max(0)
-    } else {
-        stop.min(length)
-    };
-    usize::try_from(stop).unwrap_or(0)
-}
-
-/// Python's `s[start:]` bound for a possibly negative `start`; `-0` is `0`.
-fn py_start(start: i128, length: usize) -> usize {
-    py_stop(start, length)
-}
-
-/// `text[start..stop]` in code points.
-fn py_slice(text: &str, length: usize, start: usize, stop: usize) -> &str {
-    if start >= stop {
-        return "";
-    }
-    let byte = |index: usize| {
-        if index >= length {
-            text.len()
-        } else {
-            text.char_indices()
-                .nth(index)
-                .map_or(text.len(), |(at, _)| at)
-        }
-    };
-    &text[byte(start)..byte(stop)]
-}
-
 /// `extract_outcome` (transcript_outcomes.py:282-326): classify one shell result as a
 /// validation pass, failure, or unknown, with its exit code and, when unknown, why.
 ///
 /// A runner failure summary in `output` wins when the aggregate status is untrustworthy or no
 /// exit code exists. Otherwise the exit code decides, then the first object in walk order
-/// carrying `success`, a known `status`, `is_error` or a non-empty `error`.
+/// carrying `success`, a known `status`, `is_error` or a non-empty `error`. A value past
+/// [`MAX_WALK_DEPTH`] before the deciding one makes the outcome unknown (D33).
+///
+/// `output` must be the run's whole output: a runner failure line cut from it goes unseen.
 pub fn extract_outcome(
     result: &Value,
     output: Option<&str>,
     aggregate_status_is_trustworthy: bool,
 ) -> (EvidenceOutcome, Option<i64>, Option<String>) {
-    let exit_code = find_exit_code(result);
+    let found = find_exit_code(result);
+    let exit_code = found.ok().flatten();
     if runner_reported_failures(output) && (!aggregate_status_is_trustworthy || exit_code.is_none())
     {
         return (EvidenceOutcome::Failure, exit_code, None);
+    }
+    let beyond_walk = || (EvidenceOutcome::Unknown, None, Some(BEYOND_WALK.to_owned()));
+    if found.is_err() {
+        return beyond_walk();
     }
     if let Some(code) = exit_code {
         let outcome = if code == 0 {
@@ -254,27 +243,32 @@ pub fn extract_outcome(
         };
         return (outcome, Some(code), None);
     }
-    let decided = walk_values(result, 0, &mut |value| match value.as_object() {
+    let decided = search(result, |value| match value.as_object() {
         Some(object) => {
             definitive_outcome(object).map_or(ControlFlow::Continue(()), ControlFlow::Break)
         }
         None => ControlFlow::Continue(()),
     });
-    if let ControlFlow::Break(outcome) = decided {
-        return (outcome, None, None);
+    match decided {
+        Ok(Some(outcome)) => return (outcome, None, None),
+        Ok(None) => {}
+        Err(WalkExceeded) => return beyond_walk(),
     }
-    let reason = walk_values(result, 0, &mut |value| match value
-        .as_object()
-        .and_then(|object| object.get("unknown_reason"))
-        .and_then(Value::as_str)
-        .filter(|reason| !reason.is_empty())
-    {
-        Some(reason) => ControlFlow::Break(reason.to_owned()),
-        None => ControlFlow::Continue(()),
+    let reason = search(result, |value| {
+        match value
+            .as_object()
+            .and_then(|object| object.get("unknown_reason"))
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+        {
+            Some(reason) => ControlFlow::Break(reason.to_owned()),
+            None => ControlFlow::Continue(()),
+        }
     });
     let reason = match reason {
-        ControlFlow::Break(reason) => reason,
-        ControlFlow::Continue(()) => "missing definitive provider outcome".to_owned(),
+        Ok(Some(reason)) => reason,
+        Ok(None) => "missing definitive provider outcome".to_owned(),
+        Err(WalkExceeded) => BEYOND_WALK.to_owned(),
     };
     (EvidenceOutcome::Unknown, None, Some(reason))
 }
@@ -324,9 +318,10 @@ fn falsy_error(error: &Value) -> bool {
 /// order, from bash result metadata, `exit_code`/`exitCode`, or a Claude error header.
 ///
 /// Python's `bool` is not an exit code; neither is a float. An integer beyond `i64` is
-/// skipped (Python would return it).
-pub fn find_exit_code(result: &Value) -> Option<i64> {
-    let found = walk_values(result, 0, &mut |value| {
+/// skipped (Python would return it). [`WalkExceeded`] when a value past [`MAX_WALK_DEPTH`]
+/// comes first.
+pub fn find_exit_code(result: &Value) -> Result<Option<i64>, WalkExceeded> {
+    search(result, |value| {
         let Some(object) = value.as_object() else {
             return ControlFlow::Continue(());
         };
@@ -338,11 +333,7 @@ pub fn find_exit_code(result: &Value) -> Option<i64> {
             Some(code) => ControlFlow::Break(code),
             None => ControlFlow::Continue(()),
         }
-    });
-    match found {
-        ControlFlow::Break(code) => Some(code),
-        ControlFlow::Continue(()) => None,
-    }
+    })
 }
 
 /// `_error_header_exit_code` (transcript_outcomes.py:345-351): Claude records a failed Bash
@@ -399,33 +390,58 @@ fn is_decimal(ch: char) -> bool {
 
 /// `_walk_values` (transcript_outcomes.py:354-369): visit `value`, then object values in map
 /// order, array items, and the JSON a string starting with `{` or `[` decodes to, down to
-/// depth eight. `visit` stops the walk by breaking.
+/// depth [`MAX_WALK_DEPTH`]. `visit` stops the walk by breaking.
+///
+/// A value past that depth, or an encoded string nested past serde_json's parse recursion
+/// limit, is skipped and sets `skipped`.
 fn walk_values<B>(
     value: &Value,
     depth: usize,
+    skipped: &mut bool,
     visit: &mut impl FnMut(&Value) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
     if depth > MAX_WALK_DEPTH {
+        *skipped = true;
         return ControlFlow::Continue(());
     }
     visit(value)?;
     match value {
         Value::Object(object) => {
             for nested in object.values() {
-                walk_values(nested, depth + 1, visit)?;
+                walk_values(nested, depth + 1, skipped, visit)?;
             }
         }
         Value::Array(items) => {
             for nested in items {
-                walk_values(nested, depth + 1, visit)?;
+                walk_values(nested, depth + 1, skipped, visit)?;
             }
         }
         Value::String(text) if text.starts_with('{') || text.starts_with('[') => {
-            if let Ok(decoded) = serde_json::from_str::<Value>(text) {
-                walk_values(&decoded, depth + 1, visit)?;
+            match serde_json::from_str::<Value>(text) {
+                Ok(decoded) => walk_values(&decoded, depth + 1, skipped, visit)?,
+                // serde_json names this failure only in its message.
+                Err(error) if error.to_string().starts_with("recursion limit exceeded") => {
+                    *skipped = true;
+                }
+                Err(_) => {}
             }
         }
         _ => {}
     }
     ControlFlow::Continue(())
+}
+
+/// The first value `visit` breaks on, `None` from a complete walk, or [`WalkExceeded`] when
+/// the walk skipped a value before finding one.
+fn search<B>(
+    value: &Value,
+    mut visit: impl FnMut(&Value) -> ControlFlow<B>,
+) -> Result<Option<B>, WalkExceeded> {
+    let mut skipped = false;
+    let found = walk_values(value, 0, &mut skipped, &mut visit);
+    match found {
+        _ if skipped => Err(WalkExceeded),
+        ControlFlow::Break(found) => Ok(Some(found)),
+        ControlFlow::Continue(()) => Ok(None),
+    }
 }

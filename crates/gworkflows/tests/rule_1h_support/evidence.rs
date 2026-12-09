@@ -7,7 +7,7 @@ use gobby_sessions::transcripts::raw_read::EvidenceSnapshot;
 use gobby_workflows::evidence::command_equivalence::wrapped_validation_command;
 use gobby_workflows::evidence::notice::notice_fields;
 use gobby_workflows::evidence::outcomes::{
-    OUTPUT_CHAR_LIMIT, extract_outcome, extract_output, is_unexecuted_tool_result,
+    ToolExecution, extract_outcome, extract_output, tool_execution,
 };
 use gobby_workflows::evidence::output_retention::deliver_output;
 use gobby_workflows::evidence::policy::{RecoveryState, credit_candidate};
@@ -197,16 +197,16 @@ pub fn run(case: EvidenceCase, input: Value, mut read: Reader<'_>) -> Outcome {
             );
             json!({"outcome": outcome.as_str(), "exit_code": exit_code, "unknown_reason": unknown_reason})
         }
-        EvidenceCase::Denial => json!(if is_unexecuted_tool_result(
+        EvidenceCase::Denial => json!(match tool_execution(
             &input["result"],
             input["source"].as_str()
         ) {
-            "unexecuted"
-        } else {
-            "executed"
+            ToolExecution::Executed => "executed",
+            ToolExecution::Unexecuted => "unexecuted",
+            ToolExecution::Unknown => "unknown",
         }),
         EvidenceCase::Output => {
-            let (output, truncated) = extract_output(&input["result"], OUTPUT_CHAR_LIMIT);
+            let (output, truncated) = extract_output(&input["result"]);
             json!({"text": output, "truncated": truncated})
         }
         EvidenceCase::RecoveredOutput => {

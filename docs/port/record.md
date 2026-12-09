@@ -4335,6 +4335,11 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-1H -->
+- D33, not ported: Python's `assistant_response_matches_any` scans only the first 8,000 code points of the response (src/gobby/workflows/assistant_response_matching.py). The Rust port scans the whole response (`first_response_match` in `crates/gworkflows/src/condition/helpers/assistant_response.rs`). Each fixed contrastive pattern runs at most once per call. Its backtracking is capped at 1,024 steps per code point, at least 1,000,000 and at most 16,000,000. A find past the cap raises `HelperError::Exception`, so the condition fails closed; Python would run on.
+- D33, not ported: Python's `_walk_values` stops at depth 8 (src/gobby/tasks/transcript_outcomes.py line 355). The Rust walk reaches depth 128, serde_json's parse recursion limit (`MAX_WALK_DEPTH` in `crates/gworkflows/src/evidence/outcomes.rs`). A value past it, or an encoded string nested past the parse limit, makes the outcome unknown ("result nested beyond the walk limit") and the denial check `ToolExecution::Unknown` unless the answer came first. It also marks extracted output incomplete.
+- D33, not ported: Python's `extract_output` keeps the head and tail of 16,000 code points around a truncation marker (src/gobby/tasks/transcript_outcomes.py line 34). The Rust port keeps the whole output, and its flag means only that the walk was incomplete. `extract_outcome` callers pass the whole output.
+- D33, not ported: Python's `deliver_output` cuts appended recovered output at 64,000 code points (src/gobby/tasks/transcript_background.py, `_MAX_RECOVERED_CHARS`). The Rust `deliver_output` in `crates/gworkflows/src/evidence/output_retention.rs` keeps the whole join.
+- Deadline duty, owed by HOOK-1: the condition evaluator checks no deadline of its own. It awaits `scope.call` and maps `HelperError::Deadline` (`crates/gworkflows/src/condition/eval.rs`), and one helper call is bounded by one capped contrastive find plus two linear scans. The host `Scope` owns the deadline between calls, as Python's `DEFAULT_EVALUATION_TIMEOUT_SECONDS = 15.0` does (src/gobby/workflows/hooks.py line 61). HOOK-1 must implement it when it ports the production Scope.
 <!-- gport:end debt:RULE-1H -->
 
 ### RULE-1B: RULE-1B: the rule evaluation engine

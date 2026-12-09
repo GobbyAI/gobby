@@ -11,9 +11,6 @@ use serde_json::Value as Json;
 #[path = "assistant_response/tests.rs"]
 mod tests;
 
-/// Characters of the response scanned, counted in code points.
-pub const SCAN_LIMIT: usize = 8000;
-
 /// The fixed contrastive patterns; regex mode runs only these.
 pub const CONTRASTIVE_PATTERNS: [&str; 3] = [
     r"\bnot\b\s+[^.!?\n,;:]{1,80}?,\s*\bnot\b\s+[^.!?\n,;:]{1,80}?,\s*\bbut\b\s+[^.!?\n]{1,120}",
@@ -27,17 +24,15 @@ static CITED_SPAN: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("fixed cited-span pattern compiles")
 });
 
-/// `re.compile(pattern, re.IGNORECASE)` for each contrastive pattern; the third needs the
-/// backtracking engine for its lookahead.
-static CONTRASTIVE: LazyLock<Vec<fancy_regex::Regex>> = LazyLock::new(|| {
-    CONTRASTIVE_PATTERNS
-        .iter()
-        .map(|pattern| {
-            fancy_regex::Regex::new(&format!("(?i){pattern}"))
-                .expect("fixed contrastive pattern compiles")
-        })
-        .collect()
-});
+/// Backtracking steps one contrastive find may take over a response of `chars` code points:
+/// 1,024 per code point, at least fancy-regex's default 1,000,000 and at most 16,000,000.
+fn backtrack_limit(chars: usize) -> usize {
+    chars.saturating_mul(1_024).clamp(1_000_000, 16_000_000)
+}
+
+/// A contrastive find ran past its backtrack limit or failed at run time.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SearchFailed;
 
 const TEXT_KEYS: [&str; 10] = [
     "response",
@@ -95,16 +90,20 @@ pub enum Pattern<'p> {
     Other,
 }
 
-/// `first_response_match(text, patterns, regex)`.
+/// `first_response_match(text, patterns, regex)` over the whole text (D33: Python scans its
+/// first 8,000 code points).
+///
+/// In regex mode each fixed contrastive pattern runs at most once, under
+/// [`backtrack_limit`]; a find past it is [`SearchFailed`] (Python runs on).
 pub fn first_response_match<'p>(
     text: &str,
     patterns: impl IntoIterator<Item = Pattern<'p>>,
     regex: bool,
-) -> Option<String> {
+) -> Result<Option<String>, SearchFailed> {
     if text.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let haystack: Vec<char> = text.chars().take(SCAN_LIMIT).collect();
+    let haystack: Vec<char> = text.chars().collect();
     let masked = mask_cited_spans(&haystack);
     let slice = |start: usize, end: usize| -> String {
         haystack[start.min(haystack.len())..end.min(haystack.len())]
@@ -112,12 +111,7 @@ pub fn first_response_match<'p>(
             .collect()
     };
     if !regex {
-        let lowered: Vec<char> = masked
-            .iter()
-            .collect::<String>()
-            .to_lowercase()
-            .chars()
-            .collect();
+        let lowered = masked.iter().collect::<String>().to_lowercase();
         for pattern in patterns {
             let Pattern::Text(pattern) = pattern else {
                 continue;
@@ -125,14 +119,17 @@ pub fn first_response_match<'p>(
             if pattern.is_empty() {
                 continue;
             }
-            let needle: Vec<char> = pattern.to_lowercase().chars().collect();
-            if let Some(index) = find(&lowered, &needle) {
-                return Some(slice(index, index + pattern.chars().count()));
+            // `str::find` is linear in the text; a UTF-8 match starts on a code point.
+            if let Some(byte) = lowered.find(&pattern.to_lowercase()) {
+                let index = lowered[..byte].chars().count();
+                return Ok(Some(slice(index, index + pattern.chars().count())));
             }
         }
-        return None;
+        return Ok(None);
     }
     let masked_text: String = masked.iter().collect();
+    let limit = backtrack_limit(haystack.len());
+    let mut tried = [false; CONTRASTIVE_PATTERNS.len()];
     for pattern in patterns {
         let Pattern::Text(pattern) = pattern else {
             continue;
@@ -143,23 +140,34 @@ pub fn first_response_match<'p>(
         else {
             continue;
         };
-        // A backtracking limit is Python's catastrophic search; the pattern is skipped there
-        // only on `re.error`, so a runtime failure here is no match for this pattern.
-        if let Ok(Some(found)) = CONTRASTIVE[position].find(&masked_text) {
+        // A repeat of a pattern that already found nothing finds nothing again.
+        if std::mem::replace(&mut tried[position], true) {
+            continue;
+        }
+        // `re.compile(pattern, re.IGNORECASE)`; the third pattern needs the backtracking
+        // engine for its lookahead, and fancy-regex runs the other two on the linear one.
+        let contrastive = fancy_regex::RegexBuilder::new(&format!("(?i){pattern}"))
+            .backtrack_limit(limit)
+            .build()
+            .expect("fixed contrastive pattern compiles");
+        if let Some(found) = contrastive.find(&masked_text).map_err(|_| SearchFailed)? {
             let start = masked_text[..found.start()].chars().count();
             let end = start + found.as_str().chars().count();
-            return Some(slice(start, end));
+            return Ok(Some(slice(start, end)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// `_mask_cited_spans`: every non-newline character of a cited span becomes `x`.
 fn mask_cited_spans(haystack: &[char]) -> Vec<char> {
     let text: String = haystack.iter().collect();
     let mut masked = haystack.to_vec();
+    // Code points before the current span, counted on from the previous one: linear in the text.
+    let (mut start, mut counted_to) = (0, 0);
     for span in CITED_SPAN.find_iter(&text) {
-        let start = text[..span.start()].chars().count();
+        start += text[counted_to..span.start()].chars().count();
+        counted_to = span.start();
         for (offset, c) in span.as_str().chars().enumerate() {
             if c != '\n' {
                 masked[start + offset] = 'x';
@@ -167,12 +175,4 @@ fn mask_cited_spans(haystack: &[char]) -> Vec<char> {
         }
     }
     masked
-}
-
-/// `str.find` over code points.
-fn find(haystack: &[char], needle: &[char]) -> Option<usize> {
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    (0..=haystack.len() - needle.len()).find(|&start| haystack[start..].starts_with(needle))
 }
