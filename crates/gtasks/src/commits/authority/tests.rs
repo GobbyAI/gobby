@@ -1,0 +1,746 @@
+//! Commit-link authority: path ownership (pure), claim authority and auto-link admission
+//! (hub-backed; skipped without `DATABASE_URL`, like every gtasks hub test).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use gobby_core::mcp::{ToolCaller, ToolContext};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
+use serde_json::{Map, Value, json};
+use tokio_postgres::Client;
+
+use super::super::{AutoLinkRequest, CommitError};
+use super::*;
+
+#[allow(dead_code)] // Shared with the integration targets; this module uses a subset.
+#[path = "../../../tests/support/mod.rs"]
+mod support;
+
+use support::{CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
+
+const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
+const OTHER_MACHINE: &str = "30000000-0000-4000-8000-000000000002";
+const OWNER: &str = "40000000-0000-4000-8000-000000000001";
+const CALLER: &str = "40000000-0000-4000-8000-000000000002";
+const ENDED: &str = "40000000-0000-4000-8000-000000000003";
+const ELSEWHERE: &str = "40000000-0000-4000-8000-000000000004";
+const FOREIGN_SESSION: &str = "40000000-0000-4000-8000-000000000005";
+const FENCE: &str = "commit-authority-test";
+
+fn refusal<T: std::fmt::Debug>(result: Result<T, CommitError>) -> (&'static str, String) {
+    let (code, message, _) = refusal_with_details(result);
+    (code, message)
+}
+
+fn refusal_with_details<T: std::fmt::Debug>(
+    result: Result<T, CommitError>,
+) -> (&'static str, String, Option<Value>) {
+    match result {
+        Err(CommitError::Refused {
+            code,
+            message,
+            details,
+        }) => (code, message, details),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn set(values: &[&str]) -> BTreeSet<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+// --- path ownership: assert_task_edit_paths_available ----------------------------------
+
+const REPO: &str = "/gobby-authority-fixture/repo";
+const OTHER_REPO: &str = "/gobby-authority-fixture/other";
+
+/// The claim owner holds `TASK` and `OTHER`; `OTHER` has live edits in two checkouts.
+fn owner_variables() -> Map<String, Value> {
+    let Value::Object(map) = json!({
+        "claimed_tasks": {"task-a": "#1", "task-b": "#2"},
+        "task_live_edit_starts": {
+            "task-a": {REPO: {"src/own.rs": 100.0}},
+            "task-b": {
+                REPO: {"src/shared": 200.0, "docs/notes.md": 300.0},
+                OTHER_REPO: {"elsewhere.rs": 50.0},
+            },
+        },
+    }) else {
+        unreachable!()
+    };
+    map
+}
+
+#[test]
+fn ownership_admits_paths_no_other_claim_holds() {
+    let variables = owner_variables();
+    let paths = set(&["src/own.rs", "README.md"]);
+    assert!(commit_paths_available(&variables, "task-a", &paths, Some(REPO), None).is_ok());
+    assert!(
+        commit_paths_available(&variables, "task-a", &BTreeSet::new(), Some(REPO), None).is_ok()
+    );
+    assert!(commit_paths_available(&Map::new(), "task-a", &paths, Some(REPO), None).is_ok());
+}
+
+#[test]
+fn ownership_ignores_the_task_itself() {
+    let variables = owner_variables();
+    let paths = set(&["src/shared/mod.rs", "docs/notes.md"]);
+    assert!(commit_paths_available(&variables, "task-b", &paths, Some(REPO), None).is_ok());
+}
+
+#[test]
+fn ownership_refuses_live_overlap_with_python_text() {
+    let variables = owner_variables();
+    // A directory entry covers its descendants; the refusal names the owned entries.
+    let paths = set(&["src/shared/mod.rs", "docs/notes.md", "src/own.rs"]);
+    let (code, message) = refusal(commit_paths_available(
+        &variables,
+        "task-a",
+        &paths,
+        Some(REPO),
+        None,
+    ));
+    assert_eq!(code, COMMIT_PATHS);
+    assert_eq!(
+        message,
+        "Cannot link or close this commit; split changes by task. Paths docs/notes.md, \
+         src/shared are live-attributed to #2; select #2 with claim_task or finish that task \
+         before editing them."
+    );
+    // A path boundary: `src/sharedfoo` is not under `src/shared`.
+    assert!(
+        commit_paths_available(
+            &variables,
+            "task-a",
+            &set(&["src/sharedfoo"]),
+            Some(REPO),
+            None
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn ownership_scopes_live_paths_to_the_checkout() {
+    let variables = owner_variables();
+    let paths = set(&["elsewhere.rs"]);
+    assert!(commit_paths_available(&variables, "task-a", &paths, Some(REPO), None).is_ok());
+    let (code, message) = refusal(commit_paths_available(
+        &variables, "task-a", &paths, None, None,
+    ));
+    assert_eq!(code, COMMIT_PATHS);
+    assert!(
+        message.contains("Paths elsewhere.rs are live-attributed to #2"),
+        "{message}"
+    );
+    // A root edit (`.`) covers every path of its checkout.
+    let Value::Object(root_edit) = json!({
+        "claimed_tasks": {"task-a": "#1", "task-c": "#3"},
+        "task_live_edit_starts": {"task-c": {REPO: {".": 10.0}}},
+    }) else {
+        unreachable!()
+    };
+    let (_, message) = refusal(commit_paths_available(
+        &root_edit,
+        "task-a",
+        &set(&["any/file.rs"]),
+        Some(REPO),
+        None,
+    ));
+    assert!(
+        message.contains("Paths . are live-attributed to #3"),
+        "{message}"
+    );
+}
+
+#[test]
+fn ownership_admits_an_edit_begun_a_full_second_after_the_commit() {
+    let variables = owner_variables();
+    let paths = set(&["docs/notes.md"]);
+    let after: BTreeMap<String, f64> = [("docs/notes.md".to_owned(), 299.0)].into();
+    assert!(commit_paths_available(&variables, "task-a", &paths, Some(REPO), Some(&after)).is_ok());
+    // Same second: the order is unproven, so the overlap stands.
+    let same: BTreeMap<String, f64> = [("docs/notes.md".to_owned(), 299.5)].into();
+    let (code, _) = refusal(commit_paths_available(
+        &variables,
+        "task-a",
+        &paths,
+        Some(REPO),
+        Some(&same),
+    ));
+    assert_eq!(code, COMMIT_PATHS);
+    // A path with no commit time keeps its overlap.
+    let none: BTreeMap<String, f64> = BTreeMap::new();
+    assert!(commit_paths_available(&variables, "task-a", &paths, Some(REPO), Some(&none)).is_err());
+}
+
+// --- hub fixture ------------------------------------------------------------------------
+
+struct Fixture {
+    client: Client,
+    pool: Pool,
+    checkout: PathBuf,
+    outside: PathBuf,
+}
+
+impl Fixture {
+    fn tool(&self, caller: Option<ToolCaller>, session: &str) -> ToolContext {
+        ToolContext {
+            session_id: Some(session.to_owned()),
+            project_id: Some(PROJECT.to_owned()),
+            caller,
+            machine_id: Some(MACHINE.to_owned()),
+            ..ToolContext::default()
+        }
+    }
+}
+
+fn session_caller(session: &str, project: &str) -> ToolCaller {
+    ToolCaller::Session {
+        session_id: session.to_owned(),
+        user_id: None,
+        project_id: project.to_owned(),
+    }
+}
+
+fn temp_dir(label: &str) -> Result<PathBuf> {
+    let path = std::env::temp_dir().join(format!("gobby-commit-{label}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path)?;
+    Ok(std::fs::canonicalize(path)?)
+}
+
+fn request<'a>(
+    session: &'a str,
+    task: Option<&'a str>,
+    cwd: Option<&'a Path>,
+) -> AutoLinkRequest<'a> {
+    AutoLinkRequest {
+        session_id: session,
+        project_id: PROJECT,
+        machine_id: MACHINE,
+        task_id: task,
+        since: None,
+        cwd,
+    }
+}
+
+fn with_fixture(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
+    with_database_url(async move |client, url| {
+        let checkout = temp_dir("checkout")?;
+        let outside = temp_dir("outside")?;
+        client
+            .execute(
+                "INSERT INTO deployment_runtime(deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&FENCE],
+            )
+            .await?;
+        client
+            .batch_execute(&format!(
+                "WITH owner AS (
+                    INSERT INTO users (id, email, name, password_hash)
+                    VALUES (gen_random_uuid(), 'commit-authority@example.invalid', 'authority', 'unused')
+                    RETURNING id
+                 )
+                 INSERT INTO machines (id, owner_user_id)
+                 SELECT m.id, owner.id FROM owner,
+                    (VALUES ('{MACHINE}'::uuid), ('{OTHER_MACHINE}'::uuid)) AS m(id);
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 VALUES ('{OWNER}', 'owner', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
+                        ('{CALLER}', 'caller', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active'),
+                        ('{ENDED}', 'ended', '{MACHINE}', 'claude', '{PROJECT}', 3, 'expired'),
+                        ('{ELSEWHERE}', 'elsewhere', '{OTHER_MACHINE}', 'claude', '{PROJECT}', 4, 'active'),
+                        ('{FOREIGN_SESSION}', 'foreign', '{MACHINE}', 'claude', '{FOREIGN_PROJECT}', 1, 'active');"
+            ))
+            .await?;
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[
+                    &MACHINE,
+                    &PROJECT,
+                    &checkout.to_str().expect("utf-8 temp path"),
+                ],
+            )
+            .await?;
+        let pool = Pool::build(
+            &url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-task-claim-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new(FENCE, 1));
+        let fixture = Fixture {
+            client,
+            pool,
+            checkout: checkout.clone(),
+            outside: outside.clone(),
+        };
+        let result = test(fixture).await;
+        let _ = std::fs::remove_dir_all(&checkout);
+        let _ = std::fs::remove_dir_all(&outside);
+        result
+    })
+}
+
+async fn claim(client: &Client, task: &str, session: &str) -> Result<()> {
+    client
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+            &[&task, &session],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn agent_run(
+    client: &Client,
+    parent: &str,
+    child: &str,
+    task: &str,
+    status: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                status, prompt, task_id)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid, 'codex',
+                $4, 'fixture', $5::text::uuid)",
+            &[&MACHINE, &parent, &child, &status, &task],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn authority(pool: &Pool, task: &str, caller: Option<&str>) -> Result<(), CommitError> {
+    let task = task.to_owned();
+    let caller = caller.map(str::to_owned);
+    pool.transaction(None, async move |tx| {
+        require_claim_authority(tx, &task, caller.as_deref(), "link_commit").await
+    })
+    .await
+}
+
+// --- claim authority: require_claim_authority ------------------------------------------
+
+#[test]
+fn claim_authority_admits_unclaimed_owner_and_delegation() -> Result<()> {
+    with_fixture(async |fx| {
+        // Unclaimed: open to any caller, a session-less one included.
+        authority(&fx.pool, ROOT, None).await?;
+        authority(&fx.pool, ROOT, Some(CALLER)).await?;
+        claim(&fx.client, ROOT, OWNER).await?;
+        authority(&fx.pool, ROOT, Some(OWNER)).await?;
+        // Delegation lineage, either direction, while the run is pending or running.
+        agent_run(&fx.client, OWNER, CALLER, ROOT, "running").await?;
+        authority(&fx.pool, ROOT, Some(CALLER)).await?;
+        claim(&fx.client, CHILD, CALLER).await?;
+        agent_run(&fx.client, OWNER, CALLER, CHILD, "pending").await?;
+        authority(&fx.pool, CHILD, Some(OWNER)).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_authority_refuses_a_claimed_task_without_session() -> Result<()> {
+    with_fixture(async |fx| {
+        claim(&fx.client, ROOT, OWNER).await?;
+        let (code, message, details) = refusal_with_details(authority(&fx.pool, ROOT, None).await);
+        assert_eq!(code, SESSION_REQUIRED);
+        assert_eq!(details, Some(json!({"claimed_by": OWNER})));
+        assert_eq!(
+            message,
+            format!(
+                "Cannot link_commit: task #1 is claimed by session '{OWNER}' and no session \
+                 context is available."
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_authority_refuses_a_foreign_claim() -> Result<()> {
+    with_fixture(async |fx| {
+        claim(&fx.client, ROOT, OWNER).await?;
+        // A finished run and a run for another task grant nothing.
+        agent_run(&fx.client, OWNER, CALLER, ROOT, "completed").await?;
+        agent_run(&fx.client, OWNER, CALLER, CHILD, "running").await?;
+        let (code, message, details) =
+            refusal_with_details(authority(&fx.pool, ROOT, Some(CALLER)).await);
+        assert_eq!(code, TASK_CLAIM_CONFLICT);
+        assert_eq!(
+            details,
+            Some(json!({"claimed_by": OWNER, "message": SANCTIONED_PATH}))
+        );
+        assert_eq!(
+            message,
+            format!("Cannot link_commit: task #1 is claimed by session '{OWNER}'.")
+        );
+        Ok(())
+    })
+}
+
+// --- auto-link admission: authorize_auto_link ------------------------------------------
+
+#[test]
+fn session_end_hook_scans_the_project_checkout() -> Result<()> {
+    with_fixture(async |fx| {
+        let admitted = authorize_auto_link(
+            &fx.client,
+            Actor::HookSessionEnd,
+            &request(ENDED, None, None),
+        )
+        .await?;
+        assert_eq!(admitted.project_id, PROJECT);
+        assert_eq!(admitted.project_name, "seed-primary");
+        assert_eq!(admitted.task, None);
+        assert_eq!(admitted.claim_actor, ClaimActor::DaemonLane);
+        assert_eq!(std::fs::canonicalize(&admitted.cwd)?, fx.checkout);
+        // The event's checkout, validated, inside the registered root.
+        let nested = fx.checkout.join("crates");
+        std::fs::create_dir(&nested)?;
+        let admitted = authorize_auto_link(
+            &fx.client,
+            Actor::HookSessionEnd,
+            &request(ENDED, None, Some(&nested)),
+        )
+        .await?;
+        assert_eq!(std::fs::canonicalize(&admitted.cwd)?, nested);
+        Ok(())
+    })
+}
+
+#[test]
+fn session_end_hook_refuses_what_its_event_cannot_carry() -> Result<()> {
+    with_fixture(async |fx| {
+        let hook = Actor::HookSessionEnd;
+        let (code, message) =
+            refusal(authorize_auto_link(&fx.client, hook, &request(ENDED, Some("#1"), None)).await);
+        assert_eq!(code, SCOPE_MISMATCH);
+        assert_eq!(message, "The session-end auto-link takes no task filter.");
+        let (code, message) = refusal(
+            authorize_auto_link(&fx.client, hook, &request(FOREIGN_SESSION, None, None)).await,
+        );
+        assert_eq!(code, SCOPE_MISMATCH);
+        assert_eq!(
+            message,
+            format!("Session {FOREIGN_SESSION} does not belong to project {PROJECT}.")
+        );
+        let unknown = "40000000-0000-4000-8000-0000000000ff";
+        let (code, message) =
+            refusal(authorize_auto_link(&fx.client, hook, &request(unknown, None, None)).await);
+        assert_eq!(code, SCOPE_MISMATCH);
+        assert_eq!(message, format!("Session {unknown} not found."));
+        let (code, message) =
+            refusal(authorize_auto_link(&fx.client, hook, &request(ELSEWHERE, None, None)).await);
+        assert_eq!(code, MACHINE_MISMATCH);
+        assert_eq!(
+            message,
+            format!(
+                "Project_checkout {PROJECT} belongs to machine {OTHER_MACHINE}, not current \
+                 machine {MACHINE}"
+            )
+        );
+        let (code, message) = refusal(
+            authorize_auto_link(&fx.client, hook, &request(ENDED, None, Some(&fx.outside))).await,
+        );
+        assert_eq!(code, REPO_PATH);
+        assert_eq!(
+            message,
+            "project_path is not a registered project repository"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn external_calls_need_a_verified_caller_and_take_no_project_scan() -> Result<()> {
+    with_fixture(async |fx| {
+        let anonymous = fx.tool(None, CALLER);
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&anonymous),
+                &request(CALLER, Some("#1"), None),
+            )
+            .await,
+        );
+        assert_eq!(code, CALLER_REQUIRED);
+        assert_eq!(message, "auto_link_commits needs a verified caller.");
+        let caller = fx.tool(Some(session_caller(CALLER, PROJECT)), CALLER);
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&caller),
+                &request(CALLER, None, None),
+            )
+            .await,
+        );
+        assert_eq!(code, COORDINATOR_LANE);
+        assert_eq!(
+            message,
+            "Cannot auto_link_commits: a project-wide scan is coordinator-lane only, and no \
+             verified coordinator capability is available."
+        );
+        // No external caller kind reaches the daemon lane, daemon-owned work included.
+        let launched = ToolCaller::DaemonOwned {
+            launcher: gobby_core::mcp::LauncherScope::Unbound,
+        };
+        for kind in [
+            ToolCaller::ApiKey {
+                user_id: "u".into(),
+            },
+            ToolCaller::Browser {
+                user_id: "u".into(),
+            },
+            launched,
+        ] {
+            let ctx = fx.tool(Some(kind), CALLER);
+            let (code, message) = refusal(
+                authorize_auto_link(
+                    &fx.client,
+                    Actor::External(&ctx),
+                    &request(CALLER, None, None),
+                )
+                .await,
+            );
+            assert_eq!(code, COORDINATOR_LANE);
+            assert!(message.starts_with("Cannot auto_link_commits: a project-wide scan"));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn external_scope_comes_from_the_verified_caller() -> Result<()> {
+    with_fixture(async |fx| {
+        // The verified session must be the session the request acts for.
+        let other = fx.tool(Some(session_caller(OWNER, PROJECT)), CALLER);
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&other),
+                &request(CALLER, Some("#1"), None),
+            )
+            .await,
+        );
+        assert_eq!(code, SCOPE_MISMATCH);
+        assert_eq!(
+            message,
+            format!("Verified session {OWNER} cannot act for session {CALLER}.")
+        );
+        // The verified project must be the request's.
+        let foreign = fx.tool(Some(session_caller(CALLER, FOREIGN_PROJECT)), CALLER);
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&foreign),
+                &request(CALLER, Some("#1"), None),
+            )
+            .await,
+        );
+        assert_eq!(code, SCOPE_MISMATCH);
+        assert_eq!(
+            message,
+            format!("Verified project {FOREIGN_PROJECT} cannot act in project {PROJECT}.")
+        );
+        // A task UUID of another project is not linkable from this one.
+        let caller = fx.tool(Some(session_caller(CALLER, PROJECT)), CALLER);
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&caller),
+                &request(CALLER, Some(FOREIGN), None),
+            )
+            .await,
+        );
+        assert_eq!(code, SCOPE_MISMATCH);
+        assert_eq!(
+            message,
+            format!("Task {FOREIGN} belongs to another project.")
+        );
+        // A session on another machine cannot select this machine's checkout.
+        let away = fx.tool(Some(session_caller(ELSEWHERE, PROJECT)), ELSEWHERE);
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&away),
+                &request(ELSEWHERE, Some("#1"), None),
+            )
+            .await,
+        );
+        assert_eq!(code, MACHINE_MISMATCH);
+        assert_eq!(
+            message,
+            format!(
+                "Project_checkout {PROJECT} belongs to machine {OTHER_MACHINE}, not current \
+                 machine {MACHINE}"
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn external_claim_authority_uses_the_verified_session() -> Result<()> {
+    with_fixture(async |fx| {
+        claim(&fx.client, ROOT, OWNER).await?;
+        // The dispatch names the owner, but the verified caller is another session.
+        let spoofed = fx.tool(Some(session_caller(CALLER, PROJECT)), OWNER);
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&spoofed),
+                &request(CALLER, Some("#1"), None),
+            )
+            .await,
+        );
+        assert_eq!(code, TASK_CLAIM_CONFLICT);
+        assert_eq!(
+            message,
+            format!("Cannot auto_link_commits: task #1 is claimed by session '{OWNER}'.")
+        );
+        // An agent bearer acts for the session its claims name.
+        let agent = fx.tool(
+            Some(ToolCaller::Agent {
+                session_id: OWNER.to_owned(),
+                user_id: None,
+                project_id: PROJECT.to_owned(),
+                agent_run_id: None,
+            }),
+            OWNER,
+        );
+        let admitted = authorize_auto_link(
+            &fx.client,
+            Actor::External(&agent),
+            &request(OWNER, Some("#1"), None),
+        )
+        .await?;
+        assert_eq!(
+            admitted.claim_actor,
+            ClaimActor::Caller(Some(OWNER.to_owned()))
+        );
+        // A session-less caller may filter by an unclaimed task only.
+        let operator = fx.tool(
+            Some(ToolCaller::ApiKey {
+                user_id: "u".into(),
+            }),
+            CALLER,
+        );
+        let admitted = authorize_auto_link(
+            &fx.client,
+            Actor::External(&operator),
+            &request(CALLER, Some("#2"), None),
+        )
+        .await?;
+        assert_eq!(admitted.claim_actor, ClaimActor::Caller(None));
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                Actor::External(&operator),
+                &request(CALLER, Some("#1"), None),
+            )
+            .await,
+        );
+        assert_eq!(code, SESSION_REQUIRED);
+        assert_eq!(
+            message,
+            format!(
+                "Cannot auto_link_commits: task #1 is claimed by session '{OWNER}' and no \
+                 session context is available."
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn external_task_filter_resolves_refs_under_claim_authority() -> Result<()> {
+    with_fixture(async |fx| {
+        let caller = fx.tool(Some(session_caller(CALLER, PROJECT)), CALLER);
+        let actor = Actor::External(&caller);
+        let admitted =
+            authorize_auto_link(&fx.client, actor, &request(CALLER, Some("1"), None)).await?;
+        assert_eq!(
+            admitted.task,
+            Some(AuthorizedTask {
+                id: ROOT.to_owned(),
+                display_ref: "#1".to_owned(),
+                accepted_refs: set(&["1", ROOT, "#1"]),
+            })
+        );
+        assert_eq!(
+            admitted.claim_actor,
+            ClaimActor::Caller(Some(CALLER.to_owned()))
+        );
+        assert_eq!(std::fs::canonicalize(&admitted.cwd)?, fx.checkout);
+        let (code, message) = refusal(
+            authorize_auto_link(&fx.client, actor, &request(CALLER, Some("#999"), None)).await,
+        );
+        assert_eq!(code, INVALID_TASK);
+        assert!(message.starts_with("Invalid task_id: "), "{message}");
+        claim(&fx.client, ROOT, OWNER).await?;
+        let (code, message) = refusal(
+            authorize_auto_link(&fx.client, actor, &request(CALLER, Some("#1"), None)).await,
+        );
+        assert_eq!(code, TASK_CLAIM_CONFLICT);
+        assert_eq!(
+            message,
+            format!("Cannot auto_link_commits: task #1 is claimed by session '{OWNER}'.")
+        );
+        let (code, message) = refusal(
+            authorize_auto_link(
+                &fx.client,
+                actor,
+                &request(CALLER, Some("#2"), Some(&fx.outside)),
+            )
+            .await,
+        );
+        assert_eq!(code, REPO_PATH);
+        assert_eq!(
+            message,
+            "project_path is outside the task project repo and registered task/ancestor \
+             worktree or clone paths"
+        );
+        Ok(())
+    })
+}
+
+// --- discovered commits: assert_auto_link_commit_available -----------------------------
+
+#[test]
+fn discovered_commit_ownership_needs_proof_only_for_a_claimed_task() -> Result<()> {
+    with_fixture(async |fx| {
+        let checkout = fx.checkout.clone();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let check = |task: &'static str| {
+            let checkout = checkout.clone();
+            let pool = &fx.pool;
+            async move {
+                pool.transaction(None, async move |tx| {
+                    auto_link_commit_available(tx, task, sha, &checkout).await
+                })
+                .await
+            }
+        };
+        // Unclaimed: no Git call, so even a directory that is no repository admits.
+        check(ROOT).await?;
+        claim(&fx.client, ROOT, OWNER).await?;
+        let (code, message) = refusal(check(ROOT).await);
+        assert_eq!(code, COMMIT_PATHS);
+        assert_eq!(
+            message,
+            "Cannot prove automatically discovered commit path ownership."
+        );
+        ensure!(fx.checkout.exists());
+        Ok(())
+    })
+}

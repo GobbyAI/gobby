@@ -7,6 +7,7 @@ use std::path::Path;
 use gobby_core::postgres_pool::{RowError, TransactionError};
 use serde::Serialize;
 
+mod authority;
 mod history;
 
 /// Inputs to a task-filtered or project-wide commit history scan.
