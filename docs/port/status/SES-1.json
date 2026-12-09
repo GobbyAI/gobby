@@ -1,5 +1,13 @@
 {
   "chunk": "SES-1",
+  "activation_prerequisites": [
+    {
+      "row": "Session checkout filesystem safety",
+      "status": "blocked(activation owner verification)",
+      "owner": "AG-4 checkout inventory owner; Sessions activation owner (CP-WAVE2-CUT, CP-NODE-CUT for remote checkout binding)",
+      "evidence": "D106 source review b37fbb40-d994-4efc-a076-017ff0ce5be3 and coordinator ruling c7da1963-ca5f-460a-8f16-adcbefe40db1 require verified safe filesystem access and checkout binding before native activation of the changes and diff routes. Dormant landing remains permitted."
+    }
+  ],
   "rows": [
     {
       "row": "HTTP GET /api/sessions",
