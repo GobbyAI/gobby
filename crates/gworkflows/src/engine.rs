@@ -5,6 +5,7 @@
 //! loaded and compiled here but not executed.
 
 pub mod compiled;
+pub mod denial;
 pub mod driver;
 mod effects;
 pub mod enforcement;

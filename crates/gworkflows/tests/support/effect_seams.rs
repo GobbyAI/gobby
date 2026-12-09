@@ -1,29 +1,8 @@
 //! Test-owned staging and delivery contracts. No external effect is invoked.
 
+use gobby_workflows::engine::denial::deliver_denial;
+pub use gobby_workflows::engine::denial::{DeliveryRefusal, DenialDelivery, DenialInput};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-
-#[derive(Debug, Clone, Copy)]
-pub enum DenialInput<'a> {
-    Complete(&'a str),
-    Incomplete {
-        readable_marker: Option<&'a str>,
-        opaque_reference: Option<&'a str>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DenialDelivery {
-    Complete(String),
-    Omitted {
-        marker: String,
-        opaque_reference: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeliveryRefusal {
-    ReasonUnavailable,
-}
 
 pub trait EffectSubject {
     fn merge_stage(&self, current: &StagedEffects, incoming: &StagedEffects) -> StagedEffects;
@@ -31,17 +10,18 @@ pub trait EffectSubject {
 }
 
 pub fn subject() -> impl EffectSubject {
-    NoExternalEffects
+    ReceiptEffects
 }
 
-struct NoExternalEffects;
+/// The engine's receipt merge and denial delivery.
+struct ReceiptEffects;
 
-impl EffectSubject for NoExternalEffects {
-    fn merge_stage(&self, current: &StagedEffects, _incoming: &StagedEffects) -> StagedEffects {
-        current.clone()
+impl EffectSubject for ReceiptEffects {
+    fn merge_stage(&self, current: &StagedEffects, incoming: &StagedEffects) -> StagedEffects {
+        current.merge(incoming)
     }
 
-    fn deliver_denial(&self, _input: DenialInput<'_>) -> Result<DenialDelivery, DeliveryRefusal> {
-        Err(DeliveryRefusal::ReasonUnavailable)
+    fn deliver_denial(&self, input: DenialInput<'_>) -> Result<DenialDelivery, DeliveryRefusal> {
+        deliver_denial(input)
     }
 }
