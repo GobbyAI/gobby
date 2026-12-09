@@ -566,8 +566,36 @@ async fn local_observation_transactions_match_python() {
         .expect("hold provider lock");
     let mut fixture = fixture("openai-compatible", Some(&pool), None, false);
     let host = fixture.host.clone();
-    let mut generation = tokio::spawn(async move { generate(&mut fixture.router).await });
-    let early = tokio::time::timeout(Duration::from_secs(1), &mut generation).await;
+    let generation = tokio::spawn(async move { generate(&mut fixture.router).await });
+    // Confirm a real waiter in this fixture database rather than infer blocking
+    // from elapsed time alone: under load a task may simply not have run yet.
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        let observer = pool.get().await.expect("lock observer connection");
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            poll.tick().await;
+            let pending: i64 = observer
+                .query_one(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                     AND NOT granted AND database = (SELECT oid FROM pg_database \
+                     WHERE datname = current_database())",
+                    &[],
+                )
+                .await
+                .expect("observe fixture advisory lock")
+                .get(0);
+            if pending > 0 {
+                break true;
+            }
+            if generation.is_finished() {
+                break false;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let generation_pending = !generation.is_finished();
     let while_held = rows(&pool, GENERIC_NAMESPACE).await;
     let requests_while_held = transcript(&host);
     transaction
@@ -575,19 +603,16 @@ async fn local_observation_transactions_match_python() {
         .await
         .expect("release provider transaction");
     drop(client);
-    let was_blocked = early.is_err();
-    let result = match early {
-        Ok(joined) => joined.expect("generation result"),
-        Err(_) => generation.await.expect("generation after provider lock"),
-    };
+    let result = generation.await.expect("generation after provider lock");
     let readback = python_store(&database, "read");
     let after = rows(&pool, GENERIC_NAMESPACE).await;
     drop(pool);
     database.teardown().expect("drop transaction fixture");
 
+    assert!(waited, "refresh never waited on the provider lock");
     assert!(
-        was_blocked,
-        "local observation replacement obeys the shared advisory lock"
+        generation_pending,
+        "generation must wait for the provider lock"
     );
     assert_eq!(
         while_held, before,
