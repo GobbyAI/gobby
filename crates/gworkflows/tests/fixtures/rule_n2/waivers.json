@@ -48,7 +48,14 @@
       "surface": "HTTP POST /api/hooks/execute",
       "behaviour": "Native MCP tool output unwrapping repeats until no unwrap step applies. Each step parses a JSON object held in a string inside the current value, so the loop ends. Python stopped after 8 steps and returned the value still wrapped.",
       "decision": "#26018",
-      "replacement": "Rules see the innermost semantic payload where Python left it wrapped past 8 steps, so a rule keyed on payload fields gives a deep chain the verdict it gives the same payload on a shallow chain. A block rule now blocks a deep chain that Python let through, and an exemption keyed on a payload field applies where it applies to the payload unwrapped. Python's reading was the cut one. Outputs Python unwrapped within 8 steps are unchanged."
+      "replacement": "Mixed: deep chains read as their payload does shallow. Rules see the innermost semantic payload where Python left it wrapped past 8 steps. A block rule keyed on payload fields now blocks a deep chain that Python let through (stricter). An exemption keyed on a payload field now applies to a deep chain where Python did not apply it (looser), exactly as it applies to the same payload sent shallow, so wrapping deeper gains nothing. Outputs Python unwrapped within 8 steps are unchanged."
+    },
+    {
+      "id": "checkout.hub-link-loop",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "A hub-local path whose resolution meets a symbolic link loop is an unavailable checkout read with code LinkLoop. Python's non-strict Path.resolve kept the looping name literally, so a write through a loop read as outside the project or as in it with a known scope, a loop in a .git marker, gitdir target or commondir read as no shared repository, a Git root probe through a loop named the enclosing checkout, and a uv project reached through a loop read as proven. Chains without a loop resolve as Python resolves them, past 40 links.",
+      "decision": "#26018",
+      "replacement": "Stricter only: a write whose target, project root or cwd meets a loop is an in-project mutation of unknown scope; a Git command whose checkout probe meets a loop is refused; a uv project whose directory meets a loop is unproven."
     }
   ]
 }

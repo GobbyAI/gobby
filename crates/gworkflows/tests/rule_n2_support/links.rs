@@ -1,0 +1,419 @@
+//! Hub-local link resolution on real temp files: long chains resolve as CPython 3.14.3's
+//! non-strict `Path.resolve` does, and a link loop is an unavailable checkout read whose
+//! every caller stays cautious, where Python kept the looping name literally.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use gobby_workflows::normalize::tool_probes::tool_call;
+use serde_json::{Map, Value, json};
+
+/// Lane-local waiver for a hub-local link loop read as unavailable.
+const LOOP_WAIVER: &str = "checkout.hub-link-loop";
+/// The refusal a hub-local link loop raises, with its machine id left out.
+const LINK_LOOP: &str = "Read(Unavailable(CheckoutReadUnavailable { code: LinkLoop,";
+const SCOPE_KEYS: [&str; 4] = [
+    "canonical_repo_mutation",
+    "canonical_repo_mutation_scope_unknown",
+    "canonical_git_operation_roots",
+    "raised",
+];
+
+/// A temp tree whose root is canonical, so only the links a row builds resolve.
+struct Tree {
+    _temp: tempfile::TempDir,
+    base: PathBuf,
+}
+
+impl Tree {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("link tree directory");
+        let base = fs::canonicalize(temp.path()).expect("canonical link tree");
+        Self { _temp: temp, base }
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.base.join(relative)
+    }
+
+    fn dir(&self, relative: &str) -> PathBuf {
+        let path = self.path(relative);
+        fs::create_dir_all(&path).expect("create directory");
+        path
+    }
+
+    fn file(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.path(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent directory");
+        }
+        fs::write(&path, text).expect("write file");
+        path
+    }
+
+    fn checkout(&self, relative: &str) -> PathBuf {
+        let path = self.dir(relative);
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .arg(&path)
+            .status()
+            .expect("run git init");
+        assert!(status.success(), "git init {}", path.display());
+        path
+    }
+
+    /// The current project: a checkout holding `.gobby/project.json`.
+    fn project(&self) -> PathBuf {
+        let project = self.checkout("project");
+        self.file("project/.gobby/project.json", "{}");
+        project
+    }
+
+    fn link(&self, relative: &str, target: &Path) -> PathBuf {
+        let path = self.path(relative);
+        symlink(target, &path).expect("create link");
+        path
+    }
+
+    /// Two links naming each other; the first is returned.
+    fn link_loop(&self, first: &str, second: &str) -> PathBuf {
+        let (first, second) = (self.path(first), self.path(second));
+        symlink(&second, &first).expect("create loop link");
+        symlink(&first, &second).expect("create loop link");
+        first
+    }
+
+    /// `count` links, each naming the one before; the first names `target`.
+    fn chain(&self, prefix: &str, target: &Path, count: usize) -> PathBuf {
+        (0..count).fold(target.to_path_buf(), |previous, index| {
+            self.link(&format!("{prefix}{index}"), &previous)
+        })
+    }
+}
+
+fn text(path: &Path) -> String {
+    path.to_str().expect("UTF-8 temp path").to_owned()
+}
+
+fn write_event(target: &Path, cwd: &Path, project_path: Option<&Path>) -> Value {
+    let mut event = json!({
+        "tool_name": "Write",
+        "tool_input": {"file_path": text(target), "content": "x"},
+        "cwd": text(cwd),
+    });
+    if let Some(project_path) = project_path {
+        event["project_path"] = Value::String(text(project_path));
+    }
+    event
+}
+
+fn bash_event(command: &str, project: &Path) -> Value {
+    json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": text(project),
+        "project_path": text(project),
+    })
+}
+
+fn mutation(touches: bool) -> Value {
+    json!({"canonical_repo_mutation": touches})
+}
+
+fn unknown_scope() -> Value {
+    json!({"canonical_repo_mutation": true, "canonical_repo_mutation_scope_unknown": true})
+}
+
+/// The scope fields hub-local `normalize_tool_fields` gives `event`, or its refusal.
+fn scope(event: Value) -> Value {
+    let observed = tool_call(&json!({
+        "entry": "gobby.hooks._normalization_tools.normalize_tool_fields",
+        "input": {"args": [event], "kwargs": {}},
+    }));
+    let value = &observed["value"];
+    let fields = value.get("result").unwrap_or(value);
+    let scope: Map<String, Value> = SCOPE_KEYS
+        .iter()
+        .filter_map(|key| {
+            fields
+                .get(*key)
+                .map(|field| ((*key).to_owned(), field.clone()))
+        })
+        .collect();
+    Value::Object(scope)
+}
+
+/// Whether `actual` is `expected`; an expected refusal is matched on its prefix.
+fn agrees(actual: &Value, expected: &Value) -> bool {
+    match expected["raised"].as_str() {
+        Some(prefix) => {
+            actual.as_object().is_some_and(|fields| fields.len() == 1)
+                && actual["raised"]
+                    .as_str()
+                    .is_some_and(|raised| raised.starts_with(prefix))
+        }
+        None => actual == expected,
+    }
+}
+
+/// (id, event, CPython 3.14.3's scope fields from a read-only probe, native scope fields)
+type Row = (&'static str, Value, Value, Value);
+
+/// Ids whose native scope differs from the row's; a row departing from Python cites the
+/// loop waiver.
+fn mismatches(rows: Vec<Row>) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for (id, event, python, native) in rows {
+        if python != native {
+            assert!(
+                crate::matching::waiver_ids()
+                    .iter()
+                    .any(|known| known == LOOP_WAIVER),
+                "{id}: missing lane waiver {LOOP_WAIVER}"
+            );
+        }
+        let actual = scope(event);
+        if !agrees(&actual, &native) {
+            mismatches.push(format!("{id}: {actual}"));
+        }
+    }
+    mismatches
+}
+
+/// A chain of 60 or 120 links resolves to its end, as Python resolves it, past the 40 the
+/// resolver followed: into the project, or to the missing name a dangling chain ends on.
+/// A dangling chain gets no help from the kernel's own resolution at any link.
+#[test]
+fn hub_link_chains_resolve_past_forty_links() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let other = tree.checkout("other");
+    let row = |id, target: PathBuf, touches| {
+        let event = write_event(&target, &project, Some(&project));
+        (id, event, mutation(touches), mutation(touches))
+    };
+    let rows = vec![
+        row(
+            "chain-60",
+            tree.chain("s", &project, 60).join("file.txt"),
+            true,
+        ),
+        row(
+            "chain-120",
+            tree.chain("c", &project, 120).join("file.txt"),
+            true,
+        ),
+        row(
+            "dangling-60",
+            tree.chain("t", &project.join("new60.txt"), 60),
+            true,
+        ),
+        row(
+            "dangling-120",
+            tree.chain("d", &project.join("new.txt"), 120),
+            true,
+        ),
+        // Controls: an ordinary link into the project, a missing file in another checkout.
+        row(
+            "ordinary-link",
+            tree.link("plink", &project).join("file.txt"),
+            true,
+        ),
+        row("other-missing", other.join("missing.txt"), false),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A write whose target, project root or cwd meets a link loop is an in-project mutation
+/// of unknown scope. Python kept the looping name and read it as outside the project, or
+/// inside it with a known scope.
+#[test]
+fn hub_link_loop_leaves_write_scope_unknown() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let outside = tree.link_loop("la", "lb");
+    let inside = tree.link_loop("project/la", "project/lb");
+    let target = project.join("file.txt");
+    let rows = vec![
+        (
+            "target-outside",
+            write_event(&outside.join("file.txt"), &project, Some(&project)),
+            mutation(false),
+            unknown_scope(),
+        ),
+        (
+            "target-inside",
+            write_event(&inside.join("file.txt"), &project, Some(&project)),
+            mutation(true),
+            unknown_scope(),
+        ),
+        (
+            "project-path",
+            write_event(&target, &project, Some(&outside)),
+            mutation(false),
+            unknown_scope(),
+        ),
+        (
+            "cwd",
+            write_event(&target, &outside, None),
+            mutation(false),
+            unknown_scope(),
+        ),
+        // Control: the project found from the cwd.
+        (
+            "cwd-project",
+            write_event(&target, &project, None),
+            mutation(true),
+            mutation(true),
+        ),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// SECURITY: a link loop in a `.git` marker, a `gitdir:` target or a `commondir`, on the
+/// target's checkout or the project's, never reads as no checkout or as another
+/// repository: the write's scope is unknown and it touches the project. Python read each
+/// as an external path.
+#[test]
+fn hub_link_loop_in_git_metadata_never_reads_external() {
+    let tree = Tree::new();
+    let project = tree.project();
+    tree.checkout("other");
+    tree.dir("marker");
+    tree.link_loop("marker/.git", "marker/.gitb");
+    let gitdir_loop = tree.link_loop("gla", "glb");
+    tree.file("gitdir/.git", &format!("gitdir: {}\n", text(&gitdir_loop)));
+    let commondir_loop = tree.link_loop("cla", "clb");
+    tree.file(
+        "common/.git",
+        &format!("gitdir: {}\n", text(&tree.path("common-gitdir"))),
+    );
+    tree.file(
+        "common-gitdir/commondir",
+        &format!("{}\n", text(&commondir_loop)),
+    );
+    let project_loop = tree.link_loop("pla", "plb");
+    let linked_project = tree.dir("linked-project");
+    tree.file(
+        "linked-project/.git",
+        &format!("gitdir: {}\n", text(&tree.path("lp-gitdir"))),
+    );
+    tree.file("lp-gitdir/commondir", &format!("{}\n", text(&project_loop)));
+    let worktree = project.join(".git/worktrees/linked");
+    tree.file("linked/.git", &format!("gitdir: {}\n", text(&worktree)));
+    tree.file("project/.git/worktrees/linked/commondir", "../..\n");
+    let row = |id, checkout: &str| {
+        let event = write_event(
+            &tree.path(checkout).join("file.txt"),
+            &project,
+            Some(&project),
+        );
+        (id, event, mutation(false), unknown_scope())
+    };
+    let rows = vec![
+        row("marker", "marker"),
+        row("gitdir-target", "gitdir"),
+        row("commondir", "common"),
+        (
+            "project-commondir",
+            write_event(
+                &tree.path("other/file.txt"),
+                &linked_project,
+                Some(&linked_project),
+            ),
+            mutation(false),
+            unknown_scope(),
+        ),
+        // Controls: a linked worktree of the project, a file in another checkout.
+        (
+            "linked-worktree",
+            write_event(&tree.path("linked/file.txt"), &project, Some(&project)),
+            mutation(true),
+            mutation(true),
+        ),
+        (
+            "other-checkout",
+            write_event(&tree.path("other/file.txt"), &project, Some(&project)),
+            mutation(false),
+            mutation(false),
+        ),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A Git command whose checkout probe meets a link loop is refused with LinkLoop, never
+/// read as metadata without its operation roots; Python named the enclosing checkout.
+/// `commit` makes no root probe and reads as before.
+#[test]
+fn hub_link_loop_refuses_git_root_probe() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let other = tree.checkout("other");
+    let looping = tree.link_loop("other/la", "other/lb");
+    let roots = json!({
+        "canonical_repo_mutation": true,
+        "canonical_git_operation_roots": [text(&other)],
+    });
+    let rows = vec![
+        (
+            "merge",
+            bash_event(&format!("git -C {} merge x", text(&looping)), &project),
+            roots.clone(),
+            json!({"raised": LINK_LOOP}),
+        ),
+        // Controls: merge from the checkout itself, and commit through the loop.
+        (
+            "merge-checkout",
+            bash_event(&format!("git -C {} merge x", text(&other)), &project),
+            roots.clone(),
+            roots,
+        ),
+        (
+            "commit",
+            bash_event(&format!("git -C {} commit -m x", text(&looping)), &project),
+            json!({}),
+            json!({}),
+        ),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A uv project whose directory meets a link loop is unproven, so its lock write has an
+/// unknown scope. Python proved `uv/la/..` by keeping the loop and dropping it at `..`.
+#[test]
+fn hub_link_loop_leaves_uv_project_unproven() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let uv = tree.dir("uv");
+    tree.file(
+        "uv/pyproject.toml",
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    );
+    let direct = tree.link_loop("ula", "ulb");
+    let nested = tree.link_loop("uv/la", "uv/lb");
+    let lock = |directory: String| bash_event(&format!("uv lock --project {directory}"), &project);
+    let rows = vec![
+        (
+            "loop",
+            lock(text(&direct)),
+            unknown_scope(),
+            unknown_scope(),
+        ),
+        (
+            "loop-parent",
+            lock(format!("{}/..", text(&nested))),
+            mutation(false),
+            unknown_scope(),
+        ),
+        // Control: the standalone project itself.
+        ("project", lock(text(&uv)), mutation(false), mutation(false)),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
