@@ -29,6 +29,8 @@ type MatchWithSearch = fn(&Value, Search) -> Value;
 const MATCH_WITH_SEARCH: Option<MatchWithSearch> = Some(|request, search| {
     command_probes::match_with_search(request, search).expect("match request")
 });
+type ExactWordForm = fn(&CompiledPattern, &str) -> bool;
+const EXACT_WORD_FORM: Option<ExactWordForm> = None;
 
 /// The validated, normalized agent body, as `AgentDefinitionBody.model_validate` reads it.
 fn agent_body(raw: &Value) -> Value {
@@ -456,6 +458,39 @@ fn refused_backreference_blocks_and_never_exempts() {
     }
 }
 
+/// A pattern with a word dual form (\b or \B, or \w or \W in a bracket class inside an
+/// IGNORECASE scope) takes the exact form only on a subject holding a code point that re and
+/// the native engine read differently. An all-ASCII subject and a pattern with no dual form
+/// stay on the native form.
+#[test]
+fn exact_word_form_only_for_divergent_subjects() {
+    let uses_exact = EXACT_WORD_FORM.expect("missing RULE-N2 exact word form seam");
+    for (pattern, subject, exact) in [
+        (r"^printf a\b", "printf a\u{b2}", true),
+        (r"^printf a\B", "printf a\u{301}", true),
+        (r"^printf a\b", "printf a\u{203f}", true),
+        (r"^printf a\B", "printf a\u{200d}", true),
+        (r"^printf a\b", "printf a b\u{b2}", true),
+        (r"(?i)^printf [\w]$", "printf \u{345}", true),
+        (r"(?i)^printf [\W]$", "printf \u{345}", true),
+        (r"^printf a\b", "printf ab", false),
+        (r"^printf a\B", "printf a b", false),
+        (r"(?i)^printf [\w]$", "printf k", false),
+        (r"^printf a\b", "printf a\u{e9}", false),
+        (r"^printf \d$", "printf \u{b2}", false),
+        (r"^printf a", "printf a\u{301}", false),
+        (r"^printf X\w$", "printf X\u{b2}", false),
+        (r"^printf [\w]$", "printf \u{345}", false),
+    ] {
+        let compiled = compile(pattern).expect("pattern compiles");
+        assert_eq!(
+            uses_exact(&compiled, subject),
+            exact,
+            "{pattern} on {subject:?}"
+        );
+    }
+}
+
 /// A user pattern reads Unicode classes, case folding and verbose mode as stdlib re does,
 /// one or more rows per audited regex category, in the block and the exemption direction.
 #[test]
@@ -465,7 +500,7 @@ fn user_pattern_regex_categories_match_python() {
     let rows = fixture["regex_categories"]
         .as_array()
         .expect("regex category rows");
-    assert_eq!(rows.len(), 97, "recorded regex category rows");
+    assert_eq!(rows.len(), 137, "recorded regex category rows");
     let refused = rows
         .iter()
         .filter(|row| row.get("native").is_some())

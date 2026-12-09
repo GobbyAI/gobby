@@ -611,6 +611,50 @@ REGEX_CATEGORIES = (
         True,
     ),
     ("regex-word-fold-superscript", "printf X²", r"(?i)^printf \w+$", None, True),
+    # Word family: re reads `²` as a word character and a mark, a connector and a zero-width
+    # joiner as non-word, each through \w, \W, \b and \B, in both directions.
+    *(
+        row
+        for name, char, word in (
+            ("superscript", "²", True),
+            ("mark", "\N{COMBINING ACUTE ACCENT}", False),
+            ("connector", "\N{UNDERTIE}", False),
+            ("zwj", "\N{ZERO WIDTH JOINER}", False),
+        )
+        for form, command, pattern, reading in (
+            ("word", f"printf X{char}", r"^printf X\w$", word),
+            ("nonword", f"printf X{char}", r"^printf X\W$", not word),
+            ("boundary", f"printf a{char}", r"^printf a\b", not word),
+            ("nonboundary", f"printf a{char}", r"^printf a\B", word),
+        )
+        for row in (
+            (f"word-family-{name}-{form}", command, pattern, None, reading),
+            (f"word-family-{name}-{form}-exemption", command, r"^printf", pattern, not reading),
+        )
+    ),
+    # A word class inside an IGNORECASE scope: re reads U+0345 as non-word.
+    ("word-family-fold-class-word", "printf ͅ", r"(?i)^printf [\w]$", None, False),
+    (
+        "word-family-fold-class-word-exemption",
+        "printf ͅ",
+        r"^printf",
+        r"(?i)^printf [\w]$",
+        True,
+    ),
+    ("word-family-fold-class-nonword", "printf ͅ", r"(?i)^printf [\W]$", None, True),
+    (
+        "word-family-fold-class-nonword-exemption",
+        "printf ͅ",
+        r"^printf",
+        r"(?i)^printf [\W]$",
+        False,
+    ),
+    # A divergent code point away from the boundary leaves the boundary's reading unchanged.
+    ("word-family-boundary-away", "printf a b²", r"^printf a\b", None, True),
+    ("word-family-boundary-away-exemption", "printf a b²", r"^printf", r"^printf a\b", False),
+    # An all-ASCII subject stays on the native form.
+    ("word-family-ascii", "printf ab", r"^printf a\b", None, False),
+    ("word-family-ascii-exemption", "printf ab", r"^printf", r"^printf a\b", True),
     # Whitespace: re's `\s` includes the information separators \x1c-\x1f.
     ("whitespace-separator", "printf a\x1cb", r"^printf a\sb", None, True),
     ("whitespace-separator-exemption", "printf a\x1fb", r"^printf", r"a\sb", False),
