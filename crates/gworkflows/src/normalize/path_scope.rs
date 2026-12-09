@@ -80,6 +80,7 @@ pub(crate) fn apply_path_scope_metadata<B: NodeCheckoutBackend>(
         let structured = metadata.get("canonical_structured_mutation") == Some(&Value::Bool(true));
         let scope = (|| -> Read<(bool, bool)> {
             let root = project_root.clone()?;
+            let cwd = cwd.clone()?;
             let unknown = (flagged && !by_loop_binding)
                 || (!structured && targets.is_empty())
                 || any_unresolved_home(reads, &targets, cwd.as_deref())?
@@ -118,6 +119,7 @@ pub(crate) fn apply_path_scope_metadata<B: NodeCheckoutBackend>(
             project_root
                 .clone()
                 .and_then(|root| {
+                    let cwd = cwd.clone()?;
                     code_navigation_may_touch_project(
                         reads,
                         &targets,
@@ -170,8 +172,8 @@ fn all_managed<B: NodeCheckoutBackend>(
 pub(crate) fn current_tool_cwd<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     event: &Map<String, Value>,
-) -> Option<PathBuf> {
-    let base = resolve_base_dir(reads, event.get("cwd"), None);
+) -> Read<Option<PathBuf>> {
+    let base = resolve_base_dir(reads, event.get("cwd"), None)?;
     if let Some(Value::Object(tool_input)) = event.get("tool_input") {
         for key in ["workdir", "cwd"] {
             if let Some(Value::String(value)) = tool_input.get(key)
@@ -181,7 +183,7 @@ pub(crate) fn current_tool_cwd<B: NodeCheckoutBackend>(
             }
         }
     }
-    base
+    Ok(base)
 }
 
 /// The current project root from hook metadata or cwd (`current_project_root`).
@@ -189,10 +191,10 @@ pub(crate) fn current_project_root<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     event: &Map<String, Value>,
 ) -> Read<Option<PathBuf>> {
-    if let Some(root) = resolve_base_dir(reads, event.get("project_path"), None) {
+    if let Some(root) = resolve_base_dir(reads, event.get("project_path"), None)? {
         return Ok(Some(root));
     }
-    let Some(cwd) = current_tool_cwd(reads, event) else {
+    let Some(cwd) = current_tool_cwd(reads, event)? else {
         return Ok(None);
     };
     if reads.node_origin() {
@@ -202,7 +204,7 @@ pub(crate) fn current_project_root<B: NodeCheckoutBackend>(
         )));
     }
     // `find_project_root`: the nearest resolved ancestor holding `.gobby/project.json`.
-    let start = reads.checkout_probe(&cwd.to_string_lossy());
+    let start = reads.checkout_probe(&cwd.to_string_lossy())?;
     Ok(start
         .ancestors()
         .find(|directory| directory.join(".gobby/project.json").exists())
@@ -302,34 +304,41 @@ pub(crate) fn shares_git_repository<B: NodeCheckoutBackend>(
 }
 
 /// `_resolve_base_dir`: a node's paths stay on the node, so only a hub path expands `~`
-/// and resolves links.
+/// and resolves links. A hub-local link that loops or cannot be read refuses.
 fn resolve_base_dir<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     path: Option<&Value>,
     base: Option<&Path>,
-) -> Option<PathBuf> {
-    let path = path?.as_str().filter(|path| !py_strip(path).is_empty())?;
+) -> Read<Option<PathBuf>> {
+    let Some(path) = path
+        .and_then(Value::as_str)
+        .filter(|path| !py_strip(path).is_empty())
+    else {
+        return Ok(None);
+    };
     if !reads.node_origin() {
-        // The hub branch never reads the node, so it cannot fail.
-        return reads.resolve_tool_path(path, base).ok().flatten();
+        return reads.resolve_tool_path(path, base);
     }
     let value = PathBuf::from(path);
-    if value.is_absolute() {
+    Ok(if value.is_absolute() {
         Some(value)
     } else {
-        Some(base?.join(value))
-    }
+        base.map(|base| base.join(value))
+    })
 }
 
 fn is_known_external_path<B: NodeCheckoutBackend>(
     reads: &CheckoutReads<'_, B>,
     path: &Path,
 ) -> bool {
+    // A home that refuses its probe names no external root, so the path stays in scope.
     let gobby_home = gobby_core::gobby_home()
         .ok()
-        .map(|home| reads.checkout_probe(&home.to_string_lossy()));
+        .and_then(|home| reads.checkout_probe(&home.to_string_lossy()).ok());
     let agent_home = std::env::home_dir().is_some_and(|home| {
-        let home = reads.checkout_probe(&home.to_string_lossy());
+        let Ok(home) = reads.checkout_probe(&home.to_string_lossy()) else {
+            return false;
+        };
         AGENT_STATE_HOME_DIRS
             .iter()
             .any(|name| path.starts_with(home.join(name)))
@@ -341,7 +350,8 @@ fn is_temp_path<B: NodeCheckoutBackend>(reads: &CheckoutReads<'_, B>, path: &Pat
     let temp = std::env::temp_dir();
     std::iter::once(temp.to_string_lossy().into_owned())
         .chain(EXTRA_TEMP_ROOTS.map(str::to_owned))
-        .any(|root| path.starts_with(reads.checkout_probe(&root)))
+        .filter_map(|root| reads.checkout_probe(&root).ok())
+        .any(|root| path.starts_with(root))
 }
 
 fn is_temp_agent_scratchpad_path<B: NodeCheckoutBackend>(

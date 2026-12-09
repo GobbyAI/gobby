@@ -39,6 +39,12 @@ pub(super) fn fnmatch(name: &str, pattern: &str) -> bool {
     fnmatch_on(name, pattern, cfg!(windows))
 }
 
+/// Whether `name` matches `pattern` as `fnmatch.fnmatchcase(name, pattern)` answers: the
+/// POSIX reading on every platform, with no case folding.
+pub fn fnmatchcase(name: &str, pattern: &str) -> bool {
+    fnmatch_on(name, pattern, false)
+}
+
 /// `os.path.normcase`: `ntpath.normcase` when `windows`, else `posixpath.normcase`.
 fn normcase(text: &str, windows: bool) -> Cow<'_, str> {
     if windows {
