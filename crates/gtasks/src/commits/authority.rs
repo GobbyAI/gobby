@@ -193,14 +193,14 @@ fn display_ref(id: &str, seq: Option<i32>) -> String {
     seq.map_or_else(|| id.to_owned(), |seq| format!("#{seq}"))
 }
 
-/// The verified identity an external call acts with.
+/// The verified identity an external call acts with. A verified caller with neither a
+/// verified session nor Operator standing has no provenance and is refused outright.
+#[derive(Clone, Copy)]
 enum Verified<'a> {
     /// A session principal: the gateway-verified session and its project.
     Session { session: &'a str, project: &'a str },
     /// A sessionless operator key or browser cookie, scoped by its dispatcher.
     Operator { project: &'a str, machine: &'a str },
-    /// A verified caller with neither a verified session nor Operator standing.
-    Unscoped,
 }
 
 fn verified(ctx: &ToolContext) -> Result<Verified<'_>, CommitError> {
@@ -222,7 +222,7 @@ fn verified(ctx: &ToolContext) -> Result<Verified<'_>, CommitError> {
             project: project_id.as_str(),
         },
         // A call carrying a session is a Session principal, never Operator (tasks-family
-        // "Principals"); a key or cookie call's session is unverified, so it stays Unscoped.
+        // "Principals"); a key or cookie call's session is unverified, so it has no standing.
         ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } if ctx.session_id.is_none() => {
             // The dispatcher's project and machine are the Operator's scope; without them
             // the call has no proven scope.
@@ -235,9 +235,73 @@ fn verified(ctx: &ToolContext) -> Result<Verified<'_>, CommitError> {
             }
         }
         ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } | ToolCaller::DaemonOwned { .. } => {
-            Verified::Unscoped
+            return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
         }
     })
+}
+
+/// A Session or Agent principal's provenance: the dispatcher's session, project and machine
+/// and the persisted session all agree with the verified session, and the session runs on
+/// this machine. Returns the session's machine.
+async fn session_provenance(
+    client: &Client,
+    ctx: &ToolContext,
+    session: &str,
+    project: &str,
+    current: &str,
+) -> Result<String, CommitError> {
+    let (Some(dispatched_session), Some(dispatched_project), Some(dispatched_machine)) =
+        (&ctx.session_id, &ctx.project_id, &ctx.machine_id)
+    else {
+        return Err(refused(CALLER_REQUIRED, CALLER_MISSING));
+    };
+    if dispatched_session.as_str() != session {
+        return Err(refused(
+            SCOPE_MISMATCH,
+            format!("Dispatched session {dispatched_session} is not verified session {session}."),
+        ));
+    }
+    if dispatched_project.as_str() != project {
+        return Err(refused(
+            SCOPE_MISMATCH,
+            format!("Dispatched project {dispatched_project} is not verified project {project}."),
+        ));
+    }
+    let Some((recorded_project, recorded_machine)) = session_scope(client, session).await? else {
+        return Err(refused(
+            SCOPE_MISMATCH,
+            format!("Session {session} not found."),
+        ));
+    };
+    if recorded_project.as_deref() != Some(project) {
+        return Err(refused(
+            SCOPE_MISMATCH,
+            format!("Session {session} does not belong to project {project}."),
+        ));
+    }
+    let Some(machine) = recorded_machine else {
+        return Err(missing_machine(session));
+    };
+    if *dispatched_machine != machine {
+        return Err(refused(
+            MACHINE_MISMATCH,
+            format!(
+                "Dispatched machine {dispatched_machine} is not session {session}'s machine \
+                 {machine}."
+            ),
+        ));
+    }
+    // `require_local_machine_id`, before any lane.
+    if machine != current {
+        return Err(refused(
+            MACHINE_MISMATCH,
+            format!(
+                "Project_checkout {project} belongs to machine {machine}, not current machine \
+                 {current}"
+            ),
+        ));
+    }
+    Ok(machine)
 }
 
 /// Admit an auto-link before any scan: the actor's lane, the scope and the checkout.
@@ -289,10 +353,10 @@ pub(crate) async fn authorize_auto_link(
         }
         Actor::External(ctx) => ctx,
     };
-    let (session, verified_project, operator_machine) = match verified(ctx)? {
-        Verified::Session { session, project } => (Some(session), Some(project), None),
-        Verified::Operator { project, machine } => (None, Some(project), Some(machine)),
-        Verified::Unscoped => (None, None, None),
+    let principal = verified(ctx)?;
+    let (session, verified_project) = match principal {
+        Verified::Session { session, project } => (Some(session), project),
+        Verified::Operator { project, .. } => (None, project),
     };
     if let Some(session) = session
         && session != request.session_id
@@ -305,19 +369,32 @@ pub(crate) async fn authorize_auto_link(
             ),
         ));
     }
-    if let Some(verified) = verified_project
-        && verified != project
-    {
+    if verified_project != project {
         return Err(refused(
             SCOPE_MISMATCH,
-            format!("Verified project {verified} cannot act in project {project}."),
+            format!("Verified project {verified_project} cannot act in project {project}."),
         ));
     }
+    // Provenance holds before any lane, for every operation.
+    let caller_machine = match principal {
+        Verified::Session { session, project } => {
+            session_provenance(client, ctx, session, project, current).await?
+        }
+        Verified::Operator { machine, .. } => machine.to_owned(),
+    };
     let Some(reference) = request.task_id else {
-        let Some(machine) = operator_machine else {
+        if session.is_some() {
             return Err(refused(COORDINATOR_LANE, COORDINATOR_ONLY));
-        };
-        return project_scan(client, project, current, machine, cwd, ClaimActor::Operator).await;
+        }
+        return project_scan(
+            client,
+            project,
+            current,
+            &caller_machine,
+            cwd,
+            ClaimActor::Operator,
+        )
+        .await;
     };
     let id = match resolve_mcp_task_reference(client, reference, Some(project)).await? {
         Ok(id) => id,
@@ -347,42 +424,36 @@ pub(crate) async fn authorize_auto_link(
     }
     let seq: Option<i32> = row.try_get(1)?;
     let owner: Option<String> = row.try_get(2)?;
-    let machine = match session {
-        Some(session) => match session_scope(client, session).await? {
-            Some((_, Some(machine))) => Some(machine),
-            _ => return Err(missing_machine(session)),
-        },
-        None => operator_machine.map(str::to_owned),
-    };
     let scope = CheckoutScope {
         task_id: &id,
         project_id: project,
         current_machine: current,
-        caller_machine: machine.as_deref(),
+        caller_machine: Some(&caller_machine),
         project_path: cwd,
     };
     let checkout = resolve_task_repo_path(client, &scope)
         .await?
         .map_err(path_refusal)?;
     let task_ref = display_ref(&id, seq);
-    let claim_actor = if operator_machine.is_some() {
-        ClaimActor::Operator
-    } else {
-        let delegated = match (owner.as_deref(), session) {
-            (Some(owner), Some(caller)) if owner != caller => client
-                .query_opt(DELEGATED, &[&id, &caller, &owner])
-                .await?
-                .is_some(),
-            _ => false,
-        };
-        claim_decision(
-            "auto_link_commits",
-            &task_ref,
-            owner.as_deref(),
-            session,
-            delegated,
-        )?;
-        ClaimActor::Caller(session.map(str::to_owned))
+    let claim_actor = match session {
+        None => ClaimActor::Operator,
+        Some(session) => {
+            let delegated = match owner.as_deref() {
+                Some(owner) if owner != session => client
+                    .query_opt(DELEGATED, &[&id, &session, &owner])
+                    .await?
+                    .is_some(),
+                _ => false,
+            };
+            claim_decision(
+                "auto_link_commits",
+                &task_ref,
+                owner.as_deref(),
+                Some(session),
+                delegated,
+            )?;
+            ClaimActor::Caller(Some(session.to_owned()))
+        }
     };
     let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), id.clone()].into();
     if let Some(seq) = seq {
