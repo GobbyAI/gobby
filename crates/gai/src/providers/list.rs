@@ -1,6 +1,11 @@
 //! The provider list body (Python `GET /api/providers`), independent of HTTP routing.
 
+use std::panic;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use serde_json::{Value, json};
+use tokio::task;
 
 use super::health::WebChatHealth;
 use super::version_gate;
@@ -15,12 +20,23 @@ const GENERIC_LOCAL_UNAVAILABLE_REASON: &str =
     "Generic OpenAI-compatible endpoints are unavailable for web chat";
 
 /// The CLI providers in registry order, then one row per configured Chat Completions
-/// endpoint in configured order.
-pub async fn provider_list_data(ai: &AiState, health: &dyn WebChatHealth) -> Value {
-    let mut providers: Vec<Value> = CLI_PROVIDERS
-        .into_iter()
-        .map(|(name, display_name)| cli_row(ai, health, name, display_name))
-        .collect();
+/// endpoint in configured order. Each CLI `PATH` lookup runs as its own blocking job, so
+/// a slow lookup delays neither the others nor the runtime.
+pub async fn provider_list_data(ai: &Arc<AiState>, health: &dyn WebChatHealth) -> Value {
+    let probes = CLI_PROVIDERS.map(|(name, _)| {
+        let ai = Arc::clone(ai);
+        task::spawn_blocking(move || ai.host().which(name))
+    });
+    let mut providers = Vec::with_capacity(CLI_PROVIDERS.len());
+    for ((name, display_name), probe) in CLI_PROVIDERS.into_iter().zip(probes) {
+        let path = match probe.await {
+            Ok(path) => path,
+            Err(error) if error.is_panic() => panic::resume_unwind(error.into_panic()),
+            // Only a runtime shutdown cancels a blocking job; the provider then reads as absent.
+            Err(_) => None,
+        };
+        providers.push(cli_row(ai, health, name, display_name, path));
+    }
     let endpoints = ai
         .config()
         .map(|config| config.generation_endpoints_in_order())
@@ -34,11 +50,14 @@ pub async fn provider_list_data(ai: &AiState, health: &dyn WebChatHealth) -> Val
     json!({"providers": providers})
 }
 
-fn cli_row(ai: &AiState, health: &dyn WebChatHealth, name: &str, display_name: &str) -> Value {
-    let path = ai
-        .host()
-        .which(name)
-        .map(|path| path.to_string_lossy().into_owned());
+fn cli_row(
+    ai: &AiState,
+    health: &dyn WebChatHealth,
+    name: &str,
+    display_name: &str,
+    path: Option<PathBuf>,
+) -> Value {
+    let path = path.map(|path| path.to_string_lossy().into_owned());
     let agy = (name == "agy").then(|| version_gate::peek(ai));
     let (available, startup_error) = match &agy {
         Some(record) if path.is_none() || !record.supported => (false, Some(record.reason.clone())),
