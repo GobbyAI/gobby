@@ -1,9 +1,16 @@
 //! Definition-controlled mailbox admission (Python `agents/team_communications.py`).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use gobby_core::capabilities::holds_capability;
+use gobby_core::domain_error::DomainError;
+use gobby_core::mcp::ToolCaller;
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use super::mailbox::{Mailbox, WakeOutcome};
 
 /// The error code of a direct send the recipient definition refuses (`RECIPIENT_REFUSED`).
 pub const RECIPIENT_REFUSED: &str = "message_recipient_not_allowed";
@@ -87,4 +94,96 @@ pub fn withheld_recipients(
             ),
         })
         .collect()
+}
+
+/// The error code of a send whose claimed sender the verified caller may not use.
+pub const SENDER_MISMATCH: &str = "send_message_sender_mismatch";
+
+/// The error code of a fanout that resolved no recipient.
+pub const NO_RECIPIENTS: &str = "no_recipients";
+
+/// A send's target selector as the caller names it; references are `#N`,
+/// `<project>#N` or a UUID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Global,
+    Project,
+    Parent,
+    Session(String),
+    Agent(String),
+}
+
+/// One send as the MCP tool receives it. Only `caller` is verified, by the gateway;
+/// every other field is caller input.
+#[derive(Clone, Debug)]
+pub struct SendMessage {
+    pub caller: ToolCaller,
+    pub from_session: Uuid,
+    pub target: Target,
+    pub content: String,
+    pub wake: Option<bool>,
+    pub priority: String,
+    pub message_type: String,
+    pub metadata: Option<Map<String, Value>>,
+    pub project_id: Option<Uuid>,
+}
+
+/// A resolved target selector (Python `MailboxTargetResolution`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolution {
+    pub target: String,
+    pub target_id: Option<Uuid>,
+    pub recipients: Vec<Uuid>,
+    pub fanout: bool,
+    pub selector: Map<String, Value>,
+}
+
+/// The session and definition facts a send reads.
+pub trait SendFacts: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        from_session: Uuid,
+        target: &'a Target,
+        project_id: Option<Uuid>,
+    ) -> BoxFut<'a, Result<Resolution, DomainError>>;
+
+    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>>;
+}
+
+/// A send's outcome (Python `MailboxSendResult`); `error_code` is `None` on success.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SendResult {
+    pub message_ids: Vec<Uuid>,
+    pub recipient_session_ids: Vec<Uuid>,
+    pub broadcast_id: Option<Uuid>,
+    pub target: String,
+    pub target_id: Option<Uuid>,
+    pub selector_metadata: Map<String, Value>,
+    pub wake_session_ids: Vec<Uuid>,
+    pub wakes: Vec<WakeOutcome>,
+    pub error_code: Option<&'static str>,
+    pub error: Option<String>,
+}
+
+/// The admitted mailbox writer.
+pub struct MessagingService {
+    mailbox: Arc<Mailbox>,
+    facts: Arc<dyn SendFacts>,
+    machine_id: Uuid,
+}
+
+impl MessagingService {
+    pub fn new(mailbox: Arc<Mailbox>, facts: Arc<dyn SendFacts>, machine_id: Uuid) -> Self {
+        Self {
+            mailbox,
+            facts,
+            machine_id,
+        }
+    }
+
+    /// Resolve, admit and durably write one send, then dispatch its owed wakes.
+    pub async fn send(&self, request: SendMessage) -> Result<SendResult, DomainError> {
+        let _ = (&self.mailbox, &self.facts, self.machine_id, request);
+        Ok(SendResult::default())
+    }
 }

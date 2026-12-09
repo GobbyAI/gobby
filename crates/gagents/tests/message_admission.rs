@@ -2,12 +2,30 @@
 //! `agents/team_communications.py`, `sessions/mailbox.py` and
 //! `storage/inter_session_messages.py`, over the synthetic definitions of the v3 corpus.
 
-use std::collections::HashSet;
+#[allow(
+    dead_code,
+    reason = "shared with tests/mailbox.rs; this binary uses Fixture::open and RecordingWake only"
+)]
+mod mailbox_support;
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use anyhow::Result;
 use gobby_agents::messaging::admission::{
-    DefinitionFacts, SeatFacts, Sender, admits_sender, withheld_recipients,
+    DefinitionFacts, MessagingService, NO_RECIPIENTS, RECIPIENT_REFUSED, REFUSAL, Resolution,
+    SENDER_MISMATCH, SeatFacts, SendFacts, SendMessage, Sender, Target, admits_sender,
+    withheld_recipients,
 };
-use serde_json::Value;
+use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome};
+use gobby_core::domain_error::DomainError;
+use gobby_core::hub_identity::system_session_id;
+use gobby_core::mcp::{LauncherScope, ToolCaller};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use mailbox_support::{Fixture, RecordingWake};
+use serde_json::{Map, Value, json};
+use tokio_postgres::Client;
 use uuid::Uuid;
 
 /// The synthetic definitions the v3 `agents_mcp_refuse_*` cases install.
@@ -273,4 +291,371 @@ fn fanout_policy_withholds_per_recipient() {
         HashSet::from([restricted.session_id, unresolved.session_id]),
         "agents_mcp_send_project_withholds: only refused recipients are withheld"
     );
+}
+
+/// Resolution and seat facts a test pins; the production binding replaces this.
+struct FixtureFacts {
+    resolution: Resolution,
+    seats: Vec<SeatFacts>,
+}
+
+impl SendFacts for FixtureFacts {
+    fn resolve<'a>(
+        &'a self,
+        _from_session: Uuid,
+        _target: &'a Target,
+        _project_id: Option<Uuid>,
+    ) -> BoxFut<'a, Result<Resolution, DomainError>> {
+        Box::pin(async move { Ok(self.resolution.clone()) })
+    }
+
+    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+        Box::pin(async move {
+            Ok(self
+                .seats
+                .iter()
+                .filter(|seat| ids.contains(&seat.session_id))
+                .cloned()
+                .collect())
+        })
+    }
+}
+
+/// Seed one machine and project with a session row per seat; returns the machine.
+async fn seed(client: &Client, seats: &[SeatFacts]) -> Result<Uuid> {
+    let user = Uuid::new_v4();
+    let machine = Uuid::new_v4();
+    let project = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'admission@example.invalid', 'fixture', 'fixture')",
+            &[&user],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&machine, &user],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'admission-fixture')",
+            &[&project],
+        )
+        .await?;
+    for seat in seats {
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES ($1, $2, $3, 'codex', $4, 'idle')",
+                &[
+                    &seat.session_id,
+                    &seat.session_id.to_string(),
+                    &machine,
+                    &project,
+                ],
+            )
+            .await?;
+    }
+    Ok(machine)
+}
+
+/// Committed rows as (from, to, content, metadata), ordered by recipient.
+async fn rows(client: &Client) -> Result<Vec<(Uuid, Uuid, String, Option<Value>)>> {
+    Ok(client
+        .query(
+            "SELECT from_session, to_session, content, metadata_json
+             FROM inter_session_messages ORDER BY to_session",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect())
+}
+
+fn service(
+    pool: Pool,
+    seats: Vec<SeatFacts>,
+    resolution: Resolution,
+    machine: Uuid,
+) -> (MessagingService, Arc<RecordingWake>) {
+    let pool = Arc::new(pool);
+    let wake = RecordingWake::new(Arc::clone(&pool), Vec::new(), false);
+    let mailbox = Arc::new(Mailbox::new(pool, wake.clone()));
+    let facts = Arc::new(FixtureFacts { resolution, seats });
+    (MessagingService::new(mailbox, facts, machine), wake)
+}
+
+fn session_caller(session: Uuid) -> ToolCaller {
+    ToolCaller::Session {
+        session_id: session.to_string(),
+        user_id: None,
+        project_id: Uuid::nil().to_string(),
+    }
+}
+
+fn request(caller: ToolCaller, from: Uuid, target: Target) -> SendMessage {
+    SendMessage {
+        caller,
+        from_session: from,
+        target,
+        content: "  synthetic hello  ".into(),
+        wake: None,
+        priority: "normal".into(),
+        message_type: "message".into(),
+        metadata: None,
+        project_id: None,
+    }
+}
+
+fn direct(recipient: Uuid) -> Resolution {
+    Resolution {
+        target: "session".into(),
+        target_id: Some(recipient),
+        recipients: vec![recipient],
+        fanout: false,
+        selector: Map::new(),
+    }
+}
+
+fn fanout(target: &str, recipients: Vec<Uuid>) -> Resolution {
+    let mut selector = Map::new();
+    selector.insert("synthetic_selector".into(), json!(target));
+    Resolution {
+        target: target.into(),
+        target_id: None,
+        recipients,
+        fanout: true,
+        selector,
+    }
+}
+
+/// `agents_mcp_refuse_uncapable_to_restricted`: a refused direct send is a result with the
+/// refusal, its target kept, and no row or wake (`sessions/mailbox.py:213-224`).
+#[tokio::test]
+async fn direct_refusal_writes_nothing() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-uncapable-sender"));
+    let recipient = seat(Some("synthetic-restricted-recipient"));
+    let (from, to) = (sender.session_id, recipient.session_id);
+    let seats = vec![sender, recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, direct(to), machine);
+    let result = service
+        .send(request(
+            session_caller(from),
+            from,
+            Target::Session(to.to_string()),
+        ))
+        .await?;
+    assert_eq!(result.error_code, Some(RECIPIENT_REFUSED));
+    assert_eq!(result.error.as_deref(), Some(REFUSAL));
+    assert_eq!(
+        (result.target.as_str(), result.target_id),
+        ("session", Some(to))
+    );
+    assert!(result.message_ids.is_empty() && result.recipient_session_ids.is_empty());
+    assert!(
+        rows(&fixture.client).await?.is_empty(),
+        "a refusal writes no row"
+    );
+    assert!(
+        wake.seen.lock().unwrap().is_empty(),
+        "a refusal wakes nobody"
+    );
+    Ok(())
+}
+
+/// `agents_mcp_send_project_withholds`: fanout persists admitted rows only and counts the
+/// withheld; project fanout stays queued (`sessions/mailbox.py:225-243, 570-587`).
+#[tokio::test]
+async fn fanout_withholds_refused_recipients() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-uncapable-sender"));
+    let open = seat(Some("synthetic-open-recipient"));
+    let restricted = seat(Some("synthetic-restricted-recipient"));
+    let operator = operator();
+    let from = sender.session_id;
+    let mut admitted = vec![open.session_id, operator.session_id];
+    admitted.sort();
+    let resolution = fanout(
+        "project",
+        vec![open.session_id, restricted.session_id, operator.session_id],
+    );
+    let seats = vec![sender, open, restricted, operator];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, resolution, machine);
+    let result = service
+        .send(request(session_caller(from), from, Target::Project))
+        .await?;
+    assert_eq!(result.error_code, None);
+    let mut recipients = result.recipient_session_ids.clone();
+    recipients.sort();
+    assert_eq!(recipients, admitted);
+    assert_eq!(result.selector_metadata["withheld_recipients"], json!(1));
+    assert!(
+        result.wake_session_ids.is_empty(),
+        "project fanout stays queued"
+    );
+    let broadcast_id = result.broadcast_id.expect("fanout carries a broadcast id");
+    let rows = rows(&fixture.client).await?;
+    assert_eq!(
+        rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+        admitted,
+        "only admitted recipients get a row"
+    );
+    for (row_from, _, content, metadata) in &rows {
+        assert_eq!((*row_from, content.as_str()), (from, "synthetic hello"));
+        assert_eq!(
+            metadata.clone().unwrap(),
+            json!({
+                "wake_requested": false,
+                "broadcast_id": broadcast_id.to_string(),
+                "broadcast": {
+                    "target": "project",
+                    "target_id": null,
+                    "selector": {"synthetic_selector": "project", "withheld_recipients": 1},
+                },
+            })
+        );
+    }
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+/// Fanout identity and operator-comms are system-assigned and `wake_requested` is the
+/// server's; other caller metadata is kept (`sessions/mailbox.py:270-290`).
+#[tokio::test]
+async fn caller_metadata_is_not_trusted() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-capable-sender"));
+    let recipient = seat(Some("synthetic-restricted-recipient"));
+    let (from, to) = (sender.session_id, recipient.session_id);
+    let seats = vec![sender, recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, direct(to), machine);
+    let mut send = request(session_caller(from), from, Target::Session(to.to_string()));
+    send.metadata = Some(
+        json!({
+            "broadcast_id": "forged",
+            "broadcast": {"target": "global"},
+            "operator_comms": true,
+            "wake_requested": false,
+            "note": "kept",
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let result = service.send(send).await?;
+    assert_eq!(result.error_code, None);
+    assert_eq!(result.recipient_session_ids, vec![to]);
+    assert_eq!(result.wake_session_ids, vec![to], "a direct send wakes");
+    assert_eq!(result.broadcast_id, None);
+    let rows = rows(&fixture.client).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, "synthetic hello", "content is stripped");
+    assert_eq!(
+        rows[0].3.clone().unwrap(),
+        json!({"note": "kept", "wake_requested": true})
+    );
+    assert_eq!(*wake.seen.lock().unwrap(), result.message_ids);
+    assert_eq!(result.wakes.len(), 1);
+    Ok(())
+}
+
+/// `agents_mcp_send_project_no_recipient`: an empty fanout is a `no_recipients` result with
+/// its broadcast id and no row (`sessions/mailbox.py:247-265`).
+#[tokio::test]
+async fn empty_fanout_reports_no_recipients() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-open-recipient"));
+    let from = sender.session_id;
+    let seats = vec![sender];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, fanout("global", Vec::new()), machine);
+    let result = service
+        .send(request(session_caller(from), from, Target::Global))
+        .await?;
+    assert_eq!(result.error_code, Some(NO_RECIPIENTS));
+    assert_eq!(
+        result.error.as_deref(),
+        Some("No recipients matched the target selector.")
+    );
+    assert!(result.broadcast_id.is_some());
+    assert!(rows(&fixture.client).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+/// Only verified daemon execution sends as the system session; it then reaches any seat
+/// (`agent_messaging.py:281-289`, `team_communications.py:83-85`).
+#[tokio::test]
+async fn system_sender_requires_daemon_execution() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let recipient = seat(None);
+    let to = recipient.session_id;
+    let seats = vec![recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let system = system_session_id(machine);
+    let (service, wake) = service(fixture.pool, seats, direct(to), machine);
+    let forged = service
+        .send(request(
+            session_caller(to),
+            system,
+            Target::Session(to.to_string()),
+        ))
+        .await?;
+    assert_eq!(forged.error_code, Some(SENDER_MISMATCH));
+    assert!(
+        rows(&fixture.client).await?.is_empty(),
+        "a mismatch writes no row"
+    );
+    let daemon = ToolCaller::DaemonOwned {
+        launcher: LauncherScope::Unbound,
+    };
+    let sent = service
+        .send(request(daemon, system, Target::Session(to.to_string())))
+        .await?;
+    assert_eq!(
+        sent.error_code, None,
+        "the daemon reaches an unresolved seat"
+    );
+    let rows = rows(&fixture.client).await?;
+    assert_eq!(
+        rows.iter().map(|row| (row.0, row.1)).collect::<Vec<_>>(),
+        vec![(system, to)],
+        "the system session row exists for the daemon's message"
+    );
+    assert_eq!(*wake.seen.lock().unwrap(), sent.message_ids);
+    Ok(())
+}
+
+/// `agents_mcp_send_spawned_as_other`: an agent caller sends as its own session only
+/// (`agent_messaging.py:323-335`).
+#[tokio::test]
+async fn spawned_caller_sends_as_itself_only() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let agent = seat(Some("synthetic-capable-sender"));
+    let other = seat(Some("synthetic-capable-sender"));
+    let recipient = seat(Some("synthetic-open-recipient"));
+    let (me, them, to) = (agent.session_id, other.session_id, recipient.session_id);
+    let seats = vec![agent, other, recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, _wake) = service(fixture.pool, seats, direct(to), machine);
+    let caller = ToolCaller::Agent {
+        session_id: me.to_string(),
+        user_id: None,
+        project_id: Uuid::nil().to_string(),
+        agent_run_id: Some("synthetic-run".into()),
+    };
+    let result = service
+        .send(request(caller, them, Target::Session(to.to_string())))
+        .await?;
+    assert_eq!(result.error_code, Some(SENDER_MISMATCH));
+    assert!(rows(&fixture.client).await?.is_empty());
+    Ok(())
 }
