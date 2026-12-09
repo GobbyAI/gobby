@@ -442,6 +442,18 @@ pub async fn acknowledge_in(
     session_id: Uuid,
     represented_ids: &[Uuid],
 ) -> Result<Vec<Uuid>, TransactionError> {
-    let _ = (tx, session_id, represented_ids);
-    Ok(Vec::new())
+    if represented_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = tx
+        .query(
+            "UPDATE inter_session_messages SET delivered_at = now() \
+             WHERE to_session = $1 AND delivered_at IS NULL AND id = ANY($2) \
+             RETURNING id",
+            &[&session_id, &represented_ids],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| row.try_get(0).map_err(TransactionError::from))
+        .collect()
 }
