@@ -5,6 +5,7 @@ pub mod graph;
 mod http;
 mod model;
 pub mod search;
+pub mod session_reads;
 mod store;
 mod write;
 

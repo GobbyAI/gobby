@@ -6,6 +6,8 @@ mod graph_reads;
 mod search;
 #[path = "search_graph_transport.rs"]
 mod search_graph_transport;
+#[path = "session_reads.rs"]
+mod session_reads;
 #[path = "writes.rs"]
 mod writes;
 
