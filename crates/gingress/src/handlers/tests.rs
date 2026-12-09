@@ -254,3 +254,82 @@ fn session_end_auto_link_enqueues_resolved_job_and_records_failure() {
     assert_eq!(enqueue_auto_link(None, Some(job)), AutoLinkOutcome::Skipped);
     assert_eq!(success.jobs.borrow().len(), 1);
 }
+
+#[test]
+fn agent_run_terminal_outcomes_with_mock_port() {
+    use std::{
+        cell::RefCell,
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::session_end::{
+        AgentRunTermination, AgentRunTerminationRequest, LifecycleError, RunTerminalOutcome,
+        TerminalAction,
+    };
+
+    struct FakeTerminalPort {
+        requests: RefCell<Vec<(String, String, String, Option<String>, u64, u64)>>,
+        outcome: Result<Option<RunTerminalOutcome>, LifecycleError>,
+    }
+    impl AgentRunTermination for FakeTerminalPort {
+        async fn terminate(
+            &self,
+            request: AgentRunTerminationRequest<'_>,
+        ) -> Result<Option<RunTerminalOutcome>, LifecycleError> {
+            let action = match request.action {
+                TerminalAction::Complete => "complete".to_owned(),
+                TerminalAction::Fail { reason } => format!("fail: {reason}"),
+            };
+            self.requests.borrow_mut().push((
+                request.run_id.to_owned(),
+                request.session_id.to_owned(),
+                action,
+                request.result.map(str::to_owned),
+                request.tool_calls_count,
+                request.turns_used,
+            ));
+            self.outcome.clone()
+        }
+    }
+
+    let mut context = Context::from_waker(Waker::noop());
+    for (action, expected_action, outcome) in [
+        (
+            TerminalAction::Complete,
+            "complete",
+            Ok(Some(RunTerminalOutcome {
+                persisted_status: "completed".to_owned(),
+            })),
+        ),
+        (TerminalAction::Fail { reason: "example" }, "fail: example", Ok(None)),
+        (TerminalAction::Complete, "complete", Err(LifecycleError::Unavailable)),
+    ] {
+        let port = FakeTerminalPort {
+            requests: RefCell::new(Vec::new()),
+            outcome: outcome.clone(),
+        };
+        let request = AgentRunTerminationRequest {
+            run_id: "run-example",
+            session_id: "session-example",
+            action,
+            result: Some("example result"),
+            tool_calls_count: 3,
+            turns_used: 2,
+        };
+        let mut future = pin!(port.terminate(request));
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(outcome));
+        assert_eq!(
+            port.requests.borrow().as_slice(),
+            &[(
+                "run-example".to_owned(),
+                "session-example".to_owned(),
+                expected_action.to_owned(),
+                Some("example result".to_owned()),
+                3,
+                2,
+            )]
+        );
+    }
+}
