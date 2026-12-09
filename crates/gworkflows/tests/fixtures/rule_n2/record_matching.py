@@ -479,6 +479,22 @@ REGEX_CATEGORIES = (
     # Whitespace: re's `\s` includes the information separators \x1c-\x1f.
     ("whitespace-separator", "printf a\x1cb", r"^printf a\sb", None, True),
     ("whitespace-separator-exemption", "printf a\x1fb", r"^printf", r"a\sb", False),
+    # Each separator inside single quotes: the quoted pattern reads only the command as
+    # written, so the row turns on `\s` itself and never on how a subject is split.
+    *(
+        row
+        for code in (0x1C, 0x1D, 0x1E, 0x1F)
+        for row in (
+            (f"whitespace-quoted-{code:x}", f"printf 'a{code:c}b'", r"^printf 'a\sb'", None, True),
+            (
+                f"whitespace-quoted-{code:x}-exemption",
+                f"printf 'a{code:c}b'",
+                r"^printf",
+                r"'a\sb'",
+                False,
+            ),
+        )
+    ),
     # Verbose mode keeps a space inside a character class.
     ("verbose-class-space", "printf x", r"(?x)^printf[ a]x", None, True),
     ("verbose-class-space-exemption", "printf x", r"^printf", r"(?x)printf[ a]x", False),
