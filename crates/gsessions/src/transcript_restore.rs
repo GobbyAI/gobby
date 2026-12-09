@@ -138,11 +138,13 @@ impl Staged {
         let Some(mut file) = self.file.as_ref() else {
             return Err(RestoreError::Io(io::Error::other("staged file closed")));
         };
+        // flate2 reports a bad header as InvalidInput and a bad body or trailer as
+        // InvalidData; a truncated stream ends in UnexpectedEof.
         let bytes =
             decompress_archive(&mut source, &mut file).map_err(|error| match error.kind() {
-                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                    RestoreError::CorruptArchive
-                }
+                io::ErrorKind::InvalidInput
+                | io::ErrorKind::InvalidData
+                | io::ErrorKind::UnexpectedEof => RestoreError::CorruptArchive,
                 _ => RestoreError::Io(error),
             })?;
         file.sync_all().map_err(RestoreError::Io)?;
