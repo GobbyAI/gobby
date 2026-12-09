@@ -55,15 +55,27 @@ pub fn minimum_additional_context_limit() -> usize {
 }
 
 fn continuation(queue: &VecDeque<ContextPiece>, skip: usize, limit: usize) -> String {
-    let remaining = queue.len() - skip;
+    breadcrumb(
+        queue.iter().skip(skip).map(ContextPiece::label),
+        queue.len() - skip,
+        limit,
+    )
+}
+
+/// Name whole labels in order within the label budget and count the rest of the
+/// `remaining` pieces, which may include pieces that have no label here.
+fn breadcrumb<'a>(
+    labels: impl Iterator<Item = Cow<'a, str>>,
+    remaining: usize,
+    limit: usize,
+) -> String {
     if remaining == 0 {
         return String::new();
     }
     let mut text = String::from(CONTINUATION_PREFIX);
     let mut named = 0;
     let mut used = 0;
-    for piece in queue.iter().skip(skip) {
-        let label = piece.label();
+    for label in labels {
         let cost = label.chars().count() + if named > 0 { 2 } else { 0 };
         if used + cost > label_budget(limit) {
             break;
@@ -182,23 +194,29 @@ fn page(
 /// (number 0, total 0) when its text fits the page room, otherwise its numbered pages.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "red: staged context paging lands with the fix")
+    expect(dead_code, reason = "the staged context queue is not wired yet")
 )]
 pub(crate) fn split_context_piece(
-    _part: &str,
-    _body: &str,
-    _limit: usize,
+    part: &str,
+    body: &str,
+    limit: usize,
 ) -> Result<Vec<ContextPiece>, ContextError> {
-    Err(ContextError::Unpageable(
-        "red: staged context paging lands with the fix".to_owned(),
-    ))
+    if body.chars().count() <= page_room(limit) {
+        return Ok(vec![ContextPiece {
+            part: part.to_owned(),
+            body: body.to_owned(),
+            number: 0,
+            total: 0,
+        }]);
+    }
+    page(part, body, limit, 1)
 }
 
 /// One delivery of staged context: the shipped text with its continuation breadcrumb,
 /// and the ids of exactly the pieces it carries.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "red: staged context rendering lands with the fix")
+    expect(dead_code, reason = "the staged context queue is not wired yet")
 )]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct StagedContextDelivery {
@@ -207,19 +225,64 @@ pub(crate) struct StagedContextDelivery {
 }
 
 /// Render an ordered prefix of staged pieces whole, two newlines apart, ending with a
-/// breadcrumb for the deferred pieces plus `queued_after` caller-withheld ones.
+/// breadcrumb for the deferred pieces plus `queued_after` caller-withheld ones. A piece is
+/// never paged again or clipped: the first one that does not fit, with the breadcrumb for
+/// everything after it, defers with every later piece. When no piece fits at all, the
+/// caller keeps its whole queue.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "red: staged context rendering lands with the fix")
+    expect(dead_code, reason = "the staged context queue is not wired yet")
 )]
 pub(crate) fn render_staged_context(
-    _pieces: &[(String, ContextPiece)],
-    _queued_after: usize,
-    _limit: usize,
+    pieces: &[(String, ContextPiece)],
+    queued_after: usize,
+    limit: usize,
 ) -> Result<StagedContextDelivery, ContextError> {
-    Err(ContextError::Unpageable(
-        "red: staged context rendering lands with the fix".to_owned(),
-    ))
+    let rest = |from: usize| {
+        breadcrumb(
+            pieces[from..].iter().map(|(_, piece)| piece.label()),
+            pieces.len() - from + queued_after,
+            limit,
+        )
+    };
+    let mut text = String::new();
+    let mut text_chars = 0;
+    let mut shipped = 0;
+    for (_, piece) in pieces {
+        let body = piece.text();
+        let separator = if text.is_empty() { "" } else { "\n\n" };
+        let candidate_chars = text_chars + separator.len() + body.chars().count();
+        let after = rest(shipped + 1);
+        let breadcrumb_chars = if after.is_empty() {
+            0
+        } else {
+            2 + after.chars().count()
+        };
+        if candidate_chars + breadcrumb_chars > limit {
+            break;
+        }
+        text.push_str(separator);
+        text.push_str(&body);
+        text_chars = candidate_chars;
+        shipped += 1;
+    }
+    if let (0, Some((_, head))) = (shipped, pieces.first()) {
+        return Err(ContextError::InsufficientPageRoom(format!(
+            "additionalContext limit {limit} is too small to ship {}",
+            head.label()
+        )));
+    }
+    let after = rest(shipped);
+    if !after.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&after);
+    }
+    Ok(StagedContextDelivery {
+        text,
+        shipped_ids: pieces[..shipped].iter().map(|(id, _)| id.clone()).collect(),
+    })
 }
 
 pub(crate) struct ContextDelivery {
