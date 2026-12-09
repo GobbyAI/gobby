@@ -608,3 +608,42 @@ fn hub_git_metadata_unreadable_never_reads_as_another_repository() {
     let mismatches = mismatches(rows);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// SECURITY: a `.git` marker link whose chain is longer than the kernel's stat follows
+/// (ELOOP) but resolves to a gitdir directory or gitdir file is unreadable metadata, never
+/// no checkout. Python's stat met ELOOP and read the path as external. A chain within the
+/// limit still classifies, and a dangling chain still reads as no checkout.
+#[test]
+fn hub_git_marker_past_the_link_limit_never_reads_as_no_checkout() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let marker_link = |name: &str, target: PathBuf| {
+        tree.dir(name);
+        tree.link(&format!("{name}/.git"), &target);
+    };
+    marker_link("m1", tree.chain("a", &project.join(".git"), 60));
+    let gitdir = tree.dir("project/.git/worktrees/m2");
+    fs::write(gitdir.join("commondir"), "../..\n").expect("write commondir");
+    let marker = tree.file("m2-marker", &format!("gitdir: {}\n", text(&gitdir)));
+    marker_link("m2", tree.chain("b", &marker, 60));
+    marker_link("m3", tree.chain("c", &project.join(".git"), 20));
+    marker_link("m4", tree.chain("d", &tree.path("missing-marker"), 60));
+    let control = |id, worktree: &str, touches| {
+        let target = tree.path(worktree).join("file.txt");
+        (
+            id,
+            write_event(&target, &project, Some(&project)),
+            mutation(touches),
+            mutation(touches),
+        )
+    };
+    let rows = vec![
+        worktree_row(&tree, &project, "chain-60-gitdir", "m1"),
+        worktree_row(&tree, &project, "chain-60-gitdir-file", "m2"),
+        // Controls.
+        control("chain-20-gitdir", "m3", true),
+        control("chain-60-dangling", "m4", false),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
