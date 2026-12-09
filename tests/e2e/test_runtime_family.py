@@ -346,10 +346,12 @@ def _typed_backend_down(response: httpx.Response) -> bool:
         return False
     body = response.json()
     backend = body.get("backend")
-    if not isinstance(backend, dict):
+    if not isinstance(backend, dict) or not isinstance(backend.get("target"), str):
         return False
-    for live_only in ("wait", "admission"):
-        backend.pop(live_only, None)
+    if not isinstance(backend.pop("wait", ""), str):
+        return False
+    if not isinstance(backend.pop("admission", {}), dict):
+        return False
     backend["target"] = "@mask@"
     return bool(body == pinned["body"])
 
