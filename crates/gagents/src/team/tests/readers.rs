@@ -251,3 +251,78 @@ fn managed_task_team_scopes_a_bound_manager_to_its_team_and_pods() {
         Ok(None)
     );
 }
+
+#[test]
+fn seat_team_ends_a_cyclic_resume_chain() {
+    // run-a resumed run-b, which names run-a again: the walk visits each run once, so the
+    // original run-b's parent, E1's runbook, still comes first.
+    let fixture = RecordedAdmission::with_epic();
+    fixture.set_own_record(asdict(&leaf_team()));
+    seat(&fixture, "s-cyclic", "run-a", "s-manager");
+    fixture.edit(|state| {
+        state.runs_by_session.insert(
+            "s-cyclic".to_owned(),
+            run("run-a", "s-manager", Some("run-b")),
+        );
+        state.runs_by_session.insert(
+            "s-cyclic-launch".to_owned(),
+            run("run-b", "s-caller", Some("run-a")),
+        );
+    });
+    assert_eq!(
+        block_on(seat_team(&fixture, "s-cyclic")),
+        Ok(Some(leaf_team()))
+    );
+}
+
+#[test]
+fn seat_team_climbs_at_most_five_sessions_to_its_runbook() {
+    // s-hop1 to s-hop4 are agent sessions below E1's runbook s-caller.
+    let fixture = RecordedAdmission::base();
+    fixture.set_own_record(asdict(&leaf_team()));
+    fixture.edit(|state| {
+        for (id, parent) in [
+            ("s-hop0", "s-hop1"),
+            ("s-hop1", "s-hop2"),
+            ("s-hop2", "s-hop3"),
+            ("s-hop3", "s-hop4"),
+            ("s-hop4", "s-caller"),
+            ("s-near", "s-hop1"),
+            ("s-far", "s-hop0"),
+        ] {
+            let mut hop = session(id, "agent", &format!("ext-{id}"), Some(P1));
+            hop.parent_session_id = Some(parent.to_owned());
+            state.sessions.insert(id.to_owned(), hop);
+        }
+    });
+    // From s-near the runbook is the fifth session checked; from s-far it would be the sixth.
+    assert_eq!(
+        block_on(seat_team(&fixture, "s-near")),
+        Ok(Some(leaf_team()))
+    );
+    assert_eq!(block_on(seat_team(&fixture, "s-far")), Ok(None));
+}
+
+#[test]
+fn managed_task_team_refuses_a_closed_leaf() {
+    // The leaf's pod is still live, but the leaf closed: the open-descendants read no longer
+    // lists it below the epic, so the manager does not reach the pod.
+    let fixture = RecordedAdmission::with_epic();
+    admitted(&fixture, "step-admit-7", &pod_binding());
+    assert_eq!(
+        block_on(managed_task_team(&fixture, "s-manager", "t-leaf")),
+        Ok(Some(pod_binding()))
+    );
+    fixture.edit(|state| {
+        state
+            .tasks
+            .get_mut("t-leaf")
+            .expect("the base fixture holds the leaf")
+            .closed = true;
+        state.descendants.insert("t-epic".to_owned(), Vec::new());
+    });
+    assert_eq!(
+        block_on(managed_task_team(&fixture, "s-manager", "t-leaf")),
+        Ok(None)
+    );
+}
