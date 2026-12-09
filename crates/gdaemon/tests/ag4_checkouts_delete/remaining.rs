@@ -372,3 +372,20 @@ async fn recovery_keeps_failed_row_and_attempts_the_next_row() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unregistered_checkout_path_reports_deferred_adoption() -> Result<()> {
+    for kind in [Kind::Worktree, Kind::Clone] {
+        let fixture = Fixture::open(kind).await?;
+        let (path, code) = match kind {
+            Kind::Worktree => ("worktree_path", "worktree_adoption_not_bound"),
+            Kind::Clone => ("clone_path", "clone_adoption_not_bound"),
+        };
+        let unregistered = fixture.checkout.with_file_name("unregistered-fixture");
+        let reply = fixture.mcp_delete(&json!({(path):unregistered})).await;
+        assert_eq!(reply["structuredContent"]["class"], "unavailable");
+        assert_eq!(reply["structuredContent"]["message"], code);
+        assert_eq!(fixture.row_status().await?, Some("active".into()));
+    }
+    Ok(())
+}
