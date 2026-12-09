@@ -92,7 +92,7 @@ async fn attach<S: SessionsHost>(
     let (parts, body) = request.into_parts();
     attach_answer(&host, &reference, &parts, body)
         .await
-        .unwrap_or_else(|refused| refused)
+        .unwrap_or_else(|refused| *refused)
 }
 
 async fn attach_answer<S: SessionsHost>(
@@ -100,7 +100,7 @@ async fn attach_answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Response<Body>> {
+) -> Result<Response<Body>, Box<Response<Body>>> {
     admit(admission::of(parts)).map_err(Refusal::into_response)?;
     let bytes = to_bytes(body, usize::MAX)
         .await
@@ -109,10 +109,10 @@ async fn attach_answer<S: SessionsHost>(
         .and_then(|body| selected_terminal(body).map_err(unprocessable))
         .map_err(|(status, body)| json_response(status, &body))?;
     if !host.presents_recovery_key(parts) {
-        return Err(detail(
+        return Err(Box::new(detail(
             StatusCode::FORBIDDEN,
             "Local operator recovery key required",
-        ));
+        )));
     }
     let services = host.session_services().ok_or_else(unavailable)?;
     let repair = services.terminal_repair().ok_or_else(unavailable)?;
@@ -135,10 +135,10 @@ async fn attach_answer<S: SessionsHost>(
         .map_err(|_| internal_error())?;
     let (session_id, source) = found.map_err(|error| detail(StatusCode::NOT_FOUND, &error))?;
     if source != "codex" {
-        return Err(detail(
+        return Err(Box::new(detail(
             StatusCode::BAD_REQUEST,
             "Native repair requires a Codex session",
-        ));
+        )));
     }
     let binding = repair
         .0

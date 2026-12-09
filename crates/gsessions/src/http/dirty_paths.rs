@@ -54,7 +54,7 @@ async fn approve<S: SessionsHost>(
     let (parts, body) = request.into_parts();
     answer(&host, &reference, &parts, body)
         .await
-        .unwrap_or_else(|refused| refused)
+        .unwrap_or_else(|refused| *refused)
 }
 
 async fn answer<S: SessionsHost>(
@@ -62,7 +62,7 @@ async fn answer<S: SessionsHost>(
     reference: &str,
     parts: &Parts,
     body: Body,
-) -> Result<Response<Body>, Response<Body>> {
+) -> Result<Response<Body>, Box<Response<Body>>> {
     let admission = admission::of(parts);
     admit(admission).map_err(Refusal::into_response)?;
     let bytes = to_bytes(body, usize::MAX)
@@ -75,7 +75,10 @@ async fn answer<S: SessionsHost>(
         user_id, key_id, ..
     }) = admission
     else {
-        return Err(detail(StatusCode::FORBIDDEN, "Operator API key required"));
+        return Err(Box::new(detail(
+            StatusCode::FORBIDDEN,
+            "Operator API key required",
+        )));
     };
     let services = host.session_services().ok_or_else(unavailable)?;
     let pool = services.pool();
@@ -100,9 +103,9 @@ async fn answer<S: SessionsHost>(
     match approve_dirty_paths(pool, machine_id, session_id, approval).await {
         Ok(answer) => Ok(json_response(StatusCode::OK, &answer)),
         Err(refused) if refused.class() == DomainErrorClass::Validation => {
-            Err(detail(StatusCode::BAD_REQUEST, refused.message()))
+            Err(Box::new(detail(StatusCode::BAD_REQUEST, refused.message())))
         }
-        Err(_) => Err(internal_error()),
+        Err(_) => Err(Box::new(internal_error())),
     }
 }
 
