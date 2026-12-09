@@ -65,7 +65,9 @@ fn droid_cases_replay_equal() {
             }
             "outbound" => (
                 Some(Value::Object(
-                    adapter.translate_response(hook, response_from_row(&row.raw)),
+                    adapter
+                        .translate_response(hook, response_from_row(&row.raw))
+                        .expect("recorded response fits"),
                 )),
                 Some(row.expect["output"].clone()),
             ),
@@ -183,14 +185,16 @@ fn droid_local_wait_and_cancel_require_matching_transcript() {
 #[test]
 fn droid_block_wins_and_does_not_rewrite() {
     use gobby_workflows::event::{HookDecision, HookResponse};
-    let actual = DroidAdapter::new(EpochScope::Local, &NoHelp).translate_response(
-        "PreToolUse",
-        HookResponse {
-            decision: HookDecision::Block,
-            reason: Some("Fixture policy block.".into()),
-            ..HookResponse::default()
-        },
-    );
+    let actual = DroidAdapter::new(EpochScope::Local, &NoHelp)
+        .translate_response(
+            "PreToolUse",
+            HookResponse {
+                decision: HookDecision::Block,
+                reason: Some("Fixture policy block.".into()),
+                ..HookResponse::default()
+            },
+        )
+        .expect("short response fits");
     assert_eq!(
         Value::Object(actual),
         json!({
@@ -233,15 +237,19 @@ fn droid_observing_response_never_blocks() {
     ];
     let mut differences = Vec::new();
     for (id, hook, expected) in cases {
-        let actual = Value::Object(adapter.translate_response(
-            hook,
-            HookResponse {
-                decision: HookDecision::Block,
-                reason: Some("Fixture policy block.".into()),
-                context: Some("Fixture context.".into()),
-                ..HookResponse::default()
-            },
-        ));
+        let actual = Value::Object(
+            adapter
+                .translate_response(
+                    hook,
+                    HookResponse {
+                        decision: HookDecision::Block,
+                        reason: Some("Fixture policy block.".into()),
+                        context: Some("Fixture context.".into()),
+                        ..HookResponse::default()
+                    },
+                )
+                .expect("short response fits"),
+        );
         if actual != expected {
             differences.push(format!("{id}: expected {expected}, got {actual}"));
         }
@@ -301,4 +309,23 @@ fn droid_help_uses_generic_routing_seam() {
         assert_eq!(event.data["prompt"], expected);
     }
     assert!(backend.is_complete());
+}
+
+#[test]
+fn droid_unqueued_overflow_returns_typed_error() {
+    use gobby_ingress::adapters::{
+        context_delivery::ADDITIONAL_CONTEXT_LIMIT, degradation::ContextError,
+    };
+    use gobby_workflows::event::HookResponse;
+    let paragraph = "Example context paragraph.\n\n";
+    let response = HookResponse {
+        context: Some(paragraph.repeat(ADDITIONAL_CONTEXT_LIMIT / paragraph.len() + 1)),
+        ..HookResponse::default()
+    };
+    let actual =
+        DroidAdapter::new(EpochScope::Local, &NoHelp).translate_response("PostToolUse", response);
+    assert!(
+        matches!(actual, Err(ContextError::QueueUnavailable(_))),
+        "context without a queue must not be silently shortened"
+    );
 }

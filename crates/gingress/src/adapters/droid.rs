@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use crate::envelope::AdapterDelivery;
 
-use super::help_routing::HelpRouting;
+use super::{degradation::ContextError, help_routing::HelpRouting};
 
 /// Droid hook translation with caller-admitted transcript input.
 pub struct DroidAdapter<'a> {
@@ -36,7 +36,7 @@ impl<'a> DroidAdapter<'a> {
         &self,
         _hook_type: &str,
         _response: HookResponse,
-    ) -> Map<String, Value> {
-        Map::new()
+    ) -> Result<Map<String, Value>, ContextError> {
+        Ok(Map::new())
     }
 }
