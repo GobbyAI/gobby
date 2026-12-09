@@ -411,3 +411,150 @@ async fn response_and_effect_plan_preserve_aggregation_and_fields() {
         Some(&Value::from("updated"))
     );
 }
+
+#[tokio::test]
+async fn complete_assistant_value_reaches_observational_rule() {
+    let mut repo = Repository::new(vec![row(
+        1,
+        "fixture-note",
+        10,
+        None,
+        json!({"event": "turn_end", "when": "assistant_response_matches_any(['Final sample note']) != None",
+            "effects": [{"type": "set_variable", "variable": "sample_note_seen", "value": true}]}),
+    )]);
+    let text = "An ordinary sample paragraph. ".repeat(512);
+    let mut input = PassInput {
+        event: RuleTriggerEvent::TurnEnd,
+        data: Map::from_iter([("response".into(), json!(format!("{text}Final sample note")))]),
+        ..PassInput::default()
+    };
+    let mut driver = subject();
+    let result = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(
+        result.eager_changes.get("sample_note_seen"),
+        Some(&json!(true))
+    );
+
+    input.data.insert("response".into(), json!(text));
+    let result = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert!(!result.eager_changes.contains_key("sample_note_seen"));
+}
+
+#[tokio::test]
+async fn invalid_block_pattern_is_reported_and_keeps_policy_active() {
+    let mut definition = block("Invalid sample configuration");
+    definition["effects"][0]["command_pattern"] = json!("[");
+    let mut repo = Repository::new(vec![row(1, "fixture-invalid", 10, None, definition)]);
+    let input = PassInput {
+        data: Map::from_iter([
+            ("tool_name".into(), json!("Bash")),
+            ("tool_input".into(), json!({"command": "echo sample"})),
+        ]),
+        ..PassInput::default()
+    };
+    let mut driver = subject();
+    let report = driver.load(&mut repo, &input).await.unwrap();
+    assert_eq!(report.invalid, 1);
+    assert!(report.diagnostics.iter().any(|message| {
+        message.contains("fixture-invalid") && message.to_lowercase().contains("pattern")
+    }));
+    let result = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(result.outcome, Outcome::Block);
+    assert!(
+        result
+            .response
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("fixture-invalid"))
+    );
+
+    let mut empty = Repository::new(vec![]);
+    assert_eq!(
+        subject()
+            .evaluate(&mut empty, &input)
+            .await
+            .unwrap()
+            .outcome,
+        Outcome::ZeroMatch
+    );
+}
+
+#[tokio::test]
+async fn invalid_optional_policy_pattern_cannot_grant_authorization() {
+    let mut definition = block("Sample policy");
+    definition["effects"][0]["command_pattern"] = json!("sample");
+    let input = PassInput {
+        data: Map::from_iter([
+            ("tool_name".into(), json!("Bash")),
+            ("tool_input".into(), json!({"command": "echo sample"})),
+        ]),
+        ..PassInput::default()
+    };
+    let mut valid = Repository::new(vec![row(1, "fixture-policy", 10, None, definition.clone())]);
+    let mut driver = subject();
+    assert_eq!(
+        driver.evaluate(&mut valid, &input).await.unwrap().outcome,
+        Outcome::Block
+    );
+
+    definition["effects"][0]["command_not_pattern"] = json!("[");
+    let mut invalid = Repository::new(vec![row(1, "fixture-policy", 10, None, definition)]);
+    let mut driver = subject();
+    let report = driver.load(&mut invalid, &input).await.unwrap();
+    assert_eq!(report.invalid, 1);
+    assert_eq!(
+        driver.evaluate(&mut invalid, &input).await.unwrap().outcome,
+        Outcome::Block
+    );
+}
+
+#[tokio::test]
+async fn caller_metadata_reaches_observational_rule() {
+    let mut repo = Repository::new(vec![row(
+        1,
+        "fixture-metadata",
+        10,
+        None,
+        json!({"event": "turn_end", "when": "event.metadata.sample_label == 'sample'",
+            "effects": [{"type": "set_variable", "variable": "sample_label_seen", "value": true}]}),
+    )]);
+    let mut input = PassInput {
+        event: RuleTriggerEvent::TurnEnd,
+        metadata: Map::from_iter([("sample_label".into(), json!("sample"))]),
+        ..PassInput::default()
+    };
+    let mut driver = subject();
+    let result = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(
+        result.eager_changes.get("sample_label_seen"),
+        Some(&json!(true))
+    );
+    input.metadata.insert("sample_label".into(), json!("other"));
+    let result = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert!(!result.eager_changes.contains_key("sample_label_seen"));
+}
+
+#[tokio::test]
+async fn invalid_policy_diagnostic_names_rule_and_reason() {
+    let mut definition = block("Malformed sample configuration");
+    definition["effects"][0]["command_pattern"] = json!("(");
+    let mut repo = Repository::new(vec![row(1, "fixture-malformed", 10, None, definition)]);
+    let report = subject()
+        .load(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+    assert!(report.diagnostics.iter().any(|message| {
+        message.contains("fixture-malformed") && message.to_lowercase().contains("pattern")
+    }));
+    assert_eq!(report.invalid, 1);
+
+    let mut definition = block("Valid sample configuration");
+    definition["effects"][0]["command_pattern"] = json!("sample");
+    let mut repo = Repository::new(vec![row(1, "fixture-valid", 10, None, definition)]);
+    let report = subject()
+        .load(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+    assert_eq!(report.invalid, 0);
+    assert!(report.diagnostics.is_empty());
+}
