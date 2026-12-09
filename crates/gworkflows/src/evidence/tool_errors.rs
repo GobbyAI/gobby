@@ -104,27 +104,21 @@ impl fmt::Debug for ErrorSnippet {
 pub enum PublicDiagnostic {
     /// No public diagnostic: serializes to `""`.
     Empty,
-    /// A structured or opaque failure: the fixed message, reason and class, plus the
-    /// `task_id` the tool result carried, when it is a valid identifier.
-    ToolFailure {
-        /// The result's `task_id` when it passes [`public_task_id`]; otherwise omitted.
-        task_id: Option<String>,
-    },
+    /// A structured or opaque failure: the fixed message, reason and class alone. Nothing the
+    /// tool result supplies crosses, its `task_id` included: that is unauthenticated input.
+    ToolFailure,
 }
 
 impl PublicDiagnostic {
-    /// `""`, or `{"message", "reason", "class"}` with `task_id` when the result carried one.
+    /// `""`, or `{"message", "reason", "class"}`.
     pub fn to_json(&self) -> Value {
         match self {
             Self::Empty => Value::String(String::new()),
-            Self::ToolFailure { task_id } => {
+            Self::ToolFailure => {
                 let mut fields = Map::new();
                 fields.insert("message".to_string(), Value::from(PUBLIC_MESSAGE));
                 fields.insert("reason".to_string(), Value::from(PUBLIC_REASON));
                 fields.insert("class".to_string(), Value::from(PUBLIC_CLASS));
-                if let Some(task_id) = task_id {
-                    fields.insert("task_id".to_string(), Value::from(task_id.as_str()));
-                }
                 Value::Object(fields)
             }
         }
@@ -391,8 +385,8 @@ fn python_str(value: &Value) -> String {
 /// The public diagnostic of a failure. A result whose error is one flat, nonempty string (a
 /// bare string result, or a first `error`/`errors` field holding one) gets none: the CLI
 /// already shows that text to its own agent and the private record keeps it. Any structured
-/// or absent error gets the fixed class, never its text; only a `task_id` on the result that
-/// is a valid identifier ([`public_task_id`]) crosses.
+/// or absent error gets the fixed class, never its text, and no field of the result crosses.
+/// A later consumer that needs a task reference takes it from authenticated session state.
 ///
 /// No Python source defines this rule: the tracker stores the snippet and returns nothing
 /// public. The shape is inferred from the RULE-1H reds (rule_1h_evidence.rs,
@@ -405,24 +399,7 @@ fn public_diagnostic(data: &Map<String, Value>) -> PublicDiagnostic {
     if result.is_some_and(carries_flat_error) {
         return PublicDiagnostic::Empty;
     }
-    let task_id = result
-        .and_then(|value| value.get("task_id"))
-        .and_then(Value::as_str)
-        .and_then(public_task_id);
-    PublicDiagnostic::ToolFailure { task_id }
-}
-
-/// The longest `task_id` a public diagnostic carries.
-const PUBLIC_TASK_ID_MAX_CHARS: usize = 128;
-
-/// A result's `task_id` as public text, only when it is an identifier: 1 to 128 ASCII letters,
-/// digits, `-`, `_`, `.`, `:` or `#`. Anything else is untrusted result text and is omitted.
-pub fn public_task_id(value: &str) -> Option<String> {
-    let valid = (1..=PUBLIC_TASK_ID_MAX_CHARS).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:#".contains(&byte));
-    valid.then(|| value.to_owned())
+    PublicDiagnostic::ToolFailure
 }
 
 /// Whether the result's error is a flat nonempty string, visiting `error` then `errors` as
