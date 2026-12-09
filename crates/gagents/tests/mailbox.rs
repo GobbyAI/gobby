@@ -1,8 +1,11 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::{TimeZone, Utc};
-use gobby_agents::messaging::mailbox::{Message, get_in, insert_in};
+use chrono::{TimeDelta, TimeZone, Utc};
+use gobby_agents::messaging::mailbox::{
+    Message, delete_delivered_before_in, expire_zombies_in, get_in, has_pending_in, insert_in,
+    latest_from_sender_in, pending_count_in, pending_in, pending_wakes_in, wake_recipients_in,
+};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -168,5 +171,164 @@ async fn aborted_message_transaction_leaves_no_row() -> Result<()> {
         raw.is_none(),
         "an aborted send must leave no queued message"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_mailbox_and_wake_queries_preserve_order_and_filtering() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut base = fixture.message().await?;
+    base.id = Uuid::from_u128(1);
+    let first = base.clone();
+    let second = Message {
+        id: Uuid::from_u128(2),
+        metadata: Some(json!({"wake_requested": false})),
+        ..base.clone()
+    };
+    let third = Message {
+        id: Uuid::from_u128(3),
+        sent_at: base.sent_at + TimeDelta::seconds(1),
+        ..base.clone()
+    };
+    let delivered = Message {
+        id: Uuid::from_u128(4),
+        sent_at: base.sent_at + TimeDelta::seconds(2),
+        delivered_at: Some(base.sent_at + TimeDelta::seconds(3)),
+        ..base.clone()
+    };
+    let no_wake = Message {
+        id: Uuid::from_u128(5),
+        sent_at: base.sent_at - TimeDelta::seconds(1),
+        metadata: None,
+        ..base.clone()
+    };
+    let other = Message {
+        id: Uuid::from_u128(6),
+        from_session: base.to_session,
+        to_session: base.from_session,
+        sent_at: base.sent_at - TimeDelta::seconds(2),
+        ..base.clone()
+    };
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            // Deliberately insert in an arbitrary order; the SQL controls the result order.
+            for message in [&third, &second, &delivered, &other, &first, &no_wake] {
+                insert_in(tx, message).await?;
+            }
+            assert_eq!(
+                pending_in(tx, base.to_session).await?,
+                vec![
+                    no_wake.clone(),
+                    first.clone(),
+                    second.clone(),
+                    third.clone()
+                ]
+            );
+            assert_eq!(pending_count_in(tx, base.to_session).await?, 4);
+            assert!(has_pending_in(tx, base.to_session).await?);
+            assert_eq!(
+                pending_wakes_in(tx, base.to_session).await?,
+                vec![first.clone(), third.clone()]
+            );
+            assert_eq!(
+                wake_recipients_in(tx).await?,
+                vec![base.from_session, base.to_session]
+            );
+            assert_eq!(
+                latest_from_sender_in(tx, base.from_session).await?,
+                Some(delivered)
+            );
+            let unknown = Uuid::new_v4();
+            assert_eq!(pending_count_in(tx, unknown).await?, 0);
+            assert!(!has_pending_in(tx, unknown).await?);
+            assert!(pending_in(tx, unknown).await?.is_empty());
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_retention_is_bounded_ordered_and_keeps_unread_rows() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let cutoff = base.sent_at + TimeDelta::seconds(10);
+    let old = cutoff - TimeDelta::seconds(1);
+    let mut rows = Vec::new();
+    for (id, delivered_at) in [
+        (4, Some(old)),
+        (2, Some(old)),
+        (1, Some(old - TimeDelta::seconds(1))),
+        (3, Some(cutoff)),
+        (5, None),
+    ] {
+        rows.push(Message {
+            id: Uuid::from_u128(id),
+            delivered_at,
+            ..base.clone()
+        });
+    }
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            for row in &rows {
+                insert_in(tx, row).await?;
+            }
+            assert_eq!(delete_delivered_before_in(tx, cutoff, 2).await?, 2);
+            for id in [1, 2] {
+                assert!(get_in(tx, Uuid::from_u128(id)).await?.is_none());
+            }
+            for id in [3, 4, 5] {
+                assert!(get_in(tx, Uuid::from_u128(id)).await?.is_some());
+            }
+            assert_eq!(delete_delivered_before_in(tx, cutoff, 2).await?, 1);
+            assert_eq!(delete_delivered_before_in(tx, cutoff, 2).await?, 0);
+            assert_eq!(pending_count_in(tx, base.to_session).await?, 1);
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn zombie_cleanup_marks_only_stale_closed_or_expired_recipients() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let now = base.sent_at + TimeDelta::hours(72);
+    let cutoff = now - TimeDelta::hours(48);
+    let old = cutoff - TimeDelta::seconds(1);
+    let fresh = Message {
+        id: Uuid::new_v4(),
+        from_session: base.to_session,
+        to_session: base.from_session,
+        ..base.clone()
+    };
+    fixture
+        .client
+        .execute(
+            "UPDATE sessions SET status = 'closed', updated_at = $2 WHERE id = $1",
+            &[&base.to_session, &old],
+        )
+        .await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE sessions SET status = 'expired', updated_at = $2 WHERE id = $1",
+            &[&base.from_session, &cutoff],
+        )
+        .await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            insert_in(tx, &base).await?;
+            insert_in(tx, &fresh).await?;
+            assert_eq!(expire_zombies_in(tx, now, cutoff).await?, 1);
+            assert_eq!(get_in(tx, base.id).await?.unwrap().delivered_at, Some(now));
+            assert_eq!(get_in(tx, fresh.id).await?.unwrap().delivered_at, None);
+            assert_eq!(expire_zombies_in(tx, now, cutoff).await?, 0);
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
     Ok(())
 }

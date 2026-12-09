@@ -68,3 +68,58 @@ pub async fn get_in(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Message>, T
     )
     .await
 }
+
+pub async fn pending_in(
+    _tx: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<Vec<Message>, TransactionError> {
+    Ok(Vec::new())
+}
+
+pub async fn pending_count_in(
+    _tx: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<i64, TransactionError> {
+    Ok(0)
+}
+
+pub async fn has_pending_in(
+    _tx: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<bool, TransactionError> {
+    Ok(false)
+}
+
+pub async fn pending_wakes_in(
+    _tx: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<Vec<Message>, TransactionError> {
+    Ok(Vec::new())
+}
+
+pub async fn wake_recipients_in(_tx: &Transaction<'_>) -> Result<Vec<Uuid>, TransactionError> {
+    Ok(Vec::new())
+}
+
+pub async fn latest_from_sender_in(
+    _tx: &Transaction<'_>,
+    _session_id: Uuid,
+) -> Result<Option<Message>, TransactionError> {
+    Ok(None)
+}
+
+pub async fn delete_delivered_before_in(
+    _tx: &Transaction<'_>,
+    _cutoff: DateTime<Utc>,
+    _limit: i64,
+) -> Result<u64, TransactionError> {
+    Ok(0)
+}
+
+pub async fn expire_zombies_in(
+    _tx: &Transaction<'_>,
+    _now: DateTime<Utc>,
+    _cutoff: DateTime<Utc>,
+) -> Result<u64, TransactionError> {
+    Ok(0)
+}
