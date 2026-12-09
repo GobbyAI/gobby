@@ -9,6 +9,7 @@ use super::{TeamError, TeamRefusal, TeamRefusalCode};
 mod admission;
 mod diagnostics;
 mod fixtures;
+mod readers;
 mod spawn;
 
 /// A call's answer when it returns a binding.
