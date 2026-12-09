@@ -13,7 +13,7 @@ use crate::normalize::{ShellParseError, ShellScan};
 
 /// `(?:function\s+([^\s()]+)(?:\s*\(\s*\))?|([^\s()]+)\s*\(\s*\))`, where Python's `\s`
 /// also matches the information separators `\x1c`-`\x1f`.
-static FUNCTION_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static FUNCTION_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\A(?:function[\s\x1c-\x1f]+([^\s\x1c-\x1f()]+)(?:[\s\x1c-\x1f]*\([\s\x1c-\x1f]*\))?",
         r"|([^\s\x1c-\x1f()]+)[\s\x1c-\x1f]*\([\s\x1c-\x1f]*\))\z",

@@ -33,7 +33,7 @@ pub(super) const FILESYSTEM_MUTATION_METHODS: &[&str] = &[
     "write_bytes",
     "write_text",
 ];
-const PROCESS_CALLS: &[&str] = &[
+pub(super) const PROCESS_CALLS: &[&str] = &[
     "asyncio.create_subprocess_exec",
     "asyncio.create_subprocess_shell",
     "os.system",
