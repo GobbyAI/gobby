@@ -526,3 +526,55 @@ fn plan_archive_request_matches_terminal_epic_event() {
         );
     }
 }
+
+#[test]
+fn hub_edit_notifies_the_trigger() {
+    use std::{
+        cell::RefCell,
+        path::{Path, PathBuf},
+    };
+
+    use super::{
+        session_end::LifecycleError,
+        tool::{EditIndexNotification, EditIndexTrigger, notify_resolved_edit},
+    };
+
+    struct FakeEditTrigger {
+        calls: RefCell<Vec<(PathBuf, String, String)>>,
+        outcome: Result<(), LifecycleError>,
+    }
+    impl EditIndexTrigger for FakeEditTrigger {
+        fn notify_file_changed(&self, edit: EditIndexNotification<'_>) -> Result<(), LifecycleError> {
+            self.calls.borrow_mut().push((
+                edit.repo_root.to_owned(),
+                edit.repo_relative_path.to_owned(),
+                edit.project_id.to_owned(),
+            ));
+            self.outcome
+        }
+    }
+
+    let edit = EditIndexNotification {
+        repo_root: Path::new("/example/repository"),
+        repo_relative_path: "docs/example.md",
+        project_id: "project-example",
+    };
+    for outcome in [Ok(()), Err(LifecycleError::Unavailable)] {
+        let trigger = FakeEditTrigger {
+            calls: RefCell::new(Vec::new()),
+            outcome,
+        };
+        let response = serde_json::json!({"status": "success", "context": "unchanged"});
+        let (output, diagnostic) = notify_resolved_edit(response.clone(), &trigger, edit);
+        assert_eq!(output, response);
+        assert_eq!(diagnostic, outcome);
+        assert_eq!(
+            trigger.calls.borrow().as_slice(),
+            &[(
+                PathBuf::from("/example/repository"),
+                "docs/example.md".to_owned(),
+                "project-example".to_owned(),
+            )]
+        );
+    }
+}
