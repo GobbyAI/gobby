@@ -392,11 +392,17 @@ impl<'a> AgyAdapter<'a> {
     }
 }
 
+/// Continuation markers one AGY execution may emit (Python `AGY_FORCE_CONTINUE_LIMIT`).
+pub const FORCE_CONTINUE_LIMIT: u32 = 10;
+
 /// Remove a force-continue marker unless the caller confirms a durable budget slot.
 pub fn strip_unbudgeted_force_continue(
     mut response: Map<String, Value>,
-    _confirmed_count: Option<u32>,
+    confirmed_count: Option<u32>,
 ) -> Map<String, Value> {
+    if confirmed_count.is_some_and(|count| (1..=FORCE_CONTINUE_LIMIT).contains(&count)) {
+        return response;
+    }
     if response.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue") {
         response.remove("terminationBehavior");
     }
