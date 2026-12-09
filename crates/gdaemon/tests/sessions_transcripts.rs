@@ -175,7 +175,7 @@ fn response_json(response: (u16, Vec<u8>)) -> Result<(u16, Value)> {
 #[test]
 fn status_transports_match_python() -> Result<()> {
     let text = small_transcript()?;
-    let (http, tool, archived) = row_fixture(&text, async |home, pool, primary| {
+    let (http, tool, archived) = row_fixture(&text, async |home, pool, primary, _| {
         let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
         let http = response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
         let tool = local_tools(home, &pool)?
@@ -217,7 +217,7 @@ fn status_transports_match_python() -> Result<()> {
 #[test]
 fn raw_transcripts_preserve_stream_contract() -> Result<()> {
     let text = small_transcript()?;
-    let (live, partial, archived) = row_fixture(&text, async |home, pool, primary| {
+    let (live, partial, archived) = row_fixture(&text, async |home, pool, primary, _| {
         let door = front_door(home, pool, RouteBackend::Native)?;
         let live = request_with_range(&door, "GET", SESSION, "transcript", None).await?;
         let partial =
@@ -309,7 +309,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
     let expected =
         recording("sessions_http_restore_transcript_no_file")?["response"]["body"].clone();
     let (response, file, restored, restored_file, path) =
-        row_fixture(&text, async |home, pool, primary| {
+        row_fixture(&text, async |home, pool, primary, _| {
             let door = front_door(home, pool, RouteBackend::Native)?;
             let response =
                 response_json(request(&door, "POST", SESSION, "restore-transcript").await?)?;
@@ -334,7 +334,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
             ))
         })?;
     let (fault, published_after_fault, before, after, archive_unchanged, entries, second) =
-        row_fixture(&text, async |home, pool, primary| {
+        row_fixture(&text, async |home, pool, primary, url| {
             let archive = home.join("session_transcripts");
             fs::create_dir_all(&archive)?;
             let archive_path = archive.join("synthetic-session.jsonl.gz");
@@ -350,9 +350,20 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
                 )
                 .await?
                 .get(0);
-            client.batch_execute("CREATE FUNCTION fixture_reject_reset() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture reset failure'; END; $$; CREATE TRIGGER fixture_reject_reset BEFORE UPDATE ON sessions FOR EACH ROW EXECUTE FUNCTION fixture_reject_reset();").await?;
             drop(client);
-            let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
+            // The run role may not create objects in the fixture schema, so the reset
+            // fault is a pool whose transactions default to read-only: the row read
+            // succeeds and the processing reset's UPDATE is refused.
+            let separator = if url.contains('?') { '&' } else { '?' };
+            let read_only = Arc::new(Pool::build(
+                &format!("{url}{separator}options=-cdefault_transaction_read_only%3Don"),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-sessions-transcripts-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            let door = front_door(home, read_only, RouteBackend::Native)?;
             let fault =
                 response_json(request(&door, "POST", SESSION, "restore-transcript").await?)?;
             let published = fs::read(primary).ok();
@@ -433,7 +444,7 @@ fn restore_preserves_file_and_row_contracts() -> Result<()> {
 fn transcript_surfaces_are_dormant_and_scoped() -> Result<()> {
     let text = small_transcript()?;
     let (native, proxy, compare, metadata, bytes) =
-        row_fixture(&text, async |home, pool, primary| {
+        row_fixture(&text, async |home, pool, primary, _| {
             let native = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
             let proxy = front_door(home, Arc::clone(&pool), RouteBackend::Proxy)?;
             let compare = front_door(home, Arc::clone(&pool), RouteBackend::Compare)?;
@@ -466,68 +477,70 @@ fn transcript_surfaces_are_dormant_and_scoped() -> Result<()> {
 fn admission_and_owner_fail_before_io() -> Result<()> {
     let text = small_transcript()?;
     let case = window_fixture()?;
-    let (actual, expected, local, discovered) = row_fixture(&text, async |home, pool, primary| {
-        let root = primary.parent().context("fixture root")?.to_path_buf();
-        let archive = home.join("session_transcripts");
-        let roots = TranscriptRoots {
-            transcript_roots: &[root],
-            archive_dir: &archive,
-        };
-        let mut actual = Vec::new();
-        let mut expected = Vec::new();
-        for row in case["expect"]["answers"]
-            .as_array()
-            .context("reader answers")?
-        {
-            let query = &row["query"];
-            let Some(reference) = query["session_id"].as_str() else {
-                continue;
+    let (actual, expected, local, discovered) =
+        row_fixture(&text, async |home, pool, primary, _| {
+            let root = primary.parent().context("fixture root")?.to_path_buf();
+            let archive = home.join("session_transcripts");
+            let roots = TranscriptRoots {
+                transcript_roots: &[root],
+                archive_dir: &archive,
             };
-            let (id, outcome) = match reference {
-                "synthetic-missing" => {
-                    assert_eq!(row["answer"]["returned"], 0);
-                    assert!(
-                        row["answer"]["first_id"].is_null() && row["answer"]["last_id"].is_null()
-                    );
-                    (MISSING_SESSION, TranscriptReaderError::SessionNotFound)
-                }
-                "synthetic-remote" => {
-                    assert_eq!(row["answer"]["error"], "RemoteSessionOwnershipError");
-                    (REMOTE_SESSION, TranscriptReaderError::ForeignMachine)
-                }
-                _ => anyhow::bail!("unexpected reader reference {reference}"),
-            };
-            let result = get_rendered_messages(
-                &pool,
-                &roots,
-                MACHINE,
-                id,
-                query["limit"].as_i64(),
-                query["offset"].as_i64().unwrap_or(0),
-            )
-            .await
-            .map(|messages| messages.len());
-            actual.push((reference.to_owned(), result));
-            expected.push((reference.to_owned(), Err(outcome)));
-        }
-        let local = get_rendered_messages(&pool, &roots, MACHINE, SESSION, Some(5), 0)
-            .await
-            .map(|messages| messages.len());
-        let discovery_path = home.join(".claude/projects/fixture/synthetic-session.jsonl");
-        fs::create_dir_all(discovery_path.parent().context("discovery root")?)?;
-        fs::copy(primary, &discovery_path)?;
-        let discovered = find_transcript_on_disk(
-            home,
-            "claude",
-            "synthetic-session",
-            DiscoveryOptions {
-                context: DiscoveryContext::Recovery,
-                cwd: None,
-                max_age_days: 90,
-            },
-        )?;
-        Ok((actual, expected, local, (discovered, discovery_path)))
-    })?;
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            for row in case["expect"]["answers"]
+                .as_array()
+                .context("reader answers")?
+            {
+                let query = &row["query"];
+                let Some(reference) = query["session_id"].as_str() else {
+                    continue;
+                };
+                let (id, outcome) = match reference {
+                    "synthetic-missing" => {
+                        assert_eq!(row["answer"]["returned"], 0);
+                        assert!(
+                            row["answer"]["first_id"].is_null()
+                                && row["answer"]["last_id"].is_null()
+                        );
+                        (MISSING_SESSION, TranscriptReaderError::SessionNotFound)
+                    }
+                    "synthetic-remote" => {
+                        assert_eq!(row["answer"]["error"], "RemoteSessionOwnershipError");
+                        (REMOTE_SESSION, TranscriptReaderError::ForeignMachine)
+                    }
+                    _ => anyhow::bail!("unexpected reader reference {reference}"),
+                };
+                let result = get_rendered_messages(
+                    &pool,
+                    &roots,
+                    MACHINE,
+                    id,
+                    query["limit"].as_i64(),
+                    query["offset"].as_i64().unwrap_or(0),
+                )
+                .await
+                .map(|messages| messages.len());
+                actual.push((reference.to_owned(), result));
+                expected.push((reference.to_owned(), Err(outcome)));
+            }
+            let local = get_rendered_messages(&pool, &roots, MACHINE, SESSION, Some(5), 0)
+                .await
+                .map(|messages| messages.len());
+            let discovery_path = home.join(".claude/projects/fixture/synthetic-session.jsonl");
+            fs::create_dir_all(discovery_path.parent().context("discovery root")?)?;
+            fs::copy(primary, &discovery_path)?;
+            let discovered = find_transcript_on_disk(
+                home,
+                "claude",
+                "synthetic-session",
+                DiscoveryOptions {
+                    context: DiscoveryContext::Recovery,
+                    cwd: None,
+                    max_age_days: 90,
+                },
+            )?;
+            Ok((actual, expected, local, (discovered, discovery_path)))
+        })?;
     assert_eq!(actual.len(), 2);
     assert_eq!(actual, expected);
     assert_eq!(local, Ok(2));
@@ -548,7 +561,7 @@ fn window_fixture() -> Result<Value> {
 
 fn row_fixture<T>(
     text: &str,
-    test: impl AsyncFnOnce(&Path, Arc<Pool>, &Path) -> Result<T>,
+    test: impl AsyncFnOnce(&Path, Arc<Pool>, &Path, &str) -> Result<T>,
 ) -> Result<T> {
     let home = tempfile::tempdir()?;
     let root = home.path().join("work");
@@ -598,7 +611,7 @@ fn row_fixture<T>(
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(test(home.path(), pool, &primary));
+        .block_on(test(home.path(), pool, &primary, database.url()));
     database.teardown()?;
     result
 }
@@ -607,7 +620,7 @@ fn row_fixture<T>(
 fn row_backed_reader_clamps_rendered_windows() -> Result<()> {
     let case = window_fixture()?;
     let text = case["files"][0]["text"].as_str().context("fixture text")?;
-    let (actual, expected) = row_fixture(text, async |home, pool, primary| {
+    let (actual, expected) = row_fixture(text, async |home, pool, primary, _| {
         let archive = home.join("session_transcripts");
         let roots = TranscriptRoots {
             transcript_roots: &[primary.parent().context("fixture root")?.to_path_buf()],
