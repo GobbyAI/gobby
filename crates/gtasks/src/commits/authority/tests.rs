@@ -184,7 +184,7 @@ fn ownership_admits_an_edit_begun_a_full_second_after_the_commit() {
 
 pub(super) struct Fixture {
     pub(super) client: Client,
-    pool: Pool,
+    pub(super) pool: Pool,
     pub(super) checkout: PathBuf,
     pub(super) outside: PathBuf,
 }
@@ -1012,13 +1012,13 @@ fn discovered_commit_ownership_needs_proof_only_for_a_claimed_task() -> Result<(
 // --- HOOK-1 wrappers: admission, then the service ---------------------------------------
 
 /// A Git repository in the fixture checkout, driven with no system or user configuration.
-struct CheckoutRepo {
+pub(super) struct CheckoutRepo {
     home: PathBuf,
     cwd: PathBuf,
 }
 
 impl CheckoutRepo {
-    fn init(cwd: &Path) -> Result<Self> {
+    pub(super) fn init(cwd: &Path) -> Result<Self> {
         let home = temp_dir("git-home")?;
         std::fs::write(home.join("gitconfig"), "")?;
         let repo = Self {
@@ -1047,7 +1047,7 @@ impl CheckoutRepo {
         ]
     }
 
-    fn git(&self, args: &[&str], date: Option<&str>) -> Result<String> {
+    pub(super) fn git(&self, args: &[&str], date: Option<&str>) -> Result<String> {
         let mut command = std::process::Command::new("/usr/bin/git");
         command
             .args(args)
@@ -1068,7 +1068,7 @@ impl CheckoutRepo {
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 
-    fn commit(&self, subject: &str, date: &str) -> Result<String> {
+    pub(super) fn commit(&self, subject: &str, date: &str) -> Result<String> {
         self.git(
             &["commit", "-q", "--allow-empty", "-m", subject],
             Some(date),
@@ -1076,7 +1076,7 @@ impl CheckoutRepo {
         self.git(&["rev-parse", "--short", "HEAD"], None)
     }
 
-    fn backend(&self) -> DaemonGit {
+    pub(super) fn backend(&self) -> DaemonGit {
         DaemonGit::with_environment(self.environment())
     }
 }

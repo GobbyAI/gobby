@@ -9,7 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
+use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::ToolContext;
+use gobby_core::postgres_pool::Transaction;
 use tokio_postgres::Client;
 
 use super::{
@@ -109,6 +111,60 @@ pub(crate) async fn authorize_task_commit(
         claim_actor,
         session: session.map(str::to_owned),
     })
+}
+
+/// Refusal code for a SHA that does not name a commit in the task's checkout.
+pub(crate) const COMMIT_SHA: &str = "COMMIT_SHA";
+/// Refusal code for a commit whose integration-branch status refuses the operation.
+pub(crate) const COMMIT_LANDED: &str = "COMMIT_LANDED";
+/// Refusal code for an unlink without a reason.
+pub(crate) const UNLINK_REASON: &str = "UNLINK_REASON";
+
+/// A link the reviewed policy admits: the canonical short SHA and the candidate decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmittedLink {
+    pub(crate) sha: String,
+    /// The caller asked for a candidate and the commit is not on the integration branch.
+    pub(crate) declared_candidate: bool,
+}
+
+/// An unlink the reviewed policy admits: the canonical short SHA and the trimmed reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmittedUnlink {
+    pub(crate) sha: String,
+    pub(crate) reason: String,
+}
+
+/// Admit linking `commit_sha` to an admitted task, inside the storage transaction.
+pub(crate) async fn admit_link_commit(
+    tx: &Transaction<'_>,
+    task: &AuthorizedTaskCommit,
+    current_machine: &str,
+    commit_sha: &str,
+    candidate: bool,
+    git: &DaemonGit,
+) -> Result<AdmittedLink, CommitError> {
+    let _ = (tx, task, current_machine, commit_sha, candidate, git);
+    Err(refused(
+        "PENDING",
+        "Commit link admission is not implemented.",
+    ))
+}
+
+/// Admit unlinking `commit_sha` from an admitted task, inside the storage transaction.
+pub(crate) async fn admit_unlink_commit(
+    tx: &Transaction<'_>,
+    task: &AuthorizedTaskCommit,
+    current_machine: &str,
+    commit_sha: &str,
+    reason: &str,
+    git: &DaemonGit,
+) -> Result<AdmittedUnlink, CommitError> {
+    let _ = (tx, task, current_machine, commit_sha, reason, git);
+    Err(refused(
+        "PENDING",
+        "Commit unlink admission is not implemented.",
+    ))
 }
 
 #[cfg(test)]
