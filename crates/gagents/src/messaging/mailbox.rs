@@ -51,6 +51,10 @@ impl Mailbox {
         Self { pool, dispatcher }
     }
 
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     pub async fn get(&self, id: Uuid) -> Result<Option<Message>, DomainError> {
         self.pool
             .transaction(None, async |tx| get_in(tx, id).await)
