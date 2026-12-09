@@ -23,7 +23,9 @@ use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher}
 use gobby_sessions::transcript_restore::{
     PublishOps, RestoreError, StdPublishOps, restore_transcript,
 };
-use gobby_sessions::transcript_service::{TranscriptReaderError, get_rendered_messages};
+use gobby_sessions::transcript_service::{
+    TranscriptHost, TranscriptReaderError, get_rendered_messages,
+};
 use gobby_sessions::transcripts::gzip_seek::write_blocked_gzip;
 use gobby_sessions::transcripts::paths::{
     DiscoveryContext, DiscoveryOptions, find_transcript_on_disk,
@@ -71,6 +73,8 @@ fn front_door(home: &Path, pool: Arc<Pool>, backend: RouteBackend) -> Result<Fro
     let mut state = FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth))
         .with_credential_home(home.to_path_buf());
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(TranscriptHost::new(Arc::clone(&pool), home.to_path_buf()));
     state.context = Arc::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
@@ -82,7 +86,7 @@ fn front_door(home: &Path, pool: Arc<Pool>, backend: RouteBackend) -> Result<Fro
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     }));
     let table = RouteTable::new(
         FAMILIES,
@@ -92,9 +96,10 @@ fn front_door(home: &Path, pool: Arc<Pool>, backend: RouteBackend) -> Result<Fro
     Ok(FrontDoor::new(state, table))
 }
 
-fn local_tools(pool: &Arc<Pool>) -> Result<ToolRegistry> {
+fn local_tools(home: &Path, pool: &Arc<Pool>) -> Result<ToolRegistry> {
+    let host = Arc::new(TranscriptHost::new(Arc::clone(pool), home.to_path_buf()));
     Ok(ToolRegistry::new(vec![Box::new(
-        gobby_daemon::front_door::sessions::tools(pool),
+        gobby_daemon::front_door::sessions::tools(pool).with_transcripts(host),
     )])?)
 }
 
@@ -173,7 +178,7 @@ fn status_transports_match_python() -> Result<()> {
     let (http, tool, archived) = row_fixture(&text, async |home, pool, primary| {
         let door = front_door(home, Arc::clone(&pool), RouteBackend::Native)?;
         let http = response_json(request(&door, "GET", SESSION, "transcript/status").await?)?;
-        let tool = local_tools(&pool)?
+        let tool = local_tools(home, &pool)?
             .call(
                 "gobby-sessions",
                 "get_transcript_status",
@@ -186,7 +191,7 @@ fn status_transports_match_python() -> Result<()> {
         fs::create_dir_all(&archive)?;
         let archive_path = archive.join("synthetic-session.jsonl.gz");
         write_blocked_gzip(&mut Cursor::new(fs::read(primary)?), &archive_path, 65536)?;
-        let archived = local_tools(&pool)?
+        let archived = local_tools(home, &pool)?
             .call(
                 "gobby-sessions",
                 "get_transcript_status",
@@ -441,7 +446,7 @@ fn transcript_surfaces_are_dormant_and_scoped() -> Result<()> {
             let compare = request(&compare, "GET", SESSION, "transcript/status")
                 .await?
                 .0;
-            let registry = local_tools(&pool)?;
+            let registry = local_tools(home, &pool)?;
             let metadata = ["get_transcript_status", "restore_session_transcript"].map(|name| {
                 registry
                     .tool("gobby-sessions", name)

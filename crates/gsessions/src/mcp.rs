@@ -20,6 +20,7 @@ use crate::ports::{ProjectScope, TaskRead};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
+use crate::transcript_service::TranscriptHost;
 
 mod handoff;
 mod writes;
@@ -43,6 +44,7 @@ pub struct SessionsTools {
     tasks: Arc<dyn TaskRead>,
     flusher: Arc<TranscriptFlusher>,
     _composer_release: Option<ComposerReleasePort>,
+    _transcripts: Option<Arc<TranscriptHost>>,
 }
 
 impl SessionsTools {
@@ -52,7 +54,14 @@ impl SessionsTools {
             tasks,
             flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
             _composer_release: None,
+            _transcripts: None,
         }
+    }
+
+    /// Bind the transcript service the HTTP routes share.
+    pub fn with_transcripts(mut self, host: Arc<TranscriptHost>) -> Self {
+        self._transcripts = Some(host);
+        self
     }
 
     pub fn with_composer_release(mut self, port: ComposerReleasePort) -> Self {
