@@ -11,8 +11,11 @@ use std::sync::{Arc, OnceLock, Weak};
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_tasks::mcp::{compose, read_fragments};
 
 use crate::front_door::sessions;
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::intercept::NativeTools;
 
 /// The gateway's `NativeTools`, for a family composed before serve builds them.
@@ -65,11 +68,21 @@ pub struct ServeDeps<'a> {
     /// only be built after the registry (one that needs the registry itself) goes in as a
     /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
     pub services: &'a mut Extensions,
+    #[cfg(unix)]
+    pub worker_ops: WorkerOps,
 }
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    vec![Box::new(sessions::tools(&deps.pool))]
+    let mut families = compose(read_fragments(Arc::clone(&deps.pool)));
+    // Python's gobby-sessions server lists its session tools before its terminal tools.
+    families.push(Box::new(sessions::tools(&deps.pool)));
+    #[cfg(unix)]
+    families.push(crate::terminal_tools::family(
+        Arc::clone(&deps.pool),
+        deps.worker_ops.clone(),
+    ));
+    families
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then

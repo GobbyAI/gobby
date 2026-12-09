@@ -8,15 +8,20 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_agents::CHECKOUTS;
+use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
+use gobby_codeindex::CodeIndexFamily;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
+use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
+use gobby_tasks::family::TASKS;
 use gobby_workflows::RULES;
 
 #[cfg(unix)]
@@ -27,21 +32,36 @@ use super::surfaces::{
 };
 use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
+use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
+use crate::ui_serving::UI;
+
+#[cfg(all(test, unix))]
+#[path = "registry/tests.rs"]
+mod tests;
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
+    &AI,
+    &AI_EMBEDDING_SWITCH,
+    &AUTH,
     &AdminLifecycleFamily,
+    &CHECKOUTS,
     &CRON,
+    &CodeIndexFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &HealthFamily,
+    &OBS,
     &PROJECTS,
+    &PROVIDERS,
     &RULES,
     &RUNTIME_SIGNED,
     &SESSIONS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
+    &TASKS,
     &TerminalFamily,
+    &UI,
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table
@@ -85,6 +105,10 @@ pub fn selectable(
     home: &Path,
 ) -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     let mut families = FAMILIES.to_vec();
+    #[cfg(all(test, unix))]
+    if std::env::var_os(tests::CHILD).is_some() {
+        families.push(&tests::WorkerOpsProbe);
+    }
     if let Some(pool) = pool {
         let runtime: &'static RuntimeFamily = Box::leak(Box::new(RuntimeFamily::new(
             Arc::clone(pool),

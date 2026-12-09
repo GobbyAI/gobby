@@ -35,7 +35,7 @@ serde_yaml = { package = "yaml_serde", version = "=0.10.4" }
 # Exact pin (coordinator ruling): the condition evaluator grows its stack per child poll. The
 # parser's stacker feature already locks this version.
 stacker = "=0.1.25"
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger", "postgres-pool", "route-family"] }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger", "mcp-canonical", "postgres-pool", "route-family"] }
 # Transcript evidence reuses SES-3A/3B readers and the validation classifier (RULE-1H pair 6-7).
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }

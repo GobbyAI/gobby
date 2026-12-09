@@ -14,22 +14,33 @@ autotests = false
 
 [features]
 default = []
-acp-client = ["dep:tokio", "tokio/process", "tokio/io-util", "tokio/net"]
+# The one shared child-process launcher and its private watchdog.
+child-process = ["dep:tokio", "dep:tempfile", "tokio/process", "tokio/io-util", "tokio/net"]
+acp-client = ["child-process"]
+# Test support: the shared fake child driver consumers' tests launch in place of a provider CLI.
+# Only test targets and dev-dependency edges turn it on; it is not part of `full`.
+fake-child = ["child-process"]
 postgres = ["dep:postgres", "dep:postgres-openssl", "dep:base64", "dep:scrypt"]
 postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio"]
 falkor = ["dep:redis"]
 qdrant = ["dep:reqwest", "dep:urlencoding"]
 indexing = ["dep:ignore"]
 search = ["dep:icu_casemap"]
+# The shared daemon Git runner (`daemon_git`).
+daemon-git = ["dep:tokio", "dep:tempfile"]
 # Enables the in-memory graph analytics module; no optional dependency is needed.
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
 # The `RouteFamily` seam gdaemon and its family crates share.
 route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
+# Starts and stops the web UI's Vite server.
+vite-process = ["dep:tokio", "tokio/process"]
 # The loopback break-glass credential: OS-random bytes, base64url-encoded.
 break-glass = ["dep:rand", "dep:base64"]
 # The hook replay journal and its per-machine STOP epochs.
 hook-ledger = ["dep:time", "dep:tokio"]
+# The call_tool wrapper input canonicalization that gmcp and gworkflows share.
+mcp-canonical = ["dep:unicode_names2"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
@@ -56,6 +67,9 @@ tokio-postgres = { version = "0.7.18", optional = true, features = ["with-uuid-1
 deadpool-postgres = { version = "0.14.2", optional = true, features = ["rt_tokio_1"] }
 # `macros` pipelines the write fence's two prelude commands with `tokio::join!`.
 tokio = { version = "1", optional = true, features = ["macros", "rt", "sync", "time"] }
+# Spools `daemon_git` stream output to anonymous files, as Python's TemporaryFile does,
+# and a one-shot child that returns at leader exit writes its output to unlinked spool files.
+tempfile = { version = "3", optional = true }
 time = { version = "0.3", optional = true, features = ["formatting", "parsing"] }
 # Non-optional + vendored on purpose: `fernet` (always-compiled, used by
 # `secrets`) pulls `openssl`/`openssl-sys` into *every* dependency graph,
@@ -82,8 +96,11 @@ sha2 = "0.11"
 hmac = { version = "0.13", optional = true }
 urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
+unicode_names2 = { version = "=2.0.0", optional = true }
 
 # The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
+# The process table's: toolhelp snapshots, process times, and another process's parameters.
+# The Vite server's: the job object that holds its tree, and the owners of listening ports.
 # The hook ledger's: LockFileEx and process start times.
 # The ACP client's Windows leg: owner-only pipe and staging ACLs, the job-object watchdog.
 # The process birth identity probe.
@@ -91,22 +108,39 @@ axum = { version = "0.8", default-features = false, optional = true }
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
+    "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]
 tempfile = "3"
 serial_test = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util"] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 gobby-test-support = { path = "../gtest-support" }
+
+# The child-tree fixture's console control handler and the Windows teardown tests' process probes.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
@@ -115,6 +149,11 @@ path = "tests/suite.rs"
 name = "keyword_backend"
 path = "tests/keyword_backend.rs"
 required-features = ["search"]
+
+[[test]]
+name = "daemon_git"
+path = "tests/daemon_git.rs"
+required-features = ["daemon-git"]
 
 [[test]]
 name = "catalog_manifest_freshness"
@@ -138,6 +177,28 @@ name = "acp_supervisor_fixture"
 path = "tests/acp_clients_wire/supervisor_fixture.rs"
 harness = false
 required-features = ["acp-client"]
+
+[[test]]
+name = "child_channel"
+path = "tests/child_channel.rs"
+required-features = ["acp-client"]
+
+[[test]]
+name = "child_tree"
+path = "tests/child_tree.rs"
+required-features = ["child-process"]
+
+[[test]]
+name = "child_tree_fixture"
+path = "tests/child_tree/fixture.rs"
+harness = false
+required-features = ["child-process"]
+
+[[test]]
+name = "fake_child_driver"
+path = "tests/fake_child_driver.rs"
+harness = false
+required-features = ["fake-child"]
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]
