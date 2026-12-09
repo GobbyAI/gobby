@@ -17,7 +17,7 @@ use super::capabilities::{
     ContextChannel, HookCapability, ProviderDecisionStyle, provider_capabilities,
 };
 use super::degradation::{
-    AdapterDegradation, ContextEffect, ContextPiece, page_context,
+    AdapterDegradation, ContextEffect, ContextPiece, page_context, present_response_fields,
     record_unsupported_response_fields,
 };
 use super::{
@@ -101,7 +101,7 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> ClaudeAdapter<'a, 'checkout, B> {
             None => (None, "Unknown"),
         };
         record_unsupported_response_fields(
-            &contract::present_response_fields(&response),
+            &present_response_fields(&response),
             "claude",
             Some(self.hook_type),
             self.degradation_recorder,

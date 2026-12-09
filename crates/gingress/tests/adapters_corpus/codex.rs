@@ -148,6 +148,20 @@ fn codex_retired_model_request_hooks_are_absent() {
             .expect("retired delivery ignored");
         assert!(output.is_empty());
     }
+    let divergence: Value =
+        serde_json::from_str(include_str!("../fixtures/adapter_divergences.json"))
+            .expect("lane fixture");
+    let retirement = divergence["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "codex-model-request-retirement")
+        .expect("retirement accounting");
+    assert_eq!(json!(retired), retirement["adapter_cases"]);
+    assert_eq!(
+        retirement["pipeline_cases"],
+        json!(["codex-pre-model-request", "codex-post-model-request"])
+    );
     assert_eq!(
         retired,
         [
@@ -157,4 +171,375 @@ fn codex_retired_model_request_hooks_are_absent() {
             "codex-out-PostModelRequest",
         ]
     );
+}
+
+#[test]
+fn codex_lifecycle_keeps_wait_and_turn_evidence() {
+    use gobby_ingress::adapters::codex::lifecycle::annotate_codex_app_event;
+    use gobby_workflows::event::{
+        HookEvent, HookEventType, SessionSource, TurnDisposition, WaitKind, WaitResolution,
+    };
+    use time::OffsetDateTime;
+
+    let mut mismatches = Vec::new();
+    let mut check = |name: &str,
+                     method: &str,
+                     params: Value,
+                     data: Value,
+                     disposition: TurnDisposition,
+                     kind: Option<WaitKind>,
+                     resolution: Option<WaitResolution>,
+                     event_type: HookEventType| {
+        let mut event = HookEvent {
+            event_type: HookEventType::SessionStart,
+            session_id: "session".into(),
+            source: SessionSource::Codex,
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+            data: data.as_object().unwrap().clone(),
+            machine_id: None,
+            cwd: None,
+            user_id: None,
+            project_id: None,
+            task_id: None,
+            workflow_id: None,
+            metadata: Default::default(),
+            lifecycle: Default::default(),
+        };
+        annotate_codex_app_event(&mut event, method, params.as_object().unwrap());
+        if event.event_type != event_type
+            || event.lifecycle.turn_disposition != disposition
+            || event.lifecycle.wait_kind != kind
+            || event.lifecycle.wait_resolution != resolution
+            || event.lifecycle.provider_turn_key.as_deref() != Some("turn")
+            || event.lifecycle.wait_token.as_deref() != data["request_id"].as_str()
+        {
+            mismatches.push(name.to_owned());
+        }
+    };
+    let data = json!({"turn_id": "turn", "request_id": "request"});
+    for status in [
+        "completed",
+        "failed",
+        "cancelled",
+        "canceled",
+        "interrupted",
+    ] {
+        let (disposition, event_type) = match status {
+            "completed" => (TurnDisposition::Completed, HookEventType::SessionStart),
+            "interrupted" => (TurnDisposition::UserInterrupted, HookEventType::Interrupt),
+            _ => (TurnDisposition::EndedNonUser, HookEventType::SessionStart),
+        };
+        check(
+            status,
+            "turn/completed",
+            json!({"turn": {"status": status}}),
+            data.clone(),
+            disposition,
+            None,
+            None,
+            event_type,
+        );
+    }
+    for method in [
+        "item/tool/requestUserInput",
+        "item/requestUserInput",
+        "turn/requestUserInput",
+        "mcpServer/elicitation/request",
+    ] {
+        check(
+            method,
+            method,
+            json!({}),
+            data.clone(),
+            TurnDisposition::Unknown,
+            Some(WaitKind::Input),
+            None,
+            HookEventType::SessionStart,
+        );
+    }
+    check(
+        "approval",
+        "item/commandExecution/requestApproval",
+        json!({}),
+        data.clone(),
+        TurnDisposition::Unknown,
+        Some(WaitKind::Approval),
+        None,
+        HookEventType::SessionStart,
+    );
+    check(
+        "resolved",
+        "serverRequest/resolved",
+        json!({}),
+        data.clone(),
+        TurnDisposition::Unknown,
+        None,
+        Some(WaitResolution::Ambiguous),
+        HookEventType::SessionStart,
+    );
+    check(
+        "thread-input",
+        "thread/status/changed",
+        json!({"status": {"activeFlags": ["awaiting-input"]}}),
+        data.clone(),
+        TurnDisposition::Unknown,
+        Some(WaitKind::Input),
+        None,
+        HookEventType::SessionStart,
+    );
+    check(
+        "thread-approval",
+        "thread/status/changed",
+        json!({"status": "waiting-on-approval"}),
+        data.clone(),
+        TurnDisposition::Unknown,
+        Some(WaitKind::Approval),
+        None,
+        HookEventType::SessionStart,
+    );
+    check(
+        "thread-interruption",
+        "thread/status/changed",
+        json!({"status": {"type": "user-interrupted"}}),
+        data.clone(),
+        TurnDisposition::UserInterrupted,
+        None,
+        None,
+        HookEventType::Interrupt,
+    );
+    check(
+        "no-request",
+        "item/requestUserInput",
+        json!({}),
+        json!({"turn_id": "turn"}),
+        TurnDisposition::Unknown,
+        None,
+        None,
+        HookEventType::SessionStart,
+    );
+    assert!(
+        mismatches.is_empty(),
+        "lifecycle mismatches: {mismatches:?}"
+    );
+}
+
+#[test]
+fn codex_shared_tool_aliases_match_python() {
+    use gobby_ingress::adapters::codex::shared::TOOL_MAP;
+    assert_eq!(
+        TOOL_MAP,
+        &[
+            ("read_file", "Read"),
+            ("ReadFile", "Read"),
+            ("write_file", "Write"),
+            ("WriteFile", "Write"),
+            ("edit_file", "Edit"),
+            ("EditFile", "Edit"),
+            ("run_shell_command", "Bash"),
+            ("RunShellCommand", "Bash"),
+            ("commandExecution", "Bash"),
+            ("glob", "Glob"),
+            ("grep", "Grep"),
+            ("GlobTool", "Glob"),
+            ("GrepTool", "Grep"),
+        ]
+    );
+}
+
+#[test]
+fn codex_context_degradation_matches_python() {
+    use gobby_ingress::adapters::degradation::{
+        AdapterDegradationKind, ContextEffect, ContextPiece, record_unsupported_response_fields,
+    };
+    use gobby_workflows::event::HookResponse;
+
+    let first = "a".repeat(400);
+    let second = "b".repeat(400);
+    let mut initial = HookResponse::default();
+    initial.add_context(
+        [
+            ("first".into(), first.clone()),
+            ("second".into(), second.clone()),
+        ],
+        false,
+    );
+    let queued = || {
+        vec![ContextPiece {
+            part: "second".into(),
+            body: second.clone(),
+            number: 0,
+            total: 0,
+        }]
+    };
+    let mut mismatches = Vec::new();
+    for (name, hook, response, pending, limit, expected, expected_effects) in [
+        (
+            "first-page",
+            "SessionStart",
+            initial,
+            Vec::new(),
+            650,
+            json!({"continue": true, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": format!("{first}\n\ncontext continues on the next delivery: second")}}),
+            vec![
+                ContextEffect::Report("aggregate_len=802 limit=650 paged_parts=1".into()),
+                ContextEffect::Stage(queued()),
+            ],
+        ),
+        (
+            "continuation",
+            "PostToolUse",
+            HookResponse::default(),
+            queued(),
+            650,
+            json!({"continue": true, "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": second}}),
+            vec![ContextEffect::Stage(Vec::new())],
+        ),
+        (
+            "visible-message",
+            "PostCompact",
+            HookResponse {
+                system_message: Some("Notice".into()),
+                context: Some("Context".into()),
+                ..HookResponse::default()
+            },
+            Vec::new(),
+            100,
+            json!({"continue": true, "systemMessage": "Notice\n\nContext"}),
+            Vec::new(),
+        ),
+        (
+            "diagnostic",
+            "Interrupt",
+            HookResponse {
+                system_message: Some("Notice".into()),
+                context: Some("Context".into()),
+                ..HookResponse::default()
+            },
+            Vec::new(),
+            100,
+            json!({"systemMessage": "Notice"}),
+            Vec::new(),
+        ),
+        (
+            "unsupported-display",
+            "SessionEnd",
+            HookResponse {
+                display_content: Some("Display".into()),
+                ..HookResponse::default()
+            },
+            Vec::new(),
+            100,
+            json!({"continue": true}),
+            Vec::new(),
+        ),
+    ] {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let adapter = CodexAdapter::new(
+            hook,
+            EpochScope::Local,
+            &mut checkout,
+            &FixtureObservations(None),
+        );
+        let mut effects = Vec::new();
+        let output = adapter
+            .render_with_context(response, Some(pending), limit, |effect| {
+                effects.push(effect);
+                Ok(())
+            })
+            .map(Value::Object);
+        match output {
+            Ok(output) if output == expected => {}
+            Ok(output) => mismatches.push(format!("{name}: expected {expected}, got {output}")),
+            Err(error) => mismatches.push(format!("{name}: {error}")),
+        }
+        if effects != expected_effects {
+            mismatches.push(format!(
+                "{name}: expected effects {expected_effects:?}, got {effects:?}"
+            ));
+        }
+    }
+    let mut fields = Vec::new();
+    let dropped = record_unsupported_response_fields(
+        &json!({"display_content": "Display"}),
+        "codex",
+        Some("SessionEnd"),
+        |record| {
+            fields.push((
+                record.kind,
+                record.response_field.to_owned(),
+                record.destination_channel == "none",
+            ));
+        },
+    );
+    if dropped != ["display_content"]
+        || fields
+            != [(
+                AdapterDegradationKind::DroppedField,
+                "display_content".to_owned(),
+                true,
+            )]
+    {
+        mismatches.push(format!("unsupported display: {dropped:?} {fields:?}"));
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn codex_records_unsupported_response_fields() {
+    use gobby_ingress::adapters::degradation::AdapterDegradation;
+    use gobby_workflows::event::HookResponse;
+    use std::cell::RefCell;
+
+    let mut mismatches = Vec::new();
+    for (hook, response, expected_output, expected_field) in [
+        (
+            "SessionEnd",
+            HookResponse {
+                display_content: Some("Display".into()),
+                ..HookResponse::default()
+            },
+            json!({"continue": true}),
+            "display_content",
+        ),
+        (
+            "Interrupt",
+            HookResponse {
+                system_message: Some("Notice".into()),
+                context: Some("Context".into()),
+                ..HookResponse::default()
+            },
+            json!({"systemMessage": "Notice"}),
+            "context",
+        ),
+    ] {
+        let records = RefCell::new(Vec::new());
+        let recorder = |record: AdapterDegradation<'_>| {
+            records
+                .borrow_mut()
+                .push(serde_json::to_value(record).expect("degradation record"))
+        };
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut checkout = CheckoutReads::new(EpochScope::Local, "/srv/app", &local, &mut backend);
+        let adapter = CodexAdapter::new(
+            hook,
+            EpochScope::Local,
+            &mut checkout,
+            &FixtureObservations(None),
+        )
+        .with_degradation_recorder(&recorder);
+        let output = adapter
+            .render_with_context(response, Some(Vec::new()), 650, |_| Ok(()))
+            .map(Value::Object);
+        if output.as_ref().ok() != Some(&expected_output) {
+            mismatches.push(format!("{hook}: output {output:?}"));
+        }
+        let expected_record = json!({"provider": "codex", "hook_type": hook, "kind": "dropped_field", "response_field": expected_field, "destination_channel": "none", "detail": null});
+        if *records.borrow() != [expected_record] {
+            mismatches.push(format!("{hook}: records {:?}", records.borrow()));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

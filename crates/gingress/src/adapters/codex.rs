@@ -1,14 +1,14 @@
 //! Invocation-bound Codex hook adapter.
 
+pub mod lifecycle;
+pub mod shared;
+
 use std::{cell::RefCell, error::Error, io, path::Path};
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::tool_outcomes::normalize_tool_outcome;
 use gobby_workflows::definitions::PermissionDecision;
-use gobby_workflows::event::{
-    HookDecision, HookEvent, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
-    correlate_hook_lifecycle,
-};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::normalize::{
     ShellError, current_tool_cwd, is_shell_tool, literal_shell_workdir, normalize_tool_fields,
 };
@@ -17,13 +17,18 @@ use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, UtcOffset};
 
 use super::capabilities::{ContextChannel, provider_capabilities};
-use super::degradation::{ContextEffect, ContextPiece, page_context};
+use super::degradation::{
+    AdapterDegradation, ContextEffect, ContextPiece, page_context, present_response_fields,
+    record_unsupported_response_fields,
+};
 use super::{
     Adapter, AdapterKind, SessionMetadataOptions, copy_platform_session_metadata,
     hook_event_timestamp, normalize_adapter_response_reason, session_metadata_lines,
     system_message_has_session_banner,
 };
 use crate::envelope::AdapterDelivery;
+
+type DegradationRecorder<'a> = dyn for<'event> Fn(AdapterDegradation<'event>) + 'a;
 
 pub type CodexAdapterError = Box<dyn Error + Send + Sync>;
 
@@ -80,6 +85,7 @@ pub struct CodexAdapter<'a, 'checkout, B: NodeCheckoutBackend> {
     scope: EpochScope,
     checkout: RefCell<&'a mut CheckoutReads<'checkout, B>>,
     observations: &'a dyn CodexObservations,
+    degradation_recorder: &'a DegradationRecorder<'a>,
 }
 
 impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
@@ -94,7 +100,13 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
             scope,
             checkout: RefCell::new(checkout),
             observations,
+            degradation_recorder: &|_| {},
         }
+    }
+
+    pub fn with_degradation_recorder(mut self, recorder: &'a DegradationRecorder<'a>) -> Self {
+        self.degradation_recorder = recorder;
+        self
     }
 
     /// Shell observations are admitted by the caller, never by a path in a hook.
@@ -236,6 +248,12 @@ impl<'a, 'checkout, B: NodeCheckoutBackend> CodexAdapter<'a, 'checkout, B> {
         effect: impl FnMut(ContextEffect) -> Result<(), String>,
     ) -> Result<Map<String, Value>, CodexAdapterError> {
         let name = self.hook_type;
+        record_unsupported_response_fields(
+            &present_response_fields(&response),
+            "codex",
+            Some(name),
+            self.degradation_recorder,
+        );
         let Some(capability) =
             provider_capabilities("codex").and_then(|source| source.get_hook(name))
         else {
@@ -503,15 +521,7 @@ impl<B: NodeCheckoutBackend> Adapter for CodexAdapter<'_, '_, B> {
             metadata,
             lifecycle: Default::default(),
         };
-        correlate_hook_lifecycle(&mut event);
-        match delivery.hook_type {
-            "Stop" => event.lifecycle.turn_disposition = TurnDisposition::Completed,
-            "Interrupt" => event.lifecycle.turn_disposition = TurnDisposition::UserInterrupted,
-            "PermissionRequest" if event.lifecycle.wait_token.is_some() => {
-                event.lifecycle.wait_kind = Some(WaitKind::Approval);
-            }
-            _ => {}
-        }
+        lifecycle::annotate_codex_hook_event(&mut event, delivery.hook_type);
         Ok(Some(event))
     }
 
