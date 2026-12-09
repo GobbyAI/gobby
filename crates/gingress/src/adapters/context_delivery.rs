@@ -525,4 +525,13 @@ mod tests {
             Ok(delivery(&format!("{prefix}(+2 more)"), &[]))
         );
     }
+
+    #[test]
+    fn staged_withheld_only_tiny_budget_is_refused() {
+        let rendered = render_staged_context(&[], 2, 10);
+        assert!(
+            matches!(rendered, Err(ContextError::InsufficientPageRoom(_))),
+            "{rendered:?}"
+        );
+    }
 }
