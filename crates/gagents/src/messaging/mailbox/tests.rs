@@ -1,0 +1,352 @@
+#[path = "../../../tests/mailbox_support/mod.rs"]
+mod mailbox_support;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::{TimeDelta, Utc};
+use gobby_core::postgres_pool::TransactionError;
+use mailbox_support::{Fixture, RecordingWake};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{
+    Mailbox, Message, WakeDispatcher, WakeOutcome, delete_delivered_before_in, expire_zombies_in,
+    get_in, has_pending_in, insert_in, latest_from_sender_in, pending_count_in, pending_in,
+    pending_wakes_in, wake_recipients_in,
+};
+
+#[tokio::test]
+async fn committed_message_is_durable_before_any_wake() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| insert_in(tx, &message).await)
+        .await?;
+
+    // Independent connection observes persistence before any wake is attempted.
+    let raw = fixture
+        .client
+        .query_opt(
+            "SELECT from_session, to_session, content, priority, sent_at,
+                    message_type, metadata_json, delivered_at
+             FROM inter_session_messages WHERE id = $1",
+            &[&message.id],
+        )
+        .await?;
+    assert!(
+        raw.is_some(),
+        "a committed send must persist before wake dispatch"
+    );
+    let raw = raw.unwrap();
+    assert_eq!(raw.get::<_, Uuid>(0), message.from_session);
+    assert_eq!(raw.get::<_, Uuid>(1), message.to_session);
+    assert_eq!(raw.get::<_, String>(2), message.content);
+    assert_eq!(raw.get::<_, String>(3), message.priority);
+    assert_eq!(raw.get::<_, chrono::DateTime<Utc>>(4), message.sent_at);
+    assert_eq!(raw.get::<_, String>(5), message.message_type);
+    assert_eq!(raw.get::<_, Option<serde_json::Value>>(6), message.metadata);
+    assert_eq!(raw.get::<_, Option<chrono::DateTime<Utc>>>(7), None);
+    let stored = fixture
+        .pool
+        .transaction(None, async |tx| get_in(tx, message.id).await)
+        .await?;
+    assert_eq!(stored, Some(message));
+    Ok(())
+}
+
+#[tokio::test]
+async fn aborted_message_transaction_leaves_no_row() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    let outcome: Result<(), TransactionError> = fixture
+        .pool
+        .transaction(None, async |tx| {
+            insert_in(tx, &message).await?;
+            assert_eq!(get_in(tx, message.id).await?, Some(message.clone()));
+            Err(TransactionError::Aborted)
+        })
+        .await;
+    assert!(matches!(outcome, Err(TransactionError::Aborted)));
+    let raw = fixture
+        .client
+        .query_opt(
+            "SELECT id FROM inter_session_messages WHERE id = $1",
+            &[&message.id],
+        )
+        .await?;
+    assert!(
+        raw.is_none(),
+        "an aborted send must leave no queued message"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_mailbox_and_wake_queries_preserve_order_and_filtering() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut base = fixture.message().await?;
+    base.id = Uuid::from_u128(1);
+    let first = base.clone();
+    let second = Message {
+        id: Uuid::from_u128(2),
+        metadata: Some(json!({"wake_requested": false})),
+        ..base.clone()
+    };
+    let third = Message {
+        id: Uuid::from_u128(3),
+        sent_at: base.sent_at + TimeDelta::seconds(1),
+        ..base.clone()
+    };
+    let delivered = Message {
+        id: Uuid::from_u128(4),
+        sent_at: base.sent_at + TimeDelta::seconds(2),
+        delivered_at: Some(base.sent_at + TimeDelta::seconds(3)),
+        ..base.clone()
+    };
+    let no_wake = Message {
+        id: Uuid::from_u128(5),
+        sent_at: base.sent_at - TimeDelta::seconds(1),
+        metadata: None,
+        ..base.clone()
+    };
+    let other = Message {
+        id: Uuid::from_u128(6),
+        from_session: base.to_session,
+        to_session: base.from_session,
+        sent_at: base.sent_at - TimeDelta::seconds(2),
+        ..base.clone()
+    };
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            // Deliberately insert in an arbitrary order; the SQL controls the result order.
+            for message in [&third, &second, &delivered, &other, &first, &no_wake] {
+                insert_in(tx, message).await?;
+            }
+            assert_eq!(
+                pending_in(tx, base.to_session).await?,
+                vec![
+                    no_wake.clone(),
+                    first.clone(),
+                    second.clone(),
+                    third.clone()
+                ]
+            );
+            assert_eq!(pending_count_in(tx, base.to_session).await?, 4);
+            assert!(has_pending_in(tx, base.to_session).await?);
+            assert_eq!(
+                pending_wakes_in(tx, base.to_session).await?,
+                vec![first.clone(), third.clone()]
+            );
+            assert_eq!(
+                wake_recipients_in(tx).await?,
+                vec![base.from_session, base.to_session]
+            );
+            assert_eq!(
+                latest_from_sender_in(tx, base.from_session).await?,
+                Some(delivered)
+            );
+            let unknown = Uuid::new_v4();
+            assert_eq!(pending_count_in(tx, unknown).await?, 0);
+            assert!(!has_pending_in(tx, unknown).await?);
+            assert!(pending_in(tx, unknown).await?.is_empty());
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_retention_is_bounded_ordered_and_keeps_unread_rows() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let cutoff = base.sent_at + TimeDelta::seconds(10);
+    let old = cutoff - TimeDelta::seconds(1);
+    let mut rows = Vec::new();
+    for (id, delivered_at) in [
+        (4, Some(old)),
+        (2, Some(old)),
+        (1, Some(old - TimeDelta::seconds(1))),
+        (3, Some(cutoff)),
+        (5, None),
+    ] {
+        rows.push(Message {
+            id: Uuid::from_u128(id),
+            delivered_at,
+            ..base.clone()
+        });
+    }
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            for row in &rows {
+                insert_in(tx, row).await?;
+            }
+            assert_eq!(delete_delivered_before_in(tx, cutoff, 2).await?, 2);
+            for id in [1, 2] {
+                assert!(get_in(tx, Uuid::from_u128(id)).await?.is_none());
+            }
+            for id in [3, 4, 5] {
+                assert!(get_in(tx, Uuid::from_u128(id)).await?.is_some());
+            }
+            assert_eq!(delete_delivered_before_in(tx, cutoff, 2).await?, 1);
+            assert_eq!(delete_delivered_before_in(tx, cutoff, 2).await?, 0);
+            assert_eq!(pending_count_in(tx, base.to_session).await?, 1);
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn zombie_cleanup_marks_only_stale_closed_or_expired_recipients() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let now = base.sent_at + TimeDelta::hours(72);
+    let cutoff = now - TimeDelta::hours(48);
+    let old = cutoff - TimeDelta::seconds(1);
+    let fresh = Message {
+        id: Uuid::new_v4(),
+        from_session: base.to_session,
+        to_session: base.from_session,
+        ..base.clone()
+    };
+    fixture
+        .client
+        .execute(
+            "UPDATE sessions SET status = 'closed', updated_at = $2 WHERE id = $1",
+            &[&base.to_session, &old],
+        )
+        .await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE sessions SET status = 'expired', updated_at = $2 WHERE id = $1",
+            &[&base.from_session, &cutoff],
+        )
+        .await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            insert_in(tx, &base).await?;
+            insert_in(tx, &fresh).await?;
+            assert_eq!(expire_zombies_in(tx, now, cutoff).await?, 1);
+            assert_eq!(get_in(tx, base.id).await?.unwrap().delivered_at, Some(now));
+            assert_eq!(get_in(tx, fresh.id).await?.unwrap().delivered_at, None);
+            assert_eq!(expire_zombies_in(tx, now, cutoff).await?, 0);
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_dispatch_observes_complete_commit_and_only_owed_wakes() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let first = fixture.message().await?;
+    let second = Message {
+        id: Uuid::new_v4(),
+        metadata: Some(json!({"wake_requested": false})),
+        ..first.clone()
+    };
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![first.id, second.id], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let outcomes = mailbox
+        .persist_and_dispatch(&[first.clone(), second.clone()])
+        .await?;
+    assert_eq!(*wake.seen.lock().unwrap(), vec![first.id]);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].message_id, first.id);
+    assert_eq!(outcomes[0].session_id, first.to_session);
+    assert!(outcomes[0].delivered);
+    assert_eq!(mailbox.get(second.id).await?, Some(second));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_dispatch_is_never_called_after_failed_commit() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![message.id], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    // The second row violates the primary key; the first must roll back.
+    let outcome = mailbox
+        .persist_and_dispatch(&[message.clone(), message.clone()])
+        .await;
+    assert!(outcome.is_err());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    assert!(mailbox.get(message.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_wake_failure_is_correlated_without_losing_committed_row() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![message.id], true);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let outcomes = mailbox
+        .persist_and_dispatch(std::slice::from_ref(&message))
+        .await?;
+    assert_eq!(*wake.seen.lock().unwrap(), vec![message.id]);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].message_id, message.id);
+    assert_eq!(outcomes[0].session_id, message.to_session);
+    assert!(!outcomes[0].delivered);
+    assert_eq!(
+        outcomes[0].details,
+        json!({"error_code": "wake_dispatch_failed"})
+    );
+    assert_eq!(mailbox.get(message.id).await?, Some(message));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_dispatch_uses_only_canonical_committed_undelivered_wake_rows() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let committed = fixture.message().await?;
+    let uncommitted = Message {
+        id: Uuid::new_v4(),
+        ..committed.clone()
+    };
+    let queued = Message {
+        id: Uuid::new_v4(),
+        metadata: Some(json!({"wake_requested": false})),
+        ..committed.clone()
+    };
+    let delivered = Message {
+        id: Uuid::new_v4(),
+        delivered_at: Some(committed.sent_at + TimeDelta::seconds(1)),
+        ..committed.clone()
+    };
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            for message in [&committed, &queued, &delivered] {
+                insert_in(tx, message).await?;
+            }
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![committed.id], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let stale_input = Message {
+        to_session: committed.from_session,
+        ..committed.clone()
+    };
+    let outcomes = mailbox
+        .dispatch_mailbox_wakes(&[uncommitted, queued, delivered, stale_input])
+        .await?;
+    assert_eq!(*wake.seen.lock().unwrap(), vec![committed.id]);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].message_id, committed.id);
+    assert_eq!(outcomes[0].session_id, committed.to_session);
+    assert!(outcomes[0].delivered);
+    Ok(())
+}

@@ -78,7 +78,7 @@ impl Mailbox {
     }
 
     /// Persist already-resolved rows atomically, then dispatch eligible committed wakes.
-    pub async fn persist_and_dispatch(
+    pub(crate) async fn persist_and_dispatch(
         &self,
         _messages: &[Message],
     ) -> Result<Vec<WakeOutcome>, DomainError> {
@@ -111,7 +111,10 @@ impl FromRow for Message {
 }
 
 /// Insert one already-resolved mailbox row in the caller's transaction.
-pub async fn insert_in(tx: &Transaction<'_>, message: &Message) -> Result<(), TransactionError> {
+pub(crate) async fn insert_in(
+    tx: &Transaction<'_>,
+    message: &Message,
+) -> Result<(), TransactionError> {
     tx.execute(
         "INSERT INTO inter_session_messages
             (id, from_session, to_session, content, priority, sent_at,
@@ -134,7 +137,10 @@ pub async fn insert_in(tx: &Transaction<'_>, message: &Message) -> Result<(), Tr
 }
 
 /// Read a stored row for trusted in-process callers. External admission is separate.
-pub async fn get_in(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Message>, TransactionError> {
+pub(crate) async fn get_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+) -> Result<Option<Message>, TransactionError> {
     tx.query_opt_as::<Message>(
         "SELECT id, from_session, to_session, content, priority, sent_at,
                 message_type, metadata_json, delivered_at
@@ -145,7 +151,7 @@ pub async fn get_in(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Message>, T
 }
 
 /// Pending mailbox in send order, with ID breaking equal timestamps.
-pub async fn pending_in(
+pub(crate) async fn pending_in(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Vec<Message>, TransactionError> {
@@ -158,7 +164,7 @@ pub async fn pending_in(
     .await
 }
 
-pub async fn pending_count_in(
+pub(crate) async fn pending_count_in(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<i64, TransactionError> {
@@ -172,7 +178,7 @@ pub async fn pending_count_in(
     Ok(row.try_get(0).map_err(RowError::from)?)
 }
 
-pub async fn has_pending_in(
+pub(crate) async fn has_pending_in(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<bool, TransactionError> {
@@ -186,7 +192,7 @@ pub async fn has_pending_in(
         .is_some())
 }
 
-pub async fn pending_wakes_in(
+pub(crate) async fn pending_wakes_in(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Vec<Message>, TransactionError> {
@@ -200,7 +206,9 @@ pub async fn pending_wakes_in(
     .await
 }
 
-pub async fn wake_recipients_in(tx: &Transaction<'_>) -> Result<Vec<Uuid>, TransactionError> {
+pub(crate) async fn wake_recipients_in(
+    tx: &Transaction<'_>,
+) -> Result<Vec<Uuid>, TransactionError> {
     let rows = tx
         .query(
             "SELECT to_session, MIN(sent_at) AS first_sent_at
@@ -217,7 +225,7 @@ pub async fn wake_recipients_in(tx: &Transaction<'_>) -> Result<Vec<Uuid>, Trans
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-pub async fn latest_from_sender_in(
+pub(crate) async fn latest_from_sender_in(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Option<Message>, TransactionError> {
@@ -230,7 +238,7 @@ pub async fn latest_from_sender_in(
 }
 
 /// Remove a bounded oldest-first batch, never deleting pending messages.
-pub async fn delete_delivered_before_in(
+pub(crate) async fn delete_delivered_before_in(
     tx: &Transaction<'_>,
     cutoff: DateTime<Utc>,
     limit: i64,
@@ -246,7 +254,7 @@ pub async fn delete_delivered_before_in(
 }
 
 /// Mark old dead-recipient messages delivered; their normal retention follows.
-pub async fn expire_zombies_in(
+pub(crate) async fn expire_zombies_in(
     tx: &Transaction<'_>,
     now: DateTime<Utc>,
     cutoff: DateTime<Utc>,
@@ -261,3 +269,6 @@ pub async fn expire_zombies_in(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests;
