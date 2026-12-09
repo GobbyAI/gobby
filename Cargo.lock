@@ -2497,7 +2497,9 @@ dependencies = [
  "axum",
  "form_urlencoded",
  "gobby-core",
+ "gobby-test-support",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]
