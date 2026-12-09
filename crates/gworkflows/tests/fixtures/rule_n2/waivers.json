@@ -11,14 +11,14 @@
     {
       "id": "provider-launch.inline-python-parse-refusal",
       "surface": "HTTP POST /api/hooks/execute",
-      "behaviour": "The native launch guard refuses `python -c` source that Ruff (Python 3.14 grammar) cannot parse, with the typed reason, where Python's guard allowed a CPython SyntaxError. Fed-stdin sources keep Python's reading.",
+      "behaviour": "The native launch guard refuses `python -c` source that Ruff (Python 3.14 grammar) cannot parse, with the typed reason, where Python's guard allowed a CPython SyntaxError. Fed-stdin sources keep Python's reading, so a fed source Ruff rejects is allowed as Python allows a SyntaxError; a CPython-valid source Ruff wrongly rejected would be allowed too. A trailing unexpanded shell expansion after a launch call in a fed-stdin body parses as a syntax error and is allowed (task 26203).",
       "decision": "#26018",
       "replacement": "Stricter only: the native guard blocks more and never less."
     },
     {
       "id": "provider-launch.zsh-short-loops",
       "surface": "HTTP POST /api/hooks/execute",
-      "behaviour": "The native launch guard reads zsh short loops (repeat WORD command; for/foreach NAME... (LIST) command) through to the command they run, for its command words and its stdin-consumer reads, up to 24 nested prefixes; a 25th refuses at the launch depth bound. Python read the loop keyword as the command.",
+      "behaviour": "The native launch guard reads zsh short loops (repeat WORD command; for/foreach NAME... (LIST) command) through to the command they run, for its command words and its stdin-consumer reads, up to 24 nested prefixes; a 25th refuses at the launch depth bound. Python read through one for/foreach loop at the head of a command and no repeat loop or nested loop.",
       "decision": "#26018",
       "replacement": "Stricter only: the native guard blocks more and never less."
     }

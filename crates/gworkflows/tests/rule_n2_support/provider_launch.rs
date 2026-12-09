@@ -152,11 +152,48 @@ fn provider_launch_vectors_equal() {
         );
     }
 
-    // Python's guard read the loop keyword as the command and allowed both.
+    // Python's guard reads through one for/foreach loop at the head of a command.
+    for (command, expected) in [
+        (format!("for x (1) sh -c '{direct}'"), Verdict::DirectLaunch),
+        (
+            format!("foreach x (1) sh -c '{direct}'"),
+            Verdict::DirectLaunch,
+        ),
+        (
+            format!("echo '{direct}' | for x (1) sh"),
+            Verdict::DirectLaunch,
+        ),
+        ("for x (1) echo sample".to_owned(), Verdict::Allow),
+        ("foreach x (1) echo sample".to_owned(), Verdict::Allow),
+        ("echo sample | for x (1) sh".to_owned(), Verdict::Allow),
+    ] {
+        assert_eq!(
+            launch(tool, &command, 0, parse_module),
+            expected,
+            "{command}"
+        );
+    }
+
+    // Python's guard read no repeat loop or nested loop and allowed these.
     waived(SHORT_LOOPS);
     for command in [
         format!("repeat 1 sh -c '{direct}'"),
         format!("echo '{direct}' | repeat 1 sh"),
+        format!("for x (1) for x (1) sh -c '{direct}'"),
+    ] {
+        assert_eq!(
+            launch(tool, &command, 0, parse_module),
+            Verdict::DirectLaunch,
+            "{command}"
+        );
+    }
+
+    // A fed-stdin source Python's guard parses keeps its launch verdict.
+    let body = process_call(direct);
+    for command in [
+        format!("printf '%s\\n' '{body}' | python3"),
+        format!("python3 <<< '{body}'"),
+        format!("python3 <<'EOF'\n{body}\nEOF"),
     ] {
         assert_eq!(
             launch(tool, &command, 0, parse_module),
@@ -319,6 +356,18 @@ fn provider_launch_bounds_are_exact() {
             launch("Bash", &nested_repeat(count), 0, parse_module),
             expected,
             "{count} nested repeat prefixes"
+        );
+    }
+    // A repeat first makes every later loop list a counted prefix: 24 here, then 25.
+    let mixed = "repeat 1 for x (1) ".repeat(12) + "echo sample";
+    for (command, expected) in [
+        (mixed.clone(), Verdict::Allow),
+        (format!("repeat 1 {mixed}"), Verdict::LaunchDepth),
+    ] {
+        assert_eq!(
+            launch("Bash", &command, 0, parse_module),
+            expected,
+            "mixed repeat and for prefixes"
         );
     }
     for (length, expected) in [
