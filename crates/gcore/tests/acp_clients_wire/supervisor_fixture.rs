@@ -139,7 +139,9 @@ fn main() -> ExitCode {
             }
         };
     }
-    ExitCode::FAILURE
+    // Any other command line is a test runner running or listing this target (`cargo test`
+    // with or without harness flags, nextest's `--list`): it holds no tests.
+    ExitCode::SUCCESS
 }
 
 fn delayed_supervisor(endpoint: OsString) -> anyhow::Result<()> {

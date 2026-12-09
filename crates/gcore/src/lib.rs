@@ -22,6 +22,8 @@ pub mod acp;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+#[cfg(feature = "child-process")]
+pub mod child;
 pub mod config;
 pub mod degradation;
 pub mod deployment;
