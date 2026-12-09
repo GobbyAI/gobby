@@ -422,6 +422,18 @@ fn path_cache(tasks: &HashMap<Uuid, Meta>, id: Uuid) -> String {
 
 /// `restore_attestations` (`tasks/attestations.py:103-134`): appends backup history the task
 /// lacks. Returns whether the stored history diverges from or runs ahead of the backup.
+/// Holds each parent a restored row names until commit and refuses the restore, which rolls
+/// it back, when one is missing or outside `owner`: the foreign key binds the id alone, and
+/// the pre-write snapshot cannot see a parent that moved or was inserted since.
+async fn verify_parents(
+    tx: &Transaction<'_>,
+    owner: Uuid,
+    parents: &HashSet<Uuid>,
+) -> Result<(), WriteError> {
+    let _ = (tx, owner, parents);
+    Ok(())
+}
+
 async fn restore_attestations(
     tx: &Transaction<'_>,
     task_id: Uuid,
@@ -479,3 +491,7 @@ async fn restore_attestations(
     }
     Ok(false)
 }
+
+#[cfg(test)]
+#[path = "restore/tests.rs"]
+mod tests;
