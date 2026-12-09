@@ -336,6 +336,10 @@ fn captures_at_reads_rewritten_anchor_groups_as_python() {
         "anchor-named-final-newline",
         "anchor-named-no-newline",
         "inner-anchor-named",
+        "anchor-branches-second-final-newline",
+        "anchor-branches-second-no-newline",
+        "anchor-branches-first-final-newline",
+        "anchor-branches-named-final-newline",
     ] {
         assert_recorded_capture(captures_at, capture_case(&rows, "captures", id));
     }

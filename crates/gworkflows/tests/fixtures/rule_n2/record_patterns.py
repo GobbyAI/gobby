@@ -101,7 +101,8 @@ def main() -> None:
         (" 3", " ٣", "x3"),
         difference="verbose-with-python-ascii-scope",
     )
-    # Invalid source around a trailing or inner `$` stays refused after the end-anchor rewrite.
+    # Invalid source around a trailing or inner `$` or `\Z` stays refused after the end-anchor
+    # rewrite.
     for row_id, pattern, native_verbose in (
         ("anchor-unclosed-group", "(a$", False),
         ("anchor-unopened-group", "a)$", False),
@@ -110,10 +111,36 @@ def main() -> None:
         ("anchor-verbose-unclosed-group", "(?x)(a $", True),
         ("inner-anchor-unclosed-group", "a$b(", False),
         ("anchor-alternation-unbalanced", "a)|(b$", False),
+        ("strict-end-unclosed-group", r"(a\Z", False),
+        ("strict-end-unopened-group", r"a)\Z", False),
+        ("strict-end-inside-unopened-group", r"a\Z)", False),
+        ("strict-end-unclosed-class", r"[a\Z", False),
+        ("strict-end-verbose-unclosed-group", r"(?x)(a \Z", True),
+        ("inner-strict-end-unclosed-group", r"a\Zb(", False),
+        ("strict-end-alternation-unbalanced", r"a)|(b\Z", False),
     ):
         record(row_id, pattern, "incompatible", native_verbose=native_verbose)
         if ROWS[-1]["python_compile"] != "PatternError":
             raise SystemExit(f"{row_id}: CPython accepts {pattern!r}")
+    # Alternations keep the fallback engine unless every top-level branch ends in its own
+    # top-level `$` and no other `$` appears. These rows come before the linear ones below.
+    for row_id, pattern, subjects in (
+        ("anchor-branches-first-only", "a$|b", ("a\n", "a", "b", "c")),
+        ("anchor-branches-last-only", "a|b$", ("b\n", "b", "c")),
+        ("anchor-branches-inner-anchor", "a$|b$c$", ("a\n", "a", "b", "c")),
+        ("anchor-branches-grouped-anchor", "(a$)|b$", ("a\n", "b\n", "b", "c")),
+        ("anchor-branches-verbose-space", "(?x)a$ |b$", ("a\n", "b", "c")),
+        ("anchor-branches-strict-end", r"a\Z|b$", ("a\n", "a", "b\n", "c")),
+    ):
+        record(row_id, pattern, "fancy", subjects)
+    for row_id, pattern, subjects in (
+        ("anchor-branches-line", "^a$|^b$", ("a\n", "b", "ab")),
+        ("anchor-branches-three", "a$|b$|c$", ("c\n", "a", "d")),
+        ("anchor-branches-groups", "(a)$|(b)$", ("b\n", "a", "c")),
+        ("anchor-branches-named-groups", "(?P<x>a)$|(?P<y>b)$", ("b\n", "a", "c")),
+        ("anchor-branches-empty-line", "^$|a$", ("\n", "a\n", "b")),
+    ):
+        record(row_id, pattern, "linear", subjects)
     result = {
         "cpython_version": platform.python_version(),
         "unicode_version": unicodedata.unidata_version,
