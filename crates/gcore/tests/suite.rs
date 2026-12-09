@@ -44,6 +44,9 @@ mod route_claims;
 #[path = "session_variables.rs"]
 mod session_variables;
 
+#[path = "terminal_output.rs"]
+mod terminal_output;
+
 #[path = "tool_error_text_vectors.rs"]
 mod tool_error_text_vectors;
 
