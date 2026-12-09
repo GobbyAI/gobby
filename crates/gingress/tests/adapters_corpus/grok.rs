@@ -58,7 +58,9 @@ fn grok_cases_replay_equal() {
             }
             "outbound" => (
                 Some(Value::Object(
-                    adapter.translate_response(hook_type, response_from_row(&row.raw)),
+                    adapter
+                        .translate_response(hook_type, response_from_row(&row.raw))
+                        .expect("recorded response fits"),
                 )),
                 Some(row.expect["output"].clone()),
             ),
@@ -294,7 +296,9 @@ fn grok_pre_tool_denial_beats_allow_and_rewrite() {
         context: Some("Denied-call context is suppressed.".into()),
         ..HookResponse::default()
     };
-    let actual = GrokAdapter::new(EpochScope::Local).translate_response("pre_tool_use", response);
+    let actual = GrokAdapter::new(EpochScope::Local)
+        .translate_response("pre_tool_use", response)
+        .expect("short response fits");
     assert_eq!(
         Value::Object(actual),
         json!({
@@ -339,18 +343,39 @@ fn grok_observing_response_never_blocks() {
     ]);
     let mut differences = Vec::new();
     for (id, hook, expected) in cases {
-        let actual = Value::Object(adapter.translate_response(
-            hook,
-            HookResponse {
-                decision: HookDecision::Block,
-                reason: Some("Fixture policy block.".into()),
-                context: Some("Fixture context.".into()),
-                ..HookResponse::default()
-            },
-        ));
+        let actual = Value::Object(
+            adapter
+                .translate_response(
+                    hook,
+                    HookResponse {
+                        decision: HookDecision::Block,
+                        reason: Some("Fixture policy block.".into()),
+                        context: Some("Fixture context.".into()),
+                        ..HookResponse::default()
+                    },
+                )
+                .expect("short response fits"),
+        );
         if actual != expected {
             differences.push(format!("{id}: expected {expected}, got {actual}"));
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn grok_unqueued_overflow_returns_typed_error() {
+    use gobby_ingress::adapters::{
+        context_delivery::ADDITIONAL_CONTEXT_LIMIT, degradation::ContextError,
+    };
+    let paragraph = "Example context paragraph.\n\n";
+    let response = HookResponse {
+        context: Some(paragraph.repeat(ADDITIONAL_CONTEXT_LIMIT / paragraph.len() + 1)),
+        ..HookResponse::default()
+    };
+    let actual = GrokAdapter::new(EpochScope::Local).translate_response("stop", response);
+    assert!(
+        matches!(actual, Err(ContextError::QueueUnavailable(_))),
+        "context without a queue must not be silently shortened"
+    );
 }

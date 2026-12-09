@@ -294,10 +294,10 @@ impl<'a> GrokAdapter<'a> {
         &self,
         hook_type: &str,
         response: HookResponse,
-    ) -> Map<String, Value> {
+    ) -> Result<Map<String, Value>, ContextError> {
         let mut page =
             |parts: &[ContextPart]| page_context(parts, None, ADDITIONAL_CONTEXT_LIMIT, |_| Ok(()));
-        match self.render(hook_type, &response, &mut page) {
+        Ok(match self.render(hook_type, &response, &mut page) {
             Ok(output) => output,
             Err(error) => {
                 let detail = error.to_string();
@@ -315,7 +315,7 @@ impl<'a> GrokAdapter<'a> {
                 };
                 output
             }
-        }
+        })
     }
 
     /// `_stop_keep_working_context`.
