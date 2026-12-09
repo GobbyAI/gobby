@@ -9,7 +9,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, request::Parts};
 use chrono::{DateTime, Utc};
-use gobby_core::admission::{Admission, Caller};
+use gobby_core::admission::{Admission, Caller, Confinement};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, Extensions, FamilyContext, FramePublisher, PublishRefused,
     config_channel,
@@ -30,6 +30,7 @@ const SUMMARY_ROUTE: &str = "/api/sessions/update_summary";
 const INITIAL_TIME: &str = "2026-01-01T00:00:00+00:00";
 const PATH: &str = "synthetic/summary.md";
 const UNKNOWN_SESSION: &str = "58100000-0000-4000-9000-000000000010";
+const FOREIGN_PROJECT: &str = "58100000-0000-4000-9000-000000000011";
 
 #[derive(Clone)]
 struct Host(Option<SessionServices>);
@@ -96,21 +97,26 @@ async fn request(
     path: &str,
     body: Option<Value>,
     clock: Option<TokenEventClock>,
+    caller: Caller,
 ) -> Result<(u16, Value)> {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
         .header("content-type", "application/json")
-        .extension(Admission::Admitted(Caller::ApiKey {
-            user_id: USER.to_string(),
-            machine_id: MACHINE.to_string(),
-            key_id: "synthetic-artifact-caller".into(),
-        }))
+        .extension(Admission::Admitted(caller))
         .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))?;
     if let Some(clock) = clock {
         request.extensions_mut().insert(clock);
     }
     invoke(router.clone(), request).await
+}
+
+fn api_key() -> Caller {
+    Caller::ApiKey {
+        user_id: USER.to_string(),
+        machine_id: MACHINE.to_string(),
+        key_id: "synthetic-artifact-caller".into(),
+    }
 }
 
 fn oracle() -> Result<Value> {
@@ -166,7 +172,7 @@ async fn token_events(
     clock: Option<TokenEventClock>,
 ) -> Result<(u16, Value)> {
     let path = format!("/api/sessions/{SESSION}/token-events{query}");
-    request(router, Method::GET, &path, None, clock).await
+    request(router, Method::GET, &path, None, clock, api_key()).await
 }
 
 #[test]
@@ -294,7 +300,15 @@ fn mask_updated_at(answer: &mut (u16, Value), mask: &str) {
 }
 
 async fn update(router: &Router, body: Value) -> Result<(u16, Value)> {
-    request(router, Method::POST, SUMMARY_ROUTE, Some(body), None).await
+    request(
+        router,
+        Method::POST,
+        SUMMARY_ROUTE,
+        Some(body),
+        None,
+        api_key(),
+    )
+    .await
 }
 
 async fn provenance(pool: &Pool) -> Result<Value> {
@@ -485,5 +499,73 @@ fn summary_path_notifies_after_commit() -> Result<()> {
         "missing row and rolled-back write refuse"
     );
     assert_eq!(final_state, record["effects"][0]["committed"]);
+    Ok(())
+}
+
+/// Declared divergence, held in this lane until activation (D84; ruling d7ea56dd): the
+/// waiver id and decision anchor are assigned in the activation commit.
+struct DeclaredDivergence {
+    case: &'static str,
+    python_status: u64,
+    candidate: &'static str,
+}
+
+const CONFINED_TOKEN_EVENTS: DeclaredDivergence = DeclaredDivergence {
+    case: "token_events.confined_foreign_project",
+    python_status: 200,
+    candidate: "candidate_response",
+};
+
+#[test]
+fn token_events_confined_cross_project_returns_not_found() -> Result<()> {
+    // The native S3 answer differs from Python's: see CONFINED_TOKEN_EVENTS.
+    let corpus = oracle()?;
+    let case = &corpus[CONFINED_TOKEN_EVENTS.case];
+    assert_eq!(
+        case["response"]["status"].as_u64(),
+        Some(CONFINED_TOKEN_EVENTS.python_status),
+        "the recorded Python answer the divergence declares"
+    );
+    let candidate = &case[CONFINED_TOKEN_EVENTS.candidate];
+    let refused = (
+        u16::try_from(candidate["status"].as_u64().expect("candidate status"))?,
+        candidate["body"].clone(),
+    );
+    let foreign = Caller::BrowserConfined(Confinement {
+        user_id: USER.to_string(),
+        project_id: FOREIGN_PROJECT.to_string(),
+        session_id: None,
+        run_id: None,
+        expires_at: i64::MAX,
+    });
+    let path = format!("/api/sessions/{SESSION}/token-events");
+    let (confined, admitted) = with_fixture("active", async |pool, _| {
+        seed_events(&pool).await?;
+        let pool = Arc::new(pool);
+        let router = forced_router(services(Arc::clone(&pool), Arc::new(SilentPublisher)));
+        // Event-read probe. The fixture pool has two connections: one holds
+        // token_events exclusively, and the other, the only one left for the route,
+        // waits at most 100 ms for it, so an event read fails instead of answering.
+        let mut locker = pool.get().await?;
+        let lock = locker.transaction().await?;
+        lock.batch_execute("LOCK TABLE token_events IN ACCESS EXCLUSIVE MODE")
+            .await?;
+        let reader = pool.get().await?;
+        reader.batch_execute("SET lock_timeout = '100ms'").await?;
+        drop(reader);
+        let confined = request(&router, Method::GET, &path, None, None, foreign).await;
+        let admitted = request(&router, Method::GET, &path, None, None, api_key()).await;
+        lock.rollback().await?;
+        drop(locker);
+        Ok((confined?, admitted?))
+    })?;
+    assert_eq!(
+        confined, refused,
+        "a confined caller from another project gets 404 before any event read"
+    );
+    assert!(
+        admitted.0 >= 500,
+        "probe control: an admitted caller's event read meets the held lock, got {admitted:?}"
+    );
     Ok(())
 }

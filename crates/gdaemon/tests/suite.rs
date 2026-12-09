@@ -117,6 +117,9 @@ mod heartbeat;
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
+#[path = "sessions_artifact_dispatch.rs"]
+mod sessions_artifact_dispatch;
+
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
 
