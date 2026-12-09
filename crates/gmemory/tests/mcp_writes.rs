@@ -541,7 +541,8 @@ async fn write_tools_update_persists_rationale_like_python() {
     assert_eq!(row["rationale"], "Revised durable claim.");
 }
 
-// ---- (2) source_task_id: a canonical UUID or #N in the scoped project; a miss is null.
+// ---- (2) source_task_id: a canonical UUID, #N or N in the scoped project; a miss is null.
+// Task paths wait on the Tasks owner's resolver and are not pinned here.
 const TASK: &str = "5e55a0f1-0000-4000-8000-0000000000f1";
 
 /// Python resolves an explicit task ref inside the project and degrades a miss to null
@@ -560,10 +561,15 @@ async fn write_tools_create_resolves_task_refs_like_python() {
     )
     .await;
     let family = started(&db).await;
+    // Python reads bare N as #N (storage/tasks/_id.py:59-80). It has no <project>#N task form,
+    // so that is an unknown format and a miss.
+    let qualified = format!("{CREATE_PROJECT}#7");
     for (case, (reference, expected)) in [
         ("#7", json!(TASK)),
         (TASK, json!(TASK)),
         ("#8", Value::Null),
+        ("7", json!(TASK)),
+        (qualified.as_str(), Value::Null),
     ]
     .into_iter()
     .enumerate()
@@ -584,8 +590,9 @@ async fn write_tools_create_resolves_task_refs_like_python() {
     }
 }
 
-// ---- (3) session_id: a canonical UUID or #N in the project. A confined caller's must name its
-// own session; an unconfined caller's miss is null.
+// ---- (3) session_id: a canonical UUID, #N, N or <project>#N. A confined caller's must name
+// its own session; an unconfined caller's miss is null. Session id and external-id prefixes
+// wait on the Sessions owner's resolver and are not pinned here.
 
 /// Python resolves `#N` session refs inside the current project (session_resolution.py).
 #[tokio::test]
@@ -603,10 +610,20 @@ async fn write_tools_create_resolves_session_refs_like_python() {
     let family = started(&db).await;
     let session = session_caller(CREATE_PROJECT);
     let operator = api_key_caller(CREATE_PROJECT);
+    // Bare N reads as #N, and <project>#N names a live project by UUID, then by name
+    // (session_resolution.py:16-35, :87-100).
+    let by_uuid = format!("{CREATE_PROJECT}#5");
+    let by_name = format!("memory write case {CREATE_PROJECT}#5");
+    let unknown_project = format!("{ABSENT_PROJECT}#5");
     for (case, (caller, reference, expected)) in [
         (&session, "#5", json!(SESSION)),
         (&operator, "#5", json!(SESSION)),
         (&operator, "#9", Value::Null),
+        (&session, "5", json!(SESSION)),
+        (&operator, "5", json!(SESSION)),
+        (&operator, by_uuid.as_str(), json!(SESSION)),
+        (&session, by_name.as_str(), json!(SESSION)),
+        (&operator, unknown_project.as_str(), Value::Null),
     ]
     .into_iter()
     .enumerate()
@@ -741,4 +758,110 @@ async fn write_tools_read_a_malformed_project_as_none_like_python() {
     .await;
     assert_eq!(reply["success"], true, "{reply}");
     assert_eq!(reply["memory"]["project_id"], PERSONAL_PROJECT, "{reply}");
+}
+
+/// Python's validate_memory_type refuses an unknown type with its repr and the accepted list
+/// (memories_models.py:31), on create and on update, and update checks it before it resolves
+/// the memory (memory_write.py:379-384).
+#[tokio::test]
+async fn write_tools_refuse_unknown_memory_types_like_python() {
+    let db = database(false).await;
+    execute(&db, projects(&[CREATE_PROJECT])).await;
+    let family = started(&db).await;
+    let before = memory_rows(&db).await;
+    let refusal = json!({
+        "success": false,
+        "error": "Invalid memory_type 'note'; expected one of: fact, preference, pattern, context",
+    });
+    let caller = api_key_caller(CREATE_PROJECT);
+    assert_eq!(
+        call(
+            &family,
+            "create_memory",
+            &caller,
+            json!({"content":"Unknown type case.","rationale":"Type probe.","memory_type":"note"}),
+        )
+        .await,
+        refusal
+    );
+    assert_eq!(
+        call(
+            &family,
+            "update_memory",
+            &caller,
+            json!({"memory_id":FOREIGN_MEMORY,"memory_type":"note"}),
+        )
+        .await,
+        refusal
+    );
+    assert_eq!(memory_rows(&db).await, before, "nothing was written");
+}
+
+/// (b) for a confined caller: delete_memory_scoped holds every caller to the same rule, so a
+/// session bearer of the live gobby project deletes a global row (memories_crud.py:800-828).
+#[tokio::test]
+async fn write_tools_delete_lets_a_confined_gobby_caller_remove_globals_like_python() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{} INSERT INTO projects (id,name) VALUES ('{GOBBY_PROJECT}','gobby');",
+            foreign_memory()
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    assert_eq!(
+        call(
+            &family,
+            "delete_memory",
+            &session_caller(GOBBY_PROJECT),
+            json!({"memory_id":FOREIGN_MEMORY}),
+        )
+        .await,
+        json!({"success":true})
+    );
+    assert!(
+        memory_rows(&db)
+            .await
+            .iter()
+            .all(|row| row["id"] != FOREIGN_MEMORY),
+        "the confined gobby caller deleted the global row"
+    );
+}
+
+/// An update that resolves a row but cannot reach it reports the resolved id, as
+/// update_memory_scoped raises with it (memories_crud.py:663); delete keeps the reference it
+/// was given (memory_write.py:433-441). The resolved id is always one the caller's read scope
+/// already shows: resolution sees only the current project's rows and the globals
+/// (memory_scope.py:36-43).
+#[tokio::test]
+async fn write_tools_update_reports_the_resolved_id_when_unreachable() {
+    let db = database(false).await;
+    execute(&db, foreign_memory()).await;
+    let family = started(&db).await;
+    let before = memory_rows(&db).await;
+    let prefix = &FOREIGN_MEMORY[..30];
+    let caller = session_caller(CALLER_PROJECT);
+    assert_eq!(
+        call(
+            &family,
+            "update_memory",
+            &caller,
+            json!({"memory_id":prefix,"tags":["probe"]}),
+        )
+        .await,
+        json!({"success":false,"error":format!("Memory {FOREIGN_MEMORY} not found")})
+    );
+    assert_eq!(
+        call(
+            &family,
+            "delete_memory",
+            &caller,
+            json!({"memory_id":prefix})
+        )
+        .await,
+        json!({"success":false,"error":format!("Memory {prefix} not found")})
+    );
+    assert_eq!(memory_rows(&db).await, before, "nothing changed");
 }
