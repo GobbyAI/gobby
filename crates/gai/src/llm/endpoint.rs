@@ -109,6 +109,7 @@ pub(super) async fn generate(
             &model,
             None,
         )
+        && route.is_local
     {
         service.refresh(route).await;
     }

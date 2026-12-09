@@ -36,18 +36,16 @@ impl LocalContextRoute {
         {
             return None;
         }
-        let url = Url::parse(endpoint.api_base.trim()).ok()?;
+        let mut url = Url::parse(endpoint.api_base.trim()).ok()?;
         if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
             return None;
         }
-        // Only public, unadorned endpoint addresses participate in refresh.
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
+        // Public observation addressing excludes URL userinfo, query, and fragment.
+        if !url.username().is_empty() || url.password().is_some() {
             return None;
         }
+        url.set_query(None);
+        url.set_fragment(None);
         let is_local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         let api_base = url.as_str().trim_end_matches('/').to_owned();
         let suffixes: &[&str] = match endpoint.protocol.as_str() {
