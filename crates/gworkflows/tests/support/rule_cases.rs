@@ -1,10 +1,23 @@
-//! Test-owned seam for the rule pass. The red baseline intentionally does no work.
+//! Test-owned seam for the rule pass, bound to the native engine.
 
-use gobby_workflows::condition::HelperError;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use gobby_workflows::condition::value::Value as ConditionValue;
+use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::definitions::{
     DefinitionsUnavailable, RuleDefinitionBody, RuleTriggerEvent, StoredRule,
 };
+use gobby_workflows::engine::PassError as EnginePassError;
+use gobby_workflows::engine::compiled::{
+    CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
+};
+use gobby_workflows::engine::pass::{
+    HelperHost, Outcome as EngineOutcome, PassDriver, PassInput as EnginePassInput,
+};
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::HookResponse;
+use gobby_workflows::templates::Templates;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -131,37 +144,169 @@ pub trait RulePass {
 }
 
 pub fn subject() -> impl RulePass {
-    NoRulePass
+    let functions: FunctionNames =
+        Arc::new(|name: &str| rule_functions(name) || name == FIXTURE_READ);
+    EngineRulePass {
+        driver: PassDriver::new(CompiledRules::new(functions, Arc::new(Templates::new()))),
+    }
 }
 
-struct NoRulePass;
+const FIXTURE_READ: &str = "fixture_read";
 
-impl RulePass for NoRulePass {
+struct EngineRulePass {
+    driver: PassDriver,
+}
+
+/// The test repository as a compiled-rule source, filtered and ordered as the hub query is.
+struct RepositorySource<'r>(Mutex<&'r mut Repository>);
+
+impl RepositorySource<'_> {
+    fn repo(&self) -> MutexGuard<'_, &mut Repository> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl CompiledRuleSource for RepositorySource<'_> {
+    fn revisions(
+        &self,
+    ) -> impl Future<Output = Result<RevisionVector, DefinitionsUnavailable>> + Send {
+        let mut repo = self.repo();
+        repo.reads.revisions += 1;
+        let revision = repo
+            .revision
+            .as_ref()
+            .map(|revision| RevisionVector {
+                rules: revision.rules,
+                agents: revision.agents,
+                step_workflows: revision.step_workflows,
+            })
+            .map_err(|_| DefinitionsUnavailable);
+        std::future::ready(revision)
+    }
+
+    fn load(
+        &self,
+        triggers: &[RuleTriggerEvent],
+        project_id: Option<Uuid>,
+    ) -> impl Future<Output = Result<Vec<StoredRule>, DefinitionsUnavailable>> + Send {
+        let mut repo = self.repo();
+        repo.reads.loads.push((triggers[0], project_id));
+        let mut rows: Vec<StoredRule> = repo
+            .rows
+            .iter()
+            .filter(|row| row.project_id.is_none() || row.project_id == project_id)
+            .filter(|row| {
+                row.definition
+                    .as_ref()
+                    .and_then(|definition| definition["event"].as_str())
+                    .and_then(RuleTriggerEvent::from_wire)
+                    .is_some_and(|event| triggers.contains(&event))
+            })
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| (a.priority, &a.name).cmp(&(b.priority, &b.name)));
+        std::future::ready(Ok(rows))
+    }
+}
+
+/// The caller's helper host: `fixture_read()` fails as `helper_error` scripts.
+struct FixtureHost(Option<HelperError>);
+
+impl HelperHost for FixtureHost {
+    fn has_function(&self, name: &str) -> bool {
+        name == FIXTURE_READ
+    }
+
+    fn call<'a>(&'a self, name: &'a str, _args: Args) -> HelperFuture<'a> {
+        let result = match (name, self.0) {
+            (FIXTURE_READ, Some(error)) => Err(error),
+            (FIXTURE_READ, None) => Ok(ConditionValue::Bool(true)),
+            _ => Err(HelperError::Exception),
+        };
+        Box::pin(async move { result })
+    }
+}
+
+fn project_id(input: &PassInput) -> Option<Uuid> {
+    match input.project {
+        PassProject::GlobalOnly => None,
+        PassProject::Resolved { project_id, .. } => Some(project_id),
+    }
+}
+
+fn pass_error(error: EnginePassError) -> PassError {
+    match error {
+        EnginePassError::DefinitionsUnavailable => PassError::DefinitionsUnavailable,
+        EnginePassError::DeadlineExceeded => PassError::DeadlineExceeded,
+    }
+}
+
+impl RulePass for EngineRulePass {
     async fn load(
         &mut self,
-        _repo: &mut Repository,
-        _input: &PassInput,
+        repo: &mut Repository,
+        input: &PassInput,
     ) -> Result<LoadReport, PassError> {
+        let source = RepositorySource(Mutex::new(repo));
+        let load = self
+            .driver
+            .load(&source, input.event, project_id(input))
+            .await
+            .map_err(pass_error)?;
         Ok(LoadReport {
-            revision: None,
-            loaded: Vec::new(),
-            compiled: CompileCounts::default(),
-            invalid: 0,
-            diagnostics: Vec::new(),
+            revision: Some(Revisions {
+                rules: load.revision.rules,
+                agents: load.revision.agents,
+                step_workflows: load.revision.step_workflows,
+            }),
+            loaded: load.loaded(),
+            compiled: CompileCounts {
+                rules: load.compiled.rules,
+                conditions: load.compiled.conditions,
+                patterns: load.compiled.patterns,
+                templates: load.compiled.templates,
+            },
+            invalid: load.invalid,
+            diagnostics: load.diagnostics,
         })
     }
 
     async fn evaluate(
         &mut self,
-        _repo: &mut Repository,
-        _input: &PassInput,
+        repo: &mut Repository,
+        input: &PassInput,
     ) -> Result<PassResult, PassError> {
+        let source = RepositorySource(Mutex::new(repo));
+        let tool_classes = ToolClassPolicy::new(input.tool_classes.iter().map(String::as_str));
+        let host = FixtureHost(input.helper_error);
+        let pass_input = EnginePassInput {
+            event: input.event,
+            project_id: project_id(input),
+            data: &input.data,
+            metadata: &input.metadata,
+            variables: &input.variables,
+            is_spawned_agent: input.is_spawned_agent,
+            tool_classes: &tool_classes,
+            host: &host,
+        };
+        let result = self
+            .driver
+            .evaluate(&source, &pass_input)
+            .await
+            .map_err(pass_error)?;
         Ok(PassResult {
-            outcome: Outcome::ZeroMatch,
-            response: HookResponse::default(),
-            matched: Vec::new(),
-            eager_changes: Map::new(),
-            audit_order: Vec::new(),
+            outcome: match result.outcome {
+                EngineOutcome::ZeroMatch => Outcome::ZeroMatch,
+                EngineOutcome::MatchedAllow => Outcome::MatchedAllow,
+                EngineOutcome::Mutating => Outcome::Mutating,
+                EngineOutcome::Block => Outcome::Block,
+            },
+            response: result.response,
+            matched: result.matched,
+            eager_changes: result.eager_changes,
+            audit_order: result.audit_order,
         })
     }
 }

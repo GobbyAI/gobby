@@ -1,0 +1,446 @@
+//! Native compiled-rule load (DR7). One indexed read of the definition revision vector, then
+//! RULE-1A's row load and body parse; conditions, templates and stored patterns are compiled
+//! once per cache fill and published only for the revision vector read before the rows.
+//!
+//! A row whose stored pattern is refused (both engines reject it, or it carries the verbose
+//! flag) is reported once per revision and counted on every load. Ruling 61e05fcd: when the
+//! row carries a block effect it stays in force, failing closed inside its declared
+//! applicability, so an unresolved pattern never grants authority; a refused row with no
+//! block effect is skipped.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use gobby_core::postgres_pool::Pool;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::condition::{Condition, ConditionError, helpers};
+use crate::definitions::{
+    DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
+    RuleRepository, RuleTriggerEvent, StoredRule,
+};
+use crate::matching::patterns::{self, CompiledPattern};
+use crate::templates::{TemplateMode, Templates};
+
+use super::PassError;
+
+/// The three definition domains a pass depends on, read together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RevisionVector {
+    pub rules: i64,
+    pub agents: i64,
+    pub step_workflows: i64,
+}
+
+/// Where compiled rules come from: the revision vector, then the rows for one cache key.
+pub trait CompiledRuleSource: Send + Sync {
+    fn revisions(
+        &self,
+    ) -> impl Future<Output = Result<RevisionVector, DefinitionsUnavailable>> + Send;
+
+    fn load(
+        &self,
+        triggers: &[RuleTriggerEvent],
+        project_id: Option<Uuid>,
+    ) -> impl Future<Output = Result<Vec<StoredRule>, DefinitionsUnavailable>> + Send;
+}
+
+/// A domain with no row reads as 0, as RULE-1A's scalar `revision` does.
+const REVISIONS_SQL: &str = "SELECT \
+    coalesce(max(revision) FILTER (WHERE domain = 'rules'), 0), \
+    coalesce(max(revision) FILTER (WHERE domain = 'agents'), 0), \
+    coalesce(max(revision) FILTER (WHERE domain = 'agent_step_workflows'), 0) \
+    FROM definition_revisions \
+    WHERE domain IN ('rules', 'agents', 'agent_step_workflows')";
+
+/// The hub-backed source: the revision vector query plus RULE-1A's repository load.
+pub struct HubRuleSource {
+    pool: Pool,
+    rows: RuleRepository,
+}
+
+impl HubRuleSource {
+    pub fn new(pool: Pool) -> Self {
+        Self {
+            rows: RuleRepository::new(pool.clone()),
+            pool,
+        }
+    }
+}
+
+impl CompiledRuleSource for HubRuleSource {
+    async fn revisions(&self) -> Result<RevisionVector, DefinitionsUnavailable> {
+        let client = self.pool.get().await.map_err(|_| DefinitionsUnavailable)?;
+        let row = client
+            .query_one(REVISIONS_SQL, &[])
+            .await
+            .map_err(|_| DefinitionsUnavailable)?;
+        Ok(RevisionVector {
+            rules: row.try_get(0).map_err(|_| DefinitionsUnavailable)?,
+            agents: row.try_get(1).map_err(|_| DefinitionsUnavailable)?,
+            step_workflows: row.try_get(2).map_err(|_| DefinitionsUnavailable)?,
+        })
+    }
+
+    async fn load(
+        &self,
+        triggers: &[RuleTriggerEvent],
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<StoredRule>, DefinitionsUnavailable> {
+        self.rows.load(triggers, project_id).await
+    }
+}
+
+/// The condition helpers a stored rule may name: the closed RULE-1H inventory, which holds
+/// `is_operator_tool` and `assistant_response_matches_any`.
+pub fn rule_functions(name: &str) -> bool {
+    helpers::is_helper(name)
+}
+
+/// A condition as compiled at load. A source the compiler refuses stays on the rule and
+/// evaluates as an error, so a block effect still fails closed as Python's lazy evaluation does.
+pub type CompiledCondition = Result<Condition, ConditionError>;
+
+/// A stored command selector pattern.
+#[derive(Debug)]
+pub enum PatternSlot {
+    Absent,
+    Ready(CompiledPattern),
+    /// Refused at load: the selector cannot be resolved, so it fails closed and selects.
+    Refused,
+}
+
+#[derive(Debug)]
+pub struct CompiledEffect {
+    pub effect: RuleEffect,
+    pub when: Option<CompiledCondition>,
+    pub command_pattern: PatternSlot,
+    pub command_not_pattern: PatternSlot,
+}
+
+#[derive(Debug)]
+pub struct CompiledRule {
+    pub id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub name: String,
+    pub priority: i32,
+    pub body: RuleDefinitionBody,
+    pub when: Option<CompiledCondition>,
+    pub effects: Vec<CompiledEffect>,
+    /// Why load refused this row; it then keeps only its block effects, which fail closed.
+    pub refused: Option<String>,
+}
+
+/// Successful compiles of one cache fill; zero on a hit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompileCounts {
+    pub rules: usize,
+    pub conditions: usize,
+    pub patterns: usize,
+    pub templates: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledLoad {
+    pub revision: RevisionVector,
+    /// Loaded rules in row order, refused block rows included.
+    pub rules: Arc<[CompiledRule]>,
+    pub compiled: CompileCounts,
+    /// Rows refused for this key and revision, reported on every load.
+    pub invalid: usize,
+    /// One line per refused row, emitted once per row and revision.
+    pub diagnostics: Vec<String>,
+}
+
+impl CompiledLoad {
+    /// IDs of the rows that compiled.
+    pub fn loaded(&self) -> Vec<Uuid> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.refused.is_none())
+            .map(|rule| rule.id)
+            .collect()
+    }
+}
+
+type CacheKey = (RuleTriggerEvent, Option<Uuid>);
+
+struct Entry {
+    rules: Arc<[CompiledRule]>,
+    invalid: usize,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<CacheKey, Entry>,
+    revision: Option<RevisionVector>,
+    warned: HashSet<Uuid>,
+}
+
+/// Function names a condition may call: the closed helper inventory plus host helpers.
+pub type FunctionNames = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+pub struct CompiledRules {
+    functions: FunctionNames,
+    templates: Arc<Templates>,
+    state: Mutex<State>,
+}
+
+impl CompiledRules {
+    pub fn new(functions: FunctionNames, templates: Arc<Templates>) -> Self {
+        Self {
+            functions,
+            templates,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub fn templates(&self) -> &Templates {
+        &self.templates
+    }
+
+    /// Compile one condition source with this cache's function names.
+    pub fn compile_condition(&self, source: &str) -> CompiledCondition {
+        Condition::prepare(source, &*self.functions)
+    }
+
+    /// The compiled rules for `event` and `project_id`. The revision vector is read first on
+    /// every call; rows are read only when this key has no entry for that vector.
+    pub async fn load<S: CompiledRuleSource>(
+        &self,
+        source: &S,
+        event: RuleTriggerEvent,
+        project_id: Option<Uuid>,
+    ) -> Result<CompiledLoad, PassError> {
+        let Ok(revision) = source.revisions().await else {
+            // A stale cache is never reused after a failed read.
+            *lock(&self.state) = State::default();
+            return Err(PassError::DefinitionsUnavailable);
+        };
+        let key: CacheKey = (event, project_id);
+        {
+            let mut state = lock(&self.state);
+            if state.revision != Some(revision) {
+                *state = State {
+                    revision: Some(revision),
+                    ..State::default()
+                };
+            }
+            if let Some(entry) = state.entries.get(&key) {
+                return Ok(CompiledLoad {
+                    revision,
+                    rules: entry.rules.clone(),
+                    compiled: CompileCounts::default(),
+                    invalid: entry.invalid,
+                    diagnostics: Vec::new(),
+                });
+            }
+        }
+        let rows = source
+            .load(&[event], project_id)
+            .await
+            .map_err(|DefinitionsUnavailable| PassError::DefinitionsUnavailable)?;
+        let mut counts = CompileCounts::default();
+        let mut refused = Vec::new();
+        let mut rules = Vec::with_capacity(rows.len());
+        for row in rows {
+            match self.compile_row(&row) {
+                Ok((rule, row_counts)) => {
+                    counts.conditions += row_counts.conditions;
+                    counts.patterns += row_counts.patterns;
+                    counts.templates += row_counts.templates;
+                    counts.rules += 1;
+                    rules.push(rule);
+                }
+                Err(Refusal { detail, rule }) => {
+                    refused.push((row.id, format!("rule {}: {detail}", row.name)));
+                    rules.extend(rule);
+                }
+            }
+        }
+        let rules: Arc<[CompiledRule]> = rules.into();
+        let mut state = lock(&self.state);
+        let mut diagnostics = Vec::new();
+        // Publish only for the vector read before the rows; a concurrent change wins.
+        if state.revision == Some(revision) {
+            for (id, line) in &refused {
+                if state.warned.insert(*id) {
+                    tracing::warn!(target: "gobby.workflows.rules", "{line}");
+                    diagnostics.push(line.clone());
+                }
+            }
+            state.entries.insert(
+                key,
+                Entry {
+                    rules: rules.clone(),
+                    invalid: refused.len(),
+                },
+            );
+        }
+        Ok(CompiledLoad {
+            revision,
+            rules,
+            compiled: counts,
+            invalid: refused.len(),
+            diagnostics,
+        })
+    }
+
+    fn compile_row(&self, row: &StoredRule) -> Result<(CompiledRule, CompileCounts), Refusal> {
+        let definition = row.definition.as_ref().ok_or_else(|| Refusal {
+            detail: "stored definition is not representable JSON".into(),
+            rule: None,
+        })?;
+        let body = RuleDefinitionBody::parse(definition).map_err(|error| Refusal {
+            detail: format!("invalid definition: {error}"),
+            rule: None,
+        })?;
+        let mut counts = CompileCounts::default();
+        let mut refusal = None;
+        let mut effects = Vec::with_capacity(body.effects.len());
+        for effect in &body.effects {
+            let mut slot = |pattern: Option<&str>, field: &str| match compile_pattern(pattern) {
+                Ok(slot) => {
+                    counts.patterns += usize::from(matches!(slot, PatternSlot::Ready(_)));
+                    slot
+                }
+                Err(reason) => {
+                    refusal.get_or_insert(format!("{field} {reason}"));
+                    PatternSlot::Refused
+                }
+            };
+            let command_pattern = slot(effect.command_pattern.as_deref(), "command_pattern");
+            let command_not_pattern =
+                slot(effect.command_not_pattern.as_deref(), "command_not_pattern");
+            effects.push(CompiledEffect {
+                effect: effect.clone(),
+                when: None,
+                command_pattern,
+                command_not_pattern,
+            });
+        }
+        let mut condition = |source: &Option<String>| {
+            source.as_deref().map(|source| {
+                let compiled = self.compile_condition(source);
+                counts.conditions += usize::from(compiled.is_ok());
+                compiled
+            })
+        };
+        let when = condition(&body.when);
+        for compiled in &mut effects {
+            compiled.when = condition(&compiled.effect.when);
+        }
+        for effect in &body.effects {
+            for source in template_sources(effect) {
+                if self.templates.compile(TemplateMode::Rule, source).is_ok() {
+                    counts.templates += 1;
+                }
+            }
+        }
+        let mut rule = CompiledRule {
+            id: row.id,
+            project_id: row.project_id,
+            name: row.name.clone(),
+            priority: row.priority,
+            when,
+            effects,
+            body,
+            refused: None,
+        };
+        let Some(detail) = refusal else {
+            return Ok((rule, counts));
+        };
+        rule.effects
+            .retain(|effect| effect.effect.effect_type == EffectType::Block);
+        let keeps_policy = !rule.effects.is_empty();
+        rule.refused = Some(detail.clone());
+        Err(Refusal {
+            detail: if keeps_policy {
+                format!("{detail}; its block effects fail closed")
+            } else {
+                format!("{detail}; row skipped")
+            },
+            rule: keeps_policy.then_some(rule),
+        })
+    }
+}
+
+/// A row load refused, and the fail-closed rule it leaves when it carries a block effect.
+struct Refusal {
+    detail: String,
+    rule: Option<CompiledRule>,
+}
+
+/// D33 compile through RULE-N2's engine, after the verbose-flag refusal (GO disposition,
+/// Dec 5): a stored pattern carrying the flag is refused before any engine fallback.
+fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, String> {
+    let Some(pattern) = pattern else {
+        return Ok(PatternSlot::Absent);
+    };
+    match patterns::compile(pattern) {
+        Ok(compiled) if compiled.uses_verbose_flag() => Err(VERBOSE.into()),
+        Ok(compiled) => Ok(PatternSlot::Ready(compiled)),
+        Err(error) if error.verbose => Err(VERBOSE.into()),
+        Err(error) => Err(format!(
+            "pattern is refused by both pattern engines ({:?}, {:?})",
+            error.linear, error.fallback
+        )),
+    }
+}
+
+const VERBOSE: &str = "pattern uses the verbose flag (x), which rules may not use";
+
+/// Every effect string the pass renders as a rule-mode template. Plain text takes the render
+/// fast path, so only strings that open a Jinja expression or statement are templates.
+fn template_sources(effect: &RuleEffect) -> Vec<&str> {
+    fn nested<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => out.push(text),
+            Value::Array(items) => items.iter().for_each(|item| nested(item, out)),
+            Value::Object(map) => map.values().for_each(|item| nested(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for text in [
+        &effect.reason,
+        &effect.template,
+        &effect.message,
+        &effect.worktree_path,
+        &effect.elicitation_error,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push(text.as_str());
+    }
+    for path in effect.watch_paths.iter().flatten() {
+        out.push(path.as_str());
+    }
+    for map in [
+        &effect.arguments,
+        &effect.input_updates,
+        &effect.elicitation_content,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        map.values().for_each(|value| nested(value, &mut out));
+    }
+    for map in effect.updated_permissions.iter().flatten() {
+        map.values().for_each(|value| nested(value, &mut out));
+    }
+    if let Value::String(text) = &effect.value {
+        out.push(text);
+    }
+    out.retain(|text| text.contains("{{") || text.contains("{%"));
+    out
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

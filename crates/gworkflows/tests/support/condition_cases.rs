@@ -1,5 +1,7 @@
 use gobby_assets::BUNDLED;
 use gobby_templates::agent_model::check_yaml;
+use gobby_workflows::condition::Condition;
+use gobby_workflows::engine::compiled::rule_functions;
 
 pub trait ConditionCompiler {
     fn compile(&mut self, source: &str) -> Result<(), String>;
@@ -7,18 +9,24 @@ pub trait ConditionCompiler {
 }
 
 pub fn subject() -> impl ConditionCompiler {
-    NoConditions
+    EngineConditions { count: 0 }
 }
 
-struct NoConditions;
+/// The rule pass's condition compiler, counting every invocation.
+struct EngineConditions {
+    count: usize,
+}
 
-impl ConditionCompiler for NoConditions {
-    fn compile(&mut self, _source: &str) -> Result<(), String> {
-        Ok(())
+impl ConditionCompiler for EngineConditions {
+    fn compile(&mut self, source: &str) -> Result<(), String> {
+        self.count += 1;
+        Condition::prepare(source, &rule_functions)
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))
     }
 
     fn count(&self) -> usize {
-        0
+        self.count
     }
 }
 
