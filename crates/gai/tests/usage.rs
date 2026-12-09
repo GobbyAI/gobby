@@ -225,6 +225,7 @@ async fn usage_matches_python() {
         "capacity_get_fresh",
         "capacity_get_no_reporter_persisted",
         "capacity_get_no_reporter_empty",
+        "capacity_refresh_transient_stale",
     ] {
         let case = cases
             .iter()
@@ -282,6 +283,127 @@ fn usage_instants_match_python_isoformat() {
             "UTC microsecond projection of {input}"
         );
     }
+}
+
+struct HeldTimeoutReporter {
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl UsageReporter for HeldTimeoutReporter {
+    fn report(&self) -> BoxFut<'_, Result<UsageReport, TransientFailure>> {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            Err(TransientFailure {
+                code: "timeout".into(),
+                reason: "timed out after 15 seconds".into(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn usage_transient_fallback_keeps_preprobe_snapshot() {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/fixtures/ai_1c/quota.json"
+    ))
+    .unwrap();
+    let case = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == "capacity_refresh_transient_stale")
+        .expect("recorded fallback case");
+    let old_at = instant(case["kwargs"]["start"].as_str().unwrap());
+    let refresh_at = instant(case["kwargs"]["steps"][1]["at"].as_str().unwrap());
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url()).unwrap();
+        client.batch_execute(SEED).unwrap();
+        Some(database)
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let build_pool = |name: &str| {
+        Arc::new(
+            Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 1,
+                    application_name: name.into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .unwrap(),
+        )
+    };
+    let clock = Arc::new(StepClock(Mutex::new(old_at)));
+    let peer = Arc::new(
+        UsageService::new(build_pool("ai-usage-fallback-peer"), MACHINE_ID).with_clock(Arc::<
+            StepClock,
+        >::clone(
+            &clock
+        )),
+    );
+    let mut reading = json!({
+        "op": "observe",
+        "provider": "agy",
+        "source_version": "1.1.20",
+        "windows": [{
+            "limit_id": "weekly",
+            "used": 30,
+            "resets_at": "2026-09-06T12:00:00+00:00"
+        }]
+    });
+    peer.observe(&observation(&reading, old_at)).await.unwrap();
+    *clock.0.lock().unwrap() = refresh_at;
+    let reporter = Arc::new(HeldTimeoutReporter {
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let reader = Arc::new(
+        UsageService::new(build_pool("ai-usage-fallback-reader"), MACHINE_ID)
+            .with_clock(Arc::<StepClock>::clone(&clock))
+            .with_reporter("agy", Arc::<HeldTimeoutReporter>::clone(&reporter))
+            .with_support(
+                "agy",
+                Arc::new(ScriptedSupport(SupportRecord {
+                    installed_version: Some("1.1.20".into()),
+                    supported: true,
+                    reason: "supported".into(),
+                })),
+            ),
+    );
+    let refresh = tokio::spawn(async move { reader.refresh("agy").await });
+    tokio::time::timeout(Duration::from_secs(5), reporter.entered.acquire())
+        .await
+        .expect("refresh reaches the held reporter after loading the original row")
+        .unwrap()
+        .forget();
+    reading["windows"][0]["used"] = json!(75);
+    let committed = peer
+        .observe(&observation(&reading, refresh_at))
+        .await
+        .unwrap();
+    assert_eq!(committed.windows[0].used, 75.0);
+    reporter.release.add_permits(1);
+    let fallback = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .expect("held fallback completes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fallback.to_json(),
+        case["expect"]["result"]["steps"][1]["answer"],
+        "transient failure preserves the pre-probe snapshot"
+    );
+    assert_eq!(
+        peer.get("agy").await.unwrap().to_json(),
+        committed.to_json()
+    );
 }
 
 struct HeldReporter {
