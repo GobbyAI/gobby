@@ -500,3 +500,111 @@ fn hub_link_loop_event_cwd_refuses_bash() {
     let mismatches = mismatches(rows);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// A linked worktree `name` of `project`: its `.git` marker names
+/// `project/.git/worktrees/name`, which is returned.
+fn linked_worktree(tree: &Tree, name: &str) -> PathBuf {
+    let gitdir = tree.dir(&format!("project/.git/worktrees/{name}"));
+    tree.file(
+        &format!("{name}/.git"),
+        &format!("gitdir: {}\n", text(&gitdir)),
+    );
+    gitdir
+}
+
+fn lock(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("lock file");
+}
+
+/// A write into a linked worktree of the project whose Git metadata cannot be read
+/// reads as no shared repository; the row is an in-project mutation of unknown scope.
+fn worktree_row(tree: &Tree, project: &Path, id: &'static str, worktree: &str) -> Row {
+    let event = write_event(
+        &tree.path(worktree).join("file.txt"),
+        project,
+        Some(project),
+    );
+    (id, event, mutation(false), unknown_scope())
+}
+
+/// SECURITY: a `commondir` that is itself a link loop never reads as absent, which would
+/// make the worktree's own gitdir its common dir and the path another repository.
+/// Malformed metadata keeps today's answer, as in Python: an absent or non-UTF-8
+/// `commondir`, a marker with no `gitdir:` line and a dangling `.git` link.
+#[test]
+fn hub_git_metadata_loop_never_reads_as_another_repository() {
+    let tree = Tree::new();
+    let project = tree.project();
+    linked_worktree(&tree, "w1");
+    tree.link_loop(
+        "project/.git/worktrees/w1/commondir",
+        "project/.git/worktrees/w1/commondir-b",
+    );
+    linked_worktree(&tree, "w5");
+    let utf8 = linked_worktree(&tree, "w6");
+    fs::write(utf8.join("commondir"), b"\xff\xfe\n").expect("write commondir");
+    tree.file("w7/.git", "not a gitdir line\n");
+    tree.dir("w8");
+    tree.link("w8/.git", &tree.path("missing-marker"));
+    let readable = linked_worktree(&tree, "w9");
+    fs::write(readable.join("commondir"), "../..\n").expect("write commondir");
+    let control = |id, worktree: &str, touches| {
+        let target = tree.path(worktree).join("file.txt");
+        (
+            id,
+            write_event(&target, &project, Some(&project)),
+            mutation(touches),
+            mutation(touches),
+        )
+    };
+    let rows = vec![
+        worktree_row(&tree, &project, "commondir-loop", "w1"),
+        // Controls.
+        control("commondir-absent", "w5", false),
+        control("commondir-bad-utf8", "w6", false),
+        control("marker-no-gitdir", "w7", false),
+        control("marker-dangling", "w8", false),
+        control("linked-readable", "w9", true),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// SECURITY: Git metadata that cannot be read (mode 000) never reads as absent: a
+/// `commondir`, a `.git` marker file, and a `.git` link to a gitdir file. Python read
+/// each read error as no checkout or no commondir, so the path read as external. A runner
+/// the mode does not deny, such as root, cannot build the rows and skips them.
+#[test]
+fn hub_git_metadata_unreadable_never_reads_as_another_repository() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let commondir = linked_worktree(&tree, "w2").join("commondir");
+    fs::write(&commondir, "../..\n").expect("write commondir");
+    let marker_gitdir = linked_worktree(&tree, "w3");
+    fs::write(marker_gitdir.join("commondir"), "../..\n").expect("write commondir");
+    let marker = tree.path("w3/.git");
+    let link_gitdir = tree.dir("project/.git/worktrees/w4");
+    fs::write(link_gitdir.join("commondir"), "../..\n").expect("write commondir");
+    let target = tree.file("w4-marker", &format!("gitdir: {}\n", text(&link_gitdir)));
+    tree.dir("w4");
+    tree.link("w4/.git", &target);
+    let locked = [commondir, marker, target];
+    let _unlock: Vec<Unlock> = locked
+        .iter()
+        .map(|path| {
+            lock(path);
+            Unlock(path.clone())
+        })
+        .collect();
+    if locked.iter().any(|path| fs::read(path).is_ok()) {
+        eprintln!("skipped: mode 000 does not deny this runner");
+        return;
+    }
+    let rows = vec![
+        worktree_row(&tree, &project, "commondir-000", "w2"),
+        worktree_row(&tree, &project, "marker-000", "w3"),
+        worktree_row(&tree, &project, "marker-link-000", "w4"),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
