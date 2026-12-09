@@ -2497,6 +2497,7 @@ dependencies = [
  "axum",
  "gobby-core",
  "serde_json",
+ "unicode-properties",
  "uuid",
 ]
 

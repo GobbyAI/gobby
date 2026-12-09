@@ -112,6 +112,11 @@ impl TeamRefusal {
     }
 }
 
+/// A named refusal as a team operation's failure.
+pub(crate) fn refuse<T>(code: TeamRefusalCode, message: impl Into<String>) -> Result<T, TeamError> {
+    Err(TeamError::Refused(TeamRefusal::new(code, message)))
+}
+
 impl fmt::Display for TeamRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
