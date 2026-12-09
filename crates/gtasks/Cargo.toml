@@ -21,6 +21,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 gobby-core = { path = "../gcore", features = ["daemon-git", "postgres-pool", "route-family", "search"] }
+regex = "1"
 schemars = "1.2"
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
