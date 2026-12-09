@@ -95,3 +95,43 @@ fn session_start_response_falls_back_to_id_without_extra_context() {
         })
     );
 }
+
+#[test]
+fn session_start_claimed_tasks_preserve_order_and_compact_format() {
+    use super::responses::{ClaimedTaskInfo, build_claimed_task_context};
+
+    let tasks = [
+        ClaimedTaskInfo {
+            reference: "#42",
+            status: "ready",
+            title: "Resume ordinary work",
+        },
+        ClaimedTaskInfo {
+            reference: "#43",
+            status: "escalated",
+            title: "Review a decision",
+        },
+        ClaimedTaskInfo {
+            reference: "#44",
+            status: "closed",
+            title: "Completed work",
+        },
+    ];
+    assert_eq!(
+        build_claimed_task_context(&tasks, true).as_deref(),
+        Some("Claimed task refs: #42 [ready], #43 [escalated], #44 [closed]")
+    );
+    assert_eq!(
+        build_claimed_task_context(&tasks, false).as_deref(),
+        Some(concat!(
+            "\n## Claimed Tasks (Persisted)\n\n",
+            "You have claimed the following tasks from a previous context. ",
+            "These tasks are still assigned to you.\n\n",
+            "- #42 [ready] Resume ordinary work\n",
+            "- #43 [escalated] Review a decision\n",
+            "- #44 [closed] Completed work"
+        ))
+    );
+    assert_eq!(build_claimed_task_context(&[], true), None);
+    assert_eq!(build_claimed_task_context(&[], false), None);
+}
