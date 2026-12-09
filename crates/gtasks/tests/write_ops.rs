@@ -1,7 +1,13 @@
 //! Ordinary synthetic backup and report contracts. No production home or database.
 mod support;
 
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use gobby_core::{
@@ -21,7 +27,9 @@ use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-use support::{BLOCKED, BLOCKER, CHILD, PROJECT, ROOT, with_database_url};
+use support::{
+    BLOCKED, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url,
+};
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -40,6 +48,11 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        // A held files_home root keeps an empty capture directory beside itself.
+        if let Some(name) = self.0.file_name() {
+            let capture = format!(".{}.gobby-capture", name.to_string_lossy());
+            let _ = fs::remove_dir(self.0.with_file_name(capture));
+        }
     }
 }
 
@@ -354,6 +367,189 @@ fn restore_rejects_out_of_range_sequence_without_changing_rows() -> Result<()> {
         let result = restore(&pool, &home.0, project, BackupFile::Default).await;
         assert_eq!(snapshot(&client).await?, before);
         assert!(matches!(result, Err(WriteError::Restore(_))), "{result:?}");
+        Ok(())
+    })
+}
+
+/// A synthetic task id no fixture uses.
+const RESTORED: &str = "20000000-0000-0000-0000-0000000000a1";
+/// An `updated_at` later than every fixture row, so an admitted record would be written.
+const NEWER: &str = "2030-01-01T00:00:00+00:00";
+
+/// One ordinary backup of the project, parsed.
+async fn backed_up(pool: &Pool, home: &Path, project: Uuid) -> Result<Vec<Value>> {
+    backup(pool, home, project, BackupFile::Default).await?;
+    fs::read_to_string(project_backup_path(home, project))?
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+fn lines(records: &[Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+/// A new task record in the project, cloned from the backed-up root.
+fn new_record(records: &[Value]) -> Value {
+    let mut record = records
+        .iter()
+        .find(|record| record["id"] == ROOT)
+        .expect("root fixture")
+        .clone();
+    record["id"] = json!(RESTORED);
+    record["title"] = json!("restored fixture");
+    record["seq_num"] = Value::Null;
+    record["path_cache"] = Value::Null;
+    record["updated_at"] = json!(NEWER);
+    record
+}
+
+/// Restores the default backup and asserts a typed refusal that changed no row.
+async fn refused(client: &Client, pool: &Pool, home: &Path, project: Uuid) -> Result<()> {
+    let before = snapshot(client).await?;
+    let result = restore(pool, home, project, BackupFile::Default).await;
+    assert_eq!(snapshot(client).await?, before);
+    assert!(matches!(result, Err(WriteError::Restore(_))), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn restore_refuses_records_of_another_project() -> Result<()> {
+    with_database_url(async |client, url| {
+        let home = Scratch::new()?;
+        let pool = fenced(&client, &url).await?;
+        let project = PROJECT.parse::<Uuid>()?;
+        let records = backed_up(&pool, &home.0, project).await?;
+        let mut record = new_record(&records);
+        record["project_id"] = json!(FOREIGN_PROJECT);
+        fs::write(project_backup_path(&home.0, project), lines(&[record]))?;
+        refused(&client, &pool, &home.0, project).await
+    })
+}
+
+#[test]
+fn restore_refuses_a_record_naming_another_projects_task() -> Result<()> {
+    with_database_url(async |client, url| {
+        let home = Scratch::new()?;
+        let pool = fenced(&client, &url).await?;
+        let project = PROJECT.parse::<Uuid>()?;
+        let records = backed_up(&pool, &home.0, project).await?;
+        let mut record = new_record(&records);
+        record["id"] = json!(FOREIGN);
+        fs::write(project_backup_path(&home.0, project), lines(&[record]))?;
+        refused(&client, &pool, &home.0, project).await
+    })
+}
+
+#[test]
+fn restore_refuses_a_parent_in_another_project() -> Result<()> {
+    with_database_url(async |client, url| {
+        let home = Scratch::new()?;
+        let pool = fenced(&client, &url).await?;
+        let project = PROJECT.parse::<Uuid>()?;
+        let records = backed_up(&pool, &home.0, project).await?;
+        let mut record = new_record(&records);
+        record["parent_id"] = json!(FOREIGN);
+        fs::write(project_backup_path(&home.0, project), lines(&[record]))?;
+        refused(&client, &pool, &home.0, project).await
+    })
+}
+
+#[test]
+fn restore_refuses_when_no_sequence_number_remains() -> Result<()> {
+    with_database_url(async |client, url| {
+        let home = Scratch::new()?;
+        let pool = fenced(&client, &url).await?;
+        let project = PROJECT.parse::<Uuid>()?;
+        let records = backed_up(&pool, &home.0, project).await?;
+        client
+            .execute(
+                "UPDATE tasks SET seq_num = 2147483647 WHERE id = $1::text::uuid",
+                &[&BLOCKER],
+            )
+            .await?;
+        fs::write(
+            project_backup_path(&home.0, project),
+            lines(&[new_record(&records)]),
+        )?;
+        refused(&client, &pool, &home.0, project).await
+    })
+}
+
+#[test]
+fn restore_admits_only_a_private_regular_backup_file() -> Result<()> {
+    with_database_url(async |client, url| {
+        let home = Scratch::new()?;
+        let pool = fenced(&client, &url).await?;
+        let project = PROJECT.parse::<Uuid>()?;
+        let mut records = backed_up(&pool, &home.0, project).await?;
+        let root = records
+            .iter_mut()
+            .find(|record| record["id"] == ROOT)
+            .expect("root fixture");
+        root["title"] = json!("restored root title");
+        root["updated_at"] = json!(NEWER);
+        let path = project_backup_path(&home.0, project);
+        let target = home.0.join("elsewhere.jsonl");
+        fs::write(&target, lines(&records))?;
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        refused(&client, &pool, &home.0, project).await?;
+        fs::remove_file(&path)?;
+        fs::hard_link(&target, &path)?;
+        refused(&client, &pool, &home.0, project).await?;
+        fs::remove_file(&path)?;
+        fs::rename(&target, &path)?;
+        fs::set_permissions(&home.0, fs::Permissions::from_mode(0o755))?;
+        refused(&client, &pool, &home.0, project).await?;
+        fs::set_permissions(&home.0, fs::Permissions::from_mode(0o700))?;
+        restore(&pool, &home.0, project, BackupFile::Default).await?;
+        let title: String = client
+            .query_one(
+                "SELECT title FROM tasks WHERE id = $1::text::uuid",
+                &[&ROOT],
+            )
+            .await?
+            .get(0);
+        assert_eq!(title, "restored root title");
+        Ok(())
+    })
+}
+
+#[test]
+fn session_bearing_operator_callers_are_refused() -> Result<()> {
+    with_database_url(async |_client, url| {
+        let registry = ToolRegistry::new(compose(operator_fragments(Arc::new(pool(&url)?))))?;
+        for caller in [
+            ToolCaller::ApiKey {
+                user_id: "synthetic-operator".into(),
+            },
+            ToolCaller::Browser {
+                user_id: "synthetic-operator".into(),
+            },
+        ] {
+            let context = ToolContext {
+                session_id: Some("synthetic-session".into()),
+                caller: Some(caller),
+                ..Default::default()
+            };
+            // restore_tasks names an unknown project, so no call here reaches a backup path.
+            for (name, args) in [
+                ("doctor_tasks", json!({})),
+                ("get_task_stats", json!({"project":PROJECT})),
+                ("get_validation_history", json!({"task_id":ROOT})),
+                ("restore_tasks", json!({"project":"no-such-project"})),
+            ] {
+                let error = registry
+                    .call("gobby-tasks-ops", name, context.clone(), args)
+                    .await
+                    .expect_err(name);
+                assert!(
+                    matches!(error, ToolError::Failed { ref code, .. } if code == "forbidden"),
+                    "{name}: {error:?}"
+                );
+            }
+        }
         Ok(())
     })
 }
