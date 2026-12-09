@@ -70,12 +70,23 @@ pub(super) struct State {
     pub resolved: HashMap<String, String>,
     pub target: Result<Option<CheckoutTarget>, TreeEffectFailure>,
     pub create: Result<CreatedTree, TreeEffectFailure>,
+    /// The status refusal adoption gives once the tree's branch and base match.
     pub adoption: Option<String>,
     pub repair: Result<(), RepairFailure>,
     /// A task the landing lock's wait closes, as a concurrent close would.
     pub close_on_lock: Option<String>,
     /// The next record write fails, as a crash before the write would.
     pub fail_next_record: bool,
+}
+
+impl State {
+    /// A stored row as the tree reads give it: live only while its directory exists.
+    fn read_tree(&self, tree: &TreeFacts) -> TreeFacts {
+        TreeFacts {
+            live: tree.live && self.dirs.contains(&tree.worktree_path),
+            ..tree.clone()
+        }
+    }
 }
 
 pub(super) struct RecordedAdmission {
@@ -169,6 +180,8 @@ pub(super) fn task(id: &str, project: &str, seq: i64, title: &str, task_type: &s
     }
 }
 
+/// A stored tree row. In `State.trees`, `live` holds the row's status alone; the tree reads add
+/// the directory check, as `tree_is_live` does.
 pub(super) fn tree(id: &str, task_id: &str, branch: &str, path: &str) -> TreeFacts {
     TreeFacts {
         id: id.to_owned(),
@@ -177,7 +190,7 @@ pub(super) fn tree(id: &str, task_id: &str, branch: &str, path: &str) -> TreeFac
         branch_name: branch.to_owned(),
         base_branch: Some(MAIN_BRANCH.to_owned()),
         worktree_path: path.to_owned(),
-        status_live: true,
+        live: true,
     }
 }
 
@@ -548,9 +561,10 @@ impl TeamReads for RecordedAdmission {
                 .values()
                 .filter_map(own_team)
                 .filter(|team| {
+                    // `live_team_rows_sql` checks the row status only, with no directory check.
                     text(team, "worktree_id")
                         .and_then(|id| s.trees.get(id))
-                        .is_some_and(|tree| tree.status_live)
+                        .is_some_and(|tree| tree.live)
                 })
                 .filter_map(|team| {
                     let task_id = text(&team, "task_id")?.to_owned();
@@ -732,7 +746,7 @@ impl AdmissionRecords for RecordedAdmission {
 
     fn tree<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<TreeFacts>, TeamReadFailure>> {
         done(Ok(self.read(format!("read:tree {id}"), |s| {
-            s.trees.get(id).cloned()
+            s.trees.get(id).map(|tree| s.read_tree(tree))
         })))
     }
 
@@ -744,7 +758,7 @@ impl AdmissionRecords for RecordedAdmission {
             s.trees
                 .values()
                 .find(|tree| tree.task_id.as_deref() == Some(task_id))
-                .cloned()
+                .map(|tree| s.read_tree(tree))
         });
         done(Ok(found))
     }
@@ -758,7 +772,7 @@ impl AdmissionRecords for RecordedAdmission {
             s.trees
                 .values()
                 .find(|tree| tree.project_id == project_id && tree.branch_name == branch)
-                .cloned()
+                .map(|tree| s.read_tree(tree))
         });
         done(Ok(found))
     }
@@ -846,7 +860,17 @@ impl TeamTreeEffects for RecordedAdmission {
             "read:adoption_refusal {} {base_branch} {leaf_branch}",
             tree.id
         );
-        done(self.read(entry, |s| s.adoption.clone()))
+        let status = self.read(entry, |s| s.adoption.clone());
+        // `adoption_refusal` checks the branch, then the base, then the tree's status.
+        let refusal = if tree.branch_name != leaf_branch {
+            Some(format!("it is on {}, not {leaf_branch}", tree.branch_name))
+        } else if tree.base_branch.as_deref() != Some(base_branch) {
+            let base = tree.base_branch.as_deref().unwrap_or("None");
+            Some(format!("it is based on {base}, not {base_branch}"))
+        } else {
+            status
+        };
+        done(refusal)
     }
 
     fn repair_adopted_tree<'a>(

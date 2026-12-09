@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 
 use super::fixtures::{
-    E1, E5, E7, E8, E9, MAIN, MAIN_BRANCH, P2, ScopedSpawn, State, asdict, epic_binding,
-    leaf_binding, pod_binding, tree,
+    E1, E5, E7, E8, E9, MAIN, MAIN_BRANCH, P1, P2, ScopedSpawn, State, asdict, epic_binding,
+    execution, leaf_binding, pod_binding, tree,
 };
 use super::{Bound, Change, block_on, code_of, refused};
 use crate::team::TeamRefusalCode as Code;
@@ -267,6 +267,15 @@ fn check_team_spawn_refuses_each_scope_escape() {
         };
         assert_eq!(spawn(&fixture, &target), task_mismatch, "task {task_ref:?}");
     }
+    // The task check comes before the main checkout's, which then reads no checkout root.
+    let main_elsewhere = SeatTarget {
+        task_id: Some("t-other".to_owned()),
+        main_checkout: true,
+        project_path: Some(MAIN.to_owned()),
+        ..SeatTarget::default()
+    };
+    assert_eq!(spawn(&fixture, &main_elsewhere), task_mismatch);
+    assert_eq!(fixture.reads("main_checkout_root"), 0);
     assert_eq!(
         spawn(&fixture, &SeatTarget::default()),
         refused(
@@ -285,6 +294,13 @@ fn check_team_spawn_refuses_each_scope_escape() {
         };
         assert_eq!(spawn(&fixture, &target), in_other_tree, "tree {tree_ref}");
     }
+    // The tree id is checked before the path.
+    let both_elsewhere = SeatTarget {
+        worktree_id: Some("wt-2".to_owned()),
+        project_path: Some("/trees/t2".to_owned()),
+        ..SeatTarget::default()
+    };
+    assert_eq!(spawn(&fixture, &both_elsewhere), in_other_tree);
     let elsewhere = SeatTarget {
         project_path: Some("/trees/t2".to_owned()),
         ..SeatTarget::default()
@@ -510,10 +526,7 @@ fn readmit_and_pod_scope_match_python() {
             }
         }),
         ("epic tree not live", |state| {
-            state
-                .trees
-                .values_mut()
-                .for_each(|tree| tree.status_live = false)
+            state.trees.values_mut().for_each(|tree| tree.live = false)
         }),
         ("manager not declared", |state| state.managers.clear()),
         ("manager run bound elsewhere", |state| {
@@ -544,6 +557,31 @@ fn readmit_and_pod_scope_match_python() {
             "{name}"
         );
     }
+
+    // A later live team on the epic task supersedes the caller's epic team.
+    let fixture = ScopedSpawn::with_epic();
+    fixture.edit(|state| {
+        state.executions.insert(
+            E8.to_owned(),
+            execution(
+                E8,
+                P1,
+                DefinitionRead::Parsed {
+                    declares_admit_step: true,
+                },
+            ),
+        );
+    });
+    let later = TeamBinding {
+        team_id: E8.to_owned(),
+        ..epic_binding()
+    };
+    // Row ids order admission; this one sorts after the epic team's step-admit-9.
+    fixture.add_step("step-admit-98", E8, json!({ "team": asdict(&later) }));
+    assert_eq!(
+        block_on(pod_parent(&fixture, "s-manager", "t-leaf", E9)),
+        invalid
+    );
 
     let leaf_states: [(Change, Bound); 3] = [
         (

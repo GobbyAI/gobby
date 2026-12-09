@@ -12,8 +12,9 @@ pub struct TreeFacts {
     pub branch_name: String,
     pub base_branch: Option<String>,
     pub worktree_path: String,
-    /// Status active, or merged while its open task's team keeps working.
-    pub status_live: bool,
+    /// Python's `tree_is_live`: status active, or merged while its open task's team keeps
+    /// working, and the directory exists.
+    pub live: bool,
 }
 
 /// The main checkout's attached path and branch.

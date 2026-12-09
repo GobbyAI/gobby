@@ -7,11 +7,11 @@ use super::fixtures::{
     ADMIT_ROW, E1, E2, E5, E8, E9, MAIN, MAIN_BRANCH, P1, P2, RecordedAdmission, State, asdict,
     execution, leaf_binding, provenance, session, task, tree,
 };
-use super::{block_on, code_of, refused};
+use super::{Change, block_on, code_of, refused};
 use crate::team::TeamRefusalCode as Code;
 use crate::team::admission::{AdmitRequest, StepProvenance, admit_team, landing_lock_key};
 use crate::team::records::{DefinitionRead, TeamBinding};
-use crate::team::tree::RepairFailure;
+use crate::team::tree::{RepairFailure, TreeFacts};
 use crate::team::{TeamError, TeamReadFailure};
 
 pub(super) const LOCK: &str = "lock:acquire main_checkout_landing:p1";
@@ -169,6 +169,12 @@ fn admission_only_accepts_current_owned_step() {
         }),
         ("no admit row", |state, _| state.steps.clear()),
     ];
+    // Python's kept text for the session, running and admit-row checks; provenance stays
+    // code-only (D10).
+    let not_child = "caller session s-caller is not a pipeline child: admit_team admits only a \
+                     team pipeline's admission step; launch the team with run_pipeline";
+    let not_running = format!("pipeline execution {E1} is not running");
+    let no_admit_row = format!("execution {E1} admits a team only from its 'admit' step");
     for (name, case) in cases {
         let fixture = RecordedAdmission::base();
         let mut request = request();
@@ -179,6 +185,18 @@ fn admission_only_accepts_current_owned_step() {
             Some(Code::TeamCallerInvalid),
             "{name}: {result:?}"
         );
+        let kept = match name {
+            "no caller session"
+            | "not a pipeline source"
+            | "no pipeline prefix"
+            | "no caller project" => Some(not_child),
+            "execution not running" | "execution missing" => Some(not_running.as_str()),
+            "no admit row" => Some(no_admit_row.as_str()),
+            _ => None,
+        };
+        if let Some(kept) = kept {
+            assert_eq!(result, refused(Code::TeamCallerInvalid, kept), "{name}");
+        }
         assert!(
             fixture.writes().is_empty(),
             "{name} wrote {:?}",
@@ -278,6 +296,23 @@ fn admit_option_refusals_precede_the_lock() {
             Code::PodOptionsInvalid,
             "a pod creates its own worktree team"
         )
+    );
+    assert!(fixture.writes().is_empty());
+
+    // The caller and the task are checked before the pod options.
+    let fixture = RecordedAdmission::base();
+    fixture.edit(|state| state.sessions.clear());
+    let result = block_on(admit_team(&fixture, &pod));
+    assert_eq!(
+        code_of(&result),
+        Some(Code::TeamCallerInvalid),
+        "{result:?}"
+    );
+    let fixture = RecordedAdmission::base();
+    fixture.edit(|state| state.tasks.values_mut().for_each(|task| task.closed = true));
+    assert_eq!(
+        block_on(admit_team(&fixture, &pod)),
+        refused(Code::TeamTaskClosed, "task t-leaf is closed")
     );
     assert!(fixture.writes().is_empty());
 
@@ -428,10 +463,18 @@ fn interrupted_intent_recovers_without_duplicate_checkout() {
     );
 }
 
+/// t-leaf's pre-pod tree on `branch`, cut from the epic branch.
+fn leaf_tree(branch: &str) -> TreeFacts {
+    TreeFacts {
+        base_branch: Some("epic/100/main".to_owned()),
+        ..tree("wt-leaf", "t-leaf", branch, "/trees/leaf")
+    }
+}
+
 /// The epic fixture with t-leaf's pre-pod tree on its leaf branch, and a pod admission request.
 pub(super) fn leaf_adoption() -> (RecordedAdmission, AdmitRequest) {
     let fixture = RecordedAdmission::with_epic();
-    fixture.add_tree(tree("wt-leaf", "t-leaf", "epic/100/101", "/trees/leaf"));
+    fixture.add_tree(leaf_tree("epic/100/101"));
     (
         fixture,
         AdmitRequest {
@@ -536,32 +579,43 @@ fn interrupted_leaf_adoption_revalidates_owner() {
     });
     assert_eq!(block_on(admit_team(&fixture, &pod)), Ok(adopted()));
 
-    // The adoption owner's refusal, a tree on another branch, and a base-less epic bind nothing.
-    let (fixture, pod) = leaf_adoption();
-    fixture.edit(|state| state.adoption = Some("tree has uncommitted changes".to_owned()));
-    assert_eq!(
-        block_on(admit_team(&fixture, &pod)),
-        refused(
-            Code::TeamExists,
-            "task t-leaf already has team tree /trees/leaf: tree has uncommitted changes"
-        )
-    );
-    assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]));
-
-    let fixture = RecordedAdmission::with_epic();
-    fixture.add_tree(tree("wt-leaf", "t-leaf", "task-101", "/trees/leaf"));
-    let pod = AdmitRequest {
-        parent_team_id: Some(E9.to_owned()),
-        ..request()
-    };
-    assert_eq!(
-        block_on(admit_team(&fixture, &pod)),
-        refused(
-            Code::TeamTreeMissing,
-            format!("team {E1} tree wt-leaf is gone")
-        )
-    );
-    assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]));
+    // Adoption's refusals (a dirty tree, another branch, another base) and a base-less epic
+    // bind nothing.
+    let unadoptable: [(Change, &str); 3] = [
+        (
+            |state| state.adoption = Some("it has uncommitted changes".to_owned()),
+            "it has uncommitted changes",
+        ),
+        (
+            |state| {
+                state
+                    .trees
+                    .insert("wt-leaf".to_owned(), leaf_tree("task-101"));
+            },
+            "it is on task-101, not epic/100/101",
+        ),
+        (
+            |state| {
+                state.trees.insert(
+                    "wt-leaf".to_owned(),
+                    tree("wt-leaf", "t-leaf", "epic/100/101", "/trees/leaf"),
+                );
+            },
+            "it is based on 0.9.0, not epic/100/main",
+        ),
+    ];
+    for (change, refusal) in unadoptable {
+        let (fixture, pod) = leaf_adoption();
+        fixture.edit(change);
+        assert_eq!(
+            block_on(admit_team(&fixture, &pod)),
+            refused(
+                Code::TeamExists,
+                format!("task t-leaf already has team tree /trees/leaf: {refusal}")
+            )
+        );
+        assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]), "{refusal}");
+    }
 
     let (fixture, pod) = leaf_adoption();
     fixture.edit(|state| state.repair = Err(RepairFailure::NoBaseHead));

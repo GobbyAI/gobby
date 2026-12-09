@@ -9,7 +9,7 @@ use crate::team::TeamError;
 use crate::team::TeamRefusalCode as Code;
 use crate::team::admission::{AdmitRequest, admit_team};
 use crate::team::records::ScopedTask;
-use crate::team::tree::{RepairFailure, TreeEffectFailure};
+use crate::team::tree::{CreatedTree, RepairFailure, TreeEffectFailure};
 
 fn failure() -> TreeEffectFailure {
     TreeEffectFailure {
@@ -47,6 +47,32 @@ fn tree_provision_error_hides_internal_text() {
         refused(Code::TeamTreeFailed, "team tree could not be created")
     );
     assert_hidden(&result);
+    assert_eq!(
+        fixture.writes(),
+        writes(&[
+            LOCK,
+            "record:step-admit-1",
+            "effect:create_tree task-101 from 0.9.0",
+            RELEASE
+        ])
+    );
+
+    // A created tree on another branch is refused with its safe ids kept.
+    let fixture = RecordedAdmission::base();
+    fixture.edit(|state| {
+        state.create = Ok(CreatedTree {
+            worktree_id: Some("wt-new".to_owned()),
+            branch: "task-999".to_owned(),
+            path: "/trees/new".to_owned(),
+        });
+    });
+    assert_eq!(
+        block_on(admit_team(&fixture, &request())),
+        refused(
+            Code::TeamTreeFailed,
+            "tree wt-new is not on branch task-101"
+        )
+    );
     assert_eq!(
         fixture.writes(),
         writes(&[
