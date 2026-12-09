@@ -36,3 +36,7 @@ tower-service = "0.3"
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "local_context"
+path = "tests/local_context.rs"
