@@ -31,8 +31,11 @@ fn tempdir() -> TempDir {
     TempDir(path)
 }
 
+/// The fixture archive and the seek-index sidecar `write_blocked_gzip` publishes beside it.
+const ARCHIVE_FILES: [&str; 2] = ["fixture.jsonl.gz", "fixture.jsonl.gz.gobby-gzip-index.json"];
+
 fn archive(dir: &Path) -> PathBuf {
-    let path = dir.join("fixture.jsonl.gz");
+    let path = dir.join(ARCHIVE_FILES[0]);
     write_blocked_gzip(&mut Cursor::new(TEXT.as_bytes()), &path, 65536).expect("archive");
     path
 }
@@ -77,7 +80,8 @@ fn links_and_non_regular_destinations_are_refused_without_effect() {
     assert_eq!(fs::read(&target).expect("target"), b"kept");
     assert_eq!(fs::read(&archive).expect("archive"), before);
     let keep = [
-        "fixture.jsonl.gz",
+        ARCHIVE_FILES[0],
+        ARCHIVE_FILES[1],
         "target.jsonl",
         "linked.jsonl",
         "dangling.jsonl",
@@ -123,10 +127,7 @@ fn other_link_errors_fail_without_the_fallback() {
     let outcome = restore_transcript(&archive, &destination, &LinkFails);
     assert!(matches!(outcome, Err(RestoreError::Io(_))), "{outcome:?}");
     assert!(!destination.exists());
-    assert_eq!(
-        leftovers(temp.path(), &["fixture.jsonl.gz"]),
-        Vec::<String>::new()
-    );
+    assert_eq!(leftovers(temp.path(), &ARCHIVE_FILES), Vec::<String>::new());
 }
 
 /// A writer creates the destination between the refusal check and publication.
@@ -161,7 +162,7 @@ fn a_racing_writer_keeps_its_bytes_on_both_paths() {
             "{link_supported}: {outcome:?}"
         );
         assert_eq!(fs::read(&destination).expect("racer"), b"racer");
-        let keep = ["fixture.jsonl.gz", "restored.jsonl"];
+        let keep = [ARCHIVE_FILES[0], ARCHIVE_FILES[1], "restored.jsonl"];
         assert_eq!(leftovers(temp.path(), &keep), Vec::<String>::new());
     }
 }
