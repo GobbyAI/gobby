@@ -32,6 +32,8 @@ mod stop_ws;
 pub mod store;
 pub mod terminal_kill;
 pub mod token_events;
+pub mod transcript_mirror;
+pub mod turn_interrupt;
 pub mod variables;
 
 pub use family::{SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker};
