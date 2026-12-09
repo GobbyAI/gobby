@@ -7383,6 +7383,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### SES-3B
 
 <!-- gport:kept found:SES-3B -->
+- WorkflowAuditRead::audit_events and StepInstancesRead::active_step_instances (`crates/gsessions/src/ports.rs:216`, `:220`) leave SES-3B unimplemented: the audit read goes to `audit_rules` in `crates/gworkflows/src/registry/audit.rs` on RULE1B_AUDIT_READ_SHA, and the step read goes to the chunk porting the `get_step_status` MCP tool. Their Python callers are `src/gobby/cli/rules.py:367` and `src/gobby/mcp_proxy/tools/workflows/_query.py:42`. Coordinator ruling afbb4205.
 <!-- gport:end found:SES-3B -->
 
 ### AG-4
