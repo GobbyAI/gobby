@@ -786,14 +786,65 @@ async fn quota_cas_retries_and_preserves_peer_writes() {
     }
 }
 
-/// The baseline service commits observations but has no alert sink. The green
-/// replaces this adapter with a synthetic sink attached to the native service.
+/// A synthetic alert sink: records each edge with the row revision visible when the
+/// edge is delivered, as the Python harness's recording sink does.
+struct RecordingSink {
+    pool: Arc<Pool>,
+    delivered: Mutex<Vec<Value>>,
+}
+
+impl gobby_ai::providers::usage::AlertSink for RecordingSink {
+    fn send(&self, edge: gobby_ai::providers::usage::AlertEdge) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            let row = self
+                .pool
+                .get()
+                .await
+                .unwrap()
+                .query_opt(
+                    "SELECT (extract(epoch FROM observed_at) * 1000000)::bigint
+                     FROM provider_capacity_snapshots
+                     WHERE machine_id = $1::text::uuid AND provider = $2::text",
+                    &[&MACHINE_ID, &edge.provider],
+                )
+                .await
+                .unwrap();
+            let row_observed_at =
+                row.map(|row| Instant::from_micros(row.get::<_, i64>(0)).to_string());
+            self.delivered.lock().unwrap().push(json!({
+                "edge": edge.to_json(),
+                "row_observed_at": row_observed_at,
+            }));
+        })
+    }
+}
+
+/// The native service with its recording sink attached.
+struct AlertedService {
+    service: UsageService,
+    sink: Arc<RecordingSink>,
+}
+
+/// Without the `test-seams` feature the delivery wait does not exist, so fail loudly.
+#[cfg(not(feature = "test-seams"))]
 async fn observe_with_alerts(
-    service: &UsageService,
+    alerted: &AlertedService,
+    _reading: &QuotaObservation,
+) -> (Value, Vec<Value>) {
+    let _ = (&alerted.service, &alerted.sink);
+    panic!("quota alert delivery tests need `--features gobby-ai/test-seams`");
+}
+
+/// Observe one step, then wait for its scheduled deliveries and take them.
+#[cfg(feature = "test-seams")]
+async fn observe_with_alerts(
+    alerted: &AlertedService,
     reading: &QuotaObservation,
 ) -> (Value, Vec<Value>) {
-    let answer = service.observe(reading).await.unwrap().to_json();
-    (answer, Vec::new())
+    let answer = alerted.service.observe(reading).await.unwrap().to_json();
+    alerted.service.alerts_delivered().await;
+    let delivered = std::mem::take(&mut *alerted.sink.delivered.lock().unwrap());
+    (answer, delivered)
 }
 
 #[tokio::test]
@@ -834,8 +885,16 @@ async fn quota_alert_edges_follow_commit() {
     let clock = Arc::new(StepClock(Mutex::new(instant(
         inputs["start"].as_str().unwrap(),
     ))));
-    let service = UsageService::new(Arc::clone(&pool), MACHINE_ID)
-        .with_clock(Arc::<StepClock>::clone(&clock));
+    let sink = Arc::new(RecordingSink {
+        pool: Arc::clone(&pool),
+        delivered: Mutex::new(Vec::new()),
+    });
+    let service = AlertedService {
+        service: UsageService::new(Arc::clone(&pool), MACHINE_ID)
+            .with_clock(Arc::<StepClock>::clone(&clock))
+            .with_alert_sink(Arc::<RecordingSink>::clone(&sink)),
+        sink,
+    };
     let steps = inputs["steps"].as_array().unwrap();
     assert_eq!(steps.len(), expected.len());
     let mut deliveries = Vec::new();

@@ -142,11 +142,11 @@ fn admitted(existing: Option<&QuotaComponent>, incoming: &QuotaComponent) -> boo
 }
 
 /// Admit each incoming component independently; the merged map, and whether the last
-/// outcome recorded for any key was an acceptance.
-pub fn merge_components(
+/// outcome recorded for each key was an acceptance.
+pub fn merge_components<'a>(
     existing: &BTreeMap<String, QuotaComponent>,
-    incoming: &[QuotaComponent],
-) -> (BTreeMap<String, QuotaComponent>, bool) {
+    incoming: &'a [QuotaComponent],
+) -> (BTreeMap<String, QuotaComponent>, BTreeMap<&'a str, bool>) {
     let mut merged = existing.clone();
     let mut outcomes = BTreeMap::new();
     for component in incoming {
@@ -156,8 +156,7 @@ pub fn merge_components(
             merged.insert(component.key.clone(), component.clone());
         }
     }
-    let any_accepted = outcomes.values().any(|accepted| *accepted);
-    (merged, any_accepted)
+    (merged, outcomes)
 }
 
 /// Age every component independently and derive the provider-level read.

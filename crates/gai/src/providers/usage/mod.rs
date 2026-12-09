@@ -2,6 +2,7 @@
 //! components per machine and provider, refreshed from usage reporters, and read as one
 //! four-state snapshot.
 
+mod alerts;
 mod components;
 mod instant;
 mod reporter;
@@ -14,7 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
+pub use alerts::{AlertEdge, AlertSink};
 use components::PaneHints;
 pub use components::{
     ComponentState, QuotaAggregate, QuotaComponent, QuotaObservation, QuotaState, UsageWindow,
@@ -30,8 +33,8 @@ use store::{CapacityRecord, RowWrite};
 /// A reporter provider's persisted read is reused while it is at most this old.
 const FRESHNESS_MICROS: i64 = 60 * 1_000_000;
 const MAX_CAS_ATTEMPTS: usize = 5;
-/// The alert sections the row carries; this service writes them back unchanged.
-const ALERT_SECTIONS: [&str; 2] = ["quota_alerts", "pane_hint_alerts"];
+/// The pane-hint alert section the row carries; observe writes it back unchanged.
+const HINT_SECTION: &str = "pane_hint_alerts";
 
 #[derive(Clone, Debug)]
 pub enum UsageError {
@@ -127,6 +130,9 @@ pub struct UsageService {
     clock: Arc<dyn Clock>,
     write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     inflight: Mutex<HashMap<String, FlightReceiver>>,
+    alert_sink: Option<Arc<dyn AlertSink>>,
+    /// Scheduled alert deliveries; dropping the service aborts any still pending.
+    deliveries: Mutex<JoinSet<()>>,
 }
 
 type FlightReceiver = watch::Receiver<Option<Result<CapacitySnapshot, UsageError>>>;
@@ -158,7 +164,48 @@ impl UsageService {
             clock: Arc::new(SystemClock),
             write_locks: Mutex::default(),
             inflight: Mutex::default(),
+            alert_sink: None,
+            deliveries: Mutex::default(),
         }
+    }
+
+    /// Hand each committed observation's quota alert edges to `sink`, after the write.
+    #[must_use]
+    pub fn with_alert_sink(mut self, sink: Arc<dyn AlertSink>) -> Self {
+        self.alert_sink = Some(sink);
+        self
+    }
+
+    /// Wait until every alert delivery scheduled before this call has finished.
+    #[cfg(feature = "test-seams")]
+    pub async fn alerts_delivered(&self) {
+        let mut pending = std::mem::take(
+            &mut *self
+                .deliveries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        while pending.join_next().await.is_some() {}
+    }
+
+    /// Deliver `edges` in order as one background task, outside the provider write lock.
+    fn schedule_alerts(&self, edges: Vec<AlertEdge>) {
+        let Some(sink) = self.alert_sink.clone() else {
+            return;
+        };
+        if edges.is_empty() {
+            return;
+        }
+        let mut deliveries = self
+            .deliveries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while deliveries.try_join_next().is_some() {}
+        deliveries.spawn(async move {
+            for edge in edges {
+                sink.send(edge).await;
+            }
+        });
     }
 
     /// Refresh `provider` from `reporter` when its persisted read is stale.
@@ -261,43 +308,67 @@ impl UsageService {
     }
 
     /// Admit verified components through the per-provider compare-and-set and return the read.
+    /// The committed write's alert edges go to the alert sink after the write lock is released.
     pub async fn observe(
         &self,
         observation: &QuotaObservation,
     ) -> Result<CapacitySnapshot, UsageError> {
         let provider = provider_name(&observation.provider)?;
-        let lock = self.write_lock(&provider);
-        let _held = lock.lock().await;
+        let (snapshot, edges) = {
+            let lock = self.write_lock(&provider);
+            let _held = lock.lock().await;
+            self.observe_locked(&provider, observation).await?
+        };
+        self.schedule_alerts(edges);
+        Ok(snapshot)
+    }
+
+    /// One observe under the provider write lock: the read, and the committed attempt's edges.
+    async fn observe_locked(
+        &self,
+        provider: &str,
+        observation: &QuotaObservation,
+    ) -> Result<(CapacitySnapshot, Vec<AlertEdge>), UsageError> {
         for _ in 0..MAX_CAS_ATTEMPTS {
-            let record = self.load(&provider).await?;
+            let record = self.load(provider).await?;
             let (components, pane_hints) = decode(record.as_ref())?;
-            let (merged, accepted) =
+            let (merged, outcomes) =
                 components::merge_components(&components, &observation.components);
-            if !accepted {
-                return self.read(&provider, record.as_ref());
+            if !outcomes.values().any(|accepted| *accepted) {
+                return Ok((self.read(provider, record.as_ref())?, Vec::new()));
             }
-            let now = self.clock.now();
-            let aggregate = components::aggregate_components(&merged, now);
-            let (quota_components, pane_hints) =
-                components::encode_quota_details(&merged, &pane_hints)?;
+            let admitted: Vec<QuotaComponent> = observation
+                .components
+                .iter()
+                .filter(|component| outcomes.get(component.key.as_str()) == Some(&true))
+                .cloned()
+                .collect();
             let mut details = record
                 .as_ref()
                 .map(|record| record.details.clone())
                 .unwrap_or_default();
+            let (quota_alerts, edges) = alerts::transition(&details, provider, &admitted);
+            let now = self.clock.now();
+            let aggregate = components::aggregate_components(&merged, now);
+            let (quota_components, pane_hints) =
+                components::encode_quota_details(&merged, &pane_hints)?;
             details.insert("quota_components".to_owned(), quota_components);
             details.insert("pane_hints".to_owned(), pane_hints);
-            for section in ALERT_SECTIONS {
-                let carried = match details.remove(section) {
-                    Some(Value::Object(section)) => section,
-                    _ => Map::new(),
-                };
-                details.insert(section.to_owned(), Value::Object(carried));
-            }
+            details.remove(alerts::QUOTA_SECTION);
+            details.insert(
+                alerts::QUOTA_SECTION.to_owned(),
+                Value::Object(quota_alerts),
+            );
+            let carried = match details.remove(HINT_SECTION) {
+                Some(Value::Object(section)) => section,
+                _ => Map::new(),
+            };
+            details.insert(HINT_SECTION.to_owned(), Value::Object(carried));
             let exhausted = merged
                 .values()
                 .any(|component| component.state == ComponentState::Exhausted);
             let write = RowWrite {
-                provider: &provider,
+                provider,
                 state: if exhausted { "exhausted" } else { "available" },
                 observed_at: record
                     .as_ref()
@@ -309,14 +380,15 @@ impl UsageService {
                 expected: record.as_ref().map(|record| record.observed_at),
             };
             if store::upsert(&self.pool, &self.machine_id, &write).await? {
-                return Ok(snapshot(
-                    &provider,
+                let read = snapshot(
+                    provider,
                     aggregate,
                     Some(observation.source_version.clone()),
-                ));
+                );
+                return Ok((read, edges));
             }
         }
-        Err(UsageError::Contention(provider))
+        Err(UsageError::Contention(provider.to_owned()))
     }
 
     async fn refresh_with_fallback(

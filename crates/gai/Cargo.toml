@@ -13,6 +13,9 @@ autotests = false
 name = "gobby_ai"
 path = "src/lib.rs"
 
+[features]
+test-seams = []
+
 [lints]
 workspace = true
 
