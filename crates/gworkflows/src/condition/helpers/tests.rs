@@ -201,3 +201,65 @@ fn authority_helpers_dispatch_under_their_python_names() {
         "a missing required parameter raises"
     );
 }
+
+fn response_match(response: &str, patterns: &[&str], regex: bool) -> Result<Value, HelperError> {
+    let patterns = Value::List(patterns.iter().map(|pattern| text(pattern)).collect());
+    super::assistant_response_matches_any(response, &args(vec![patterns, Value::Bool(regex)], &[]))
+}
+
+fn found(fragment: &str) -> Result<String, HelperError> {
+    Ok(text(fragment).to_json().to_string())
+}
+
+/// D33: the whole response is scanned. Python scans its first 8,000 characters.
+#[test]
+fn pattern_after_8000_chars_matches_on_long_prose() {
+    let response = format!(
+        "{}Speed matters, not polish here. This is not slow, but steady.",
+        "Plain words fill this sentence. ".repeat(6_250)
+    );
+    let [_, second, third] = super::assistant_response::CONTRASTIVE_PATTERNS;
+    let as_json =
+        |result: Result<Value, HelperError>| result.map(|value| value.to_json().to_string());
+    assert_eq!(
+        as_json(response_match(&response, &["steady"], false)),
+        found("steady")
+    );
+    assert_eq!(
+        as_json(response_match(&response, &[second], true)),
+        found("not slow, but steady")
+    );
+    assert_eq!(
+        as_json(response_match(&response, &[third], true)),
+        found("Speed matters, not polish here")
+    );
+}
+
+/// One helper call is bounded by one capped backtracking find plus linear scans; a find past
+/// the cap raises rather than running on. The evaluator checks no deadline of its own.
+#[test]
+fn contrastive_find_at_the_cap_fits_the_deadline() {
+    let response = "a ".repeat(500_000);
+    let started = std::time::Instant::now();
+    let answer = response_match(
+        &response,
+        &super::assistant_response::CONTRASTIVE_PATTERNS,
+        true,
+    );
+    let elapsed = started.elapsed();
+    eprintln!("contrastive find at the cap: {elapsed:?}");
+    assert!(matches!(answer, Err(HelperError::Exception)), "{answer:?}");
+    assert!(elapsed < std::time::Duration::from_secs(15), "{elapsed:?}");
+}
+
+/// Each fixed contrastive pattern runs once per call, however often the definition repeats it.
+#[test]
+fn repeated_contrastive_patterns_run_once() {
+    let response = "a ".repeat(4_000);
+    let third = super::assistant_response::CONTRASTIVE_PATTERNS[2];
+    let started = std::time::Instant::now();
+    let answer = response_match(&response, &[third; 1_000], true);
+    let elapsed = started.elapsed();
+    assert!(matches!(answer, Ok(Value::None)), "{answer:?}");
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+}

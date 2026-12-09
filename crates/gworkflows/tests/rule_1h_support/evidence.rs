@@ -197,10 +197,14 @@ pub fn run(case: EvidenceCase, input: Value, mut read: Reader<'_>) -> Outcome {
             );
             json!({"outcome": outcome.as_str(), "exit_code": exit_code, "unknown_reason": unknown_reason})
         }
-        EvidenceCase::Denial => json!(is_unexecuted_tool_result(
+        EvidenceCase::Denial => json!(if is_unexecuted_tool_result(
             &input["result"],
             input["source"].as_str()
-        )),
+        ) {
+            "unexecuted"
+        } else {
+            "executed"
+        }),
         EvidenceCase::Output => {
             let (output, truncated) = extract_output(&input["result"], OUTPUT_CHAR_LIMIT);
             json!({"text": output, "truncated": truncated})
