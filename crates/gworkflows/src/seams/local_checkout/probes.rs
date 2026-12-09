@@ -20,12 +20,18 @@ pub(super) fn checkout_root(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// `_git_common_dir`: a checkout's Git common dir, read without spawning Git. A `.git` link
-/// that loops or cannot be read refuses; Python reads past it to an outer checkout or none.
+/// `_git_common_dir`: a checkout's Git common dir, read without spawning Git. A `.git`
+/// marker or `commondir` that loops or cannot be read refuses; Python read past it to an
+/// outer checkout, no checkout, or the worktree's own gitdir.
 pub(super) fn git_common_dir(path: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
     let start = search_start(path);
     for directory in start.ancestors().map(dot_if_empty) {
         let marker = directory.join(".git");
+        if fs::symlink_metadata(&marker)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            return Err(LinkUnresolved::Unreadable);
+        }
         if marker.is_dir() {
             return resolve_links(&marker).map(Some);
         }
@@ -38,7 +44,7 @@ pub(super) fn git_common_dir(path: &Path) -> Result<Option<PathBuf>, LinkUnresol
         let Some(git_dir) = linked_git_dir(&marker)? else {
             return Ok(None);
         };
-        let Some(raw) = read_text(&git_dir.join("commondir")) else {
+        let Some(raw) = read_metadata(&git_dir.join("commondir"))? else {
             return resolve_links(&git_dir).map(Some);
         };
         let raw = py_strip(&raw);
@@ -52,7 +58,7 @@ pub(super) fn git_common_dir(path: &Path) -> Result<Option<PathBuf>, LinkUnresol
 
 /// `_linked_git_dir`: the `gitdir:` target named by the first line of a `.git` file.
 fn linked_git_dir(marker: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
-    let Some(text) = read_text(marker) else {
+    let Some(text) = read_metadata(marker)? else {
         return Ok(None);
     };
     let Some(rest) = py_splitlines(&text)
@@ -157,10 +163,34 @@ fn home_of(user: &str) -> Option<OsString> {
     Some(home.with_file_name(user).into_os_string())
 }
 
-/// `Path.read_text(encoding="utf-8")`: strict UTF-8 with universal newlines.
-fn read_text(path: &Path) -> Option<String> {
-    let text = String::from_utf8(fs::read(path).ok()?).ok()?;
-    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+/// A Git metadata file read as `Path.read_text(encoding="utf-8")` does: strict UTF-8 with
+/// universal newlines. A missing file, a dangling link, a directory and text that is not
+/// UTF-8 read as `None`, as Python's `except (OSError, UnicodeError)` reads them. A link
+/// that loops or cannot be read, or a file whose read is denied, refuses, because its
+/// content is unknown.
+fn read_metadata(path: &Path) -> Result<Option<String>, LinkUnresolved> {
+    use std::io::ErrorKind::{InvalidFilename, IsADirectory, NotADirectory, NotFound};
+    let absent = |kind| {
+        matches!(
+            kind,
+            NotFound | NotADirectory | IsADirectory | InvalidFilename
+        )
+    };
+    let target = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => resolve_links(path)?,
+        Ok(_) => path.to_path_buf(),
+        Err(error) if absent(error.kind()) => return Ok(None),
+        Err(_) => return Err(LinkUnresolved::Unreadable),
+    };
+    let bytes = match fs::read(&target) {
+        Ok(bytes) => bytes,
+        Err(error) if absent(error.kind()) => return Ok(None),
+        Err(_) => return Err(LinkUnresolved::Unreadable),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    Ok(Some(text.replace("\r\n", "\n").replace('\r', "\n")))
 }
 
 /// `text.lower().startswith(prefix)` for an ASCII `prefix`, then `text[len(prefix):]`.
