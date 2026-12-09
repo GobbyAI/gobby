@@ -86,14 +86,16 @@ fn field_index(digits: &str) -> Option<usize> {
 }
 
 /// A piece of a `JoinedStr` or `TemplateStr`: merged literal text, or an interpolation.
-enum Piece<'a> {
+pub(in crate::condition::helpers) enum Piece<'a> {
     Text(String),
     Value(&'a InterpolatedElement),
 }
 
 /// CPython's `values` for interpolated string elements: adjacent literal text, a debug text
 /// included, merged into one piece; empty text dropped.
-fn pieces<'a>(elements: impl IntoIterator<Item = &'a InterpolatedStringElement>) -> Vec<Piece<'a>> {
+pub(in crate::condition::helpers) fn pieces<'a>(
+    elements: impl IntoIterator<Item = &'a InterpolatedStringElement>,
+) -> Vec<Piece<'a>> {
     let mut pieces = Vec::new();
     let mut text = String::new();
     for element in elements {
@@ -117,7 +119,7 @@ fn pieces<'a>(elements: impl IntoIterator<Item = &'a InterpolatedStringElement>)
 }
 
 /// The pieces of an f-string expression, its plain string parts merged in.
-fn fstring_pieces(fstring: &ast::ExprFString) -> Vec<Piece<'_>> {
+pub(in crate::condition::helpers) fn fstring_pieces(fstring: &ast::ExprFString) -> Vec<Piece<'_>> {
     let mut merged: Vec<Piece<'_>> = Vec::new();
     for part in fstring.value.iter() {
         let next = match part {
@@ -135,7 +137,7 @@ fn fstring_pieces(fstring: &ast::ExprFString) -> Vec<Piece<'_>> {
     merged
 }
 
-fn tstring_pieces(tstring: &ast::ExprTString) -> Vec<Piece<'_>> {
+pub(in crate::condition::helpers) fn tstring_pieces(tstring: &ast::ExprTString) -> Vec<Piece<'_>> {
     pieces(tstring.value.elements())
 }
 

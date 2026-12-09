@@ -362,36 +362,14 @@ fn transcript_outcomes_and_bounds_match_python() {
             Ok(json!({"outcome": outcome, "exit_code": code, "unknown_reason": null})),
         );
     }
-    // _walk_values visits depth 8 and cuts off depth 9 (354–369).
-    for depth in [8, 9] {
-        let result = (0..depth).fold(json!({"exit_code": 4}), |child, _| json!([child]));
-        let expected = if depth == 8 {
-            json!({"outcome": "failure", "exit_code": 4, "unknown_reason": null})
-        } else {
-            json!({"outcome": "unknown", "exit_code": null, "unknown_reason": "missing definitive provider outcome"})
-        };
-        check(
-            EvidenceCase::Outcome,
-            json!({"result": result}),
-            [],
-            Ok(expected),
-        );
-    }
+    // Python's depth-8 walk and its 16,000-character output cut are recorded D33 differences;
+    // the walk and output tests below pin the native behavior.
     let text = "é".repeat(16_000);
     check(
         EvidenceCase::Output,
         json!({"result": {"stdout": text}}),
         [],
         Ok(json!({"text": text, "truncated": false})),
-    );
-    let start = "é".repeat(7_987);
-    let end = "🙂".repeat(7_987);
-    let middle = "m".repeat(16_001 - start.chars().count() - end.chars().count());
-    check(
-        EvidenceCase::Output,
-        json!({"result": {"stdout": format!("{start}{middle}{end}")}}),
-        [],
-        Ok(json!({"text": format!("{start}\n...[output truncated]...\n{end}"), "truncated": true})),
     );
     check(
         EvidenceCase::Output,
@@ -409,7 +387,7 @@ fn transcript_outcomes_and_bounds_match_python() {
 
 fn assert_provider_and_wrapper_denials() {
     // transcript_outcomes.py:204–239 looks at exit status before denial flags.
-    let copied = "Permission to use Bash was denied";
+    let copied = "Permission to use Bash has been denied.";
     for (provider, result, denied) in [
         (
             "claude",
@@ -437,7 +415,7 @@ fn assert_provider_and_wrapper_denials() {
             EvidenceCase::Denial,
             json!({"source": provider, "result": result}),
             [],
-            Ok(json!(denied)),
+            Ok(json!(if denied { "unexecuted" } else { "executed" })),
         );
     }
     for (command, reason) in [
@@ -549,15 +527,9 @@ fn transcript_snapshot_cache_preserves_numeric_bounds() {
 
 #[test]
 fn recovered_output_preserves_append_replace_and_character_bounds() {
-    // transcript_background.py:34–54 truncates appended recovered output at
-    // 64,000 characters and does not clear an earlier truncation on append.
-    let prior = "é".repeat(63_999);
-    check(
-        EvidenceCase::RecoveredOutput,
-        json!({"prior": prior, "prior_truncated": false, "text": "new", "appends": true}),
-        [],
-        Ok(json!({"output": format!("{prior}\n"), "truncated": true})),
-    );
+    // transcript_background.py:34–54 does not clear an earlier truncation on append; its
+    // 64,000-character cut is a recorded D33 difference
+    // (recovered_output_past_64000_chars_is_kept_whole).
     for (appends, output, truncated) in [(true, "old\nnew", true), (false, "new", false)] {
         check(
             EvidenceCase::RecoveredOutput,
@@ -566,6 +538,128 @@ fn recovered_output_preserves_append_replace_and_character_bounds() {
             Ok(json!({"output": output, "truncated": truncated})),
         );
     }
+}
+
+/// Wraps `leaf` in `depth` single-element arrays.
+fn nested(depth: usize, leaf: Value) -> Value {
+    (0..depth).fold(leaf, |inner, _| json!([inner]))
+}
+
+const BEYOND_WALK: &str = "result nested beyond the walk limit";
+
+fn check_outcome(result: Value, outcome: &str, code: Option<i64>, reason: Option<&str>) {
+    check(
+        EvidenceCase::Outcome,
+        json!({"result": result, "output": null, "aggregate_status_is_trustworthy": true}),
+        [],
+        Ok(json!({"outcome": outcome, "exit_code": code, "unknown_reason": reason})),
+    );
+}
+
+fn check_denial(source: &str, result: Value, expected: &str) {
+    check(
+        EvidenceCase::Denial,
+        json!({"source": source, "result": result}),
+        [],
+        Ok(json!(expected)),
+    );
+}
+
+#[test]
+fn exit_code_at_depth_12_is_found() {
+    for depth in [8, 12, 128] {
+        check_outcome(
+            nested(depth, json!({"exit_code": 4})),
+            "failure",
+            Some(4),
+            None,
+        );
+    }
+}
+
+#[test]
+fn outcome_beyond_walk_limit_is_unknown() {
+    check_outcome(
+        nested(129, json!({"exit_code": 4})),
+        "unknown",
+        None,
+        Some(BEYOND_WALK),
+    );
+}
+
+#[test]
+fn walk_answer_before_a_skipped_subtree_stands() {
+    let result = json!([{"exit_code": 0}, nested(129, json!({"exit_code": 4}))]);
+    check_outcome(result, "success", Some(0), None);
+}
+
+#[test]
+fn walk_skip_before_the_answer_is_unknown() {
+    let result = json!([nested(129, Value::Null), {"exit_code": 0}]);
+    check_outcome(result, "unknown", None, Some(BEYOND_WALK));
+}
+
+#[test]
+fn encoded_string_beyond_parse_depth_is_unknown() {
+    let encoded = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    check_outcome(
+        json!({"payload": encoded}),
+        "unknown",
+        None,
+        Some(BEYOND_WALK),
+    );
+}
+
+#[test]
+fn denial_flag_at_depth_12_is_unexecuted() {
+    let flag = json!({"tool_denial_kind": "permission"});
+    check_denial("claude", nested(12, flag), "unexecuted");
+}
+
+#[test]
+fn denial_beyond_walk_limit_is_unknown() {
+    let flag = json!({"tool_denial_kind": "permission"});
+    check_denial("claude", nested(129, flag), "unknown");
+}
+
+#[test]
+fn denial_text_mid_output_past_16000_chars_is_unexecuted() {
+    let filler = "x".repeat(10_000);
+    let stdout = format!("{filler}\nPermission to use Bash has been denied.\n{filler}");
+    check_denial("codex", json!({"stdout": stdout}), "unexecuted");
+}
+
+#[test]
+fn output_beyond_walk_limit_is_incomplete() {
+    check(
+        EvidenceCase::Output,
+        json!({"result": {"stdout": "a", "deep": nested(129, json!("b"))}}),
+        [],
+        Ok(json!({"text": "a", "truncated": true})),
+    );
+}
+
+#[test]
+fn output_past_16000_chars_is_kept_whole() {
+    let text = format!("{}m{}", "é".repeat(8_000), "🙂".repeat(8_000));
+    assert_eq!(text.chars().count(), 16_001);
+    check(
+        EvidenceCase::Output,
+        json!({"result": {"stdout": text}}),
+        [],
+        Ok(json!({"text": text, "truncated": false})),
+    );
+}
+
+#[test]
+fn recovered_output_past_64000_chars_is_kept_whole() {
+    let prior = "é".repeat(63_999);
+    check(
+        EvidenceCase::RecoveredOutput,
+        json!({"prior": prior, "prior_truncated": false, "text": "new", "appends": true}),
+        [],
+        Ok(json!({"output": format!("{prior}\nnew"), "truncated": false})),
+    );
 }
 
 #[test]
@@ -654,13 +748,8 @@ fn public_tool_error_omits_raw_credential_text() {
             json!({"error": {"message": format!("credential={SENTINEL}")}}),
             fixed.clone(),
         ),
-        (
-            json!({"task_id": CALLER_TASK_ID}),
-            json!({
-                "message": fixed["message"], "reason": fixed["reason"], "class": fixed["class"],
-                "task_id": CALLER_TASK_ID
-            }),
-        ),
+        // A task id the tool result supplies is unauthenticated input and never crosses.
+        (json!({"task_id": CALLER_TASK_ID}), fixed.clone()),
     ] {
         let event = json!({
             "tool_name": "SyntheticTool", "tool_input": {},
@@ -694,4 +783,73 @@ fn evidence_cannot_credit_pending_recovery() {
         [],
         Err(Failure::PendingRecovery { boundary: 42 }),
     );
+}
+
+#[test]
+fn succeeded_tool_outcome_resolves_its_identity_with_no_diagnostic() {
+    // tool_error_tracker.py:378-396: any outcome but an exact `is_failure: true`
+    // resolves the identity's open errors and says nothing public.
+    for is_failure in [json!(false), json!("true"), Value::Null] {
+        check(
+            EvidenceCase::OpenToolError,
+            json!({"tool_name": "Bash", "tool_input": {"command": COMMAND}, "tool_result": {"output": "ok"}, "is_failure": is_failure}),
+            [],
+            Ok(json!({
+                "tool": "Bash", "target": format!("{COMMAND}#9e4ccea5"),
+                "wrapper_echo": false, "resolved": true, "public_diagnostics": ""
+            })),
+        );
+    }
+}
+
+#[test]
+fn public_diagnostic_never_carries_a_result_task_id() {
+    // D106: the public diagnostic is the fixed fields alone; a result's task_id, whatever its
+    // form, is unauthenticated input and never crosses.
+    const SENTINEL: &str = "SYNTHETIC_CREDENTIAL_DO_NOT_RENDER_5D17";
+    let fixed = json!({
+        "message": "unknown tool failure", "reason": "tool_failure", "class": "tool_error"
+    });
+    for task_id in [
+        json!(format!("token {SENTINEL}")),
+        json!(format!("{SENTINEL}\n")),
+        json!(format!("{SENTINEL}/{SENTINEL}")),
+        json!("t".repeat(129)),
+        json!(""),
+        json!(781),
+        json!("t".repeat(128)),
+        json!("gobby#26019"),
+        json!("a-b_c.d:e"),
+    ] {
+        let event = json!({
+            "tool_name": "SyntheticTool", "tool_input": {},
+            "tool_result": {"task_id": task_id}, "is_failure": true
+        });
+        let result = run(EvidenceCase::OpenToolError, event, &mut |_| {
+            Err(Failure::ReadUnavailable)
+        });
+        assert_eq!(
+            result.as_ref().map(|value| &value["public_diagnostics"]),
+            Ok(&fixed)
+        );
+        assert!(
+            !result.is_ok_and(|value| value["public_diagnostics"].to_string().contains(SENTINEL))
+        );
+    }
+}
+
+#[test]
+fn tool_failure_debug_redacts_identity_and_snippet() {
+    // The identity is the private dedup key and can quote a command; neither it
+    // nor the error snippet renders in Debug.
+    const SENTINEL: &str = "SYNTHETIC_CREDENTIAL_DO_NOT_RENDER_9B44";
+    for is_failure in [true, false] {
+        let observation = gobby_workflows::evidence::tool_errors::observe_tool_failure(&json!({
+            "tool_name": "Bash", "tool_input": {"command": format!("export TOKEN={SENTINEL}")},
+            "tool_result": {"error": format!("denied {SENTINEL}")}, "is_failure": is_failure
+        }));
+        let rendered = format!("{observation:?}");
+        assert!(!rendered.contains(SENTINEL), "{rendered}");
+        assert!(!rendered.contains("TOKEN"), "{rendered}");
+    }
 }

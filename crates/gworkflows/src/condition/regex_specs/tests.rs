@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use super::jinja::TemplateRefusal;
 use super::{
     MatchMode, NativeCompiler, PatternCompiler, RegexRefusal, RegexSpec, extract_regex_specs,
+    string_regex_specs,
 };
 use crate::normalize::python_source::parse_expression;
 
@@ -92,6 +93,25 @@ fn unreadable_templates_refuse() {
             extract_regex_specs(&json!({"value": text}), &parse_expression).expect_err("refuses");
         assert_eq!(error.refusal, RegexRefusal::Template(refusal), "{text}");
         assert_eq!(error.field, "value");
+    }
+}
+
+/// One string yields what the definition walk yields for that string as a value.
+#[test]
+fn string_specs_match_the_definition_walk() {
+    for text in [
+        "write_paths_match(a, b, \"x\") and assistant_response_matches_any((\"p\", \"q\"), true)",
+        "{{ x | regex_search(\"a\") | regex_replace(pattern=\"b\") }}",
+        "assistant_response_matches_any([\"w\"]) {{ y | regex_search(\"t\") }}",
+        "plain text",
+        "{{ x | regex_search('a' }}",
+        "{{ x | regex_search('\\d') }}",
+    ] {
+        assert_eq!(
+            string_regex_specs(text, "value", &parse_expression),
+            extract_regex_specs(&json!({"value": text}), &parse_expression),
+            "{text}"
+        );
     }
 }
 

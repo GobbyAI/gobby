@@ -199,20 +199,31 @@ pub fn extract_regex_specs(
                     stack.push(Frame::Value(item, format!("{field}[{index}]")));
                 }
             }
-            Json::String(text) => {
-                condition_regexes(text, &field, parser, &mut specs)?;
-                if text.contains("regex_search") || text.contains("regex_replace") {
-                    let literals = jinja::literal_patterns(text)
-                        .map_err(|refused| refusal(&field, RegexRefusal::Template(refused)))?;
-                    specs.extend(
-                        literals
-                            .into_iter()
-                            .map(|pattern| raw(field.clone(), &pattern)),
-                    );
-                }
-            }
+            Json::String(text) => specs.extend(string_regex_specs(text, &field, parser)?),
             _ => {}
         }
+    }
+    Ok(specs)
+}
+
+/// The regexes one definition string carries, as [`extract_regex_specs`] reads a string value:
+/// the literal patterns of its condition helpers, then, when it names a regex filter, its
+/// template's filter patterns. `field` names the string in each spec and in a refusal.
+pub fn string_regex_specs(
+    text: &str,
+    field: &str,
+    parser: Parser<'_>,
+) -> Result<Vec<RegexSpec>, RegexAdmissionError> {
+    let mut specs = Vec::new();
+    condition_regexes(text, field, parser, &mut specs)?;
+    if text.contains("regex_search") || text.contains("regex_replace") {
+        let literals = jinja::literal_patterns(text)
+            .map_err(|refused| refusal(field, RegexRefusal::Template(refused)))?;
+        specs.extend(
+            literals
+                .into_iter()
+                .map(|pattern| raw(field.to_owned(), &pattern)),
+        );
     }
     Ok(specs)
 }

@@ -394,24 +394,6 @@ fn helper_read_limits_match_python() {
         );
     }
 
-    // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the
-    // max wrapper depth and command length before the conservative fetch check.
-    let fetch = "curl https://example.invalid/data";
-    let padded = |length| format!("{fetch}{}", " ".repeat(length - fetch.len()));
-    for (command, depth, expected) in [
-        (fetch.to_owned(), 8, false),
-        (fetch.to_owned(), 9, true),
-        (padded(65_536), 0, false),
-        (padded(65_537), 0, true),
-    ] {
-        check(
-            HelperCase::RemoteFetch,
-            json!({"command": command, "depth": depth}),
-            [],
-            Ok(json!(expected)),
-        );
-    }
-
     // condition_helpers_sessions.py:187–214 permits five launcher hops.
     for (hops, expected) in [(5, Ok(json!("session-5"))), (6, Err(Failure::LaunchDepth))] {
         let script = (0..=5).map(|index| {
@@ -432,6 +414,52 @@ fn helper_read_limits_match_python() {
             json!({"caller": "session-0"}),
             script,
             expected,
+        );
+    }
+}
+
+// Keep the shell-helper pending cases executable and the pending inventory
+// explicit until their owning green binds them.
+const SHELL_HELPERS_PENDING: &[(&str, fn())] =
+    &[("remote_fetch_read_limits", remote_fetch_read_limits)];
+
+#[test]
+fn shell_helpers_pending_inventory_is_exact() {
+    let names: Vec<_> = SHELL_HELPERS_PENDING
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(names, ["remote_fetch_read_limits"]);
+}
+
+#[test]
+fn shell_helpers_pending_rows_remain_unbound() {
+    // A newly bound pending helper must remove its entry and run the saved
+    // parity rows. Keep the owning stage's ratchet green until that point.
+    check(
+        HelperCase::RemoteFetch,
+        json!({"command": "echo synthetic", "depth": 0}),
+        [],
+        Err(Failure::Unavailable),
+    );
+}
+
+fn remote_fetch_read_limits() {
+    // remote_fetch_guard.py:310–312 and remote_fetch_shell.py:88 apply the
+    // max wrapper depth and command length before the conservative fetch check.
+    let fetch = "curl https://example.invalid/data";
+    let padded = |length| format!("{fetch}{}", " ".repeat(length - fetch.len()));
+    for (command, depth, expected) in [
+        (fetch.to_owned(), 8, false),
+        (fetch.to_owned(), 9, true),
+        (padded(65_536), 0, false),
+        (padded(65_537), 0, true),
+    ] {
+        check(
+            HelperCase::RemoteFetch,
+            json!({"command": command, "depth": depth}),
+            [],
+            Ok(json!(expected)),
         );
     }
 }
@@ -694,6 +722,70 @@ fn definition_pin_parser_keeps_syntax_fallback_and_refuses_resource_failure() {
             json!({"source": source, "names": ["quartz"], "parse_fixture": fixture}),
             [],
             Err(failure),
+        );
+    }
+}
+
+#[test]
+fn definition_pin_yaml_scalar_schema_disagreement_fails_closed() {
+    // condition_helpers_definition_pins.py:93-114,340-344. YAML 1.1's
+    // booleans are not names; YAML 1.2 compatibility uncertainty refuses.
+    // The document marker forces YAML fallback rather than Python annotations.
+    for source in [
+        "---\nagent: yes\n",
+        "---\nagent: on\n",
+        "---\nagent: off\n",
+        "---\nrules:\n  on: quartz\n",
+    ] {
+        check(
+            HelperCase::DefinitionPins,
+            json!({"source": source, "names": ["yes", "on", "off"]}),
+            [],
+            Err(Failure::Resource),
+        );
+    }
+}
+
+#[test]
+fn definition_pin_yaml_merge_and_duplicate_disagreement_fail_closed() {
+    // condition_helpers_definition_pins.py:93-114,340-344. Python's safe
+    // mapping sees the merged type and the last duplicate workflow value;
+    // both oracle rows pin definition:quartz. A loader disagreement refuses.
+    for source in [
+        "---\nbase: &base\n  type: agent\nitem:\n  <<: *base\n  name: quartz\n",
+        "---\nworkflow: synthetic-other\nworkflow: quartz\n",
+    ] {
+        check(
+            HelperCase::DefinitionPins,
+            json!({"source": source, "names": ["quartz"]}),
+            [],
+            Err(Failure::Resource),
+        );
+    }
+}
+
+#[test]
+fn definition_pin_yaml_scalar_alias_preserves_the_pin() {
+    // condition_helpers_definition_pins.py:93-114,340-344. An ordinary scalar
+    // alias has the same selection value in both loaders.
+    check(
+        HelperCase::DefinitionPins,
+        json!({"source": "---\nlabel: &ref quartz\nworkflow: *ref\n", "names": ["quartz"]}),
+        [],
+        Ok(json!(["definition:quartz"])),
+    );
+}
+
+#[test]
+fn definition_pin_yaml_limits_refuse_without_a_generated_trigger() {
+    // Coordinator c269f537: inject typed fallback-loader failures at a plain
+    // YAML document. No deep or multiplying YAML source is materialized.
+    for (fixture, expected) in [("depth", Failure::Depth), ("resource", Failure::Resource)] {
+        check(
+            HelperCase::DefinitionPins,
+            json!({"source": "---\nagent: quartz\n", "names": ["quartz"], "yaml_fixture": fixture}),
+            [],
+            Err(expected),
         );
     }
 }

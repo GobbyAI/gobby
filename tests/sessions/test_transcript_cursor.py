@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from gobby.sessions.transcript_cursor import (
     TranscriptObservationError,
     build_interrupt_observer,
     build_turn_settled_observer,
+    codex_compact_boundary_between,
 )
 
 REJECTED_TOOL_RECORD = (
@@ -447,3 +449,16 @@ def test_claude_cursor_stops_at_a_prompt_typed_after_the_local_command(tmp_path:
     cursor = ClaudeTranscriptCursor.at_eof(transcript)
 
     assert cursor.latest_local_command_at() is None
+
+
+@pytest.mark.timeout(10, method="signal")
+@pytest.mark.parametrize("linked", [False, True])
+def test_codex_compact_boundary_never_waits_on_a_pipe(tmp_path: Path, linked: bool) -> None:
+    rollout = tmp_path / "rollout.jsonl"
+    pipe = tmp_path / "pipe" if linked else rollout
+    os.mkfifo(pipe)
+    if linked:
+        rollout.symlink_to(pipe)
+    now = datetime.now(UTC)
+
+    assert codex_compact_boundary_between(rollout, "thread", now, now) is None

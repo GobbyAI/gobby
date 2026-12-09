@@ -1,6 +1,7 @@
 //! Binds the helper cases to the production exports. Scripted seam replies stand in for the
 //! owners' reads; every answer comes from the production helpers.
 
+use std::collections::BTreeSet;
 use std::future::ready;
 use std::ops::Range;
 use std::sync::Arc;
@@ -8,6 +9,12 @@ use std::sync::Arc;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_workflows::condition::helpers::credential_file::{
     self, CredentialCause, SourceRefusal, fold_inline_source,
+};
+use gobby_workflows::condition::helpers::definition_pins::projection::{
+    ProjectionFailure, bounded_source,
+};
+use gobby_workflows::condition::helpers::definition_pins::{
+    PinRefusal, definition_pins_with, load_yaml,
 };
 use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
 use gobby_workflows::condition::helpers::sessions::{
@@ -25,7 +32,7 @@ use gobby_workflows::condition::rule_queries::{
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, ParseCause, Parser};
 use gobby_workflows::normalize::python_source::{
-    DepthLimit, ExpressionAst, PythonSourceError, parse_expression,
+    DepthLimit, ExpressionAst, PythonSourceError, parse_expression, parse_module,
 };
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Value, json};
@@ -70,6 +77,8 @@ pub fn bound(case: HelperCase, input: &Value, seam: Seam<'_>) -> Option<Outcome>
         HelperCase::WriteScope => return Some(write_scope(input, seam)),
         HelperCase::CredentialPaths => return Some(credential_paths(input, seam)),
         HelperCase::PosixCommand => return Some(posix_command(input)),
+        HelperCase::DefinitionPins => return Some(definition_pins(input)),
+        HelperCase::ReadDefinition => return Some(read_definition(input, seam)),
         _ => {}
     }
     let bound = matches!(
@@ -181,6 +190,62 @@ fn native(value: &Value) -> Native {
 
 fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
+}
+
+/// `definition_pins(source, names)`. `parse_fixture` injects a parser refusal and `yaml_fixture`
+/// a YAML loader refusal; neither builds a deep or multiplying source.
+fn definition_pins(input: &Value) -> Outcome {
+    let names: BTreeSet<String> = input["names"]
+        .as_array()
+        .expect("synthetic names")
+        .iter()
+        .map(|name| name.as_str().expect("synthetic name").to_owned())
+        .collect();
+    let parse_fixture = input["parse_fixture"].as_str();
+    let yaml_refusal = input["yaml_fixture"].as_str().map(|fixture| match fixture {
+        "depth" => PinRefusal::Depth,
+        "resource" => PinRefusal::Resource,
+        other => panic!("unknown YAML fixture {other}"),
+    });
+    let parse = |source: &str| match parse_fixture {
+        Some("depth") => Err(PythonSourceError::Depth {
+            limit: DepthLimit::Brackets,
+        }),
+        Some("resource") => Err(PythonSourceError::Resource),
+        Some("opaque") => Err(PythonSourceError::OpaqueParserFailure),
+        Some(other) => panic!("unknown parse fixture {other}"),
+        None => parse_module(source),
+    };
+    let yaml = |source: &str| match yaml_refusal {
+        Some(refusal) => Err(refusal),
+        None => load_yaml(source),
+    };
+    let source = input["source"].as_str().expect("synthetic source");
+    definition_pins_with(source, &names, &parse, &yaml)
+        .map(|pins| json!(pins))
+        .map_err(|refusal| match refusal {
+            PinRefusal::Depth => Failure::Depth,
+            PinRefusal::Resource => Failure::Resource,
+            PinRefusal::Opaque => Failure::Opaque,
+            PinRefusal::Unsupported => Failure::Syntax,
+        })
+}
+
+/// `_read` after the stat: the bounded read of `path`, answering the decoded length.
+fn read_definition(input: &Value, seam: Seam<'_>) -> Outcome {
+    let size = input["stat_bytes"].as_u64().expect("synthetic size");
+    let read = |limit: usize| {
+        let reply = seam(Invocation::Read(
+            json!({"path": input["path"], "limit": limit}),
+        ))
+        .map_err(|_| ProjectionFailure::Unavailable)?;
+        Ok(reply.as_str().expect("scripted source").as_bytes().to_vec())
+    };
+    match bounded_source(size, read) {
+        Ok(text) => Ok(json!(text.len())),
+        Err(ProjectionFailure::TooLarge) => Err(Failure::Resource),
+        Err(_) => Err(Failure::Unavailable),
+    }
 }
 
 /// `credential_file_access` over one synthetic operand. `parse_fixture` and `fold_fixture`

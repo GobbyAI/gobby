@@ -17,6 +17,7 @@ pub mod registry;
 pub mod relay;
 pub mod request_path;
 pub mod routes;
+pub mod sessions;
 pub mod surfaces;
 #[cfg(unix)]
 pub mod terminal_api;
