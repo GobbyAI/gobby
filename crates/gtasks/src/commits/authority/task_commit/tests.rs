@@ -214,6 +214,7 @@ fn commits(fx: &Fixture) -> Result<Commits> {
     repo.git(&["checkout", "-q", "-b", "feature"], None)?;
     std::fs::write(fx.checkout.join("src/shared.rs"), "two\n")?;
     repo.git(&["rm", "-q", "src/gone.rs"], None)?;
+    repo.git(&["add", "-A"], None)?;
     let feature = repo.commit("feature", FEATURE_DATE)?;
     repo.git(&["checkout", "-q", "trunk"], None)?;
     Ok(Commits {
