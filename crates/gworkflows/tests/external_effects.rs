@@ -140,3 +140,45 @@ fn incomplete_reason_without_marker_is_typed_refusal() {
         Err(DeliveryRefusal::ReasonUnavailable)
     );
 }
+
+#[test]
+fn explicit_null_stage_values_round_trip() {
+    let stored = json!({
+        "session_id": null,
+        "grok_context_ids": null,
+        "pending_message_ids": null,
+        "pending_message_session_id": null,
+        "session_variables": null,
+        "append_set_variables": null,
+        "startup_context": null,
+        "extension": null
+    });
+    assert_eq!(wire(&staged(stored.clone())), stored);
+}
+
+#[test]
+fn incoming_null_overwrites_present_stage_value() {
+    let current = staged(
+        json!({"session_id": "synthetic-session", "session_variables": {"label": "old"}, "extension": true}),
+    );
+    let incoming = staged(json!({"session_variables": null, "extension": null}));
+    assert_eq!(
+        wire(&subject().merge_stage(&current, &incoming)),
+        json!({"session_id": "synthetic-session", "session_variables": null, "extension": null})
+    );
+}
+
+#[test]
+fn omission_marker_without_usable_reference_is_typed_refusal() {
+    let engine = subject();
+    let marker = "The decision reason is incomplete.";
+    for reference in [None, Some("")] {
+        assert_eq!(
+            engine.deliver_denial(DenialInput::Incomplete {
+                readable_marker: Some(marker),
+                opaque_reference: reference,
+            }),
+            Err(DeliveryRefusal::ReasonUnavailable)
+        );
+    }
+}
