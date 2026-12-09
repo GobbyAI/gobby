@@ -206,11 +206,25 @@ impl Harness {
         confined: ConfinedHistory,
         compare_delete_pool: Option<Arc<Pool>>,
     ) -> Result<Self> {
-        let home = tempfile::tempdir()?;
-        std::fs::write(
-            home.path().join("bootstrap.yaml"),
+        Self::open_with_bootstrap(
+            pool,
+            namespace,
+            confined,
+            compare_delete_pool,
             "datastore_mode: local\n",
-        )?;
+        )
+        .await
+    }
+
+    async fn open_with_bootstrap(
+        pool: Option<Arc<Pool>>,
+        namespace: AttachmentNamespace,
+        confined: ConfinedHistory,
+        compare_delete_pool: Option<Arc<Pool>>,
+        bootstrap: &str,
+    ) -> Result<Self> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join("bootstrap.yaml"), bootstrap)?;
         let python = Python::start(compare_delete_pool).await?;
         let auth = Arc::new(AuthState::new(
             "chat-fixture-backend".into(),
@@ -450,6 +464,49 @@ async fn history_operator_delete_mutates_the_same_seeded_conversation() -> Resul
     assert_eq!(harness.operator(method, &target).await?, (status, body));
     assert_eq!(db.count(DELETE_KEY).await?, 0);
     assert_eq!(db.count("corpus-chat-kept").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_remote_datastore_proxies_delete_and_keeps_native_get() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client.batch_execute(DELETE_SQL).await?;
+    db.client.batch_execute(FULL_SQL).await?;
+    let harness = Harness::open_with_bootstrap(
+        Some(Arc::clone(&db.pool)),
+        AttachmentNamespace::Legacy,
+        ConfinedHistory::PythonOwned,
+        None,
+        "datastore_mode: remote\n",
+    )
+    .await?;
+    assert_eq!(db.count(DELETE_KEY).await?, 2);
+    assert_eq!(
+        harness
+            .call(
+                &[&CHAT],
+                Some(RouteBackend::Native),
+                request(Method::DELETE, DELETE_PATH)?,
+            )
+            .await?,
+        (StatusCode::OK, json!(BACKEND_BODY)),
+    );
+    assert_eq!(harness.python.calls(), 1);
+    assert_eq!(db.count(DELETE_KEY).await?, 2);
+    let (method, target, status, body) = corpus(FULL)?;
+    assert_eq!(
+        harness
+            .call(
+                &[&CHAT],
+                Some(RouteBackend::Native),
+                request(method, &target)?,
+            )
+            .await?,
+        (status, body),
+    );
+    assert_eq!(harness.python.calls(), 1);
     Ok(())
 }
 
