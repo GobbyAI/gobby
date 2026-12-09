@@ -1,3 +1,4 @@
+use gobby_workflows::event::HookResponse;
 use serde_json::{Map, Value, json};
 
 use super::responses::{SessionStartResponseInput, compose_session_response};
@@ -14,7 +15,7 @@ fn session_start_response_preserves_banner_context_and_metadata() {
         ("optional".to_owned(), Value::Null),
         ("index".to_owned(), json!(0)),
     ]);
-    let response = compose_session_response(SessionStartResponseInput {
+    let response: HookResponse = compose_session_response(SessionStartResponseInput {
         session_id: Some("session-example"),
         session_ref: Some("example#42"),
         external_id: "external-example",
@@ -64,7 +65,7 @@ fn session_start_response_preserves_banner_context_and_metadata() {
 
 #[test]
 fn session_start_response_falls_back_to_id_without_extra_context() {
-    let response = compose_session_response(SessionStartResponseInput {
+    let response: HookResponse = compose_session_response(SessionStartResponseInput {
         session_id: Some("session-example"),
         session_ref: None,
         external_id: "external-example",
