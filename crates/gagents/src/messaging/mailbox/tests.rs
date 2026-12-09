@@ -350,3 +350,127 @@ async fn mailbox_dispatch_uses_only_canonical_committed_undelivered_wake_rows() 
     assert!(outcomes[0].delivered);
     Ok(())
 }
+
+#[tokio::test]
+async fn mailbox_service_replay_reads_only_pending_wakes_in_order() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let mut base = fixture.message().await?;
+    base.id = Uuid::from_u128(1);
+    let second = Message {
+        id: Uuid::from_u128(2),
+        ..base.clone()
+    };
+    let other = Message {
+        id: Uuid::from_u128(3),
+        from_session: base.to_session,
+        to_session: base.from_session,
+        sent_at: base.sent_at - TimeDelta::seconds(1),
+        ..base.clone()
+    };
+    let queued = Message {
+        id: Uuid::from_u128(4),
+        metadata: Some(json!({"wake_requested": false})),
+        ..base.clone()
+    };
+    let delivered = Message {
+        id: Uuid::from_u128(5),
+        delivered_at: Some(base.sent_at),
+        ..base.clone()
+    };
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            for row in [&second, &queued, &other, &delivered, &base] {
+                insert_in(tx, row).await?;
+            }
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![base.id, second.id], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    assert_eq!(
+        mailbox.wake_recipients().await?,
+        vec![base.from_session, base.to_session]
+    );
+    let owed = mailbox.pending_wakes(base.to_session).await?;
+    assert_eq!(owed, vec![base.clone(), second.clone()]);
+    assert!(mailbox.pending_wakes(Uuid::new_v4()).await?.is_empty());
+    assert_eq!(mailbox.dispatch_mailbox_wakes(&owed).await?.len(), 2);
+    assert_eq!(*wake.seen.lock().unwrap(), vec![base.id, second.id]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_service_retention_is_bounded_and_committed() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let cutoff = base.sent_at + TimeDelta::seconds(10);
+    let old = cutoff - TimeDelta::seconds(1);
+    let mut rows = Vec::new();
+    for (id, delivered_at) in [(2, Some(old)), (1, Some(old)), (3, Some(cutoff)), (4, None)] {
+        rows.push(Message {
+            id: Uuid::from_u128(id),
+            delivered_at,
+            ..base.clone()
+        });
+    }
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            for row in &rows {
+                insert_in(tx, row).await?;
+            }
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    assert!(
+        mailbox
+            .delete_delivered_before(cutoff, u64::MAX)
+            .await
+            .is_err()
+    );
+    assert_eq!(mailbox.delete_delivered_before(cutoff, 0).await?, 0);
+    assert_eq!(mailbox.delete_delivered_before(cutoff, 1).await?, 1);
+    assert!(mailbox.get(Uuid::from_u128(1)).await?.is_none());
+    for id in [2, 3, 4] {
+        assert!(mailbox.get(Uuid::from_u128(id)).await?.is_some());
+    }
+    assert_eq!(mailbox.delete_delivered_before(cutoff, 2).await?, 1);
+    assert_eq!(mailbox.delete_delivered_before(cutoff, 2).await?, 0);
+    assert_eq!(mailbox.pending_count(base.to_session).await?, 1);
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_service_zombie_cleanup_is_committed_and_idempotent() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let now = base.sent_at + TimeDelta::hours(72);
+    let cutoff = now - TimeDelta::hours(48);
+    let old = cutoff - TimeDelta::seconds(1);
+    fixture
+        .client
+        .execute(
+            "UPDATE sessions SET status = 'closed', updated_at = $2 WHERE id = $1",
+            &[&base.to_session, &old],
+        )
+        .await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| insert_in(tx, &base).await)
+        .await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    assert_eq!(mailbox.expire_zombies(now, cutoff).await?, 1);
+    assert_eq!(mailbox.get(base.id).await?.unwrap().delivered_at, Some(now));
+    assert_eq!(mailbox.expire_zombies(now, cutoff).await?, 0);
+    assert!(mailbox.pending_wakes(base.to_session).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}

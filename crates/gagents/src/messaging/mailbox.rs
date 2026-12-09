@@ -95,6 +95,30 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 
+    pub async fn pending_wakes(&self, _session_id: Uuid) -> Result<Vec<Message>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    pub async fn wake_recipients(&self) -> Result<Vec<Uuid>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    pub async fn delete_delivered_before(
+        &self,
+        _cutoff: DateTime<Utc>,
+        _limit: u64,
+    ) -> Result<u64, DomainError> {
+        Ok(0)
+    }
+
+    pub async fn expire_zombies(
+        &self,
+        _now: DateTime<Utc>,
+        _cutoff: DateTime<Utc>,
+    ) -> Result<u64, DomainError> {
+        Ok(0)
+    }
+
     /// Persist already-resolved rows atomically, then dispatch committed wakes.
     pub(crate) async fn persist_and_dispatch(
         &self,
