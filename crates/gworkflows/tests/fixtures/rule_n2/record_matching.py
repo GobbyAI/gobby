@@ -652,6 +652,29 @@ REGEX_CATEGORIES = (
         r"(?i)^printf [\W]$",
         False,
     ),
+    # U+0345's fold partners are word characters to re, through a folded negated class too.
+    *(
+        row
+        for name, char in (
+            ("capital-iota", "\N{GREEK CAPITAL LETTER IOTA}"),
+            ("small-iota", "\N{GREEK SMALL LETTER IOTA}"),
+            ("prosgegrammeni", "\N{GREEK PROSGEGRAMMENI}"),
+        )
+        for form, pattern, reading in (
+            ("nonword", r"(?i)^printf [\W]$", False),
+            ("negated-nonword", r"(?i)^printf [^\W]$", True),
+        )
+        for row in (
+            (f"word-family-fold-{name}-{form}", f"printf {char}", pattern, None, reading),
+            (
+                f"word-family-fold-{name}-{form}-exemption",
+                f"printf {char}",
+                r"^printf",
+                pattern,
+                not reading,
+            ),
+        )
+    ),
     # A divergent code point away from the boundary leaves the boundary's reading unchanged.
     ("word-family-boundary-away", "printf a b²", r"^printf a\b", None, True),
     ("word-family-boundary-away-exemption", "printf a b²", r"^printf", r"^printf a\b", False),
@@ -782,12 +805,17 @@ def end_anchor_span_rows() -> list[dict[str, Any]]:
 def word_set_rows() -> list[dict[str, Any]]:
     """Every code point re's `\\w` matches, as inclusive ranges, with the Unicode version.
 
-    The recorder refuses a recording where `(?i)[\\w]` or `(?i)[\\W]` differs from `\\w` or
-    its complement on any code point, so the one set covers the folded classes too.
+    The recorder refuses a recording where `(?i)[\\w]` or `(?i)[^\\W]` differs from `\\w`, or
+    `(?i)[\\W]` or `(?i)[^\\w]` from its complement, on any code point, so the one set covers
+    the folded classes too.
     """
     word = re.compile(r"\w")
-    folded_word = re.compile(r"(?i)[\w]")
-    folded_nonword = re.compile(r"(?i)[\W]")
+    folded = (
+        (re.compile(r"(?i)[\w]"), True),
+        (re.compile(r"(?i)[^\W]"), True),
+        (re.compile(r"(?i)[\W]"), False),
+        (re.compile(r"(?i)[^\w]"), False),
+    )
     ranges: list[list[int]] = []
     fold_mismatches = []
     for code in range(0x110000):
@@ -795,9 +823,10 @@ def word_set_rows() -> list[dict[str, Any]]:
             continue
         char = chr(code)
         is_word = word.fullmatch(char) is not None
-        if (folded_word.fullmatch(char) is not None) != is_word or (
-            folded_nonword.fullmatch(char) is not None
-        ) == is_word:
+        if any(
+            (pattern.fullmatch(char) is not None) != (is_word == reads_word)
+            for pattern, reads_word in folded
+        ):
             fold_mismatches.append(f"U+{code:04X}")
         if not is_word:
             continue

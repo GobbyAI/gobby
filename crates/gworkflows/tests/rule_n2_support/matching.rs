@@ -491,13 +491,10 @@ fn exact_word_form_only_for_divergent_subjects() {
     }
 }
 
-/// The exact word form is chosen on exactly the code points where CPython's recorded `\w`
-/// and the native engine's `\w` differ, for a boundary and for an IGNORECASE word class.
-/// The recorder refuses a recording where `(?i)[\w]` or `(?i)[\W]` differs from `\w` or
-/// its complement, so the one set covers both patterns.
-#[test]
-fn exact_word_form_covers_the_recorded_divergence() {
-    let uses_exact = EXACT_WORD_FORM.expect("missing RULE-N2 exact word form seam");
+/// CPython's recorded `\w` set as inclusive code point ranges. The recorder refuses a
+/// recording where `(?i)[\w]` or `(?i)[^\W]` differs from `\w`, or `(?i)[\W]` or
+/// `(?i)[^\w]` from its complement, so the one set covers the folded classes too.
+fn recorded_word_ranges() -> Vec<(u32, u32)> {
     let fixture = matching_fixture();
     let word_set = &fixture["word_set"][0];
     assert_eq!(word_set["unidata_version"], "16.0.0");
@@ -512,10 +509,34 @@ fn exact_word_form_covers_the_recorded_divergence() {
         .map(|range| (bound(&range[0]), bound(&range[1])))
         .collect();
     assert_eq!(ranges.len(), 771, "recorded word ranges");
-    let python_word = |code: u32| {
-        let index = ranges.partition_point(|&(_, end)| end < code);
-        ranges.get(index).is_some_and(|&(start, _)| start <= code)
-    };
+    ranges
+}
+
+fn in_ranges(ranges: &[(u32, u32)], code: u32) -> bool {
+    let index = ranges.partition_point(|&(_, end)| end < code);
+    ranges.get(index).is_some_and(|&(start, _)| start <= code)
+}
+
+fn first_mismatches(mismatches: &[String]) -> String {
+    format!(
+        "{} mismatches, first: {}",
+        mismatches.len(),
+        mismatches
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// The exact word form is chosen on exactly the code points where CPython's recorded `\w`
+/// and the native engine's `\w` differ, for a boundary and for an IGNORECASE word class.
+#[test]
+fn exact_word_form_covers_the_recorded_divergence() {
+    let uses_exact = EXACT_WORD_FORM.expect("missing RULE-N2 exact word form seam");
+    let ranges = recorded_word_ranges();
+    let python_word = |code: u32| in_ranges(&ranges, code);
     let native_word = regex::Regex::new(r"\A\w\z").expect("native word class");
     let boundary = compile(r"^a\b").expect("boundary pattern compiles");
     let folded_class = compile(r"(?i)^[\w]$").expect("folded class pattern compiles");
@@ -536,17 +557,34 @@ fn exact_word_form_covers_the_recorded_divergence() {
         divergent, 3557,
         "code points where the two word classes differ"
     );
-    assert!(
-        mismatches.is_empty(),
-        "{} code points, first: {}",
-        mismatches.len(),
-        mismatches
-            .iter()
-            .take(20)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    assert!(mismatches.is_empty(), "{}", first_mismatches(&mismatches));
+}
+
+/// Each folded word class, positive or negated, reads every code point as CPython's
+/// recorded set does, so no fold partner of a divergent code point joins a class natively.
+#[test]
+fn folded_word_classes_match_the_recorded_set() {
+    let ranges = recorded_word_ranges();
+    let mut mismatches = Vec::new();
+    for (pattern, reads_word) in [
+        (r"(?i)^[\w]$", true),
+        (r"(?i)^[^\W]$", true),
+        (r"(?i)^[\W]$", false),
+        (r"(?i)^[^\w]$", false),
+    ] {
+        let compiled = compile(pattern).expect("folded class pattern compiles");
+        for point in (0..=0x10_FFFF).filter_map(char::from_u32) {
+            let code = u32::from(point);
+            let expected = in_ranges(&ranges, code) == reads_word;
+            let observed = compiled
+                .search(&point.to_string())
+                .expect("search completes");
+            if observed != expected {
+                mismatches.push(format!("{pattern}:U+{code:04X}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", first_mismatches(&mismatches));
 }
 
 /// The exact word form fails closed past the backtrack limit, as the fallback engine does:
@@ -592,7 +630,7 @@ fn user_pattern_regex_categories_match_python() {
     let rows = fixture["regex_categories"]
         .as_array()
         .expect("regex category rows");
-    assert_eq!(rows.len(), 145, "recorded regex category rows");
+    assert_eq!(rows.len(), 157, "recorded regex category rows");
     let refused = rows
         .iter()
         .filter(|row| row.get("native").is_some())
