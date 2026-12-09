@@ -17,7 +17,11 @@ pub enum HandlerError {
 
 impl fmt::Display for HandlerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
+        match self {
+            Self::Ingress { reason } => formatter.write_str(reason),
+            Self::Handler { message } => formatter.write_str(message),
+            Self::SeamUnavailable { message } => write!(formatter, "seam unavailable: {message}"),
+        }
     }
 }
 
@@ -52,7 +56,12 @@ pub enum PendingContextError {
 
 impl fmt::Display for PendingContextError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
+        match self {
+            Self::QueueUnavailable => formatter.write_str("pending context queue unavailable"),
+            Self::Storage { message } => {
+                write!(formatter, "pending context storage failed: {message}")
+            }
+        }
     }
 }
 
