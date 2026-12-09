@@ -273,6 +273,11 @@ pub(crate) fn render_staged_context(
         )));
     }
     let after = rest(shipped);
+    if text.is_empty() && after.chars().count() > limit {
+        return Err(ContextError::InsufficientPageRoom(format!(
+            "additionalContext limit {limit} is too small for the continuation"
+        )));
+    }
     if !after.is_empty() {
         if !text.is_empty() {
             text.push_str("\n\n");
