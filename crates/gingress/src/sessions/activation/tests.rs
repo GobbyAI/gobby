@@ -135,6 +135,7 @@ fn deferred_materialization_trigger_and_continuation_preserve_marker_order() {
             Instant::now(),
             &script
         ))
+        .unwrap()
         .is_none()
     );
     assert_eq!(*script.trace.lock().unwrap(), ["help"]);
@@ -151,6 +152,7 @@ fn deferred_materialization_trigger_and_continuation_preserve_marker_order() {
             Instant::now(),
             &script
         ))
+        .unwrap()
         .is_none()
     );
     assert_eq!(*script.trace.lock().unwrap(), ["activate"]);
@@ -175,6 +177,7 @@ fn deferred_materialization_early_response_flushes_once_and_preserves_decision()
         Instant::now(),
         &script,
     ))
+    .unwrap()
     .unwrap();
     assert_eq!(response.decision, HookDecision::Block);
     assert_eq!(response.reason.as_deref(), Some("ordinary refusal"));
@@ -190,6 +193,7 @@ fn deferred_materialization_early_response_flushes_once_and_preserves_decision()
         Instant::now(),
         &script,
     ))
+    .unwrap()
     .unwrap();
     assert_eq!(response.decision, HookDecision::Block);
     assert_eq!(response.reason.as_deref(), Some("ordinary refusal"));
@@ -215,8 +219,92 @@ fn deferred_materialization_non_grok_continuation_does_not_add_marker() {
             Instant::now(),
             &script
         ))
+        .unwrap()
         .is_none()
     );
     assert_eq!(*script.trace.lock().unwrap(), ["activate"]);
     assert!(!event.metadata.contains_key("_session_just_materialized"));
+}
+
+#[test]
+fn deferred_materialization_unavailable_binding_is_not_successful_activation() {
+    let mut event = event(SessionSource::Grok);
+    let binding = UnboundDeferredMaterialization;
+    assert!(!ready(binding.has_deferred_help_activation(&event)));
+    assert!(matches!(
+        ready(binding.activate(&mut event, Instant::now())),
+        Err(HandlerError::SeamUnavailable { .. })
+    ));
+    assert!(event.metadata.is_empty());
+}
+
+#[test]
+fn deferred_materialization_activation_error_reports_without_flushing() {
+    let script = Script::new(Err(HandlerError::Handler {
+        message: "boom".into(),
+    }));
+    let mut event = event(SessionSource::Grok);
+    event
+        .metadata
+        .insert("_session_just_materialized".into(), json!(true));
+    let response = ready(flush_deferred_session_materialization(
+        &script,
+        &mut event,
+        Instant::now(),
+        &script,
+    ))
+    .unwrap()
+    .expect("ordinary activation failure produces a diagnostic response");
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.reason.as_deref(), Some("Handler error: boom"));
+    assert_eq!(
+        *script.trace.lock().unwrap(),
+        ["activate", "activation-error"]
+    );
+    assert!(!event.metadata.contains_key("_session_just_materialized"));
+}
+
+#[test]
+fn deferred_materialization_propagates_typed_failures_without_response() {
+    let mut event = event(SessionSource::Grok);
+    let binding = UnboundDeferredMaterialization;
+    let pending = Script::new(Ok(None));
+    event
+        .metadata
+        .insert("_session_just_materialized".into(), json!(true));
+    assert!(matches!(
+        ready(flush_deferred_session_materialization(
+            &binding,
+            &mut event,
+            Instant::now(),
+            &pending
+        )),
+        Err(HandlerError::SeamUnavailable { .. })
+    ));
+    assert!(pending.trace.lock().unwrap().is_empty());
+    assert!(!event.metadata.contains_key("_session_just_materialized"));
+
+    let denied = Script::new(Err(HandlerError::Ingress {
+        reason: "admission refused".into(),
+    }));
+    event
+        .metadata
+        .insert("_session_just_materialized".into(), json!(true));
+    assert_eq!(
+        ready(flush_deferred_session_materialization(
+            &denied,
+            &mut event,
+            Instant::now(),
+            &pending
+        )),
+        Err(HandlerError::Ingress {
+            reason: "admission refused".into()
+        })
+    );
+    assert_eq!(
+        *denied.trace.lock().unwrap(),
+        ["activate", "activation-error"]
+    );
+    assert!(!event.metadata.contains_key("_session_just_materialized"));
+    assert!(pending.trace.lock().unwrap().is_empty());
 }
