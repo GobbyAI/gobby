@@ -13,6 +13,8 @@ use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::stop::budget::{T4_SERVICES, by_end};
 use crate::nodes::NativeRoutes;
+use crate::startup::StartForm;
+use crate::startup::sequence::AfterAdmissionStep;
 use crate::websocket::transport::NativeWs;
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::HubDatabaseBootstrap;
@@ -125,6 +127,7 @@ impl ActiveServices {
         if terminal_ws {
             services.terminal_ws = bind_terminal_ws(families, host);
         }
+        run_after_admission(&families.ctx, fence).await;
         Ok(services)
     }
 
@@ -283,6 +286,21 @@ async fn start_terminal_host(
         tracing::warn!(target: "gobby.daemon", "{line}");
     }
     Ok(Some(family))
+}
+
+/// Runs the no-worker form's [`AfterAdmissionStep`] under the lifetime's admitted fence. A
+/// worker-form start, a context with no form or step, and a lifetime with no fence run nothing.
+/// The step's error is logged and never ends the lifetime.
+async fn run_after_admission(ctx: &FamilyContext, fence: Option<WriteFence>) {
+    if ctx.extension::<StartForm>().as_deref() != Some(&StartForm::NoWorker) {
+        return;
+    }
+    let (Some(step), Some(fence)) = (ctx.extension::<AfterAdmissionStep>(), fence) else {
+        return;
+    };
+    if let Err(error) = (step.0)(fence).await {
+        tracing::warn!(target: "gobby.daemon", "after-admission step failed: {error:#}");
+    }
 }
 
 /// Marks the terminal host degraded after its start failed and returns the line that
