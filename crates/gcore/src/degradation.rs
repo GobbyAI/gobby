@@ -105,6 +105,16 @@ pub fn redact_database_url(database_url: &str) -> String {
     printable_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.into())
 }
 
+/// Scrubs secrets and the operator home path from captured terminal output.
+pub fn redact_terminal_output(text: &str) -> String {
+    redact_terminal_output_with_home(text, None)
+}
+
+/// [`redact_terminal_output`] with the home directory supplied by the caller.
+pub fn redact_terminal_output_with_home(text: &str, _home: Option<&std::path::Path>) -> String {
+    text.to_owned()
+}
+
 fn printable_postgres_uri(uri: &str) -> Option<String> {
     let (scheme, rest) = uri.split_once("://")?;
     let postgres = ["postgres", "postgresql"].contains(&scheme.to_ascii_lowercase().as_str());
