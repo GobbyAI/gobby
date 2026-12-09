@@ -16,6 +16,8 @@ pub mod http;
 pub mod lineage;
 pub mod lookup;
 pub mod mcp;
+pub mod message_search;
+pub mod messages;
 pub mod model;
 pub mod mutate;
 pub mod open_tool_errors;

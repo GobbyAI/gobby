@@ -14,7 +14,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Response, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
@@ -39,6 +39,10 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
         .merge(dirty_paths::router())
         .merge(terminal_binding::router())
         .merge(session_artifacts::router())
+        .route(
+            "/api/sessions/{session_id}/messages",
+            get(mutations::unavailable),
+        )
 }
 
 /// Whether the family answers this request itself.
