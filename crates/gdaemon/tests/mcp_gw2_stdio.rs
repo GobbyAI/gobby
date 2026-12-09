@@ -556,6 +556,10 @@ fn unconnected_registry() -> ToolRegistry {
     production_registry(&mut ServeDeps {
         pool: Arc::new(pool),
         services: &mut services,
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
     })
     .expect("the production registry")
 }

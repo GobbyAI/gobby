@@ -1122,6 +1122,10 @@ impl Harness {
                 let registry = production_registry(&mut ServeDeps {
                     pool: Arc::clone(&tool_pool),
                     services: &mut extensions,
+                    #[cfg(unix)]
+                    worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                        tokio::sync::watch::channel(None).1,
+                    ),
                 })
                 .expect("the production registry composes");
                 let per_tool = selection.is_some();
@@ -2917,6 +2921,10 @@ fn tasks_default_routing_stays_proxy() {
         let registry = production_registry(&mut ServeDeps {
             pool: Arc::clone(&door.pool),
             services: &mut services,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
         })
         .expect("the production registry composes");
         let compiled = BackendTable::compiled_default(&registry);
