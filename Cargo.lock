@@ -2896,6 +2896,7 @@ version = "0.5.0"
 dependencies = [
  "chrono",
  "gobby-core",
+ "gobby-sessions",
  "gobby-workflows",
  "regex",
  "serde",

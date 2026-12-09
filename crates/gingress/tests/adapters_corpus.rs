@@ -192,3 +192,6 @@ mod git;
 
 #[path = "adapters_corpus/grok.rs"]
 mod grok;
+
+#[path = "adapters_corpus/droid.rs"]
+mod droid;
