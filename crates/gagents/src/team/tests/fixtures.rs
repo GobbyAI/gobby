@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use super::Change;
 use crate::team::admission::{AdmissionRecords, LandingLockGuard, StepProvenance};
 use crate::team::records::{
     DefinitionRead, ExecutionFacts, RunFacts, ScopeTeam, ScopedTask, SessionFacts, StepRow,
@@ -75,6 +76,8 @@ pub(super) struct State {
     pub repair: Result<(), RepairFailure>,
     /// A task the landing lock's wait closes, as a concurrent close would.
     pub close_on_lock: Option<String>,
+    /// A change the landing lock's wait applies, as a concurrent writer would.
+    pub on_lock: Option<Change>,
     /// The next record write fails, as a crash before the write would.
     pub fail_next_record: bool,
 }
@@ -314,6 +317,7 @@ impl RecordedAdmission {
             adoption: None,
             repair: Ok(()),
             close_on_lock: None,
+            on_lock: None,
             fail_next_record: false,
         };
         Self {
@@ -655,6 +659,9 @@ impl AdmissionRecords for RecordedAdmission {
             {
                 task.closed = true;
                 task.actionable = false;
+            }
+            if let Some(change) = state.on_lock.take() {
+                change(state);
             }
         });
         done(Ok(LandingLockGuard::new(Release(Arc::clone(&self.trace)))))

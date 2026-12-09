@@ -382,6 +382,46 @@ fn admission_and_landing_share_one_lock_key() {
 }
 
 #[test]
+fn admission_rechecks_its_caller_under_the_lock() {
+    // The calling execution stops while admission waits on the lock.
+    let fixture = RecordedAdmission::base();
+    fixture.edit(|state| {
+        state.on_lock = Some(|state| {
+            if let Some(execution) = state.executions.get_mut(E1) {
+                execution.status = "failed".to_owned();
+            }
+        });
+    });
+    assert_eq!(
+        block_on(admit_team(&fixture, &request())),
+        refused(
+            Code::TeamCallerInvalid,
+            format!("pipeline execution {E1} is not running")
+        )
+    );
+    assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]));
+
+    // The admit row the provenance named is replaced while admission waits on the lock.
+    let fixture = RecordedAdmission::base();
+    fixture.edit(|state| {
+        state.on_lock = Some(|state| {
+            if let Some(mut row) = state.steps.remove(ADMIT_ROW) {
+                row.id = "step-admit-2".to_owned();
+                state.steps.insert(row.id.clone(), row);
+            }
+        });
+    });
+    assert_eq!(
+        block_on(admit_team(&fixture, &request())),
+        refused(
+            Code::TeamCallerInvalid,
+            "admit_team runs only from the calling execution's own admit step"
+        )
+    );
+    assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]));
+}
+
+#[test]
 fn interrupted_intent_recovers_without_duplicate_checkout() {
     // Intent only, no tree: the next call provisions once.
     let fixture = RecordedAdmission::base();

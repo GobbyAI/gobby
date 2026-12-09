@@ -347,7 +347,7 @@ fn check_team_spawn_refuses_each_scope_escape() {
     let result = spawn(&bound(pathless), &target);
     assert_eq!(code_of(&result), Some(Code::TeamTreeMismatch), "{result:?}");
 
-    // A treeless team has no tree id: an unresolvable reference compares equal, as in Python.
+    // A treeless team has no tree id; an unresolvable reference is no identity and refuses.
     let mut treeless = asdict(&TeamBinding {
         branch: MAIN_BRANCH.to_owned(),
         worktree_id: None,
@@ -360,7 +360,13 @@ fn check_team_spawn_refuses_each_scope_escape() {
         worktree_id: Some("unknown-tree".to_owned()),
         ..SeatTarget::default()
     };
-    assert_eq!(spawn(&fixture, &unresolved), Ok(()));
+    assert_eq!(
+        spawn(&fixture, &unresolved),
+        refused(
+            Code::TeamTreeMismatch,
+            format!("team {E1} works in tree None")
+        )
+    );
     let at_main = SeatTarget {
         project_path: Some(MAIN.to_owned()),
         ..SeatTarget::default()
