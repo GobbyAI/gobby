@@ -178,7 +178,7 @@ fn native_or_python(row: &Value) -> &Value {
 
 /// D48 form: the lane's copy of the waiver entries its rows cite. The entries move to
 /// docs/contracts/parity-waivers.json in the activation commit of their surface.
-fn waiver_ids() -> Vec<String> {
+pub(crate) fn waiver_ids() -> Vec<String> {
     let fixture: Value =
         serde_json::from_str(include_str!("../fixtures/rule_n2/waivers.json")).expect("waivers");
     fixture["waivers"]

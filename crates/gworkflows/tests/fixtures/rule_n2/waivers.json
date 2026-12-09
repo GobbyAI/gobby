@@ -35,6 +35,20 @@
       "behaviour": "The native launch guard reads zsh short loops (repeat WORD command; for/foreach NAME... (LIST) command) through to the command they run, for its command words and its stdin-consumer reads, up to 24 nested prefixes; a 25th refuses at the launch depth bound. Python read through one for/foreach loop at the head of a command and no repeat loop or nested loop.",
       "decision": "#26018",
       "replacement": "Stricter only: the native guard blocks more and never less."
+    },
+    {
+      "id": "normalize.structured-mutation-path-depth",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "The native structured-mutation path walk reads a tool payload's paths at every nesting depth (array items, changes, content and nested payload fields) in Python's recursive pre-order, so canonical_file_paths carries them. Python walked through depth 6 and dropped paths nested deeper.",
+      "decision": "#26018",
+      "replacement": "Stricter only: the native walk reports every path Python reported, in the same order, and the deeper paths Python dropped."
+    },
+    {
+      "id": "normalize.mcp-unwrap-depth",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "Native MCP tool output unwrapping repeats until no unwrap step applies. Each step parses a JSON object held in a string inside the current value, so the loop ends. Python stopped after 8 steps and returned the value still wrapped.",
+      "decision": "#26018",
+      "replacement": "Rules see the innermost semantic payload where Python saw a wrapper; outputs Python unwrapped within 8 steps are unchanged."
     }
   ]
 }
