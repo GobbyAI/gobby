@@ -41,10 +41,45 @@ pub(crate) enum Change {
         content: Option<String>,
         tags: Option<Vec<String>>,
         memory_type: Option<MemoryType>,
+        /// Stored as given. The vector embeds content and rationale together, so a changed
+        /// rationale stales it as changed content does (memories_crud.py:690-697,
+        /// lifecycle.py:567-575).
+        rationale: Option<String>,
     },
     Move(String),
     SetGlobal(bool),
     Restore,
+}
+
+/// The rows a change or delete may address.
+#[derive(Clone, Copy)]
+pub(crate) enum Reach {
+    /// Any row, or with an owner only that project's rows. The HTTP routes use only this.
+    Owner(Option<Uuid>),
+    /// Python's `project_visible` scope (memories_scope.py:79-82): the project's rows or any
+    /// global row. Only the MCP update of an unconfined caller passes it.
+    Visible(Uuid),
+    /// Python's `delete_memory_scoped` (memories_crud.py:800-828): the project's rows, or a
+    /// global row when the project is the live one named `gobby` (`GOBBY_PROJECT_NAME`,
+    /// memories_crud.py:28). Only the MCP delete passes it.
+    GobbyGlobals(Uuid),
+}
+
+impl Reach {
+    /// The predicate over `$2`, and the value bound to `$2`.
+    fn predicate(self) -> (&'static str, Option<Uuid>) {
+        match self {
+            Self::Owner(owner) => ("($2::uuid IS NULL OR project_id = $2)", owner),
+            Self::Visible(project) => ("(project_id = $2 OR is_global IS TRUE)", Some(project)),
+            Self::GobbyGlobals(project) => (
+                "(project_id = $2 OR (is_global IS TRUE AND EXISTS (
+                     SELECT 1 FROM projects
+                     WHERE id = $2 AND name = 'gobby' AND deleted_at IS NULL
+                 )))",
+                Some(project),
+            ),
+        }
+    }
 }
 
 /// The visibility a memory's graph node was written under.
@@ -137,26 +172,42 @@ impl MemoryStore {
         owner: Option<Uuid>,
         change: &Change,
     ) -> Result<Changed> {
+        self.change_reaching(id, Reach::Owner(owner), change).await
+    }
+
+    /// Change one memory that `reach` addresses; any other is not found.
+    pub(crate) async fn change_reaching(
+        &self,
+        id: Uuid,
+        reach: Reach,
+        change: &Change,
+    ) -> Result<Changed> {
         let state = EmbeddingGenerationState::new(self.shared_pool());
         self.pool()
             .transaction(None, async |tx| {
-                change_in(tx, &state, id, owner, change).await
+                change_in(tx, &state, id, reach, change).await
             })
             .await
     }
 
     /// Delete one memory and return the visibility it had.
     pub(crate) async fn delete(&self, id: Uuid, owner: Option<Uuid>) -> Result<Scope> {
+        self.delete_reaching(id, Reach::Owner(owner)).await
+    }
+
+    /// Delete one memory that `reach` addresses and return the visibility it had.
+    pub(crate) async fn delete_reaching(&self, id: Uuid, reach: Reach) -> Result<Scope> {
         let state = EmbeddingGenerationState::new(self.shared_pool());
+        let (predicate, owner) = reach.predicate();
+        let sql = format!(
+            "DELETE FROM memories
+                         WHERE id = $1 AND {predicate}
+                         RETURNING project_id::text AS project_id, is_global"
+        );
         self.pool()
             .transaction(None, async |tx| {
                 let row = tx
-                    .query_opt(
-                        "DELETE FROM memories
-                         WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2)
-                         RETURNING project_id::text AS project_id, is_global",
-                        &[&id, &owner],
-                    )
+                    .query_opt(&sql, &[&id, &owner])
                     .await?
                     .ok_or(StoreError::NotFound)?;
                 append(tx, &state, id, true).await?;
@@ -287,16 +338,17 @@ async fn change_in(
     tx: &Transaction<'_>,
     state: &EmbeddingGenerationState,
     id: Uuid,
-    owner: Option<Uuid>,
+    reach: Reach,
     change: &Change,
 ) -> Result<Changed> {
-    let before = tx
-        .query_opt(
-            "SELECT project_id::text AS project_id, is_global, content, memory_type,
+    let (predicate, owner) = reach.predicate();
+    let sql = format!(
+        "SELECT project_id::text AS project_id, is_global, content, memory_type, rationale,
                     vector_needs_reindex
-             FROM memories WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2) FOR UPDATE",
-            &[&id, &owner],
-        )
+             FROM memories WHERE id = $1 AND {predicate} FOR UPDATE"
+    );
+    let before = tx
+        .query_opt(&sql, &[&id, &owner])
         .await?
         .ok_or(StoreError::NotFound)?;
     let previous = Scope {
@@ -310,6 +362,7 @@ async fn change_in(
             content: None,
             tags: None,
             memory_type: None,
+            rationale: None,
         } => {
             let sql =
                 format!("SELECT ({RECORD})::text AS record FROM memories AS m WHERE m.id = $1");
@@ -323,6 +376,7 @@ async fn change_in(
             content,
             tags,
             memory_type,
+            rationale,
         } => {
             let content = content.as_deref().map(py_strip);
             if let Some(content) = content {
@@ -331,6 +385,9 @@ async fn change_in(
             let memory_type = memory_type.map(MemoryType::as_str);
             let new_content =
                 content.is_some_and(|content| content != before.get::<_, &str>("content"));
+            let new_rationale = rationale.as_deref().is_some_and(|rationale| {
+                Some(rationale) != before.get::<_, Option<&str>>("rationale")
+            });
             let new_type =
                 memory_type.is_some_and(|kind| kind != before.get::<_, &str>("memory_type"));
             let sql = format!(
@@ -338,6 +395,7 @@ async fn change_in(
                      content = COALESCE($2, m.content),
                      tags = COALESCE($3::text::jsonb, m.tags),
                      memory_type = COALESCE($4, m.memory_type),
+                     rationale = COALESCE($6, m.rationale),
                      vector_needs_reindex = m.vector_needs_reindex OR $5,
                      updated_at = now()
                  {returning}"
@@ -351,11 +409,12 @@ async fn change_in(
                         &content,
                         &tags,
                         &memory_type,
-                        &(new_content || new_type),
+                        &(new_content || new_rationale || new_type),
+                        rationale,
                     ],
                 )
                 .await?;
-            let stale = match (new_content, new_type) {
+            let stale = match (new_content || new_rationale, new_type) {
                 (true, _) => Stale::Everything,
                 (false, true) => Stale::Payload,
                 (false, false) => Stale::Nothing,
