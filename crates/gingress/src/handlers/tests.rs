@@ -194,3 +194,63 @@ fn session_end_status_matches_compact_idle_and_exit_lifecycle() {
         );
     }
 }
+
+#[test]
+fn session_end_auto_link_enqueues_resolved_job_and_records_failure() {
+    use std::{cell::RefCell, path::PathBuf};
+
+    use super::session_end::{
+        AutoLinkOutcome, LifecycleError, SessionEndAutoLink, SessionEndAutoLinkJob,
+        enqueue_auto_link,
+    };
+
+    #[derive(Default)]
+    struct FakeAutoLink {
+        jobs: RefCell<Vec<SessionEndAutoLinkJob>>,
+        fail: bool,
+    }
+    impl SessionEndAutoLink for FakeAutoLink {
+        fn submit_session_end_auto_link(
+            &self,
+            job: SessionEndAutoLinkJob,
+        ) -> Result<(), LifecycleError> {
+            self.jobs.borrow_mut().push(job);
+            if self.fail {
+                Err(LifecycleError::Unavailable)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let job = SessionEndAutoLinkJob {
+        session_id: "session-example".to_owned(),
+        project_id: "project-example".to_owned(),
+        machine_id: "machine-example".to_owned(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .to_utc(),
+        cwd: Some(PathBuf::from("/example/repo")),
+    };
+    let success = FakeAutoLink::default();
+    assert_eq!(
+        enqueue_auto_link(Some(&success), Some(job.clone())),
+        AutoLinkOutcome::Accepted
+    );
+    assert_eq!(success.jobs.borrow().as_slice(), std::slice::from_ref(&job));
+
+    let failure = FakeAutoLink {
+        fail: true,
+        ..FakeAutoLink::default()
+    };
+    assert_eq!(
+        enqueue_auto_link(Some(&failure), Some(job.clone())),
+        AutoLinkOutcome::Failed(LifecycleError::Unavailable)
+    );
+    assert_eq!(failure.jobs.borrow().as_slice(), std::slice::from_ref(&job));
+    assert_eq!(
+        enqueue_auto_link(Some(&success), None),
+        AutoLinkOutcome::Skipped
+    );
+    assert_eq!(enqueue_auto_link(None, Some(job)), AutoLinkOutcome::Skipped);
+    assert_eq!(success.jobs.borrow().len(), 1);
+}
