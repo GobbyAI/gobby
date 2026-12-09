@@ -6,8 +6,8 @@
 //! the caller bound, through `files_home`'s descriptor-confined, single-link admission.
 //! The read hydrates only when descriptor snapshots taken before and after it match each
 //! other and the admission, it returns exactly the admitted length, no byte follows, and the
-//! content is one whole top-level JSON object or array. Every refusal keeps Grok's text,
-//! notice and path included, marked incomplete; no content is logged.
+//! content is one whole JSON value (coordinator ruling 6562cc4d). Every refusal keeps
+//! Grok's text, notice and path included, marked incomplete; no content is logged.
 
 use std::{fs::File, io, path::Path, path::PathBuf, time::SystemTime};
 
@@ -171,11 +171,12 @@ fn stable(
         && !excess
 }
 
-/// Whether `text` is one whole top-level JSON object or array, so a strict prefix of it
-/// cannot pass. A scalar never hydrates.
+/// Whether `text` is exactly one whole JSON value, object, array or scalar, with only
+/// whitespace around it. A strict prefix of an object, array or string cannot pass; a
+/// number's prefix is still a number, so for a number only the exact-length stable read
+/// shows the file is whole.
 fn whole_document(text: &str) -> bool {
-    matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['))
-        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
 }
 
 /// How complete the hook's tool output is (coordinator ruling 2d908f36). The reference is
