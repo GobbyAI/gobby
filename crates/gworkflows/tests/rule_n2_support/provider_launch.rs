@@ -1,22 +1,14 @@
 use gobby_workflows::normalize::python_source::{
     DepthLimit, ModuleAst, PythonSourceError, parse_module, parse_module_with_parser,
 };
+use gobby_workflows::normalize::{
+    LaunchVerdict as Verdict, PythonParser as Parser, provider_launch_verdict,
+};
 use ruff_python_parser::{ParseOptions, parse_unchecked};
 use serde_json::Value;
 
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    Allow,
-    DirectLaunch,
-    OpaqueShell,
-    LaunchDepth,
-    InspectedLength,
-    Python(PythonSourceError),
-}
-
-type Parser = fn(&str) -> Result<ModuleAst, PythonSourceError>;
 type Launch = fn(tool: &str, command: &str, initial_depth: usize, parse: Parser) -> Verdict;
-const LAUNCH: Option<Launch> = None;
+const LAUNCH: Option<Launch> = Some(provider_launch_verdict);
 const LAUNCH_ENTRY: &str = "gobby.hooks.provider_launch_guard.blocks_direct_provider_launch";
 const DIRECT_ROW: &str = "entry-blocks_direct_provider_launch";
 const PYTHON_314: &str = include_str!("../fixtures/rule_n2/python_source_3_14.json");
@@ -381,6 +373,29 @@ fn provider_launch_bounds_are_exact() {
             launch("Bash", &command, 0, parse_module),
             expected,
             "{length}"
+        );
+    }
+    // The bound counts the words a loop head leaves, as Python's guard read them: a repeat
+    // loop keeps its keyword and count, and a for list of two or more names keeps its keyword
+    // and names. A single-name head loop is unwrapped and its name is not counted.
+    let repeat = |count: usize| format!("repeat {} true", "A".repeat(count));
+    let two_names = |count: usize| format!("for a {} (x) true", "b".repeat(count - 1));
+    let one_name = format!("for {} (x) true", "x".repeat(131_073));
+    for (label, command, expected) in [
+        ("repeat 131072", repeat(131_062), Verdict::Allow),
+        ("repeat 131073", repeat(131_063), Verdict::InspectedLength),
+        ("two names 131072", two_names(131_048), Verdict::Allow),
+        (
+            "two names 131073",
+            two_names(131_049),
+            Verdict::InspectedLength,
+        ),
+        ("one name", one_name, Verdict::Allow),
+    ] {
+        assert_eq!(
+            launch("Bash", &command, 0, parse_module),
+            expected,
+            "{label} counted code points"
         );
     }
 }
