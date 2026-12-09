@@ -448,7 +448,7 @@ def test_managed_handshake_and_rotation_survive_backend_kill(
             )
             presented = client.get(
                 "/api/runtime/config",
-                headers=_grant_headers(g2, {"Authorization": f"Bearer {managed.token}"}),
+                headers=_grant_headers(g2, managed.headers()),
             )
             observed.presented = presented.status_code
             return observed
