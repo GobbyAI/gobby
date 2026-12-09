@@ -136,7 +136,8 @@ fn echo_result() -> Value {
 }
 
 fixture_args!(FixtureArgs {
-    "a", "b", "c", "n", "error", "hint", "message", "panic", "stall", "timeout", "timeout_seconds",
+    "a", "b", "c", "n", "error", "hint", "marker", "message", "other", "panic", "stall", "timeout",
+    "timeout_seconds",
 });
 
 impl FixtureFamily {

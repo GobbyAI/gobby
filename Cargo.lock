@@ -3158,6 +3158,7 @@ dependencies = [
  "nix 0.29.0",
  "rand 0.8.6",
  "regex",
+ "regex-syntax",
  "ruff_python_ast",
  "ruff_python_parser",
  "rustix",

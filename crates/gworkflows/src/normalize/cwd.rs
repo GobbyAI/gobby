@@ -481,6 +481,18 @@ fn is_stack_rotation(target: &str) -> bool {
     ROTATION.is_match(target)
 }
 
+/// Whether a cwd-tracking fixed pattern accepts `subject`; `None` for another id.
+#[cfg(feature = "test-support")]
+pub(in crate::normalize) fn fixed_regex(id: &str, subject: &str) -> Option<bool> {
+    Some(match id {
+        "cwd_function_header" => groups::FUNCTION_HEADER.is_match(subject),
+        "cwd_case_separator" => branches::ends_case_arm(subject),
+        "cwd_assignment" => starts_with_assignment(subject),
+        "cwd_stack_offset" => is_stack_rotation(subject),
+        _ => return None,
+    })
+}
+
 /// A short option cluster (`-x`, not `--x`) that contains `flag`.
 fn short_flag(word: &str, flag: char) -> bool {
     word.starts_with('-') && !word.starts_with("--") && word[1..].contains(flag)
