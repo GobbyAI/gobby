@@ -2495,8 +2495,10 @@ name = "gobby-agents"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "form_urlencoded",
  "gobby-core",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
@@ -2758,6 +2760,7 @@ dependencies = [
  "rand 0.8.6",
  "rcgen",
  "ring",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

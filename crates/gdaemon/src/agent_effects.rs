@@ -1,0 +1,594 @@
+//! The daemon-owned checkout effects adapter.
+
+use crate::{
+    node_commands as wire,
+    nodes::{HubNodes, agents::removal_lock::RemovalLock},
+};
+use gobby_agents::effects::{
+    CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, DeliveryStage,
+    EffectFailure, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
+    MergeOutcome, RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
+};
+use gobby_core::route_family::BoxFut;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    process::{Command, Output},
+    sync::Arc,
+    time::Duration,
+};
+use uuid::Uuid;
+
+/// Uses the same hub node registry as the listener and the same local per-tree lock as the node.
+pub struct AgentEffects {
+    home: PathBuf,
+    nodes: Option<Arc<HubNodes>>,
+}
+impl AgentEffects {
+    pub fn new(home: PathBuf, nodes: Option<Arc<HubNodes>>) -> Self {
+        Self { home, nodes }
+    }
+}
+fn failure(code: &str, stage: Option<DeliveryStage>) -> EffectFailure {
+    EffectFailure {
+        code: code.into(),
+        stage,
+    }
+}
+impl MachineEffects for AgentEffects {
+    fn workspace_remove(
+        &self,
+        machine: Uuid,
+        request: WorkspaceRemove,
+    ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>> {
+        Box::pin(async move {
+            let sender = self
+                .nodes
+                .as_ref()
+                .and_then(|nodes| nodes.registry.command_sender(machine))
+                .ok_or_else(|| failure("node_offline", Some(DeliveryStage::None)))?;
+            let id = Uuid::new_v4();
+            let mode = match request.mode {
+                WorkspaceMode::Worktree => "worktree",
+                WorkspaceMode::Clone => "clone",
+            };
+            let frame: wire::CommandFrame = serde_json::from_value(json!({"type":"command","v":wire::CONTRACT_VERSION,"request_id":id,"command":"workspace.remove","payload":{"project_id":request.project_id,"mode":mode,"path":request.path,"branch_name":request.branch_name,"source_root":request.source_root,"force":request.force,"force_delete_branch":request.force_delete_branch,"merged_into":request.merged_into}})).map_err(|_| failure("invalid_request", Some(DeliveryStage::None)))?;
+            match tokio::time::timeout(Duration::from_secs(30), sender.request(id, frame)).await {
+                Ok(Some(wire::ReplyFrame::Ok(reply))) => match reply.result {
+                    wire::ReplyResult::Remove(result) => Ok(match result.outcome {
+                        wire::RemoveOutcome::Removed => RemoveOutcome::Removed,
+                        wire::RemoveOutcome::Dirty => RemoveOutcome::Dirty,
+                        wire::RemoveOutcome::Unmerged => RemoveOutcome::Unmerged,
+                        wire::RemoveOutcome::Busy => RemoveOutcome::Busy,
+                    }),
+                    _ => Err(failure("invalid_reply", None)),
+                },
+                Ok(Some(wire::ReplyFrame::Err(reply))) => Err(EffectFailure {
+                    code: reply.error.code,
+                    stage: reply.error.stage.map(|stage| match stage {
+                        wire::Stage::None => DeliveryStage::None,
+                        wire::Stage::Partial => DeliveryStage::Partial,
+                    }),
+                }),
+                Ok(None) => Err(failure("channel_closed", None)),
+                Err(_) => Err(failure("node_timeout", None)),
+            }
+        })
+    }
+    fn local_workspace_remove(
+        &self,
+        request: LocalWorkspaceRemove,
+    ) -> BoxFut<'_, LocalRemoveOutcome> {
+        let home = self.home.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || remove_local(&home, &request))
+                .await
+                .unwrap_or_else(|_| {
+                    incomplete(
+                        "checkout removal worker failed",
+                        "worktree_removal_incomplete",
+                        false,
+                    )
+                })
+        })
+    }
+    fn workspace_merge(
+        &self,
+        _machine: Uuid,
+        _request: WorkspaceMerge,
+    ) -> BoxFut<'_, Result<MergeOutcome, EffectFailure>> {
+        // Checkpoint 3 binds the workspace merge rows.
+        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
+    }
+    fn checkout_status(
+        &self,
+        _machine: Uuid,
+        _request: CheckoutStatusRequest,
+    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
+        // Checkpoint 3 binds checkout status rows.
+        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
+    }
+    fn checkout_read(
+        &self,
+        _machine: Uuid,
+        _request: CheckoutRead,
+    ) -> BoxFut<'_, Result<CheckoutReadReply, EffectFailure>> {
+        // Checkpoint 3 binds checkout read rows.
+        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
+    }
+}
+
+fn refused(error: impl Into<String>, code: &str) -> LocalRemoveOutcome {
+    LocalRemoveOutcome::Refused {
+        error: error.into(),
+        error_code: Some(code.into()),
+        uncommitted_changes: false,
+    }
+}
+fn dirty(mode: WorkspaceMode) -> LocalRemoveOutcome {
+    LocalRemoveOutcome::Refused {
+        error: format!(
+            "{} has uncommitted changes. Use force=True to delete anyway.",
+            if mode == WorkspaceMode::Worktree {
+                "Worktree"
+            } else {
+                "Clone"
+            }
+        ),
+        error_code: None,
+        uncommitted_changes: true,
+    }
+}
+fn incomplete(error: impl Into<String>, code: &str, git_deleted: bool) -> LocalRemoveOutcome {
+    LocalRemoveOutcome::Incomplete {
+        error: error.into(),
+        error_code: code.into(),
+        git_deleted,
+    }
+}
+fn git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
+    Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+}
+fn git_text(root: &Path, args: &[&str]) -> Option<String> {
+    let result = git(root, args).ok()?;
+    if result.status.success() {
+        String::from_utf8(result.stdout).ok()
+    } else {
+        None
+    }
+}
+fn git_ok(root: &Path, args: &[&str]) -> bool {
+    git(root, args).is_ok_and(|r| r.status.success())
+}
+
+fn remove_local(home: &Path, request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+    let kind = if request.mode == WorkspaceMode::Worktree {
+        "worktrees"
+    } else {
+        "clones"
+    };
+    let root = home.join(kind);
+    let Ok(relative) = request.path.strip_prefix(&root) else {
+        return refused(
+            "Checkout is outside the managed root",
+            "checkout_path_invalid",
+        );
+    };
+    if relative.components().count() < 2
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return refused("Invalid managed checkout path", "checkout_path_invalid");
+    }
+    // Validate existing ancestry and the checkout itself before consulting Git or taking the lock.
+    let mut current = root.clone();
+    for component in relative.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return refused("Checkout path cannot be verified", "checkout_path_invalid"),
+        }
+    }
+    if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
+        return refused("Managed root cannot be verified", "checkout_path_invalid");
+    }
+    let _lock = match RemovalLock::acquire(&request.path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return refused(
+                "Checkout removal is already in progress",
+                "worktree_removal_in_progress",
+            );
+        }
+        Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
+    };
+    if request.mode == WorkspaceMode::Clone {
+        return remove_clone(request);
+    }
+    remove_worktree(request)
+}
+
+fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+    if !request.path.exists() {
+        return LocalRemoveOutcome::Removed;
+    }
+    let top = git_text(&request.path, &["rev-parse", "--show-toplevel"]);
+    if top.as_deref().map(str::trim).map(Path::new) != Some(request.path.as_path()) {
+        return refused("Refusing to delete invalid clone", "invalid_clone_path");
+    }
+    if !request.force {
+        match git_text(&request.path, &["status", "--porcelain=v1", "-z"]) {
+            Some(status) if status.is_empty() => (),
+            Some(_) => return dirty(request.mode),
+            None => {
+                return refused(
+                    "Cannot verify clone cleanliness",
+                    "clone_status_unavailable",
+                );
+            }
+        }
+    }
+    match fs::remove_dir_all(&request.path) {
+        Ok(()) => LocalRemoveOutcome::Removed,
+        Err(error) => incomplete(error.to_string(), "clone_removal_incomplete", false),
+    }
+}
+
+fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+    let source = &request.source_root;
+    if request.merged_into.is_some() && request.force_delete_branch {
+        return refused(
+            "merged_into requires branch deletion without force_delete_branch",
+            "merged_into_requires_verified_branch_deletion",
+        );
+    }
+
+    let Some(path) = request.path.to_str() else {
+        return refused("Invalid checkout path", "checkout_path_invalid");
+    };
+    let Some(branch) = request.branch_name.as_deref() else {
+        return refused(
+            "Cannot verify a deletion target without its recorded source branch",
+            if request.merged_into.is_some() {
+                "merged_into_requires_source_branch"
+            } else {
+                "worktree_branch_mismatch"
+            },
+        );
+    };
+    let branch_ref = format!("refs/heads/{branch}");
+    if !git_ok(source, &["check-ref-format", &branch_ref]) {
+        return refused("Invalid recorded branch", "worktree_branch_mismatch");
+    }
+    let Some(registrations) = git_text(source, &["worktree", "list", "--porcelain", "-z"]) else {
+        return refused(
+            "Cannot verify worktree registrations",
+            "worktree_status_unavailable",
+        );
+    };
+    let registration = format!("worktree {path}");
+    let registered = registrations
+        .split("\0\0")
+        .find(|entry| entry.split('\0').any(|field| field == registration));
+    let exists = request.path.exists();
+    // Ruling b4b9a036 B: a clean detached HEAD is accepted only when a local landing branch is
+    // named, force is off, git reports HEAD detached and the registration records it detached.
+    let mut detached_head = None;
+    if exists {
+        let top = git_text(&request.path, &["rev-parse", "--show-toplevel"]);
+        let top_matches =
+            top.as_deref().map(str::trim).map(Path::new) == Some(request.path.as_path());
+        let head = git(&request.path, &["symbolic-ref", "-q", "HEAD"]);
+        if top_matches
+            && request.merged_into.is_some()
+            && !request.force
+            && head
+                .as_ref()
+                .is_ok_and(|result| result.status.code() == Some(1))
+            && registered.is_some_and(|entry| entry.split('\0').any(|field| field == "detached"))
+        {
+            let Some(commit) = git_text(&request.path, &["rev-parse", "--verify", "HEAD^{commit}"])
+            else {
+                return refused(
+                    "Worktree is not on its recorded branch",
+                    "worktree_branch_mismatch",
+                );
+            };
+            detached_head = Some(commit.trim().to_owned());
+        } else if !top_matches
+            || head
+                .ok()
+                .filter(|result| result.status.success())
+                .and_then(|result| String::from_utf8(result.stdout).ok())
+                .as_deref()
+                .map(str::trim)
+                != Some(branch_ref.as_str())
+            || !registered.is_some_and(|entry| {
+                entry
+                    .split('\0')
+                    .any(|field| field == format!("branch {branch_ref}"))
+            })
+        {
+            return refused(
+                "Worktree is not on its recorded branch",
+                "worktree_branch_mismatch",
+            );
+        }
+    } else if registered.is_some() {
+        return refused(
+            "Missing worktree registration remains",
+            "worktree_removal_unverified",
+        );
+    }
+    let branch_exists = git_ok(source, &["show-ref", "--verify", "--quiet", &branch_ref]);
+    if !branch_exists {
+        return if exists {
+            refused("Recorded branch not found", "worktree_branch_mismatch")
+        } else {
+            LocalRemoveOutcome::Removed
+        };
+    }
+    if !request.force_delete_branch {
+        let Some(target) = request
+            .merged_into
+            .as_deref()
+            .or(request.base_branch.as_deref())
+        else {
+            return refused("Landing branch unavailable", "merge_target_unresolvable");
+        };
+        if target.starts_with("origin/") || target.starts_with("refs/remotes/") {
+            return refused(
+                "Remote-style base branch cannot prove local merge state",
+                "remote_base_branch_not_allowed",
+            );
+        }
+        let target_ref = if target.starts_with("refs/") {
+            target.to_owned()
+        } else {
+            format!("refs/heads/{target}")
+        };
+        if !target_ref.starts_with("refs/heads/") {
+            return refused(
+                "Merge target must be a local branch",
+                "merge_target_requires_local_branch",
+            );
+        }
+        if target_ref == branch_ref {
+            return refused(
+                "The branch being deleted cannot prove its own merge state",
+                "merge_target_is_source_branch",
+            );
+        }
+        if request.merged_into.is_some()
+            && !git(source, &["symbolic-ref", "--quiet", &target_ref])
+                .is_ok_and(|result| result.status.code() == Some(1))
+        {
+            return refused(
+                "Merge target must be a direct local branch ref",
+                "merge_target_requires_direct_branch",
+            );
+        }
+
+        if target_ref == branch_ref
+            || !git_ok(source, &["check-ref-format", &target_ref])
+            || !git_ok(source, &["show-ref", "--verify", "--quiet", &target_ref])
+        {
+            return refused("Landing branch unavailable", "merge_target_unresolvable");
+        }
+        match git(
+            source,
+            &["merge-base", "--is-ancestor", &branch_ref, &target_ref],
+        ) {
+            Ok(output) if output.status.success() => (),
+            Ok(output) if output.status.code() == Some(1) => {
+                return refused(
+                    "Worktree branch is not merged",
+                    if request.merged_into.is_some() {
+                        "branch_not_merged_into_target"
+                    } else {
+                        "branch_not_merged_into_base"
+                    },
+                );
+            }
+            _ => return refused("Cannot verify merge state", "merge_state_unresolvable"),
+        }
+        if let Some(commit) = detached_head.as_deref() {
+            match git(
+                source,
+                &["merge-base", "--is-ancestor", commit, &target_ref],
+            ) {
+                Ok(output) if output.status.success() => (),
+                Ok(output) if output.status.code() == Some(1) => {
+                    return refused(
+                        "Worktree is not on its recorded branch",
+                        "worktree_branch_mismatch",
+                    );
+                }
+                _ => return refused("Cannot verify merge state", "merge_state_unresolvable"),
+            }
+        }
+    } else if detached_head.is_some() {
+        return refused(
+            "Worktree is not on its recorded branch",
+            "worktree_branch_mismatch",
+        );
+    }
+    let mut generated = Vec::new();
+    let mut force_tree = request.force;
+
+    if exists && !request.force {
+        let Some(status) = git_text(
+            &request.path,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ) else {
+            return refused(
+                "Cannot verify worktree cleanliness",
+                "worktree_status_unavailable",
+            );
+        };
+        for entry in status.split('\0').filter(|line| !line.is_empty()) {
+            if detached_head.is_some() {
+                return dirty(request.mode);
+            }
+            if request.surface == LocalRemovalSurface::Recovery
+                && (entry.starts_with(" D ") || entry.starts_with("D  "))
+            {
+                force_tree = true;
+                continue;
+            }
+
+            if request.surface == LocalRemovalSurface::Recovery
+                && let Some(path) = entry.strip_prefix("?? ")
+                && generated_path(path, request)
+            {
+                generated.push(path.to_owned());
+                continue;
+            }
+            return dirty(request.mode);
+        }
+    }
+    for path in generated {
+        if let Err(error) = clear_generated(&request.path, Path::new(&path)) {
+            return incomplete(
+                error.to_string(),
+                "worktree_generated_cleanup_failed",
+                false,
+            );
+        }
+    }
+    if exists {
+        let mut args = vec!["worktree", "remove"];
+        if force_tree {
+            args.push("--force");
+        }
+        args.extend(["--", path]);
+        if !git_ok(source, &args) {
+            return incomplete(
+                "Git worktree removal failed",
+                "worktree_removal_incomplete",
+                false,
+            );
+        }
+    }
+    // The exact local branch was proved merged above; -D avoids using a stale upstream as a
+    // second, different merge target. This also handles explicitly forced branch deletion.
+    if !git_ok(source, &["branch", "-D", "--", branch]) {
+        return incomplete(
+            "Git branch deletion failed",
+            "worktree_removal_incomplete",
+            false,
+        );
+    }
+    let remaining = git_text(source, &["worktree", "list", "--porcelain", "-z"]);
+    if request.path.exists()
+        || remaining.is_none_or(|list| list.split('\0').any(|field| field == registration))
+        || git_ok(source, &["show-ref", "--verify", "--quiet", &branch_ref])
+    {
+        return incomplete(
+            "Git worktree removal could not be verified",
+            "worktree_removal_unverified",
+            false,
+        );
+    }
+    LocalRemoveOutcome::Removed
+}
+
+fn generated_path(path: &str, request: &LocalWorkspaceRemove) -> bool {
+    if matches!(path, ".mcp.json" | ".gobby/isolation.json")
+        || [".claude/", ".codex/", ".factory/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    {
+        return true;
+    }
+    if path != ".gobby/project.json" {
+        return false;
+    }
+    let Some(data) = read_generated_metadata(&request.path) else {
+        return false;
+    };
+    let Some(parent) = data["parent_project_path"].as_str() else {
+        return false;
+    };
+
+    let id = request.project_id.to_string();
+    Path::new(parent).canonicalize().ok() == request.source_root.canonicalize().ok()
+        && data["id"] == id
+        && data["parent_project_id"] == id
+}
+
+/// Remove only the admitted relative entry, using no-follow directory descriptors for every
+/// component. A directory entry is removed as a directory; every other entry is unlinked.
+fn clear_generated(root: &Path, relative: &Path) -> rustix::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = open(root, flags, Mode::empty())?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(rustix::io::Errno::INVAL);
+        };
+        if components.peek().is_some() {
+            directory = openat(&directory, name, flags, Mode::empty())?;
+        } else {
+            return clear_entry(&directory, name);
+        }
+    }
+    Err(rustix::io::Errno::INVAL)
+}
+
+fn read_generated_metadata(root: &Path) -> Option<Value> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = open(root, directory, Mode::empty()).ok()?;
+    let parent = openat(&root, ".gobby", directory, Mode::empty()).ok()?;
+    let metadata = openat(
+        &parent,
+        "project.json",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = fs::File::from(metadata);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    serde_json::from_reader(file).ok()
+}
+
+fn clear_entry<P: rustix::path::Arg + Copy>(
+    parent: &rustix::fd::OwnedFd,
+    name: P,
+) -> rustix::io::Result<()> {
+    use rustix::{
+        fs::{AtFlags, Dir, Mode, OFlags, openat, unlinkat},
+        io::Errno,
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(directory) => {
+            for entry in Dir::read_from(&directory)? {
+                let entry = entry?;
+                let child = entry.file_name();
+                if matches!(child.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                clear_entry(&directory, child)?;
+            }
+            unlinkat(parent, name, AtFlags::REMOVEDIR)
+        }
+        Err(Errno::NOENT) => Ok(()),
+        Err(Errno::NOTDIR | Errno::LOOP) => match unlinkat(parent, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}

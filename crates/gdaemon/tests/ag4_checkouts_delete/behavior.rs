@@ -203,9 +203,14 @@ impl Fixture {
         )?);
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut extensions = Extensions::new();
-        if let Some(effects) = effects {
-            extensions.insert(effects);
-        }
+        let effects = effects.unwrap_or_else(|| {
+            Arc::new(gobby_daemon::agent_effects::AgentEffects::new(
+                canonical_home.clone(),
+                None,
+            ))
+        });
+        extensions.insert(effects);
+
         let context = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: None,

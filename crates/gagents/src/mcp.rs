@@ -1,22 +1,124 @@
-//! Typed checkouts MCP entry point, awaiting the native delete implementation.
+//! Typed MCP checkout deletion entry point.
 
-use gobby_core::admission::Caller;
-use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::family::FamilyContext;
-use serde_json::Value;
+use crate::{
+    deletion::{self, Kind, Options, Outcome},
+    effects::LocalRemovalSurface,
+};
+use gobby_core::{
+    admission::Caller,
+    domain_error::{DomainError, DomainErrorClass},
+    family::FamilyContext,
+};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// MCP delete rows; the front-door activation binds this entry point later.
+/// Delete a recorded checkout belonging to the validated project.
 pub async fn call(
-    _context: &FamilyContext,
-    _project: Uuid,
-    _caller: &Caller,
-    _server: &str,
-    _tool: &str,
-    _arguments: &Value,
+    context: &FamilyContext,
+    project: Uuid,
+    caller: &Caller,
+    server: &str,
+    tool: &str,
+    arguments: &Value,
 ) -> Result<Value, DomainError> {
-    Err(DomainError::new(
-        DomainErrorClass::Unavailable,
-        "not_implemented",
-    ))
+    let kind = match (server, tool) {
+        ("gobby-worktrees", "delete_worktree") => Kind::Worktree,
+        ("gobby-clones", "delete_clone") => Kind::Clone,
+        _ => {
+            return Err(DomainError::new(
+                DomainErrorClass::Missing,
+                "unknown checkout tool",
+            ));
+        }
+    };
+    let id_key = format!("{}_id", kind.name());
+    let path_key = format!("{}_path", kind.name());
+    let id = arguments.get(&id_key).and_then(Value::as_str);
+    if let Some(force) = arguments.get("force")
+        && !force.is_boolean()
+    {
+        let mut properties = match kind {
+            Kind::Worktree => {
+                json!({"worktree_id":{"type":"string"},"worktree_path":{"type":"string"},"force":{"type":"boolean","default":false},"force_delete_branch":{"type":"boolean","default":false},"project_path":{"type":"string"},"merged_into":{"type":"string","description":"Local final landing branch for verified deletion; defaults to the stored base"}})
+            }
+            Kind::Clone => {
+                json!({"clone_id":{"type":"string","description":"Clone ID to delete"},"clone_path":{"type":"string","description":"Managed clone path to adopt and delete"},"force":{"type":"boolean","description":"Force deletion even with uncommitted changes","default":false}})
+            }
+        };
+        let type_name = match force {
+            Value::Null => "null",
+            Value::String(_) => "string",
+            Value::Number(_) => "number",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            Value::Bool(_) => unreachable!(),
+        };
+        let validation =
+            format!("Invalid type for parameter 'force': expected boolean, got {type_name}");
+        let schema = json!({"type":"object","properties":properties.take(),"oneOf":[{"required":[id_key],"not":{"required":[path_key]}},{"required":[path_key],"not":{"required":[id_key]}}]});
+        return Ok(
+            json!({"success":false,"error":format!("Invalid arguments: {}", json!([validation])),"error_code":"INVALID_ARGUMENTS","validation_errors":[validation],"server_name":server,"tool_name":tool,"hint":"Review the schema for the accepted arguments.","schema":schema}),
+        );
+    }
+
+    let path = arguments.get(&path_key).and_then(Value::as_str);
+    if id.is_some() == path.is_some() {
+        return Ok(
+            json!({"success":false,"error": format!("Provide exactly one of {id_key} or {path_key}")}),
+        );
+    }
+    let id = match deletion::resolve_reference(context, kind, project, id, path).await? {
+        Ok(id) => id,
+        Err(error) => return Ok(json!({"success":false,"error":error})),
+    };
+
+    let options = Options {
+        force: arguments
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        force_delete_branch: arguments
+            .get("force_delete_branch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        merged_into: arguments
+            .get("merged_into")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
+    match deletion::delete(
+        context,
+        kind,
+        id,
+        Some(project),
+        Some(caller),
+        options,
+        LocalRemovalSurface::Mcp,
+    )
+    .await?
+    {
+        Outcome::Missing => Ok(match kind {
+            Kind::Worktree => json!({"already_deleted":true}),
+            Kind::Clone => json!({"success":false,"error":format!("Clone not found: {id}")}),
+        }),
+        Outcome::Removed {
+            id,
+            project,
+            machine,
+            branch,
+            path,
+            artifacts,
+            remote,
+        } => Ok(if remote {
+            json!({"success":true,"machine_id":machine})
+        } else {
+            match kind {
+                Kind::Clone => json!({"message":format!("Deleted clone {id}")}),
+                Kind::Worktree => {
+                    json!({"artifact_refs_cleared":artifacts,"event":{"event_type":"worktree_deleted","worktree_id":id,"project_id":project,"branch_name":branch,"worktree_path":path,"artifact_refs_cleared":artifacts}})
+                }
+            }
+        }),
+        Outcome::Refused(value) | Outcome::Incomplete(value) => Ok(value),
+    }
 }

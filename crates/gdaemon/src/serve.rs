@@ -367,11 +367,27 @@ where
         let reader = StoredConfigReader::new(Arc::clone(&pool), secrets)
             .with_startup_diagnostics(diagnostics.clone());
         let probes = probes(Arc::clone(&pool));
+        let native_routes = if bootstrap.mode == RunMode::Hub {
+            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
+                db: Arc::clone(&pool),
+                registry: Default::default(),
+                timing: Default::default(),
+            }))
+        } else {
+            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
+        };
         let mut extensions = InternalCaller::extensions(
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
             Arc::clone(&auth),
             form,
         );
+        extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
+            home.to_owned(),
+            match &native_routes {
+                NativeRoutes::Hub(nodes) => Some(Arc::clone(nodes)),
+                _ => None,
+            },
+        )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
@@ -495,15 +511,6 @@ where
                 routed.start(started.config_read).await?
             }
             Err(_) => (None, None),
-        };
-        let native_routes = if bootstrap.mode == RunMode::Hub {
-            NativeRoutes::Hub(Arc::new(crate::nodes::HubNodes {
-                db: Arc::clone(&pool),
-                registry: Default::default(),
-                timing: Default::default(),
-            }))
-        } else {
-            NativeRoutes::Standalone(Some(Arc::clone(&pool)))
         };
         let compare_log = Arc::new(CompareLog::open(home).with_context(|| {
             format!(

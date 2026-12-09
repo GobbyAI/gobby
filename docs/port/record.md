@@ -3794,6 +3794,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - python edits: None.
 - Found Work: cp3, moved from cp2 by coordinator ruling 0e055304: unregistered-path adoption for MCP `delete_worktree` and `delete_clone` (src/gobby/mcp_proxy/tools/worktrees/_lifecycle.py:150, 185-205, and the clone tools' adoption helper), with its typed inspection seam and security proof. Until it lands, native delete answers an unregistered path with Unavailable `worktree_adoption_not_bound` or `clone_adoption_not_bound`. Activation stays after cp3.
 - Found Work: cp3, moved from cp2 by coordinator ruling 0e055304: the checkout's Cargo target directory cleanup after a delete (src/gobby/agents/cargo_target.py:155 `cleanup_checkout_cargo_target_dir`, called at src/gobby/worktrees/deletion.py:474 and src/gobby/mcp_proxy/tools/_clones_operations.py:127), red first. Until it lands, native delete leaves the target directory in place. Activation stays after cp3.
+- Found Work: `crates/gdaemon/src/serve.rs` native_routes composition slot: hoist the existing hub node registry construction and insert one checkout MachineEffects handle into ContextParts extensions; the listener and native delete service use the same registry.
 
 #### Owned rows
 

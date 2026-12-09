@@ -1,8 +1,7 @@
-//! The agents crate: the checkouts route family for `/api/source-control/worktrees` and
-//! `/api/source-control/clones`, the one HTTP admission class its rows and the agents rows
-//! declare, and the machine effects seam gdaemon implements.
+//! The agents crate: checkout routes, admission, and typed machine effects.
 
 pub mod admission;
+mod deletion;
 pub mod effects;
 pub mod family;
 pub mod mcp;

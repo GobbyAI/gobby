@@ -1,29 +1,82 @@
-//! The checkouts route family.
+//! Native checkout DELETE route claims, dormant unless explicitly activated.
 
-use axum::Router;
-use axum::http::request::Parts;
-use gobby_core::route_family::RouteFamily;
+use crate::{
+    admission::agent_http_admission_class,
+    deletion::{self, Kind as CheckoutKind, Options, Outcome},
+    effects::LocalRemovalSurface,
+    recovery::recover_deleting,
+};
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, Response, StatusCode, request::Parts},
+};
+use gobby_core::{
+    family::{
+        FamilyContext,
+        lifecycle::{HookError, StopFailure, StopMode},
+    },
+    route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily},
+};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Mutex, time::Duration};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
 
-/// The checkouts family, registered dormant.
-///
-/// It declares no prefix, route, claim or browser scope yet, so every request under
-/// `/api/source-control/worktrees` and `/api/source-control/clones` reaches the proxy
-/// exactly as it does with no family registered, and its default backend is Proxy. The
-/// handlers that port those rows declare the prefixes together with their routes.
-pub struct CheckoutsFamily;
+const CLAIMS: &[RouteClaim] = &[
+    RouteClaim {
+        method: Some(Method::DELETE),
+        path: PathMatch::Template("/api/source-control/worktrees/{}"),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
+    RouteClaim {
+        method: Some(Method::DELETE),
+        path: PathMatch::Template("/api/source-control/clones/{}"),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
+];
 
-/// The one checkouts family the daemon registers.
+struct State {
+    context: FamilyContext,
+    recovery: JoinHandle<()>,
+}
+
+/// One stateful checkout family per daemon process.
+pub struct CheckoutsFamily {
+    state: Mutex<Option<State>>,
+}
+
+/// The registered family; its default backend remains Proxy.
 pub static CHECKOUTS: CheckoutsFamily = CheckoutsFamily::new();
 
 impl CheckoutsFamily {
     pub const fn new() -> Self {
-        Self
+        Self {
+            state: Mutex::new(None),
+        }
     }
 }
-
 impl Default for CheckoutsFamily {
     fn default() -> Self {
         Self::new()
+    }
+}
+impl Drop for CheckoutsFamily {
+    fn drop(&mut self) {
+        if let Some(state) = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            state.recovery.abort();
+        }
     }
 }
 
@@ -31,16 +84,164 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CheckoutsFamily {
     fn name(&self) -> &'static str {
         "checkouts"
     }
-
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &[
+            "/api/source-control/worktrees",
+            "/api/source-control/clones",
+        ]
     }
-
     fn router(&self) -> Router<S> {
         Router::new()
     }
+    fn claims(&self, parts: &Parts) -> bool {
+        CLAIMS
+            .iter()
+            .any(|c| c.matches(&parts.method, parts.uri.path(), false))
+    }
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        CLAIMS
+    }
+    fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.is_none() {
+                let recovery_ctx = ctx.clone();
+                let recovery = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    recover_deleting(&recovery_ctx).await;
+                });
+                *state = Some(State {
+                    context: ctx.clone(),
+                    recovery,
+                });
+            }
+            Ok(())
+        })
+    }
+    fn deactivate<'a>(&'a self, _mode: StopMode) -> BoxFut<'a, Result<(), StopFailure>> {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(state) = state {
+                state.recovery.abort();
+                let _ = state.recovery.await;
+            }
+            Ok(())
+        })
+    }
+    fn serve_claim<'a>(
+        &'a self,
+        _state: &'a S,
+        _peer: SocketAddr,
+        request: Request<Body>,
+    ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
+        Box::pin(async move {
+            let ctx = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|state| state.context.clone());
+            Err(serve(ctx.as_ref(), request).await)
+        })
+    }
+}
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+fn response(status: StatusCode, body: Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("static JSON response headers")
+}
+async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<Body> {
+    let (parts, _) = request.into_parts();
+    let caller = match agent_http_admission_class(&parts) {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let path = parts.uri.path();
+    let (kind, id) = if let Some(id) = path.strip_prefix("/api/source-control/worktrees/") {
+        (CheckoutKind::Worktree, id)
+    } else if let Some(id) = path.strip_prefix("/api/source-control/clones/") {
+        (CheckoutKind::Clone, id)
+    } else {
+        return response(
+            StatusCode::NOT_FOUND,
+            json!({"detail":"Checkout not found"}),
+        );
+    };
+    let Ok(id) = id.parse::<Uuid>() else {
+        return response(
+            StatusCode::NOT_FOUND,
+            json!({"detail":"Checkout not found"}),
+        );
+    };
+    let Some(ctx) = ctx else {
+        return response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail":"Checkout storage not available"}),
+        );
+    };
+    let merged_into = parts.uri.query().and_then(|query| {
+        form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "merged_into")
+            .map(|(_, value)| value.into_owned())
+    });
+    let options = Options {
+        merged_into,
+        ..Options::default()
+    };
+    match deletion::delete(
+        ctx,
+        kind,
+        id,
+        None,
+        Some(caller),
+        options,
+        LocalRemovalSurface::Http,
+    )
+    .await
+    {
+        Ok(Outcome::Missing) => response(
+            StatusCode::NOT_FOUND,
+            json!({"detail":"Checkout not found"}),
+        ),
+        Ok(Outcome::Removed { remote, .. }) => response(
+            StatusCode::OK,
+            if remote || matches!(kind, CheckoutKind::Worktree) {
+                json!({"success":true,"id":id,"git_deleted":true})
+            } else {
+                json!({"success":true,"id":id,"message":format!("Deleted clone {id}")})
+            },
+        ),
+        Ok(Outcome::Refused(value) | Outcome::Incomplete(value)) => {
+            if let Some(stage) = value.get("stage") {
+                let status = if value["error_code"] == "node_offline" {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                return response(
+                    status,
+                    json!({"detail":{"error_code":value["error_code"],"stage":stage}}),
+                );
+            }
+            if value.get("error").is_none() && value.get("error_code").is_some() {
+                return response(
+                    StatusCode::CONFLICT,
+                    json!({"detail":{"success":false,"id":id,"error_code":value["error_code"]}}),
+                );
+            }
+
+            let mut detail = json!({"success":false,"id":id,"git_deleted":value.get("git_deleted").and_then(Value::as_bool).unwrap_or(false),"git_error":value.get("error"),"message":"Git worktree deletion failed; DB record was preserved"});
+            if let Some(code) = value.get("error_code") {
+                detail["error_code"] = code.clone();
+            }
+            response(StatusCode::CONFLICT, json!({"detail":detail}))
+        }
+        Err(error) => response(
+            gobby_core::domain_error::http::status(error.class()),
+            json!({"detail":error.message()}),
+        ),
     }
 }
