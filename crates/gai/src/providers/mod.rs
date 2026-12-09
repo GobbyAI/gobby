@@ -7,23 +7,29 @@ pub mod version_gate;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Body;
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, Response};
+use axum::routing::get;
 use gobby_core::route_family::RouteFamily;
 
 use crate::AiState;
 use health::WebChatHealth;
 
+const LIST: &str = "/api/providers";
+
 /// The services the providers routes read.
-#[expect(dead_code, reason = "no providers route is mounted yet")]
+#[derive(Clone)]
 struct ProvidersServices {
     health: Arc<dyn WebChatHealth>,
     ai: Arc<AiState>,
 }
 
-/// The `providers` family. It owns `/api/providers`, mounts no route and claims no request,
-/// so the front door proxies every request under it to Python, with or without services.
+/// The `providers` family. It owns `/api/providers`. Without services it mounts no route
+/// and claims no request, so the front door proxies every request under it to Python.
+/// With services it serves the provider list; every other row still proxies.
 pub struct ProvidersFamily {
-    #[expect(dead_code, reason = "no providers route is mounted yet")]
     services: Option<ProvidersServices>,
 }
 
@@ -50,12 +56,32 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProvidersFamily {
     }
 
     fn router(&self) -> Router<S> {
-        Router::new()
+        let Some(services) = self.services.clone() else {
+            return Router::new();
+        };
+        Router::new().route(
+            LIST,
+            get(move || {
+                let services = services.clone();
+                async move {
+                    let body = list::provider_list_data(&services.ai, &*services.health).await;
+                    json_response(&body)
+                }
+            }),
+        )
     }
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+    fn claims(&self, parts: &Parts) -> bool {
+        self.services.is_some() && parts.method == Method::GET && parts.uri.path() == LIST
     }
+}
+
+fn json_response(body: &serde_json::Value) -> Response<Body> {
+    let mut response = Response::new(Body::from(body.to_string()));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 /// The `providers` family the front door registers.

@@ -81,8 +81,13 @@ impl AiConfigSnapshot {
 
     /// Endpoint settings with credential access kept on the separate key accessor.
     pub fn generation_endpoints(&self) -> BTreeMap<String, GenerationEndpoint> {
+        self.generation_endpoints_in_order().into_iter().collect()
+    }
+
+    /// The endpoint settings in configured order, as Python iterates its endpoints mapping.
+    pub fn generation_endpoints_in_order(&self) -> Vec<(String, GenerationEndpoint)> {
         let Json::Object(endpoints) = field(self.generation_config(), "endpoints") else {
-            return BTreeMap::new();
+            return Vec::new();
         };
         endpoints
             .iter()

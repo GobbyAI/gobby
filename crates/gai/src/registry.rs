@@ -456,7 +456,7 @@ fn display_api_base(url: &str) -> String {
 }
 
 // Python's provider registry order and the strict bundled AGY model catalog.
-const CLI_PROVIDERS: [(&str, &str); 5] = [
+pub(crate) const CLI_PROVIDERS: [(&str, &str); 5] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("droid", "Droid"),
