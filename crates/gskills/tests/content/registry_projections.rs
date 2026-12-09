@@ -43,7 +43,7 @@ impl Fixture {
             run.url(),
             PoolSettings {
                 max_size: 2,
-                application_name: "gobby-skills-content-tests".to_owned(),
+                application_name: "gobby-gdaemon-skills-content-tests".to_owned(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )?;
