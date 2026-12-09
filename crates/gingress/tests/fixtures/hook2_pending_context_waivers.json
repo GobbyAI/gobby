@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "about": "Lane-local D84 fixture for HOOK-2; the activation commit owns the live waiver and citation.",
+  "waivers": [
+    {
+      "id": "hooks.grok.pending-context.no-overflow-drop",
+      "surface": "HTTP POST /api/hooks/execute",
+      "decision": "#26028; coordinator rulings 654a1050 and 835c0b0b",
+      "behaviour": "Python discards oversized transient context and evicts older components to enforce its storage caps. Native uses those caps as selection thresholds and durably defers complete context in order.",
+      "replacement": "A staged turn piece too large for the serialized turn threshold and its suffix move intact into briefing for later provider-budgeted delivery. Acknowledgements remove only the represented IDs.",
+      "case": "grok_paging_promotes_oversized_turn_suffix_for_bounded_delivery"
+    }
+  ],
+  "case": {
+    "oversized_character": "例",
+    "repeat": 3000,
+    "flushes": [
+      ["context:example:0", "context:example:1"],
+      ["context:example:2"],
+      ["context:example:3"]
+    ]
+  }
+}

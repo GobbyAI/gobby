@@ -178,3 +178,83 @@ fn grok_paging_turn_budget_defers_first_nonfitting_and_suffix() {
     assert_eq!(selected.pieces[32].0, "context:example:38");
     assert_eq!(turn.pending().len(), 33);
 }
+
+#[test]
+fn grok_paging_promotes_oversized_turn_suffix_for_bounded_delivery() {
+    use super::state::{PendingState, acknowledge_variables};
+    use crate::adapters::degradation::ContextPiece;
+
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hook2_pending_context_waivers.json"
+    )))
+    .unwrap();
+    let case = &fixture["case"];
+    let oversized = case["oversized_character"]
+        .as_str()
+        .unwrap()
+        .repeat(usize::try_from(case["repeat"].as_u64().unwrap()).unwrap());
+    let expected: Vec<Vec<String>> = serde_json::from_value(case["flushes"].clone()).unwrap();
+    let entries = [
+        component(0, "briefing".to_owned()),
+        component(1, "turn prefix".to_owned()),
+        component(2, oversized),
+        component(3, "turn suffix".to_owned()),
+    ];
+    let mut state = PendingState::default();
+    state.briefing.enqueue(entries[0].clone());
+    for entry in &entries[1..] {
+        state.turn_context.enqueue(entry.clone());
+    }
+    let mut represented = Vec::new();
+    for (index, expected_ids) in expected.iter().enumerate() {
+        let flush = super::paging::prepare_flush(
+            &mut state,
+            9_950,
+            |part, body, _| {
+                Ok(vec![ContextPiece {
+                    part: part.to_owned(),
+                    body: body.to_owned(),
+                    number: 0,
+                    total: 0,
+                }])
+            },
+            |pieces, queued_after, _| {
+                if index == 0 {
+                    assert_eq!(queued_after, 2);
+                }
+                let count = if index == 0 { pieces.len() } else { 1 };
+                let selected = &pieces[..count];
+                let mut text = selected
+                    .iter()
+                    .map(|(_, piece)| piece.body.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if pieces.len() - count + queued_after > 0 {
+                    text.push_str("\n\ncontext continues on the next delivery");
+                }
+                Ok((text, selected.iter().map(|(id, _)| id.clone()).collect()))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let ids: Vec<_> = flush.represented.iter().map(|item| item.id.clone()).collect();
+        assert_eq!(&ids, expected_ids);
+        for item in &flush.represented {
+            assert!(flush.text.contains(&item.text));
+        }
+        represented.extend(flush.represented);
+        if index == 0 {
+            // The shipped-but-unacked prefix also remains ahead of the deferred suffix.
+            assert_eq!(state.briefing.pending(), entries.as_slice());
+            assert!(state.turn_context.pending().is_empty());
+        }
+        let mut variables = Map::new();
+        state.write_variables(&mut variables).unwrap();
+        assert!(acknowledge_variables(&mut variables, &ids).unwrap());
+        state = PendingState::from_variables(&variables).unwrap();
+    }
+    assert_eq!(represented, entries);
+    assert!(state.briefing.pending().is_empty());
+    assert!(state.turn_context.pending().is_empty());
+}
