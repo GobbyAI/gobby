@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use components::PaneHints;
 pub use components::{
@@ -32,15 +33,17 @@ const MAX_CAS_ATTEMPTS: usize = 5;
 /// The alert sections the row carries; this service writes them back unchanged.
 const ALERT_SECTIONS: [&str; 2] = ["quota_alerts", "pane_hint_alerts"];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum UsageError {
     /// The provider name is blank.
     EmptyProvider,
     /// Concurrent writers kept moving the provider row past this writer's compare-and-set.
     Contention(String),
-    Store(TransactionError),
+    Store(Arc<TransactionError>),
     /// A persisted row does not hold the shape this service writes.
     Corrupt(String),
+    /// The shared refresh worker ended without publishing its result.
+    RefreshInterrupted,
 }
 
 impl fmt::Display for UsageError {
@@ -53,6 +56,7 @@ impl fmt::Display for UsageError {
             ),
             Self::Store(error) => fmt::Display::fmt(error, f),
             Self::Corrupt(message) => f.write_str(message),
+            Self::RefreshInterrupted => f.write_str("provider capacity refresh interrupted"),
         }
     }
 }
@@ -60,7 +64,7 @@ impl fmt::Display for UsageError {
 impl std::error::Error for UsageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store(error) => Some(error),
+            Self::Store(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -68,7 +72,7 @@ impl std::error::Error for UsageError {
 
 impl From<TransactionError> for UsageError {
     fn from(error: TransactionError) -> Self {
-        Self::Store(error)
+        Self::Store(Arc::new(error))
     }
 }
 
@@ -122,6 +126,25 @@ pub struct UsageService {
     support: HashMap<String, Arc<dyn SupportResolver>>,
     clock: Arc<dyn Clock>,
     write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    inflight: Mutex<HashMap<String, FlightReceiver>>,
+}
+
+type FlightReceiver = watch::Receiver<Option<Result<CapacitySnapshot, UsageError>>>;
+
+/// Clear the operation even if its task unwinds before sending a result.
+struct FlightGuard {
+    service: Arc<UsageService>,
+    provider: String,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.service
+            .inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.provider);
+    }
 }
 
 impl UsageService {
@@ -134,6 +157,7 @@ impl UsageService {
             support: HashMap::new(),
             clock: Arc::new(SystemClock),
             write_locks: Mutex::default(),
+            inflight: Mutex::default(),
         }
     }
 
@@ -158,33 +182,82 @@ impl UsageService {
     }
 
     /// The persisted read; a reporter provider refreshes when its last read is stale.
-    pub async fn get(&self, provider: &str) -> Result<CapacitySnapshot, UsageError> {
-        let provider = provider_name(provider)?;
-        let record = self.load(&provider).await?;
-        if !self.reporters.contains_key(&provider) {
-            return self.read(&provider, record.as_ref());
+    pub async fn get(self: &Arc<Self>, provider: &str) -> Result<CapacitySnapshot, UsageError> {
+        self.join_operation(provider_name(provider)?, false).await
+    }
+
+    async fn get_once(&self, provider: &str) -> Result<CapacitySnapshot, UsageError> {
+        let record = self.load(provider).await?;
+        if !self.reporters.contains_key(provider) {
+            return self.read(provider, record.as_ref());
         }
         let aggregate = self.aggregate(record.as_ref())?;
         if let Some(observed_at) = aggregate.observed_at
             && self.clock.now().since(observed_at).max(0) <= FRESHNESS_MICROS
         {
             return Ok(snapshot(
-                &provider,
+                provider,
                 aggregate,
                 record.map(|record| record.source_version),
             ));
         }
-        self.refresh_with_fallback(&provider, record.as_ref()).await
+        self.refresh_with_fallback(provider, record.as_ref()).await
     }
 
     /// One forced refresh, keeping the last success on a transient failure.
-    pub async fn refresh(&self, provider: &str) -> Result<CapacitySnapshot, UsageError> {
-        let provider = provider_name(provider)?;
-        let record = self.load(&provider).await?;
-        if !self.reporters.contains_key(&provider) {
-            return self.read(&provider, record.as_ref());
+    pub async fn refresh(self: &Arc<Self>, provider: &str) -> Result<CapacitySnapshot, UsageError> {
+        self.join_operation(provider_name(provider)?, true).await
+    }
+
+    async fn refresh_once(&self, provider: &str) -> Result<CapacitySnapshot, UsageError> {
+        let record = self.load(provider).await?;
+        if !self.reporters.contains_key(provider) {
+            return self.read(provider, record.as_ref());
         }
-        self.refresh_with_fallback(&provider, record.as_ref()).await
+        self.refresh_with_fallback(provider, record.as_ref()).await
+    }
+
+    /// One in-flight operation per provider in this machine's service. A detached
+    /// worker owns the read and refresh, so dropping any waiter cannot cancel peers.
+    async fn join_operation(
+        self: &Arc<Self>,
+        provider: String,
+        force: bool,
+    ) -> Result<CapacitySnapshot, UsageError> {
+        let mut receiver = {
+            let mut flights = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(receiver) = flights.get(&provider) {
+                receiver.clone()
+            } else {
+                let (sender, receiver) = watch::channel(None);
+                flights.insert(provider.clone(), receiver.clone());
+                let guard = FlightGuard {
+                    service: Arc::clone(self),
+                    provider,
+                };
+                // The watch channel is the worker's completion handle. Waiters
+                // see its result or a closed channel if the worker is interrupted.
+                tokio::spawn(async move {
+                    let result = if force {
+                        guard.service.refresh_once(&guard.provider).await
+                    } else {
+                        guard.service.get_once(&guard.provider).await
+                    };
+                    drop(guard);
+                    sender.send_replace(Some(result));
+                });
+                receiver
+            }
+        };
+        loop {
+            if let Some(result) = receiver.borrow_and_update().clone() {
+                return result;
+            }
+            receiver
+                .changed()
+                .await
+                .map_err(|_| UsageError::RefreshInterrupted)?;
+        }
     }
 
     /// Admit verified components through the per-provider compare-and-set and return the read.

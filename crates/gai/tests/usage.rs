@@ -165,6 +165,7 @@ async fn usage_scenario(pool: &Arc<Pool>, inputs: &Value) -> Vec<Value> {
         };
         service = service.with_support(provider, Arc::new(ScriptedSupport(record)));
     }
+    let service = Arc::new(service);
     let mut answers = Vec::new();
     for step in inputs["steps"].as_array().unwrap() {
         if let Some(at) = step["at"].as_str() {
