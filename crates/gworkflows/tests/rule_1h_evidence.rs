@@ -654,13 +654,8 @@ fn public_tool_error_omits_raw_credential_text() {
             json!({"error": {"message": format!("credential={SENTINEL}")}}),
             fixed.clone(),
         ),
-        (
-            json!({"task_id": CALLER_TASK_ID}),
-            json!({
-                "message": fixed["message"], "reason": fixed["reason"], "class": fixed["class"],
-                "task_id": CALLER_TASK_ID
-            }),
-        ),
+        // A task id the tool result supplies is unauthenticated input and never crosses.
+        (json!({"task_id": CALLER_TASK_ID}), fixed.clone()),
     ] {
         let event = json!({
             "tool_name": "SyntheticTool", "tool_input": {},
@@ -714,9 +709,9 @@ fn succeeded_tool_outcome_resolves_its_identity_with_no_diagnostic() {
 }
 
 #[test]
-fn public_task_id_must_be_an_identifier() {
-    // D106: a result's task_id crosses into the public diagnostic only as an
-    // identifier; other result text is omitted, never bounded and rendered.
+fn public_diagnostic_never_carries_a_result_task_id() {
+    // D106: the public diagnostic is the fixed fields alone; a result's task_id, whatever its
+    // form, is unauthenticated input and never crosses.
     const SENTINEL: &str = "SYNTHETIC_CREDENTIAL_DO_NOT_RENDER_5D17";
     let fixed = json!({
         "message": "unknown tool failure", "reason": "tool_failure", "class": "tool_error"
@@ -728,6 +723,9 @@ fn public_task_id_must_be_an_identifier() {
         json!("t".repeat(129)),
         json!(""),
         json!(781),
+        json!("t".repeat(128)),
+        json!("gobby#26019"),
+        json!("a-b_c.d:e"),
     ] {
         let event = json!({
             "tool_name": "SyntheticTool", "tool_input": {},
@@ -742,27 +740,6 @@ fn public_task_id_must_be_an_identifier() {
         );
         assert!(
             !result.is_ok_and(|value| value["public_diagnostics"].to_string().contains(SENTINEL))
-        );
-    }
-    for task_id in [
-        "t".repeat(128),
-        "gobby#26019".to_owned(),
-        "a-b_c.d:e".to_owned(),
-    ] {
-        let event = json!({
-            "tool_name": "SyntheticTool", "tool_input": {},
-            "tool_result": {"task_id": task_id}, "is_failure": true
-        });
-        let result = run(EvidenceCase::OpenToolError, event, &mut |_| {
-            Err(Failure::ReadUnavailable)
-        });
-        let expected = json!({
-            "message": fixed["message"], "reason": fixed["reason"], "class": fixed["class"],
-            "task_id": task_id
-        });
-        assert_eq!(
-            result.as_ref().map(|value| &value["public_diagnostics"]),
-            Ok(&expected)
         );
     }
 }
