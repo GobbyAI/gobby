@@ -16,7 +16,9 @@ use gobby_core::admission::{self, Admission, AgentClaims, BrowserScope, Caller, 
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::route_family::{
+    BoxFut, Credential, Gate, Kind as ClaimKind, PathMatch, PeerRule, RouteClaim, RouteFamily,
+};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -273,6 +275,13 @@ impl BrowserScope for CheckoutScope {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DoorMode {
+    Probe,
+    RealDefault,
+    RealNative,
+}
+
 struct Door {
     front: FrontDoor,
     worker: FakeHub,
@@ -287,6 +296,15 @@ impl Door {
         form: StartForm,
         mount: GatewayMount,
         verifier: Option<Arc<SessionCookieVerifier>>,
+    ) -> Self {
+        Self::with_mode(form, mount, verifier, DoorMode::Probe).await
+    }
+
+    async fn with_mode(
+        form: StartForm,
+        mount: GatewayMount,
+        verifier: Option<Arc<SessionCookieVerifier>>,
+        mode: DoorMode,
     ) -> Self {
         let worker = FakeHub::start().await.expect("recording worker");
         let target = worker
@@ -329,15 +347,19 @@ impl Door {
             state = state.with_session_cookies(verifier);
         }
         let probe = Arc::new(Probe::default());
-        // The probe stands in for the dormant checkout handlers, as before cp2
-        // gave the family its own route prefixes.
-        let mut families: Vec<_> = FAMILIES
-            .iter()
-            .copied()
-            .filter(|family| family.name() != FAMILY)
-            .collect();
-        families.push(Box::leak(Box::new(ProbeFamily(Arc::clone(&probe)))));
-        let table = RouteTable::new(&mount.families(&families), &BTreeMap::new(), &state);
+        let mut families = FAMILIES.to_vec();
+        if matches!(mode, DoorMode::Probe) {
+            // The probe stands in for the dormant checkout handlers, as before cp2
+            // gave the family its own route prefixes.
+            families.retain(|family| family.name() != FAMILY);
+            families.push(Box::leak(Box::new(ProbeFamily(Arc::clone(&probe)))));
+        }
+        let routes = if matches!(mode, DoorMode::RealNative) {
+            BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)])
+        } else {
+            BTreeMap::new()
+        };
+        let table = RouteTable::new(&mount.families(&families), &routes, &state);
         Self {
             front: FrontDoor::new(state, table),
             worker,
@@ -456,6 +478,28 @@ fn checkout_routes_admit_only_the_verified_class() {
         ]
     );
 
+    assert_eq!(
+        family.route_claims(),
+        &[
+            RouteClaim {
+                method: Some(Method::DELETE),
+                path: PathMatch::Template("/api/source-control/worktrees/{}"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
+            RouteClaim {
+                method: Some(Method::DELETE),
+                path: PathMatch::Template("/api/source-control/clones/{}"),
+                gate: Gate::AfterRefusal,
+                credential: Credential::AfterAuthenticate,
+                peer: PeerRule::Any,
+                kind: ClaimKind::Any,
+            },
+        ]
+    );
+
     let home = tempfile::tempdir().expect("temporary family home");
     let selectable = selectable(None, home.path());
     let plan = activation_plan(&selectable, &BTreeMap::new());
@@ -538,8 +582,7 @@ async fn missing_credential_refuses_per_http_row() {
     refused_http_rows("missing", "missing_auth", None).await;
 }
 
-#[tokio::test]
-async fn agent_token_refuses_per_http_row() {
+fn agent_token_bearer() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -557,7 +600,12 @@ async fn agent_token_refuses_per_http_row() {
             kind: Some("agent_run"),
         },
     );
-    let bearer = format!("Bearer {token}");
+    format!("Bearer {token}")
+}
+
+#[tokio::test]
+async fn agent_token_refuses_per_http_row() {
+    let bearer = agent_token_bearer();
     refused_http_rows(
         "agent_token",
         "route_not_permitted",
@@ -626,4 +674,91 @@ fn ordinary_browser_cookie_get_admits() {
             .await;
         }
     });
+}
+
+#[tokio::test]
+async fn real_checkouts_family_routes_through_the_door() {
+    let proxy = Door::with_mode(
+        StartForm::Worker,
+        GatewayMount::Native,
+        None,
+        DoorMode::RealDefault,
+    )
+    .await;
+    let get = CheckoutRequest {
+        method: Method::GET,
+        uri: "/api/source-control/worktrees".into(),
+        json: Some(json!({})),
+    };
+    let delete = CheckoutRequest {
+        method: Method::DELETE,
+        uri: format!("/api/source-control/worktrees/{WORKTREE}"),
+        json: Some(json!({})),
+    };
+    // The fake worker records JSON bodies for all verbs, including GET and DELETE.
+    for input in [&get, &delete] {
+        let expected = json!({"fixture_worker": true});
+        proxy
+            .worker
+            .script(&input.uri, vec![(StatusCode::OK, expected.clone())]);
+        let (status, body) = proxy
+            .send(input, Some(("authorization", &proxy.api_key)))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).expect("worker JSON"),
+            expected
+        );
+    }
+    let requests = proxy.worker.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "compiled Proxy backend must forward both requests"
+    );
+    for (recorded, input) in requests.iter().zip([&get, &delete]) {
+        assert_eq!(recorded.method, input.method);
+        assert_eq!(recorded.path, input.uri);
+        assert_eq!(recorded.body, json!({}));
+    }
+
+    let shards = shards("http-", 9);
+    let shard = shards
+        .iter()
+        .find(|shard| {
+            shard["identity"] == "HTTP DELETE /api/source-control/worktrees/{worktree_id}"
+        })
+        .expect("worktree DELETE corpus shard");
+    let native = Door::with_mode(
+        StartForm::Worker,
+        GatewayMount::Native,
+        None,
+        DoorMode::RealNative,
+    )
+    .await;
+    let missing = recorded_case(shard, Some("missing"), "default");
+    assert_eq!(missing["envelope"]["status"], 401);
+    native
+        .refuses(
+            &CheckoutRequest::http(shard, missing),
+            None,
+            &missing["envelope"],
+            "real Native DELETE missing credential",
+        )
+        .await;
+    let agent = recorded_case(shard, Some("agent_token"), "default");
+    assert_eq!(agent["envelope"]["status"], 401);
+    let bearer = agent_token_bearer();
+    native
+        .refuses(
+            &CheckoutRequest::http(shard, agent),
+            Some(("authorization", &bearer)),
+            &agent["envelope"],
+            "real Native DELETE agent token",
+        )
+        .await;
+    assert!(
+        native.worker.requests().is_empty(),
+        "native refusals never reach worker"
+    );
 }
