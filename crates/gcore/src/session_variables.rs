@@ -117,24 +117,57 @@ pub async fn append_unlocked_tool(
 /// stored string entries, gains `values` without duplicates, and is sorted, or kept in
 /// first-seen order when `preserve_order`. No values writes nothing.
 pub async fn append_to_set_variable_in(
-    _txn: &Transaction<'_>,
-    _session_id: Uuid,
-    _name: &str,
-    _values: &[String],
-    _preserve_order: bool,
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    name: &str,
+    values: &[String],
+    preserve_order: bool,
 ) -> Result<(), SessionVariableError> {
-    Ok(())
+    if values.is_empty() {
+        return Ok(());
+    }
+    mutate_in(txn, session_id, &[name], true, |variables| {
+        let mut entries: Vec<String> = match variables.get(name) {
+            Some(Value::Array(stored)) => stored
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        entries.extend(values.iter().cloned());
+        if preserve_order {
+            let mut seen = std::collections::HashSet::new();
+            entries.retain(|entry| seen.insert(entry.clone()));
+        } else {
+            entries.sort_unstable();
+            entries.dedup();
+        }
+        let entries = entries.into_iter().map(Value::String).collect();
+        variables.insert(name.to_string(), Value::Array(entries));
+        ((), true)
+    })
+    .await
 }
 
 /// Python's `merge_variables` without claim observation or reconciliation, in the caller's
 /// transaction: the given keys replace their stored values, with no defaults applied.
 /// No updates writes nothing.
 pub async fn merge_variables_in(
-    _txn: &Transaction<'_>,
-    _session_id: Uuid,
-    _updates: &Map<String, Value>,
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    updates: &Map<String, Value>,
 ) -> Result<(), SessionVariableError> {
-    Ok(())
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<&str> = updates.keys().map(String::as_str).collect();
+    mutate_in(txn, session_id, &keys, false, |variables| {
+        for (key, value) in updates {
+            variables.insert(key.clone(), value.clone());
+        }
+        ((), true)
+    })
+    .await
 }
 
 /// Python's `_mutate_variables` in the caller's transaction. `mutator` sees the stored `keys`
