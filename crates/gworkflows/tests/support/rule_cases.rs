@@ -160,8 +160,8 @@ struct EngineRulePass {
 /// The test repository as a compiled-rule source, filtered and ordered as the hub query is.
 struct RepositorySource<'r>(Mutex<&'r mut Repository>);
 
-impl RepositorySource<'_> {
-    fn repo(&self) -> MutexGuard<'_, &mut Repository> {
+impl<'r> RepositorySource<'r> {
+    fn repo(&self) -> MutexGuard<'_, &'r mut Repository> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
