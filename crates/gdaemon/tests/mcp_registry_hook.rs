@@ -93,8 +93,8 @@ fn the_production_hook_contributes_the_task_reads_and_writes_on_proxy() {
                 "suggest_next_task",
             ],
         ),
-        ("gobby-tasks", &["get_task_diff"]),
         ("gobby-tasks", &["backup_tasks"]),
+        ("gobby-tasks", &["get_task_diff"]),
         (
             "gobby-tasks-ops",
             &["get_affected_files", "find_file_overlaps"],
