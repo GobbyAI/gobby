@@ -1,5 +1,7 @@
 //! Durable Grok pending-context queue state.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -21,13 +23,22 @@ pub struct PendingQueue {
 
 impl PendingQueue {
     pub fn enqueue(&mut self, component: PendingComponent) {
-        self.components.push(component);
+        if !self.components.iter().any(|item| item.id == component.id) {
+            self.components.push(component);
+        }
     }
 
-    pub fn acknowledge(&mut self, _represented_ids: &[String]) -> bool {
-        false
+    /// Remove exactly the represented IDs when their receipt is acknowledged.
+    /// Repeated acknowledgements and unknown IDs leave the queue unchanged.
+    pub fn acknowledge(&mut self, represented_ids: &[String]) -> bool {
+        let represented: HashSet<&str> = represented_ids.iter().map(String::as_str).collect();
+        let before = self.components.len();
+        self.components
+            .retain(|item| !represented.contains(item.id.as_str()));
+        self.components.len() != before
     }
 
+    /// A read leaves delivery and acknowledgement state unchanged.
     pub fn pending(&self) -> &[PendingComponent] {
         &self.components
     }
