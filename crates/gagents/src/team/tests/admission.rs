@@ -426,6 +426,34 @@ fn admission_rechecks_its_caller_under_the_lock() {
 }
 
 #[test]
+fn admission_refuses_a_caller_that_left_the_locked_project() {
+    // The caller and its execution move to p2 while admission holds p1's landing lock.
+    let fixture = RecordedAdmission::base();
+    fixture.edit(|state| {
+        state.on_lock = Some(|state| {
+            state
+                .sessions
+                .get_mut("s-caller")
+                .expect("the base fixture holds the caller")
+                .project_id = Some(P2.to_owned());
+            state
+                .executions
+                .get_mut(E1)
+                .expect("the base fixture holds E1")
+                .project_id = P2.to_owned();
+        });
+    });
+    assert_eq!(
+        block_on(admit_team(&fixture, &request())),
+        refused(
+            Code::TeamCallerInvalid,
+            "caller session s-caller changed project while admission waited"
+        )
+    );
+    assert_eq!(fixture.writes(), writes(&[LOCK, RELEASE]));
+}
+
+#[test]
 fn admission_rechecks_its_caller_before_its_task_under_the_lock() {
     // The caller stops and the task closes during one wait: the caller refusal wins, in the
     // caller-then-task order admission checks before the lock.
