@@ -195,3 +195,6 @@ mod grok;
 
 #[path = "adapters_corpus/droid.rs"]
 mod droid;
+
+#[path = "adapters_corpus/agy.rs"]
+mod agy;

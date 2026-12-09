@@ -2903,6 +2903,7 @@ dependencies = [
  "serde_json",
  "time",
  "unicase",
+ "uuid",
  "winapi-util",
 ]
 
