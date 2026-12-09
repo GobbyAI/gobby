@@ -1,8 +1,16 @@
 //! Stable storage identities for losslessly staged context pieces.
 
+use serde::Serialize;
+use serde_json::{Map, Value};
+
 use crate::adapters::degradation::{ContextError, ContextPiece};
 
-use super::PendingComponent;
+use super::{PendingComponent, PendingQueue};
+
+const BRIEFING_MAX_COMPONENTS: usize = 64;
+const TURN_MAX_COMPONENTS: usize = 32;
+const TURN_MAX_COMPONENT_BYTES: usize = 8_192;
+const TURN_MAX_TOTAL_BYTES: usize = 16_384;
 
 fn staged_page(id: &str) -> bool {
     let Some((length, tail)) = id.strip_prefix("page:").and_then(|s| s.split_once(':')) else {
@@ -96,4 +104,80 @@ pub fn stage_component(
             }
         })
         .collect())
+}
+
+#[derive(Serialize)]
+struct BudgetView<'a> {
+    id: &'a str,
+    text: &'a str,
+    message_ids: &'a [String],
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    staged_effects: &'a Map<String, Value>,
+}
+
+fn budget_size(component: &PendingComponent) -> Result<usize, ContextError> {
+    serde_json::to_vec(&BudgetView {
+        id: &component.id,
+        text: &component.text,
+        message_ids: &component.message_ids,
+        staged_effects: &component.staged_effects,
+    })
+    .map(|bytes| bytes.len())
+    .map_err(|_| ContextError::Effect("invalid pending context budget".to_owned()))
+}
+
+fn flattened(component: &PendingComponent) -> (String, ContextPiece) {
+    let label = match component.parts.as_slice() {
+        [(label, text)] if text == &component.text => label,
+        _ => &component.id,
+    };
+    (
+        component.id.clone(),
+        ContextPiece {
+            part: label.clone(),
+            body: component.text.clone(),
+            number: 0,
+            total: 0,
+        },
+    )
+}
+
+/// Queue-authorized ordered prefix and count of pieces withheld from the renderer.
+pub struct SelectedPrefix {
+    pub pieces: Vec<(String, ContextPiece)>,
+    pub queued_after: usize,
+}
+
+/// Apply storage thresholds to already staged pieces without consuming them.
+/// The renderer applies the provider text limit and may ship a shorter prefix.
+pub fn select_prefix(
+    briefing: &PendingQueue,
+    turn: &PendingQueue,
+) -> Result<SelectedPrefix, ContextError> {
+    let briefing = briefing.pending();
+    let turn = turn.pending();
+    let mut pieces: Vec<_> = briefing
+        .iter()
+        .take(BRIEFING_MAX_COMPONENTS)
+        .map(flattened)
+        .collect();
+    if briefing.len() <= BRIEFING_MAX_COMPONENTS {
+        let mut bytes = 2_usize; // JSON array brackets
+        for (index, component) in turn.iter().take(TURN_MAX_COMPONENTS).enumerate() {
+            let size = budget_size(component)?;
+            let candidate = bytes
+                .saturating_add(size)
+                .saturating_add(usize::from(index > 0));
+            if size > TURN_MAX_COMPONENT_BYTES || candidate > TURN_MAX_TOTAL_BYTES {
+                break;
+            }
+            bytes = candidate;
+            pieces.push(flattened(component));
+        }
+    }
+    let queued_after = briefing.len() + turn.len() - pieces.len();
+    Ok(SelectedPrefix {
+        pieces,
+        queued_after,
+    })
 }
