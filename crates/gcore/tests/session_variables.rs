@@ -15,7 +15,7 @@ use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_core::session_variables::{
     SessionVariableError, SessionVariableMutation, UNLOCKED_TOOLS, advisory_lock_keys,
-    append_unlocked_tool, mutate_in,
+    append_to_set_variable_in, append_unlocked_tool, merge_variables_in, mutate_in,
 };
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -235,6 +235,28 @@ impl Hub {
         let pool = self.pool();
         self.block_on(append_unlocked_tool(&pool, session_id, entry))
             .expect("the append commits");
+    }
+
+    /// `append_to_set_variable_in` in its own transaction.
+    fn set_append(&self, session_id: Uuid, name: &str, values: &[&str], preserve_order: bool) {
+        let pool = self.pool();
+        let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
+        self.block_on(pool.transaction(None, async |txn| {
+            append_to_set_variable_in(txn, session_id, name, &values, preserve_order).await
+        }))
+        .expect("the set append commits");
+    }
+
+    /// `merge_variables_in` in its own transaction.
+    fn merge(&self, session_id: Uuid, updates: Value) {
+        let Value::Object(updates) = updates else {
+            panic!("updates are an object");
+        };
+        let pool = self.pool();
+        self.block_on(pool.transaction(None, async |txn| {
+            merge_variables_in(txn, session_id, &updates).await
+        }))
+        .expect("the merge commits");
     }
 
     /// The stored row as (variables, whether updated_at moved past the seed), or none.
@@ -569,4 +591,130 @@ fn mutation_of_an_undeclared_key_is_refused_and_writes_nothing() {
         );
         assert_eq!(hub.row(session_id), before);
     }
+}
+
+// The cases below pin `append_to_set_variable` (state_manager.py:829-872, with
+// `_normalize_string_list` at :110-114) and the plain path of `merge_variables`
+// (:540-574), both through `_mutate_variables` (:340-389). Expected rows follow those lines.
+
+#[test]
+fn set_append_sorts_and_dedupes_string_entries() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.seed(session_id, Some(r#"{"fixture_tags": ["b", 3, "a", "b"]}"#));
+    hub.set_append(session_id, "fixture_tags", &["c", "a"], false);
+    // sorted(set(normalized) | set(values)); apply_defaults writes every missing default.
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({"fixture_tags": ["a", "b", "c"]}))
+    );
+}
+
+#[test]
+fn set_append_ordered_keeps_first_seen_order() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.seed(
+        session_id,
+        Some(r#"{"fixture_tags": ["b", "a", "b", null]}"#),
+    );
+    hub.set_append(session_id, "fixture_tags", &["c", "a", "d", "c"], true);
+    // dict.fromkeys(normalized), then each unseen value in order.
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({"fixture_tags": ["b", "a", "c", "d"]}))
+    );
+}
+
+#[test]
+fn set_append_first_write_takes_defaults_and_replaces_a_scalar() {
+    let Some(mut hub) = hub() else { return };
+    // No row: the name's default list seeds the set, which is then sorted.
+    let session_id = hub.session();
+    hub.set_append(
+        session_id,
+        UNLOCKED_TOOLS,
+        &["zeta:last", "alpha:first"],
+        false,
+    );
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({
+            UNLOCKED_TOOLS: ["alpha:first", "fixture-seed:seed_tool", "zeta:last"],
+        }))
+    );
+    // A stored scalar normalizes to no entries, and the stored key keeps the default out.
+    let session_id = hub.session();
+    hub.seed(
+        session_id,
+        Some(r#"{"unlocked_tools": "fixture-alpha:first_tool"}"#),
+    );
+    hub.set_append(session_id, UNLOCKED_TOOLS, &["b:x", "a:y"], false);
+    assert_eq!(
+        hub.variables(session_id),
+        row_with(json!({UNLOCKED_TOOLS: ["a:y", "b:x"]}))
+    );
+}
+
+#[test]
+fn merge_updates_only_the_given_keys_without_defaults() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.seed(
+        session_id,
+        Some(r#"{"fixture_kept": [1, "x"], "fixture_shadow": "stored"}"#),
+    );
+    hub.merge(
+        session_id,
+        json!({"fixture_shadow": "merged", "fixture_new": null}),
+    );
+    // apply_defaults is false: no default is written, other stored keys stay, null is kept.
+    assert_eq!(
+        hub.variables(session_id),
+        json!({"fixture_kept": [1, "x"], "fixture_shadow": "merged", "fixture_new": null})
+    );
+    // No row: the insert holds the updates alone.
+    let session_id = hub.session();
+    hub.merge(session_id, json!({"fixture_new": "value"}));
+    assert_eq!(hub.variables(session_id), json!({"fixture_new": "value"}));
+}
+
+#[test]
+fn merge_of_active_task_id_records_pythons_selection_entry() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.merge(session_id, json!({"active_task_id": "fixture-task"}));
+    let variables = hub.variables(session_id);
+    let epoch = variables["task_selection_history"][0]["epoch"]
+        .as_str()
+        .map(str::to_string);
+    // record_task_selection adds one entry stamped with the write's own now.
+    assert_eq!(
+        variables,
+        json!({
+            "active_task_id": "fixture-task",
+            "task_selection_history": [{"task_id": "fixture-task", "epoch": epoch}],
+        })
+    );
+    let epoch = epoch.expect("a string epoch");
+    assert!(
+        epoch.ends_with("+00:00"),
+        "Python's isoformat offset: {epoch}"
+    );
+}
+
+#[test]
+fn set_append_and_merge_with_nothing_write_nothing() {
+    let Some(mut hub) = hub() else { return };
+    let session_id = hub.session();
+    hub.seed(session_id, Some(r#"{"fixture_tags": ["b"]}"#));
+    let before = hub.row(session_id);
+    // Python returns before its transaction when values or updates are empty.
+    hub.set_append(session_id, "fixture_tags", &[], false);
+    hub.merge(session_id, json!({}));
+    assert_eq!(hub.row(session_id), before);
+    let unseeded = hub.session();
+    hub.set_append(unseeded, "fixture_tags", &[], true);
+    hub.merge(unseeded, json!({}));
+    assert_eq!(hub.row(unseeded), None);
 }

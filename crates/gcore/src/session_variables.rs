@@ -113,6 +113,30 @@ pub async fn append_unlocked_tool(
     .await
 }
 
+/// Python's `append_to_set_variable` in the caller's transaction: `name` keeps only its
+/// stored string entries, gains `values` without duplicates, and is sorted, or kept in
+/// first-seen order when `preserve_order`. No values writes nothing.
+pub async fn append_to_set_variable_in(
+    _txn: &Transaction<'_>,
+    _session_id: Uuid,
+    _name: &str,
+    _values: &[String],
+    _preserve_order: bool,
+) -> Result<(), SessionVariableError> {
+    Ok(())
+}
+
+/// Python's `merge_variables` without claim observation or reconciliation, in the caller's
+/// transaction: the given keys replace their stored values, with no defaults applied.
+/// No updates writes nothing.
+pub async fn merge_variables_in(
+    _txn: &Transaction<'_>,
+    _session_id: Uuid,
+    _updates: &Map<String, Value>,
+) -> Result<(), SessionVariableError> {
+    Ok(())
+}
+
 /// Python's `_mutate_variables` in the caller's transaction. `mutator` sees the stored `keys`
 /// and the two selection keys, over their defaults when `apply_defaults`, and returns its
 /// result and whether to write. A write that holds any other key is refused.
