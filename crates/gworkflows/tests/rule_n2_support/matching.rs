@@ -491,6 +491,98 @@ fn exact_word_form_only_for_divergent_subjects() {
     }
 }
 
+/// The exact word form is chosen on exactly the code points where CPython's recorded `\w`
+/// and the native engine's `\w` differ, for a boundary and for an IGNORECASE word class.
+/// The recorder refuses a recording where `(?i)[\w]` or `(?i)[\W]` differs from `\w` or
+/// its complement, so the one set covers both patterns.
+#[test]
+fn exact_word_form_covers_the_recorded_divergence() {
+    let uses_exact = EXACT_WORD_FORM.expect("missing RULE-N2 exact word form seam");
+    let fixture = matching_fixture();
+    let word_set = &fixture["word_set"][0];
+    assert_eq!(word_set["unidata_version"], "16.0.0");
+    assert_eq!(word_set["folded_classes_equal_word"], true);
+    let bound = |value: &Value| {
+        u32::try_from(value.as_u64().expect("code point")).expect("code point fits")
+    };
+    let ranges: Vec<(u32, u32)> = word_set["ranges"]
+        .as_array()
+        .expect("word ranges")
+        .iter()
+        .map(|range| (bound(&range[0]), bound(&range[1])))
+        .collect();
+    assert_eq!(ranges.len(), 771, "recorded word ranges");
+    let python_word = |code: u32| {
+        let index = ranges.partition_point(|&(_, end)| end < code);
+        ranges.get(index).is_some_and(|&(start, _)| start <= code)
+    };
+    let native_word = regex::Regex::new(r"\A\w\z").expect("native word class");
+    let boundary = compile(r"^a\b").expect("boundary pattern compiles");
+    let folded_class = compile(r"(?i)^[\w]$").expect("folded class pattern compiles");
+    let mut divergent = 0_usize;
+    let mut mismatches = Vec::new();
+    for point in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        let code = u32::from(point);
+        let single = point.to_string();
+        let differs = python_word(code) != native_word.is_match(&single);
+        divergent += usize::from(differs);
+        if uses_exact(&boundary, &format!("a{point}")) != differs
+            || uses_exact(&folded_class, &single) != differs
+        {
+            mismatches.push(format!("U+{code:04X}"));
+        }
+    }
+    assert_eq!(
+        divergent, 3557,
+        "code points where the two word classes differ"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} code points, first: {}",
+        mismatches.len(),
+        mismatches
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+}
+
+/// The exact word form fails closed past the backtrack limit, as the fallback engine does:
+/// the block holds and the exemption is denied.
+#[test]
+fn exact_word_form_exhaustion_preserves_block_and_denies_exemption() {
+    let run = MATCH_WITH_SEARCH.expect("missing RULE-N2 command matcher search seam");
+    let exact = r"^printf a\b";
+    let command = "printf a\u{b2}";
+    for (operation, patterns, not_pattern, matches) in [
+        ("positive", json!([exact]), Value::Null, false),
+        ("exemption", json!(["^printf"]), json!(exact), true),
+    ] {
+        let request = json!({
+            "command": command, "operation": operation,
+            "patterns": patterns, "not_pattern": not_pattern,
+        });
+        assert_eq!(
+            run(&request, CompiledPattern::search),
+            json!({
+                "result": {"matched": matches}, "blocks": matches,
+                "allows": matches, "exempted": false,
+            }),
+            "{operation} ordinary control"
+        );
+        assert_eq!(
+            run(&request, exhaust_fallback),
+            json!({
+                "result": {"error": "backtrack_limit"}, "blocks": true,
+                "allows": false, "exempted": false,
+            }),
+            "{operation} exhausted exact form"
+        );
+    }
+}
+
 /// A user pattern reads Unicode classes, case folding and verbose mode as stdlib re does,
 /// one or more rows per audited regex category, in the block and the exemption direction.
 #[test]
@@ -500,7 +592,7 @@ fn user_pattern_regex_categories_match_python() {
     let rows = fixture["regex_categories"]
         .as_array()
         .expect("regex category rows");
-    assert_eq!(rows.len(), 137, "recorded regex category rows");
+    assert_eq!(rows.len(), 145, "recorded regex category rows");
     let refused = rows
         .iter()
         .filter(|row| row.get("native").is_some())

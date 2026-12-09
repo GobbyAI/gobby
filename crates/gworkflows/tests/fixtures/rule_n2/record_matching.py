@@ -3,6 +3,7 @@
 import json
 import platform
 import re
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -611,8 +612,9 @@ REGEX_CATEGORIES = (
         True,
     ),
     ("regex-word-fold-superscript", "printf X²", r"(?i)^printf \w+$", None, True),
-    # Word family: re reads `²` as a word character and a mark, a connector and a zero-width
-    # joiner as non-word, each through \w, \W, \b and \B, in both directions.
+    # Word family: re reads `²` as a word character and a mark, a connector, a zero-width
+    # joiner and a circled letter as non-word, each through \w, \W, \b and \B, in both
+    # directions.
     *(
         row
         for name, char, word in (
@@ -620,6 +622,7 @@ REGEX_CATEGORIES = (
             ("mark", "\N{COMBINING ACUTE ACCENT}", False),
             ("connector", "\N{UNDERTIE}", False),
             ("zwj", "\N{ZERO WIDTH JOINER}", False),
+            ("circled", "\N{CIRCLED LATIN CAPITAL LETTER A}", False),
         )
         for form, command, pattern, reading in (
             ("word", f"printf X{char}", r"^printf X\w$", word),
@@ -776,6 +779,44 @@ def end_anchor_span_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def word_set_rows() -> list[dict[str, Any]]:
+    """Every code point re's `\\w` matches, as inclusive ranges, with the Unicode version.
+
+    The recorder refuses a recording where `(?i)[\\w]` or `(?i)[\\W]` differs from `\\w` or
+    its complement on any code point, so the one set covers the folded classes too.
+    """
+    word = re.compile(r"\w")
+    folded_word = re.compile(r"(?i)[\w]")
+    folded_nonword = re.compile(r"(?i)[\W]")
+    ranges: list[list[int]] = []
+    fold_mismatches = []
+    for code in range(0x110000):
+        if 0xD800 <= code <= 0xDFFF:
+            continue
+        char = chr(code)
+        is_word = word.fullmatch(char) is not None
+        if (folded_word.fullmatch(char) is not None) != is_word or (
+            folded_nonword.fullmatch(char) is not None
+        ) == is_word:
+            fold_mismatches.append(f"U+{code:04X}")
+        if not is_word:
+            continue
+        if ranges and ranges[-1][1] == code - 1:
+            ranges[-1][1] = code
+        else:
+            ranges.append([code, code])
+    if fold_mismatches:
+        raise ValueError(f"(?i) word classes differ from \\w: {fold_mismatches}")
+    return [
+        {
+            "id": "word-set",
+            "unidata_version": unicodedata.unidata_version,
+            "folded_classes_equal_word": True,
+            "ranges": ranges,
+        }
+    ]
+
+
 def main() -> None:
     python = platform.python_version()
     if platform.python_implementation() != "CPython" or python != "3.14.3":
@@ -788,6 +829,7 @@ def main() -> None:
         "end_anchor": end_anchor_rows(),
         "end_anchor_spans": end_anchor_span_rows(),
         "regex_categories": regex_category_rows(),
+        "word_set": word_set_rows(),
     }
     destination = Path(__file__).with_name("matching.json")
     sections = [f'  "python": {json.dumps(python)}']
