@@ -96,3 +96,36 @@ pub fn compose_session_response(input: SessionStartResponseInput<'_>) -> Session
         metadata,
     }
 }
+
+/// A resolved display row; task lookup and reconciliation belong to the caller.
+pub struct ClaimedTaskInfo<'a> {
+    pub reference: &'a str,
+    pub status: &'a str,
+    pub title: &'a str,
+}
+
+pub fn build_claimed_task_context(tasks: &[ClaimedTaskInfo<'_>], compact: bool) -> Option<String> {
+    if tasks.is_empty() {
+        return None;
+    }
+    if compact {
+        let references = tasks
+            .iter()
+            .map(|task| format!("{} [{}]", task.reference, task.status))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("Claimed task refs: {references}"));
+    }
+    let mut context = String::from(concat!(
+        "\n## Claimed Tasks (Persisted)\n\n",
+        "You have claimed the following tasks from a previous context. ",
+        "These tasks are still assigned to you.\n"
+    ));
+    for task in tasks {
+        context.push_str(&format!(
+            "\n- {} [{}] {}",
+            task.reference, task.status, task.title
+        ));
+    }
+    Some(context)
+}
