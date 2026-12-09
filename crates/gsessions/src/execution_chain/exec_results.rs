@@ -183,7 +183,7 @@ pub(super) fn result_session_id(result: &Map<String, Value>) -> Option<String> {
     )
 }
 
-pub(crate) fn definitive_exit_code(result: &Map<String, Value>) -> Option<i64> {
+pub fn definitive_exit_code(result: &Map<String, Value>) -> Option<i64> {
     same_field(result, &EXIT_KEYS, Value::as_i64)
 }
 
