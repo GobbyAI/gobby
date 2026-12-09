@@ -391,3 +391,62 @@ impl<'a> AgyAdapter<'a> {
         render("PreInvocation", merged)
     }
 }
+
+/// Remove a force-continue marker unless the caller confirms a durable budget slot.
+pub fn strip_unbudgeted_force_continue(
+    mut response: Map<String, Value>,
+    _confirmed_count: Option<u32>,
+) -> Map<String, Value> {
+    if response.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue") {
+        response.remove("terminationBehavior");
+    }
+    response
+}
+
+#[cfg(test)]
+mod force_continue_tests {
+    use super::strip_unbudgeted_force_continue;
+    use serde_json::{Map, Value, json};
+
+    fn response() -> Map<String, Value> {
+        Map::from_iter([
+            ("terminationBehavior".into(), json!("force_continue")),
+            (
+                "injectSteps".into(),
+                json!([{"ephemeralMessage":"Review incomplete."}]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn confirmed_budget_preserves_complete_response() {
+        for count in [1, 10] {
+            let original = response();
+            assert_eq!(
+                strip_unbudgeted_force_continue(original.clone(), Some(count)),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn absent_or_exhausted_budget_preserves_context() {
+        let mut expected = response();
+        expected.remove("terminationBehavior");
+        for count in [None, Some(0), Some(11)] {
+            assert_eq!(strip_unbudgeted_force_continue(response(), count), expected);
+        }
+    }
+
+    #[test]
+    fn unrelated_response_is_unchanged() {
+        let original = Map::from_iter([(
+            "injectSteps".into(),
+            json!([{"userMessage":"Review complete."}]),
+        )]);
+        assert_eq!(
+            strip_unbudgeted_force_continue(original.clone(), None),
+            original
+        );
+    }
+}
