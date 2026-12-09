@@ -1,5 +1,8 @@
 //! Typed collaborator identities and operations at the hook manager boundary.
 
+mod handlers;
+pub use handlers::{GrokPendingContext, HandlerError, HookHandlers, PendingContextError};
+
 #[cfg(test)]
 mod scripted;
 #[cfg(test)]
