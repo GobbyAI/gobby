@@ -464,3 +464,39 @@ fn hub_link_unreadable_component_leaves_write_scope_unknown() {
     let mismatches = mismatches(vec![("eacces", event, mutation(false), unknown_scope())]);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// A Bash command whose event cwd meets a link loop is refused with LinkLoop, whatever the
+/// command; Python kept the looping cwd and read `git commit` and `ls` as plain executes.
+#[test]
+fn hub_link_loop_event_cwd_refuses_bash() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let looping = tree.link_loop("project/la", "project/lb");
+    let event = |command: &str, cwd: &Path| {
+        json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "cwd": text(cwd),
+        })
+    };
+    let refused = json!({"raised": LINK_LOOP});
+    let rows = vec![
+        (
+            "commit",
+            event("git commit -m x", &looping),
+            json!({}),
+            refused.clone(),
+        ),
+        ("ls", event("ls", &looping), json!({}), refused),
+        // Controls: the same commands from the project itself.
+        (
+            "commit-project",
+            event("git commit -m x", &project),
+            json!({}),
+            json!({}),
+        ),
+        ("ls-project", event("ls", &project), json!({}), json!({})),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
