@@ -11,14 +11,18 @@
 
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
+use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::gobby_home;
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::descriptors::*;
 use super::{Arguments, raised, recorded, scope, tool};
-use crate::write::WriteError;
+use crate::write::backup::{self, BackupFile};
 use crate::write::dependencies::{self, DependencyType};
+use crate::write::{WriteError, ops};
 
 recorded!(CreateTask, CREATE_TASK_SCHEMA);
 recorded!(DeleteTask, DELETE_TASK_SCHEMA);
@@ -28,6 +32,7 @@ recorded!(DoctorTasks, DOCTOR_TASKS_SCHEMA);
 recorded!(GetTaskStats, GET_TASK_STATS_SCHEMA);
 recorded!(GetValidationHistory, GET_VALIDATION_HISTORY_SCHEMA);
 recorded!(RestoreTasks, RESTORE_TASKS_SCHEMA);
+recorded!(BackupTasks, BACKUP_TASKS_SCHEMA);
 
 /// The refusal of a write that needs the caller's session.
 const CALLER_WAIT: &str = "waits on S1 caller provenance: the native daemon cannot yet \
@@ -40,7 +45,7 @@ pub(super) fn doctor(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
         "doctor_tasks",
         DOCTOR_TASKS_DESCRIPTION,
         DOCTOR_TASKS_BRIEF,
-        |_, _, _| async { operator_stub("doctor_tasks") },
+        doctor_tasks,
     )]
 }
 
@@ -51,7 +56,7 @@ pub(super) fn stats(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
         "get_task_stats",
         GET_TASK_STATS_DESCRIPTION,
         GET_TASK_STATS_BRIEF,
-        |_, _, _| async { operator_stub("get_task_stats") },
+        get_task_stats,
     )]
 }
 
@@ -62,7 +67,7 @@ pub(super) fn validation_history(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
         "get_validation_history",
         GET_VALIDATION_HISTORY_DESCRIPTION,
         GET_VALIDATION_HISTORY_BRIEF,
-        |_, _, _| async { operator_stub("get_validation_history") },
+        get_validation_history,
     )]
 }
 
@@ -73,12 +78,133 @@ pub(super) fn restore(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
         "restore_tasks",
         RESTORE_TASKS_DESCRIPTION,
         RESTORE_TASKS_BRIEF,
-        |_, _, _| async { operator_stub("restore_tasks") },
+        restore_tasks,
     )]
 }
 
-fn operator_stub(name: &'static str) -> Result<Value, ToolError> {
-    Err(raised(WriteError::NotImplemented(name)))
+/// `backup_tasks` (`tasks/_backup.py:17-35`): the calling session's project, on its
+/// default hub path. Python checks no caller here.
+pub(super) fn backup(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+    vec![tool::<BackupTasks, _, _>(
+        pool,
+        "backup_tasks",
+        BACKUP_TASKS_DESCRIPTION,
+        BACKUP_TASKS_BRIEF,
+        backup_tasks,
+    )]
+}
+
+/// The refusal of an operator tool to any other caller.
+const OPERATOR_ONLY: &str = "this task operation is restricted to the operator";
+
+/// Admits only the operator: an API key, the bootstrap key included, or an unconfined
+/// browser session. Sessions, agents and daemon-owned callers, and a call with no verified
+/// caller, are refused as `forbidden` before anything is read.
+fn operator_entitled(context: &ToolContext) -> Result<(), ToolError> {
+    match context.caller {
+        Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }) => Ok(()),
+        _ => Err(ToolError::Failed {
+            code: DomainErrorClass::Forbidden.as_str().to_owned(),
+            message: OPERATOR_ONLY.to_owned(),
+        }),
+    }
+}
+
+fn failure(error: impl std::fmt::Display) -> Value {
+    json!({"success": false, "error": error.to_string()})
+}
+
+async fn backup_tasks(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    _: Arguments<BackupTasks>,
+) -> Result<Value, ToolError> {
+    let Some(project) = scope::context_project(&context) else {
+        return Ok(failure(
+            "project_id is required when backup_path is not provided",
+        ));
+    };
+    let project = Uuid::parse_str(project).map_err(raised)?;
+    let home = gobby_home().map_err(raised)?;
+    match backup::backup(&pool, &home, project, BackupFile::Default).await {
+        Ok(count) => Ok(json!({"success": true, "backed_up": count})),
+        Err(error @ WriteError::Backup(_)) => Ok(failure(error)),
+        Err(error) => Err(raised(error)),
+    }
+}
+
+async fn doctor_tasks(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    _: Arguments<DoctorTasks>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    let report = ops::doctor(&pool).await.map_err(raised)?;
+    Ok(json!({
+        "success": report.is_clean(),
+        "orphan_dependencies": report.orphan_dependencies,
+        "invalid_projects": report.invalid_projects,
+        "cycles": report.cycles,
+    }))
+}
+
+/// The project a `{project}` argument names, or the failure answer.
+async fn named_project<R>(
+    pool: &Pool,
+    arguments: &Arguments<R>,
+) -> Result<Result<Uuid, Value>, ToolError> {
+    let reference = arguments.str("project").unwrap_or_default();
+    let client = pool.get().await.map_err(raised)?;
+    match scope::project_by_ref(&client, reference).await? {
+        Some(id) => Ok(Ok(Uuid::parse_str(&id).map_err(raised)?)),
+        None => Ok(Err(failure(format!("Project not found: {reference}")))),
+    }
+}
+
+async fn get_task_stats(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<GetTaskStats>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    match named_project(&pool, &arguments).await? {
+        Ok(project) => ops::task_stats(&pool, project).await.map_err(raised),
+        Err(failure) => Ok(failure),
+    }
+}
+
+async fn get_validation_history(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<GetValidationHistory>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    let reference = arguments.str("task_id").unwrap_or_default();
+    let client = pool.get().await.map_err(raised)?;
+    let Ok(task_id) = scope::task_id(&client, &context, reference, None).await? else {
+        return Err(raised(WriteError::NotFound(reference.to_owned())));
+    };
+    drop(client);
+    ops::validation_history(&pool, &task_id)
+        .await
+        .map_err(raised)
+}
+
+async fn restore_tasks(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    arguments: Arguments<RestoreTasks>,
+) -> Result<Value, ToolError> {
+    operator_entitled(&context)?;
+    let project = match named_project(&pool, &arguments).await? {
+        Ok(project) => project,
+        Err(failure) => return Ok(failure),
+    };
+    let home = gobby_home().map_err(raised)?;
+    let count = backup::restore(&pool, &home, project, BackupFile::Default)
+        .await
+        .map_err(raised)?;
+    Ok(json!({"success": true, "restored": count}))
 }
 
 pub(super) fn crud(pool: &Arc<Pool>) -> Vec<ToolDefinition> {

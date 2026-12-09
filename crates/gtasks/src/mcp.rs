@@ -174,6 +174,7 @@ pub fn write_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
         fragment(Slot::TasksCrud, write::crud),
         fragment(Slot::TasksLifecycle, write::lifecycle),
         fragment(Slot::TasksDependency, write::dependency),
+        fragment(Slot::TasksBackup, write::backup),
     ]
 }
 

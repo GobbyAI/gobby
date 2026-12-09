@@ -81,6 +81,11 @@ pub(super) const REMOVE_DEPENDENCY_DESCRIPTION: &str = r#"Remove a dependency be
 pub(super) const REMOVE_DEPENDENCY_BRIEF: &str =
     r#"Remove a dependency between tasks. Requires: task_id, depends_on"#;
 pub(super) const REMOVE_DEPENDENCY_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"The dependent task: #N, N (seq_num), path (1.2.3), or UUID"},"depends_on":{"type":"string","description":"The blocker task to unlink: #N, N (seq_num), path (1.2.3), or UUID"}},"required":["task_id","depends_on"]}"#;
+pub(super) const BACKUP_TASKS_DESCRIPTION: &str = r#"Write current live project tasks to the deterministic JSONL backup at ~/.gobby/backups/<project-uuid>/tasks.jsonl."#;
+pub(super) const BACKUP_TASKS_BRIEF: &str =
+    r#"Write current live project tasks to the deterministic JSONL backup at ~/."#;
+pub(super) const BACKUP_TASKS_SCHEMA: &str =
+    r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
 // ---- gobby-tasks-ops operator extensions (no Python MCP equivalent; dormant)
 pub(super) const DOCTOR_TASKS_DESCRIPTION: &str = r#"Check task integrity across all projects. Reports orphan dependencies, tasks whose project is gone and dependency cycles, and fails when any is found. Operator only."#;
