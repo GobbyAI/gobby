@@ -159,3 +159,86 @@ fn result_order(hits: &[Scored]) -> Vec<usize> {
         .chain(unscored)
         .collect()
 }
+
+// The HTTP projection historically uses the shared materialized rows unchanged.
+pub(super) fn http_rows(rows: Vec<Value>) -> Vec<Value> {
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::GraphSearchResult;
+
+    fn fixture() -> Vec<Value> {
+        let candidates = Candidates::new(
+            vec![("first".into(), 0.95), ("duplicate".into(), 0.93)],
+            GraphSearchResult {
+                scored: vec![("graph".into(), 0.8)],
+                ..Default::default()
+            },
+            vec![],
+            60.0,
+        );
+        let records = ["first", "duplicate", "graph"]
+            .into_iter()
+            .map(|id| (id.to_owned(), json!({"id":id,"source_type":"agent"})))
+            .collect();
+        let vectors = [
+            ("first".into(), vec![1.0, 0.0]),
+            ("duplicate".into(), vec![1.0, 0.0]),
+            ("graph".into(), vec![0.0, 1.0]),
+        ]
+        .into_iter()
+        .collect();
+        materialize(
+            records,
+            &candidates,
+            &vectors,
+            &Search {
+                query: "synthetic",
+                project_id: None,
+                include_global: true,
+                memory_type: None,
+                limit: 2,
+                min_score: 0.0,
+                tags_all: &[],
+                tags_any: &[],
+                tags_none: &[],
+            },
+            30.0,
+        )
+    }
+
+    #[test]
+    fn synthetic_score_metadata_is_preserved() {
+        let rows = fixture();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "first");
+        assert_eq!(rows[0]["collapsed_duplicates"], json!(["duplicate"]));
+        assert_eq!(rows[1]["id"], "graph");
+        assert_eq!(rows[1]["graph_confidence"], json!(0.8));
+    }
+
+    #[test]
+    fn synthetic_http_projection_unchanged() {
+        let rows = http_rows(fixture());
+        let body = json!({"query":"synthetic","count":rows.len(),"results":rows});
+        let graph_score = 0.8 * 0.9;
+        let fused = 1.0 / 61.0;
+        let expected = json!({
+            "query":"synthetic", "count":2, "results":[
+                {"id":"first","source_type":"agent","temporal_decay_factor":1.0,
+                 "undecayed_similarity":0.95,"similarity":0.95,"raw_semantic_score":0.95,
+                 "search_via":"semantic","ranking_mode":"rrf","ranking_score":fused},
+                {"id":"graph","source_type":"agent","temporal_decay_factor":1.0,
+                 "undecayed_similarity":graph_score,"similarity":graph_score,
+                 "search_via":"graph","ranking_mode":"graph_synthetic","ranking_score":fused},
+            ]
+        });
+        assert_eq!(
+            serde_json::to_vec(&body).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+}

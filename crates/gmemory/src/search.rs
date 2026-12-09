@@ -106,7 +106,7 @@ pub(crate) async fn search(store: &MemoryStore, request: &Search<'_>) -> Result<
     {
         log::warn!("Memory surfaced statistics transaction failed");
     }
-    Ok(rows)
+    Ok(results::http_rows(rows))
 }
 
 async fn keyword_only(store: &MemoryStore, request: &Search<'_>) -> Result<Vec<Value>> {

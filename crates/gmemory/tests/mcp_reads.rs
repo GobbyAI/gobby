@@ -179,5 +179,46 @@ async fn tags_filter_before_limiting_plain_reads() {
         assert_eq!(hits[0]["content"], "matching", "{tool}");
         assert_eq!(hits[0]["type"], "fact", "{tool}");
         assert!(hits[0].get("memory_type").is_none(), "{tool}");
+        if tool == "search_memories" {
+            let mut keys = hits[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "collapsed_duplicates",
+                    "content",
+                    "created_at",
+                    "created_by_agent",
+                    "graph_confidence",
+                    "id",
+                    "is_global",
+                    "project_id",
+                    "ranking_mode",
+                    "ranking_score",
+                    "rationale",
+                    "raw_semantic_score",
+                    "search_via",
+                    "similarity",
+                    "source_task_id",
+                    "tags",
+                    "temporal_decay_factor",
+                    "type",
+                    "undecayed_similarity",
+                    "updated_at",
+                ]
+            );
+            assert_eq!(
+                result["diagnostics"],
+                json!({
+                    "candidates_considered":1,"returned":1,"threshold":0.0,
+                    "threshold_axis":"undecayed_similarity","score_range":null
+                })
+            );
+        }
     }
 }
