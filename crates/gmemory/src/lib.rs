@@ -77,6 +77,25 @@ impl MemoryFamily {
         })
     }
 
+    /// Invoke an isolated plain read using a pre-resolved project.
+    #[doc(hidden)]
+    pub async fn read_tool_fixture(
+        &self,
+        tool: &str,
+        project_id: &str,
+        arguments: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        use mcp::read_requests::ReadTool;
+        let tool = match tool {
+            "list_memories" => ReadTool::List,
+            "search_memories" => ReadTool::Search,
+            "memory_stats" => ReadTool::Stats,
+            _ => return None,
+        };
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        Some(mcp::reads::invoke(store, tool, project_id, arguments).await)
+    }
+
     fn state(&self) -> &Arc<OnceLock<MemoryStore>> {
         self.state.get_or_init(|| Arc::new(OnceLock::new()))
     }

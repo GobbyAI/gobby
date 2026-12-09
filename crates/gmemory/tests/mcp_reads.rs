@@ -1,0 +1,183 @@
+//! Direct plain-read oracle probes with pre-resolved synthetic project facts.
+
+use super::{context, context_with_config, database, execute, pool, search::serving_epoch};
+use axum::{Json, Router, routing::post};
+use gobby_core::route_family::RouteFamily;
+use gobby_memory::MemoryFamily;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+const LIST_PROJECT: &str = "bcdd14b7-21d7-582b-97fc-8330f621dabb";
+const SEARCH_PROJECT: &str = "dc9e56ee-44a1-5a16-92fe-fc27ddff5c64";
+const STATS_PROJECT: &str = "49d30535-8d20-54d1-a29f-fa377f570374";
+const STATS_FAULT_PROJECT: &str = "dabfd543-dcae-557f-a469-e86dedc6628d";
+const LIST_FAULT_PROJECT: &str = "cd957bc1-a7c7-5938-a9ee-d871962db03f";
+const SEARCH_FAULT_PROJECT: &str = "6f464fab-b60f-596a-8dd8-a3a725ee7705";
+
+macro_rules! corpus {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../../../tests/contracts/v3/memory_mcp_",
+            $name,
+            ".json"
+        ))
+    };
+}
+
+macro_rules! seed {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../../../tests/contracts/v3/seeds/memory_mcp_",
+            $name,
+            ".sql"
+        ))
+    };
+}
+
+async fn assert_case(family: &MemoryFamily, project: &str, fixture: &str, redacted: bool) {
+    let fixture: Value = serde_json::from_str(fixture).unwrap();
+    let invocation = &fixture["invocation"];
+    let actual = family
+        .read_tool_fixture(
+            invocation["tool"].as_str().unwrap(),
+            project,
+            invocation["arguments"].clone(),
+        )
+        .await
+        .unwrap();
+    let mut expected = fixture["response"].clone();
+    if let Some(fields) = expected.as_object_mut().unwrap().remove("result") {
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+    }
+    if redacted {
+        assert_eq!(expected["success"], false);
+        expected["error"] = json!("Internal server error");
+    }
+    assert_eq!(actual, expected, "{}", fixture["name"]);
+}
+
+#[tokio::test]
+async fn plain_list_and_search_match_python() {
+    let db = database(false).await;
+    execute(&db, format!(
+        "INSERT INTO projects (id,name) VALUES ('{LIST_PROJECT}','list'), ('{SEARCH_PROJECT}','search');\n{}",
+        seed!("list_memories_ok"),
+    )).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    for (project, fixture) in [
+        (LIST_PROJECT, corpus!("list_memories_ok")),
+        (SEARCH_PROJECT, corpus!("search_memories_ok")),
+        (LIST_PROJECT, corpus!("list_memories_invalid_type")),
+        (SEARCH_PROJECT, corpus!("search_memories_invalid_type")),
+    ] {
+        assert_case(&family, project, fixture, false).await;
+    }
+}
+
+#[tokio::test]
+async fn plain_stats_match_python() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "INSERT INTO projects (id,name) VALUES ('{STATS_PROJECT}','stats');\n{}",
+            seed!("memory_stats_ok"),
+        ),
+    )
+    .await;
+    let family = MemoryFamily::record_fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stub = Router::new().route(
+        "/collections/{collection}/points/count",
+        post(|Json(request): Json<Value>| async move {
+            assert_eq!(request["exact"], true);
+            Json(json!({"result":{"count":0},"status":"ok","time":0.0}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    let epoch = serving_epoch(
+        &db,
+        &format!("http://{addr}/v1"),
+        json!({
+            "databases.qdrant.url": format!("http://{addr}")
+        }),
+    )
+    .await;
+    RouteFamily::<()>::start(&family, &context_with_config(pool(db.url()), epoch))
+        .await
+        .unwrap();
+    assert_case(&family, STATS_PROJECT, corpus!("memory_stats_ok"), false).await;
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn plain_read_faults_are_redacted() {
+    let db = database(false).await;
+    execute(&db, format!(
+        "INSERT INTO projects (id,name) VALUES ('{STATS_FAULT_PROJECT}','stats'), ('{LIST_FAULT_PROJECT}','list'), ('{SEARCH_FAULT_PROJECT}','search');\n{}\n{}\n{}",
+        seed!("memory_stats_unreadable_timestamp"),
+        seed!("list_memories_internal_error"),
+        seed!("search_memories_internal_error"),
+    )).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    for (project, fixture) in [
+        (
+            STATS_FAULT_PROJECT,
+            corpus!("memory_stats_unreadable_timestamp"),
+        ),
+        (LIST_FAULT_PROJECT, corpus!("list_memories_internal_error")),
+        (
+            SEARCH_FAULT_PROJECT,
+            corpus!("search_memories_internal_error"),
+        ),
+    ] {
+        assert_case(&family, project, fixture, true).await;
+    }
+}
+
+#[tokio::test]
+async fn tags_filter_before_limiting_plain_reads() {
+    let db = database(false).await;
+    execute(&db, format!(r#"
+        INSERT INTO projects (id,name) VALUES ('{LIST_PROJECT}','list');
+        INSERT INTO memories (id,project_id,memory_type,content,tags,created_at,updated_at)
+        VALUES
+            (gen_random_uuid(),'{LIST_PROJECT}','fact','matching','["alpha","beta","r"]','2026-01-01','2026-01-01'),
+            (gen_random_uuid(),'{LIST_PROJECT}','fact','not all','["alpha","r"]','2026-01-02','2026-01-02'),
+            (gen_random_uuid(),'{LIST_PROJECT}','fact','not any','["alpha","beta"]','2026-01-03','2026-01-03'),
+            (gen_random_uuid(),'{LIST_PROJECT}','fact','excluded','["alpha","beta","r","x"]','2026-01-04','2026-01-04');
+    "#)).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    for tool in ["list_memories", "search_memories"] {
+        let result = family
+            .read_tool_fixture(
+                tool,
+                LIST_PROJECT,
+                json!({
+                    "tags_all":["alpha","beta"],"tags_any":["r","s"],"tags_none":["x"],"limit":1
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["success"], true, "{tool}");
+        let hits = result["memories"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{tool}");
+        assert_eq!(hits[0]["content"], "matching", "{tool}");
+        assert_eq!(hits[0]["type"], "fact", "{tool}");
+        assert!(hits[0].get("memory_type").is_none(), "{tool}");
+    }
+}
