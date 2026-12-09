@@ -135,3 +135,62 @@ fn session_start_claimed_tasks_preserve_order_and_compact_format() {
     assert_eq!(build_claimed_task_context(&[], true), None);
     assert_eq!(build_claimed_task_context(&[], false), None);
 }
+
+#[test]
+fn session_end_status_matches_compact_idle_and_exit_lifecycle() {
+    use super::session_end::{SessionEndStatus, classify_end_status};
+    use crate::adapters::hook_types::SessionEndReason;
+
+    let cases = [
+        (
+            SessionEndReason::Compact,
+            Some("terminal"),
+            Some("active"),
+            SessionEndStatus::AwaitingHandoff,
+        ),
+        (
+            SessionEndReason::Idle,
+            Some("web_chat"),
+            Some("paused"),
+            SessionEndStatus::Paused,
+        ),
+        (
+            SessionEndReason::Idle,
+            Some("web_chat"),
+            Some("interrupted"),
+            SessionEndStatus::Interrupted,
+        ),
+        (
+            SessionEndReason::Idle,
+            Some("web_chat"),
+            Some("active"),
+            SessionEndStatus::Idle,
+        ),
+        (
+            SessionEndReason::Idle,
+            Some("terminal"),
+            Some("active"),
+            SessionEndStatus::Expired,
+        ),
+        (
+            SessionEndReason::Exit,
+            Some("web_chat"),
+            Some("active"),
+            SessionEndStatus::Expired,
+        ),
+        (
+            SessionEndReason::Other,
+            None,
+            None,
+            SessionEndStatus::Expired,
+        ),
+    ];
+    for (reason, session_type, previous, expected) in cases {
+        let status = classify_end_status(reason, session_type, previous);
+        assert_eq!(status, expected);
+        assert_eq!(
+            status.is_terminal_outcome(),
+            expected == SessionEndStatus::Expired
+        );
+    }
+}
