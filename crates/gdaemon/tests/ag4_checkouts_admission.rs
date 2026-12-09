@@ -329,7 +329,13 @@ impl Door {
             state = state.with_session_cookies(verifier);
         }
         let probe = Arc::new(Probe::default());
-        let mut families = FAMILIES.to_vec();
+        // The probe stands in for the dormant checkout handlers, as before cp2
+        // gave the family its own route prefixes.
+        let mut families: Vec<_> = FAMILIES
+            .iter()
+            .copied()
+            .filter(|family| family.name() != FAMILY)
+            .collect();
         families.push(Box::leak(Box::new(ProbeFamily(Arc::clone(&probe)))));
         let table = RouteTable::new(&mount.families(&families), &BTreeMap::new(), &state);
         Self {
@@ -442,13 +448,12 @@ fn checkout_routes_admit_only_the_verified_class() {
     );
     let family = registered[0];
     assert_eq!(family.default_backend(), RouteBackend::Proxy);
-    assert!(
-        family.prefixes().is_empty(),
-        "dormant family claims no prefixes"
-    );
-    assert!(
-        family.route_claims().is_empty(),
-        "dormant family has no claims"
+    assert_eq!(
+        family.prefixes(),
+        [
+            "/api/source-control/worktrees",
+            "/api/source-control/clones"
+        ]
     );
 
     let home = tempfile::tempdir().expect("temporary family home");
