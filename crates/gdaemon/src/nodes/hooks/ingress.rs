@@ -78,7 +78,15 @@ pub async fn execute(
             }
             Err(error) => return failure(StatusCode::REQUEST_TIMEOUT, error).map(Body::from),
         };
-    let payload = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+    // An unreadable body (not JSON, or nested past serde_json's 128-level limit) is
+    // refused here, before any relay, cwd observation or ledger effect.
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"status":"refused","code":"hook_body_unreadable"}),
+        )
+        .map(Body::from);
+    };
     let id = parts
         .headers
         .get("x-gobby-envelope-id")
