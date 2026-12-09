@@ -17,7 +17,7 @@ import json
 import os
 import subprocess
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +67,13 @@ UNMET_ASSERTIONS = {
     "6.3.2 200 with the backend killed: config schema, values, template, ui-settings, "
     "tool-approvals": "A1-CONFIG #25968",
 }
+
+
+@pytest.fixture(autouse=True)
+def _local_machine_identity(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Register test-process sessions under the daemon's machine, not the host's."""
+    monkeypatch.setattr("gobby.utils.machine_id._cached_machine_id", MACHINE_ID)
+    yield
 
 
 @pytest.fixture
