@@ -25,9 +25,13 @@ static CITED_SPAN: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 
 /// Backtracking steps one contrastive find may take over a response of `chars` code points:
-/// 1,024 per code point, at least fancy-regex's default 1,000,000 and at most 16,000,000.
+/// 1,024 per code point, at least fancy-regex's default 1,000,000 and at most 2,000,000.
+///
+/// The ceiling keeps one capped find near 2 s in a debug build: a debug find measured about
+/// 1 microsecond per backtrack (477 ms for about 0.5M). Ordinary prose costs about 10
+/// backtracks per code point, so the ceiling covers about 200,000 code points of it.
 fn backtrack_limit(chars: usize) -> usize {
-    chars.saturating_mul(1_024).clamp(1_000_000, 16_000_000)
+    chars.saturating_mul(1_024).clamp(1_000_000, 2_000_000)
 }
 
 /// A contrastive find ran past its backtrack limit or failed at run time.
