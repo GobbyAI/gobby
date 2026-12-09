@@ -120,15 +120,16 @@ fn grok_data(data: &mut Map<String, Value>, spill: Option<&GrokSpillReader>) {
                 .as_str()
         })
         .map(str::to_owned);
-    if let Some(text) = notice {
+    let completeness = notice.and_then(|text| {
         let tool_use_id = data.get("tool_use_id").and_then(Value::as_str);
         let full = spill
             .zip(tool_use_id)
             .and_then(|(reader, id)| reader.hydrate(&text, id));
         let (output, completeness) = spill::resolve(text, full);
         data.insert("tool_output".into(), Value::String(output));
-        spill::record(completeness, data);
-    }
+        completeness
+    });
+    spill::record(completeness, data);
     for (from, to) in [("subagent_id", "agent_id"), ("subagent_type", "agent_type")] {
         if let Some(value) = data.get(from).cloned() {
             data.entry(to).or_insert(value);

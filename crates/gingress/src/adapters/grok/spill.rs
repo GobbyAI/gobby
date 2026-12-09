@@ -163,6 +163,7 @@ fn stable(
     excess: bool,
 ) -> bool {
     before == after
+        && before.modified.is_some()
         && before.len == admitted.len
         && (before.identity.is_none() || before.identity == admitted.identity)
         && before.links.is_none_or(|links| links == 1)
@@ -198,8 +199,11 @@ pub(super) fn resolve(text: String, hydrated: Option<String>) -> (String, Option
     (text, completeness)
 }
 
-/// Write `completeness` as the event data's wire fields; `None` writes nothing (Unknown).
+/// Write `completeness` as the event data's wire fields, first removing any the provider
+/// supplied; `None` leaves neither key (Unknown).
 pub(super) fn record(completeness: Option<Completeness>, data: &mut Map<String, Value>) {
+    data.remove("tool_output_completeness");
+    data.remove("tool_output_reference");
     match completeness {
         None => {}
         Some(Completeness::Complete) => {

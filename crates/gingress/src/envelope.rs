@@ -96,6 +96,9 @@ impl Envelope {
             .map(|id| EnvelopeKey(id.to_owned()));
         let mut input_data = self.input_data.clone();
         if let Some(data) = input_data.as_object_mut() {
+            // Only an adapter's own derivation sets the tool-output completeness signal.
+            data.remove("tool_output_completeness");
+            data.remove("tool_output_reference");
             if let Some(key) = &key {
                 data.insert("source_event_id".to_owned(), Value::String(key.0.clone()));
             } else {
