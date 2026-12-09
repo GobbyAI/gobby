@@ -6,6 +6,7 @@ mod uv;
 mod validated_patch;
 
 use super::checkout::LocalProof;
+use gobby_core::deployment::LinkUnresolved;
 use gobby_core::git_child::{self, GitChildError, GitOutput};
 use prefix::{PREFIX_READ_TIMEOUT, PrefixReads, read_prefix_now};
 use std::ffi::OsString;
@@ -149,7 +150,11 @@ impl LocalCheckout {
         self.prefix_reads.read_with(timeout, read)
     }
 
-    pub(super) fn resolve_tool_path(&self, path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    pub(super) fn resolve_tool_path(
+        &self,
+        path: &str,
+        cwd: Option<&Path>,
+    ) -> Result<Option<PathBuf>, LinkUnresolved> {
         probes::resolve_tool_path(path, cwd)
     }
 
@@ -157,8 +162,8 @@ impl LocalCheckout {
         path.is_dir()
     }
 
-    /// `Path(path).resolve()`, which is non-strict.
-    pub(super) fn resolve(&self, path: &Path) -> PathBuf {
+    /// `Path(path).resolve()`, which is non-strict, refusing a link Python keeps unresolved.
+    pub(super) fn resolve(&self, path: &Path) -> Result<PathBuf, LinkUnresolved> {
         probes::resolve_lenient(path)
     }
 
@@ -170,7 +175,7 @@ impl LocalCheckout {
         probes::checkout_root(path)
     }
 
-    pub(super) fn git_common_dir(&self, path: &Path) -> Option<PathBuf> {
+    pub(super) fn git_common_dir(&self, path: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
         probes::git_common_dir(path)
     }
 
