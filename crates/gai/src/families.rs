@@ -1,6 +1,6 @@
-//! The three dormant AI route families. Each owns its prefixes, mounts no route and claims
-//! no request, so the front door proxies every request under them to Python. AI-1B, AI-1C
-//! and AI-2 mount their rows when they bind admission.
+//! The two dormant AI route families. Each owns its prefixes, mounts no route and claims
+//! no request, so the front door proxies every request under them to Python. AI-1B and AI-2
+//! mount their rows when they bind admission.
 
 use axum::Router;
 use axum::http::request::Parts;
@@ -43,6 +43,3 @@ pub static AI: DormantFamily = DormantFamily::new("ai", &["/api/llm", "/api/embe
 /// it wins the switch rows.
 pub static AI_EMBEDDING_SWITCH: DormantFamily =
     DormantFamily::new("ai-embedding-switch", &["/api/embeddings/switch"]);
-
-/// The `providers` family.
-pub static PROVIDERS: DormantFamily = DormantFamily::new("providers", &["/api/providers"]);

@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-pub use families::{AI, AI_EMBEDDING_SWITCH, DormantFamily, PROVIDERS};
+pub use families::{AI, AI_EMBEDDING_SWITCH, DormantFamily};
+pub use providers::{PROVIDERS, ProvidersFamily};
 
 use config::{AiConfigSnapshot, SecretSource};
 use host::AiHost;
