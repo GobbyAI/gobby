@@ -187,7 +187,6 @@ impl<'a> AgyAdapter<'a> {
         }
         let hook_type = native_hook_type(delivery);
         let provider = agy();
-        let canonical = provider.canonical_hook(hook_type);
         let input = delivery.input_data.as_object();
         let (aliased, shares_args) =
             contract::apply_payload_aliases(input.cloned().unwrap_or_default());
@@ -199,7 +198,9 @@ impl<'a> AgyAdapter<'a> {
             enqueued_at: delivery.enqueued_at.clone(),
             input_data: Value::Object(aliased),
         };
-        let mut event = acp::translate_event(&provider, canonical, &aliased, checkout, |_| {})
+        // Python's acp_hook_adapter.py:201 classifies by the exact native spelling, so an
+        // alias classifies as a Notification here.
+        let mut event = acp::translate_event(&provider, hook_type, &aliased, checkout, |_| {})
             .map_err(|error| {
                 io::Error::other(format!("AGY tool normalization failed: {error:?}"))
             })?;
