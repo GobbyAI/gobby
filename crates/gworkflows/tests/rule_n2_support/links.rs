@@ -1,6 +1,7 @@
 //! Hub-local link resolution on real temp files: long chains resolve as CPython 3.14.3's
-//! non-strict `Path.resolve` does, and a link loop is an unavailable checkout read whose
-//! every caller stays cautious, where Python kept the looping name literally.
+//! non-strict `Path.resolve` does, and a link loop or a component that cannot be read is an
+//! unavailable checkout read whose every caller stays cautious, where Python kept the name
+//! literally.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -427,26 +428,39 @@ impl Drop for Unlock {
     }
 }
 
-/// A resolve error other than a loop keeps the name as spelled, as Python does, with no
-/// refusal: a regular file used as a directory component (ENOTDIR) and a link inside a
-/// mode-000 directory (EACCES).
+/// A regular file used as a directory component (ENOTDIR) keeps the name as spelled, as
+/// Python does, with no refusal.
 #[test]
-fn hub_link_resolve_errors_keep_the_literal_name() {
+fn hub_link_not_a_directory_keeps_the_literal_name() {
     let tree = Tree::new();
     let project = tree.project();
     let plain = tree.file("project/plain.txt", "x");
+    let event = write_event(&plain.join("child.txt"), &project, Some(&project));
+    let mismatches = mismatches(vec![("enotdir", event, mutation(true), mutation(true))]);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A component inside a directory that cannot be searched (EACCES) may be a link, so the
+/// write is an in-project mutation of unknown scope, as through a loop. Python kept the
+/// name and read a link into the project as outside it, which a later chmod can undo.
+/// A runner the mode does not deny, such as root, cannot build the row and skips it.
+#[test]
+fn hub_link_unreadable_component_leaves_write_scope_unknown() {
+    let tree = Tree::new();
+    let project = tree.project();
     let locked = tree.dir("locked");
     tree.link("locked/inner", &project);
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock directory");
     let _unlock = Unlock(locked.clone());
-    let row = |id, target: PathBuf, touches| {
-        let event = write_event(&target, &project, Some(&project));
-        (id, event, mutation(touches), mutation(touches))
-    };
-    let rows = vec![
-        row("enotdir", plain.join("child.txt"), true),
-        row("eacces", locked.join("inner").join("file.txt"), false),
-    ];
-    let mismatches = mismatches(rows);
+    if fs::read_dir(&locked).is_ok() {
+        eprintln!("skipped: mode 000 does not deny this runner");
+        return;
+    }
+    let event = write_event(
+        &locked.join("inner").join("file.txt"),
+        &project,
+        Some(&project),
+    );
+    let mismatches = mismatches(vec![("eacces", event, mutation(false), unknown_scope())]);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
