@@ -51,7 +51,7 @@ fn verified(parents: &[Uuid]) -> Result<Option<Result<(), WriteError>>> {
             let pool = Pool::build(
                 database.url(),
                 PoolSettings {
-                    max_size: 1,
+                    max_size: 2,
                     application_name: "gobby-gdaemon-restore-parents-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
