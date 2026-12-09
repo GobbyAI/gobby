@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 use gobby_core::mcp::{ToolCaller, ToolContext};
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 
-use super::{AutoLinkRequest, CommitError};
+use super::{AutoLinkRequest, AutoLinkResult, CommitError};
 use crate::detail::resolve_mcp_task_reference;
 use crate::git::{
     CheckoutScope, ProjectCheckoutScope, RepoPathRefusal, lexical_normal,
@@ -791,6 +791,39 @@ async fn owner_variables(
         },
         None => Map::new(),
     })
+}
+
+/// The daemon's session-end auto-link (HOOK-1). The request names the ended session,
+/// whose immutable event supplied the project, machine and checkout; it takes no task
+/// filter. Admission precedes every Git call.
+pub async fn auto_link_commits(
+    pool: &Pool,
+    request: &AutoLinkRequest<'_>,
+) -> Result<AutoLinkResult, CommitError> {
+    auto_link(pool, Actor::HookSessionEnd, request, &DaemonGit::new()).await
+}
+
+/// The `auto_link_commits` tool, under the dispatcher's verified caller context.
+pub async fn auto_link_session_commits(
+    pool: &Pool,
+    ctx: &ToolContext,
+    request: &AutoLinkRequest<'_>,
+) -> Result<AutoLinkResult, CommitError> {
+    auto_link(pool, Actor::External(ctx), request, &DaemonGit::new()).await
+}
+
+/// Admit the request, then scan and link through the private service with `git`.
+async fn auto_link(
+    pool: &Pool,
+    actor: Actor<'_>,
+    request: &AutoLinkRequest<'_>,
+    git: &DaemonGit,
+) -> Result<AutoLinkResult, CommitError> {
+    let _ = (pool, actor, request, git);
+    Err(refused(
+        "PENDING",
+        "HOOK-1 auto-link wrapper is not implemented.",
+    ))
 }
 
 #[cfg(test)]

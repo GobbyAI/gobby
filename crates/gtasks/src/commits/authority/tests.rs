@@ -1006,3 +1006,161 @@ fn discovered_commit_ownership_needs_proof_only_for_a_claimed_task() -> Result<(
         Ok(())
     })
 }
+
+// --- HOOK-1 wrappers: admission, then the service ---------------------------------------
+
+/// A Git repository in the fixture checkout, driven with no system or user configuration.
+struct CheckoutRepo {
+    home: PathBuf,
+    cwd: PathBuf,
+}
+
+impl CheckoutRepo {
+    fn init(cwd: &Path) -> Result<Self> {
+        let home = temp_dir("git-home")?;
+        std::fs::write(home.join("gitconfig"), "")?;
+        let repo = Self {
+            home,
+            cwd: cwd.to_owned(),
+        };
+        repo.git(&["init", "-q", "-b", "trunk"], None)?;
+        repo.git(&["config", "core.abbrev", "7"], None)?;
+        Ok(repo)
+    }
+
+    fn environment(&self) -> Vec<(String, String)> {
+        let home = self.home.display().to_string();
+        vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), format!("{home}/gitconfig")),
+            ("HOME".into(), home),
+            ("GIT_AUTHOR_NAME".into(), "Fixture".into()),
+            ("GIT_AUTHOR_EMAIL".into(), "fixture@example.invalid".into()),
+            ("GIT_COMMITTER_NAME".into(), "Fixture".into()),
+            (
+                "GIT_COMMITTER_EMAIL".into(),
+                "fixture@example.invalid".into(),
+            ),
+        ]
+    }
+
+    fn git(&self, args: &[&str], date: Option<&str>) -> Result<String> {
+        let mut command = std::process::Command::new("/usr/bin/git");
+        command
+            .args(args)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(self.environment());
+        if let Some(date) = date {
+            command
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date);
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "fixture git failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    fn commit(&self, subject: &str, date: &str) -> Result<String> {
+        self.git(
+            &["commit", "-q", "--allow-empty", "-m", subject],
+            Some(date),
+        )?;
+        self.git(&["rev-parse", "--short", "HEAD"], None)
+    }
+
+    fn backend(&self) -> DaemonGit {
+        DaemonGit::with_environment(self.environment())
+    }
+}
+
+impl Drop for CheckoutRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+async fn linked(client: &Client, task: &str) -> Result<Value> {
+    Ok(client
+        .query_one(
+            "SELECT COALESCE(commits, '[]'::jsonb) FROM tasks WHERE id = $1::text::uuid",
+            &[&task],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+#[test]
+fn session_end_wrapper_admits_then_links_the_event_checkout() -> Result<()> {
+    with_fixture(async |fx| {
+        let repo = CheckoutRepo::init(&fx.checkout)?;
+        repo.commit("[seed-primary-#1] before", "2026-01-01T00:00:00Z")?;
+        let after = repo.commit("[seed-primary-#2] after", "2026-01-03T00:00:00Z")?;
+        let mut since = request(ENDED, None, None);
+        since.since = Some("2026-01-02T00:00:00Z");
+        let result = auto_link(&fx.pool, Actor::HookSessionEnd, &since, &repo.backend()).await?;
+        assert_eq!(
+            serde_json::to_value(&result)?,
+            json!({
+                "linked_tasks": {"#2": [&after]},
+                "total_linked": 1, "skipped": 0, "skipped_refs": {},
+            })
+        );
+        assert_eq!(linked(&fx.client, ROOT).await?, json!([]));
+        assert_eq!(linked(&fx.client, CHILD).await?, json!([&after]));
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_wrapper_admits_then_links_the_dispatched_project() -> Result<()> {
+    with_fixture(async |fx| {
+        let repo = CheckoutRepo::init(&fx.checkout)?;
+        let first = repo.commit("[seed-primary-#1] one", "2026-01-01T00:00:00Z")?;
+        let [kind, _] = operator_kinds();
+        let ctx = fx.operator(kind, PROJECT);
+        let result = auto_link(
+            &fx.pool,
+            Actor::External(&ctx),
+            &request(CALLER, None, None),
+            &repo.backend(),
+        )
+        .await?;
+        assert_eq!(
+            serde_json::to_value(&result)?,
+            json!({
+                "linked_tasks": {"#1": [&first]},
+                "total_linked": 1, "skipped": 0, "skipped_refs": {},
+            })
+        );
+        assert_eq!(linked(&fx.client, ROOT).await?, json!([&first]));
+        Ok(())
+    })
+}
+
+#[test]
+fn public_wrappers_refuse_by_actor_before_any_scan() -> Result<()> {
+    with_fixture(async |fx| {
+        let repo = CheckoutRepo::init(&fx.checkout)?;
+        repo.commit("[seed-primary-#1] one", "2026-01-01T00:00:00Z")?;
+        // The session-end lane takes no task filter.
+        let (code, message) =
+            refusal(auto_link_commits(&fx.pool, &request(ENDED, Some("#1"), None)).await);
+        assert_eq!(code, SCOPE_MISMATCH);
+        assert_eq!(message, "The session-end auto-link takes no task filter.");
+        // The tool lane needs the dispatcher's verified caller.
+        let anonymous = fx.tool(None, CALLER);
+        let (code, message) = refusal(
+            auto_link_session_commits(&fx.pool, &anonymous, &request(CALLER, None, None)).await,
+        );
+        assert_eq!(code, CALLER_REQUIRED);
+        assert_eq!(message, "auto_link_commits needs a verified caller.");
+        assert_eq!(linked(&fx.client, ROOT).await?, json!([]));
+        Ok(())
+    })
+}
