@@ -1,5 +1,6 @@
 //! Read-side contracts for the daemon's Tasks family.
 
+pub mod commits;
 pub mod detail;
 pub mod diff;
 pub mod family;
