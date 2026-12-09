@@ -84,6 +84,10 @@
     "rules": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "chat": {
+      "parity": "proxy",
+      "origin": "python"
     }
   }
 }

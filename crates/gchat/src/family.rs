@@ -101,7 +101,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
         &["/api/chat"]
     }
 
+    // Empty until `start` has run, which only a Native or Compare entry does: the shipped
+    // Proxy family declares no native surface.
     fn router(&self) -> Router<S> {
+        if self.services().is_none() {
+            return Router::new();
+        }
         Router::new().route(
             routes::HISTORY_ROUTE,
             any(|request| routes::serve(&CHAT, request)),
