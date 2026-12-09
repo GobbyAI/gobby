@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "tasks.validation-history.unknown-task",
+      "surface": "MCP gobby-tasks-ops:get_validation_history",
+      "behaviour": "Python CLI validation_history_impl returns immediately without emitting a JSON result when resolve_task_id does not resolve the task (src/gobby/cli/tasks/_crud_detail.py:61-102, especially 65-68). The native operator extension returns a typed not-found error instead.",
+      "decision": "#25971, ruling 76e5a9db amendment A",
+      "replacement": "WriteError::NotFound for an unresolved task; no history read or mutation. Lane-local fixture only, pending activation and S7 reconciliation (D84)."
+    }
+  ]
+}
