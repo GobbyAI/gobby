@@ -5,5 +5,6 @@
 pub mod admission;
 pub mod effects;
 pub mod family;
+pub mod messaging;
 
 pub use family::{CHECKOUTS, CheckoutsFamily};
