@@ -70,21 +70,37 @@ pub enum FallbackCompileErrorKind {
     Other,
 }
 
-/// Both engines rejected the pattern. The error retains only source-free details.
+/// Why a user pattern was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompatibleReason {
+    /// Both engines rejected the pattern.
+    Engines {
+        linear: LinearCompileErrorKind,
+        fallback: FallbackCompileErrorKind,
+    },
+    /// A backreference sits where IGNORECASE applies. Python compares the captured text
+    /// case-insensitively there, which neither native engine does.
+    CaseInsensitiveBackreference,
+}
+
+/// A refused user pattern. The error retains only source-free details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PatternIncompatible {
-    pub linear: LinearCompileErrorKind,
-    pub fallback: FallbackCompileErrorKind,
+    pub reason: IncompatibleReason,
     pub verbose: bool,
 }
 
 impl fmt::Display for PatternIncompatible {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "pattern rejected by both regex engines (linear {:?}, fallback {:?})",
-            self.linear, self.fallback
-        )
+        match self.reason {
+            IncompatibleReason::Engines { linear, fallback } => write!(
+                f,
+                "pattern rejected by both regex engines (linear {linear:?}, fallback {fallback:?})"
+            ),
+            IncompatibleReason::CaseInsensitiveBackreference => {
+                f.write_str("pattern refused: case-insensitive backreference")
+            }
+        }
     }
 }
 
@@ -119,21 +135,34 @@ pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
     let python::Translated {
         pattern,
         final_newline,
+        case_insensitive_backreference,
     } = python::translate(pattern);
+    if case_insensitive_backreference {
+        return Err(PatternIncompatible {
+            reason: IncompatibleReason::CaseInsensitiveBackreference,
+            verbose,
+        });
+    }
     let engine = match regex::Regex::new(&pattern) {
         Ok(regex) => CompiledEngine::Linear(regex),
         Err(linear) => {
             let regex =
                 fancy_regex::Regex::new(&pattern).map_err(|fallback| PatternIncompatible {
-                    linear: match linear {
-                        regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
-                        regex::Error::CompiledTooBig(_) => LinearCompileErrorKind::CompiledTooBig,
-                        _ => LinearCompileErrorKind::Other,
-                    },
-                    fallback: match fallback {
-                        fancy_regex::Error::ParseError(..) => FallbackCompileErrorKind::Parse,
-                        fancy_regex::Error::CompileError(_) => FallbackCompileErrorKind::Compile,
-                        _ => FallbackCompileErrorKind::Other,
+                    reason: IncompatibleReason::Engines {
+                        linear: match linear {
+                            regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
+                            regex::Error::CompiledTooBig(_) => {
+                                LinearCompileErrorKind::CompiledTooBig
+                            }
+                            _ => LinearCompileErrorKind::Other,
+                        },
+                        fallback: match fallback {
+                            fancy_regex::Error::ParseError(..) => FallbackCompileErrorKind::Parse,
+                            fancy_regex::Error::CompileError(_) => {
+                                FallbackCompileErrorKind::Compile
+                            }
+                            _ => FallbackCompileErrorKind::Other,
+                        },
                     },
                     verbose,
                 })?;

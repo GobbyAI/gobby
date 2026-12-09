@@ -49,6 +49,9 @@ pub(super) struct Translated<'a> {
     pub(super) pattern: Cow<'a, str>,
     /// The pattern's last group is the hidden final newline of a trailing `$`.
     pub(super) final_newline: bool,
+    /// A backreference sits where IGNORECASE applies, which the native engines cannot read
+    /// as Python does.
+    pub(super) case_insensitive_backreference: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -79,11 +82,16 @@ impl Edit {
 }
 
 pub(super) fn translate(pattern: &str) -> Translated<'_> {
-    let (edits, branch_ends) = scan(pattern);
+    let Scan {
+        edits,
+        branch_ends,
+        case_insensitive_backreference,
+    } = scan(pattern);
     if edits.is_empty() {
         return Translated {
             pattern: Cow::Borrowed(pattern),
             final_newline: false,
+            case_insensitive_backreference,
         };
     }
     let mut ends = edits.iter().filter_map(|edit| match *edit {
@@ -123,23 +131,33 @@ pub(super) fn translate(pattern: &str) -> Translated<'_> {
     Translated {
         pattern: Cow::Owned(rewritten),
         final_newline,
+        case_insensitive_backreference,
     }
 }
 
-/// The edits of `pattern` in order, and where each top-level branch ends: at each top-level
-/// `|`, then at the end of the pattern.
-fn scan(pattern: &str) -> (Vec<Edit>, Vec<usize>) {
+struct Scan {
+    edits: Vec<Edit>,
+    /// Where each top-level branch ends: at each top-level `|`, then at the end of the pattern.
+    branch_ends: Vec<usize>,
+    case_insensitive_backreference: bool,
+}
+
+/// The edits of `pattern` in order, its top-level branch ends, and whether a backreference
+/// sits where IGNORECASE applies.
+fn scan(pattern: &str) -> Scan {
     let bytes = pattern.as_bytes();
     let after = |tail: &[u8]| bytes.len() - tail.len();
     let mut edits = Vec::new();
     let mut branch_ends = Vec::new();
+    let mut case_insensitive_backreference = false;
     let mut scopes = vec![Flags::default()];
     let mut at = 0;
     while let Some(c) = pattern[at..].chars().next() {
         let flags = *scopes.last().unwrap_or(&Flags::default());
         let next = at + c.len_utf8();
         at = match (c, &bytes[next..]) {
-            ('\\', _) => {
+            ('\\', tail) => {
+                case_insensitive_backreference |= flags.ignore_case && backreference(tail);
                 let (len, text) = escape(&pattern[at..], flags);
                 if let Some(text) = text {
                     edits.push(Edit::Replace { at, len, text });
@@ -158,7 +176,10 @@ fn scan(pattern: &str) -> (Vec<Edit>, Vec<usize>) {
                 at + len
             }
             ('(', [b'?', b'#', comment @ ..]) => after(after_unescaped(comment, b')')),
-            ('(', [b'?', b'P', b'=', name @ ..]) => after(after_unescaped(name, b')')),
+            ('(', [b'?', b'P', b'=', name @ ..]) => {
+                case_insensitive_backreference |= flags.ignore_case;
+                after(after_unescaped(name, b')'))
+            }
             ('(', [b'?', b'P', b'<', name @ ..]) => {
                 scopes.push(flags);
                 after(after_unescaped(name, b'>'))
@@ -225,7 +246,21 @@ fn scan(pattern: &str) -> (Vec<Edit>, Vec<usize>) {
         };
     }
     branch_ends.push(pattern.len());
-    (edits, branch_ends)
+    Scan {
+        edits,
+        branch_ends,
+        case_insensitive_backreference,
+    }
+}
+
+/// Whether the escape whose text follows the `\` is a numbered backreference: Python reads
+/// `\1`..`\99`, except three octal digits, which are a character (`sre_parse._escape`).
+fn backreference(escaped: &[u8]) -> bool {
+    match escaped {
+        [b'0'..=b'7', b'0'..=b'7', b'0'..=b'7', ..] => false,
+        [b'1'..=b'9', ..] => true,
+        _ => false,
+    }
 }
 
 /// Native text for a literal character outside an escape, if Python reads it differently.
@@ -601,5 +636,21 @@ mod tests {
         assert_eq!(translated("[a-z0-9_]").0, "[a-z0-9_]");
         assert_eq!(translated(r"[\]-a]").0, r"[\]-a]");
         assert_eq!(translated("[a").0, "[a");
+    }
+
+    #[test]
+    fn backreferences_where_ignorecase_applies_are_flagged() {
+        let folded = |pattern| translate(pattern).case_insensitive_backreference;
+        assert!(folded(r"(?i)(a)\1"));
+        assert!(folded(r"(?i)(?P<n>a)(?P=n)"));
+        assert!(folded(r"(a)(?i:\1)"));
+        assert!(folded(r"(?ai)(a)\1"));
+        assert!(!folded(r"(a)\1"));
+        assert!(!folded(r"(?i:(a))\1"));
+        assert!(!folded(r"(?i)(a)(?-i:\1)"));
+        // Three octal digits are a character, `\0` is octal, and a class escape is no reference.
+        assert!(!folded(r"(?i)(a)\101"));
+        assert!(!folded(r"(?i)\0"));
+        assert!(!folded(r"(?i)(a)[\1]"));
     }
 }
