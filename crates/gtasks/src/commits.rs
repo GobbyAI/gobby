@@ -38,7 +38,11 @@ pub struct AutoLinkResult {
 pub enum CommitError {
     Database(tokio_postgres::Error),
     Transaction(TransactionError),
-    Refused { code: &'static str, message: String },
+    Refused {
+        code: &'static str,
+        message: String,
+        details: Option<serde_json::Value>,
+    },
     Git(String),
 }
 
