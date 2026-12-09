@@ -1,0 +1,593 @@
+//! Python `re` syntax spelled for the native engines. `compile()` rewrites a user pattern
+//! wherever Python reads it differently from the regex crates:
+//!
+//! - End anchors. Outside multiline mode, Python's `$` matches at the end of the subject or
+//!   before a final newline, and `\Z` only at the very end; both native engines read `$` as the
+//!   very end and lack `\Z`. When every top-level branch ends in a top-level `$` and the pattern
+//!   has no other `$`, those anchors become one trailing `(\n)?\z` group around the whole
+//!   pattern, which the compiled pattern hides, so the linear engine still serves it. Any other
+//!   `$` becomes the lookahead `(?=\n?\z)`, which only the fallback engine accepts.
+//! - Whitespace. Python's `\s` also matches the separators `\x1c` to `\x1f`.
+//! - ASCII scope. The regex crates have no `a` flag. Under it, `\w`, `\d`, `\s` and their
+//!   complements become explicit ASCII classes, and `\b` and `\B` the ASCII boundaries.
+//! - Case. Under IGNORECASE, Python treats `I`, `i`, `İ` and `ı` as one letter, while the regex
+//!   crates pair only `I` with `i`. This is the only difference between the two case tables.
+//!   Under IGNORECASE and the ASCII flag together, Python folds ASCII letters only, so there the
+//!   regex crates' case folding is turned off and each ASCII letter is spelled with its pair.
+//! - Verbose whitespace. Python's verbose flag skips only ASCII whitespace, and never inside a
+//!   class. The regex crates skip all Unicode whitespace, inside classes too.
+//!
+//! A `$` or escape inside a comment, and the text of a group name, are left as Python reads them.
+
+use std::borrow::Cow;
+
+use super::after_unescaped;
+
+const LOOKAHEAD_END: &str = r"(?=\n?\z)";
+const HIDDEN_FINAL_NEWLINE: &str = r")(\n)?\z";
+/// Python's `\s` in Unicode mode, as one class body.
+const UNICODE_SPACE: &str = r"\s\x1C-\x1F";
+/// Python's `\s` under the ASCII flag, as one class body.
+const ASCII_SPACE: &str = r"\t\n\x0B\x0C\r\x20";
+const ASCII_WORD: &str = "0-9A-Za-z_";
+const ASCII_DIGIT: &str = "0-9";
+/// The letters Python's IGNORECASE folds together, beyond the regex crates' `I` and `i`.
+const DOTTED_I: [char; 4] = ['I', 'i', '\u{130}', '\u{131}'];
+const ANY_DOTTED_I: &str = "[Ii\u{130}\u{131}]";
+/// The whitespace Python's verbose flag skips outside a class.
+const VERBOSE_SKIPPED: [char; 6] = [' ', '\t', '\n', '\r', '\x0B', '\x0C'];
+
+/// A pattern spelled for the native engines.
+pub(super) struct Translated<'a> {
+    pub(super) pattern: Cow<'a, str>,
+    /// The pattern's last group is the hidden final newline of a trailing `$`.
+    pub(super) final_newline: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    multiline: bool,
+    verbose: bool,
+    ignore_case: bool,
+    ascii: bool,
+}
+
+enum Edit {
+    /// A `$` end anchor at this byte, and whether it sits at top level.
+    End { at: usize, top_level: bool },
+    /// Native text for the `len` bytes of Python syntax at `at`.
+    Replace {
+        at: usize,
+        len: usize,
+        text: Cow<'static, str>,
+    },
+}
+
+impl Edit {
+    fn at(&self) -> usize {
+        match self {
+            Self::End { at, .. } | Self::Replace { at, .. } => *at,
+        }
+    }
+}
+
+pub(super) fn translate(pattern: &str) -> Translated<'_> {
+    let (edits, branch_ends) = scan(pattern);
+    if edits.is_empty() {
+        return Translated {
+            pattern: Cow::Borrowed(pattern),
+            final_newline: false,
+        };
+    }
+    let mut ends = edits.iter().filter_map(|edit| match *edit {
+        Edit::End { at, top_level } => Some((at, top_level)),
+        Edit::Replace { .. } => None,
+    });
+    // Each top-level branch, in order, ends in its own top-level `$`, and no other `$` exists.
+    let final_newline = branch_ends.iter().all(|&branch_end| {
+        ends.next()
+            .is_some_and(|(at, top_level)| top_level && at + 1 == branch_end)
+    }) && ends.next().is_none();
+    let mut rewritten = String::with_capacity(pattern.len() + 16);
+    if final_newline {
+        rewritten.push_str("(?:");
+    }
+    let mut copied = 0;
+    for edit in &edits {
+        rewritten.push_str(&pattern[copied..edit.at()]);
+        copied = edit.at()
+            + match edit {
+                Edit::End { .. } => {
+                    if !final_newline {
+                        rewritten.push_str(LOOKAHEAD_END);
+                    }
+                    1
+                }
+                Edit::Replace { len, text, .. } => {
+                    rewritten.push_str(text);
+                    *len
+                }
+            };
+    }
+    rewritten.push_str(&pattern[copied..]);
+    if final_newline {
+        rewritten.push_str(HIDDEN_FINAL_NEWLINE);
+    }
+    Translated {
+        pattern: Cow::Owned(rewritten),
+        final_newline,
+    }
+}
+
+/// The edits of `pattern` in order, and where each top-level branch ends: at each top-level
+/// `|`, then at the end of the pattern.
+fn scan(pattern: &str) -> (Vec<Edit>, Vec<usize>) {
+    let bytes = pattern.as_bytes();
+    let after = |tail: &[u8]| bytes.len() - tail.len();
+    let mut edits = Vec::new();
+    let mut branch_ends = Vec::new();
+    let mut scopes = vec![Flags::default()];
+    let mut at = 0;
+    while let Some(c) = pattern[at..].chars().next() {
+        let flags = *scopes.last().unwrap_or(&Flags::default());
+        let next = at + c.len_utf8();
+        at = match (c, &bytes[next..]) {
+            ('\\', _) => {
+                let (len, text) = escape(&pattern[at..], flags);
+                if let Some(text) = text {
+                    edits.push(Edit::Replace { at, len, text });
+                }
+                at + len
+            }
+            ('[', _) => {
+                let (len, text) = class(&pattern[at..], flags);
+                if let Some(text) = text {
+                    edits.push(Edit::Replace {
+                        at,
+                        len,
+                        text: Cow::Owned(text),
+                    });
+                }
+                at + len
+            }
+            ('(', [b'?', b'#', comment @ ..]) => after(after_unescaped(comment, b')')),
+            ('(', [b'?', b'P', b'=', name @ ..]) => after(after_unescaped(name, b')')),
+            ('(', [b'?', b'P', b'<', name @ ..]) => {
+                scopes.push(flags);
+                after(after_unescaped(name, b'>'))
+            }
+            ('(', [b'?', group @ ..]) => match flag_group(group, flags) {
+                Some(found) => {
+                    if found.ascii || (found.names_case && found.flags.ascii) {
+                        let head = &pattern[next + 1..next + 1 + found.len];
+                        edits.push(Edit::Replace {
+                            at,
+                            len: 2 + found.len,
+                            text: Cow::Owned(native_flags(head, &found)),
+                        });
+                    }
+                    if found.scoped {
+                        scopes.push(found.flags);
+                    } else if let Some(scope) = scopes.last_mut() {
+                        *scope = found.flags;
+                    }
+                    next + 1 + found.len
+                }
+                None => {
+                    scopes.push(flags);
+                    next
+                }
+            },
+            ('(', _) => {
+                scopes.push(flags);
+                next
+            }
+            (')', _) => {
+                if scopes.len() > 1 {
+                    scopes.pop();
+                }
+                next
+            }
+            ('|', _) => {
+                if scopes.len() == 1 {
+                    branch_ends.push(at);
+                }
+                next
+            }
+            ('#', tail) if flags.verbose => tail
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |end| next + end + 1),
+            ('$', _) if !flags.multiline => {
+                edits.push(Edit::End {
+                    at,
+                    top_level: scopes.len() == 1,
+                });
+                next
+            }
+            (c, _) => {
+                if let Some(text) = literal(c, flags, false) {
+                    edits.push(Edit::Replace {
+                        at,
+                        len: c.len_utf8(),
+                        text: Cow::Owned(text),
+                    });
+                }
+                next
+            }
+        };
+    }
+    branch_ends.push(pattern.len());
+    (edits, branch_ends)
+}
+
+/// Native text for a literal character outside an escape, if Python reads it differently.
+fn literal(c: char, flags: Flags, in_class: bool) -> Option<String> {
+    if flags.verbose && c.is_whitespace() && (in_class || !VERBOSE_SKIPPED.contains(&c)) {
+        return Some(format!(r"\x{{{:X}}}", u32::from(c)));
+    }
+    if flags.verbose && in_class && c == '#' {
+        return Some(r"\#".to_owned());
+    }
+    if in_class {
+        return None;
+    }
+    if folds_ascii_only(flags) && c.is_ascii_alphabetic() {
+        return Some(ascii_pair(c));
+    }
+    (folds_dotted_i(flags) && DOTTED_I.contains(&c)).then(|| ANY_DOTTED_I.to_owned())
+}
+
+fn folds_dotted_i(flags: Flags) -> bool {
+    flags.ignore_case && !flags.ascii
+}
+
+/// Python folds only ASCII letters here, so the native text turns the crates' folding off.
+fn folds_ascii_only(flags: Flags) -> bool {
+    flags.ignore_case && flags.ascii
+}
+
+/// An ASCII letter and its other case, as one class.
+fn ascii_pair(c: char) -> String {
+    format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+}
+
+/// The native text of a flag group that names the ASCII flag, or names IGNORECASE under it:
+/// without `a`, and with the crates' `i` on only where Python folds beyond ASCII.
+fn native_flags(head: &str, found: &FlagGroup) -> String {
+    let (body, terminator) = head.split_at(head.len() - 1);
+    let (mut on, mut off) = (String::new(), String::new());
+    let mut enable = true;
+    for flag in body.chars() {
+        match flag {
+            '-' => enable = false,
+            'a' | 'i' => {}
+            flag if enable => on.push(flag),
+            flag => off.push(flag),
+        }
+    }
+    if found.names_case || found.flags.ignore_case {
+        if folds_dotted_i(found.flags) {
+            on.push('i');
+        } else {
+            off.push('i');
+        }
+    }
+    match (on.is_empty(), off.is_empty(), terminator) {
+        (true, true, ")") => String::new(),
+        (_, true, _) => format!("(?{on}{terminator}"),
+        _ => format!("(?{on}-{off}{terminator}"),
+    }
+}
+
+/// The byte length of the escape at the start of `text`, and its native text outside a class
+/// if Python reads it differently.
+fn escape(text: &str, flags: Flags) -> (usize, Option<Cow<'static, str>>) {
+    let Some(c) = text[1..].chars().next() else {
+        return (1, None);
+    };
+    let len = 1 + c.len_utf8();
+    let replacement = match (c, flags.ascii) {
+        ('Z', _) => r"\z",
+        ('s', false) => r"[\s\x1C-\x1F]",
+        ('S', false) => r"[^\s\x1C-\x1F]",
+        ('s', true) => r"(?-i:[\t\n\x0B\x0C\r\x20])",
+        ('S', true) => r"(?-i:[^\t\n\x0B\x0C\r\x20])",
+        ('w', true) => "(?-i:[0-9A-Za-z_])",
+        ('W', true) => "(?-i:[^0-9A-Za-z_])",
+        ('d', true) => "(?-i:[0-9])",
+        ('D', true) => "(?-i:[^0-9])",
+        ('b', true) => r"(?-u:\b)",
+        ('B', true) => r"(?-u:\B)",
+        ('N', _) if text[len..].starts_with('{') => {
+            return (len + after_brace(&text[len..]), None);
+        }
+        ('x' | 'u' | 'U', _) => {
+            let digits = match c {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let hex = text.get(len..len + digits);
+            let value = hex
+                .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .and_then(char::from_u32);
+            return match value {
+                Some(value) if folds_dotted_i(flags) && DOTTED_I.contains(&value) => {
+                    (len + digits, Some(Cow::Borrowed(ANY_DOTTED_I)))
+                }
+                Some(value) if folds_ascii_only(flags) && value.is_ascii_alphabetic() => {
+                    (len + digits, Some(Cow::Owned(ascii_pair(value))))
+                }
+                Some(_) => (len + digits, None),
+                None => (len, None),
+            };
+        }
+        (c, _) if !c.is_ascii() && folds_dotted_i(flags) && DOTTED_I.contains(&c) => ANY_DOTTED_I,
+        _ => return (len, None),
+    };
+    (len, Some(Cow::Borrowed(replacement)))
+}
+
+/// The byte length up to and including the `}` that closes the `{` at the start of `text`.
+fn after_brace(text: &str) -> usize {
+    text.find('}').map_or(text.len(), |end| end + 1)
+}
+
+/// Native text inside a class for the escape at the start of `text`, and its byte length.
+fn class_escape(text: &str, flags: Flags) -> (usize, Cow<'_, str>) {
+    let Some(c) = text[1..].chars().next() else {
+        return (1, Cow::Borrowed(text));
+    };
+    let len = 1 + c.len_utf8();
+    let replacement = match (c, flags.ascii) {
+        ('s', false) => UNICODE_SPACE,
+        ('S', false) => r"[^\s\x1C-\x1F]",
+        ('s', true) => ASCII_SPACE,
+        ('S', true) => r"[^\t\n\x0B\x0C\r\x20]",
+        ('w', true) => ASCII_WORD,
+        ('W', true) => "[^0-9A-Za-z_]",
+        ('d', true) => ASCII_DIGIT,
+        ('D', true) => "[^0-9]",
+        _ => return (len, Cow::Borrowed(&text[..len])),
+    };
+    (len, Cow::Borrowed(replacement))
+}
+
+/// The byte length of the class at the start of `text`, and its native text if Python reads
+/// it differently. An unclosed class runs to the end and is left for the engines to refuse.
+fn class(text: &str, flags: Flags) -> (usize, Option<String>) {
+    let mut head = 1;
+    if text[head..].starts_with('^') {
+        head += 1;
+    }
+    let mut body = String::new();
+    let mut changed = false;
+    let mut at = head;
+    if text[at..].starts_with(']') {
+        body.push(']');
+        at += 1;
+    }
+    loop {
+        let Some(c) = text[at..].chars().next() else {
+            return (text.len(), None);
+        };
+        match c {
+            ']' => break,
+            '\\' => {
+                let (len, native) = class_escape(&text[at..], flags);
+                changed |= native != text[at..at + len];
+                body.push_str(&native);
+                at += len;
+            }
+            c => {
+                match literal(c, flags, true) {
+                    Some(native) => {
+                        changed = true;
+                        body.push_str(&native);
+                    }
+                    None => body.push(c),
+                }
+                at += c.len_utf8();
+            }
+        }
+    }
+    let head_text = &text[..head];
+    // A leading `^` in the body is a literal once the body is nested.
+    let nested = match body.strip_prefix('^') {
+        Some(rest) => format!(r"[\^{rest}]"),
+        None => format!("[{body}]"),
+    };
+    let folded = if folds_dotted_i(flags) {
+        let holds = members(&format!("(?i:{nested})"), &DOTTED_I)
+            .next()
+            .is_some();
+        holds.then(|| "\u{130}\u{131}".to_owned())
+    } else if folds_ascii_only(flags) {
+        let letters: Vec<char> = ('A'..='Z').chain('a'..='z').collect();
+        let pairs: String = members(&nested, &letters)
+            .map(|c| {
+                if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        (!pairs.is_empty()).then_some(pairs)
+    } else {
+        None
+    };
+    let native = match folded {
+        // The body nests as its own class, so the added letters never join one of its ranges.
+        Some(added) => Some(format!("{head_text}{nested}{added}]")),
+        None => changed.then(|| format!("{head_text}{body}]")),
+    };
+    (at + 1, native)
+}
+
+/// The characters of `candidates` that the class `class`, read by the linear engine, holds.
+/// A class the engine refuses holds none; the whole pattern is then refused anyway.
+fn members<'a>(class: &str, candidates: &'a [char]) -> impl Iterator<Item = char> + 'a {
+    let class = regex::Regex::new(class).ok();
+    candidates.iter().copied().filter(move |&c| {
+        class
+            .as_ref()
+            .is_some_and(|class| class.is_match(c.encode_utf8(&mut [0; 4])))
+    })
+}
+
+/// An inline flag group after `(?`.
+struct FlagGroup {
+    flags: Flags,
+    /// The flags scope a group (`(?i:`) rather than the enclosing one (`(?i)`).
+    scoped: bool,
+    /// Whether the group names the ASCII flag, which the native engines lack.
+    ascii: bool,
+    /// Whether the group names IGNORECASE, on or off.
+    names_case: bool,
+    /// The byte length after `(?`, terminator included.
+    len: usize,
+}
+
+fn flag_group(group: &[u8], flags: Flags) -> Option<FlagGroup> {
+    let mut next = flags;
+    let mut enable = true;
+    let mut ascii = false;
+    let mut names_case = false;
+    for (index, &byte) in group.iter().enumerate() {
+        match byte {
+            b'-' if enable => enable = false,
+            b'm' => next.multiline = enable,
+            b'x' => next.verbose = enable,
+            b'i' => {
+                names_case = true;
+                next.ignore_case = enable;
+            }
+            b'a' => {
+                ascii = true;
+                next.ascii = enable;
+            }
+            b'L' | b's' | b'u' => {}
+            b':' | b')' => {
+                return Some(FlagGroup {
+                    flags: next,
+                    scoped: byte == b':',
+                    ascii,
+                    names_case,
+                    len: index + 1,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::translate;
+
+    fn translated(pattern: &str) -> (String, bool) {
+        let translated = translate(pattern);
+        (translated.pattern.into_owned(), translated.final_newline)
+    }
+
+    #[test]
+    fn trailing_top_level_end_hides_a_final_newline_group() {
+        assert_eq!(
+            translated("^git push$"),
+            (r"(?:^git push)(\n)?\z".into(), true)
+        );
+        assert_eq!(translated("a|b$"), (r"a|b(?=\n?\z)".into(), false));
+        assert_eq!(translated("^a$|^b$"), (r"(?:^a|^b)(\n)?\z".into(), true));
+        assert_eq!(
+            translated("a$b|c$"),
+            (r"a(?=\n?\z)b|c(?=\n?\z)".into(), false)
+        );
+        assert_eq!(translated("(a$)"), (r"(a(?=\n?\z))".into(), false));
+    }
+
+    #[test]
+    fn literal_and_multiline_dollars_stay() {
+        for pattern in [
+            r"a\$",
+            "[$]",
+            "[]$]",
+            "(?m)a$",
+            "(?m:a$)",
+            "(?#$)a",
+            "(?x)a # $\n",
+        ] {
+            assert_eq!(translated(pattern), (pattern.into(), false), "{pattern}");
+        }
+        assert_eq!(
+            translated("(?m:a$)b$"),
+            (r"(?:(?m:a$)b)(\n)?\z".into(), true)
+        );
+        assert_eq!(
+            translated("(?m)(?-m:a$)"),
+            (r"(?m)(?-m:a(?=\n?\z))".into(), false)
+        );
+    }
+
+    #[test]
+    fn python_strict_end_is_the_native_strict_end() {
+        assert_eq!(translated(r"a\Z"), (r"a\z".into(), false));
+        assert_eq!(translated(r"a\\Z"), (r"a\\Z".into(), false));
+        assert_eq!(translated(r"[\Z]"), (r"[\Z]".into(), false));
+    }
+
+    #[test]
+    fn python_space_includes_the_separators() {
+        assert_eq!(translated(r"a\sb").0, r"a[\s\x1C-\x1F]b");
+        assert_eq!(translated(r"\S").0, r"[^\s\x1C-\x1F]");
+        assert_eq!(translated(r"[\s,]").0, r"[\s\x1C-\x1F,]");
+        assert_eq!(translated(r"[^\S]").0, r"[^[^\s\x1C-\x1F]]");
+    }
+
+    #[test]
+    fn ascii_scope_spells_ascii_classes() {
+        assert_eq!(
+            translated(r"(?a:^\w+)$").0,
+            r"(?:(?:^(?-i:[0-9A-Za-z_])+))(\n)?\z"
+        );
+        assert_eq!(translated(r"(?a)\d\b").0, r"(?-i:[0-9])(?-u:\b)");
+        assert_eq!(translated(r"(?ai)[\s]").0, r"(?-i)[\t\n\x0B\x0C\r\x20]");
+    }
+
+    #[test]
+    fn ascii_ignore_case_folds_ascii_letters_only() {
+        assert_eq!(translated("(?ai)k\u{e9}").0, "(?-i)[kK]\u{e9}");
+        assert_eq!(translated("(?i)(?a:k)s").0, "(?i)(?-i:[kK])s");
+        assert_eq!(translated("(?a)(?i:s)").0, "(?-i:[sS])");
+        assert_eq!(translated("(?ai)(?-i:k)").0, "(?-i)(?-i:k)");
+        assert_eq!(translated(r"(?ai)\x4B").0, "(?-i)[kK]");
+        assert_eq!(translated("(?ai)[a-c]").0, "(?-i)[[a-c]ABC]");
+        assert_eq!(translated("(?ai)[^K-]").0, "(?-i)[^[K-]k]");
+        assert_eq!(translated("(?ai)[^^]").0, "(?-i)[^^]");
+        assert_eq!(translated("(?ai)[^^k]").0, r"(?-i)[^[\^k]K]");
+        assert_eq!(translated("(?ai-x:[1])").0, "(?-xi:[1])");
+    }
+
+    #[test]
+    fn ignore_case_folds_the_dotted_i_letters() {
+        assert_eq!(translated("(?i)[a-z]").0, "(?i)[[a-z]\u{130}\u{131}]");
+        assert_eq!(translated("(?i)[i-]").0, "(?i)[[i-]\u{130}\u{131}]");
+        assert_eq!(translated("(?i)[^a-h]").0, "(?i)[^a-h]");
+        assert_eq!(translated("(?i)pi").0, "(?i)p[Ii\u{130}\u{131}]");
+        assert_eq!(translated(r"(?i)\x49").0, "(?i)[Ii\u{130}\u{131}]");
+        assert_eq!(translated("(?i)(?P<id>x)(?P=id)").0, "(?i)(?P<id>x)(?P=id)");
+        assert_eq!(translated("pi[i]").0, "pi[i]");
+        assert_eq!(translated("(?ai)i").0, "(?-i)[iI]");
+    }
+
+    #[test]
+    fn verbose_keeps_class_whitespace_and_unicode_spaces() {
+        assert_eq!(translated("(?x)[ a]").0, r"(?x)[\x{20}a]");
+        assert_eq!(translated("(?x)[#]").0, r"(?x)[\#]");
+        assert_eq!(translated("(?x)a\u{a0}b").0, r"(?x)a\x{A0}b");
+        assert_eq!(translated("(?x)a b").0, "(?x)a b");
+    }
+}

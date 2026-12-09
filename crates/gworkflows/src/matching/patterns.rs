@@ -1,6 +1,6 @@
 //! Compiled user patterns use the linear regex engine first.
 
-mod anchors;
+mod python;
 
 use std::error::Error;
 use std::fmt;
@@ -22,7 +22,7 @@ enum CompiledEngine {
 pub struct CompiledPattern {
     engine: CompiledEngine,
     verbose: bool,
-    /// The last native group is the hidden final newline of a trailing `$` (see `anchors`).
+    /// The last native group is the hidden final newline of a trailing `$` (see `python`).
     final_newline: bool,
 }
 
@@ -112,14 +112,14 @@ impl fmt::Display for PatternRuntimeError {
 
 impl Error for PatternRuntimeError {}
 
-/// Compile the user pattern with Python's end anchors, trying the fallback only on a
+/// Compile the user pattern as Python reads it (see `python`), trying the fallback only on a
 /// linear-engine error.
 pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
     let verbose = uses_verbose_flag(pattern);
-    let anchors::Anchored {
+    let python::Translated {
         pattern,
         final_newline,
-    } = anchors::python_anchors(pattern);
+    } = python::translate(pattern);
     let engine = match regex::Regex::new(&pattern) {
         Ok(regex) => CompiledEngine::Linear(regex),
         Err(linear) => {
