@@ -38,6 +38,7 @@ pub fn classify_end_status(
 /// Local lifecycle port diagnostic. Service-specific errors stay at the binding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LifecycleError {
+    /// The local port is unavailable; for terminal lifecycle requests this is deferred.
     Unavailable,
 }
 
@@ -99,10 +100,13 @@ pub struct AgentRunTerminationRequest<'a> {
     pub turns_used: u64,
 }
 
-/// Persisted status reported by the eventual owner, not inferred by ingress.
+/// Terminal lifecycle outcome reported by the eventual owner, not inferred by ingress.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RunTerminalOutcome {
-    pub persisted_status: String,
+pub enum RunTerminalOutcome {
+    Terminated { persisted_status: String },
+    AlreadyTerminal { status: String },
+    OwnedByTerminator,
+    NotFound,
 }
 
 /// Provisional async port shape only. No service is bound here.
@@ -110,5 +114,5 @@ pub trait AgentRunTermination {
     fn terminate(
         &self,
         request: AgentRunTerminationRequest<'_>,
-    ) -> impl std::future::Future<Output = Result<Option<RunTerminalOutcome>, LifecycleError>>;
+    ) -> impl std::future::Future<Output = Result<RunTerminalOutcome, LifecycleError>> + Send;
 }
