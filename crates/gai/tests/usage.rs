@@ -540,3 +540,99 @@ async fn usage_refresh_is_single_flight() {
     );
     assert_eq!(results, expected["results"].as_array().unwrap()[1..]);
 }
+
+#[tokio::test]
+async fn opaque_details_survive_native_cas() {
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url()).unwrap();
+        client.batch_execute(SEED).unwrap();
+        Some(database)
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ai-usage-opaque-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap(),
+    );
+    let now = instant("2026-08-30T12:00:00+00:00");
+    let clock = Arc::new(StepClock(Mutex::new(now)));
+    let service = UsageService::new(Arc::clone(&pool), MACHINE_ID).with_clock(clock);
+    let mut reading = json!({
+        "op": "observe",
+        "provider": "codex",
+        "source_version": "0.150.0",
+        "windows": [{
+            "limit_id": "weekly",
+            "used": 55,
+            "resets_at": "2026-09-06T12:00:00+00:00"
+        }]
+    });
+    service.observe(&observation(&reading, now)).await.unwrap();
+
+    // A peer writer adds a future details section that the current native reducer
+    // does not own, and advances the row revision before the next native write.
+    let opaque = json!({
+        "fixture_future_section": {"items": [1, null, {"label": "ordinary data"}]},
+        "fixture_future_flag": true
+    });
+    let peer_revision: i64 = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "UPDATE provider_capacity_snapshots
+             SET details = details || $1::text::jsonb,
+                 observed_at = observed_at + interval '1 microsecond'
+             WHERE machine_id = $2::text::uuid AND provider = 'codex'
+             RETURNING (extract(epoch FROM observed_at) * 1000000)::bigint",
+            &[&opaque.to_string(), &MACHINE_ID],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(peer_revision, now.next().micros());
+
+    reading["windows"][0]["used"] = json!(65);
+    let updated = service
+        .observe(&observation(&reading, now.next()))
+        .await
+        .unwrap();
+    assert_eq!(updated.windows[0].used, 65.0);
+    let row = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT details::text, (extract(epoch FROM observed_at) * 1000000)::bigint
+             FROM provider_capacity_snapshots
+             WHERE machine_id = $1::text::uuid AND provider = 'codex'",
+            &[&MACHINE_ID],
+        )
+        .await
+        .unwrap();
+    let details: Value = serde_json::from_str(&row.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        details["fixture_future_section"],
+        opaque["fixture_future_section"]
+    );
+    assert_eq!(
+        details["fixture_future_flag"],
+        opaque["fixture_future_flag"]
+    );
+    assert_eq!(
+        details["quota_components"]["codex|provider|weekly|window:percent"]["window"]["used"]
+            .as_f64(),
+        Some(65.0)
+    );
+    assert_eq!(row.get::<_, i64>(1), peer_revision + 1);
+}
