@@ -21,6 +21,9 @@ use axum::routing::any;
 use gobby_core::admission::{self, Admission, CallerClass, Refusal};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 
+/// The asset tree a family reads its bundled templates from.
+pub use gobby_assets::AssetTree;
+
 /// The path every definition route sits under, and the family's one prefix.
 const DEFINITIONS: &str = "/api/agents/definitions";
 
@@ -154,10 +157,32 @@ async fn serve(request: Request<Body>) -> Response<Body> {
 
 /// The templates family. It owns the [`DEFINITIONS`] prefix and claims only Python's
 /// definition routes there, and only while it is Native. Its default backend is Proxy.
-pub struct TemplatesFamily;
+pub struct TemplatesFamily {
+    /// The bundled templates the family reads.
+    _assets: &'static AssetTree,
+}
 
 /// The one templates family the daemon registers.
-pub static TEMPLATES: TemplatesFamily = TemplatesFamily;
+pub static TEMPLATES: TemplatesFamily = TemplatesFamily::new();
+
+impl Default for TemplatesFamily {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TemplatesFamily {
+    /// A family over the embedded bundled templates. The daemon registers one static; a
+    /// test may build a fresh family for each door it starts.
+    pub const fn new() -> Self {
+        Self::with_assets(&gobby_assets::BUNDLED)
+    }
+
+    /// A family over `assets` in place of the embedded bundled templates.
+    pub const fn with_assets(assets: &'static AssetTree) -> Self {
+        Self { _assets: assets }
+    }
+}
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TemplatesFamily {
     fn name(&self) -> &'static str {

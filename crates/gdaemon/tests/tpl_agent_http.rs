@@ -44,6 +44,8 @@ use serde_json::{Value, json};
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::common;
 
+mod reads;
+
 const HOST: &str = "127.0.0.1:60887";
 const PEER: &str = "127.0.0.1:4100";
 const KEY: [u8; 32] = [7; 32];
