@@ -120,6 +120,8 @@ pub mod family;
 pub mod recovery_step;
 #[cfg(feature = "route-family")]
 pub mod route_family;
+#[cfg(feature = "route-family")]
+pub mod voice;
 
 #[cfg(any(test, feature = "vite-process"))]
 pub mod vite_process;
