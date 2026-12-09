@@ -138,20 +138,63 @@ impl Mailbox {
 
     pub async fn write_handoff_continuation(
         &self,
-        _session_id: Uuid,
-        _prompt: &str,
-        _attempt_id: Option<&str>,
+        session_id: Uuid,
+        prompt: &str,
+        attempt_id: Option<&str>,
     ) -> Result<Uuid, DomainError> {
-        Ok(Uuid::nil())
+        self.write_queued_self_message(
+            session_id,
+            prompt,
+            "handoff_continuation",
+            Some(json!({"attempt_id": attempt_id, "compact_continuation": true})),
+        )
+        .await
     }
 
     pub async fn write_command_result(
         &self,
-        _session_id: Uuid,
-        _content: &str,
-        _metadata: Value,
+        session_id: Uuid,
+        content: &str,
+        metadata: Value,
     ) -> Result<Uuid, DomainError> {
-        Ok(Uuid::nil())
+        if metadata.get("wake_requested").is_some() {
+            return Err(DomainError::new(
+                DomainErrorClass::Validation,
+                "command result metadata contains reserved wake_requested key",
+            ));
+        }
+        self.write_queued_self_message(
+            session_id,
+            content,
+            "command_result",
+            (!metadata.is_null()).then_some(metadata),
+        )
+        .await
+    }
+
+    async fn write_queued_self_message(
+        &self,
+        session_id: Uuid,
+        content: &str,
+        message_type: &str,
+        metadata: Option<Value>,
+    ) -> Result<Uuid, DomainError> {
+        let row = Message {
+            id: Uuid::new_v4(),
+            from_session: session_id,
+            to_session: session_id,
+            content: content.to_owned(),
+            priority: "normal".to_owned(),
+            sent_at: Utc::now(),
+            message_type: message_type.to_owned(),
+            metadata,
+            delivered_at: None,
+        };
+        self.pool
+            .transaction(None, async |tx| insert_in(tx, &row).await)
+            .await
+            .map_err(DomainError::internal)?;
+        Ok(row.id)
     }
 
     /// Persist already-resolved rows atomically, then dispatch committed wakes.
