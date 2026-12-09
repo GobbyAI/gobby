@@ -2637,9 +2637,12 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
         );
         assert_eq!(fixture.log.callers(), vec![caller; 4]);
         assert_eq!(fixture.log.principals(), vec![None; 4]);
+        // The in-process call strips the handler's `"success": true`, as Python's
+        // tool_proxy.call_tool does through tool_execution.call_tool (tool_proxy.py:50-51,
+        // 299; tool_execution.py:760 calling normalize_internal_success_result).
         assert_eq!(
             fixture.log.nested(),
-            vec![Ok(json!({"success": true, "echo": {"a": "nested"}})); 2]
+            vec![Ok(json!({"echo": {"a": "nested"}})); 2]
         );
     });
 }
