@@ -544,7 +544,10 @@ fn hub_edit_notifies_the_trigger() {
         outcome: Result<(), LifecycleError>,
     }
     impl EditIndexTrigger for FakeEditTrigger {
-        fn notify_file_changed(&self, edit: EditIndexNotification<'_>) -> Result<(), LifecycleError> {
+        fn notify_file_changed(
+            &self,
+            edit: EditIndexNotification<'_>,
+        ) -> Result<(), LifecycleError> {
             self.calls.borrow_mut().push((
                 edit.repo_root.to_owned(),
                 edit.repo_relative_path.to_owned(),
