@@ -516,3 +516,85 @@ async fn read_snapshot_keeps_stable_view_across_committed_write() -> Result<()> 
     assert_eq!(committed, ["first", "later"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn read_snapshot_database_refuses_writes() -> Result<()> {
+    use tokio_postgres::error::SqlState;
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, false).await?;
+    let pool = scratch.pool()?;
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&"fixture"])
+                .await
+                .map(drop)
+        })
+        .await;
+    let committed = scratch.written().await?;
+    scratch.close().await?;
+    assert!(matches!(
+        refused,
+        Err(TransactionError::Server(error))
+            if error.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION)
+    ));
+    assert!(committed.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_rejects_after_commit_registration() -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let called = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&called);
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async move |txn| {
+            txn.after_commit(Box::new(move || {
+                marker.store(true, Ordering::SeqCst);
+                Ok(())
+            }));
+            Ok(())
+        })
+        .await;
+    scratch.close().await?;
+    assert!(matches!(
+        refused,
+        Err(TransactionError::SnapshotCallbackRegistered)
+    ));
+    assert!(!called.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_snapshot_revoked_pool_refuses_before_checkout() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    pool.revoke_fence();
+    let called = AtomicBool::new(false);
+    let refused: Result<(), TransactionError> = pool
+        .read_snapshot(async |_| {
+            called.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    let connections = pool.status().size;
+    scratch.close().await?;
+    assert_eq!(stale(refused), Some(StaleAuthority::revoked()));
+    assert!(!called.load(Ordering::SeqCst));
+    assert_eq!(connections, 0, "no connection was opened");
+    Ok(())
+}
