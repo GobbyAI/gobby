@@ -237,13 +237,14 @@ fn managed_task_team_scopes_a_bound_manager_to_its_team_and_pods() {
     single.edit(|state| {
         state.steps.clear();
     });
-    admitted(
-        &single,
-        "step-admit-9",
-        &TeamBinding {
-            mode: "single".to_owned(),
-            ..epic_binding()
-        },
+    let single_team = TeamBinding {
+        mode: "single".to_owned(),
+        ..epic_binding()
+    };
+    admitted(&single, "step-admit-9", &single_team);
+    assert_eq!(
+        block_on(managed_task_team(&single, "s-manager", "t-epic")),
+        Ok(Some(single_team))
     );
     assert_eq!(
         block_on(managed_task_team(&single, "s-manager", "t-leaf")),

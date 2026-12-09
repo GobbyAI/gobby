@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use super::records::{
-    DefinitionRead, EPIC_MODE, SINGLE_MODE, ScopedTask, SeatTarget, SessionFacts, TaskFacts,
-    TeamBinding, TeamReads, binding_from_record, parse_uuid_reference, recorded_team, team_binding,
+    DefinitionRead, EPIC_MODE, SINGLE_MODE, ScopeTeam, ScopedTask, SeatTarget, SessionFacts,
+    TaskFacts, TeamBinding, TeamReads, binding_from_record, parse_uuid_reference, recorded_team,
+    team_binding,
 };
 use super::{BoxFut, TeamError, TeamReadFailure, TeamRefusalCode as Code, refuse};
 
@@ -141,34 +142,76 @@ pub async fn check_team_spawn<P: SpawnScope + ?Sized>(
     Ok(())
 }
 
-/// The admitted team whose runbook launched this seat, or None outside any team.
-///
-/// A parent whose binding refuses or is absent is skipped; only a port failure surfaces.
-pub async fn seat_team<R: TeamReads + ?Sized>(
-    _reads: &R,
-    _session_id: &str,
-) -> Result<Option<TeamBinding>, TeamReadFailure> {
-    // Dormant until its membership reds land; the pod checks read `lineage_team`.
-    Ok(None)
-}
-
 /// The task's own live team, or its containing epic team for a primary leaf.
 pub async fn task_team<R: TeamReads + ?Sized>(
-    _reads: &R,
-    _task_id: &str,
+    reads: &R,
+    task_id: &str,
 ) -> Result<Option<TeamBinding>, TeamError> {
-    // Dormant until its membership reds land.
+    // The live rows come in admission order; the latest live team on the task stands for it.
+    let own = reads
+        .live_teams(&[task_id.to_owned()])
+        .await?
+        .into_iter()
+        .rev()
+        .find(|team| team.task_id == task_id);
+    let scoped = match own {
+        Some(team) => Some(team),
+        None => epic_team_above(reads, task_id).await?,
+    };
+    match scoped {
+        Some(team) => team_binding(reads, &team.team_id).await,
+        None => Ok(None),
+    }
+}
+
+/// The live epic-mode team above `task_id`. Python keys the live rows by task: each task keeps
+/// the position of its first live admission and its latest row stands for it.
+async fn epic_team_above<R: TeamReads + ?Sized>(
+    reads: &R,
+    task_id: &str,
+) -> Result<Option<ScopeTeam>, TeamReadFailure> {
+    let ancestors = reads.ancestor_ids(task_id).await?;
+    if ancestors.is_empty() {
+        return Ok(None);
+    }
+    let rows = reads.live_teams(&ancestors).await?;
+    let mut seen = HashSet::new();
+    for row in &rows {
+        if !seen.insert(row.task_id.as_str()) {
+            continue;
+        }
+        let latest = rows.iter().rev().find(|team| team.task_id == row.task_id);
+        if let Some(team) = latest.filter(|team| team.mode == EPIC_MODE) {
+            return Ok(Some(team.clone()));
+        }
+    }
     Ok(None)
 }
 
 /// A bound manager's own team, or one of its open leaf pods.
 pub async fn managed_task_team<R: TeamReads + ?Sized>(
-    _reads: &R,
-    _caller_id: &str,
-    _task_id: &str,
+    reads: &R,
+    caller_id: &str,
+    task_id: &str,
 ) -> Result<Option<TeamBinding>, TeamError> {
-    // Dormant until its membership reds land.
-    Ok(None)
+    let Some(manager) = seat_team(reads, caller_id).await? else {
+        return Ok(None);
+    };
+    if !bound_coordinator(reads, caller_id, &manager.task_id).await? {
+        return Ok(None);
+    }
+    if task_id != manager.task_id
+        && (manager.mode != EPIC_MODE
+            || open_leaf_below(reads, &manager.task_id, task_id)
+                .await?
+                .is_none())
+    {
+        return Ok(None);
+    }
+    Ok(task_team(reads, task_id).await?.filter(|team| {
+        team.team_id == manager.team_id
+            || team.parent_team_id.as_deref() == Some(manager.team_id.as_str())
+    }))
 }
 
 /// The parent epic team, when its bound manager admits a pod for an unclaimed open leaf.
@@ -259,7 +302,7 @@ async fn epic_manager<R: TeamReads + ?Sized>(
             "only the parent team's declared coordinator admits a leaf team",
         )
     };
-    let Some(parent) = lineage_team(reads, caller_id).await? else {
+    let Some(parent) = seat_team(reads, caller_id).await? else {
         return invalid();
     };
     if parent.team_id != parent_id || parent.mode != EPIC_MODE {
@@ -323,12 +366,12 @@ async fn seat_team_held<R: TeamReads + ?Sized>(
     Ok(required_task(reads, &epic.task_id).await?.escalated)
 }
 
-/// The admitted team whose runbook launched this seat: the crate-private seat lineage the pod
-/// checks read.
+/// The admitted team whose runbook launched this seat, or None outside any team.
 ///
 /// The original run's parent comes first, then each resumed run's and the session's own parent:
-/// a resume re-parents the seat, and the runbook that launched it stays authoritative.
-pub(crate) async fn lineage_team<R: TeamReads + ?Sized>(
+/// a resume re-parents the seat, and the runbook that launched it stays authoritative. A parent
+/// whose binding refuses or is absent is skipped; only a port failure surfaces.
+pub async fn seat_team<R: TeamReads + ?Sized>(
     reads: &R,
     session_id: &str,
 ) -> Result<Option<TeamBinding>, TeamReadFailure> {
