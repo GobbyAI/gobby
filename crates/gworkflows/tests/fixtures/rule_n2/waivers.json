@@ -48,7 +48,7 @@
       "surface": "HTTP POST /api/hooks/execute",
       "behaviour": "Native MCP tool output unwrapping repeats until no unwrap step applies. Each step parses a JSON object held in a string inside the current value, so the loop ends. Python stopped after 8 steps and returned the value still wrapped.",
       "decision": "#26018",
-      "replacement": "Rules see the innermost semantic payload where Python saw a wrapper; outputs Python unwrapped within 8 steps are unchanged."
+      "replacement": "Rules see the innermost semantic payload where Python left it wrapped past 8 steps, so a rule keyed on payload fields gives a deep chain the verdict it gives the same payload on a shallow chain. A block rule now blocks a deep chain that Python let through, and an exemption keyed on a payload field applies where it applies to the payload unwrapped. Python's reading was the cut one. Outputs Python unwrapped within 8 steps are unchanged."
     }
   ]
 }

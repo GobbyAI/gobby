@@ -568,20 +568,24 @@ fn mutation_paths(data: Value) -> Value {
 
 /// Structured-mutation path extraction has no depth cap: a path nested past Python's depth 6
 /// is reported on every nesting route, at the first depth Python dropped and far below it.
+/// Depth 126 sits under the hook ingress's parse bound of 128 levels; the depth 1,000 row,
+/// a Value built directly, holds the walk to no recursion of its own.
 #[test]
 fn structured_mutation_paths_have_no_depth_cap() {
+    let cases = ["array", "changes", "content", "nested"]
+        .into_iter()
+        .flat_map(|route| [6, 7, 40, 126].map(|depth| (route, depth)))
+        .chain([("nested", 1000)]);
     let mut mismatches = Vec::new();
-    for route in ["array", "changes", "content", "nested"] {
-        for depth in [6, 7, 40] {
-            let id = format!("{route}-{depth}");
-            let path = format!("{id}.txt");
-            let python = if depth <= 6 { json!([path]) } else { json!([]) };
-            let native = json!([path]);
-            check_departure(&id, &python, &native, PATH_DEPTH_WAIVER);
-            let data = json!({"tool_input": nest(route, depth, json!({"file_path": path}))});
-            if mutation_paths(data) != native {
-                mismatches.push(id);
-            }
+    for (route, depth) in cases {
+        let id = format!("{route}-{depth}");
+        let path = format!("{id}.txt");
+        let python = if depth <= 6 { json!([path]) } else { json!([]) };
+        let native = json!([path]);
+        check_departure(&id, &python, &native, PATH_DEPTH_WAIVER);
+        let data = json!({"tool_input": nest(route, depth, json!({"file_path": path}))});
+        if mutation_paths(data) != native {
+            mismatches.push(id);
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
