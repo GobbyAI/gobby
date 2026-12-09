@@ -12,13 +12,14 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, helpers};
 use crate::definitions::{
-    DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleEffect, RuleTriggerEvent,
-    StoredRule,
+    DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
+    RuleRepository, RuleTriggerEvent, StoredRule,
 };
 use crate::matching::patterns::{self, CompiledPattern};
 use crate::templates::{TemplateMode, Templates};
@@ -44,6 +45,56 @@ pub trait CompiledRuleSource: Send + Sync {
         triggers: &[RuleTriggerEvent],
         project_id: Option<Uuid>,
     ) -> impl Future<Output = Result<Vec<StoredRule>, DefinitionsUnavailable>> + Send;
+}
+
+/// A domain with no row reads as 0, as RULE-1A's scalar `revision` does.
+const REVISIONS_SQL: &str = "SELECT \
+    coalesce(max(revision) FILTER (WHERE domain = 'rules'), 0), \
+    coalesce(max(revision) FILTER (WHERE domain = 'agents'), 0), \
+    coalesce(max(revision) FILTER (WHERE domain = 'agent_step_workflows'), 0) \
+    FROM definition_revisions \
+    WHERE domain IN ('rules', 'agents', 'agent_step_workflows')";
+
+/// The hub-backed source: the revision vector query plus RULE-1A's repository load, both over
+/// the repository's one pool.
+pub struct HubRuleSource {
+    rows: RuleRepository,
+}
+
+impl HubRuleSource {
+    pub fn new(pool: Pool) -> Self {
+        Self {
+            rows: RuleRepository::new(pool),
+        }
+    }
+}
+
+impl CompiledRuleSource for HubRuleSource {
+    async fn revisions(&self) -> Result<RevisionVector, DefinitionsUnavailable> {
+        let client = self
+            .rows
+            .pool()
+            .get()
+            .await
+            .map_err(|_| DefinitionsUnavailable)?;
+        let row = client
+            .query_one(REVISIONS_SQL, &[])
+            .await
+            .map_err(|_| DefinitionsUnavailable)?;
+        Ok(RevisionVector {
+            rules: row.try_get(0).map_err(|_| DefinitionsUnavailable)?,
+            agents: row.try_get(1).map_err(|_| DefinitionsUnavailable)?,
+            step_workflows: row.try_get(2).map_err(|_| DefinitionsUnavailable)?,
+        })
+    }
+
+    async fn load(
+        &self,
+        triggers: &[RuleTriggerEvent],
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<StoredRule>, DefinitionsUnavailable> {
+        self.rows.load(triggers, project_id).await
+    }
 }
 
 /// The condition helpers a stored rule may name: the closed RULE-1H inventory, which holds
