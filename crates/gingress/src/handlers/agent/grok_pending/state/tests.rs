@@ -58,7 +58,11 @@ fn grok_state_codec_roundtrips_python_queue_variables() {
 fn grok_state_acknowledges_only_known_ids_atomically() {
     let mut stored = variables();
     let briefing = stored[BRIEFING_VARIABLE].clone();
-    let ids = ["p2p:third".to_owned(), "context:second".to_owned(), "absent".to_owned()];
+    let ids = [
+        "p2p:third".to_owned(),
+        "context:second".to_owned(),
+        "absent".to_owned(),
+    ];
     assert!(acknowledge_variables(&mut stored, &ids).unwrap());
     assert_eq!(stored[BRIEFING_VARIABLE], briefing);
     assert_eq!(stored[TURN_CONTEXT_VARIABLE], json!([]));
@@ -72,7 +76,10 @@ fn grok_state_acknowledges_only_known_ids_atomically() {
 #[test]
 fn grok_state_invalid_codec_never_partially_acknowledges() {
     let mut stored = variables();
-    stored.insert(TURN_CONTEXT_VARIABLE.to_owned(), json!({"unexpected": true}));
+    stored.insert(
+        TURN_CONTEXT_VARIABLE.to_owned(),
+        json!({"unexpected": true}),
+    );
     let before = stored.clone();
     assert_eq!(
         acknowledge_variables(&mut stored, &["briefing:first".to_owned()]),
@@ -99,7 +106,9 @@ fn grok_state_promised_overflow_survives_allowing_stop() {
 #[test]
 fn grok_state_denial_reason_is_complete_prioritized_and_deduplicated() {
     let mut state = PendingState::default();
-    state.briefing.enqueue(item("briefing:existing", "older briefing"));
+    state
+        .briefing
+        .enqueue(item("briefing:existing", "older briefing"));
     let reason = "Complete reason: 理由.\n".repeat(700);
     state.queue_denial_reason("first", reason.clone());
     state.queue_denial_reason("second", "second denial".to_owned());

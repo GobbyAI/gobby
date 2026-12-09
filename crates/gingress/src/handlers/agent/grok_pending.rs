@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 pub struct PendingComponent {
     pub id: String,
     pub text: String,
+    #[serde(default)]
     pub message_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<(String, String)>,
@@ -16,7 +17,8 @@ pub struct PendingComponent {
     pub staged_effects: Map<String, Value>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(transparent)]
 pub struct PendingQueue {
     components: Vec<PendingComponent>,
 }
