@@ -113,6 +113,10 @@
     "code_index": {
       "parity": "native",
       "origin": "python"
+    },
+    "sessions": {
+      "parity": "proxy",
+      "origin": "python"
     }
   }
 }

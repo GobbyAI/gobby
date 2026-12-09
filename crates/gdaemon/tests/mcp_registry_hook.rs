@@ -14,7 +14,7 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::registry_hook::{
     NativeToolsSlot, ServeDeps, fill_native_tools, production_families, production_registry,
 };
-use gobby_daemon::mcp::routing::BackendTable;
+use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,25 +58,48 @@ impl ToolFamily for Family {
 }
 
 #[test]
-fn the_production_hook_contributes_nothing_yet_and_compiles_the_current_table() {
+fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_proxy() {
     let mut services = Extensions::new();
     let mut deps = ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services: &mut services,
     };
-    assert!(production_families(&mut deps).is_empty());
+    assert_eq!(production_families(&mut deps).len(), 1);
     let registry = production_registry(&mut deps).expect("registry");
-    assert_eq!(registry.servers().count(), 0);
-    let empty = ToolRegistry::new(Vec::new()).expect("empty registry");
-    let hooked: Vec<_> = BackendTable::compiled_default(&registry)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
+    let contributed: Vec<(&str, Vec<&str>)> = registry
+        .servers()
+        .map(|(server, _)| {
+            let tools = registry.tools(server).map(|tool| tool.name()).collect();
+            (server, tools)
+        })
         .collect();
-    let current: Vec<_> = BackendTable::compiled_default(&empty)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
-        .collect();
-    assert_eq!(hooked, current);
+    assert_eq!(
+        contributed,
+        [(
+            "gobby-sessions",
+            vec![
+                "get_session",
+                "get_current_session",
+                "register_session",
+                "set_status_line",
+                "hold_session_claims",
+                "release_session_claims_hold",
+                "feedback",
+                "get_handoff",
+                "set_handoff",
+                "release_composer",
+                "mark_loop_complete",
+            ]
+        )]
+    );
+    let table = BackendTable::compiled_default(&registry);
+    assert_eq!(table.entries().count(), 11);
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
 }
 
 #[test]
@@ -105,6 +128,7 @@ fn a_service_a_family_shares_reaches_its_routes_context() {
 
     let mut services = Extensions::new();
     let mut deps = ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services: &mut services,
     };
@@ -143,6 +167,7 @@ fn native_tools(registry: ToolRegistry) -> NativeTools {
 fn a_family_reaches_the_native_tools_serve_builds_after_it() {
     let mut services = Extensions::new();
     let registry = production_registry(&mut ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services: &mut services,
     })

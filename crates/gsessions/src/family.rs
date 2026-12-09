@@ -1,0 +1,197 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use axum::Router;
+use axum::http::request::Parts;
+use chrono::Utc;
+use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::websocket::WsFamilyPorts;
+use gobby_core::family::{FamilyContext, FramePublisher};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::composer::ComposerReleasePort;
+use crate::events::StatusEffects;
+use crate::http;
+use crate::model::isoformat;
+use crate::mutate::{StatusSink, status_effect_sink};
+use crate::ports::{DefinitionCapabilities, NativeTerminalRepairPort};
+use crate::stop_ws::StopWebSocket;
+
+/// Hands one op and its parameters to the Python worker. The daemon inserts it as a
+/// context extension.
+pub struct StatusWorker(pub Arc<dyn Fn(&'static str, Value) + Send + Sync>);
+
+/// What every Sessions operation needs from the daemon that serves it.
+#[derive(Clone)]
+pub struct SessionServices {
+    pool: Arc<Pool>,
+    home: PathBuf,
+    sink: StatusSink,
+    repair: Option<Arc<NativeTerminalRepairPort>>,
+    composer_release: Option<Arc<ComposerReleasePort>>,
+    publisher: Arc<dyn FramePublisher>,
+}
+
+impl SessionServices {
+    pub fn from_context(ctx: &FamilyContext) -> Option<Self> {
+        let pool = ctx.serve_pool()?;
+        let publisher = ctx.publisher();
+        let status_publisher = Arc::clone(&publisher);
+        let publish: StatusSink =
+            Arc::new(move |effects| publish_session_event(status_publisher.as_ref(), &effects));
+        let sink = match ctx.extension::<StatusWorker>() {
+            Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
+            None => publish,
+        };
+        Some(Self {
+            pool,
+            home: ctx.home().to_path_buf(),
+            sink,
+            repair: ctx.extension::<NativeTerminalRepairPort>(),
+            composer_release: ctx.extension::<ComposerReleasePort>(),
+            publisher,
+        })
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub(crate) fn sink(&self) -> StatusSink {
+        Arc::clone(&self.sink)
+    }
+
+    /// `None` until the terminal owner publishes it.
+    pub(crate) fn terminal_repair(&self) -> Option<&NativeTerminalRepairPort> {
+        self.repair.as_deref()
+    }
+
+    pub(crate) fn composer_release(&self) -> Option<&ComposerReleasePort> {
+        self.composer_release.as_deref()
+    }
+
+    pub(crate) async fn stop_project_id(&self, session_id: &str) -> Option<Uuid> {
+        let client = self.pool.get().await.ok()?;
+        let row = client
+            .query_opt(
+                "SELECT project_id FROM sessions WHERE id = $1::text::uuid",
+                &[&session_id],
+            )
+            .await
+            .ok()??;
+        row.try_get("project_id").ok()
+    }
+
+    pub(crate) fn publisher(&self) -> &dyn FramePublisher {
+        self.publisher.as_ref()
+    }
+
+    pub(crate) async fn publish_stop_event(&self, event: &str, session_id: &str) {
+        let mut message = json!({
+            "type": "session_event",
+            "event": event,
+            "session_id": session_id,
+            "timestamp": isoformat(&Utc::now()),
+        });
+        if let Some(project_id) = self.stop_project_id(session_id).await {
+            message["project_id"] = json!(project_id);
+        }
+        publish_frame(self.publisher.as_ref(), &message);
+    }
+}
+
+/// Python's `session_event` broadcast. A subscriber missing it reloads the row, so a
+/// refused publish is not an error.
+fn publish_session_event(publisher: &dyn FramePublisher, effects: &StatusEffects) {
+    if effects.event.is_empty() {
+        return;
+    }
+    let mut message = json!({
+        "type": "session_event",
+        "event": effects.event,
+        "session_id": effects.session_id,
+        "timestamp": isoformat(&Utc::now()),
+    });
+    // Python reads the project from the row, which a deletion has removed.
+    if effects.event != "session_deleted" {
+        message["project_id"] = json!(effects.project_id);
+    }
+    publish_frame(publisher, &message);
+}
+
+fn publish_frame(publisher: &dyn FramePublisher, message: &Value) {
+    let _ = publisher.publish_frames(message, vec![message.to_string()]);
+}
+
+/// The daemon state the Sessions routes are mounted on.
+pub trait SessionsHost: Clone + Send + Sync + 'static {
+    /// `None` without a serve pool.
+    fn session_services(&self) -> Option<SessionServices>;
+
+    /// The installed agent definitions, `None` without a serve pool.
+    fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>>;
+
+    /// Whether the request carries the operator's recovery key from this machine, whatever
+    /// other credential it also carries.
+    fn presents_recovery_key(&self, parts: &Parts) -> bool;
+}
+
+/// Process-local binding, initialized by the family startup hook.
+#[derive(Default)]
+pub struct SessionsFamily {
+    services: OnceLock<SessionServices>,
+}
+
+pub static SESSIONS: SessionsFamily = SessionsFamily {
+    services: OnceLock::new(),
+};
+
+impl SessionsFamily {
+    pub fn services(&self) -> Option<&SessionServices> {
+        self.services.get()
+    }
+}
+
+impl<S: SessionsHost> RouteFamily<S> for SessionsFamily {
+    fn name(&self) -> &'static str {
+        "sessions"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/sessions"]
+    }
+
+    fn router(&self) -> Router<S> {
+        http::router()
+    }
+
+    fn claims(&self, parts: &Parts) -> bool {
+        http::claims(parts)
+    }
+
+    fn websocket(&self, state: &S) -> WsFamilyPorts {
+        let Some(services) = state.session_services() else {
+            return WsFamilyPorts::default();
+        };
+        WsFamilyPorts {
+            claims: Some(Arc::new(StopWebSocket(services))),
+            ..WsFamilyPorts::default()
+        }
+    }
+
+    fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            if let Some(services) = SessionServices::from_context(ctx) {
+                self.services.get_or_init(|| services);
+            }
+            Ok(())
+        })
+    }
+}
