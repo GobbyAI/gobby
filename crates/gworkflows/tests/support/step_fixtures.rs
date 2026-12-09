@@ -15,7 +15,6 @@ pub struct Request<'a> {
 pub enum Denial {
     AgentPolicy,
     StepPolicy,
-    NotDeclared,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

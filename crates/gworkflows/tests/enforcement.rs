@@ -50,16 +50,15 @@ fn agent_denial_precedes_step_permission() {
 }
 
 #[test]
-fn unregistered_observation_is_not_declared() {
+fn registered_observation_outside_allowlist_is_denied() {
     let request = Request {
         tool: "unlisted_observation",
-        registered: false,
         ..observation()
     };
     assert_eq!(
         subject().evaluate(&request),
         Decision {
-            denial: Some(Denial::NotDeclared),
+            denial: Some(Denial::StepPolicy),
             dispatch_eligible: false,
         }
     );
