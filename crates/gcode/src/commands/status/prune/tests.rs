@@ -351,7 +351,7 @@ mod serial_db {
         assert_eq!(content_row_count(&mut conn, &kept), 1);
 
         // Manual invalidation shares the transaction: it drops the overlay's own pin.
-        crate::index::indexer::invalidate(&mut conn, &live_id, None)
+        crate::index::indexer::invalidate(&mut conn, &local_machine_uuid().to_string(), &live_id)
             .expect("invalidate live overlay");
         assert_eq!(
             pins_owned_by(&mut conn, &live_id),

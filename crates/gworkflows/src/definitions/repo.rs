@@ -68,6 +68,11 @@ impl RuleRepository {
     pub fn new(pool: Pool) -> Self {
         Self { pool }
     }
+
+    /// The repository's pool, for the engine's revision-vector read over the same connections.
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
 }
 
 const REVISION_SQL: &str = "SELECT revision FROM definition_revisions WHERE domain = 'rules'";

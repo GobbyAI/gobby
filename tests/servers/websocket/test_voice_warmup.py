@@ -194,7 +194,7 @@ class TestVoiceWarmup:
         mixin = DummyVoiceMixin(VoiceConfig(enabled=True, tts_enabled=True, stt_enabled=False))
         mixin._ensure_tts_deps = AsyncMock(return_value=False)
         mixin._get_tts = MagicMock()
-        mixin._get_tts_availability = MagicMock(return_value=(False, "chatterbox missing"))
+        mixin._get_tts_availability = MagicMock(return_value=(False, "TTS runtime unavailable"))
 
         assert mixin.start_voice_warmup(want_stt=False, want_tts=True) is True
         assert mixin._voice_warmup_task is not None
@@ -202,7 +202,7 @@ class TestVoiceWarmup:
 
         mixin._get_tts.assert_not_called()
         assert mixin._tts_warmup_status == "error"
-        assert mixin._tts_warmup_error == "chatterbox missing"
+        assert mixin._tts_warmup_error == "TTS runtime unavailable"
 
     @pytest.mark.asyncio
     async def test_voice_prepare_logs_warmup_trigger_only_once(
@@ -471,9 +471,9 @@ class TestVoiceWarmup:
         mixin = DummyVoiceMixin(VoiceConfig(enabled=True, tts_enabled=True, stt_enabled=False))
         provider = MagicMock()
         provider.get_status.return_value = TTSProviderStatus(
-            provider="chatterbox",
+            provider="crane",
             available=True,
-            details={"tts_runtime_primed": True},
+            details={"tts_test_detail": True},
         )
         mixin._tts_provider = provider
         mixin._tts_warmup_status = "ready"
@@ -481,14 +481,14 @@ class TestVoiceWarmup:
         status = mixin.get_voice_status(want_stt=False, want_tts=True)
 
         provider.get_status.assert_called_once()
-        assert status["tts_runtime_primed"] is True
+        assert status["tts_test_detail"] is True
 
     @pytest.mark.asyncio
     async def test_start_voice_warmup_records_failures(self) -> None:
         """Missing warmup providers should record unavailable status details."""
         mixin = DummyVoiceMixin(VoiceConfig(enabled=True, tts_enabled=True, stt_enabled=False))
         mixin._get_tts = MagicMock(return_value=None)
-        mixin._get_tts_availability = MagicMock(return_value=(False, "chatterbox missing"))
+        mixin._get_tts_availability = MagicMock(return_value=(False, "TTS runtime unavailable"))
 
         mixin.start_voice_warmup()
         assert mixin._voice_warmup_task is not None
@@ -496,12 +496,12 @@ class TestVoiceWarmup:
         await mixin._voice_warmup_task
 
         assert mixin._tts_warmup_status == "error"
-        assert mixin._tts_warmup_error == "chatterbox missing"
+        assert mixin._tts_warmup_error == "TTS runtime unavailable"
 
         status = mixin.get_voice_status()
         assert status["voice_ready"] is False
         assert status["tts_warmup_status"] == "error"
-        assert status["tts_warmup_error"] == "chatterbox missing"
+        assert status["tts_warmup_error"] == "TTS runtime unavailable"
 
     @pytest.mark.asyncio
     async def test_start_voice_warmup_records_provider_warmup_failure(self) -> None:

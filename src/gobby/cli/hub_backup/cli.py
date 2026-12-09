@@ -828,21 +828,24 @@ def _start_daemon() -> None:
     from gobby.cli.installers.service import get_service_status, service_start
 
     if get_service_status().get("installed"):
-        service_start()
-        return
-    try:
-        returncode = subprocess.run(  # nosec B603 # sys.executable launches a fixed module
-            [sys.executable, "-m", "gobby.cli", "start"],
-            stdin=subprocess.DEVNULL,
-            stdout=2,  # stderr, so a --json run keeps stdout parseable
-            check=False,
-        ).returncode
-    except OSError as exc:
-        failure = str(exc)
-    else:
-        if returncode == 0:
+        started = service_start()
+        if started.get("success"):
             return
-        failure = f"`gobby start` exited with code {returncode}"
+        failure = f"the service start failed: {started.get('error', 'no error given')}"
+    else:
+        try:
+            returncode = subprocess.run(  # nosec B603 # sys.executable launches a fixed module
+                [sys.executable, "-m", "gobby.cli", "start"],
+                stdin=subprocess.DEVNULL,
+                stdout=2,  # stderr, so a --json run keeps stdout parseable
+                check=False,
+            ).returncode
+        except OSError as exc:
+            failure = str(exc)
+        else:
+            if returncode == 0:
+                return
+            failure = f"`gobby start` exited with code {returncode}"
     click.echo(
         f"Warning: the Gobby daemon is down or not ready: {failure}. Run `gobby start`.", err=True
     )

@@ -4,6 +4,7 @@
 pub mod active_credentials;
 pub mod capabilities;
 mod challenge;
+pub mod classifier;
 pub mod config;
 pub mod config_write;
 mod conninfo;
@@ -13,7 +14,12 @@ pub mod json;
 pub mod managed;
 pub mod notice;
 mod presentation;
+pub mod preview;
+pub mod probe;
+mod prompt_variables;
+pub mod prompts;
 pub mod pystr;
+mod secret_routes;
 pub mod secret_write;
 pub mod secrets;
 pub mod signed;
@@ -71,7 +77,59 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
         ],
         gate: None,
     },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/prompts",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/prompts/{*path}",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::PUT,
+        path: "/api/config/prompts/{*path}",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::DELETE,
+        path: "/api/config/prompts/{*path}",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/secrets",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::POST,
+        path: "/api/config/secrets",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::DELETE,
+        path: "/api/config/secrets/{name}",
+        callers: OPERATOR_CALLERS,
+        gate: Some(secret_routes::names_one_segment),
+    },
+    NativeRoute {
+        method: Method::POST,
+        path: "/api/config/validation-detection/preview",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
 ];
+
+/// The prompt, secret and preview rows serve the operator: an API key or an unconfined
+/// browser session. Every other class, agents included, is forwarded to Python.
+const OPERATOR_CALLERS: &[CallerClass] = &[CallerClass::ApiKey, CallerClass::Browser];
 
 pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
 const CONFIG_PATH: &str = "/api/runtime/config";
@@ -105,6 +163,16 @@ fn claims_managed_challenge(parts: &Parts) -> bool {
 pub(crate) struct RuntimeState {
     pool: Option<Arc<Pool>>,
     home: PathBuf,
+    /// The daemon's project, resolved from the working directory at construction.
+    project: Option<String>,
+}
+
+impl RuntimeState {
+    /// The hub pool. Without one, the prompt, secret and preview routes fail as their
+    /// hub read fails in Python, through the route's own error answer.
+    fn hub(&self) -> Result<&Arc<Pool>, managed::HubOutage> {
+        self.pool.as_ref().ok_or(managed::HubOutage)
+    }
 }
 
 /// The `runtime` family over the shared gdaemon pool and the Gobby home.
@@ -113,11 +181,17 @@ pub struct RuntimeFamily {
 }
 
 impl RuntimeFamily {
+    /// The family over `pool` and `home`. The daemon project is resolved once, from
+    /// the process working directory, as Python's daemon resolves it at start.
     pub fn new(pool: Arc<Pool>, home: PathBuf) -> Self {
+        let project = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| prompts::daemon_project(&cwd));
         Self {
             state: Arc::new(RuntimeState {
                 pool: Some(pool),
                 home,
+                project,
             }),
         }
     }
@@ -126,8 +200,15 @@ impl RuntimeFamily {
     /// (runtime_handshake.py:188-190, R31): the handshake answers 503
     /// `{"detail":"handshake service unavailable"}`.
     pub fn without_service(home: PathBuf) -> Self {
+        let project = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| prompts::daemon_project(&cwd));
         Self {
-            state: Arc::new(RuntimeState { pool: None, home }),
+            state: Arc::new(RuntimeState {
+                pool: None,
+                home,
+                project,
+            }),
         }
     }
 }
@@ -135,11 +216,19 @@ impl RuntimeFamily {
 fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
     let filter = MethodFilter::try_from(row.method.clone())
         .expect("native routes use standard HTTP methods");
-    match row.path {
-        "/api/config/effective" => on(filter, config::effective),
-        CONFIG_PATH => on(filter, grant::runtime_config),
-        HANDSHAKE_PATH => on(filter, handshake::handshake),
-        other => panic!("native route {other} has no handler"),
+    match (&row.method, row.path) {
+        (_, "/api/config/effective") => on(filter, config::effective),
+        (_, CONFIG_PATH) => on(filter, grant::runtime_config),
+        (_, HANDSHAKE_PATH) => on(filter, handshake::handshake),
+        (_, "/api/config/prompts") => on(filter, prompts::list),
+        (&Method::GET, "/api/config/prompts/{*path}") => on(filter, prompts::detail_route),
+        (&Method::PUT, "/api/config/prompts/{*path}") => on(filter, prompts::save),
+        (&Method::DELETE, "/api/config/prompts/{*path}") => on(filter, prompts::reset),
+        (&Method::GET, "/api/config/secrets") => on(filter, secret_routes::list),
+        (&Method::POST, "/api/config/secrets") => on(filter, secret_routes::save),
+        (_, "/api/config/secrets/{name}") => on(filter, secret_routes::delete),
+        (_, "/api/config/validation-detection/preview") => on(filter, preview::preview),
+        (method, other) => panic!("native route {method} {other} has no handler"),
     }
 }
 
@@ -151,8 +240,9 @@ fn path_matches(pattern: &str, path: &str) -> bool {
     loop {
         match (wanted.next(), actual.next()) {
             (None, None) => return true,
-            (Some(segment), _) if segment.starts_with("{*") => {
-                return actual.any(|rest| !rest.is_empty());
+            // The remainder starts at the segment this arm already consumed.
+            (Some(segment), part) if segment.starts_with("{*") => {
+                return part.is_some_and(|part| !part.is_empty() || actual.next().is_some());
             }
             (Some(segment), Some(part)) if segment.starts_with('{') => {
                 if part.is_empty() {
@@ -215,7 +305,10 @@ mod tests {
         assert!(!path_matches("/api/x/{id}", "/api/x/"));
         assert!(!path_matches("/api/x/{id}", "/api/x/abc/def"));
         assert!(path_matches("/api/x/{*rest}", "/api/x/a/b"));
+        assert!(path_matches("/api/x/{*rest}", "/api/x/a%2Fb"));
+        assert!(path_matches("/api/x/{*rest}", "/api/x//"));
         assert!(!path_matches("/api/x/{*rest}", "/api/x/"));
+        assert!(!path_matches("/api/x/{*rest}", "/api/x"));
         assert!(!path_matches("/api/x/effective", "/api/x/other"));
     }
 }

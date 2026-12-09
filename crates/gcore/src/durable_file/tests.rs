@@ -165,3 +165,36 @@ fn lock_excludes_a_second_open_file_description() {
     );
     drop(lock);
 }
+
+#[test]
+fn lock_holds_the_exact_requested_path() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("cache").join("transcript-index.lock");
+    let lock = super::exclusive_lock_file(&path)?;
+    let probe = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    assert!(!super::try_exclusive_lock(&probe)?);
+    assert_eq!(entry_mode(&path), Some(0o600));
+    drop(lock);
+    assert!(super::try_exclusive_lock(&probe)?);
+    Ok(())
+}
+
+/// Dropping the lock frees it even while a child still holds a copy of its description, so a
+/// waiter is never kept out because this process was starting a child.
+#[test]
+fn dropping_a_file_lock_frees_it_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+    use crate::mid_spawn::{MidSpawnChild, lock_is_free};
+
+    let directory = tempfile::tempdir()?;
+    let path = bootstrap_in(directory.path());
+    let lock = exclusive_file_lock(&path)?;
+    let child = MidSpawnChild::start()?;
+    drop(lock);
+    let free = lock_is_free(&directory.path().join(".bootstrap.yaml.lock"))?;
+    child.finish()?;
+    assert!(
+        free,
+        "the dropped lock stayed held through the child's copy"
+    );
+    Ok(())
+}

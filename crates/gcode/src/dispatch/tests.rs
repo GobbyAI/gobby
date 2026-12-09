@@ -349,7 +349,7 @@ fn grep_of_one_file_refreshes_that_file_and_leaves_siblings_alone() {
     let ctx = grep_scope_test_context(&project_id, root);
     {
         let mut conn = crate::db::connect_readwrite(&ctx.database_url).expect("connect test hub");
-        crate::index::indexer::invalidate(&mut conn, &ctx.project_id, None)
+        crate::index::indexer::invalidate(&mut conn, &ctx.machine_id, &ctx.project_id)
             .expect("invalidate grep test project");
     }
     crate::index::api::index_files(

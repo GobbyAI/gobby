@@ -35,15 +35,16 @@ use crate::periodic::{
 /// Unbegun requests the queue holds. The one in-flight request is not counted.
 pub const QUEUE_DEPTH: usize = 4;
 /// The reply deadline of `periodic.schedule`, `periodic.start` and `periodic.poll`.
-pub const PERIODIC_DEADLINE: Duration = Duration::from_secs(30);
+pub const PERIODIC_DEADLINE: Duration = Duration::from_secs(120);
 /// The reply deadline of any other op invocation: the worker command deadline.
 pub const INVOKE_DEADLINE: Duration = COMMAND_REPLY_DEADLINE;
 /// The deadline of a whole lent sequence.
 pub const LEND_DEADLINE: Duration = Duration::from_secs(300);
 /// The bound on an unadmitted sequence, one sent before its caller's credential is proven. Its
 /// caller's own deadline retires nothing, so the exchange cuts it here and retires the
-/// generation.
-pub const UNADMITTED_BOUND: Duration = Duration::from_secs(30);
+/// generation. The worker answers its one unadmitted op within that op's own budget, so this
+/// bound fires only on a stalled worker; 60 s keeps a stall under a minute from replacing it.
+pub const UNADMITTED_BOUND: Duration = Duration::from_secs(60);
 /// At drain, the in-flight request runs at most this long past the drain.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(30);
 /// Lease loss aborts the in-flight request and joins the driver within this bound.
@@ -81,6 +82,18 @@ impl StopFlag {
     pub(crate) fn clear(&self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// The one log line of a [`Retire`]: its generation, the op that caused it when one did, and
+/// why. Never the op's params.
+pub(super) fn log_retire(generation: u64, op: Option<&str>, cause: &'static str) {
+    tracing::warn!(
+        target: "gobby.daemon",
+        generation,
+        op = op.unwrap_or("none"),
+        cause,
+        "worker generation retired"
+    );
 }
 
 /// Whether `retire` names the attached generation. A Retire from a replaced generation is
@@ -455,11 +468,13 @@ impl<C> Core<C> {
         }
     }
 
-    /// Ends the generation: admission closes and one [`Retire`] is sent.
-    fn retire_generation(&mut self) -> ExchangeState {
+    /// Ends the generation: admission closes and one [`Retire`] is sent, logged with `op`, the
+    /// op last sent when an exchange's outcome caused it, and `cause`.
+    fn retire_generation(&mut self, op: Option<&str>, cause: &'static str) -> ExchangeState {
         let first = mark_retired(&self.state);
         self.close_admission(ExchangeState::Retired);
         if first {
+            log_retire(self.generation, op, cause);
             let _ = self.retire.send(Retire {
                 generation: self.generation,
             });
@@ -525,7 +540,7 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                     self.core.close_admission(ExchangeState::Closed);
                     return ExchangeState::Closed;
                 }
-                Control::LeaseLost => return self.core.retire_generation(),
+                Control::LeaseLost => return self.core.retire_generation(None, "lease lost"),
                 Control::Stop => self.core.stop_admission(),
                 Control::Run => {}
             }
@@ -591,6 +606,7 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                     let _ = reply.send(Err(ExchangeError::Expired));
                     return None;
                 }
+                let session = &mut *session;
                 (
                     Box::pin(async move {
                         perform_recovery_invoke(channel, session, &op, params).await
@@ -605,23 +621,25 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         };
         let flight = core.fly(call, dispatched_at + deadline).await;
         let received_at = Instant::now();
-        let (outcome, ambiguous) = match flight {
+        // The retire cause, when the outcome is ambiguous.
+        let (outcome, retire) = match flight {
             Flight::Done(Ok(reply)) => (
                 Ok(Delivered {
                     reply,
                     dispatched_at,
                     received_at,
                 }),
-                false,
+                None,
             ),
             Flight::Done(Err(error)) => {
                 let (error, ambiguous) = classify(error, periodic);
-                (Err(error), ambiguous)
+                (Err(error), ambiguous.then_some("ambiguous outcome"))
             }
-            Flight::Cut | Flight::LeaseLost => (Err(ExchangeError::Unknown), true),
+            Flight::Cut => (Err(ExchangeError::Unknown), Some("deadline")),
+            Flight::LeaseLost => (Err(ExchangeError::Unknown), Some("lease lost")),
         };
-        let end = if ambiguous {
-            Some(core.retire_generation())
+        let end = if let Some(cause) = retire {
+            Some(core.retire_generation(session.last_op(), cause))
         } else if advance(&core.state, ExchangeState::Draining, ExchangeState::Closed) {
             Some(ExchangeState::Closed)
         } else {
@@ -782,6 +800,7 @@ impl ExchangeDriver {
     /// unless the task already did. Requests still queued in it answer `Closed` as they drop.
     fn abandon(&self) -> ExchangeState {
         if mark_retired(&self.state) {
+            log_retire(self.generation, None, "driver ended");
             let _ = self.retire.send(Retire {
                 generation: self.generation,
             });

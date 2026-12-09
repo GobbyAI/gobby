@@ -472,6 +472,6 @@ def find_bundled_name_mentions_in_texts(
     findings: list[str] = []
     for label, text in texts:
         for name, pattern in patterns:
-            if pattern.search(text):
+            if name in text and pattern.search(text):
                 findings.append(f"{label} names {name!r}")
     return findings

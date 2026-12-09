@@ -1,0 +1,5802 @@
+{
+  "processor.hold_write_failure": {
+    "effects": [
+      {
+        "answer": {
+          "error": "InjectedFailure",
+          "message": "mirror refused synthetic-other#0"
+        },
+        "calls": [
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-other#0",
+              "x",
+              {
+                "transcript_block_index": 0,
+                "transcript_turn_id": "synthetic-other"
+              }
+            ],
+            "collaborator": "communications",
+            "kwargs": {},
+            "method": "mirror_session_message",
+            "outcome": "failed"
+          },
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-other#0",
+              "x",
+              {
+                "transcript_block_index": 0,
+                "transcript_turn_id": "synthetic-other"
+              }
+            ],
+            "collaborator": "transcript_order",
+            "kwargs": {},
+            "method": "hold_transcript_message",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-other#1",
+              "y",
+              {
+                "transcript_block_index": 1,
+                "transcript_turn_id": "synthetic-other"
+              }
+            ],
+            "collaborator": "transcript_order",
+            "kwargs": {},
+            "method": "hold_transcript_message",
+            "outcome": "failed"
+          }
+        ],
+        "index": 0,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": false,
+          "has_index_appender": false,
+          "has_parser": false,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": null,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": null,
+          "restored_render": false,
+          "source": null,
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "mirror": {
+            "message_id": "synthetic-other",
+            "texts": [
+              "x",
+              "y",
+              "z"
+            ]
+          }
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "processor_mirror_text_blocks",
+      "steps": [
+        {
+          "mirror": {
+            "message_id": "synthetic-other",
+            "texts": [
+              "x",
+              "y",
+              "z"
+            ]
+          }
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "steps": [
+          {
+            "answer": {
+              "error": "InjectedFailure",
+              "message": "mirror refused synthetic-other#0"
+            },
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-other#0",
+                  "x",
+                  {
+                    "transcript_block_index": 0,
+                    "transcript_turn_id": "synthetic-other"
+                  }
+                ],
+                "collaborator": "communications",
+                "kwargs": {},
+                "method": "mirror_session_message",
+                "outcome": "failed"
+              },
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-other#0",
+                  "x",
+                  {
+                    "transcript_block_index": 0,
+                    "transcript_turn_id": "synthetic-other"
+                  }
+                ],
+                "collaborator": "transcript_order",
+                "kwargs": {},
+                "method": "hold_transcript_message",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-other#1",
+                  "y",
+                  {
+                    "transcript_block_index": 1,
+                    "transcript_turn_id": "synthetic-other"
+                  }
+                ],
+                "collaborator": "transcript_order",
+                "kwargs": {},
+                "method": "hold_transcript_message",
+                "outcome": "failed"
+              }
+            ],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": false,
+              "has_index_appender": false,
+              "has_parser": false,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": null,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": null,
+              "restored_render": false,
+              "source": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "mirror": {
+                "message_id": "synthetic-other",
+                "texts": [
+                  "x",
+                  "y",
+                  "z"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.interrupt_claude": {
+    "effects": [
+      {
+        "interrupted": true,
+        "query": {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+          ],
+          "source": "claude"
+        }
+      },
+      {
+        "interrupted": true,
+        "query": {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}\n"
+          ],
+          "source": "claude"
+        }
+      },
+      {
+        "interrupted": false,
+        "query": {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+          ],
+          "source": "claude"
+        }
+      },
+      {
+        "interrupted": false,
+        "query": {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Plain prompt.\"}}\n"
+          ],
+          "source": "claude"
+        }
+      },
+      {
+        "interrupted": true,
+        "query": {
+          "lines": [
+            "{not json\n",
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+          ],
+          "source": "claude"
+        }
+      },
+      {
+        "interrupted": true,
+        "query": {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"m3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"
+          ],
+          "source": "claude"
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "cursor_lifecycle_interrupt_from_lines",
+      "queries": [
+        {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+          ],
+          "source": "claude"
+        },
+        {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}\n"
+          ],
+          "source": "claude"
+        },
+        {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+          ],
+          "source": "claude"
+        },
+        {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Plain prompt.\"}}\n"
+          ],
+          "source": "claude"
+        },
+        {
+          "lines": [
+            "{not json\n",
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+          ],
+          "source": "claude"
+        },
+        {
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"m3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"
+          ],
+          "source": "claude"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "answers": [
+          {
+            "interrupted": true,
+            "query": {
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+              ],
+              "source": "claude"
+            }
+          },
+          {
+            "interrupted": true,
+            "query": {
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}\n"
+              ],
+              "source": "claude"
+            }
+          },
+          {
+            "interrupted": false,
+            "query": {
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+              ],
+              "source": "claude"
+            }
+          },
+          {
+            "interrupted": false,
+            "query": {
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+                "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Plain prompt.\"}}\n"
+              ],
+              "source": "claude"
+            }
+          },
+          {
+            "interrupted": true,
+            "query": {
+              "lines": [
+                "{not json\n",
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+              ],
+              "source": "claude"
+            }
+          },
+          {
+            "interrupted": true,
+            "query": {
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+                "{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"m3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"
+              ],
+              "source": "claude"
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.interrupt_codex": {
+    "effects": [
+      {
+        "interrupted": true,
+        "query": {
+          "lines": [
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n"
+          ],
+          "source": "codex"
+        }
+      },
+      {
+        "interrupted": false,
+        "query": {
+          "lines": [
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n",
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+          ],
+          "source": "codex"
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "cursor_lifecycle_interrupt_from_lines",
+      "queries": [
+        {
+          "lines": [
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n"
+          ],
+          "source": "codex"
+        },
+        {
+          "lines": [
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n",
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+          ],
+          "source": "codex"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "answers": [
+          {
+            "interrupted": true,
+            "query": {
+              "lines": [
+                "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n"
+              ],
+              "source": "codex"
+            }
+          },
+          {
+            "interrupted": false,
+            "query": {
+              "lines": [
+                "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n",
+                "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+              ],
+              "source": "codex"
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.interrupt_grok": {
+    "effects": [
+      {
+        "interrupted": false,
+        "query": {
+          "lines": [
+            "{\"type\":\"turn_ended\",\"outcome\":\"cancelled\"}\n"
+          ],
+          "source": "grok"
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "cursor_lifecycle_interrupt_from_lines",
+      "queries": [
+        {
+          "lines": [
+            "{\"type\":\"turn_ended\",\"outcome\":\"cancelled\"}\n"
+          ],
+          "source": "grok"
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "answers": [
+          {
+            "interrupted": false,
+            "query": {
+              "lines": [
+                "{\"type\":\"turn_ended\",\"outcome\":\"cancelled\"}\n"
+              ],
+              "source": "grok"
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.lifecycle_order": {
+    "effects": [
+      {
+        "operation": "start",
+        "running": true
+      },
+      {
+        "operation": "register",
+        "registered": true
+      },
+      {
+        "operation": "flush",
+        "result": {
+          "error": null,
+          "flushed": true
+        }
+      },
+      {
+        "operation": "complete",
+        "result": {
+          "error": null,
+          "flushed": true
+        }
+      },
+      {
+        "operation": "reconcile",
+        "result": {
+          "error": null,
+          "flushed": true
+        }
+      },
+      {
+        "operation": "unregister",
+        "registered": false
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "source": "codex",
+      "transcript": "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Synthetic prompt\"}}\n"
+    },
+    "response": {
+      "body": {
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.mirror_failure_keeps_speech_and_broadcast": {
+    "effects": [
+      {
+        "args": [
+          "synthetic-session",
+          "synthetic-group#0",
+          "first block",
+          {
+            "transcript_block_index": 0,
+            "transcript_turn_id": "synthetic-group"
+          }
+        ],
+        "collaborator": "communications",
+        "kwargs": {},
+        "method": "mirror_session_message",
+        "outcome": "failed"
+      },
+      {
+        "args": [
+          "synthetic-session",
+          "synthetic-group#0",
+          "first block",
+          {
+            "transcript_block_index": 0,
+            "transcript_turn_id": "synthetic-group"
+          }
+        ],
+        "collaborator": "transcript_order",
+        "kwargs": {},
+        "method": "hold_transcript_message",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session",
+          "synthetic-group",
+          "second block",
+          {
+            "transcript_block_index": 1,
+            "transcript_turn_id": "synthetic-group"
+          }
+        ],
+        "collaborator": "transcript_order",
+        "kwargs": {},
+        "method": "hold_transcript_message",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session",
+          {
+            "content_blocks": [
+              {
+                "content": "first block",
+                "source_line": 1,
+                "type": "text"
+              },
+              {
+                "content": "second block",
+                "source_line": 2,
+                "type": "text"
+              },
+              {
+                "content": "   ",
+                "source_line": 3,
+                "type": "text"
+              }
+            ],
+            "id": "synthetic-group",
+            "role": "assistant"
+          },
+          true
+        ],
+        "collaborator": "speech",
+        "kwargs": {},
+        "method": "feed",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content_blocks": [
+                {
+                  "content": "first block",
+                  "source_line": 1,
+                  "type": "text"
+                },
+                {
+                  "content": "second block",
+                  "source_line": 2,
+                  "type": "text"
+                },
+                {
+                  "content": "   ",
+                  "source_line": 3,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-group",
+              "role": "assistant"
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "broadcast": {
+        "complete": true,
+        "rendered": {
+          "content_blocks": [
+            {
+              "content": "first block",
+              "source_line": 1,
+              "type": "text"
+            },
+            {
+              "content": "second block",
+              "source_line": 2,
+              "type": "text"
+            },
+            {
+              "content": "   ",
+              "source_line": 3,
+              "type": "text"
+            }
+          ],
+          "id": "synthetic-group",
+          "role": "assistant"
+        }
+      },
+      "mirror_failure": "synthetic-group#0"
+    },
+    "response": {
+      "body": {
+        "completed": true
+      },
+      "status": 200
+    }
+  },
+  "processor.mirror_order_and_hold": {
+    "effects": [
+      {
+        "answer": null,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-ok#0",
+              "one",
+              {
+                "transcript_block_index": 0,
+                "transcript_turn_id": "synthetic-ok"
+              }
+            ],
+            "collaborator": "communications",
+            "kwargs": {},
+            "method": "mirror_session_message",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-ok#1",
+              "two",
+              {
+                "transcript_block_index": 1,
+                "transcript_turn_id": "synthetic-ok"
+              }
+            ],
+            "collaborator": "communications",
+            "kwargs": {},
+            "method": "mirror_session_message",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-ok",
+              "three",
+              {
+                "transcript_block_index": 2,
+                "transcript_turn_id": "synthetic-ok"
+              }
+            ],
+            "collaborator": "communications",
+            "kwargs": {},
+            "method": "mirror_session_message",
+            "outcome": "ok"
+          }
+        ],
+        "index": 0,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": false,
+          "has_index_appender": false,
+          "has_parser": false,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": null,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": null,
+          "restored_render": false,
+          "source": null,
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "mirror": {
+            "message_id": "synthetic-ok",
+            "texts": [
+              "one",
+              "two",
+              "three"
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "error": "InjectedFailure",
+          "message": "mirror refused synthetic-turn#1"
+        },
+        "calls": [
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-turn#0",
+              "one",
+              {
+                "transcript_block_index": 0,
+                "transcript_turn_id": "synthetic-turn"
+              }
+            ],
+            "collaborator": "communications",
+            "kwargs": {},
+            "method": "mirror_session_message",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-turn#1",
+              "two",
+              {
+                "transcript_block_index": 1,
+                "transcript_turn_id": "synthetic-turn"
+              }
+            ],
+            "collaborator": "communications",
+            "kwargs": {},
+            "method": "mirror_session_message",
+            "outcome": "failed"
+          },
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-turn#1",
+              "two",
+              {
+                "transcript_block_index": 1,
+                "transcript_turn_id": "synthetic-turn"
+              }
+            ],
+            "collaborator": "transcript_order",
+            "kwargs": {},
+            "method": "hold_transcript_message",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session",
+              "synthetic-turn",
+              "three",
+              {
+                "transcript_block_index": 2,
+                "transcript_turn_id": "synthetic-turn"
+              }
+            ],
+            "collaborator": "transcript_order",
+            "kwargs": {},
+            "method": "hold_transcript_message",
+            "outcome": "ok"
+          }
+        ],
+        "index": 1,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": false,
+          "has_index_appender": false,
+          "has_parser": false,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": null,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": null,
+          "restored_render": false,
+          "source": null,
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "mirror": {
+            "message_id": "synthetic-turn",
+            "texts": [
+              "one",
+              "two",
+              "three"
+            ]
+          }
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "processor_mirror_text_blocks",
+      "steps": [
+        {
+          "mirror": {
+            "message_id": "synthetic-ok",
+            "texts": [
+              "one",
+              "two",
+              "three"
+            ]
+          }
+        },
+        {
+          "mirror": {
+            "message_id": "synthetic-turn",
+            "texts": [
+              "one",
+              "two",
+              "three"
+            ]
+          }
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "steps": [
+          {
+            "answer": null,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-ok#0",
+                  "one",
+                  {
+                    "transcript_block_index": 0,
+                    "transcript_turn_id": "synthetic-ok"
+                  }
+                ],
+                "collaborator": "communications",
+                "kwargs": {},
+                "method": "mirror_session_message",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-ok#1",
+                  "two",
+                  {
+                    "transcript_block_index": 1,
+                    "transcript_turn_id": "synthetic-ok"
+                  }
+                ],
+                "collaborator": "communications",
+                "kwargs": {},
+                "method": "mirror_session_message",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-ok",
+                  "three",
+                  {
+                    "transcript_block_index": 2,
+                    "transcript_turn_id": "synthetic-ok"
+                  }
+                ],
+                "collaborator": "communications",
+                "kwargs": {},
+                "method": "mirror_session_message",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": false,
+              "has_index_appender": false,
+              "has_parser": false,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": null,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": null,
+              "restored_render": false,
+              "source": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "mirror": {
+                "message_id": "synthetic-ok",
+                "texts": [
+                  "one",
+                  "two",
+                  "three"
+                ]
+              }
+            }
+          },
+          {
+            "answer": {
+              "error": "InjectedFailure",
+              "message": "mirror refused synthetic-turn#1"
+            },
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-turn#0",
+                  "one",
+                  {
+                    "transcript_block_index": 0,
+                    "transcript_turn_id": "synthetic-turn"
+                  }
+                ],
+                "collaborator": "communications",
+                "kwargs": {},
+                "method": "mirror_session_message",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-turn#1",
+                  "two",
+                  {
+                    "transcript_block_index": 1,
+                    "transcript_turn_id": "synthetic-turn"
+                  }
+                ],
+                "collaborator": "communications",
+                "kwargs": {},
+                "method": "mirror_session_message",
+                "outcome": "failed"
+              },
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-turn#1",
+                  "two",
+                  {
+                    "transcript_block_index": 1,
+                    "transcript_turn_id": "synthetic-turn"
+                  }
+                ],
+                "collaborator": "transcript_order",
+                "kwargs": {},
+                "method": "hold_transcript_message",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session",
+                  "synthetic-turn",
+                  "three",
+                  {
+                    "transcript_block_index": 2,
+                    "transcript_turn_id": "synthetic-turn"
+                  }
+                ],
+                "collaborator": "transcript_order",
+                "kwargs": {},
+                "method": "hold_transcript_message",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": false,
+              "has_index_appender": false,
+              "has_parser": false,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": null,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": null,
+              "restored_render": false,
+              "source": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "mirror": {
+                "message_id": "synthetic-turn",
+                "texts": [
+                  "one",
+                  "two",
+                  "three"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.mirror_speech_broadcast_order": {
+    "effects": [
+      {
+        "args": [
+          "synthetic-session",
+          "synthetic-group#0",
+          "first block",
+          {
+            "transcript_block_index": 0,
+            "transcript_turn_id": "synthetic-group"
+          }
+        ],
+        "collaborator": "communications",
+        "kwargs": {},
+        "method": "mirror_session_message",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session",
+          "synthetic-group",
+          "second block",
+          {
+            "transcript_block_index": 1,
+            "transcript_turn_id": "synthetic-group"
+          }
+        ],
+        "collaborator": "communications",
+        "kwargs": {},
+        "method": "mirror_session_message",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session",
+          {
+            "content_blocks": [
+              {
+                "content": "first block",
+                "source_line": 1,
+                "type": "text"
+              },
+              {
+                "content": "second block",
+                "source_line": 2,
+                "type": "text"
+              },
+              {
+                "content": "   ",
+                "source_line": 3,
+                "type": "text"
+              }
+            ],
+            "id": "synthetic-group",
+            "role": "assistant"
+          },
+          true
+        ],
+        "collaborator": "speech",
+        "kwargs": {},
+        "method": "feed",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content_blocks": [
+                {
+                  "content": "first block",
+                  "source_line": 1,
+                  "type": "text"
+                },
+                {
+                  "content": "second block",
+                  "source_line": 2,
+                  "type": "text"
+                },
+                {
+                  "content": "   ",
+                  "source_line": 3,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-group",
+              "role": "assistant"
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "broadcast": {
+        "complete": true,
+        "rendered": {
+          "content_blocks": [
+            {
+              "content": "first block",
+              "source_line": 1,
+              "type": "text"
+            },
+            {
+              "content": "second block",
+              "source_line": 2,
+              "type": "text"
+            },
+            {
+              "content": "   ",
+              "source_line": 3,
+              "type": "text"
+            }
+          ],
+          "id": "synthetic-group",
+          "role": "assistant"
+        }
+      },
+      "mirror_failure": null
+    },
+    "response": {
+      "body": {
+        "completed": true
+      },
+      "status": 200
+    }
+  },
+  "processor.sidecar_corrupt": {
+    "effects": [
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "revive_expired_terminal_session",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: run widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: run widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 0,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-0",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:00+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": null,
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 1,
+                  "tool_calls": [
+                    {
+                      "arguments": {
+                        "command": "echo step 0"
+                      },
+                      "error": null,
+                      "id": "tool-0",
+                      "result": {
+                        "content": {
+                          "content": "step 0",
+                          "is_error": false
+                        },
+                        "kind": "json",
+                        "metadata": {
+                          "exit_code": null,
+                          "stderr_lines": 0,
+                          "stdout_lines": 0
+                        },
+                        "truncated": false
+                      },
+                      "server_name": "unknown",
+                      "status": "completed",
+                      "tool_name": "Bash",
+                      "tool_type": "bash"
+                    }
+                  ],
+                  "tool_name": null,
+                  "type": "tool_chain"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-0",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:01+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: describe widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: describe widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 3,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-3",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:10+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": false,
+            "message": {
+              "content": "Widget step 0 done.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Widget step 0 done.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 4,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-10",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:11+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "touch",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {
+          "message_count": 5,
+          "new_assistant_content": null,
+          "refreshed_assistant_content": "Widget step 0 done.",
+          "tool_call_count": 1,
+          "turn_count": 1
+        },
+        "method": "update_stats",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "revive_expired_terminal_session",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: run widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: run widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 0,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-0",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:00+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": null,
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 1,
+                  "tool_calls": [
+                    {
+                      "arguments": {
+                        "command": "echo step 0"
+                      },
+                      "error": null,
+                      "id": "tool-0",
+                      "result": {
+                        "content": {
+                          "content": "step 0",
+                          "is_error": false
+                        },
+                        "kind": "json",
+                        "metadata": {
+                          "exit_code": null,
+                          "stderr_lines": 0,
+                          "stdout_lines": 0
+                        },
+                        "truncated": false
+                      },
+                      "server_name": "unknown",
+                      "status": "completed",
+                      "tool_name": "Bash",
+                      "tool_type": "bash"
+                    }
+                  ],
+                  "tool_name": null,
+                  "type": "tool_chain"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-0",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:01+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: describe widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: describe widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 3,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-3",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:10+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": false,
+            "message": {
+              "content": "Widget step 0 done.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Widget step 0 done.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 4,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-10",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:11+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "touch",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {
+          "message_count": 5,
+          "new_assistant_content": null,
+          "refreshed_assistant_content": "Widget step 0 done.",
+          "tool_call_count": 1,
+          "turn_count": 1
+        },
+        "method": "update_stats",
+        "outcome": "ok"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "processor_register_hydrates_from_sidecar",
+      "sidecar": "corrupt"
+    },
+    "response": {
+      "body": {
+        "after_flush": {
+          "byte_offset": 809,
+          "current_group": "synthetic-session-assistant-msg-10",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 4,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "work/a.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 5,
+            "tool_call_count": 1,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "after_register": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": "work/a.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        }
+      },
+      "status": 200
+    }
+  },
+  "processor.sidecar_missing": {
+    "effects": [
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "revive_expired_terminal_session",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: run widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: run widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 0,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-0",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:00+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": null,
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 1,
+                  "tool_calls": [
+                    {
+                      "arguments": {
+                        "command": "echo step 0"
+                      },
+                      "error": null,
+                      "id": "tool-0",
+                      "result": {
+                        "content": {
+                          "content": "step 0",
+                          "is_error": false
+                        },
+                        "kind": "json",
+                        "metadata": {
+                          "exit_code": null,
+                          "stderr_lines": 0,
+                          "stdout_lines": 0
+                        },
+                        "truncated": false
+                      },
+                      "server_name": "unknown",
+                      "status": "completed",
+                      "tool_name": "Bash",
+                      "tool_type": "bash"
+                    }
+                  ],
+                  "tool_name": null,
+                  "type": "tool_chain"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-0",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:01+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: describe widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: describe widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 3,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-3",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:10+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": false,
+            "message": {
+              "content": "Widget step 0 done.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Widget step 0 done.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 4,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-10",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:11+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "touch",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {
+          "message_count": 5,
+          "new_assistant_content": null,
+          "refreshed_assistant_content": "Widget step 0 done.",
+          "tool_call_count": 1,
+          "turn_count": 1
+        },
+        "method": "update_stats",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "revive_expired_terminal_session",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: run widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: run widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 0,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-0",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:00+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": null,
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 1,
+                  "tool_calls": [
+                    {
+                      "arguments": {
+                        "command": "echo step 0"
+                      },
+                      "error": null,
+                      "id": "tool-0",
+                      "result": {
+                        "content": {
+                          "content": "step 0",
+                          "is_error": false
+                        },
+                        "kind": "json",
+                        "metadata": {
+                          "exit_code": null,
+                          "stderr_lines": 0,
+                          "stdout_lines": 0
+                        },
+                        "truncated": false
+                      },
+                      "server_name": "unknown",
+                      "status": "completed",
+                      "tool_name": "Bash",
+                      "tool_type": "bash"
+                    }
+                  ],
+                  "tool_name": null,
+                  "type": "tool_chain"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-0",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:01+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": true,
+            "message": {
+              "content": "Prompt 0: describe widget step 0.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Prompt 0: describe widget step 0.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 3,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-user-3",
+              "model": null,
+              "role": "user",
+              "timestamp": "2026-08-27T12:00:10+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          {
+            "complete": false,
+            "message": {
+              "content": "Widget step 0 done.",
+              "content_blocks": [
+                {
+                  "block_type": null,
+                  "content": "Widget step 0 done.",
+                  "raw": null,
+                  "server_name": null,
+                  "source": null,
+                  "source_line": 4,
+                  "tool_calls": null,
+                  "tool_name": null,
+                  "type": "text"
+                }
+              ],
+              "id": "synthetic-session-assistant-msg-10",
+              "model": null,
+              "role": "assistant",
+              "timestamp": "2026-08-27T12:00:11+00:00",
+              "usage": null
+            },
+            "session_id": "synthetic-session",
+            "type": "session_message"
+          }
+        ],
+        "collaborator": "websocket",
+        "kwargs": {},
+        "method": "broadcast",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {},
+        "method": "touch",
+        "outcome": "ok"
+      },
+      {
+        "args": [
+          "synthetic-session"
+        ],
+        "collaborator": "session_manager",
+        "kwargs": {
+          "message_count": 5,
+          "new_assistant_content": null,
+          "refreshed_assistant_content": "Widget step 0 done.",
+          "tool_call_count": 1,
+          "turn_count": 1
+        },
+        "method": "update_stats",
+        "outcome": "ok"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "processor_register_hydrates_from_sidecar",
+      "sidecar": "missing"
+    },
+    "response": {
+      "body": {
+        "after_flush": {
+          "byte_offset": 809,
+          "current_group": "synthetic-session-assistant-msg-10",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 4,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "work/a.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 5,
+            "tool_call_count": 1,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "after_register": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": "work/a.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        }
+      },
+      "status": 200
+    }
+  },
+  "processor.sidecar_partial_tail": {
+    "effects": [
+      {
+        "answer": null,
+        "calls": [],
+        "index": 0,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 364,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": "<home>/work/t.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "register": "work/t.jsonl"
+        }
+      },
+      {
+        "answer": true,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 0: describe widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 0: describe widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 0,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-0",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 1,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-0",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 2,
+              "new_assistant_content": null,
+              "refreshed_assistant_content": "Widget step 0 done.",
+              "tool_call_count": 0,
+              "turn_count": 1
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 1,
+        "state": {
+          "byte_offset": 304,
+          "current_group": "synthetic-session-assistant-msg-0",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 1,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 364,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/t.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 2,
+            "tool_call_count": 0,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "process": {}
+        }
+      },
+      {
+        "answer": {
+          "error": null,
+          "flushed": true
+        },
+        "calls": [],
+        "index": 2,
+        "state": {
+          "byte_offset": 304,
+          "current_group": "synthetic-session-assistant-msg-0",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 1,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 364,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/t.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 2,
+            "tool_call_count": 0,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "flush": true
+        }
+      },
+      {
+        "answer": true,
+        "calls": [],
+        "index": 4,
+        "state": {
+          "byte_offset": 304,
+          "current_group": "synthetic-session-assistant-msg-0",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 1,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 364,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/t.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 2,
+            "tool_call_count": 0,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "process": {}
+        }
+      },
+      {
+        "answer": {
+          "error": null,
+          "flushed": true
+        },
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 0 done.late",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.late",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 1,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-0",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 3,
+              "new_assistant_content": "late",
+              "refreshed_assistant_content": null,
+              "tool_call_count": 0,
+              "turn_count": 2
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 5,
+        "state": {
+          "byte_offset": 457,
+          "current_group": "synthetic-session-assistant-msg-0",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 2,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 364,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/t.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "late",
+            "message_count": 3,
+            "tool_call_count": 0,
+            "turn_count": 2
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "flush": true
+        }
+      },
+      {
+        "answer": true,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Widget step 0 done.late",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.late",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 1,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-0",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 0: describe widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 0: describe widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 3,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-3",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:20+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 4,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-20",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:21+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 5,
+              "new_assistant_content": "Widget step 0 done.",
+              "refreshed_assistant_content": null,
+              "tool_call_count": 0,
+              "turn_count": 3
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 7,
+        "state": {
+          "byte_offset": 765,
+          "current_group": "synthetic-session-assistant-msg-20",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 4,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [
+            4
+          ],
+          "mirror_start_offset": 364,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/t.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 5,
+            "tool_call_count": 0,
+            "turn_count": 3
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "process": {}
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "processor_truncated_final_line",
+      "steps": [
+        {
+          "register": "work/t.jsonl"
+        },
+        {
+          "process": {}
+        },
+        {
+          "flush": true
+        },
+        {
+          "append": "0:09Z\",\"message\":{\"id\":\"msg-9\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"late\"}]}}",
+          "path": "work/t.jsonl"
+        },
+        {
+          "process": {}
+        },
+        {
+          "flush": true
+        },
+        {
+          "append": "\n{\"type\":\"user\",\"uuid\":\"u20\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a20\",\"timestamp\":\"2026-08-27T12:00:21Z\",\"message\":{\"id\":\"msg-20\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n",
+          "path": "work/t.jsonl"
+        },
+        {
+          "process": {}
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "steps": [
+          {
+            "answer": null,
+            "calls": [],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 364,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": "<home>/work/t.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "register": "work/t.jsonl"
+            }
+          },
+          {
+            "answer": true,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 0: describe widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 0: describe widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 0,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-0",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:00+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 1,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-0",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 2,
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done.",
+                  "tool_call_count": 0,
+                  "turn_count": 1
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 304,
+              "current_group": "synthetic-session-assistant-msg-0",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 1,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 364,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/t.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 2,
+                "tool_call_count": 0,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "process": {}
+            }
+          },
+          {
+            "answer": {
+              "error": null,
+              "flushed": true
+            },
+            "calls": [],
+            "state": {
+              "byte_offset": 304,
+              "current_group": "synthetic-session-assistant-msg-0",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 1,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 364,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/t.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 2,
+                "tool_call_count": 0,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "flush": true
+            }
+          },
+          {
+            "step": {
+              "append": "0:09Z\",\"message\":{\"id\":\"msg-9\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"late\"}]}}",
+              "path": "work/t.jsonl"
+            }
+          },
+          {
+            "answer": true,
+            "calls": [],
+            "state": {
+              "byte_offset": 304,
+              "current_group": "synthetic-session-assistant-msg-0",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 1,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 364,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/t.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 2,
+                "tool_call_count": 0,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "process": {}
+            }
+          },
+          {
+            "answer": {
+              "error": null,
+              "flushed": true
+            },
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 0 done.late",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.late",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 1,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-0",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 3,
+                  "new_assistant_content": "late",
+                  "refreshed_assistant_content": null,
+                  "tool_call_count": 0,
+                  "turn_count": 2
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 457,
+              "current_group": "synthetic-session-assistant-msg-0",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 2,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 364,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/t.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "late",
+                "message_count": 3,
+                "tool_call_count": 0,
+                "turn_count": 2
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "flush": true
+            }
+          },
+          {
+            "step": {
+              "append": "\n{\"type\":\"user\",\"uuid\":\"u20\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a20\",\"timestamp\":\"2026-08-27T12:00:21Z\",\"message\":{\"id\":\"msg-20\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n",
+              "path": "work/t.jsonl"
+            }
+          },
+          {
+            "answer": true,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Widget step 0 done.late",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.late",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 1,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-0",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 0: describe widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 0: describe widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 3,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-3",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:20+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 4,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-20",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:21+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 5,
+                  "new_assistant_content": "Widget step 0 done.",
+                  "refreshed_assistant_content": null,
+                  "tool_call_count": 0,
+                  "turn_count": 3
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 765,
+              "current_group": "synthetic-session-assistant-msg-20",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 4,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [
+                4
+              ],
+              "mirror_start_offset": 364,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/t.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 5,
+                "tool_call_count": 0,
+                "turn_count": 3
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "process": {}
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.sidecar_source_replacement": {
+    "effects": [
+      {
+        "answer": null,
+        "calls": [],
+        "index": 0,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 912,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": "<home>/work/r.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "register": "work/r.jsonl"
+        }
+      },
+      {
+        "answer": {
+          "error": null,
+          "flushed": true
+        },
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 0: describe widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 0: describe widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 0,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-0",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 1,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-0",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 1: describe widget step 1.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 1: describe widget step 1.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 2,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-2",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:02+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Widget step 1 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 1 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 3,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-2",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:03+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 2: describe widget step 2.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 2: describe widget step 2.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 4,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-4",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:04+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 2 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 2 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 5,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-4",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:05+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 6,
+              "new_assistant_content": null,
+              "refreshed_assistant_content": "Widget step 2 done.",
+              "tool_call_count": 0,
+              "turn_count": 3
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 1,
+        "state": {
+          "byte_offset": 912,
+          "current_group": "synthetic-session-assistant-msg-4",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 5,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 912,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/r.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 2 done.",
+            "message_count": 6,
+            "tool_call_count": 0,
+            "turn_count": 3
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "flush": true
+        }
+      },
+      {
+        "answer": true,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "last_assistant_content": null,
+              "message_count": 0,
+              "tool_call_count": 0,
+              "turn_count": 0
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Rewritten 0: describe widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Rewritten 0: describe widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 0,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-0",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 1,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-0",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 2,
+              "new_assistant_content": null,
+              "refreshed_assistant_content": "Widget step 0 done.",
+              "tool_call_count": 0,
+              "turn_count": 1
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 3,
+        "state": {
+          "byte_offset": 307,
+          "current_group": "synthetic-session-assistant-msg-0",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 1,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 307,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/r.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 2,
+            "tool_call_count": 0,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "process": {
+            "at_eof": true
+          }
+        }
+      },
+      {
+        "answer": true,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "last_assistant_content": null,
+              "message_count": 0,
+              "tool_call_count": 0,
+              "turn_count": 0
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Swapped!! 0: describe widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Swapped!! 0: describe widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 0,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-0",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 1,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-0",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 2,
+              "new_assistant_content": null,
+              "refreshed_assistant_content": "Widget step 0 done.",
+              "tool_call_count": 0,
+              "turn_count": 1
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 5,
+        "state": {
+          "byte_offset": 307,
+          "current_group": "synthetic-session-assistant-msg-0",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 1,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 307,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/r.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 2,
+            "tool_call_count": 0,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "process": {
+            "at_eof": true
+          }
+        }
+      },
+      {
+        "answer": true,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "last_assistant_content": null,
+              "message_count": 0,
+              "tool_call_count": 0,
+              "turn_count": 0
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 7,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 0,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/r.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "process": {
+            "at_eof": true
+          }
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "processor_reset_on_rewrite",
+      "steps": [
+        {
+          "register": "work/r.jsonl"
+        },
+        {
+          "flush": true
+        },
+        {
+          "path": "work/r.jsonl",
+          "replace": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Rewritten 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+        },
+        {
+          "process": {
+            "at_eof": true
+          }
+        },
+        {
+          "path": "work/r.jsonl",
+          "replace": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Swapped!! 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+        },
+        {
+          "process": {
+            "at_eof": true
+          }
+        },
+        {
+          "path": "work/r.jsonl",
+          "truncate": 0
+        },
+        {
+          "process": {
+            "at_eof": true
+          }
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "steps": [
+          {
+            "answer": null,
+            "calls": [],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 912,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": "<home>/work/r.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "register": "work/r.jsonl"
+            }
+          },
+          {
+            "answer": {
+              "error": null,
+              "flushed": true
+            },
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 0: describe widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 0: describe widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 0,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-0",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:00+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 1,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-0",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 1: describe widget step 1.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 1: describe widget step 1.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 2,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-2",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:02+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Widget step 1 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 1 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 3,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-2",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:03+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 2: describe widget step 2.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 2: describe widget step 2.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 4,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-4",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:04+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 2 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 2 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 5,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-4",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:05+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 6,
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 2 done.",
+                  "tool_call_count": 0,
+                  "turn_count": 3
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 912,
+              "current_group": "synthetic-session-assistant-msg-4",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 5,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 912,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/r.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 2 done.",
+                "message_count": 6,
+                "tool_call_count": 0,
+                "turn_count": 3
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "flush": true
+            }
+          },
+          {
+            "step": {
+              "path": "work/r.jsonl",
+              "replace": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Rewritten 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+            }
+          },
+          {
+            "answer": true,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "last_assistant_content": null,
+                  "message_count": 0,
+                  "tool_call_count": 0,
+                  "turn_count": 0
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Rewritten 0: describe widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Rewritten 0: describe widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 0,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-0",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:00+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 1,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-0",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 2,
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done.",
+                  "tool_call_count": 0,
+                  "turn_count": 1
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 307,
+              "current_group": "synthetic-session-assistant-msg-0",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 1,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 307,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/r.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 2,
+                "tool_call_count": 0,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "process": {
+                "at_eof": true
+              }
+            }
+          },
+          {
+            "step": {
+              "path": "work/r.jsonl",
+              "replace": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Swapped!! 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+            }
+          },
+          {
+            "answer": true,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "last_assistant_content": null,
+                  "message_count": 0,
+                  "tool_call_count": 0,
+                  "turn_count": 0
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Swapped!! 0: describe widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Swapped!! 0: describe widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 0,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-0",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:00+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 1,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-0",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 2,
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done.",
+                  "tool_call_count": 0,
+                  "turn_count": 1
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 307,
+              "current_group": "synthetic-session-assistant-msg-0",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 1,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 307,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/r.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 2,
+                "tool_call_count": 0,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "process": {
+                "at_eof": true
+              }
+            }
+          },
+          {
+            "step": {
+              "path": "work/r.jsonl",
+              "truncate": 0
+            }
+          },
+          {
+            "answer": true,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "last_assistant_content": null,
+                  "message_count": 0,
+                  "tool_call_count": 0,
+                  "turn_count": 0
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 0,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/r.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "process": {
+                "at_eof": true
+              }
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.sidecar_valid": {
+    "effects": [
+      {
+        "answer": null,
+        "calls": [],
+        "index": 0,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": "<home>/work/a.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "register": "work/a.jsonl"
+        }
+      },
+      {
+        "answer": {
+          "error": null,
+          "flushed": true
+        },
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 0: run widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 0: run widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 0,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-0",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": null,
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 1,
+                      "tool_calls": [
+                        {
+                          "arguments": {
+                            "command": "echo step 0"
+                          },
+                          "error": null,
+                          "id": "tool-0",
+                          "result": {
+                            "content": {
+                              "content": "step 0",
+                              "is_error": false
+                            },
+                            "kind": "json",
+                            "metadata": {
+                              "exit_code": null,
+                              "stderr_lines": 0,
+                              "stdout_lines": 0
+                            },
+                            "truncated": false
+                          },
+                          "server_name": "unknown",
+                          "status": "completed",
+                          "tool_name": "Bash",
+                          "tool_type": "bash"
+                        }
+                      ],
+                      "tool_name": null,
+                      "type": "tool_chain"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-0",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 0: describe widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 0: describe widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 3,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-3",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:10+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 4,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-10",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:11+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 5,
+              "new_assistant_content": null,
+              "refreshed_assistant_content": "Widget step 0 done.",
+              "tool_call_count": 1,
+              "turn_count": 1
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 1,
+        "state": {
+          "byte_offset": 809,
+          "current_group": "synthetic-session-assistant-msg-10",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 4,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/a.jsonl",
+          "restored_render": false,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 5,
+            "tool_call_count": 1,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "flush": true
+        }
+      },
+      {
+        "answer": null,
+        "calls": [],
+        "index": 2,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": false,
+          "has_index_appender": false,
+          "has_parser": false,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": null,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": null,
+          "restored_render": false,
+          "source": null,
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "new_processor": {}
+        }
+      },
+      {
+        "answer": null,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "last_assistant_content": "Widget step 0 done.",
+              "message_count": 5,
+              "tool_call_count": 1,
+              "turn_count": 1
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 3,
+        "state": {
+          "byte_offset": 809,
+          "current_group": "synthetic-session-assistant-msg-10",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 4,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": "<home>/work/a.jsonl",
+          "restored_render": true,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 5,
+            "tool_call_count": 1,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "register": "work/a.jsonl"
+        }
+      },
+      {
+        "answer": true,
+        "calls": [],
+        "index": 4,
+        "state": {
+          "byte_offset": 809,
+          "current_group": "synthetic-session-assistant-msg-10",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 4,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 809,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/a.jsonl",
+          "restored_render": true,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 5,
+            "tool_call_count": 1,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "process": {}
+        }
+      },
+      {
+        "answer": null,
+        "calls": [],
+        "index": 6,
+        "state": {
+          "byte_offset": null,
+          "current_group": null,
+          "file_state_recorded": false,
+          "has_index_appender": false,
+          "has_parser": false,
+          "message_index": null,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": null,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": null,
+          "restored_render": false,
+          "source": null,
+          "stats": null,
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "new_processor": {}
+        }
+      },
+      {
+        "answer": null,
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "last_assistant_content": "Widget step 0 done.",
+              "message_count": 5,
+              "tool_call_count": 1,
+              "turn_count": 1
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 7,
+        "state": {
+          "byte_offset": 809,
+          "current_group": "synthetic-session-assistant-msg-10",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 4,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 1116,
+          "pending_turn_completion": false,
+          "quota_caught_up": false,
+          "registered_path": "<home>/work/a.jsonl",
+          "restored_render": true,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 5,
+            "tool_call_count": 1,
+            "turn_count": 1
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "register": "work/a.jsonl"
+        }
+      },
+      {
+        "answer": {
+          "error": null,
+          "flushed": true
+        },
+        "calls": [
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "revive_expired_terminal_session",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 4,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-10",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:11+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": true,
+                "message": {
+                  "content": "Prompt 0: describe widget step 0.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Prompt 0: describe widget step 0.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 5,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-user-5",
+                  "model": null,
+                  "role": "user",
+                  "timestamp": "2026-08-27T12:00:20+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              {
+                "complete": false,
+                "message": {
+                  "content": "Widget step 0 done.",
+                  "content_blocks": [
+                    {
+                      "block_type": null,
+                      "content": "Widget step 0 done.",
+                      "raw": null,
+                      "server_name": null,
+                      "source": null,
+                      "source_line": 6,
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "type": "text"
+                    }
+                  ],
+                  "id": "synthetic-session-assistant-msg-20",
+                  "model": null,
+                  "role": "assistant",
+                  "timestamp": "2026-08-27T12:00:21+00:00",
+                  "usage": null
+                },
+                "session_id": "synthetic-session",
+                "type": "session_message"
+              }
+            ],
+            "collaborator": "websocket",
+            "kwargs": {},
+            "method": "broadcast",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {},
+            "method": "touch",
+            "outcome": "ok"
+          },
+          {
+            "args": [
+              "synthetic-session"
+            ],
+            "collaborator": "session_manager",
+            "kwargs": {
+              "message_count": 7,
+              "new_assistant_content": null,
+              "refreshed_assistant_content": "Widget step 0 done.",
+              "tool_call_count": 1,
+              "turn_count": 2
+            },
+            "method": "update_stats",
+            "outcome": "ok"
+          }
+        ],
+        "index": 8,
+        "state": {
+          "byte_offset": 1116,
+          "current_group": "synthetic-session-assistant-msg-20",
+          "file_state_recorded": true,
+          "has_index_appender": true,
+          "has_parser": true,
+          "message_index": 6,
+          "mirror_eligible_ids": [],
+          "mirror_eligible_lines": [],
+          "mirror_start_offset": 1116,
+          "pending_turn_completion": false,
+          "quota_caught_up": true,
+          "registered_path": "<home>/work/a.jsonl",
+          "restored_render": true,
+          "source": "claude",
+          "stats": {
+            "last_assistant_content": "Widget step 0 done.",
+            "message_count": 7,
+            "tool_call_count": 1,
+            "turn_count": 2
+          },
+          "stats_hydration_skipped": false,
+          "stopped": false
+        },
+        "step": {
+          "flush": true
+        }
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "fixture": "processor_register_hydrates_from_sidecar",
+      "steps": [
+        {
+          "register": "work/a.jsonl"
+        },
+        {
+          "flush": true
+        },
+        {
+          "new_processor": {}
+        },
+        {
+          "register": "work/a.jsonl"
+        },
+        {
+          "process": {}
+        },
+        {
+          "append": "{\"type\":\"user\",\"uuid\":\"u20\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a20\",\"timestamp\":\"2026-08-27T12:00:21Z\",\"message\":{\"id\":\"msg-20\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n",
+          "path": "work/a.jsonl"
+        },
+        {
+          "new_processor": {}
+        },
+        {
+          "register": "work/a.jsonl"
+        },
+        {
+          "flush": true
+        }
+      ]
+    },
+    "response": {
+      "body": {
+        "steps": [
+          {
+            "answer": null,
+            "calls": [],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 809,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": "<home>/work/a.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "register": "work/a.jsonl"
+            }
+          },
+          {
+            "answer": {
+              "error": null,
+              "flushed": true
+            },
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 0: run widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 0: run widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 0,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-0",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:00+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": null,
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 1,
+                          "tool_calls": [
+                            {
+                              "arguments": {
+                                "command": "echo step 0"
+                              },
+                              "error": null,
+                              "id": "tool-0",
+                              "result": {
+                                "content": {
+                                  "content": "step 0",
+                                  "is_error": false
+                                },
+                                "kind": "json",
+                                "metadata": {
+                                  "exit_code": null,
+                                  "stderr_lines": 0,
+                                  "stdout_lines": 0
+                                },
+                                "truncated": false
+                              },
+                              "server_name": "unknown",
+                              "status": "completed",
+                              "tool_name": "Bash",
+                              "tool_type": "bash"
+                            }
+                          ],
+                          "tool_name": null,
+                          "type": "tool_chain"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-0",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 0: describe widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 0: describe widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 3,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-3",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:10+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 4,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-10",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:11+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 5,
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done.",
+                  "tool_call_count": 1,
+                  "turn_count": 1
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 809,
+              "current_group": "synthetic-session-assistant-msg-10",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 4,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 809,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/a.jsonl",
+              "restored_render": false,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 5,
+                "tool_call_count": 1,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "flush": true
+            }
+          },
+          {
+            "answer": null,
+            "calls": [],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": false,
+              "has_index_appender": false,
+              "has_parser": false,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": null,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": null,
+              "restored_render": false,
+              "source": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "new_processor": {}
+            }
+          },
+          {
+            "answer": null,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "last_assistant_content": "Widget step 0 done.",
+                  "message_count": 5,
+                  "tool_call_count": 1,
+                  "turn_count": 1
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 809,
+              "current_group": "synthetic-session-assistant-msg-10",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 4,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 809,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": "<home>/work/a.jsonl",
+              "restored_render": true,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 5,
+                "tool_call_count": 1,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "register": "work/a.jsonl"
+            }
+          },
+          {
+            "answer": true,
+            "calls": [],
+            "state": {
+              "byte_offset": 809,
+              "current_group": "synthetic-session-assistant-msg-10",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 4,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 809,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/a.jsonl",
+              "restored_render": true,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 5,
+                "tool_call_count": 1,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "process": {}
+            }
+          },
+          {
+            "step": {
+              "append": "{\"type\":\"user\",\"uuid\":\"u20\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a20\",\"timestamp\":\"2026-08-27T12:00:21Z\",\"message\":{\"id\":\"msg-20\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n",
+              "path": "work/a.jsonl"
+            }
+          },
+          {
+            "answer": null,
+            "calls": [],
+            "state": {
+              "byte_offset": null,
+              "current_group": null,
+              "file_state_recorded": false,
+              "has_index_appender": false,
+              "has_parser": false,
+              "message_index": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": null,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": null,
+              "restored_render": false,
+              "source": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "new_processor": {}
+            }
+          },
+          {
+            "answer": null,
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "last_assistant_content": "Widget step 0 done.",
+                  "message_count": 5,
+                  "tool_call_count": 1,
+                  "turn_count": 1
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 809,
+              "current_group": "synthetic-session-assistant-msg-10",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 4,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 1116,
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "registered_path": "<home>/work/a.jsonl",
+              "restored_render": true,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 5,
+                "tool_call_count": 1,
+                "turn_count": 1
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "register": "work/a.jsonl"
+            }
+          },
+          {
+            "answer": {
+              "error": null,
+              "flushed": true
+            },
+            "calls": [
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "revive_expired_terminal_session",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 4,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-10",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:11+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": true,
+                    "message": {
+                      "content": "Prompt 0: describe widget step 0.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Prompt 0: describe widget step 0.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 5,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-user-5",
+                      "model": null,
+                      "role": "user",
+                      "timestamp": "2026-08-27T12:00:20+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  {
+                    "complete": false,
+                    "message": {
+                      "content": "Widget step 0 done.",
+                      "content_blocks": [
+                        {
+                          "block_type": null,
+                          "content": "Widget step 0 done.",
+                          "raw": null,
+                          "server_name": null,
+                          "source": null,
+                          "source_line": 6,
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "type": "text"
+                        }
+                      ],
+                      "id": "synthetic-session-assistant-msg-20",
+                      "model": null,
+                      "role": "assistant",
+                      "timestamp": "2026-08-27T12:00:21+00:00",
+                      "usage": null
+                    },
+                    "session_id": "synthetic-session",
+                    "type": "session_message"
+                  }
+                ],
+                "collaborator": "websocket",
+                "kwargs": {},
+                "method": "broadcast",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {},
+                "method": "touch",
+                "outcome": "ok"
+              },
+              {
+                "args": [
+                  "synthetic-session"
+                ],
+                "collaborator": "session_manager",
+                "kwargs": {
+                  "message_count": 7,
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done.",
+                  "tool_call_count": 1,
+                  "turn_count": 2
+                },
+                "method": "update_stats",
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "byte_offset": 1116,
+              "current_group": "synthetic-session-assistant-msg-20",
+              "file_state_recorded": true,
+              "has_index_appender": true,
+              "has_parser": true,
+              "message_index": 6,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "mirror_start_offset": 1116,
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "registered_path": "<home>/work/a.jsonl",
+              "restored_render": true,
+              "source": "claude",
+              "stats": {
+                "last_assistant_content": "Widget step 0 done.",
+                "message_count": 7,
+                "tool_call_count": 1,
+                "turn_count": 2
+              },
+              "stats_hydration_skipped": false,
+              "stopped": false
+            },
+            "step": {
+              "flush": true
+            }
+          }
+        ]
+      },
+      "status": 200
+    }
+  },
+  "processor.usage_and_quota_once_caught_up": {
+    "effects": [
+      {
+        "batch": [
+          {
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 0,
+            "input_tokens": 10,
+            "output_tokens": 2
+          }
+        ],
+        "effect": "usage"
+      },
+      {
+        "caught_up": true,
+        "effect": "history_pass"
+      },
+      {
+        "effect": "quota",
+        "provider": "codex",
+        "used": [
+          65.0
+        ]
+      },
+      {
+        "batch": [
+          {
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 0,
+            "input_tokens": 10,
+            "output_tokens": 2
+          }
+        ],
+        "effect": "usage"
+      }
+    ],
+    "provenance": "synthetic",
+    "request": {
+      "append_after_catch_up": "{\"timestamp\": \"2026-08-27T12:00:03Z\", \"type\": \"event_msg\", \"payload\": {\"type\": \"token_count\", \"info\": {\"total_token_usage\": {\"input_tokens\": 110, \"output_tokens\": 2}, \"last_token_usage\": {\"input_tokens\": 10, \"output_tokens\": 2}, \"model_context_window\": 100000}, \"rate_limits\": {\"limit_id\": \"codex\", \"primary\": {\"used_percent\": 65.0, \"window_minutes\": 10080, \"resets_at\": 1790000000}, \"secondary\": null, \"plan_type\": \"pro\"}}}\n",
+      "history": "{\"timestamp\": \"2026-08-27T12:00:00Z\", \"type\": \"event_msg\", \"payload\": {\"type\": \"token_count\", \"info\": {\"total_token_usage\": {\"input_tokens\": 100, \"output_tokens\": 2}, \"last_token_usage\": {\"input_tokens\": 10, \"output_tokens\": 2}, \"model_context_window\": 100000}, \"rate_limits\": {\"limit_id\": \"codex\", \"primary\": {\"used_percent\": 40.0, \"window_minutes\": 10080, \"resets_at\": 1790000000}, \"secondary\": null, \"plan_type\": \"pro\"}}}\n"
+    },
+    "response": {
+      "body": {
+        "caught_up": true
+      },
+      "status": 200
+    }
+  }
+}

@@ -27,8 +27,9 @@ const IDENTITY_SEPARATOR: &str = "…#";
 /// The snippet Python returns when a failure sanitizes to nothing.
 const UNKNOWN_FAILURE: &str = r#"{"error":"unknown tool failure"}"#;
 
-/// Python `_digest`: the first eight hex digits of the SHA-256 of the UTF-8 text.
-fn digest(value: &str) -> String {
+/// Python `_digest` (`src/gobby/hooks/tool_error_tracker.py:74-75`): the first eight
+/// lowercase hex digits of the SHA-256 of the UTF-8 text.
+pub fn digest(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
     let mut hex = String::with_capacity(DIGEST_CHARS);
     for byte in &digest[..DIGEST_CHARS / 2] {

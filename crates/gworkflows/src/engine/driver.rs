@@ -1,0 +1,93 @@
+//! Caller-facing driver declarations; no driver implementation or route activation.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use gobby_core::route_family::BoxFut;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::pass::Outcome;
+use super::receipt_effects::StagedEffects;
+use super::tool_class::ToolClassPolicy;
+use crate::event::{HookEvent, HookResponse};
+
+/// Verified caller scope, never derived from event metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassProject {
+    GlobalOnly,
+    Project(Uuid),
+}
+
+/// The admission owner supplies an idempotent release handle and retains finalization ownership.
+pub trait AdmissionRelease: Send + Sync {
+    fn release(&mut self);
+}
+
+pub struct DriverInput<'a> {
+    pub event: &'a mut HookEvent,
+    /// Verified internal session identity. Absence permits no session writes.
+    pub session_id: Option<Uuid>,
+    pub project: PassProject,
+    pub tool_classes: &'a ToolClassPolicy,
+    pub deadline: Instant,
+    pub admission: &'a mut dyn AdmissionRelease,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverError {
+    DeadlineExceeded,
+    DefinitionsUnavailable,
+    StopLoadFailure,
+    InputUnavailable,
+    SeamUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleResult {
+    Allow,
+    Block,
+}
+
+/// Rule-evaluation telemetry in the existing line schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleAuditRecord {
+    pub rule_name: String,
+    pub result: RuleResult,
+    pub event: String,
+    pub session_id: String,
+    pub latency_ms: f64,
+}
+
+pub struct DriverOutcome {
+    pub response: HookResponse,
+    pub eager_changes: Map<String, Value>,
+    pub staged_effects: StagedEffects,
+    pub outcome: Outcome,
+    pub audit_records: Vec<RuleAuditRecord>,
+}
+
+/// DR8's mutually exclusive per-event outcome counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeCounts {
+    pub zero_match: u64,
+    pub matched_allow: u64,
+    pub mutating: u64,
+    pub block: u64,
+}
+
+/// Aggregate counts keyed by the event's stable wire value.
+pub type OutcomeSnapshot = BTreeMap<String, OutcomeCounts>;
+
+pub trait RuleDriver: Send + Sync {
+    /// Run one pass. Implementations must discard staged updates and release their FIFO
+    /// ownership on cancellation, including when the returned future is dropped.
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot;
+}

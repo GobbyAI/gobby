@@ -15,7 +15,6 @@
         "reference-audio",
         "optional-tts_reference_text",
         "tts-provider",
-        "chatterbox",
         "crane",
         "web-chat-usage",
         "api-and-websocket-reference",
@@ -313,7 +312,7 @@
     },
     {
       "id": "source",
-      "command": "gcode outline/symbol-at for src/gobby/config/voice.py and voice_secrets.py; src/gobby/voice/{providers,stt,tts_chatterbox,tts_crane}.py; src/gobby/ai/{audio,registry_builder}.py; src/gobby/mcp_proxy/tools/{voice,config}.py; src/gobby/servers/routes/voice.py; src/gobby/servers/websocket/voice/{mixin,warmup}.py; src/gobby/cli/_install_prompts.py",
+      "command": "gcode outline/symbol-at for src/gobby/config/voice.py and voice_secrets.py; src/gobby/voice/{providers,stt,tts_crane}.py and the former embedded TTS provider; src/gobby/ai/{audio,registry_builder}.py; src/gobby/mcp_proxy/tools/{voice,config}.py; src/gobby/servers/routes/voice.py; src/gobby/servers/websocket/voice/{mixin,warmup}.py; src/gobby/cli/_install_prompts.py",
       "result": "Verified config defaults and string model IDs, nested public patch versus flat internal vocabulary writes, active listing/desired mutation, structured secret references, local and compatible audio selection, provider cache/unload, requested readiness, attached transcription, error mapping and Crane reference/PCM handling."
     },
     {
@@ -379,9 +378,9 @@
   ],
   "discrepancies": [
     {
-      "finding": "Voice guide and installer described Chatterbox as the only supported provider.",
+      "finding": "Voice guide and installer omitted Crane, which was already supported alongside the former embedded provider.",
       "implementation": "src/gobby/voice/providers.py provider registry; src/gobby/config/voice.py::VoiceConfig",
-      "resolution": "Document embedded Chatterbox and external Crane; correct installer copy.",
+      "resolution": "Document both supported providers at the time and correct installer copy. Crane is now the only provider.",
       "evidence": [
         "source",
         "focused-current"

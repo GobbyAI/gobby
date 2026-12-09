@@ -7664,3 +7664,43 @@ closes, gates 1, 2 and 7 must hold again before P8's phase epic closes, and gate
   source_section: '9.7'
   implementation_domain: fullstack
 ```
+
+## Hub-first P5–P9 execution
+
+This section supersedes the P5–P9 targets and ordering that depended on node P1–P4. It fulfills Decision 10 of `.gobby/plans/task-25460.md` for #21586. CIX-1 (#26009, Code index 1: the /api/code-index routes) and CIX-2 deliver the hub work before S4-CIX builds the node phases. The earlier criteria and expanded manifest remain the historical plan. The port map and its operator rulings govern implementation, activation, deletion and release.
+
+### Targets and ordering
+
+| Leaf | Earlier dependency or target | Hub-first replacement |
+| --- | --- | --- |
+| 5.1 | P4 ordering and 1.9 crate, mixed node-family assertions, 1.3 hub context | CIX-1 adds root workspace membership, package `gobby-codeindex`, gdaemon dependency and standard registry entry. Its handlers call gobby-code with the installed hub's machine context. Use the existing Rust registry and published active state. Test Proxy by default and Native by opt-in. S4-CIX adds the node routes and their assertions. |
+| 6.1 | P2's 2.7 views, 2.6 graph service selection and 1.3 scope | CIX-1 adds the hub graph views at `crates/gcode/src/node/hub/graph_views.rs`, shared with the existing CLI payload builders. Use hub scope from the indexed row and existing graph service selection. S4-CIX adds the node consumers. |
+| 6.2 | P2's 2.6 node path lookup | CIX-1 adds the hub lookup in the graph views module and shares the existing CLI path computation. S4-CIX adds the remote wire arm. |
+| 7.1 | P2 Falkor selection and 1.3 hub scope | CIX-1 uses existing `ServiceConfigSelection::falkordb_only()`, hub scope and the gcode project lock. The native handlers share the CLI clear/rebuild payload computation. |
+| 7.2 | 1.1 machine-explicit callers and the 1.9 crate | CIX-1 routes explicit hub identity through gcode. HTTP deletes the machine's project state, cascade file states and communities as ruled by 7.2. It preserves overlay pins and gaps. The CLI keeps its existing pin and gap cleanup. |
+| 8.1 | P4's pending-vector query and Python job host | CIX-2 connects hub jobs to R4's scheduler. Reuse existing gcode reads or add missing hub-only reads. CIX-1 owns the reads needed by its one-shot operator prune. |
+| 8.2 | 8.1 host and P4's node vectors | CIX-2 implements native hub reconcile/reindex. Use existing hub rows and put operator-prune eligibility and stale/deleted reconciliation helpers shared with 8.4 in CIX-1. S4-CIX owns node vector transport. |
+| 8.3 | Earlier job host and mixed Python runner edits, no direct P1–P4 read | CIX-2 uses its hub job seam and native AI-1B/AI-2 ports. Python retirement belongs to S3-DELETE. |
+| 8.4 | 8.1/8.2 hub reads, P4's pending-vector helper, mixed route and scheduler changes | CIX-1 owns POST prune and the shared one-shot gcode core. CIX-2 owns hourly registration and invocation. The prior CRON worker op serves until the Wave 3 cut. S4-CIX adds node-only prune. |
+| 8.5 | P1/P4 node selectors and vectors | S4-CIX adds node-only content GC once its own rows exist. |
+| 8.6 | 1.7–1.9 node grants and routes, node workspace removal | S4-CIX owns node invalidation and triggers it while the workspace path still exists. Keep it out of the hub-first dependency chain. |
+| 8.7 | Python hooks calling the trigger, no direct P1–P4 code | CIX-2 builds the hub edit entry. HOOK-2 calls it after its Wave 4 activation. |
+| 8.8 | Python night scheduler and old config removal, no direct P1–P4 code | CIX-2 builds native repair on the shared scheduler. Keep the per-project timeout and repair/reconcile behavior. |
+| 9.1 | 8.6 and a 1.9 node-routing assertion | CP-WAVE3-CUT activates the hub family after CIX-2's 8.8. S4-CIX proves node routing. |
+| 9.2 | Old post-flip recording order and mixed node assertion | Replay the committed REC-MEMORY-COMMS code-index cases and applicable SEAM-CALLERS cases. CIX-1 proves its HTTP rows and CIX-2 proves full native family job coverage. Replays use isolated fixture services and checkout-built binaries. |
+| 9.3 | Early Python pruner deletion, no direct P1–P4 code | S3-DELETE retires the Python operator pruner after native activation. |
+| 9.4 | Early Python graph route deletion, no direct P1–P4 code | S3-DELETE retires the Python graph routes, including the cookie path after D3 native adoption. |
+| 9.5 | Pruner table drops after 9.4 | CP-FINAL-CUT drops the old tables after their last live reader, under the cut's schema-step rules. |
+| 9.6 | Old 9.5 dependency and 1.10 remote grant issue | CIX-2 builds its dormant native grant change after corpus replay. CP-WAVE3-CUT activates it. S4-CIX owns the remote shape. Python grant issuance remains frozen until retirement. |
+| 9.7 | 1.10 and early retirement of trigger/repair config | S3-DELETE owns Python retirement. D32 keeps `nightly_repair_timeout_seconds`. D65 retires the obsolete `maintenance_log_file` key in CP-FINAL-CUT (`docs/port/plan-drift.md:51`). |
+
+### Hub HTTP behavior
+
+- Own all ten `/api/code-index/` ledger rows. The family crate translates HTTP and gcode owns machine selectors, table operations, project locks and projection scope. Preserve graph-file catch-all routing and the neighbor route's single decoded symbol segment. Graph search preserves Python's FTS-to-name fallback, literal query handling and order while limiting to the visible hub selection.
+- Operator prune uses 8.4's hub-privilege resolver, optional request body, published retention and the existing per-project force policy. The operator waits for global prune exclusion and the hourly caller skips. A forced project lock wait uses the existing five-second value. The native maintenance log carries the per-project `targeted_prune` event.
+- D3 adopts the SEAM-CALLERS cookie verifier through the typed caller. A1-RUNTIME supplies the shared `RouteFamily::grant_requirements` binding and verified grant caller. CIX-1 declares the complete effectful broker-operation tuple for each of clear (FalkorDB), rebuild (FalkorDB) and invalidate (Qdrant). The three handlers stay fail-closed at dispatch until the family binding is ready. The default remains Proxy until the cut.
+- Accepted parity difference (CIX-1.10). Native honors loopback break-glass precedence even when the request also carries a verifiable agent bearer. That operator supplies an explicit project. Python re-reads the agent bearer and can confine the request to the bearer's project. Verified native agent-bearer calls still enforce their project and return the existing 403 for a mismatch.
+
+### Acceptance
+
+The replan lands on the chunk branch before route code. CIX-1 records a red and later green SHA for every HTTP behavior. It proves default replay through Proxy, native replay with isolated seeded index and projections, and Compare using the real family registry. The six REC grant cases include successful clear, rebuild and invalidate and their 400, 404 and 422 handler outcomes after admission. CIX-2 owns jobs and the full family replay. S4-CIX uses these hub entry points for its node work and supplies the node fixtures.

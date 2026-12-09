@@ -4,10 +4,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::{TimeDelta, Utc};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
 
 use crate::periodic::agent_monitor;
-use crate::periodic::registry::NativeStep;
+use crate::periodic::registry::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 
@@ -19,6 +21,8 @@ pub struct NativeContext<'a> {
     pub home: &'a Path,
     /// The lease lifetime's write fence, which the step's writes run under.
     pub fence: Option<&'a WriteFence>,
+    /// The shared serve pool for steps that use a native family store.
+    pub serve_pool: Option<&'a Arc<Pool>>,
 }
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
@@ -41,6 +45,41 @@ fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     )?)))
 }
 
+pub const LOOP_PROGRESS_CLEANUP: &str = "loop-progress-cleanup";
+
+struct LoopProgressCleanup(Arc<Pool>);
+
+impl NativeStep for LoopProgressCleanup {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.0);
+        Box::pin(async move {
+            let cutoff = Utc::now() - TimeDelta::days(7);
+            match gobby_sessions::progress::prune_older_than(&pool, cutoff).await {
+                Ok(deleted) => {
+                    if deleted > 0 {
+                        tracing::info!(deleted, "pruned old loop progress events");
+                    }
+                    NativeOutcome {
+                        ok: true,
+                        error: None,
+                    }
+                }
+                Err(error) => NativeOutcome {
+                    ok: false,
+                    error: Some(error.to_string()),
+                },
+            }
+        })
+    }
+}
+
+fn progress_cleanup(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let pool = context
+        .serve_pool
+        .ok_or_else(|| io::Error::other("Sessions serve pool is unavailable"))?;
+    Ok(Arc::new(LoopProgressCleanup(Arc::clone(pool))))
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry {
@@ -56,5 +95,12 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         family: Some("runtime"),
         hub_only: false,
         construct: runtime_rotation::step,
+    },
+    NativeEntry {
+        step: LOOP_PROGRESS_CLEANUP,
+        group: LOOP_PROGRESS_CLEANUP,
+        family: Some("sessions"),
+        hub_only: true,
+        construct: progress_cleanup,
     },
 ];

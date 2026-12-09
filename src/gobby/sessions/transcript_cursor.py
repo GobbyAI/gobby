@@ -258,7 +258,11 @@ def codex_compact_boundary_between(
     if not transcript_path:
         return None
     try:
-        with Path(transcript_path).expanduser().open("rb") as stream:
+        path = Path(transcript_path).expanduser()
+        # Opening a pipe waits for a writer, so the path's target is checked first.
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return None
             first = json.loads(stream.readline())

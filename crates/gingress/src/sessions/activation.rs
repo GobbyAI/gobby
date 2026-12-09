@@ -1,0 +1,100 @@
+//! Deferred session activation boundary for admitted deliveries.
+
+use std::time::Instant;
+
+use gobby_core::route_family::BoxFut;
+use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
+use serde_json::Value;
+
+use crate::seams::{GrokPendingContext, HandlerError, PendingContextError};
+
+#[cfg(test)]
+mod tests;
+
+/// Owner operations for deferred activation; the admitted manager retains authority.
+pub trait DeferredMaterialization: Send + Sync {
+    fn has_deferred_help_activation<'a>(&'a self, event: &'a HookEvent) -> BoxFut<'a, bool>;
+
+    fn activate<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>>;
+
+    fn report_activation_error(&self, error: &HandlerError);
+
+    fn report_flush_error(&self, error: &PendingContextError);
+}
+
+/// Explicit dormant binding. No deferred activation service is available.
+pub struct UnboundDeferredMaterialization;
+
+impl DeferredMaterialization for UnboundDeferredMaterialization {
+    fn has_deferred_help_activation<'a>(&'a self, _event: &'a HookEvent) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn activate<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "deferred materialization service".into(),
+            })
+        })
+    }
+
+    fn report_activation_error(&self, _error: &HandlerError) {}
+
+    fn report_flush_error(&self, _error: &PendingContextError) {}
+}
+
+/// Run the deferred-materialization boundary before normal activity processing.
+/// Only an ordinary handler failure becomes a diagnostic response; unavailable
+/// services and admission failures remain typed failures for the manager.
+pub fn flush_deferred_session_materialization<'a>(
+    cx: &'a dyn DeferredMaterialization,
+    event: &'a mut HookEvent,
+    deadline: Instant,
+    grok: &'a dyn GrokPendingContext,
+) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
+    Box::pin(async move {
+        const MATERIALIZED: &str = "_session_just_materialized";
+        let just_materialized = event.metadata.remove(MATERIALIZED) == Some(Value::Bool(true));
+        if !just_materialized && !cx.has_deferred_help_activation(event).await {
+            return Ok(None);
+        }
+
+        let response = match cx.activate(event, deadline).await {
+            Ok(response) => response,
+            Err(error) => {
+                cx.report_activation_error(&error);
+                return match error {
+                    HandlerError::Handler { message } => Ok(Some(HookResponse {
+                        reason: Some(format!("Handler error: {message}")),
+                        ..Default::default()
+                    })),
+                    HandlerError::Ingress { .. } | HandlerError::SeamUnavailable { .. } => {
+                        Err(error)
+                    }
+                };
+            }
+        };
+
+        if event.source == SessionSource::Grok {
+            event
+                .metadata
+                .insert(MATERIALIZED.into(), Value::Bool(true));
+        }
+        if let Some(mut response) = response {
+            if let Err(error) = grok.flush_response(event, &mut response).await {
+                cx.report_flush_error(&error);
+            }
+            event.metadata.remove(MATERIALIZED);
+            return Ok(Some(response));
+        }
+        Ok(None)
+    })
+}

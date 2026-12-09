@@ -1,0 +1,2030 @@
+{
+ "lexical": [
+  [
+   [
+    "git",
+    "status"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": true
+   }
+  ],
+  [
+   [
+    "git",
+    "push",
+    "origin"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "-c",
+    "core.worktree=/x",
+    "status"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "-c",
+    "alias.st=!rm",
+    "st"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "--git-dir=/x",
+    "add",
+    "a.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "add",
+    "a.py",
+    "--chmod",
+    "+x",
+    "b.py"
+   ],
+   {
+    "kind": "execute",
+    "paths": [
+     "/repo/a.py",
+     "/repo/b.py"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "rm",
+    "-n",
+    "a.py"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "rm",
+    "--pathspec-from-file",
+    "-n",
+    "a.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "/repo/a.py"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "mv",
+    "a.py",
+    "b.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "/repo/a.py",
+     "/repo/b.py"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "rm",
+    "*.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--staged",
+    "a.py"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--bogus",
+    "a.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--source",
+    "HEAD~1",
+    "a.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "/repo/a.py"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "-p"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "$X"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "~/x"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "switch",
+    "main"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "HEAD"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "-f",
+    "main"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "apply",
+    "x.patch"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "merge",
+    "topic"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "revert",
+    "--continue"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "/repo"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_edit_file_paths": [],
+     "canonical_git_sequencer_scope_paths": [
+      "/repo"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "cherry-pick",
+    "--abort"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "/repo"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_edit_file_paths": [],
+     "canonical_git_sequencer_scope_paths": [
+      "/repo"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "log",
+    "--output=x"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "grep",
+    "-O",
+    "needle"
+   ],
+   {
+    "kind": "search",
+    "paths": [
+     "/repo"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "grep",
+    "needle",
+    "HEAD"
+   ],
+   {
+    "kind": "search",
+    "paths": [
+     "/repo"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_search_revision_scoped": true
+    },
+    "repo_mutation": false,
+    "read_only": true
+   }
+  ],
+  [
+   [
+    "git",
+    "grep",
+    "needle",
+    "--",
+    "src"
+   ],
+   {
+    "kind": "search",
+    "paths": [
+     "/repo/src"
+    ],
+    "write_paths": [],
+    "extra": {},
+    "repo_mutation": false,
+    "read_only": true
+   }
+  ],
+  [
+   [
+    "git",
+    "ls-remote",
+    "--upload-p=x",
+    "origin"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "worktree",
+    "list",
+    "--porcelain"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": true
+   }
+  ],
+  [
+   [
+    "git",
+    "branch",
+    "-D",
+    "x"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "branch",
+    "-v"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": true
+   }
+  ],
+  [
+   [
+    "git",
+    "-C",
+    "sub",
+    "status"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": true
+   }
+  ],
+  [
+   [
+    "git",
+    "--icase-pathspecs",
+    "checkout",
+    "a"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "-C"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "rg",
+    "needle"
+   ],
+   {
+    "kind": "search",
+    "paths": [
+     "/repo"
+    ],
+    "write_paths": [],
+    "extra": {},
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "rg",
+    "needle",
+    "src"
+   ],
+   {
+    "kind": "search",
+    "paths": [
+     "/repo/src"
+    ],
+    "write_paths": [],
+    "extra": {},
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "grep",
+    "-r",
+    "needle"
+   ],
+   {
+    "kind": "search",
+    "paths": [
+     "/repo"
+    ],
+    "write_paths": [],
+    "extra": {},
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "grep",
+    "needle",
+    "a.txt"
+   ],
+   {
+    "kind": "search",
+    "paths": [
+     "/repo/a.txt"
+    ],
+    "write_paths": [],
+    "extra": {},
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "sync"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "sync",
+    "--locked"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "sync",
+    "--bogus"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_unresolved_execution": true,
+     "canonical_unresolved_execution_paths": [
+      "/repo"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": false
+   }
+  ],
+  [
+   [
+    "uv",
+    "format"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_formatter_mutation": true
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "format",
+    "--check"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "init"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "lock",
+    "--check"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "lock"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "add",
+    "--script",
+    "x.py",
+    "requests"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "version",
+    "1.2.3"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "version",
+    "--bump",
+    "minor"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "version",
+    "--dry-run",
+    "1.2.3"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "version"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "uv",
+    "pip",
+    "list"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": null,
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ]
+ ],
+ "repo": [
+  [
+   [
+    "git",
+    "switch",
+    "main"
+   ],
+   {
+    "kind": "execute",
+    "paths": [
+     "{repo}"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_edit_file_paths": [],
+     "canonical_dirty_edit_paths": [],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": false,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "-f",
+    "main"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "{repo}"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_edit_file_paths": [],
+     "canonical_git_force_checkout_roots": [
+      "{repo}"
+     ],
+     "canonical_git_checkout_mutation": true,
+     "canonical_dirty_edit_paths": [
+      "{repo}"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "--merge",
+    "main"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "{repo}"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_edit_file_paths": [],
+     "canonical_git_force_checkout_roots": [
+      "{repo}"
+     ],
+     "canonical_git_checkout_mutation": true,
+     "canonical_dirty_edit_paths": [
+      "{repo}"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "--",
+    "a.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "{repo}/a.py"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--bogus",
+    "a.py"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "{repo}"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--pathspec-from-file=list"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "{repo}"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "merge",
+    "topic"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_operation_roots": [
+      "{repo}"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "revert",
+    "--continue"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "{repo}"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_operation_roots": [
+      "{repo}"
+     ],
+     "canonical_edit_file_paths": [],
+     "canonical_git_sequencer_scope_paths": [
+      "{repo}"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "revert",
+    "HEAD"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_operation_roots": [
+      "{repo}"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "cherry-pick",
+    "--continue"
+   ],
+   {
+    "kind": "write",
+    "paths": [
+     "{repo}"
+    ],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_operation_roots": [
+      "{repo}"
+     ],
+     "canonical_edit_file_paths": [],
+     "canonical_git_sequencer_scope_paths": [
+      "{repo}"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "pull"
+   ],
+   {
+    "kind": "execute",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_operation_roots": [
+      "{repo}"
+     ],
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ],
+  [
+   [
+    "git",
+    "apply",
+    "x.patch"
+   ],
+   {
+    "kind": "write",
+    "paths": [],
+    "write_paths": [],
+    "extra": {
+     "canonical_git_mutation": true,
+     "canonical_git_mutation_cwds": [
+      "{repo}"
+     ]
+    },
+    "repo_mutation": true,
+    "read_only": null
+   }
+  ]
+ ],
+ "unwrap": [
+  [
+   [
+    "uv",
+    "run",
+    "pytest"
+   ],
+   [
+    "pytest"
+   ],
+   "/repo",
+   false,
+   true
+  ],
+  [
+   [
+    "uv",
+    "run",
+    "--frozen",
+    "pytest"
+   ],
+   [
+    "pytest"
+   ],
+   "/repo",
+   true,
+   true
+  ],
+  [
+   [
+    "uv",
+    "--directory",
+    "sub",
+    "run",
+    "--locked",
+    "ruff",
+    "check"
+   ],
+   [
+    "ruff",
+    "check"
+   ],
+   "/repo/sub",
+   true,
+   true
+  ],
+  [
+   [
+    "uv",
+    "run",
+    "--with",
+    "x",
+    "--frozen",
+    "pytest"
+   ],
+   [
+    "pytest"
+   ],
+   "/repo",
+   false,
+   true
+  ],
+  [
+   [
+    "uv",
+    "run",
+    "--env-file",
+    ".env",
+    "--frozen",
+    "pytest"
+   ],
+   [
+    "pytest"
+   ],
+   "/repo",
+   false,
+   false
+  ],
+  [
+   [
+    "uv",
+    "tool",
+    "run",
+    "ruff@0.1",
+    "check"
+   ],
+   [
+    "ruff",
+    "check"
+   ],
+   "/repo",
+   true,
+   true
+  ],
+  [
+   [
+    "uvx",
+    "ruff@0.1",
+    "check"
+   ],
+   [
+    "ruff",
+    "check"
+   ],
+   "/repo",
+   true,
+   true
+  ],
+  [
+   [
+    "uvx",
+    "-q",
+    "ruff"
+   ],
+   [
+    "ruff"
+   ],
+   "/repo",
+   true,
+   true
+  ],
+  [
+   [
+    "uv",
+    "run",
+    "--bogus",
+    "pytest"
+   ],
+   null,
+   "/repo",
+   false,
+   false
+  ],
+  [
+   [
+    "uv",
+    "run",
+    "-p3.13",
+    "--frozen",
+    "python",
+    "-m",
+    "x"
+   ],
+   [
+    "x"
+   ],
+   "/repo",
+   true,
+   true
+  ],
+  [
+   [
+    "uv",
+    "sync"
+   ],
+   [
+    "uv",
+    "sync"
+   ],
+   "/repo",
+   true,
+   true
+  ],
+  [
+   [
+    "uv",
+    "run",
+    "--",
+    "pytest"
+   ],
+   [
+    "pytest"
+   ],
+   "/repo",
+   false,
+   true
+  ],
+  [
+   [
+    "rtk",
+    "uv",
+    "run",
+    "--no-sync",
+    "pytest"
+   ],
+   [
+    "pytest"
+   ],
+   "/repo",
+   true,
+   true
+  ],
+  [
+   [
+    "uv",
+    "run",
+    "--directory"
+   ],
+   null,
+   "/repo",
+   false,
+   false
+  ]
+ ],
+ "setup": [
+  [
+   [
+    "set",
+    "-a"
+   ],
+   [
+    "set",
+    "-a"
+   ],
+   true
+  ],
+  [
+   [
+    "set",
+    "--",
+    "-a"
+   ],
+   [
+    "set",
+    "--",
+    "-a"
+   ],
+   false
+  ],
+  [
+   [
+    "shopt",
+    "-s",
+    "allexport"
+   ],
+   [
+    "shopt",
+    "-s",
+    "allexport"
+   ],
+   true
+  ],
+  [
+   [
+    "setopt",
+    "NO_ALL_EXPORT"
+   ],
+   [
+    "setopt",
+    "NO_ALL_EXPORT"
+   ],
+   true
+  ],
+  [
+   [
+    "setopt",
+    "KEYWORD"
+   ],
+   [
+    "setopt",
+    "KEYWORD"
+   ],
+   true
+  ],
+  [
+   [
+    "eval",
+    "GIT_DIR=/x"
+   ],
+   [
+    "eval",
+    "GIT_DIR=/x"
+   ],
+   true
+  ],
+  [
+   [
+    "eval",
+    "'unterminated"
+   ],
+   [
+    "eval",
+    "'unterminated"
+   ],
+   true
+  ],
+  [
+   [
+    "export",
+    "-x",
+    "GIT_DIR=/x"
+   ],
+   [
+    "export",
+    "-x",
+    "GIT_DIR=/x"
+   ],
+   true
+  ],
+  [
+   [
+    "export",
+    "FOO=1"
+   ],
+   [
+    "export",
+    "FOO=1"
+   ],
+   false
+  ],
+  [
+   [
+    "GIT_CONFIG_KEY_0=x"
+   ],
+   [],
+   true
+  ],
+  [
+   [
+    "echo",
+    "GIT_DIR=x"
+   ],
+   [
+    "echo",
+    "GIT_DIR=x"
+   ],
+   false
+  ]
+ ],
+ "env": [
+  [
+   [
+    "GIT_DIR=/x",
+    "git",
+    "status"
+   ],
+   [
+    "git",
+    "status"
+   ],
+   false,
+   [
+    "git",
+    "--git-dir=/x",
+    "status"
+   ]
+  ],
+  [
+   [
+    "GIT_WORK_TREE=/w",
+    "GIT_ICASE_PATHSPECS=1",
+    "git",
+    "add",
+    "a"
+   ],
+   [
+    "git",
+    "add",
+    "a"
+   ],
+   false,
+   [
+    "git",
+    "--work-tree=/w",
+    "--icase-pathspecs",
+    "add",
+    "a"
+   ]
+  ],
+  [
+   [
+    "GIT_INDEX_FILE=i",
+    "git",
+    "add",
+    "a"
+   ],
+   [
+    "git",
+    "add",
+    "a"
+   ],
+   true,
+   [
+    "git",
+    "--git-dir=$GIT_DIR",
+    "--git-dir=$GIT_DIR",
+    "add",
+    "a"
+   ]
+  ],
+  [
+   [
+    "env",
+    "GIT_DIR+=x",
+    "git",
+    "log"
+   ],
+   [
+    "git",
+    "log"
+   ],
+   false,
+   [
+    "git",
+    "--git-dir=x",
+    "log"
+   ]
+  ],
+  [
+   [
+    "ls"
+   ],
+   [
+    "ls"
+   ],
+   true,
+   [
+    "ls"
+   ]
+  ]
+ ],
+ "read_only": [
+  [
+   [
+    "git",
+    "status"
+   ],
+   true,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "push",
+    "origin"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "-c",
+    "core.worktree=/x",
+    "status"
+   ],
+   false,
+   null
+  ],
+  [
+   [
+    "git",
+    "-c",
+    "alias.st=!rm",
+    "st"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "--git-dir=/x",
+    "add",
+    "a.py"
+   ],
+   false,
+   null
+  ],
+  [
+   [
+    "git",
+    "add",
+    "a.py",
+    "--chmod",
+    "+x",
+    "b.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "rm",
+    "-n",
+    "a.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "rm",
+    "--pathspec-from-file",
+    "-n",
+    "a.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "mv",
+    "a.py",
+    "b.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "rm",
+    "*.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--staged",
+    "a.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--bogus",
+    "a.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "restore",
+    "--source",
+    "HEAD~1",
+    "a.py"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "-p"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "$X"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "~/x"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "switch",
+    "main"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "HEAD"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "checkout",
+    "-f",
+    "main"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "apply",
+    "x.patch"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "merge",
+    "topic"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "revert",
+    "--continue"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "cherry-pick",
+    "--abort"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "log",
+    "--output=x"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "grep",
+    "-O",
+    "needle"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "grep",
+    "needle",
+    "HEAD"
+   ],
+   true,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "grep",
+    "needle",
+    "--",
+    "src"
+   ],
+   true,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "ls-remote",
+    "--upload-p=x",
+    "origin"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "worktree",
+    "list",
+    "--porcelain"
+   ],
+   true,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "branch",
+    "-D",
+    "x"
+   ],
+   false,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "branch",
+    "-v"
+   ],
+   true,
+   "/repo"
+  ],
+  [
+   [
+    "git",
+    "-C",
+    "sub",
+    "status"
+   ],
+   true,
+   "/repo/sub"
+  ],
+  [
+   [
+    "git",
+    "--icase-pathspecs",
+    "checkout",
+    "a"
+   ],
+   false,
+   null
+  ],
+  [
+   [
+    "git",
+    "-C"
+   ],
+   false,
+   null
+  ]
+ ]
+}

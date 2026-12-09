@@ -9,6 +9,7 @@ mod lifecycle;
 
 pub use lifecycle::{
     HookLifecycle, LifecycleFieldError, ProtocolCursor, TurnDisposition, WaitKind, WaitResolution,
+    correlate_hook_lifecycle,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

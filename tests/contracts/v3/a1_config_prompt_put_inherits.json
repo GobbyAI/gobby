@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_prompt_put_inherits",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:47e01c3f63273fc773e9e7f4e78f2b47935ce82d"
+  ],
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/corpus/inherit",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Second body {{ topic }}"
+    }
+  },
+  "seed": [
+    {
+      "sql": "a1_config_prompt_put_inherits.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ok": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "prompts",
+      "key": [
+        "name",
+        "scope"
+      ],
+      "columns": [
+        "name",
+        "description",
+        "content",
+        "version",
+        "variables",
+        "scope",
+        "enabled"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "name": "synthetic/corpus/inherit",
+              "scope": "global"
+            },
+            "column": "content",
+            "before": "First body {{ topic }}",
+            "after": "Second body {{ topic }}"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

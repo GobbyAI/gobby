@@ -1,0 +1,130 @@
+{
+  "chunk": "SES-2",
+  "rows": [
+    {
+      "row": "HTTP DELETE /api/sessions/{session_id}/stop",
+      "status": "done",
+      "evidence": "red a790a2b3c70ce8a6de9badbe0e6ac8faeef0b9f2 green 60e8844ebb026ab9fed576f09b8d1b0c6f5aabdc follow-up 8d29e4a2e31f5960c0621b8c58cb3f869c620406; independent protected cargo nextest run ba30aeeb-9484-4d70-b485-9c925a80a824 (11 passed; focused daemon suite); stop_http_routes_match_python_recordings"
+    },
+    {
+      "row": "HTTP GET /api/sessions/{session_id}/stop",
+      "status": "done",
+      "evidence": "red a790a2b3c70ce8a6de9badbe0e6ac8faeef0b9f2 green 60e8844ebb026ab9fed576f09b8d1b0c6f5aabdc follow-up 8d29e4a2e31f5960c0621b8c58cb3f869c620406; independent protected cargo nextest run ba30aeeb-9484-4d70-b485-9c925a80a824 (11 passed; focused daemon suite); stop_http_routes_match_python_recordings"
+    },
+    {
+      "row": "HTTP POST /api/sessions/bulk-move",
+      "status": "done",
+      "evidence": "red 98d6474a2e43599955e0e7300a28562860a291b9 through e4e416f3899f901f4e725909b227b88305c97327 green 2a496e511d97504fd62bad0d222ffa08181fd352 follow-up 60bd6195f758e6d01c98b52e78ea64f5ef88e1bc; independent protected test cargo test --locked --no-fail-fast -p gobby-daemon --test suite -- sessions_family:: sessions_contract:: sessions_lookup:: mcp_registry_hook:: (29 passed)"
+    },
+    {
+      "row": "HTTP POST /api/sessions/register",
+      "status": "done",
+      "evidence": "red 98d6474a2e43599955e0e7300a28562860a291b9 through e4e416f3899f901f4e725909b227b88305c97327 green 2a496e511d97504fd62bad0d222ffa08181fd352 follow-up 60bd6195f758e6d01c98b52e78ea64f5ef88e1bc; independent protected test cargo test --locked --no-fail-fast -p gobby-daemon --test suite -- sessions_family:: sessions_contract:: sessions_lookup:: mcp_registry_hook:: (29 passed); register 3/3 on follow-up ae88b7bf1a1913066aa5883cac964709edb7e45b"
+    },
+    {
+      "row": "HTTP POST /api/sessions/statusline",
+      "status": "done",
+      "evidence": "red 98d6474a2e43599955e0e7300a28562860a291b9 through e4e416f3899f901f4e725909b227b88305c97327 green 2a496e511d97504fd62bad0d222ffa08181fd352 follow-up 60bd6195f758e6d01c98b52e78ea64f5ef88e1bc; independent protected test cargo test --locked --no-fail-fast -p gobby-daemon --test suite -- sessions_family:: sessions_contract:: sessions_lookup:: mcp_registry_hook:: (29 passed); retired HTTP route retains recorded 404"
+    },
+    {
+      "row": "HTTP POST /api/sessions/update_status",
+      "status": "done",
+      "evidence": "red 98d6474a2e43599955e0e7300a28562860a291b9 through e4e416f3899f901f4e725909b227b88305c97327 green 2a496e511d97504fd62bad0d222ffa08181fd352 follow-up 60bd6195f758e6d01c98b52e78ea64f5ef88e1bc; independent protected test cargo test --locked --no-fail-fast -p gobby-daemon --test suite -- sessions_family:: sessions_contract:: sessions_lookup:: mcp_registry_hook:: (29 passed)"
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_id}/expire",
+      "status": "done",
+      "evidence": "red 98d6474a2e43599955e0e7300a28562860a291b9 through e4e416f3899f901f4e725909b227b88305c97327 green 2a496e511d97504fd62bad0d222ffa08181fd352 follow-up 60bd6195f758e6d01c98b52e78ea64f5ef88e1bc; independent protected test cargo test --locked --no-fail-fast -p gobby-daemon --test suite -- sessions_family:: sessions_contract:: sessions_lookup:: mcp_registry_hook:: (29 passed); platform and terminal-owner activation gates remain"
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_id}/release-composer",
+      "status": "done",
+      "evidence": "red a790a2b3c70ce8a6de9badbe0e6ac8faeef0b9f2 green 60e8844ebb026ab9fed576f09b8d1b0c6f5aabdc follow-up 8d29e4a2e31f5960c0621b8c58cb3f869c620406; independent protected cargo nextest run ba30aeeb-9484-4d70-b485-9c925a80a824 (11 passed; focused daemon suite); owned-target and missing-owner fixtures; WorkerFacade passed 941701"
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_id}/rename",
+      "status": "dropped",
+      "evidence": "Explicit SES-2 approved plan.md pair 9/10 scope drop; no native mount."
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_id}/stop",
+      "status": "done",
+      "evidence": "red a790a2b3c70ce8a6de9badbe0e6ac8faeef0b9f2 green 60e8844ebb026ab9fed576f09b8d1b0c6f5aabdc follow-up 8d29e4a2e31f5960c0621b8c58cb3f869c620406; independent protected cargo nextest run ba30aeeb-9484-4d70-b485-9c925a80a824 (11 passed; focused daemon suite); stop_http_routes_match_python_recordings; storage 2/2 in 86ae5ce5-0324-487d-857b-63b7cf565e64"
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_id}/variables/get",
+      "status": "done",
+      "evidence": "red 19d9b0085899434a7c5cc02a76be6231d526bd28 green 3e1b66c8252e4b1f196d81e10a59b2dbd72f494a; independent protected cargo nextest run 9dad7db8-3d39-4b25-9d57-db3e0b4a8279 (23 passed; scoped gobby-daemon, gobby-sessions, gobby-core); variables fixtures"
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_id}/variables/set",
+      "status": "done",
+      "evidence": "red 19d9b0085899434a7c5cc02a76be6231d526bd28 green 3e1b66c8252e4b1f196d81e10a59b2dbd72f494a; independent protected cargo nextest run 9dad7db8-3d39-4b25-9d57-db3e0b4a8279 (23 passed; scoped gobby-daemon, gobby-sessions, gobby-core); variables fixtures"
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_ref}/dirty-path-approvals",
+      "status": "done",
+      "evidence": "red 19d9b0085899434a7c5cc02a76be6231d526bd28 green 3e1b66c8252e4b1f196d81e10a59b2dbd72f494a; independent protected cargo nextest run 9dad7db8-3d39-4b25-9d57-db3e0b4a8279 (23 passed; scoped gobby-daemon, gobby-sessions, gobby-core); dirty-path fixture checks"
+    },
+    {
+      "row": "HTTP POST /api/sessions/{session_ref}/native-terminal-binding",
+      "status": "done",
+      "evidence": "red 58322820f1470399e36e986f5a87a40c03b3ab3e green 979116853411421b91ea20ccf4a087b895e70049; independent protected cargo nextest run c2594a12-43f7-4953-afb0-344ab15d48e0 (14 passed; handoff_read, handoff_stage, handoff_interop and daemon focused tests); terminal binding fixture"
+    },
+    {
+      "row": "MCP gobby-sessions:feedback",
+      "status": "done",
+      "evidence": "red 19d9b0085899434a7c5cc02a76be6231d526bd28 green 3e1b66c8252e4b1f196d81e10a59b2dbd72f494a; independent protected cargo nextest run 9dad7db8-3d39-4b25-9d57-db3e0b4a8279 (23 passed; scoped gobby-daemon, gobby-sessions, gobby-core); feedback_batch_and_epoch_are_atomic; later handoff follow-up verified daemon Sessions 38/38"
+    },
+    {
+      "row": "MCP gobby-sessions:get_handoff",
+      "status": "done",
+      "evidence": "red 58322820f1470399e36e986f5a87a40c03b3ab3e green 979116853411421b91ea20ccf4a087b895e70049; independent protected cargo nextest run c2594a12-43f7-4953-afb0-344ab15d48e0 (14 passed; handoff_read, handoff_stage, handoff_interop and daemon focused tests)"
+    },
+    {
+      "row": "MCP gobby-sessions:hold_session_claims",
+      "status": "done",
+      "evidence": "red 19d9b0085899434a7c5cc02a76be6231d526bd28 green 3e1b66c8252e4b1f196d81e10a59b2dbd72f494a; independent protected cargo nextest run 9dad7db8-3d39-4b25-9d57-db3e0b4a8279 (23 passed; scoped gobby-daemon, gobby-sessions, gobby-core); claim_hold_and_release_require_owner"
+    },
+    {
+      "row": "MCP gobby-sessions:mark_loop_complete",
+      "status": "done",
+      "evidence": "red a790a2b3c70ce8a6de9badbe0e6ac8faeef0b9f2 green 60e8844ebb026ab9fed576f09b8d1b0c6f5aabdc follow-up 8d29e4a2e31f5960c0621b8c58cb3f869c620406; independent protected cargo nextest run ba30aeeb-9484-4d70-b485-9c925a80a824 (11 passed; focused daemon suite); mark_loop_complete_writes_the_recorded_stop_reason"
+    },
+    {
+      "row": "MCP gobby-sessions:register_session",
+      "status": "done",
+      "evidence": "red 98d6474a2e43599955e0e7300a28562860a291b9 through e4e416f3899f901f4e725909b227b88305c97327 green 2a496e511d97504fd62bad0d222ffa08181fd352 follow-up 60bd6195f758e6d01c98b52e78ea64f5ef88e1bc; independent protected test cargo test --locked --no-fail-fast -p gobby-daemon --test suite -- sessions_family:: sessions_contract:: sessions_lookup:: mcp_registry_hook:: (29 passed)"
+    },
+    {
+      "row": "MCP gobby-sessions:release_composer",
+      "status": "done",
+      "evidence": "red a790a2b3c70ce8a6de9badbe0e6ac8faeef0b9f2 green 60e8844ebb026ab9fed576f09b8d1b0c6f5aabdc follow-up 8d29e4a2e31f5960c0621b8c58cb3f869c620406; independent protected cargo nextest run ba30aeeb-9484-4d70-b485-9c925a80a824 (11 passed; focused daemon suite); existing composer post-fix checks"
+    },
+    {
+      "row": "MCP gobby-sessions:release_session_claims_hold",
+      "status": "done",
+      "evidence": "red 19d9b0085899434a7c5cc02a76be6231d526bd28 green 3e1b66c8252e4b1f196d81e10a59b2dbd72f494a; independent protected cargo nextest run 9dad7db8-3d39-4b25-9d57-db3e0b4a8279 (23 passed; scoped gobby-daemon, gobby-sessions, gobby-core); claim_hold_and_release_require_owner"
+    },
+    {
+      "row": "MCP gobby-sessions:set_handoff",
+      "status": "done",
+      "evidence": "red 58322820f1470399e36e986f5a87a40c03b3ab3e green 979116853411421b91ea20ccf4a087b895e70049; independent protected cargo nextest run c2594a12-43f7-4953-afb0-344ab15d48e0 (14 passed; handoff_read, handoff_stage, handoff_interop and daemon focused tests); dormant until web-chat owner composition"
+    },
+    {
+      "row": "MCP gobby-sessions:set_status_line",
+      "status": "done",
+      "evidence": "red 98d6474a2e43599955e0e7300a28562860a291b9 through e4e416f3899f901f4e725909b227b88305c97327 green 2a496e511d97504fd62bad0d222ffa08181fd352 follow-up 60bd6195f758e6d01c98b52e78ea64f5ef88e1bc; independent protected test cargo test --locked --no-fail-fast -p gobby-daemon --test suite -- sessions_family:: sessions_contract:: sessions_lookup:: mcp_registry_hook:: (29 passed); production transcript flusher remains activation gate per ade2b708"
+    },
+    {
+      "row": "MCP gobby-sessions:set_title",
+      "status": "dropped",
+      "evidence": "Explicit SES-2 approved plan.md pair 9/10 scope drop; no native mount."
+    },
+    {
+      "row": "WS message stop_request",
+      "status": "done",
+      "evidence": "red a790a2b3c70ce8a6de9badbe0e6ac8faeef0b9f2 green 60e8844ebb026ab9fed576f09b8d1b0c6f5aabdc follow-up 8d29e4a2e31f5960c0621b8c58cb3f869c620406; independent protected cargo nextest run ba30aeeb-9484-4d70-b485-9c925a80a824 (11 passed; focused daemon suite); elected_websocket_stop_replies_before_broadcasting"
+    }
+  ]
+}

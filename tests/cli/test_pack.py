@@ -1351,3 +1351,33 @@ def test_a_restart_without_a_service_runs_gobby_start_and_raises_on_failure(
     assert [process.args for process in spawned] == [[str(stub), "-m", "gobby.cli", "start"]]
     assert ("exited with code 3" in failure) is (exit_code == 3)
     assert ("Run `gobby start`" in failure) is (exit_code == 3)
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_a_restart_through_the_service_raises_when_the_service_start_failed(
+    monkeypatch: pytest.MonkeyPatch, started: bool
+) -> None:
+    """An installed service's start answer is read, never dropped."""
+    answer: dict[str, object] = (
+        {"success": True} if started else {"success": False, "error": "bootstrap refused"}
+    )
+    calls: list[str] = []
+
+    def service_start() -> dict[str, object]:
+        calls.append("service_start")
+        return answer
+
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": True}
+    )
+    monkeypatch.setattr("gobby.cli.installers.service.service_start", service_start)
+
+    failure = ""
+    try:
+        pack_module._start_daemon()
+    except click.ClickException as error:
+        failure = error.message
+
+    assert calls == ["service_start"]
+    assert ("bootstrap refused" in failure) is not started
+    assert ("Run `gobby start`" in failure) is not started

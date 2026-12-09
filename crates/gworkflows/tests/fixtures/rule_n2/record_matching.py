@@ -1,0 +1,467 @@
+"""Record inert RULE-N2 matching and fixed-regex probes with CPython 3.14.3."""
+
+import json
+import platform
+import re
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from gobby.hooks import _inline_interpreter_classifier as inline
+from gobby.hooks import _normalization_apply_rewrite as apply
+from gobby.hooks import _normalization_bindings as bindings
+from gobby.hooks import _normalization_patch as patch
+from gobby.hooks import _normalization_paths as paths
+from gobby.workflows.engine import command_environment as environment
+from gobby.workflows.engine import command_matching as matching
+from gobby.workflows.engine import command_matching_heredoc as heredoc
+from gobby.workflows.engine import command_matching_uv as uv
+from gobby.workflows.engine import command_matching_variables as variables
+
+
+STDIN_SHELL_WAIVER = "rule-engine.command-match.stdin-fed-shell"
+
+
+def record(row_id: str, entry: Callable[..., Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+    row = {
+        "id": row_id,
+        "entry": f"{entry.__module__}.{entry.__name__}",
+        "input": {"args": args, "kwargs": kwargs},
+        "expect": entry(*args, **kwargs),
+    }
+    if row_id in NATIVE_DIVERGENCES:
+        native, waiver = NATIVE_DIVERGENCES[row_id]
+        if json.loads(json.dumps(row["expect"])) == native:
+            raise RuntimeError(f"{row_id}: CPython already returns the native value")
+        row["native"] = {"expect": native, "waiver": waiver}
+    return row
+
+
+def command_rows(repo: Path) -> list[dict[str, Any]]:
+    registry = json.loads((repo / "tests/contracts/rules_known_bad.json").read_text())
+    bad_rows = {row["id"]: row for row in registry["rows"]}
+    selector = matching._selector_subjects
+    match = matching.command_patterns_match
+    uv_program = "uv run --no-project python -c 'print(12)'"
+    return [
+        record("heredoc-ordered", selector, "sh <<'END'\nprintf sample\nEND\n", True, True),
+        record("heredoc-data", selector, "cat <<'END'\nprintf sample\nEND\n", True, True),
+        record("uv-resolve", selector, uv_program, False, True),
+        record("uv-no-resolve", selector, uv_program, False, False),
+        record("substitution-order", selector, 'printf "%s" "$(printf sample)"', True, True),
+        record(
+            "quoted-prose",
+            match,
+            "printf 'printf sample' # prose",
+            pattern=r"^printf sample$",
+            mask_quoted=True,
+        ),
+        record(
+            "d18-b36c9397a142-control",
+            match,
+            bad_rows["known-bad-b36c9397a142"]["control"]["input"],
+            pattern=r"^touch\s+z\.py$",
+        ),
+        record(
+            "d18-4ceb0723b8f9-control",
+            match,
+            bad_rows["known-bad-4ceb0723b8f9"]["control"]["input"],
+            pattern=r"^uv\s+lock\b",
+        ),
+        record(
+            "d18-857c833813e4-control",
+            match,
+            bad_rows["known-bad-857c833813e4"]["control"]["input"],
+            pattern=r"^uv\s+sync\b",
+        ),
+        *launch_core_rows(selector, match),
+    ]
+
+
+# Stdin-fed shell launches (RULE-N2 red 9 addendum); True also records selector subjects.
+LAUNCH_CORE = (
+    ("echo 'gem push x' | sh", True),
+    ("echo 'gem push x' | cat", False),
+    ("echo -ne 'gem push x' | bash", False),
+    ("printf 'gem push x' | zsh", False),
+    ("bash <<< 'gem push x'", True),
+    ("bash -c x <<< 'gem push x'", False),
+    ("echo 'gem push x' | sed e", False),
+    ("echo 'gem push x' | sed 's/^.*$/true/e'", False),
+    ("echo 'gem push x' | tee >(sh)", True),
+    ("echo 'gem push x' | f() { sh; }", False),
+    ("echo 'gem push x' | python3 -", False),
+)
+
+
+# A shell runs text fed to it through these forms, which the syntax alone decides; the native
+# matcher projects them where Python does not.
+LAUNCH_DIVERGENT = (
+    "echo 'gem push x' | tee >(bash)",
+    "echo 'gem push x' | tee >(zsh)",
+    "echo 'gem push x' | tee >(sh) >/dev/null",
+    "echo 'gem push x' > >(sh)",
+    "sh < <(echo 'gem push x')",
+    "echo 'gem push x' |& sh",
+    "echo 'gem push x' | (sh)",
+    "echo 'gem push x' | busybox sh",
+    "echo 'gem push x' | if true; then sh; fi",
+    "echo 'gem push x' | fish",
+    "echo 'gem push x' | mksh",
+    "echo 'gem push x' | ash",
+    "echo 'gem push x' | yash",
+    "echo 'gem push x' | posh",
+    "echo 'gem push x' | SH",
+    r"printf 'gem\x20push x' | sh",
+    r"echo -e 'gem\040push x' | sh",
+    "printf '%s %s x' gem push | sh",
+    "bash -c sh <<< 'gem push x'",
+    "sh <(echo 'gem push x')",
+    "source <(echo 'gem push x')",
+)
+
+# Only data flow decides these, so both matchers keep Python's answer.
+LAUNCH_DATA_FLOW = (
+    "echo 'gem push x' | eval \"$(cat)\"",
+    "echo 'gem push x' | while read l; do sh -c \"$l\"; done",
+    "coproc sh; echo 'gem push x' >&${COPROC[1]}",
+    "echo 'gem push x' | xargs -0 sh -c",
+)
+
+# No shell reads the text here; the native matcher must not project these either.
+LAUNCH_CONTROL = (
+    "echo 'gem push x' >(sh)",
+    "echo 'gem push x' | tee >(cat)",
+)
+
+NATIVE_DIVERGENCES: dict[str, tuple[Any, str]] = {
+    "launch-core-9": (True, STDIN_SHELL_WAIVER),
+    "launch-core-9-subjects": (
+        [
+            [
+                "echo '          ' | tee >(sh)",
+                "echo '          '",
+                "tee",
+                "gem push x",
+                "gem push x",
+                "gem push x",
+                "gem push x",
+                "sh",
+                "sh",
+            ],
+            "echo 'gem push x' | tee >(sh)\nsh",
+        ],
+        STDIN_SHELL_WAIVER,
+    ),
+    **{
+        f"launch-divergent-{index}": (True, STDIN_SHELL_WAIVER)
+        for index in range(1, len(LAUNCH_DIVERGENT) + 1)
+    },
+}
+
+
+def launch_core_rows(
+    selector: Callable[..., Any], match: Callable[..., Any]
+) -> list[dict[str, Any]]:
+    rows = []
+    for index, (command, subjects) in enumerate(LAUNCH_CORE, start=1):
+        rows.append(record(f"launch-core-{index}", match, command, pattern=r"^gem push x$"))
+        if subjects:
+            rows.append(record(f"launch-core-{index}-subjects", selector, command, True, True))
+    for prefix, commands in (
+        ("launch-divergent", LAUNCH_DIVERGENT),
+        ("launch-data-flow", LAUNCH_DATA_FLOW),
+        ("launch-control", LAUNCH_CONTROL),
+    ):
+        for index, command in enumerate(commands, start=1):
+            rows.append(record(f"{prefix}-{index}", match, command, pattern=r"^gem push x$"))
+    return rows
+
+
+def environment_rows() -> list[dict[str, Any]]:
+    setter = environment.command_sets_environment
+    matcher = matching.command_patterns_match
+    return [
+        record("named-assignment", setter, "export SAMPLE=1", "SAMPLE"),
+        record("other-name", setter, "export SAMPLED=1", "SAMPLE"),
+        record("quoted-assignment-prose", setter, "printf '%s' 'SAMPLE=1'", "SAMPLE"),
+        record("expanding-parameter", setter, 'printf "%s" "${SAMPLE:=1}"', "SAMPLE"),
+        record("literal-parameter", setter, "printf '%s' '${SAMPLE:=1}'", "SAMPLE"),
+        record(
+            "assignment-reaches-later-stage",
+            matcher,
+            "FIXTURE=printf; $FIXTURE sample",
+            pattern=r"^printf sample$",
+        ),
+        record(
+            "leading-assignment-reaches-later-stage",
+            matcher,
+            "FIXTURE=printf true; $FIXTURE sample",
+            pattern=r"^printf sample$",
+        ),
+        record("prior-call-does-not-leak", matcher, "$FIXTURE sample", pattern=r"^printf sample$"),
+    ]
+
+
+def depth_rows() -> list[dict[str, Any]]:
+    result = []
+    for depth in (8, 9):
+        command = "watch -n 1 " * depth + "printf sample"
+        subjects = record(
+            f"depth-{depth}-subjects", matching._selector_subjects, command, True, True
+        )
+        missed = record(
+            f"depth-{depth}-otherwise-unmatched",
+            matching.command_patterns_match,
+            command,
+            pattern=r"^nonexistent-fixture$",
+            mask_quoted=True,
+        )
+        matched = record(
+            f"depth-{depth}-matched",
+            matching.command_patterns_match,
+            command,
+            pattern=r"^printf sample$",
+            mask_quoted=True,
+        )
+        exemption = record(
+            f"depth-{depth}-not-pattern",
+            matching.command_patterns_match,
+            command,
+            pattern=r"^printf sample$",
+            not_pattern=r"\bsample\b",
+            mask_quoted=True,
+        )
+        if (
+            subjects["expect"] is None,
+            missed["expect"],
+            matched["expect"],
+            exemption["expect"],
+        ) != (
+            depth == 9,
+            depth == 9,
+            True,
+            depth == 9,
+        ):
+            raise ValueError(f"depth {depth} fixture does not straddle the Python wrapper bound")
+        result.extend([subjects, missed, matched, exemption])
+    return result
+
+
+def fixed_regex_rows() -> list[dict[str, Any]]:
+    # Inlined regex calls use the consuming site name and the original operation.
+    patterns: list[tuple[str, re.Pattern[str], str, tuple[str, ...]]] = [
+        ("ruby_mutation", inline._RUBY_MUTATION, "search", ("File.write(", "File.read(")),
+        ("ruby_file_open", inline._RUBY_FILE_OPEN, "search", ("File\u00a0. open(", "File.close(")),
+        (
+            "ruby_file_open_bare",
+            inline._RUBY_FILE_OPEN_BARE,
+            "search",
+            ("File.open 'x'", "File.open('x')"),
+        ),
+        ("ruby_dynamic", inline._RUBY_DYNAMIC_EXECUTION, "search", ("send(", "sender(")),
+        ("ruby_open_mode", re.compile(r"[rawbt+]*"), "fullmatch", ("rb+", "x")),
+        (
+            "node_mutation",
+            inline._NODE_FS_MUTATION,
+            "search",
+            ("fs.apiπ.writeFile(", "fs.readFile("),
+        ),
+        (
+            "node_process",
+            inline._NODE_CHILD_PROCESS,
+            "search",
+            ("child_process", "child_processes"),
+        ),
+        (
+            "node_dynamic",
+            inline._NODE_DYNAMIC_EXECUTION,
+            "search",
+            ("require(", "require(__NODE_FS_MODULE__)"),
+        ),
+        ("apply_word", apply._SIMPLE_WORD, "fullmatch", ("--index", "two words")),
+        ("apply_hunk", patch._HUNK, "match", ("@@ -1 +1 @@\n", "@@ --1 +1 @@\n")),
+        (
+            "apply_patch_file",
+            paths._APPLY_PATCH_FILE_RE,
+            "match",
+            ("*** Add File: f\n", "*** List File: f"),
+        ),
+        (
+            "apply_patch_move",
+            paths._APPLY_PATCH_MOVE_RE,
+            "match",
+            ("*** Move to: f\n", "*** Move to: "),
+        ),
+        (
+            "cwd_function_header",
+            re.compile(r"(?:function\s+([^\s()]+)(?:\s*\(\s*\))?|([^\s()]+)\s*\(\s*\))"),
+            "fullmatch",
+            ("function f ()", "function ("),
+        ),
+        ("cwd_case_separator", re.compile(r";;(?!&)"), "search", ("x;; y", "x;;& y")),
+        (
+            "cwd_assignment",
+            re.compile(r"[A-Za-z_][A-Za-z0-9_]*="),
+            "match",
+            ("SAMPLE=x", "1SAMPLE=x"),
+        ),
+        ("cwd_stack_offset", re.compile(r"[+-]\d+"), "fullmatch", ("+١", "+x")),
+        ("cwd_binding_identifier", bindings._SHELL_IDENTIFIER_RE, "fullmatch", ("X²", "X\u0301")),
+        (
+            "cwd_bound_assignment",
+            bindings._BOUND_ASSIGNMENT_VALUE,
+            "fullmatch",
+            ('"$X/path"', '"$X/path'),
+        ),
+        ("uv_quiet_flags", re.compile(r"-[qv]+"), "fullmatch", ("-qvv", "-qn")),
+        (
+            "uv_python_executable",
+            re.compile(r"python(?:\d+(?:\.\d+)*)?"),
+            "fullmatch",
+            ("python3.١", "pythonhelper"),
+        ),
+        (
+            "count_only_reader_option",
+            re.compile(r"-[nc]\d+|-\d+|--(?:lines|bytes)=\d+"),
+            "fullmatch",
+            ("--lines=١", "--lines=all"),
+        ),
+        ("shell_substitution_opening", matching._SUBSTITUTION_OPENING, "search", ("$\\\n(", "$x")),
+        (
+            "wrapper_command_option",
+            re.compile(r"-[flmpP]*c(.*)"),
+            "fullmatch",
+            ("-lcfixture", "-xc"),
+        ),
+        ("wrapper_echo_flags", re.compile(r"-[neE]+"), "fullmatch", ("-ne", "-nx")),
+        ("wrapper_projection_escape", re.compile(r"([$`\\])"), "search", ("$value", "value")),
+        (
+            "heredoc_output_substitution",
+            heredoc._OUTPUT_PROCESS_SUBSTITUTION,
+            "search",
+            (">\\\n(", "<(x)"),
+        ),
+        ("uv_tool_suffix", uv._TOOL_SPEC_SUFFIX, "search", ("pkg>=1\n2", "pkg_name")),
+        ("shell_assignment", variables._ASSIGNMENT, "fullmatch", ("X=one\ntwo", "1X=one")),
+        ("shell_reference", variables._REFERENCE, "search", ("${X:-${Y}}", "$?")),
+        ("shell_default", variables._DEFAULT, "fullmatch", (":-a\nb", ":+a")),
+        (
+            "environment_index",
+            re.compile(r"#?[A-Za-z_][A-Za-z0-9_]*\["),
+            "match",
+            ("#SAMPLE[0]", "1SAMPLE[0]"),
+        ),
+        (
+            "environment_substring",
+            re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*?#$!-]):"),
+            "match",
+            ("SAMPLE:3", "SAMPLE=3"),
+        ),
+        (
+            "environment_arithmetic",
+            re.compile(r"[0-9\s.()+*/%<>&|^~!?:=,+-]+"),
+            "fullmatch",
+            ("1\u00a0+\u001c2", "1+x"),
+        ),
+        (
+            "launch_python_name",
+            re.compile(r"python(?:3(?:\.\d+)?)?"),
+            "fullmatch",
+            ("python3.١", "python2"),
+        ),
+        (
+            "launch_group",
+            re.compile(r"__gobby_group_([0-9]+)__"),
+            "fullmatch",
+            ("__gobby_group_12__", "__gobby_group_١__"),
+        ),
+        (
+            "launch_process_input",
+            re.compile(r"__gobby_process_input_([0-9]+)__"),
+            "fullmatch",
+            ("__gobby_process_input_2__", "__gobby_process_output_2__"),
+        ),
+        (
+            "launch_process_output",
+            re.compile(r"__gobby_process_output_([0-9]+)__"),
+            "fullmatch",
+            ("__gobby_process_output_2__", "__gobby_process_input_2__"),
+        ),
+        ("launch_input_redirect", re.compile(r"([0-9]*)(<|<<<|<<-?)"), "fullmatch", ("2<<-", "2>")),
+        ("launch_fd_alias", re.compile(r"([0-9]*)<&([0-9]+)"), "fullmatch", ("2<&0", "2<&-")),
+        (
+            "launch_expansion_reference",
+            re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"),
+            "fullmatch",
+            ("${X²}", "${X\u0301}"),
+        ),
+        (
+            "launch_opaque_marker",
+            re.compile(r"__gobby_(?:process_input_[0-9]+|expansion)__"),
+            "search",
+            ("x__gobby_expansion__y", "__gobby_group_2__"),
+        ),
+        ("navigation_sed_line", re.compile(r"(\d+)p"), "fullmatch", ("١p", "١q")),
+        ("navigation_sed_range", re.compile(r"(\d+),(\d+)p"), "fullmatch", ("1,٢p", "1,٢q")),
+        ("navigation_sed_relative", re.compile(r"(\d+),\+(\d+)p"), "fullmatch", ("1,+٢p", "1,-٢p")),
+        (
+            "navigation_sed_delete_range",
+            re.compile(r"(\d+),(\d+)!d"),
+            "fullmatch",
+            ("1,٢!d", "1,٢d"),
+        ),
+        ("navigation_sed_delete_line", re.compile(r"(\d+)!d"), "fullmatch", ("٢!d", "٢d")),
+        ("navigation_numeric_flag", re.compile(r"-\d+"), "fullmatch", ("-١", "-²")),
+        ("navigation_line_suffix", re.compile(r":\d+(?::\d+)?$"), "search", ("f:١:2\n", "f:²")),
+        ("navigation_glob", re.compile(r"[*?\[]"), "search", ("src/[a]", "src/a")),
+        ("parity_unicode_word", re.compile(r"^\w+$"), "search", ("X²\n", "X\u0301")),
+        ("parity_unicode_digit", re.compile(r"^\d+$"), "search", ("١\n", "²")),
+        (
+            "parity_scoped_flags",
+            re.compile(r"(?im:^hello$)\n(?s:a.b)(?-i:Z)"),
+            "search",
+            ("skip\nHELLO\na\nbZ", "skip\nHELLO\na\nbz"),
+        ),
+        ("parity_scoped_ascii", re.compile(r"(?a:^\w+)$"), "search", ("A_1\n", "Aé")),
+    ]
+    result = []
+    for key, pattern, operation, subjects in patterns:
+        predicate = getattr(pattern, operation)
+        probes = [
+            {"subject": subject, "matched": predicate(subject) is not None} for subject in subjects
+        ]
+        if {probe["matched"] for probe in probes} != {True, False}:
+            raise ValueError(f"{key} needs a positive and a negative probe")
+        result.append(
+            {
+                "id": key,
+                "pattern": pattern.pattern,
+                "flags": pattern.flags,
+                "operation": operation,
+                "probes": probes,
+            }
+        )
+    return result
+
+
+def main() -> None:
+    python = platform.python_version()
+    if platform.python_implementation() != "CPython" or python != "3.14.3":
+        raise RuntimeError(f"Expected the pinned CPython 3.14.3, got {python}")
+    data = {
+        "command": command_rows(Path(__file__).resolve().parents[5]),
+        "environment": environment_rows(),
+        "depth": depth_rows(),
+        "fixed_regex": fixed_regex_rows(),
+    }
+    destination = Path(__file__).with_name("matching.json")
+    sections = [f'  "python": {json.dumps(python)}']
+    for section, rows in data.items():
+        records = ",\n".join(f"    {json.dumps(row, ensure_ascii=False)}" for row in rows)
+        sections.append(f'  "{section}": [\n{records}\n  ]')
+    destination.write_text("{\n" + ",\n".join(sections) + "\n}\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

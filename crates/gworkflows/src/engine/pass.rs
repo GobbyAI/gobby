@@ -1,0 +1,372 @@
+//! The rule pass driver (`_run_rule_loop_pass` and `_assemble_response`): selection, rule and
+//! effect conditions, block gates, effect application and the assembled response.
+//!
+//! The caller supplies the verified project, the tool classes and the helper host (RULE-1H's
+//! path, session and workspace helpers); the pass constructs none of them.
+
+use serde_json::{Map, Value as Json, json};
+use uuid::Uuid;
+
+use crate::condition::helpers::{self, assistant_response::assistant_response_text};
+use crate::condition::value::{Value, truthy};
+use crate::condition::{Args, ConditionError, HelperFuture, Scope};
+use crate::definitions::{EffectType, RuleTriggerEvent};
+use crate::event::{ContextPart, HookDecision, HookResponse};
+use crate::normalize::normalize_tool_fields;
+use crate::seams::{CheckoutReads, NodeCheckoutBackend};
+use crate::templates::{RenderError, TemplateMode};
+
+use super::PassError;
+use super::compiled::{
+    CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
+    CompiledRules,
+};
+use super::selection::{effect_matches_event, selected};
+use super::tool_class::ToolClassPolicy;
+
+const OMITTED_REASON: &str = "Rule block effect omitted a reason. Update the rule definition to explain why the event was blocked.";
+const GATE_SEPARATOR: &str = "\n\n";
+
+/// Helpers the caller binds: everything the pass itself does not answer.
+pub trait HelperHost: Send + Sync {
+    fn has_function(&self, name: &str) -> bool;
+    /// A name the host does not bind must fail, never answer a default.
+    fn call<'a>(&'a self, name: &'a str, args: Args) -> HelperFuture<'a>;
+}
+
+/// One event's verified inputs.
+pub struct PassInput<'a> {
+    pub event: RuleTriggerEvent,
+    /// The project the caller verified; never read from the payload.
+    pub project_id: Option<Uuid>,
+    pub data: &'a Map<String, Json>,
+    pub metadata: &'a Map<String, Json>,
+    pub variables: &'a Map<String, Json>,
+    pub is_spawned_agent: bool,
+    pub tool_classes: &'a ToolClassPolicy,
+    pub host: &'a dyn HelperHost,
+    /// Whether the provider runs a rewritten input, as normalization needs to know.
+    pub can_rewrite_input: bool,
+}
+
+/// How the pass ended, by precedence: Block, then Mutating, then MatchedAllow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    ZeroMatch,
+    MatchedAllow,
+    Mutating,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassOutcome {
+    pub outcome: Outcome,
+    pub response: HookResponse,
+    /// Rules that applied an effect or blocked, in evaluation order.
+    pub matched: Vec<Uuid>,
+    /// Variables `set_variable` wrote, for the caller to persist.
+    pub eager_changes: Map<String, Json>,
+    pub audit_order: Vec<Uuid>,
+}
+
+/// The compiled-rule cache and the pass over it.
+pub struct PassDriver {
+    rules: CompiledRules,
+}
+
+impl PassDriver {
+    pub fn new(rules: CompiledRules) -> Self {
+        Self { rules }
+    }
+
+    pub async fn load<S: CompiledRuleSource>(
+        &self,
+        source: &S,
+        event: RuleTriggerEvent,
+        project_id: Option<Uuid>,
+    ) -> Result<CompiledLoad, PassError> {
+        self.rules.load(source, event, project_id).await
+    }
+
+    /// Run the pass. The event data is first normalized with the caller's checkout reads, so
+    /// provider field names (`function_name`, `toolArgs`, ...) reach rules as their canonical
+    /// fields; a normalization failure fails the pass closed.
+    pub async fn evaluate<S: CompiledRuleSource, B: NodeCheckoutBackend>(
+        &self,
+        source: &S,
+        input: &PassInput<'_>,
+        reads: &mut CheckoutReads<'_, B>,
+    ) -> Result<PassOutcome, PassError> {
+        let mut data = input.data.clone();
+        normalize_tool_fields(reads, &mut data, input.can_rewrite_input)
+            .map_err(|_| PassError::InputUnavailable)?;
+        let input = &PassInput {
+            data: &data,
+            ..*input
+        };
+        let load = self.load(source, input.event, input.project_id).await?;
+        let mut run = Run {
+            rules: &self.rules,
+            input,
+            variables: input.variables.clone(),
+            eager_changes: Map::new(),
+            response: HookResponse::default(),
+            context: Vec::new(),
+        };
+        let mut gates = Vec::new();
+        let mut matched = Vec::new();
+        for rule in load.rules.iter() {
+            if run.rule_applies(rule, &mut gates).await? {
+                matched.push(rule.id);
+            }
+        }
+        Ok(run.finish(gates, matched))
+    }
+}
+
+pub(super) struct Run<'p, 'i> {
+    rules: &'p CompiledRules,
+    input: &'p PassInput<'i>,
+    pub(super) variables: Map<String, Json>,
+    pub(super) eager_changes: Map<String, Json>,
+    pub(super) response: HookResponse,
+    pub(super) context: Vec<ContextPart>,
+}
+
+impl Run<'_, '_> {
+    /// One rule through the loop; true when it applied an effect or blocked.
+    async fn rule_applies(
+        &mut self,
+        rule: &CompiledRule,
+        gates: &mut Vec<String>,
+    ) -> Result<bool, PassError> {
+        let data = self.input.data;
+        if !selected(rule, data, &self.variables, self.input.is_spawned_agent)
+            || !rule
+                .effects
+                .iter()
+                .any(|effect| effect_matches_event(effect, data))
+        {
+            return Ok(false);
+        }
+        let fail_closed = rule.effects.iter().any(is_block);
+        if !self.condition(rule.when.as_ref(), fail_closed).await? {
+            return Ok(false);
+        }
+        if !gates.is_empty() {
+            // A gate is already set: only this rule's block effects can still contribute.
+            for effect in rule.effects.iter().filter(|effect| is_block(effect)) {
+                if effect_matches_event(effect, data)
+                    && self.condition(effect.when.as_ref(), true).await?
+                {
+                    gates.push(self.gate_text(rule, effect)?);
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let mut applied = false;
+        let mut deferred = None;
+        for effect in &rule.effects {
+            if !effect_matches_event(effect, data) {
+                continue;
+            }
+            let block = is_block(effect);
+            if !self.condition(effect.when.as_ref(), block).await? {
+                continue;
+            }
+            if block {
+                if deferred.is_none() {
+                    deferred = Some(effect);
+                }
+            } else {
+                applied |= self.apply(rule, effect).await?;
+            }
+        }
+        if let Some(effect) = deferred {
+            gates.push(self.gate_text(rule, effect)?);
+            applied = true;
+        }
+        Ok(applied)
+    }
+
+    fn finish(mut self, gates: Vec<String>, matched: Vec<Uuid>) -> PassOutcome {
+        let context = std::mem::take(&mut self.context);
+        self.response.add_context(context, false);
+        let outcome = if !gates.is_empty() {
+            self.response.decision = HookDecision::Block;
+            // Aggregate summaries are pair 5; each gate keeps its single-gate text.
+            self.response.reason = Some(gates.join(GATE_SEPARATOR));
+            Outcome::Block
+        } else if self.response.modified_input.is_some() {
+            Outcome::Mutating
+        } else if !matched.is_empty() {
+            Outcome::MatchedAllow
+        } else {
+            Outcome::ZeroMatch
+        };
+        PassOutcome {
+            outcome,
+            response: self.response,
+            audit_order: matched.clone(),
+            matched,
+            eager_changes: self.eager_changes,
+        }
+    }
+
+    fn gate_text(&self, rule: &CompiledRule, effect: &CompiledEffect) -> Result<String, PassError> {
+        let reason = match &effect.effect.reason {
+            Some(reason) => self.render(reason)?,
+            None => OMITTED_REASON.to_owned(),
+        };
+        let mut text = format!("Rule enforced by Gobby: [{}]\n{reason}", rule.name);
+        if let Some(refusal) = &rule.refused {
+            text.push_str(&format!(
+                "\nThis rule's configuration was refused at load ({refusal}), so it fails closed."
+            ));
+        }
+        Ok(text)
+    }
+
+    /// A rule or effect condition. An absent condition holds; a failed one holds only when
+    /// `fail_closed`; a deadline or cancellation ends the pass.
+    pub(super) async fn condition(
+        &self,
+        condition: Option<&CompiledCondition>,
+        fail_closed: bool,
+    ) -> Result<bool, PassError> {
+        let Some(condition) = condition else {
+            return Ok(true);
+        };
+        let Ok(condition) = condition else {
+            return Ok(fail_closed);
+        };
+        match self.evaluate(condition).await {
+            Ok(value) => Ok(truthy(&value)),
+            Err(ConditionError::Deadline | ConditionError::Cancelled) => {
+                Err(PassError::DeadlineExceeded)
+            }
+            Err(ConditionError::Deterministic(_)) => Ok(fail_closed),
+        }
+    }
+
+    /// Evaluate an expression the pass compiles at run time (`set_variable` values).
+    pub(super) async fn expression(&self, source: &str) -> Result<Option<Json>, PassError> {
+        let Ok(condition) = self.rules.compile_condition(source) else {
+            return Ok(None);
+        };
+        match self.evaluate(&condition).await {
+            Ok(value) => Ok(Some(value.to_json())),
+            Err(ConditionError::Deadline | ConditionError::Cancelled) => {
+                Err(PassError::DeadlineExceeded)
+            }
+            Err(ConditionError::Deterministic(_)) => Ok(None),
+        }
+    }
+
+    async fn evaluate(
+        &self,
+        condition: &crate::condition::Condition,
+    ) -> Result<Value, ConditionError> {
+        let mut scope = PassScope {
+            input: self.input,
+            variables: &self.variables,
+        };
+        condition.evaluate(&mut scope).await
+    }
+
+    /// Render a rule template; text without template syntax is returned as is. A render
+    /// failure other than a deadline yields the source text, as the rule environment does.
+    pub(super) fn render(&self, source: &str) -> Result<String, PassError> {
+        if !source.contains("{{") && !source.contains("{%") {
+            return Ok(source.to_owned());
+        }
+        let context = context_map(self.input, &self.variables);
+        match self
+            .rules
+            .templates()
+            .render(TemplateMode::Rule, source, &context)
+        {
+            Ok(text) => Ok(text),
+            Err(RenderError::DeadlineExceeded) => Err(PassError::DeadlineExceeded),
+            Err(_) => Ok(source.to_owned()),
+        }
+    }
+
+    pub(super) fn data(&self) -> &Map<String, Json> {
+        self.input.data
+    }
+}
+
+fn is_block(effect: &CompiledEffect) -> bool {
+    effect.effect.effect_type == EffectType::Block
+}
+
+/// The names a condition or template reads: the variables flattened, then `variables`,
+/// `event`, `tool_input`, `source` and `project`.
+fn context_map(input: &PassInput<'_>, variables: &Map<String, Json>) -> Map<String, Json> {
+    let mut context = variables.clone();
+    for name in ["variables", "event", "tool_input", "source", "project"] {
+        context.insert(
+            name.to_owned(),
+            named(input, variables, name).unwrap_or(Json::Null),
+        );
+    }
+    context
+}
+
+fn named(input: &PassInput<'_>, variables: &Map<String, Json>, name: &str) -> Option<Json> {
+    Some(match name {
+        "variables" => Json::Object(variables.clone()),
+        "event" => json!({
+            "event_type": input.event.as_str(),
+            "data": input.data,
+            "metadata": input.metadata,
+            "source": null,
+        }),
+        "tool_input" => Json::Object(
+            super::selection::tool_input(input.data)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        "source" => Json::Null,
+        "project" => variables.get("project").cloned().unwrap_or(Json::Null),
+        other => variables.get(other)?.clone(),
+    })
+}
+
+struct PassScope<'s, 'i> {
+    input: &'s PassInput<'i>,
+    variables: &'s Map<String, Json>,
+}
+
+const IS_OPERATOR_TOOL: &str = "is_operator_tool";
+const ASSISTANT_RESPONSE_MATCHES_ANY: &str = "assistant_response_matches_any";
+
+impl Scope for PassScope<'_, '_> {
+    fn variable(&self, name: &str) -> Option<Value> {
+        let json = named(self.input, self.variables, name)?;
+        Value::from_json(&json).ok()
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        name == IS_OPERATOR_TOOL
+            || name == ASSISTANT_RESPONSE_MATCHES_ANY
+            || self.input.host.has_function(name)
+    }
+
+    fn call<'a>(&'a mut self, name: &'a str, args: Args) -> HelperFuture<'a> {
+        let result = match name {
+            IS_OPERATOR_TOOL => self.input.tool_classes.call(&args),
+            ASSISTANT_RESPONSE_MATCHES_ANY => {
+                let text = assistant_response_text(
+                    &Json::Object(self.input.data.clone()),
+                    &Json::Object(self.variables.clone()),
+                );
+                helpers::assistant_response_matches_any(&text, &args)
+            }
+            _ => return self.input.host.call(name, args),
+        };
+        Box::pin(async move { result })
+    }
+}
