@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "health_pending",
+      "kind": "vector",
+      "target": "tests.contracts.test_ai_1c_recording:health_scenario",
+      "kwargs": {
+        "mode": "pending"
+      },
+      "expect": {}
+    },
+    {
+      "id": "health_failure",
+      "kind": "vector",
+      "target": "tests.contracts.test_ai_1c_recording:health_scenario",
+      "kwargs": {
+        "mode": "failure"
+      },
+      "expect": {}
+    },
+    {
+      "id": "health_config_epoch",
+      "kind": "vector",
+      "target": "tests.contracts.test_ai_1c_recording:health_scenario",
+      "kwargs": {
+        "mode": "epoch"
+      },
+      "expect": {}
+    }
+  ]
+}
