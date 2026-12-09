@@ -697,7 +697,7 @@ mod engine {
     type Groups = Vec<Option<Range<usize>>>;
 
     fn runtime(error: patterns::PatternRuntimeError) -> Error {
-        invalid(error.to_string())
+        invalid(error.to_string()).with_source(error)
     }
 
     #[test]

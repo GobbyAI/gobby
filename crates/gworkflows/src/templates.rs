@@ -56,6 +56,33 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// A strict validation render failure, without the rule runtime's source fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationRenderError {
+    /// Ordinary template, sandbox or helper failure.
+    Render(RenderError),
+    /// The shared pattern matcher could not complete a capture read.
+    Pattern(patterns::PatternRuntimeError),
+}
+
+impl fmt::Display for ValidationRenderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Render(error) => write!(formatter, "{error}"),
+            Self::Pattern(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ValidationRenderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Render(error) => Some(error),
+            Self::Pattern(error) => Some(error),
+        }
+    }
+}
+
 /// Why a template does not compile for native rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileError {
@@ -160,6 +187,26 @@ impl Templates {
         context: &Map<String, Value>,
     ) -> Result<String, RenderError> {
         self.render_with_helpers(mode, source, context, &[])
+    }
+
+    /// Render in the rule environment for validation, reporting failures instead
+    /// of returning the original template source.
+    pub fn render_for_validation(
+        &self,
+        source: &str,
+        context: &Map<String, Value>,
+    ) -> Result<String, ValidationRenderError> {
+        self.render_raw(&self.rule, source, context, &[])
+            .map_err(|error| {
+                let mut cause = std::error::Error::source(&error);
+                while let Some(current) = cause {
+                    if let Some(pattern) = current.downcast_ref::<patterns::PatternRuntimeError>() {
+                        return ValidationRenderError::Pattern(*pattern);
+                    }
+                    cause = current.source();
+                }
+                ValidationRenderError::Render(self.classify(&self.rule, source, context, error))
+            })
     }
 
     /// Render with allowlisted helpers added to the context, as Python merges

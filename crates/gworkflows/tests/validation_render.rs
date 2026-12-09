@@ -3,7 +3,7 @@ use serde_json::Map;
 
 fn render_for_validation(templates: &Templates, source: &str) -> Result<String, String> {
     templates
-        .render(TemplateMode::Rule, source, &Map::new())
+        .render_for_validation(source, &Map::new())
         .map_err(|error| error.to_string())
 }
 
