@@ -345,6 +345,10 @@ fn agent_token_keeps_python_mcp_admission() {
         .await;
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool,
         })
@@ -381,6 +385,10 @@ fn api_key_keeps_python_unconfined_project_lookup() {
     fixture(false, async |pool| {
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool,
         })
@@ -423,6 +431,10 @@ fn get_session_lists_task_refs_by_role() {
             .expect("seed created tasks");
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
             services: &mut gobby_core::family::Extensions::new(),
             pool,
         })
@@ -455,6 +467,10 @@ async fn native_schemas_match_the_recorded_hashes() {
     .expect("lazy pool");
     let registry = production_registry(&mut ServeDeps {
         composer_release: None,
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
         services: &mut gobby_core::family::Extensions::new(),
         pool: Arc::new(pool),
     })
@@ -664,6 +680,10 @@ mod gateway {
             );
             let registry = production_registry(&mut ServeDeps {
                 composer_release: None,
+                #[cfg(unix)]
+                worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                    tokio::sync::watch::channel(None).1,
+                ),
                 services: &mut gobby_core::family::Extensions::new(),
                 pool,
             })

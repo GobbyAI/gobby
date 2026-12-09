@@ -11,7 +11,7 @@ use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::compare::Outcome;
 use gobby_daemon::front_door::routes::FAMILIES;
-use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
+use gobby_test_support::corpus_v2::{cite_http_fixtures, load_all_cases, load_manifest};
 use serde_json::{Map, Value, json};
 
 use crate::common::fixture_isolation::isolated_command;
@@ -153,7 +153,10 @@ fn failures(run: &SoakRun) -> Result<Vec<Value>, SummaryError> {
 
 fn corpus() -> Vec<Case> {
     let manifest = load_manifest();
-    load_all_cases(&manifest)
+    // The same corpus the soak partitions, with the D48 fixture citations written in.
+    let mut cases = load_all_cases(&manifest);
+    cite_http_fixtures(&mut cases);
+    cases
         .iter()
         .map(|document| parse_case(document).expect("v2 case parses"))
         .collect()
@@ -268,7 +271,7 @@ async fn summary_json_has_the_documented_fields() {
         serde_json::to_value(&run.expected).expect("counts")
     );
     assert_eq!(json["recorded"]["health"]["match"], 4);
-    assert_eq!(json["excluded"].as_array().map(Vec::len), Some(19));
+    assert_eq!(json["excluded"].as_array().map(Vec::len), Some(20));
     assert!(json["failures"].is_array());
     assert!(
         json["elapsed_seconds"]

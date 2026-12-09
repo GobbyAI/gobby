@@ -57,49 +57,116 @@ impl ToolFamily for Family {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_proxy() {
+fn the_production_hook_contributes_the_sessions_then_terminal_tools_all_on_proxy() {
     let mut services = Extensions::new();
-    let mut deps = ServeDeps {
-        composer_release: None,
-        pool: lazy_pool(),
-        services: &mut services,
-    };
-    assert_eq!(production_families(&mut deps).len(), 1);
+    let mut deps = serve_deps(&mut services);
+    assert_eq!(production_families(&mut deps).len(), 2);
     let registry = production_registry(&mut deps).expect("registry");
-    let contributed: Vec<(&str, Vec<&str>)> = registry
-        .servers()
-        .map(|(server, _)| {
-            let tools = registry.tools(server).map(|tool| tool.name()).collect();
-            (server, tools)
-        })
-        .collect();
-    assert_eq!(
-        contributed,
-        [(
-            "gobby-sessions",
-            vec![
-                "get_session",
-                "get_current_session",
-                "register_session",
-                "set_status_line",
-                "hold_session_claims",
-                "release_session_claims_hold",
-                "feedback",
-                "get_handoff",
-                "set_handoff",
-                "release_composer",
-                "mark_loop_complete",
-            ]
-        )]
-    );
+    let terminal_tools = [
+        "capture_output",
+        "send_keys",
+        "send_wake",
+        "terminate_terminal",
+    ];
+    let mut expected = SESSIONS_TOOLS.to_vec();
+    expected.extend(terminal_tools);
+    assert_eq!(contributed(&registry), [("gobby-sessions", expected)]);
+
+    let recorded_schemas = [
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_capture_output.json"),
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_send_keys.json"),
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_send_wake.json"),
+        include_str!("../../../tests/contracts/v3/sessions_mcp_schema_terminate_terminal.json"),
+    ];
+    for (name, recording) in terminal_tools.into_iter().zip(recorded_schemas) {
+        let recording: Value = serde_json::from_str(recording).expect("terminal schema recording");
+        let expected = &recording["response"]["result"]["structuredContent"]["tool"];
+        let tool = registry
+            .tool("gobby-sessions", name)
+            .expect("terminal tool");
+        assert_eq!(Some(tool.name()), expected["name"].as_str(), "{name} name");
+        assert_eq!(
+            Some(tool.description()),
+            expected["description"].as_str(),
+            "{name} description"
+        );
+        assert_eq!(
+            tool.input_schema(),
+            &expected["inputSchema"],
+            "{name} schema"
+        );
+    }
+
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(table.entries().count(), 11);
+    assert_eq!(
+        table.entries().count(),
+        SESSIONS_TOOLS.len() + terminal_tools.len()
+    );
     assert!(
         table
             .entries()
             .all(|(_, backend)| backend == Backend::Proxy)
     );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn the_production_hook_contributes_only_the_sessions_tools_off_unix() {
+    let mut services = Extensions::new();
+    let mut deps = serve_deps(&mut services);
+    assert_eq!(production_families(&mut deps).len(), 1);
+    let registry = production_registry(&mut deps).expect("registry");
+    assert_eq!(
+        contributed(&registry),
+        [("gobby-sessions", SESSIONS_TOOLS.to_vec())]
+    );
+    let table = BackendTable::compiled_default(&registry);
+    assert_eq!(table.entries().count(), SESSIONS_TOOLS.len());
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
+}
+
+/// The Sessions family's tools, in discovery order.
+const SESSIONS_TOOLS: [&str; 11] = [
+    "get_session",
+    "get_current_session",
+    "register_session",
+    "set_status_line",
+    "hold_session_claims",
+    "release_session_claims_hold",
+    "feedback",
+    "get_handoff",
+    "set_handoff",
+    "release_composer",
+    "mark_loop_complete",
+];
+
+/// Every server the registry lists, with its tools in discovery order.
+fn contributed(registry: &ToolRegistry) -> Vec<(&str, Vec<&str>)> {
+    registry
+        .servers()
+        .map(|(server, _)| {
+            let tools = registry.tools(server).map(|tool| tool.name()).collect();
+            (server, tools)
+        })
+        .collect()
+}
+
+fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
+    ServeDeps {
+        composer_release: None,
+        pool: lazy_pool(),
+        services,
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+    }
 }
 
 #[test]
@@ -127,11 +194,7 @@ fn a_service_a_family_shares_reaches_its_routes_context() {
     }
 
     let mut services = Extensions::new();
-    let mut deps = ServeDeps {
-        composer_release: None,
-        pool: lazy_pool(),
-        services: &mut services,
-    };
+    let mut deps = serve_deps(&mut services);
     let family = contribute(&mut deps);
     let context = ContextHandles::new(None, ConfigEpoch::unpublished()).context(services);
     let route_service = context.extension::<RouteService>().expect("route service");
@@ -166,12 +229,7 @@ fn native_tools(registry: ToolRegistry) -> NativeTools {
 #[test]
 fn a_family_reaches_the_native_tools_serve_builds_after_it() {
     let mut services = Extensions::new();
-    let registry = production_registry(&mut ServeDeps {
-        composer_release: None,
-        pool: lazy_pool(),
-        services: &mut services,
-    })
-    .expect("registry");
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
     // serve builds the tools after composing the families, then inserts them in the bag.
     services.insert(native_tools(registry));
     let context = ContextHandles::new(None, ConfigEpoch::unpublished()).context(services);

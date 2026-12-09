@@ -2722,7 +2722,7 @@ async fn a_native_call_outlives_its_dropped_connection() {
             true,
             true,
             vec![tool.to_owned()],
-            vec![json!({"success": true, "released": true})],
+            vec![json!({"released": true})],
         ));
     }
     assert_eq!(observed, wanted);

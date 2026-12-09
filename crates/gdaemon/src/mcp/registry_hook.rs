@@ -14,6 +14,8 @@ use gobby_core::postgres_pool::Pool;
 use gobby_sessions::composer::ComposerReleasePort;
 
 use crate::front_door::sessions;
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::intercept::NativeTools;
 
 /// The gateway's `NativeTools`, for a family composed before serve builds them.
@@ -68,6 +70,8 @@ pub struct ServeDeps<'a> {
     pub services: &'a mut Extensions,
     /// The terminal owner shared with the Sessions HTTP routes.
     pub composer_release: Option<ComposerReleasePort>,
+    #[cfg(unix)]
+    pub worker_ops: WorkerOps,
 }
 
 /// The native tool families of the production gateway, in listing order.
@@ -76,7 +80,14 @@ pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>>
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
     }
-    vec![Box::new(tools)]
+    let sessions: Box<dyn ToolFamily> = Box::new(tools);
+    #[cfg(unix)]
+    return vec![
+        sessions,
+        crate::terminal_tools::family(Arc::clone(&deps.pool), deps.worker_ops.clone()),
+    ];
+    #[cfg(not(unix))]
+    vec![sessions]
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then

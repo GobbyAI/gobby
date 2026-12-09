@@ -2,7 +2,7 @@
 //! listener on loopback.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
@@ -738,4 +738,170 @@ async fn notice_binding_never_raises_and_never_sends_hold() {
     WorkerNotices::new(detached())
         .send(Notice::Back, deadline)
         .await;
+}
+
+/// One event: its level, target and every field (the message included) as text.
+#[derive(Clone, Debug)]
+struct LoggedEvent {
+    level: tracing::Level,
+    target: String,
+    fields: Vec<(String, String)>,
+}
+
+impl LoggedEvent {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+impl tracing::field::Visit for LoggedEvent {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields
+            .push((field.name().to_owned(), value.to_owned()));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.fields
+            .push((field.name().to_owned(), format!("{value:?}")));
+    }
+}
+
+/// Every event logged while its guard is held, on this thread.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<LoggedEvent>>>);
+
+impl Logged {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let logged = Self::default();
+        let subscriber = tracing_subscriber::Registry::default().with(logged.clone());
+        (logged, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn warnings(&self) -> Vec<LoggedEvent> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .cloned()
+            .collect()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut logged = LoggedEvent {
+            level: *event.metadata().level(),
+            target: event.metadata().target().to_owned(),
+            fields: Vec::new(),
+        };
+        event.record(&mut logged);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(logged);
+    }
+}
+
+/// Each warning as (target, message, the named field, error).
+fn causes<'a>(warnings: &'a [LoggedEvent], name: &str) -> Vec<[Option<&'a str>; 4]> {
+    warnings
+        .iter()
+        .map(|event| {
+            [
+                Some(event.target.as_str()),
+                event.field("message"),
+                event.field(name),
+                event.field("error"),
+            ]
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_admission_warns_why_it_is_unavailable_without_request_material() {
+    let (logged, _guard) = Logged::capture();
+    let rig = rig([
+        Answer::Error("op_failed", "raised: worker-side text"),
+        Answer::Error("not_ready", "worker is not ready"),
+        Answer::Reply(json!({"aborted": true})),
+        Answer::Reply(json!({"admitted": true})),
+    ]);
+    let port = WorkerManagedActivation::new(ops(&rig));
+    for _ in 0..3 {
+        let verdict = port.admit(managed_request()).await;
+        assert_eq!(verdict.err(), Some(PortUnavailable));
+    }
+    assert!(matches!(
+        port.admit(managed_request()).await,
+        Ok(ManagedVerdict::Admitted)
+    ));
+    let none = WorkerManagedActivation::new(detached())
+        .admit(managed_request())
+        .await;
+    assert_eq!(none.err(), Some(PortUnavailable));
+
+    let warnings = logged.warnings();
+    let unavailable = |error| {
+        [
+            Some("gobby.daemon"),
+            Some("managed admission unavailable"),
+            Some("admit_managed_activation"),
+            Some(error),
+        ]
+    };
+    assert_eq!(
+        causes(&warnings, "op"),
+        [
+            unavailable("op_failed"),
+            unavailable("not_serving"),
+            unavailable("malformed_reply"),
+            unavailable("not_serving"),
+        ],
+        "one warning per unavailable admission, naming the op and the error kind only"
+    );
+    let text = format!("{warnings:?}");
+    for material in ["worker-side text", "aborted", BEARER, "Bearer"] {
+        assert!(!text.contains(material), "the warning carries {material}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_proof_warns_an_unreadable_reply_by_its_call() {
+    let cases = [
+        (vec![Answer::Reply(json!({"aborted": true}))], "begin"),
+        (
+            vec![
+                Answer::Reply(json!({"proof_id": "proof-1"})),
+                Answer::Reply(json!({"done": true})),
+            ],
+            "poll",
+        ),
+    ];
+    for (answers, call) in cases {
+        let (logged, _guard) = Logged::capture();
+        let rig = rig(answers);
+        let answer = WorkerStartProof::new(ops(&rig)).refusal().await;
+        assert_eq!(answer, Err(PortUnavailable), "{call}");
+        let warnings = logged.warnings();
+        assert_eq!(
+            causes(&warnings, "call"),
+            [[
+                Some("gobby.daemon"),
+                Some("start proof reply unreadable"),
+                Some(call),
+                Some("malformed_reply"),
+            ]],
+            "{call}"
+        );
+        assert!(!format!("{warnings:?}").contains("proof-1"), "{call}");
+    }
 }

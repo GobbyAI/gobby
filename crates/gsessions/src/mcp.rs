@@ -26,7 +26,8 @@ mod handoff;
 mod writes;
 
 pub const SERVER: &str = "gobby-sessions";
-const SERVER_DESCRIPTION: &str =
+/// The server description every `gobby-sessions` contributor must register.
+pub const SERVER_DESCRIPTION: &str =
     "Session management and message querying - CRUD, retrieval, search";
 
 const GET_SESSION: &str = "Get session details by ID. Accepts <project>#N, local #N, UUID, or prefix. Use the session_id from your injected context.";

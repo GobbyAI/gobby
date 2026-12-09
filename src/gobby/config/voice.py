@@ -77,47 +77,20 @@ class VoiceConfig(BaseModel):
         description="Enable text-to-speech output in voice mode (requires enabled=True).",
     )
     tts_provider: str = Field(
-        default="chatterbox",
-        description="TTS provider id: 'chatterbox' or 'crane' (external voice cloning).",
+        default="crane",
+        description="TTS provider ID. Crane uses an external service.",
     )
     tts_crane_url: str = Field(
         default="http://127.0.0.1:8080",
         description="Base URL of the manually managed Crane TTS service.",
     )
-    tts_mps_memory_limit_gb: float = Field(
-        default=12.0,
-        gt=0,
-        description=(
-            "Absolute torch-MPS memory cap (GB) for TTS, converted to an allocator "
-            "fraction of Metal's recommended working set at model load."
-        ),
-    )
     tts_reference_audio: str = Field(
         default="~/.gobby/voice/reference.wav",
-        description="Path to voice clone reference audio (10-20s WAV for supported providers).",
+        description="Path to a readable, nonempty WAV for voice cloning.",
     )
     tts_reference_text: str | None = Field(
         default=None,
-        description=(
-            "Optional transcript of the reference audio. Providers that support "
-            "higher-fidelity cloning can use it; others ignore it."
-        ),
-    )
-    tts_temperature: float = Field(
-        default=0.55,
-        ge=0.1,
-        le=1.0,
-        description="TTS sampling randomness (0.1–1.0, Chatterbox).",
-    )
-    tts_chatterbox_max_generation_tokens: int = Field(
-        default=1000,
-        ge=1,
-        le=1000,
-        description=(
-            "Maximum Turbo speech tokens to generate per utterance. Gobby "
-            "defaults to the upstream 1000-token cap and relies on clause-level "
-            "chunking to bound individual synthesis calls."
-        ),
+        description="Exact transcript of the reference audio, required by Crane for synthesis.",
     )
     tts_clause_max_chars: int = Field(
         default=180,
