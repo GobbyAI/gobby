@@ -11,7 +11,7 @@ use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::compare::Outcome;
 use gobby_daemon::front_door::routes::FAMILIES;
-use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
+use gobby_test_support::corpus_v2::{cite_http_fixtures, load_all_cases, load_manifest};
 use serde_json::{Map, Value, json};
 
 use crate::common::fixture_isolation::isolated_command;
@@ -153,7 +153,10 @@ fn failures(run: &SoakRun) -> Result<Vec<Value>, SummaryError> {
 
 fn corpus() -> Vec<Case> {
     let manifest = load_manifest();
-    load_all_cases(&manifest)
+    // The same corpus the soak partitions, with the D48 fixture citations written in.
+    let mut cases = load_all_cases(&manifest);
+    cite_http_fixtures(&mut cases);
+    cases
         .iter()
         .map(|document| parse_case(document).expect("v2 case parses"))
         .collect()
