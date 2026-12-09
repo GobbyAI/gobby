@@ -16,11 +16,10 @@ use serde_json::{Map, Value, json};
 use unicase::UniCase;
 
 use super::acp::{self, AcpProvider, PageContext};
-use super::capabilities::{ContextChannel, provider_capabilities};
+use super::capabilities::provider_capabilities;
 use super::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
 use super::degradation::{
-    AdapterDegradation, AdapterDegradationKind, ContextEffect, ContextError, ContextPiece,
-    page_context,
+    AdapterDegradation, ContextEffect, ContextError, ContextPiece, page_context,
 };
 use super::{ADAPTER_EMPTY_BLOCK_REASON_SENTINEL, normalize_adapter_response_reason};
 use crate::envelope::AdapterDelivery;
@@ -287,34 +286,16 @@ impl<'a> GrokAdapter<'a> {
         })
     }
 
-    /// The response without a carried context queue. When the context does not fit, it is
-    /// omitted and recorded as degraded; the decision and its other fields still render, so
-    /// a refusal is never weakened. HOOK-3 binds [`Self::render_with_context`] instead.
+    /// The response without a carried context queue. Context that does not fit in one page
+    /// returns the paging error and renders nothing, so context is never shortened; the
+    /// caller keeps the decision. HOOK-3 binds [`Self::render_with_context`] instead.
     pub fn translate_response(
         &self,
         hook_type: &str,
         response: HookResponse,
     ) -> Result<Map<String, Value>, ContextError> {
-        let mut page =
-            |parts: &[ContextPart]| page_context(parts, None, ADDITIONAL_CONTEXT_LIMIT, |_| Ok(()));
-        Ok(match self.render(hook_type, &response, &mut page) {
-            Ok(output) => output,
-            Err(error) => {
-                let detail = error.to_string();
-                self.record(AdapterDegradation {
-                    provider: "grok",
-                    hook_type,
-                    kind: AdapterDegradationKind::GracefulError,
-                    response_field: "context",
-                    destination_channel: ContextChannel::AdditionalContext.as_str(),
-                    detail: Some(&detail),
-                });
-                let Ok(output) = self.render(hook_type, &response, &mut |_| Ok(String::new()))
-                else {
-                    unreachable!("rendering fails only when paging fails");
-                };
-                output
-            }
+        self.render(hook_type, &response, &mut |parts: &[ContextPart]| {
+            page_context(parts, None, ADDITIONAL_CONTEXT_LIMIT, |_| Ok(()))
         })
     }
 
