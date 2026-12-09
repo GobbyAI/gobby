@@ -38,14 +38,16 @@ pub struct PendingState {
     pub delivery: Option<PendingDelivery>,
 }
 
-fn read_queue(value: Option<&Value>) -> Result<PendingQueue, QueueCodecError> {
+pub(super) fn read_queue(value: Option<&Value>) -> Result<PendingQueue, QueueCodecError> {
     match value {
         None | Some(Value::Null) => Ok(PendingQueue::default()),
         Some(value) => serde_json::from_value(value.clone()).map_err(|_| QueueCodecError),
     }
 }
 
-fn read_delivery(value: Option<&Value>) -> Result<Option<PendingDelivery>, QueueCodecError> {
+pub(super) fn read_delivery(
+    value: Option<&Value>,
+) -> Result<Option<PendingDelivery>, QueueCodecError> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(value) => {
