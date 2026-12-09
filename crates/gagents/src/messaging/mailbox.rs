@@ -136,6 +136,24 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 
+    pub async fn write_handoff_continuation(
+        &self,
+        _session_id: Uuid,
+        _prompt: &str,
+        _attempt_id: Option<&str>,
+    ) -> Result<Uuid, DomainError> {
+        Ok(Uuid::nil())
+    }
+
+    pub async fn write_command_result(
+        &self,
+        _session_id: Uuid,
+        _content: &str,
+        _metadata: Value,
+    ) -> Result<Uuid, DomainError> {
+        Ok(Uuid::nil())
+    }
+
     /// Persist already-resolved rows atomically, then dispatch committed wakes.
     pub(crate) async fn persist_and_dispatch(
         &self,

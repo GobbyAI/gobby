@@ -478,3 +478,95 @@ async fn mailbox_service_zombie_cleanup_is_committed_and_idempotent() -> Result<
     assert!(wake.seen.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn handoff_continuation_writes_queued_self_message_with_attempt_metadata() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let session_id = base.to_session;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    for attempt_id in [Some("synthetic-attempt"), None] {
+        let id = mailbox
+            .write_handoff_continuation(session_id, "synthetic continuation", attempt_id)
+            .await?;
+        let row = mailbox.get(id).await?;
+        assert!(row.is_some(), "continuation row must commit before return");
+        let row = row.unwrap();
+        assert_eq!(row.from_session, session_id);
+        assert_eq!(row.to_session, session_id);
+        assert_eq!(row.content, "synthetic continuation");
+        assert_eq!(row.message_type, "handoff_continuation");
+        assert_eq!(row.priority, "normal");
+        assert_eq!(row.delivered_at, None);
+        assert_eq!(
+            row.metadata,
+            Some(json!({"attempt_id": attempt_id, "compact_continuation": true}))
+        );
+    }
+    assert_eq!(mailbox.pending_count(session_id).await?, 2);
+    assert!(mailbox.pending_wakes(session_id).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_result_writes_queued_self_message_without_live_wake() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let session_id = base.to_session;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let id = mailbox
+        .write_command_result(session_id, "synthetic result", serde_json::Value::Null)
+        .await?;
+    let row = mailbox.get(id).await?;
+    assert!(row.is_some(), "command result must commit before return");
+    let row = row.unwrap();
+    assert_eq!(row.from_session, session_id);
+    assert_eq!(row.to_session, session_id);
+    assert_eq!(row.content, "synthetic result");
+    assert_eq!(row.message_type, "command_result");
+    assert_eq!(row.priority, "normal");
+    assert_eq!(row.metadata, None);
+    assert_eq!(row.delivered_at, None);
+    let metadata = json!({"fixture": "context"});
+    let second = mailbox
+        .write_command_result(session_id, "other result", metadata.clone())
+        .await?;
+    assert_ne!(id, second);
+    assert_eq!(mailbox.get(second).await?.unwrap().metadata, Some(metadata));
+    assert_eq!(mailbox.pending_count(session_id).await?, 2);
+    assert!(mailbox.pending_wakes(session_id).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_result_refuses_reserved_wake_metadata_without_writing() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let session_id = base.to_session;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    for reserved in [json!(true), json!(false), serde_json::Value::Null] {
+        let result = mailbox
+            .write_command_result(
+                session_id,
+                "synthetic rejected result",
+                json!({"wake_requested": reserved}),
+            )
+            .await;
+        assert!(result.is_err(), "reserved wake metadata must be refused");
+        assert_eq!(
+            result.unwrap_err().class(),
+            gobby_core::domain_error::DomainErrorClass::Validation
+        );
+    }
+    assert_eq!(mailbox.pending_count(session_id).await?, 0);
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
