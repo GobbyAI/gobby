@@ -580,6 +580,23 @@ REGEX_CATEGORIES = (
     ("backref-scoped-reference-fold", "printf kK", r"^printf (k)(?i:\1)$", None, True),
     ("backref-scoped-group-fold", "printf Kk", r"^printf (?i:(k))\1$", None, False),
     ("backref-scoped-group-fold-match", "printf KK", r"^printf (?i:(k))\1$", None, True),
+    # A scoped -i turns case-insensitive matching off over the reference, so it compiles.
+    ("backref-unfolded-reference", "printf kK", r"(?i)^printf (k)(?-i:\1)$", None, False),
+    (
+        "backref-unfolded-reference-exemption",
+        "printf kK",
+        r"^printf",
+        r"(?i)^printf (k)(?-i:\1)$",
+        True,
+    ),
+    ("backref-unfolded-reference-match", "printf kk", r"(?i)^printf (k)(?-i:\1)$", None, True),
+    (
+        "backref-unfolded-reference-match-exemption",
+        "printf kk",
+        r"^printf",
+        r"(?i)^printf (k)(?-i:\1)$",
+        False,
+    ),
     # regex inline IGNORECASE on caseless symbols, as 3.14 reads them.
     ("regex-fold-version-ellipsis-class", "printf …", r"(?i)^printf [.…]$", None, True),
     ("regex-fold-version-box-class", "printf ━", r"(?i)^printf [─━]$", None, True),

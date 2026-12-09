@@ -13,7 +13,7 @@
       "surface": "HTTP POST /api/hooks/execute",
       "behaviour": "Rust refuses to compile a user pattern whose numbered or named backreference sits under case-insensitive matching (global, inline or scoped i, including (?ai)), with a visible error naming the pattern and the reason; Python's re compared the reference case-insensitively.",
       "decision": "#26018",
-      "replacement": "A case-sensitive backreference compiles and matches as in Python."
+      "replacement": "Stricter only: a refused pattern blocks and never exempts, so a native refusal never allows a call Python blocked and never grants an exemption Python withheld. A case-sensitive backreference compiles and matches as in Python."
     },
     {
       "id": "provider-launch.inline-python-parse-refusal",

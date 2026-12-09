@@ -431,6 +431,31 @@ fn end_anchor_capture_spans_match_python() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// A refused pattern fails closed through the matcher, as a runtime error does: it blocks as
+/// the pattern and never exempts as the exemption pattern.
+#[test]
+fn refused_backreference_blocks_and_never_exempts() {
+    let run = MATCH_WITH_SEARCH.expect("missing RULE-N2 command matcher search seam");
+    let refused = r"(?i)^printf (k)\1$";
+    for (operation, patterns, not_pattern) in [
+        ("positive", json!([refused]), Value::Null),
+        ("exemption", json!(["^printf"]), json!(refused)),
+    ] {
+        let request = json!({
+            "command": "printf kK", "operation": operation,
+            "patterns": patterns, "not_pattern": not_pattern,
+        });
+        assert_eq!(
+            run(&request, CompiledPattern::search),
+            json!({
+                "result": {"error": "case_insensitive_backreference"}, "blocks": true,
+                "allows": false, "exempted": false,
+            }),
+            "{operation}"
+        );
+    }
+}
+
 /// A user pattern reads Unicode classes, case folding and verbose mode as stdlib re does,
 /// one or more rows per audited regex category, in the block and the exemption direction.
 #[test]
@@ -440,7 +465,7 @@ fn user_pattern_regex_categories_match_python() {
     let rows = fixture["regex_categories"]
         .as_array()
         .expect("regex category rows");
-    assert_eq!(rows.len(), 93, "recorded regex category rows");
+    assert_eq!(rows.len(), 97, "recorded regex category rows");
     let refused = rows
         .iter()
         .filter(|row| row.get("native").is_some())
@@ -460,19 +485,27 @@ fn user_pattern_regex_categories_match_python() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-/// A native refusal row cites its waiver, and compiling the row's backreference pattern (its
-/// exemption pattern when it has one) fails with an error that names the reason. The row's
-/// native expect is the declared refusal code, checked here as declared, not observed.
+/// A native refusal row cites its waiver. Compiling the row's backreference pattern (its
+/// exemption pattern when it has one) fails with an error that names the reason, and the
+/// command_patterns_match entry returns that refusal, never a match or non-match value. The
+/// row's native expect is the declared refusal code, checked here as declared.
 fn refuses_case_insensitive_backreference(row: &Value, native: &Value, waivers: &[String]) -> bool {
+    const REASON: &str = "case-insensitive backreference";
     let kwargs = &row["input"]["kwargs"];
     let pattern = kwargs
         .get("not_pattern")
         .unwrap_or(&kwargs["pattern"])
         .as_str()
         .expect("backreference pattern");
+    let entry = command_probes::command_matching(&json!({
+        "entry": row["entry"],
+        "input": row["input"],
+        "construct": row["construct"],
+        "scan_budget": row["scan_budget"],
+    }));
     native["expect"] == json!({"error": "case_insensitive_backreference"})
         && native["waiver"] == "rule-engine.command-match.case-insensitive-backreference"
         && waivers.iter().any(|id| *id == native["waiver"])
-        && compile(pattern)
-            .is_err_and(|error| error.to_string().contains("case-insensitive backreference"))
+        && compile(pattern).is_err_and(|error| error.to_string().contains(REASON))
+        && entry.is_err_and(|error| error.contains(REASON))
 }
