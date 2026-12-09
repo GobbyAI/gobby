@@ -114,14 +114,16 @@ pub async fn check_team_spawn<P: SpawnScope + ?Sized>(
             format!("team seats name the team tree {tree} by worktree_id or project_path"),
         );
     }
-    // An unresolvable reference reads as no tree, which a treeless team's binding also has.
-    if let Some(reference) = &target.worktree_id
-        && ports.resolve_tree_ref(reference).await? != binding.worktree_id
-    {
-        return refuse(
-            Code::TeamTreeMismatch,
-            format!("team {} works in tree {tree}", binding.team_id),
-        );
+    // An explicit reference must resolve to the team's own tree. An unresolvable one names no
+    // tree, so it refuses even for a treeless team, whose binding also has none (ruling cf66ca6d).
+    if let Some(reference) = &target.worktree_id {
+        let resolved = ports.resolve_tree_ref(reference).await?;
+        if resolved.is_none() || resolved != binding.worktree_id {
+            return refuse(
+                Code::TeamTreeMismatch,
+                format!("team {} works in tree {tree}", binding.team_id),
+            );
+        }
     }
     if let Some(path) = &target.project_path {
         let inside = match &binding.worktree_path {

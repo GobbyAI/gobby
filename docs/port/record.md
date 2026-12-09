@@ -7691,6 +7691,9 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### AG-5
 
 <!-- gport:kept found:AG-5 -->
+- Native differences from Python approved by coordinator ruling cf66ca6d on the security read of C3 (0470d2d5). Both refuse where Python passed; no recording covers either path, so neither takes a waiver entry or a known-bad row (D84):
+  - Spawn scope refuses an explicit `worktree_id` that resolves to no tree with `team_tree_mismatch`, including for a treeless team. Python's `check_team_spawn` compared the unresolved `None` with the treeless binding's `None` and passed (`team_lifecycle.py` 178-181).
+  - `admit_team` verifies its caller again under the landing lock, before the task reread: an execution that stopped, or an admit row that changed, while admission waited refuses with `team_caller_invalid` and writes nothing. Python checked the caller once, before the lock (`team_lifecycle.py` 98, 106).
 <!-- gport:end found:AG-5 -->
 
 ### NODEHUB

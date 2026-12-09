@@ -169,9 +169,12 @@ pub async fn admit_team<P: AdmissionRecords + TeamTreeEffects + ?Sized>(
     let _landing = ports
         .acquire_landing_lock(&landing_lock_key(&caller.project_id))
         .await?;
+    // Admission may have waited while its execution stopped or its admit row changed, so the
+    // caller is verified again under the lock (ruling cf66ca6d), before the task is reread.
+    let caller = team_caller(ports, request).await?;
     // Admission may have waited while the task was closed or escalated.
     let task = open_task(ports, &request.task, &caller.project_id).await?;
-    let own = recorded_team(ports.admission_step(&caller.execution_id).await?.as_ref());
+    let own = recorded_team(Some(&caller.step));
     if let Some(Value::Object(own)) = own {
         let tab = bound_tab(own.get("tab_title"), request.tab_title.as_deref())?;
         let parent = json!(request.parent_team_id);
