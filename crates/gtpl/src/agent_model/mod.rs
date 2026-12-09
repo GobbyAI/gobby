@@ -37,6 +37,7 @@ pub struct AgentRowMetadata<'a> {
     pub source: &'a str,
     pub enabled: bool,
     pub db_id: &'a str,
+    /// The reader supplies the canonical ISO 8601 timestamp, if any.
     pub deleted_at: Option<&'a str>,
     pub tags: Option<&'a [String]>,
     pub sources: Option<&'a [String]>,
@@ -46,7 +47,15 @@ pub struct AgentRowMetadata<'a> {
 impl AgentRowMetadata<'_> {
     /// Project row metadata independently of the definition document.
     pub fn document(&self) -> Value {
-        Value::Null
+        serde_json::json!({
+            "source": self.source,
+            "enabled": self.enabled,
+            "db_id": self.db_id,
+            "deleted_at": self.deleted_at,
+            "tags": self.tags,
+            "sources": self.sources,
+            "has_template_update": self.has_template_update,
+        })
     }
 }
 

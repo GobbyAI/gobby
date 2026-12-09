@@ -32,8 +32,12 @@ fn ordinary_row_metadata_preserves_nullable_fields() {
             "deleted_at": null, "tags": ["sample"], "sources": [], "has_template_update": false,
         })
     );
+    assert_eq!(
+        metadata.document().to_string(),
+        r#"{"source":"installed","enabled":true,"db_id":"synthetic-row","deleted_at":null,"tags":["sample"],"sources":[],"has_template_update":false}"#,
+    );
     let deleted = AgentRowMetadata {
-        deleted_at: Some("2026-01-02T03:04:05+00:00"),
+        deleted_at: Some("2026-01-02T03:04:05.123456+00:00"),
         tags: None,
         sources: None,
         enabled: false,
@@ -44,7 +48,7 @@ fn ordinary_row_metadata_preserves_nullable_fields() {
         deleted.document(),
         json!({
             "source": "installed", "enabled": false, "db_id": "synthetic-row",
-            "deleted_at": "2026-01-02T03:04:05+00:00", "tags": null, "sources": null, "has_template_update": true,
+            "deleted_at": "2026-01-02T03:04:05.123456+00:00", "tags": null, "sources": null, "has_template_update": true,
         })
     );
 }
