@@ -405,6 +405,8 @@ async fn mailbox_service_replay_reads_only_pending_wakes_in_order() -> Result<()
 async fn mailbox_service_retention_is_bounded_and_committed() -> Result<()> {
     let fixture = Fixture::open().await?;
     let base = fixture.message().await?;
+    // Clock fixture: Python derives its cutoff from the database clock. Native
+    // maintenance accepts the scheduler's explicit cutoff (ruling d7d354bc).
     let cutoff = base.sent_at + TimeDelta::seconds(10);
     let old = cutoff - TimeDelta::seconds(1);
     let mut rows = Vec::new();
@@ -450,6 +452,8 @@ async fn mailbox_service_retention_is_bounded_and_committed() -> Result<()> {
 async fn mailbox_service_zombie_cleanup_is_committed_and_idempotent() -> Result<()> {
     let fixture = Fixture::open().await?;
     let base = fixture.message().await?;
+    // Likewise, Python uses CURRENT_TIMESTAMP / NOW() - ttl; native maintenance
+    // accepts the caller's now and cutoff. Scripted timestamps pin the boundary.
     let now = base.sent_at + TimeDelta::hours(72);
     let cutoff = now - TimeDelta::hours(48);
     let old = cutoff - TimeDelta::seconds(1);
