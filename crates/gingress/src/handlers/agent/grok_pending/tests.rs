@@ -54,3 +54,70 @@ fn grok_pending_context_duplicate_enqueue_preserves_original() {
     queue.enqueue(component(0, "duplicate".to_owned()));
     assert_eq!(queue.pending(), &[original]);
 }
+
+#[test]
+fn grok_paging_stages_stable_pages_and_final_metadata() {
+    use crate::adapters::degradation::ContextPiece;
+
+    let mut entry = component(0, "alpha beta".to_owned());
+    entry.id = "context:例".to_owned();
+    entry
+        .staged_effects
+        .insert("example".to_owned(), serde_json::json!(true));
+    let pages = super::paging::stage_component(&entry, 100, |part, body, _| {
+        assert_eq!(part, "context");
+        assert_eq!(body, "alpha beta");
+        Ok(["alpha ", "beta"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, chunk)| ContextPiece {
+                part: part.to_owned(),
+                body: chunk.to_owned(),
+                number: index + 1,
+                total: 2,
+            })
+            .collect())
+    })
+    .unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].id, "page:11:context:例:1:2");
+    assert_eq!(pages[1].id, "page:11:context:例:2:2");
+    assert_eq!(pages[0].text, "[context (page 1/2)]\nalpha ");
+    assert_eq!(pages[1].text, "[context (page 2/2)]\nbeta");
+    assert!(pages[0].message_ids.is_empty());
+    assert!(pages[0].staged_effects.is_empty());
+    assert_eq!(pages[1].message_ids, entry.message_ids);
+    assert_eq!(pages[1].staged_effects, entry.staged_effects);
+    for page in pages {
+        let reloaded: PendingComponent =
+            serde_json::from_value(serde_json::to_value(&page).unwrap()).unwrap();
+        let staged = super::paging::stage_component(&reloaded, 100, |_, _, _| {
+            panic!("stored page must not be split again")
+        })
+        .unwrap();
+        assert_eq!(staged, vec![page]);
+    }
+}
+
+#[test]
+fn grok_paging_legacy_parts_mismatch_uses_complete_text() {
+    use crate::adapters::degradation::ContextPiece;
+
+    let mut entry = component(0, "complete canonical text".to_owned());
+    entry.parts = vec![("old".to_owned(), "incomplete".to_owned())];
+    let pages = super::paging::stage_component(&entry, 100, |part, body, _| {
+        assert_eq!(part, entry.id);
+        assert_eq!(body, entry.text);
+        Ok(vec![ContextPiece {
+            part: part.to_owned(),
+            body: body.to_owned(),
+            number: 0,
+            total: 0,
+        }])
+    })
+    .unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].id, entry.id);
+    assert_eq!(pages[0].text, entry.text);
+    assert_eq!(pages[0].message_ids, entry.message_ids);
+}
