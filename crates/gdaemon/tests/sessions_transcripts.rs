@@ -591,7 +591,7 @@ fn row_fixture<T>(
         database.url(),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-sessions-transcript-reader-test".into(),
+            application_name: "gobby-gdaemon-sessions-transcripts-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?);
