@@ -4,9 +4,12 @@
 //! the file holding the full JSON, `<session>/mcp/<toolUseId>.json`. The notice path is a
 //! predicate only: the one file ever opened is `<toolUseId>.json` below the trusted root
 //! the caller bound, through `files_home`'s descriptor-confined, single-link admission.
-//! Every refusal keeps the truncated text, and no content is logged.
+//! The read hydrates only when descriptor snapshots taken before and after it match each
+//! other and the admission, it returns exactly the admitted length, no byte follows, and the
+//! content is one whole top-level JSON object or array. Every refusal keeps Grok's text,
+//! notice and path included, marked incomplete; no content is logged.
 
-use std::{io, path::Path, path::PathBuf, time::SystemTime};
+use std::{fs::File, io, path::Path, path::PathBuf, time::SystemTime};
 
 use gobby_core::files_home::{Identity, ReadOnlyFilesHome, RelPath};
 use serde_json::{Map, Value};
@@ -55,15 +58,24 @@ impl GrokSpillReader {
             return None;
         }
         let file = self.home.open_read(&RelPath::new(&name).ok()?).ok()?;
-        if file.len() > GROK_SPILL_LIMIT {
+        let len = file.len();
+        if len > GROK_SPILL_LIMIT {
             return None;
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(file.len()).ok()?);
-        let read = self
-            .home
-            .read_range(&file, 0..file.len(), &mut bytes)
-            .ok()?;
-        if read != file.len() {
+        let admitted = Snapshot {
+            len,
+            identity: Some(file.identity()),
+            modified: None,
+            changed: None,
+            links: None,
+        };
+        let before = Snapshot::of(file.get())?;
+        let mut bytes = Vec::with_capacity(usize::try_from(len).ok()?);
+        let read = self.home.read_range(&file, 0..len, &mut bytes).ok()?;
+        // An unknown answer counts as excess, so the read fails closed.
+        let excess = excess(file.get(), len).unwrap_or(true);
+        let after = Snapshot::of(file.get())?;
+        if !stable(&admitted, &before, &after, read, excess) {
             return None;
         }
         let full = String::from_utf8(bytes).ok()?;
@@ -73,13 +85,6 @@ impl GrokSpillReader {
 
 /// Descriptor metadata observed around the read. A field a platform cannot observe
 /// through `std` is `None`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "red: the stable descriptor read lands with the fix"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Snapshot {
     len: u64,
@@ -89,16 +94,67 @@ struct Snapshot {
     links: Option<u64>,
 }
 
+impl Snapshot {
+    /// The open descriptor's metadata; `None` when it is unreadable or not a regular file.
+    fn of(file: &File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (identity, changed, links) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                Some(Identity {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                }),
+                Some((meta.ctime(), meta.ctime_nsec())),
+                Some(meta.nlink()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (identity, changed, links) = (None, None, None);
+        Some(Self {
+            len: meta.len(),
+            identity,
+            modified: meta.modified().ok(),
+            changed,
+            links,
+        })
+    }
+}
+
+/// Whether a byte follows offset `len` in `file`, read positionally; `None` when the
+/// platform cannot answer or the read fails.
+fn excess(file: &File, len: u64) -> Option<bool> {
+    let mut byte = [0_u8; 1];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match file.read_at(&mut byte, len) {
+                Ok(read) => return Some(read != 0),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(&mut byte, len).ok().map(|read| read != 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, len, byte);
+        None
+    }
+}
+
 /// Whether one read of `read` bytes saw a single stable, complete file: the snapshots taken
 /// before and after the read match each other and the admission, the read returned exactly
 /// the admitted length, and no byte followed it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "red: the stable descriptor read lands with the fix"
-    )
-)]
 fn stable(
     admitted: &Snapshot,
     before: &Snapshot,
@@ -106,24 +162,23 @@ fn stable(
     read: u64,
     excess: bool,
 ) -> bool {
-    let _ = (before, after, excess);
-    read == admitted.len
+    before == after
+        && before.len == admitted.len
+        && (before.identity.is_none() || before.identity == admitted.identity)
+        && before.links.is_none_or(|links| links == 1)
+        && read == admitted.len
+        && !excess
 }
 
-/// Whether `text` is one whole JSON document, so a strict prefix of it cannot pass.
+/// Whether `text` is one whole top-level JSON object or array, so a strict prefix of it
+/// cannot pass. A scalar never hydrates.
 fn whole_document(text: &str) -> bool {
-    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+    matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['))
+        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
 }
 
 /// How complete the hook's tool output is (coordinator ruling 2d908f36). The reference is
 /// provenance only and grants no read.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "red: the completeness encoding lands with the fix"
-    )
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Completeness {
     Complete,
@@ -131,14 +186,30 @@ pub(super) enum Completeness {
 }
 
 /// The tool output for Grok's delivered MCP `text`: the hydrated full output when there is
-/// one, else the delivered text unchanged, notice included, with its completeness.
+/// one, else the delivered text unchanged, notice included, with its completeness. Text
+/// without a notice carries none (Unknown).
 pub(super) fn resolve(text: String, hydrated: Option<String>) -> (String, Option<Completeness>) {
-    (hydrated.unwrap_or(text), None)
+    if let Some(full) = hydrated {
+        return (full, Some(Completeness::Complete));
+    }
+    let completeness = notice_path(&text).map(|reference| Completeness::Incomplete {
+        reference: reference.to_owned(),
+    });
+    (text, completeness)
 }
 
 /// Write `completeness` as the event data's wire fields; `None` writes nothing (Unknown).
 pub(super) fn record(completeness: Option<Completeness>, data: &mut Map<String, Value>) {
-    let _ = (completeness, data);
+    match completeness {
+        None => {}
+        Some(Completeness::Complete) => {
+            data.insert("tool_output_completeness".into(), "complete".into());
+        }
+        Some(Completeness::Incomplete { reference }) => {
+            data.insert("tool_output_completeness".into(), "incomplete".into());
+            data.insert("tool_output_reference".into(), Value::String(reference));
+        }
+    }
 }
 
 /// The path in Grok's spill notice, as Python's anchored pattern finds it:
