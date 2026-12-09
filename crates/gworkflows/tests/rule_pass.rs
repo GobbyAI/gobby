@@ -1,5 +1,5 @@
 use gobby_workflows::condition::HelperError;
-use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent};
+use gobby_workflows::definitions::{DefinitionsUnavailable, RuleDefinitionBody, RuleTriggerEvent};
 use gobby_workflows::event::HookDecision;
 use serde_json::{Map, Value, json};
 
@@ -557,4 +557,61 @@ async fn invalid_policy_diagnostic_names_rule_and_reason() {
         .unwrap();
     assert_eq!(report.invalid, 0);
     assert!(report.diagnostics.is_empty());
+}
+
+#[tokio::test]
+async fn canonical_and_provider_input_values_reach_same_observational_rule() {
+    let definition = json!({"event": "before_tool", "when": "tool_input.label == 'sample'",
+        "effects": [{"type": "set_variable", "variable": "sample_seen", "value": true}]});
+    let mut repo = Repository::new(vec![row(1, "fixture-observational", 10, None, definition)]);
+    let mut input = PassInput {
+        data: Map::from_iter([
+            ("tool_name".into(), json!("fixture-tool")),
+            ("tool_input".into(), json!({"label": "sample"})),
+        ]),
+        ..PassInput::default()
+    };
+    let mut driver = subject();
+    let canonical = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(
+        canonical.eager_changes.get("sample_seen"),
+        Some(&json!(true))
+    );
+
+    input.data = Map::from_iter([
+        ("function_name".into(), json!("fixture-tool")),
+        ("toolArgs".into(), json!({"label": "sample"})),
+    ]);
+    let provider = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(provider.eager_changes, canonical.eager_changes);
+
+    input
+        .data
+        .insert("toolArgs".into(), json!({"label": "other"}));
+    let other = driver.evaluate(&mut repo, &input).await.unwrap();
+    assert!(!other.eager_changes.contains_key("sample_seen"));
+}
+
+#[tokio::test]
+async fn declared_match_field_roundtrips_without_selection_semantics() {
+    let definition = json!({"event": "turn_end", "match": {"sample_label": "declared"},
+        "effects": [{"type": "set_variable", "variable": "sample_seen", "value": true}]});
+    let parsed = RuleDefinitionBody::parse(&definition).unwrap();
+    assert_eq!(parsed.normalized["match"], definition["match"]);
+    assert_eq!(
+        parsed
+            .match_
+            .as_ref()
+            .and_then(|value| value.get("sample_label")),
+        Some(&json!("declared"))
+    );
+
+    let mut repo = Repository::new(vec![row(1, "fixture-roundtrip", 10, None, definition)]);
+    let input = PassInput {
+        event: RuleTriggerEvent::TurnEnd,
+        data: Map::from_iter([("sample_label".into(), json!("other"))]),
+        ..PassInput::default()
+    };
+    let result = subject().evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(result.eager_changes.get("sample_seen"), Some(&json!(true)));
 }
