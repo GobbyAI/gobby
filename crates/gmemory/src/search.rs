@@ -10,7 +10,7 @@ use gobby_core::{config::QdrantConfig, qdrant};
 use serde_json::{Value, json};
 
 use crate::{
-    config::{GraphRead, VectorRead},
+    config::{GraphRead, SearchSettings, VectorRead},
     graph::{GraphSearchResult, cosine},
     store::{ListFilter, MemoryStore, MemoryType, Result, StoreError, Visibility},
 };
@@ -34,8 +34,9 @@ pub(crate) struct Search<'a> {
 
 impl Search<'_> {
     fn embedding_query(&self) -> &str {
-        let _ = self.embed_text;
-        self.query
+        self.embed_text
+            .filter(|text| !text.is_empty())
+            .unwrap_or(self.query)
     }
 }
 
@@ -78,6 +79,32 @@ pub(crate) async fn search_with_metadata(
         return Ok(Vec::new());
     }
     let mut settings = store.settings();
+    let rows = search_candidates_with_settings(store, request, &mut settings).await?;
+    if store
+        .surface(&rows, settings.surface_debounce())
+        .await
+        .is_err()
+    {
+        log::warn!("Memory surfaced statistics transaction failed");
+    }
+    Ok(rows)
+}
+
+pub(crate) async fn search_candidates(
+    store: &MemoryStore,
+    request: &Search<'_>,
+) -> Result<Vec<Value>> {
+    search_candidates_with_settings(store, request, &mut store.settings()).await
+}
+
+async fn search_candidates_with_settings(
+    store: &MemoryStore,
+    request: &Search<'_>,
+    settings: &mut SearchSettings,
+) -> Result<Vec<Value>> {
+    if request.limit == 0 {
+        return Ok(Vec::new());
+    }
     let rows = if request.query.is_empty() {
         let listed = store
             .list_with_tags(
@@ -121,21 +148,7 @@ pub(crate) async fn search_with_metadata(
     } else {
         keyword_only(store, request).await?
     };
-    if store
-        .surface(&rows, settings.surface_debounce())
-        .await
-        .is_err()
-    {
-        log::warn!("Memory surfaced statistics transaction failed");
-    }
     Ok(rows)
-}
-
-pub(crate) async fn search_candidates(
-    store: &MemoryStore,
-    request: &Search<'_>,
-) -> Result<Vec<Value>> {
-    search_with_metadata(store, request).await
 }
 
 async fn keyword_only(store: &MemoryStore, request: &Search<'_>) -> Result<Vec<Value>> {
