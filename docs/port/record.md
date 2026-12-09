@@ -3797,6 +3797,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Found Work: `crates/gdaemon/src/serve.rs` native_routes composition slot: hoist the existing hub node registry construction and insert one checkout MachineEffects handle into ContextParts extensions; the listener and native delete service use the same registry.
 - Found Work: `crates/gcore/src/deployment.rs` exposes the existing Python-faithful path resolver (7778128f1d) so the session_port containment lookup reuses it without duplicating filesystem resolution.
 - Found Work: crates/gagents/Cargo.toml declared uuid without its serde feature, so gobby-agents compiled only inside gdaemon's unified feature set and failed standalone (E0277 at family.rs and mcp.rs json! uses from d4919f31); fixed in 2744b50a8a, and every checkpoint now verifies `cargo check -p gobby-agents --all-targets` standalone.
+- Deviation (AG-4 Git hygiene): Python follows symlinked `.gobby/project.json` (main or checkout); Rust's no-follow reader treats unreadable or non-regular metadata as not generated (checkout) or dirty (main) and blocks. This is conservative; missing or invalid regular metadata retains Python's fallback to matching nonempty ids.
 
 #### Owned rows
 

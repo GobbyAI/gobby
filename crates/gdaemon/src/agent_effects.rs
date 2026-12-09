@@ -10,7 +10,7 @@ use gobby_agents::effects::{
     MergeOutcome, RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::route_family::BoxFut;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs,
     path::{Component, Path, PathBuf},
@@ -446,7 +446,12 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
 
             if request.surface == LocalRemovalSurface::Recovery
                 && let Some(path) = entry.strip_prefix("?? ")
-                && generated_path(path, request)
+                && crate::tree_adoption::generated_status_path(
+                    true,
+                    path,
+                    &request.path,
+                    Some(source),
+                )
             {
                 generated.push(path.to_owned());
                 continue;
@@ -500,30 +505,6 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     LocalRemoveOutcome::Removed
 }
 
-fn generated_path(path: &str, request: &LocalWorkspaceRemove) -> bool {
-    if matches!(path, ".mcp.json" | ".gobby/isolation.json")
-        || [".claude/", ".codex/", ".factory/"]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
-    {
-        return true;
-    }
-    if path != ".gobby/project.json" {
-        return false;
-    }
-    let Some(data) = read_generated_metadata(&request.path) else {
-        return false;
-    };
-    let Some(parent) = data["parent_project_path"].as_str() else {
-        return false;
-    };
-
-    let id = request.project_id.to_string();
-    Path::new(parent).canonicalize().ok() == request.source_root.canonicalize().ok()
-        && data["id"] == id
-        && data["parent_project_id"] == id
-}
-
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every
 /// component. A directory entry is removed as a directory; every other entry is unlinked.
 fn clear_generated(root: &Path, relative: &Path) -> rustix::io::Result<()> {
@@ -542,25 +523,6 @@ fn clear_generated(root: &Path, relative: &Path) -> rustix::io::Result<()> {
         }
     }
     Err(rustix::io::Errno::INVAL)
-}
-
-fn read_generated_metadata(root: &Path) -> Option<Value> {
-    use rustix::fs::{Mode, OFlags, open, openat};
-    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = open(root, directory, Mode::empty()).ok()?;
-    let parent = openat(&root, ".gobby", directory, Mode::empty()).ok()?;
-    let metadata = openat(
-        &parent,
-        "project.json",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
-    let file = fs::File::from(metadata);
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    serde_json::from_reader(file).ok()
 }
 
 fn clear_entry<P: rustix::path::Arg + Copy>(
