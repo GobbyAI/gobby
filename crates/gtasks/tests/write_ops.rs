@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use gobby_core::{
-    mcp::ToolRegistry,
+    mcp::{LauncherScope, ToolCaller, ToolContext, ToolError, ToolRegistry},
     postgres_pool::{Pool, PoolSettings},
     write_fence::WriteFence,
 };
@@ -241,4 +241,87 @@ fn write_and_operator_descriptor_registry_matches_oracle() -> Result<()> {
         assert!(tool.brief().is_some_and(|brief| !brief.is_empty()));
     }
     Ok(())
+}
+
+// Post-green defensive contract against an intentionally unavailable database.
+// No gateway, tokens, real users, or live data participate in these calls.
+#[test]
+fn operator_tools_refuse_non_operator_callers() -> Result<()> {
+    let pool = Arc::new(pool("postgresql://test@127.0.0.1:1/test")?);
+    let registry = ToolRegistry::new(compose(operator_fragments(pool)))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let marker = "synthetic-caller";
+        let callers = [
+            Some(ToolCaller::Session {
+                session_id: marker.into(),
+                user_id: None,
+                project_id: PROJECT.into(),
+            }),
+            Some(ToolCaller::Agent {
+                session_id: marker.into(),
+                user_id: None,
+                project_id: PROJECT.into(),
+                agent_run_id: None,
+            }),
+            Some(ToolCaller::DaemonOwned {
+                launcher: LauncherScope::Unbound,
+            }),
+            None,
+        ];
+        for caller in callers {
+            let context = ToolContext {
+                caller,
+                ..Default::default()
+            };
+            for (name, args) in [
+                ("doctor_tasks", json!({})),
+                ("get_task_stats", json!({"project":PROJECT})),
+                ("get_validation_history", json!({"task_id":ROOT})),
+                ("restore_tasks", json!({"project":PROJECT})),
+            ] {
+                let error = registry
+                    .call("gobby-tasks-ops", name, context.clone(), args)
+                    .await
+                    .expect_err(name);
+                assert!(
+                    matches!(error, ToolError::Failed { ref code, ref message }
+                    if code == "forbidden" && !message.is_empty() && !message.contains(marker)
+                    && !message.contains(PROJECT)),
+                    "{name}: {error:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn admitted_operator_callers_receive_ordinary_doctor_report() -> Result<()> {
+    with_database_url(async |_client, url| {
+        let registry = ToolRegistry::new(compose(operator_fragments(Arc::new(pool(&url)?))))?;
+        for caller in [
+            ToolCaller::ApiKey {
+                user_id: "synthetic-operator".into(),
+            },
+            ToolCaller::Browser {
+                user_id: "synthetic-operator".into(),
+            },
+        ] {
+            let context = ToolContext {
+                caller: Some(caller),
+                ..Default::default()
+            };
+            let report = registry
+                .call("gobby-tasks-ops", "doctor_tasks", context, json!({}))
+                .await?;
+            assert_eq!(
+                report,
+                json!({"success":true,"orphan_dependencies":[],"invalid_projects":[],"cycles":[]})
+            );
+        }
+        Ok(())
+    })
 }
