@@ -1,7 +1,11 @@
 //! Shared mailbox row model and transactional storage.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::{FromRow, RowError, Transaction, TransactionError};
+use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
+use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -17,6 +21,77 @@ pub struct Message {
     pub message_type: String,
     pub metadata: Option<Value>,
     pub delivered_at: Option<DateTime<Utc>>,
+}
+
+/// Correlated live-wake result. The backend owns the channel-specific detail.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WakeOutcome {
+    pub message_id: Uuid,
+    pub session_id: Uuid,
+    pub delivered: bool,
+    pub details: Value,
+}
+
+/// The committed wake dispatch port, backed by the worker until terminal takeover.
+pub trait WakeDispatcher: Send + Sync {
+    fn dispatch<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>>;
+}
+
+/// In-process mailbox service; external sender and recipient admission is separate.
+pub struct Mailbox {
+    _pool: Arc<Pool>,
+    _dispatcher: Arc<dyn WakeDispatcher>,
+}
+
+impl Mailbox {
+    pub fn new(pool: Arc<Pool>, dispatcher: Arc<dyn WakeDispatcher>) -> Self {
+        Self {
+            _pool: pool,
+            _dispatcher: dispatcher,
+        }
+    }
+
+    pub async fn get(&self, _id: Uuid) -> Result<Option<Message>, DomainError> {
+        Ok(None)
+    }
+
+    pub async fn pending(&self, _session_id: Uuid) -> Result<Vec<Message>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    pub async fn pending_count(&self, _session_id: Uuid) -> Result<u64, DomainError> {
+        Ok(0)
+    }
+
+    pub async fn has_pending(&self, _session_id: Uuid) -> Result<bool, DomainError> {
+        Ok(false)
+    }
+
+    pub async fn latest_from_sender(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Option<Message>, DomainError> {
+        Ok(None)
+    }
+
+    /// Persist already-resolved rows atomically, then dispatch eligible committed wakes.
+    pub async fn persist_and_dispatch(
+        &self,
+        _messages: &[Message],
+    ) -> Result<Vec<WakeOutcome>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Dispatch a set of already committed message rows.
+    pub async fn dispatch_mailbox_wakes(
+        &self,
+        _messages: &[Message],
+    ) -> Result<Vec<WakeOutcome>, DomainError> {
+        Ok(Vec::new())
+    }
 }
 
 impl FromRow for Message {

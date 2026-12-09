@@ -1,13 +1,17 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{TimeDelta, TimeZone, Utc};
 use gobby_agents::messaging::mailbox::{
-    Message, delete_delivered_before_in, expire_zombies_in, get_in, has_pending_in, insert_in,
+    delete_delivered_before_in, expire_zombies_in, get_in, has_pending_in, insert_in,
     latest_from_sender_in, pending_count_in, pending_in, pending_wakes_in, wake_recipients_in,
 };
+use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -330,5 +334,153 @@ async fn zombie_cleanup_marks_only_stale_closed_or_expired_recipients() -> Resul
             Ok::<_, TransactionError>(())
         })
         .await?;
+    Ok(())
+}
+
+struct RecordingWake {
+    pool: Arc<Pool>,
+    committed_ids: Vec<Uuid>,
+    seen: Mutex<Vec<Uuid>>,
+    fail: bool,
+}
+
+impl WakeDispatcher for RecordingWake {
+    fn dispatch<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> BoxFut<'a, Result<Vec<WakeOutcome>, DomainError>> {
+        Box::pin(async move {
+            // A different transaction must see the entire batch before any wake.
+            self.pool
+                .transaction(None, async |tx| {
+                    for id in &self.committed_ids {
+                        assert!(
+                            get_in(tx, *id).await?.is_some(),
+                            "wake preceded durable commit"
+                        );
+                    }
+                    Ok::<_, TransactionError>(())
+                })
+                .await
+                .map_err(DomainError::internal)?;
+            self.seen
+                .lock()
+                .unwrap()
+                .extend(messages.iter().map(|message| message.id));
+            if self.fail {
+                return Err(DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "fixture wake failed",
+                ));
+            }
+            Ok(messages
+                .iter()
+                .map(|message| WakeOutcome {
+                    message_id: message.id,
+                    session_id: message.to_session,
+                    delivered: true,
+                    details: json!({"method": "fixture"}),
+                })
+                .collect())
+        })
+    }
+}
+
+impl RecordingWake {
+    fn new(pool: Arc<Pool>, committed_ids: Vec<Uuid>, fail: bool) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            committed_ids,
+            seen: Mutex::new(Vec::new()),
+            fail,
+        })
+    }
+}
+
+#[tokio::test]
+async fn mailbox_service_reads_committed_rows_with_pinned_types() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| insert_in(tx, &message).await)
+        .await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake);
+    assert_eq!(mailbox.get(message.id).await?, Some(message.clone()));
+    assert_eq!(
+        mailbox.pending(message.to_session).await?,
+        vec![message.clone()]
+    );
+    let count: u64 = mailbox.pending_count(message.to_session).await?;
+    assert_eq!(count, 1);
+    assert!(mailbox.has_pending(message.to_session).await?);
+    assert!(!mailbox.has_pending(message.from_session).await?);
+    assert_eq!(
+        mailbox.latest_from_sender(message.from_session).await?,
+        Some(message)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_dispatch_observes_complete_commit_and_only_owed_wakes() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let first = fixture.message().await?;
+    let second = Message {
+        id: Uuid::new_v4(),
+        metadata: Some(json!({"wake_requested": false})),
+        ..first.clone()
+    };
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![first.id, second.id], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let outcomes = mailbox
+        .persist_and_dispatch(&[first.clone(), second.clone()])
+        .await?;
+    assert_eq!(*wake.seen.lock().unwrap(), vec![first.id]);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].message_id, first.id);
+    assert_eq!(outcomes[0].session_id, first.to_session);
+    assert!(outcomes[0].delivered);
+    assert_eq!(mailbox.get(second.id).await?, Some(second));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_dispatch_is_never_called_after_failed_commit() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![message.id], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    // The second row violates the primary key; the first must roll back.
+    let outcome = mailbox
+        .persist_and_dispatch(&[message.clone(), message.clone()])
+        .await;
+    assert!(outcome.is_err());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    assert!(mailbox.get(message.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_wake_failure_is_correlated_without_losing_committed_row() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![message.id], true);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let outcomes = mailbox
+        .persist_and_dispatch(std::slice::from_ref(&message))
+        .await?;
+    assert_eq!(*wake.seen.lock().unwrap(), vec![message.id]);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].message_id, message.id);
+    assert_eq!(outcomes[0].session_id, message.to_session);
+    assert!(!outcomes[0].delivered);
+    assert_eq!(outcomes[0].details["error_code"], "wake_dispatch_failed");
+    assert_eq!(mailbox.get(message.id).await?, Some(message));
     Ok(())
 }
