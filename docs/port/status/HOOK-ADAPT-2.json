@@ -1,0 +1,175 @@
+{
+  "chunk": "HOOK-ADAPT-2",
+  "rows": [
+    {
+      "row": "Git fail-closed verdict",
+      "status": "partial",
+      "evidence": "Native adapter permits only explicit allow without permission denial; blank denied reasons use the shared sentinel and other refused decisions use the Git fallback. Dormant pending activation. See record.md HOOK-ADAPT-2."
+    },
+    {
+      "row": "RTK executable identity and probe compatibility",
+      "status": "partial",
+      "evidence": "Native process probes and positive identity cache implemented; Windows-specific file-index leg remains unproved on this host. Dormant pending activation."
+    },
+    {
+      "row": "rtk-named-tilde",
+      "status": "partial",
+      "evidence": "Native skips named-user home expansion; documented compatibility limitation."
+    },
+    {
+      "row": "rtk_unix_path_execute_bit_limitation",
+      "status": "partial",
+      "evidence": "Native executable-bit selection differs from Python's current-user accessibility check; documented compatibility limitation."
+    },
+    {
+      "row": "rtk-ascii-fullwidth-digit",
+      "status": "partial",
+      "evidence": "Native version grammar rejects non-ASCII digits."
+    },
+    {
+      "row": "rtk-ascii-nbsp-separator",
+      "status": "partial",
+      "evidence": "Native version grammar rejects non-ASCII and unsupported control separators."
+    },
+    {
+      "row": "rtk-ascii-u64-overflow",
+      "status": "partial",
+      "evidence": "Native version components are bounded to u64."
+    },
+    {
+      "row": "rtk-ascii-kelvin-sign",
+      "status": "partial",
+      "evidence": "Native version prefix uses ASCII case matching."
+    },
+    {
+      "row": "rtk-ascii-suffix-char",
+      "status": "partial",
+      "evidence": "Native version suffix rejects non-ASCII and control characters."
+    },
+    {
+      "row": "rtk-ascii-c0-wrap",
+      "status": "partial",
+      "evidence": "Native version grammar rejects unsupported control-character wrapping."
+    },
+    {
+      "row": "hooks.execute.grok-trusted-spill-hydration",
+      "status": "partial",
+      "evidence": "Defensive native read-only admission, bounded complete JSON normalization including scalars, and unchanged truncated fallback; scalar green d9bc6d0c118e883db04a71df6af25d4ada0cb629, independent RUN ORDER 138 reports 73/73, coordinator 12d210b5. D84 fixture waiver only; provider completion evidence is empirical, not a guarantee, and operator accepted the documented residual under option A (6562cc4d). HOOK-3 owns binding."
+    },
+    {
+      "row": "Grok tool output completeness and provenance",
+      "status": "partial",
+      "evidence": "Complete or incomplete status is derived by the adapter; incomplete reference records provenance and grants no read authority. HOOK-3 binding pending."
+    },
+    {
+      "row": "grok-node-spill-pointer (site row 20)",
+      "status": "partial",
+      "evidence": "Node-origin and absent-bound-root deliveries keep truncated output without reading a file."
+    },
+    {
+      "row": "Grok drive-native spill notices",
+      "status": "partial",
+      "evidence": "Slash-only native notice recognition matches Python; drive-native notices remain unsupported and spill tests are Unix-only."
+    },
+    {
+      "row": "grok-r44-subagent_stop-block",
+      "status": "partial",
+      "evidence": "Observing hook renders the allow form; stop and user-prompt controls retain block rendering. Ruling 44."
+    },
+    {
+      "row": "Grok context delivery",
+      "status": "partial",
+      "evidence": "Typed overflow refusal retains decision without shortening context; production queue binding is HOOK-3. Green c9f67d44f58560f8e9097db000b6799438b77e22."
+    },
+    {
+      "row": "Grok denial reason retention",
+      "status": "partial",
+      "evidence": "Within approximate budget reason is unchanged; long reason requires confirmed durable retention or typed refusal. No provider limit measurement or delivery guarantee is claimed. HOOK-1/2 own retention and decision binding; green 2df5bcdf1a60c14e2833927b54ed58b77767d693."
+    },
+    {
+      "row": "Droid admitted transcript reader",
+      "status": "partial",
+      "evidence": "Caller supplies admitted reader; missing reader uses no-file outcome. HOOK-3 owns actual reader binding."
+    },
+    {
+      "row": "droid-node-permission-wait (site row 28)",
+      "status": "partial",
+      "evidence": "Node-origin notification does not read a transcript; wait token remains, wait kind unset."
+    },
+    {
+      "row": "droid-node-idle-cancel (site row 29)",
+      "status": "partial",
+      "evidence": "Node-origin cancelled idle prompt remains notification with unknown turn disposition."
+    },
+    {
+      "row": "droid-r44-PostToolUse-block",
+      "status": "partial",
+      "evidence": "Observing hook renders the allow form with context kept; stop and user-prompt controls retain block rendering. Ruling 44."
+    },
+    {
+      "row": "droid-r44-SubagentStop-block",
+      "status": "partial",
+      "evidence": "Observing hook renders the allow form. Ruling 44."
+    },
+    {
+      "row": "Droid HelpRouting",
+      "status": "partial",
+      "evidence": "Generic provider expansion envelope and caller-owned HelpRouting; HOOK-2 owns installed skill data, HOOK-3 binds before activation. No replacement means unchanged prompt."
+    },
+    {
+      "row": "Droid denial context and missing session diagnostic",
+      "status": "partial",
+      "evidence": "Typed refusal retains decision when a context queue is unavailable. No measured provider cap for joined permissionDecisionReason; HOOK-3 owns paging and missing effective session ID warning."
+    },
+    {
+      "row": "AGY admitted transcript reader",
+      "status": "partial",
+      "evidence": "Caller supplies admitted optional reader; no reader means no prompt backfill. HOOK-3 owns actual binding."
+    },
+    {
+      "row": "agy-node-prompt-backfill (site row 30)",
+      "status": "partial",
+      "evidence": "Node-origin PreInvocation with no prompt remains BEFORE_AGENT without transcript backfill."
+    },
+    {
+      "row": "AGY dual starts and admitted startup facts",
+      "status": "partial",
+      "evidence": "Dormant native adapter consumes admitted startup facts, preserves ordered start and original dispatch, and leaves effect ownership with the caller. Green b3d611c115bd8270c1498c82db304281e8fe1630; HOOK-3 owns preflight and binding."
+    },
+    {
+      "row": "AGY HelpRouting",
+      "status": "partial",
+      "evidence": "Caller-owned help predicate; HOOK-2 owns installed-data source, HOOK-3 binds before activation. Without help routing the first prompt follows the ordinary start path."
+    },
+    {
+      "row": "AGY degradation diagnostics",
+      "status": "partial",
+      "evidence": "No native recorder for empty block reason; sentinel retained. Coordinator accepted diagnostic limitation d54b6991."
+    },
+    {
+      "row": "AGY-MERGED-START",
+      "status": "partial",
+      "evidence": "Typed context error retains complete response with original decision; caller owns already staged effects and real queued rendering before activation. Green 92697e8da409a9b90bb0a2e6aa4cec1c46a17205."
+    },
+    {
+      "row": "AGY-FORCE-CONTINUE-RECEIPT",
+      "status": "partial",
+      "evidence": "Pure confirmed-budget filter; durable receipt count and production binding belong to HOOK-1. Green c3f82911c864163f946651ab507590bb332813c2."
+    },
+    {
+      "row": "AGY inbound alias classification",
+      "status": "partial",
+      "evidence": "Preserves exact provider inbound spelling classification; green ec005549b7803f23247a6ddd8eb1683a32229a57, independent aggregate 72/72."
+    },
+    {
+      "row": "AGY command exit parser native ownership",
+      "status": "partial",
+      "evidence": "SES-3A owns public transcript parser at 82659a40bcafd11ffa11ec75ad90c70e5ba09ccc; signature compile probe passed at merge 0a5ea61527edb6eb9b4f85a1432ea4d4238dca4a. Coordinator 8044911b dropped hook-side parse; AfterTool keeps Python outcome contract unchanged."
+    },
+    {
+      "row": "HOOK-ADAPT-2 provider dormancy",
+      "status": "partial",
+      "evidence": "No native adapter registration or route activation in this lane; D84 lane-local evidence only. HOOK-3 owns activation and binding. Whole-car final validation and D106 delta remain pending."
+    }
+  ]
+}
