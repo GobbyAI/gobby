@@ -238,7 +238,11 @@ fn grok_paging_promotes_oversized_turn_suffix_for_bounded_delivery() {
         )
         .unwrap()
         .unwrap();
-        let ids: Vec<_> = flush.represented.iter().map(|item| item.id.clone()).collect();
+        let ids: Vec<_> = flush
+            .represented
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
         assert_eq!(&ids, expected_ids);
         for item in &flush.represented {
             assert!(flush.text.contains(&item.text));

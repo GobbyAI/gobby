@@ -1,11 +1,13 @@
 //! Stable storage identities for losslessly staged context pieces.
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::adapters::degradation::{ContextError, ContextPiece};
 
-use super::{PendingComponent, PendingQueue};
+use super::{PendingComponent, PendingQueue, state::PendingState};
 
 const BRIEFING_MAX_COMPONENTS: usize = 64;
 const TURN_MAX_COMPONENTS: usize = 32;
@@ -180,4 +182,72 @@ pub fn select_prefix(
         pieces,
         queued_after,
     })
+}
+
+/// Rendered context and the exact represented components for a later receipt.
+pub struct PreparedFlush {
+    pub text: String,
+    pub represented: Vec<PendingComponent>,
+}
+
+fn stage_queue(
+    queue: &PendingQueue,
+    limit: usize,
+    split: &mut impl FnMut(&str, &str, usize) -> Result<Vec<ContextPiece>, ContextError>,
+) -> Result<PendingQueue, ContextError> {
+    let mut components = Vec::new();
+    for component in queue.pending() {
+        components.extend(stage_component(component, limit, &mut *split)?);
+    }
+    Ok(PendingQueue { components })
+}
+
+/// Stage and select without acknowledging. Keep promised turn overflow durable,
+/// including the preceding unacknowledged turn prefix, in original queue order.
+pub fn prepare_flush(
+    state: &mut PendingState,
+    limit: usize,
+    mut split: impl FnMut(&str, &str, usize) -> Result<Vec<ContextPiece>, ContextError>,
+    render: impl FnOnce(
+        &[(String, ContextPiece)],
+        usize,
+        usize,
+    ) -> Result<(String, Vec<String>), ContextError>,
+) -> Result<Option<PreparedFlush>, ContextError> {
+    if state.delivery.is_some()
+        || (state.briefing.pending().is_empty() && state.turn_context.pending().is_empty())
+    {
+        return Ok(None);
+    }
+    let mut briefing = stage_queue(&state.briefing, limit, &mut split)?;
+    let mut turn = stage_queue(&state.turn_context, limit, &mut split)?;
+    let components = briefing.pending().iter().chain(turn.pending());
+    let mut ids = HashSet::new();
+    if !components
+        .clone()
+        .all(|component| ids.insert(component.id.as_str()))
+    {
+        return Err(ContextError::Effect(
+            "duplicate pending context identity".to_owned(),
+        ));
+    }
+    let selected = select_prefix(&briefing, &turn)?;
+    let (text, shipped_ids) = render(&selected.pieces, selected.queued_after, limit)?;
+    if shipped_ids.len() > selected.pieces.len()
+        || !shipped_ids
+            .iter()
+            .zip(&selected.pieces)
+            .all(|(shipped, (eligible, _))| shipped == eligible)
+    {
+        return Err(ContextError::Effect(
+            "invalid represented context prefix".to_owned(),
+        ));
+    }
+    let represented = components.take(shipped_ids.len()).cloned().collect();
+    if shipped_ids.len() < briefing.pending().len() + turn.pending().len() {
+        briefing.components.append(&mut turn.components);
+    }
+    state.briefing = briefing;
+    state.turn_context = turn;
+    Ok(Some(PreparedFlush { text, represented }))
 }
