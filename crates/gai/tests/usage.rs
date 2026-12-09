@@ -332,7 +332,7 @@ async fn usage_transient_fallback_keeps_preprobe_snapshot() {
             Pool::build(
                 database.url(),
                 PoolSettings {
-                    max_size: 1,
+                    max_size: 2,
                     application_name: name.into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
@@ -342,11 +342,11 @@ async fn usage_transient_fallback_keeps_preprobe_snapshot() {
     };
     let clock = Arc::new(StepClock(Mutex::new(old_at)));
     let peer = Arc::new(
-        UsageService::new(build_pool("ai-usage-fallback-peer"), MACHINE_ID).with_clock(Arc::<
-            StepClock,
-        >::clone(
-            &clock
-        )),
+        UsageService::new(
+            build_pool("gobby-gdaemon-ai-usage-fallback-peer"),
+            MACHINE_ID,
+        )
+        .with_clock(Arc::<StepClock>::clone(&clock)),
     );
     let mut reading = json!({
         "op": "observe",
@@ -365,17 +365,20 @@ async fn usage_transient_fallback_keeps_preprobe_snapshot() {
         release: tokio::sync::Semaphore::new(0),
     });
     let reader = Arc::new(
-        UsageService::new(build_pool("ai-usage-fallback-reader"), MACHINE_ID)
-            .with_clock(Arc::<StepClock>::clone(&clock))
-            .with_reporter("agy", Arc::<HeldTimeoutReporter>::clone(&reporter))
-            .with_support(
-                "agy",
-                Arc::new(ScriptedSupport(SupportRecord {
-                    installed_version: Some("1.1.20".into()),
-                    supported: true,
-                    reason: "supported".into(),
-                })),
-            ),
+        UsageService::new(
+            build_pool("gobby-gdaemon-ai-usage-fallback-reader"),
+            MACHINE_ID,
+        )
+        .with_clock(Arc::<StepClock>::clone(&clock))
+        .with_reporter("agy", Arc::<HeldTimeoutReporter>::clone(&reporter))
+        .with_support(
+            "agy",
+            Arc::new(ScriptedSupport(SupportRecord {
+                installed_version: Some("1.1.20".into()),
+                supported: true,
+                reason: "supported".into(),
+            })),
+        ),
     );
     let refresh = tokio::spawn(async move { reader.refresh("agy").await });
     tokio::time::timeout(Duration::from_secs(5), reporter.entered.acquire())
