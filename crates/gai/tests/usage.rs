@@ -785,3 +785,95 @@ async fn quota_cas_retries_and_preserves_peer_writes() {
         assert_eq!(revision, expected_revision);
     }
 }
+
+/// The baseline service commits observations but has no alert sink. The green
+/// replaces this adapter with a synthetic sink attached to the native service.
+async fn observe_with_alerts(
+    service: &UsageService,
+    reading: &QuotaObservation,
+) -> (Value, Vec<Value>) {
+    let answer = service.observe(reading).await.unwrap().to_json();
+    (answer, Vec::new())
+}
+
+#[tokio::test]
+async fn quota_alert_edges_follow_commit() {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/fixtures/ai_1c/quota.json"
+    ))
+    .unwrap();
+    let case = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == "quota_alerts_after_commit")
+        .expect("recorded quota alert case");
+    let inputs = &case["kwargs"];
+    let expected = case["expect"]["result"]["steps"].as_array().unwrap();
+    let Some(database) = tokio::task::spawn_blocking(|| {
+        let database = isolated_database()?;
+        let mut client = connect_readwrite_without_grant(database.url()).unwrap();
+        client.batch_execute(SEED).unwrap();
+        Some(database)
+    })
+    .await
+    .unwrap() else {
+        return;
+    };
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ai-usage-alert-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap(),
+    );
+    let clock = Arc::new(StepClock(Mutex::new(instant(
+        inputs["start"].as_str().unwrap(),
+    ))));
+    let service = UsageService::new(Arc::clone(&pool), MACHINE_ID)
+        .with_clock(Arc::<StepClock>::clone(&clock));
+    let steps = inputs["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), expected.len());
+    let mut deliveries = Vec::new();
+    for (step, expected_step) in steps.iter().zip(expected) {
+        let at = instant(step["at"].as_str().unwrap());
+        *clock.0.lock().unwrap() = at;
+        let (answer, delivered) = observe_with_alerts(&service, &observation(step, at)).await;
+        assert_eq!(
+            answer, expected_step["answer"],
+            "observation snapshot at {at}"
+        );
+        let revision: i64 = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT (extract(epoch FROM observed_at) * 1000000)::bigint
+                 FROM provider_capacity_snapshots
+                 WHERE machine_id = $1::text::uuid AND provider = 'agy'",
+                &[&MACHINE_ID],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            Instant::from_micros(revision).to_string(),
+            expected_step["row_observed_at_after_observe"]
+                .as_str()
+                .unwrap()
+        );
+        deliveries.push(json!(delivered));
+    }
+    let expected_deliveries: Vec<_> = expected
+        .iter()
+        .map(|step| step["delivered"].clone())
+        .collect();
+    assert_eq!(
+        deliveries, expected_deliveries,
+        "committed quota alert edges"
+    );
+}
