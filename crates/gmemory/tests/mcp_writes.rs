@@ -146,10 +146,11 @@ async fn memory_rows(db: &RunDatabase) -> Vec<Value> {
     .unwrap()
 }
 
+/// One row per project; idx_projects_active_name makes each active name unique.
 fn projects(ids: &[&str]) -> String {
     let rows: Vec<String> = ids
         .iter()
-        .map(|id| format!("('{id}','memory write case')"))
+        .map(|id| format!("('{id}','memory write case {id}')"))
         .collect();
     format!("INSERT INTO projects (id,name) VALUES {};", rows.join(","))
 }
@@ -504,4 +505,139 @@ async fn write_scope_refuses_unverified_caller() {
             assert_eq!(memory_rows(&db).await, before, "{tool} left no effect");
         }
     }
+}
+
+/// Python persists an update's normalized rationale (memory_write.py update_memory, through
+/// memories_crud.py:693-697), with or without new content.
+#[tokio::test]
+async fn write_tools_update_persists_rationale_like_python() {
+    const PROJECT: &str = "022fb328-aa03-5dcd-87e3-92ad7b370828";
+    const MEMORY: &str = "9ceda0ef-5564-5ad4-9ef2-92714e8bdbba";
+    let db = database(false).await;
+    execute(
+        &db,
+        [projects(&[PROJECT]), seed!("update_memory_ok").into()].join("\n"),
+    )
+    .await;
+    let family = started(&db).await;
+    let reply = call(
+        &family,
+        "update_memory",
+        &session_caller(PROJECT),
+        json!({"memory_id":MEMORY,"rationale":"  Revised durable claim.  "}),
+    )
+    .await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(reply["memory"]["rationale"], "Revised durable claim.");
+    let row = memory_rows(&db)
+        .await
+        .into_iter()
+        .find(|row| row["id"] == MEMORY)
+        .expect("updated row");
+    assert_eq!(row["rationale"], "Revised durable claim.");
+}
+
+
+// ---- (2) source_task_id: a canonical UUID or #N in the scoped project; a miss is null.
+const TASK: &str = "5e55a0f1-0000-4000-8000-0000000000f1";
+
+/// Python resolves an explicit task ref inside the project and degrades a miss to null
+/// (memory_write.py derive_memory_create_provenance).
+#[tokio::test]
+async fn write_tools_create_resolves_task_refs_like_python() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{}\n{}\nINSERT INTO tasks (id,project_id,title,seq_num) \
+             VALUES ('{TASK}','{CREATE_PROJECT}','Task reference case',7);",
+            projects(&[CREATE_PROJECT]),
+            calling_session("claude")
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    for (case, (reference, expected)) in [
+        ("#7", json!(TASK)),
+        (TASK, json!(TASK)),
+        ("#8", Value::Null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = call(
+            &family,
+            "create_memory",
+            &session_caller(CREATE_PROJECT),
+            json!({
+                "content": format!("Task reference case {case}."),
+                "rationale": "Task reference probe.",
+                "source_task_id": reference,
+            }),
+        )
+        .await;
+        assert_eq!(reply["success"], true, "{reference}: {reply}");
+        assert_eq!(reply["memory"]["source_task_id"], expected, "{reference}");
+    }
+}
+
+// ---- (3) session_id: a canonical UUID or #N in the project. A confined caller's must name its
+// own session; an unconfined caller's miss is null.
+
+/// Python resolves `#N` session refs inside the current project (session_resolution.py).
+#[tokio::test]
+async fn write_tools_create_resolves_session_refs_like_python() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{}\n{}\nUPDATE sessions SET seq_num = 5 WHERE id = '{SESSION}';",
+            projects(&[CREATE_PROJECT]),
+            calling_session("claude")
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let session = session_caller(CREATE_PROJECT);
+    let operator = api_key_caller(CREATE_PROJECT);
+    for (case, (caller, reference, expected)) in [
+        (&session, "#5", json!(SESSION)),
+        (&operator, "#5", json!(SESSION)),
+        (&operator, "#9", Value::Null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = call(
+            &family,
+            "create_memory",
+            caller,
+            json!({
+                "content": format!("Session reference case {case}."),
+                "rationale": "Session reference probe.",
+                "session_id": reference,
+            }),
+        )
+        .await;
+        assert_eq!(reply["success"], true, "{case} {reference}: {reply}");
+        let rows = memory_rows(&db).await;
+        let row = rows
+            .iter()
+            .find(|row| row["content"] == format!("Session reference case {case}."))
+            .expect("created row");
+        assert_eq!(row["source_session_id"], expected, "{case} {reference}");
+    }
+    // A confined caller's ref that resolves to no session, or to another, is a forgery.
+    let before = memory_rows(&db).await;
+    assert_eq!(
+        call(
+            &family,
+            "create_memory",
+            &session,
+            json!({"content":"Session forgery case.","rationale":"Scope probe.","session_id":"#9"}),
+        )
+        .await,
+        json!({"success":false,"error":"session_id does not name the calling session"}),
+    );
+    assert_eq!(memory_rows(&db).await, before, "the forgery wrote nothing");
 }
