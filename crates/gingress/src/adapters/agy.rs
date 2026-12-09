@@ -88,6 +88,21 @@ impl From<io::Error> for AgyError {
     }
 }
 
+/// Render with no carried queue: context that does not fit whole fails with the typed error.
+fn render_unqueued(
+    hook_type: &str,
+    response: &HookResponse,
+) -> Result<Map<String, Value>, ContextError> {
+    contract::render(
+        hook_type,
+        response,
+        &mut |parts: &[ContextPart]| {
+            page_context(parts, None, ADDITIONAL_CONTEXT_LIMIT, |_| Ok(()))
+        },
+        &|_| {},
+    )
+}
+
 fn agy() -> AcpProvider {
     AcpProvider {
         source: SessionSource::Agy,
@@ -263,14 +278,7 @@ impl<'a> AgyAdapter<'a> {
         hook_type: &str,
         response: HookResponse,
     ) -> Result<Map<String, Value>, ContextError> {
-        contract::render(
-            hook_type,
-            &response,
-            &mut |parts: &[ContextPart]| {
-                page_context(parts, None, ADDITIONAL_CONTEXT_LIMIT, |_| Ok(()))
-            },
-            &|_| {},
-        )
+        render_unqueued(hook_type, &response)
     }
 
     /// The response for callers holding the session's carried context queue. `pending` is
@@ -313,12 +321,13 @@ impl<'a> AgyAdapter<'a> {
             return Ok(Value::Object(Map::new()));
         };
         let render = |hook: &str, response: HookResponse| -> Result<Value, AgyError> {
-            self.translate_response(hook, response)
-                .map(Value::Object)
-                .map_err(|cause| AgyError::Context {
-                    response: Box::default(),
+            match render_unqueued(hook, &response) {
+                Ok(rendered) => Ok(Value::Object(rendered)),
+                Err(cause) => Err(AgyError::Context {
+                    response: Box::new(response),
                     cause,
-                })
+                }),
+            }
         };
         let name = contract::hook(hook_type).map(|hook| hook.hook_name);
         if !matches!(name, Some("SessionStart" | "PreInvocation")) {
