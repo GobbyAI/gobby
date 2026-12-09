@@ -1,9 +1,32 @@
 //! Pure commit history contract; DB and repository fixtures cover the service separately.
 
+use super::AutoLinkResult;
 use super::history::{link_by_history, task_refs};
 
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+#[test]
+fn auto_link_result_has_python_fields() {
+    let mut result = AutoLinkResult::default();
+    result
+        .linked_tasks
+        .insert("#12".to_owned(), strings(&["1234567"]));
+    result.total_linked = 1;
+    result.skipped = 2;
+    result
+        .skipped_refs
+        .insert("#99".to_owned(), strings(&["abcdef0", "fedcba9"]));
+    assert_eq!(
+        serde_json::to_value(&result).expect("result serializes"),
+        serde_json::json!({
+            "linked_tasks": {"#12": ["1234567"]},
+            "total_linked": 1,
+            "skipped": 2,
+            "skipped_refs": {"#99": ["abcdef0", "fedcba9"]},
+        }),
+    );
 }
 
 #[test]
