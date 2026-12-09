@@ -221,7 +221,8 @@ fn agy_context_overflow_retains_merged_response() {
     let mut checkout = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
     let trace = RefCell::new(Vec::new());
     let mut effects = TraceEffects(&trace);
-    let start_context = "s".repeat(ADDITIONAL_CONTEXT_LIMIT);
+    // Word-broken text pages; the pages that do not fit wait for a queue the caller lacks.
+    let start_context = "word ".repeat(ADDITIONAL_CONTEXT_LIMIT / 5);
     let original_response = HookResponse {
         decision: HookDecision::Deny,
         reason: Some("Original reason.".into()),
@@ -292,7 +293,7 @@ fn agy_single_dispatch_overflow_retains_response() {
     let mut checkout = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
     let dispatched = HookResponse {
         decision: HookDecision::Allow,
-        context: Some("s".repeat(ADDITIONAL_CONTEXT_LIMIT + 1)),
+        context: Some("word ".repeat(ADDITIONAL_CONTEXT_LIMIT / 5 + 1)),
         system_message: Some("Start message.".into()),
         ..HookResponse::default()
     };
