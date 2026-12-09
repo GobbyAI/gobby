@@ -306,6 +306,7 @@ mod tasks_read;
 
 #[path = "tasks_write.rs"]
 mod tasks_write;
+mod task_write_replay;
 
 #[path = "waivers.rs"]
 mod waivers;

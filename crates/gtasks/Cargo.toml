@@ -66,3 +66,7 @@ path = "tests/write_claims.rs"
 [[test]]
 name = "write_sweep"
 path = "tests/write_sweep.rs"
+
+[[test]]
+name = "write_ops"
+path = "tests/write_ops.rs"

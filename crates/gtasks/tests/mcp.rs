@@ -164,6 +164,7 @@ fn recorded_schema(tool: &str) -> Value {
         "list_blocked_tasks" => contract!("tasks_mcp_schema_list_blocked_tasks"),
         "suggest_next_task" => contract!("tasks_mcp_schema_suggest_next_task"),
         "get_task_diff" => contract!("tasks_mcp_schema_get_task_diff"),
+        "backup_tasks" => contract!("tasks_mcp_schema_backup_tasks"),
         "list_cross_project_tasks" => contract!("tasks_mcp_schema_list_cross_project_tasks"),
         "get_affected_files" => contract!("tasks_mcp_schema_get_affected_files"),
         "find_file_overlaps" => contract!("tasks_mcp_schema_find_file_overlaps"),
@@ -552,6 +553,7 @@ fn tasks_mcp_write_descriptors_match_python_listing() -> Result<()> {
         "delete_task",
         "add_dependency",
         "remove_dependency",
+        "backup_tasks",
     ];
     let listing = recorded_listing(TASKS);
     let reads = OWNED

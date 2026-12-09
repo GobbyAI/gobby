@@ -74,7 +74,7 @@ fn the_production_hook_contributes_the_task_reads_and_writes_on_proxy() {
             (server.to_owned(), tools.collect())
         })
         .collect();
-    let expected: [(&str, &[&str]); 12] = [
+    let expected: [(&str, &[&str]); 13] = [
         ("gobby-tasks", &["create_task"]),
         ("gobby-tasks", &["get_task", "list_tasks"]),
         ("gobby-tasks", &["delete_task"]),
@@ -94,6 +94,7 @@ fn the_production_hook_contributes_the_task_reads_and_writes_on_proxy() {
             ],
         ),
         ("gobby-tasks", &["get_task_diff"]),
+        ("gobby-tasks", &["backup_tasks"]),
         (
             "gobby-tasks-ops",
             &["get_affected_files", "find_file_overlaps"],
