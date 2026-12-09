@@ -17,20 +17,22 @@ use super::*;
 
 #[allow(dead_code)] // Shared with the integration targets; this module uses a subset.
 #[path = "../../../tests/support/mod.rs"]
-mod support;
+pub(super) mod support;
 
 use support::{CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
 
-const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
+pub(super) const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
 const OTHER_MACHINE: &str = "30000000-0000-4000-8000-000000000002";
-const OWNER: &str = "40000000-0000-4000-8000-000000000001";
-const CALLER: &str = "40000000-0000-4000-8000-000000000002";
+pub(super) const OWNER: &str = "40000000-0000-4000-8000-000000000001";
+pub(super) const CALLER: &str = "40000000-0000-4000-8000-000000000002";
 const ENDED: &str = "40000000-0000-4000-8000-000000000003";
 const ELSEWHERE: &str = "40000000-0000-4000-8000-000000000004";
 const FOREIGN_SESSION: &str = "40000000-0000-4000-8000-000000000005";
 const FENCE: &str = "commit-authority-test";
 
-fn refusal<T: std::fmt::Debug>(result: Result<T, CommitError>) -> (&'static str, String) {
+pub(super) fn refusal<T: std::fmt::Debug>(
+    result: Result<T, CommitError>,
+) -> (&'static str, String) {
     let (code, message, _) = refusal_with_details(result);
     (code, message)
 }
@@ -180,15 +182,15 @@ fn ownership_admits_an_edit_begun_a_full_second_after_the_commit() {
 
 // --- hub fixture ------------------------------------------------------------------------
 
-struct Fixture {
-    client: Client,
+pub(super) struct Fixture {
+    pub(super) client: Client,
     pool: Pool,
-    checkout: PathBuf,
-    outside: PathBuf,
+    pub(super) checkout: PathBuf,
+    pub(super) outside: PathBuf,
 }
 
 impl Fixture {
-    fn tool(&self, caller: Option<ToolCaller>, session: &str) -> ToolContext {
+    pub(super) fn tool(&self, caller: Option<ToolCaller>, session: &str) -> ToolContext {
         ToolContext {
             session_id: Some(session.to_owned()),
             project_id: Some(PROJECT.to_owned()),
@@ -199,7 +201,7 @@ impl Fixture {
     }
 
     /// A sessionless call the front door verified, in the project it dispatched.
-    fn operator(&self, caller: ToolCaller, project: &str) -> ToolContext {
+    pub(super) fn operator(&self, caller: ToolCaller, project: &str) -> ToolContext {
         ToolContext {
             project_id: Some(project.to_owned()),
             caller: Some(caller),
@@ -209,7 +211,7 @@ impl Fixture {
     }
 }
 
-fn operator_kinds() -> [ToolCaller; 2] {
+pub(super) fn operator_kinds() -> [ToolCaller; 2] {
     [
         ToolCaller::ApiKey {
             user_id: "u".into(),
@@ -220,7 +222,7 @@ fn operator_kinds() -> [ToolCaller; 2] {
     ]
 }
 
-fn session_caller(session: &str, project: &str) -> ToolCaller {
+pub(super) fn session_caller(session: &str, project: &str) -> ToolCaller {
     ToolCaller::Session {
         session_id: session.to_owned(),
         user_id: None,
@@ -249,7 +251,7 @@ fn request<'a>(
     }
 }
 
-fn with_fixture(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
+pub(super) fn with_fixture(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
     with_database_url(async move |client, url| {
         let checkout = temp_dir("checkout")?;
         let outside = temp_dir("outside")?;
@@ -311,7 +313,7 @@ fn with_fixture(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
     })
 }
 
-async fn claim(client: &Client, task: &str, session: &str) -> Result<()> {
+pub(super) async fn claim(client: &Client, task: &str, session: &str) -> Result<()> {
     client
         .execute(
             "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",

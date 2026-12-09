@@ -1,0 +1,77 @@
+//! Link and unlink admission: who may change a task's linked commits, from which checkout.
+//!
+//! Ports the admission half of `link_commit` and `unlink_commit`
+//! (`mcp_proxy/tools/task_commits.py:137-282`). The verified caller's provenance holds before
+//! Python's order: the task reference, the task's checkout, unlink's session requirement
+//! (before any claim check), then claim authority under the tool's own name. SHA
+//! normalization, path ownership and persistence belong to the service, which rechecks the
+//! claim under the task row lock.
+
+use std::path::{Path, PathBuf};
+
+use gobby_core::mcp::ToolContext;
+use tokio_postgres::Client;
+
+use super::{ClaimActor, refused};
+use crate::commits::CommitError;
+
+/// `TaskToolErrorCode.SESSION_REQUIRED` text for an unlink without a session.
+pub(crate) const UNLINK_SESSION: &str = "Unlinking a commit requires session context.";
+
+/// The task commit tool being admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitAction {
+    Link,
+    Unlink,
+}
+
+impl CommitAction {
+    /// The tool name Python's claim refusal carries.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Link => "link_commit",
+            Self::Unlink => "unlink_commit",
+        }
+    }
+}
+
+/// One link or unlink call, as dispatched.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TaskCommitRequest<'a> {
+    pub(crate) action: CommitAction,
+    pub(crate) task_ref: &'a str,
+    pub(crate) project_path: Option<&'a Path>,
+    /// This daemon's machine.
+    pub(crate) current_machine: &'a str,
+}
+
+/// An admitted link or unlink: the task, its validated checkout and the caller's standing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthorizedTaskCommit {
+    pub(crate) task_id: String,
+    /// `#N`, else the task UUID.
+    pub(crate) display_ref: String,
+    /// The validated checkout every Git call runs in.
+    pub(crate) checkout: PathBuf,
+    /// Rechecked by the service under the task row lock.
+    pub(crate) claim_actor: ClaimActor,
+    /// The verified session, `None` for an Operator; unlink's audit actor.
+    pub(crate) session: Option<String>,
+}
+
+/// Admit a link or unlink call from the dispatcher's verified caller.
+pub(crate) async fn authorize_task_commit(
+    client: &Client,
+    ctx: &ToolContext,
+    request: &TaskCommitRequest<'_>,
+) -> Result<AuthorizedTaskCommit, CommitError> {
+    let _ = (client, ctx, request);
+    Err(refused(
+        "PENDING",
+        "Task commit admission is not implemented.",
+    ))
+}
+
+#[cfg(test)]
+#[path = "task_commit/tests.rs"]
+mod tests;
