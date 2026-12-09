@@ -86,6 +86,7 @@ async fn search(store: &MemoryStore, project: &str, arguments: Value) -> Reply {
         store,
         &Search {
             query: request.query.as_deref().unwrap_or_default(),
+            embed_text: None,
             project_id: Some(project),
             include_global: true,
             memory_type,

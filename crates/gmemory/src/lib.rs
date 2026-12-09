@@ -119,6 +119,59 @@ impl MemoryFamily {
         Some(mcp::write_tools::invoke(store, tool, context, arguments).await)
     }
 
+    /// Resolve a memory reference in an isolated record fixture.
+    #[doc(hidden)]
+    pub async fn resolve_memory_fixture(
+        &self,
+        reference: &str,
+        project: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        use mcp::id_resolution::{IdResolution, ambiguity_message, resolve};
+        use serde_json::json;
+
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        let result = resolve(store, reference, project).await;
+        Some(match result {
+            Ok(IdResolution::Found(id)) => json!({"success":true,"id":id.to_string()}),
+            Ok(IdResolution::Missing) => {
+                json!({"success":false,"error":format!("Memory {reference} not found")})
+            }
+            Ok(IdResolution::Ambiguous(ids)) => {
+                json!({"success":false,"error":ambiguity_message(reference, &ids)})
+            }
+            Err(_) => json!({"success":false,"error":"Internal server error"}),
+        })
+    }
+
+    /// Invoke the similarity probe in an isolated record fixture.
+    #[doc(hidden)]
+    pub async fn similarity_probe_fixture(
+        &self,
+        project: &str,
+        content: &str,
+        rationale: Option<&str>,
+    ) -> Option<Vec<serde_json::Value>> {
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        let embedding = write::policy::embedding_text(content, rationale);
+        search::search_candidates(
+            store,
+            &search::Search {
+                query: content,
+                embed_text: Some(&embedding),
+                project_id: Some(project),
+                include_global: true,
+                memory_type: None,
+                limit: 5,
+                min_score: 0.0,
+                tags_all: &[],
+                tags_any: &[],
+                tags_none: &[],
+            },
+        )
+        .await
+        .ok()
+    }
+
     fn state(&self) -> &Arc<OnceLock<MemoryStore>> {
         self.state.get_or_init(|| Arc::new(OnceLock::new()))
     }

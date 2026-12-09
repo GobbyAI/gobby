@@ -214,6 +214,7 @@ mod tests {
             &vectors,
             &Search {
                 query: "synthetic",
+                embed_text: None,
                 project_id: None,
                 include_global: true,
                 memory_type: None,

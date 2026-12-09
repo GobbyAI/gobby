@@ -1,11 +1,98 @@
 //! Direct plain-read oracle probes with pre-resolved synthetic project facts.
 
-use super::{context, context_with_config, database, execute, pool, search::serving_epoch};
+use super::{
+    MEMORY, PROJECT, context, context_with_config, database, execute, get, pool,
+    search::serving_epoch,
+};
 use axum::{Json, Router, routing::post};
 use gobby_core::route_family::RouteFamily;
 use gobby_memory::MemoryFamily;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn memory_id_resolution_matches_python() {
+    let db = database(true).await;
+    const FIRST: &str = "1234abcd-0000-4000-8000-000000000001";
+    const SECOND: &str = "1234abcd-0000-4000-8000-000000000002";
+    const DELETED: &str = "abcd1234-0000-4000-8000-000000000003";
+    execute(
+        &db,
+        format!(
+            "INSERT INTO memories (id,project_id,memory_type,content,deleted_at) VALUES
+        ('{FIRST}','{PROJECT}','fact','first ordinary candidate',NULL),
+        ('{SECOND}','{PROJECT}','fact','second ordinary candidate',NULL),
+        ('{DELETED}','{PROJECT}','fact','archived ordinary candidate',now());"
+        ),
+    )
+    .await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    for (reference, id) in [
+        ("a1c532a9", MEMORY),
+        (MEMORY, MEMORY),
+        ("A1C532A9-91D3-55D0-8BD2-534F4E767E42", MEMORY),
+        ("abcd1234", DELETED),
+        (DELETED, DELETED),
+    ] {
+        let actual = family
+            .resolve_memory_fixture(reference, Some(PROJECT))
+            .await
+            .unwrap();
+        assert_eq!(actual, json!({"success":true,"id":id}), "{reference}");
+    }
+    for reference in ["99999999", "ordinary-unknown-reference"] {
+        let actual = family
+            .resolve_memory_fixture(reference, Some(PROJECT))
+            .await
+            .unwrap();
+        assert_eq!(
+            actual,
+            json!({"success":false,"error":format!("Memory {reference} not found")})
+        );
+    }
+    let ambiguous = family
+        .resolve_memory_fixture("1234abcd", Some(PROJECT))
+        .await
+        .unwrap();
+    assert_eq!(ambiguous["success"], false);
+    let actual = ambiguous["error"].as_str().unwrap();
+    assert!(
+        actual
+            == format!("Memory reference '1234abcd' is ambiguous; candidates: {FIRST}, {SECOND}")
+            || actual
+                == format!(
+                    "Memory reference '1234abcd' is ambiguous; candidates: {SECOND}, {FIRST}"
+                ),
+        "{actual}",
+    );
+}
+
+#[tokio::test]
+async fn similarity_probe_does_not_surface() {
+    let db = database(true).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    let path = format!("/api/memories/{MEMORY}");
+    let (status, initial) = get(&family, &path).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(initial["surfaced_count"], 0);
+    let rows = family
+        .similarity_probe_fixture(PROJECT, "Corpus", Some("ordinary rationale"))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], MEMORY);
+    let (status, after) = get(&family, &path).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(after["surfaced_count"], initial["surfaced_count"]);
+    assert_eq!(after["last_surfaced_at"], initial["last_surfaced_at"]);
+    assert_eq!(after["access_count"], initial["access_count"]);
+}
 
 const LIST_PROJECT: &str = "bcdd14b7-21d7-582b-97fc-8330f621dabb";
 const SEARCH_PROJECT: &str = "dc9e56ee-44a1-5a16-92fe-fc27ddff5c64";

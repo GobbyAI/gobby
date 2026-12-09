@@ -115,6 +115,7 @@ async fn search(State(state): State<StoreState>, Query(query): Query<SearchQuery
         store,
         &Search {
             query: &query.q,
+            embed_text: None,
             project_id: query.project_id.as_deref(),
             include_global: true,
             memory_type: query.memory_type,
