@@ -1,0 +1,53 @@
+{
+  "chunk": "B0-WRITE",
+  "rows": [
+    {"row":"HTTP DELETE /api/tasks/{task_id}","status":"partial","evidence":"red 06ee267ab39eaa31474eaeb4dd0aa60419e552c9 green 0aac8fe67aa5b4d20bbd6de8c40b54e18164b234 test cargo nextest run -p gobby-daemon --test suite -E 'test(tasks_write::)' (3/3, run 3df44c23); ancestor walk waits B0-CLOSE and event parity pending."},
+    {"row":"HTTP DELETE /api/tasks/{task_id}/comments/{comment_id}","status":"done","evidence":"red 46974750094f4da3de0197e7ca2d05de0ba17692 green 57f86187dd62ebaa1a74f2bd2d64e1e630c763d1 test cargo nextest run -p gobby-tasks --lib --test write_relations (14/14, run 8d0fd530)."},
+    {"row":"HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}","status":"done","evidence":"red 06ee267ab39eaa31474eaeb4dd0aa60419e552c9 green 0aac8fe67aa5b4d20bbd6de8c40b54e18164b234 test cargo nextest run -p gobby-daemon --test suite -E 'test(tasks_write::)' (3/3, run 3df44c23)."},
+    {"row":"HTTP PATCH /api/tasks/{task_id}","status":"partial","evidence":"Native update storage seam e80f04d5d0b967170a3a3dd126ec5fff8594c5cd; public binding remains Python; ancestor closure walk waits B0-CLOSE."},
+    {"row":"HTTP POST /api/tasks","status":"partial","evidence":"red 06ee267ab39eaa31474eaeb4dd0aa60419e552c9 green 0aac8fe67aa5b4d20bbd6de8c40b54e18164b234 test cargo nextest run -p gobby-daemon --test suite -E 'test(tasks_write::)' (3/3, run 3df44c23); task_created event parity pending."},
+    {"row":"HTTP POST /api/tasks/{task_id}/comments","status":"done","evidence":"red 46974750094f4da3de0197e7ca2d05de0ba17692 green 57f86187dd62ebaa1a74f2bd2d64e1e630c763d1 test cargo nextest run -p gobby-tasks --lib --test write_relations (14/14, run 8d0fd530)."},
+    {"row":"HTTP POST /api/tasks/{task_id}/de-escalate","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"HTTP POST /api/tasks/{task_id}/dependencies","status":"done","evidence":"red 06ee267ab39eaa31474eaeb4dd0aa60419e552c9 green 0aac8fe67aa5b4d20bbd6de8c40b54e18164b234 test cargo nextest run -p gobby-daemon --test suite -E 'test(tasks_write::)' (3/3, run 3df44c23)."},
+    {"row":"HTTP POST /api/tasks/{task_id}/escalate","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"HTTP POST /api/tasks/{task_id}/release-claim","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c and a36368305c0acc526ad9036d6787fc9505be0b9b; public binding pending."},
+    {"row":"HTTP POST /api/tasks/{task_id}/reopen","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"MCP gobby-tasks-ops:append_description_section","status":"partial","evidence":"Native annotation core 66b4ee0b83b59eb920835ae534c28da98d09514d and 57f86187dd62ebaa1a74f2bd2d64e1e630c763d1; write_relations 14/14, run 8d0fd530; public binding pending."},
+    {"row":"MCP gobby-tasks-ops:clear_isolation_pair","status":"partial","evidence":"Native annotation core 66b4ee0b83b59eb920835ae534c28da98d09514d; write_relations 14/14, run 8d0fd530; public binding pending."},
+    {"row":"MCP gobby-tasks-ops:reindex_tasks","status":"partial","evidence":"No native public binding in this candidate; Python owns delivery."},
+    {"row":"MCP gobby-tasks-ops:set_affected_files","status":"partial","evidence":"Native annotation core 66b4ee0b83b59eb920835ae534c28da98d09514d and 57f86187dd62ebaa1a74f2bd2d64e1e630c763d1; write_relations 14/14, run 8d0fd530; public binding pending."},
+    {"row":"MCP gobby-tasks-ops:set_artifact","status":"partial","evidence":"Native annotation core 66b4ee0b83b59eb920835ae534c28da98d09514d; write_relations 14/14, run 8d0fd530; public binding pending."},
+    {"row":"MCP gobby-tasks-ops:set_artifacts_atomic","status":"partial","evidence":"Native annotation core 66b4ee0b83b59eb920835ae534c28da98d09514d; write_relations 14/14, run 8d0fd530; public binding pending."},
+    {"row":"MCP gobby-tasks:add_dependency","status":"done","evidence":"red 317063904550ad08a8153e7ca7cc3edf7ad599de green ccc48c0ed528982049dad61cb7f1d11834032ceb test cargo nextest run -p gobby-tasks --lib --test write_core --test mcp (43/43, run bcdabd9f)."},
+    {"row":"MCP gobby-tasks:add_label","status":"partial","evidence":"No native public binding in this candidate; Python owns delivery."},
+    {"row":"MCP gobby-tasks:backup_tasks","status":"partial","evidence":"Implemented and composed at 0bb352911d331ae01767512cd0b80633db01413c; static red 9f92548e3ca10673744dcebeca03914343bff19f and ordering correction 90196b849d337b359609ae61ecff95a9888f824f. Production lib Clippy passed; test-after pending queue."},
+    {"row":"MCP gobby-tasks:claim_task","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c and a36368305c0acc526ad9036d6787fc9505be0b9b; public binding and team/S8 prerequisites pending."},
+    {"row":"MCP gobby-tasks:create_task","status":"partial","evidence":"Native descriptor and storage seam 42171193843f25599a0411be7046ae395bcfcc1b; caller-provenance binding pending, Python remains owner."},
+    {"row":"MCP gobby-tasks:de_escalate_task","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"MCP gobby-tasks:delegate_task","status":"partial","evidence":"Claim storage 2a153963b417fddd9f83f458a88b1fce759d6c9c; public delegate binding pending."},
+    {"row":"MCP gobby-tasks:delete_task","status":"partial","evidence":"Native descriptor and storage seam 42171193843f25599a0411be7046ae395bcfcc1b; caller-provenance binding pending, Python remains owner."},
+    {"row":"MCP gobby-tasks:escalate_task","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"MCP gobby-tasks:hand_off_task_claim","status":"partial","evidence":"Claim storage 2a153963b417fddd9f83f458a88b1fce759d6c9c and a36368305c0acc526ad9036d6787fc9505be0b9b; public binding pending."},
+    {"row":"MCP gobby-tasks:link_task_to_session","status":"partial","evidence":"Claim storage 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"MCP gobby-tasks:release_task_claim","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c and a36368305c0acc526ad9036d6787fc9505be0b9b; public binding pending."},
+    {"row":"MCP gobby-tasks:remove_dependency","status":"done","evidence":"red 317063904550ad08a8153e7ca7cc3edf7ad599de green ccc48c0ed528982049dad61cb7f1d11834032ceb test cargo nextest run -p gobby-tasks --lib --test write_core --test mcp (43/43, run bcdabd9f)."},
+    {"row":"MCP gobby-tasks:remove_label","status":"partial","evidence":"No native public binding in this candidate; Python owns delivery."},
+    {"row":"MCP gobby-tasks:reopen_task","status":"partial","evidence":"Native storage transition 2a153963b417fddd9f83f458a88b1fce759d6c9c; public binding pending."},
+    {"row":"MCP gobby-tasks:update_observed_files","status":"partial","evidence":"No native public binding in this candidate; Python owns delivery."},
+    {"row":"MCP gobby-tasks:update_task","status":"partial","evidence":"Native update storage seam e80f04d5d0b967170a3a3dd126ec5fff8594c5cd; public binding pending; ancestor walk waits B0-CLOSE."}
+  ],
+  "goal_only_rows": [
+    {"row":"MCP gobby-tasks-ops:doctor_tasks","status":"partial","evidence":"Native operator-gated binding 0bb352911d331ae01767512cd0b80633db01413c; uncomposed until activation; S7 reconciles goal-only rows."},
+    {"row":"MCP gobby-tasks-ops:get_task_stats","status":"partial","evidence":"Native operator-gated binding 0bb352911d331ae01767512cd0b80633db01413c; uncomposed until activation; S7 reconciles goal-only rows."},
+    {"row":"MCP gobby-tasks-ops:get_validation_history","status":"partial","evidence":"Native operator-gated binding 0bb352911d331ae01767512cd0b80633db01413c; uncomposed until activation; S7 reconciles goal-only rows."},
+    {"row":"MCP gobby-tasks-ops:restore_tasks","status":"partial","evidence":"Native operator-gated binding 0bb352911d331ae01767512cd0b80633db01413c and restore core c56ea4220e812f2be076cbbb0baebf4af5b664f1; uncomposed until activation; S7 reconciles goal-only rows."}
+  ],
+  "activation_checklist": [
+    {"item":"compose operator_fragments","status":"pending","evidence":"Ruling 6139dbd8, coordinator 3fede228, GW-2 #22962 answer e2bae73a. Compose when tasks is Native; verify operator entitlement and listing. CLI stays Python."},
+    {"item":"claim and lifecycle prerequisites","status":"pending","evidence":"#26194/#26195 team claim scope; S8 shared edit-ledger adoption; B0-CLOSE ancestor walk and AG-3 HTTP assignment notifier; remaining native public bindings."},
+    {"item":"native stale-claim sweep and OBS joint activation","status":"pending","evidence":"d893c2db367f14ea0676a9bc72a4e80ef7eb6de9 scoped verification 24/24; bind only with OBS status move (operator Dec 7 ruling c697ec4f)."}
+  ],
+  "validation": {
+    "backup_ops":"Static Red9 accepted; 10a and 10b production library Clippy passed. L3 descriptor eligible but held; L5/L6 ordinary backup/restore accepted waiting shared release. L1/L2/L4/L7/L8 and task_write_replay suite declined. No runtime parity claim. Post-green defensive tests at 6121d80681f0e87ac7db58fa8653ca1c4ee1711c unrun."
+  }
+}
