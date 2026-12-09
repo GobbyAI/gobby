@@ -6,6 +6,8 @@ mod graph_reads;
 mod mcp_descriptors;
 #[path = "mcp_reads.rs"]
 mod mcp_reads;
+#[path = "mcp_writes.rs"]
+mod mcp_writes;
 #[path = "search.rs"]
 mod search;
 #[path = "search_graph_transport.rs"]

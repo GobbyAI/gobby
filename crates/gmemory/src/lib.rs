@@ -96,6 +96,29 @@ impl MemoryFamily {
         Some(mcp::reads::invoke(store, tool, project_id, arguments).await)
     }
 
+    /// Invoke an isolated write tool for a verified caller context.
+    #[doc(hidden)]
+    pub async fn write_tool_fixture(
+        &self,
+        tool: &str,
+        context: &gobby_core::mcp::ToolContext,
+        arguments: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        use mcp::write_tools::WriteTool;
+        let tool = match tool {
+            "create_memory" => WriteTool::Create,
+            "update_memory" => WriteTool::Update,
+            "delete_memory" => WriteTool::Delete,
+            "restore_memory" => WriteTool::Restore,
+            "promote_memory_to_global" => WriteTool::Promote,
+            "demote_memory_from_global" => WriteTool::Demote,
+            "move_memory" => WriteTool::Move,
+            _ => return None,
+        };
+        let store = self.state().get().filter(|_| self.records_bound)?;
+        Some(mcp::write_tools::invoke(store, tool, context, arguments).await)
+    }
+
     fn state(&self) -> &Arc<OnceLock<MemoryStore>> {
         self.state.get_or_init(|| Arc::new(OnceLock::new()))
     }

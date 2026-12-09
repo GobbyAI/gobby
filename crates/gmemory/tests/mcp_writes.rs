@@ -1,0 +1,507 @@
+//! Memory write tools against recorded Python results, and the verified scope that holds them.
+
+use super::{connect_readwrite_without_grant, context, database, execute, pool};
+use gobby_core::{
+    mcp::{LauncherScope, ToolCaller, ToolContext},
+    route_family::RouteFamily,
+};
+use gobby_memory::MemoryFamily;
+use gobby_test_support::database::RunDatabase;
+use serde_json::{Value, json};
+
+const SESSION: &str = "5e55a0f1-0000-4000-8000-000000000001";
+const OTHER_SESSION: &str = "5e55a0f1-0000-4000-8000-000000000002";
+const USER: &str = "5e55a0f1-0000-4000-8000-0000000000a1";
+const MACHINE: &str = "5e55a0f1-0000-4000-8000-0000000000b1";
+const ABSENT_PROJECT: &str = "5e55a0f1-0000-4000-8000-0000000000c1";
+const CREATE_PROJECT: &str = "515bebc4-c777-57ff-98c7-9b3a7c684404";
+const MOVE_PROJECT: &str = "8d32352c-c16a-5959-a7e4-907fe2f7732f";
+const MOVE_PEER: &str = "ed1cad9c-f7cb-58d4-abef-8ccea4e5bd92";
+const MOVE_MEMORY: &str = "73009324-d042-5204-9eb4-79969b61e394";
+const OWNER_PROJECT: &str = "5e55a0f1-0000-4000-8000-0000000000d1";
+const CALLER_PROJECT: &str = "5e55a0f1-0000-4000-8000-0000000000d2";
+const FOREIGN_MEMORY: &str = "5e55a0f1-0000-4000-8000-0000000000e1";
+
+macro_rules! corpus {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../../../tests/contracts/v3/memory_mcp_",
+            $name,
+            ".json"
+        ))
+    };
+}
+
+macro_rules! seed {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../../../tests/contracts/v3/seeds/memory_mcp_",
+            $name,
+            ".sql"
+        ))
+    };
+}
+
+/// The recorded credential: a session bearer whose verified claims name the case project.
+fn session_caller(project: &str) -> ToolContext {
+    ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(project.into()),
+        caller: Some(ToolCaller::Session {
+            session_id: SESSION.into(),
+            user_id: Some(USER.into()),
+            project_id: project.into(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+/// An unconfined operator key. Python's tools never branch on the caller class, so its
+/// parity with the recorded session case is inferred from Python's code path.
+fn api_key_caller(project: &str) -> ToolContext {
+    ToolContext {
+        project_id: Some(project.into()),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: USER.into(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+async fn started(db: &RunDatabase) -> MemoryFamily {
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context(pool(db.url())))
+        .await
+        .unwrap();
+    family
+}
+
+async fn call(family: &MemoryFamily, tool: &str, caller: &ToolContext, arguments: Value) -> Value {
+    family
+        .write_tool_fixture(tool, caller, arguments)
+        .await
+        .expect("bound write tool")
+}
+
+/// Replay one recorded case and return the native reply beside the recorded one.
+async fn replay(
+    family: &MemoryFamily,
+    caller: &ToolContext,
+    fixture: &str,
+    redacted: bool,
+) -> (Value, Value, String) {
+    let fixture: Value = serde_json::from_str(fixture).unwrap();
+    let invocation = &fixture["invocation"];
+    let mut actual = call(
+        family,
+        invocation["tool"].as_str().unwrap(),
+        caller,
+        invocation["arguments"].clone(),
+    )
+    .await;
+    let mut expected = fixture["response"].clone();
+    if let Some(fields) = expected.as_object_mut().unwrap().remove("result") {
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+    }
+    if let Some(normalizers) = fixture["normalizers"].as_object() {
+        for pointer in normalizers.keys() {
+            let reply_pointer = pointer
+                .strip_prefix("/response/result")
+                .or_else(|| pointer.strip_prefix("/response"))
+                .unwrap();
+            let recorded = expected.pointer(reply_pointer).unwrap().clone();
+            let native = actual.pointer_mut(reply_pointer).unwrap_or_else(|| {
+                panic!("{} lacks {reply_pointer}", fixture["name"]);
+            });
+            assert!(native.is_string(), "{reply_pointer} is a timestamp");
+            *native = recorded;
+        }
+    }
+    if redacted {
+        assert_eq!(expected["success"], false);
+        expected["error"] = json!("Internal server error");
+    }
+    (
+        actual,
+        expected,
+        fixture["name"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn memory_rows(db: &RunDatabase) -> Vec<Value> {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .unwrap()
+            .query("SELECT to_jsonb(m)::text FROM memories m ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_str(row.get::<_, &str>(0)).unwrap())
+            .collect()
+    })
+    .await
+    .unwrap()
+}
+
+fn projects(ids: &[&str]) -> String {
+    let rows: Vec<String> = ids
+        .iter()
+        .map(|id| format!("('{id}','memory write case')"))
+        .collect();
+    format!("INSERT INTO projects (id,name) VALUES {};", rows.join(","))
+}
+
+fn calling_session(source: &str) -> String {
+    format!(
+        "INSERT INTO users (id,email,name,password_hash) \
+             VALUES ('{USER}','writer@example.test','writer','writer'); \
+         INSERT INTO machines (id,hostname,owner_user_id) VALUES ('{MACHINE}','writer-host','{USER}'); \
+         INSERT INTO sessions (id,external_id,machine_id,source,project_id) \
+             VALUES ('{SESSION}','writer-session','{MACHINE}','{source}','{CREATE_PROJECT}');"
+    )
+}
+
+#[tokio::test]
+async fn write_tools_match_python() {
+    let db = database(false).await;
+    execute(
+        &db,
+        [
+            projects(&[
+                ABSENT_PROJECT,
+                "022fb328-aa03-5dcd-87e3-92ad7b370828",
+                "08f89d2a-9e0c-59af-bce7-adb8cf04f2e0",
+                "0f63619c-858f-5ad3-b6ae-363bf6a625ae",
+                "d65aec4a-09d8-5958-840d-e134805650e9",
+                "6a04c00a-e9d6-5916-889b-d9fad00351e6",
+                MOVE_PROJECT,
+                MOVE_PEER,
+            ]),
+            seed!("update_memory_ok").into(),
+            seed!("delete_memory_ok").into(),
+            seed!("restore_memory_ok").into(),
+            seed!("promote_memory_to_global_ok").into(),
+            seed!("demote_memory_from_global_ok").into(),
+            seed!("move_memory_ok").into(),
+        ]
+        .join("\n"),
+    )
+    .await;
+    let family = started(&db).await;
+    for (project, fixture) in [
+        (
+            "022fb328-aa03-5dcd-87e3-92ad7b370828",
+            corpus!("update_memory_ok"),
+        ),
+        (
+            "08f89d2a-9e0c-59af-bce7-adb8cf04f2e0",
+            corpus!("delete_memory_ok"),
+        ),
+        (
+            "0f63619c-858f-5ad3-b6ae-363bf6a625ae",
+            corpus!("restore_memory_ok"),
+        ),
+        (
+            "d65aec4a-09d8-5958-840d-e134805650e9",
+            corpus!("promote_memory_to_global_ok"),
+        ),
+        (
+            "6a04c00a-e9d6-5916-889b-d9fad00351e6",
+            corpus!("demote_memory_from_global_ok"),
+        ),
+        (ABSENT_PROJECT, corpus!("update_memory_absent")),
+        (ABSENT_PROJECT, corpus!("delete_memory_absent")),
+        (ABSENT_PROJECT, corpus!("restore_memory_absent")),
+        (ABSENT_PROJECT, corpus!("promote_memory_to_global_absent")),
+        (ABSENT_PROJECT, corpus!("demote_memory_from_global_missing")),
+        (ABSENT_PROJECT, corpus!("move_memory_absent")),
+        (ABSENT_PROJECT, corpus!("create_memory_blank_rationale")),
+    ] {
+        let (actual, expected, name) =
+            replay(&family, &session_caller(project), fixture, false).await;
+        assert_eq!(actual, expected, "{name}");
+    }
+    // Declared divergence (operator ruling A): only an unconfined caller moves a row to another
+    // project; `write_scope_refuses_move_outside_project` pins the session caller's refusal.
+    let (actual, expected, name) = replay(
+        &family,
+        &api_key_caller(MOVE_PROJECT),
+        corpus!("move_memory_ok"),
+        false,
+    )
+    .await;
+    assert_eq!(actual, expected, "{name}");
+}
+
+#[tokio::test]
+async fn write_tools_create_derives_provenance_like_python() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{}\n{}",
+            projects(&[CREATE_PROJECT]),
+            calling_session("claude")
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let (actual, expected, name) = replay(
+        &family,
+        &session_caller(CREATE_PROJECT),
+        corpus!("create_memory_ok"),
+        false,
+    )
+    .await;
+    assert_eq!(actual, expected, "{name}");
+    let rows = memory_rows(&db).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["source_session_id"], SESSION);
+    assert_eq!(rows[0]["source_type"], "agent");
+    assert_eq!(rows[0]["created_by_agent"], "claude");
+}
+
+#[tokio::test]
+async fn write_tools_faults_are_redacted() {
+    let db = database(false).await;
+    execute(
+        &db,
+        [
+            projects(&[
+                "b6f4b842-20b9-5de8-8450-1d5569385a86",
+                "8e14e72e-5f2e-5336-ada1-65d29e8a3e5f",
+                "bc6f642c-b276-5f06-80dc-338cd17249ca",
+                "0496c5fb-df7f-58d6-a942-073aff5be9f3",
+                "033e270d-6c9e-58b6-a4f1-cb56e9e8bd1b",
+                "ee4b153d-a45d-51fe-bdfa-1896c399c1b6",
+                "589bd79c-316a-56be-aba6-d38fed36683e",
+                "1bfadf53-0c16-5e30-82ff-4919068ddc25",
+            ]),
+            seed!("create_memory_internal_error").into(),
+            seed!("update_memory_internal_error").into(),
+            seed!("delete_memory_internal_error").into(),
+            seed!("restore_memory_internal_error").into(),
+            seed!("promote_memory_to_global_internal_error").into(),
+            seed!("demote_memory_from_global_internal_error").into(),
+            seed!("move_memory_internal_error").into(),
+        ]
+        .join("\n"),
+    )
+    .await;
+    let family = started(&db).await;
+    for (caller, fixture) in [
+        (
+            session_caller("b6f4b842-20b9-5de8-8450-1d5569385a86"),
+            corpus!("create_memory_internal_error"),
+        ),
+        (
+            session_caller("8e14e72e-5f2e-5336-ada1-65d29e8a3e5f"),
+            corpus!("update_memory_internal_error"),
+        ),
+        (
+            session_caller("bc6f642c-b276-5f06-80dc-338cd17249ca"),
+            corpus!("delete_memory_internal_error"),
+        ),
+        (
+            session_caller("0496c5fb-df7f-58d6-a942-073aff5be9f3"),
+            corpus!("restore_memory_internal_error"),
+        ),
+        (
+            session_caller("033e270d-6c9e-58b6-a4f1-cb56e9e8bd1b"),
+            corpus!("promote_memory_to_global_internal_error"),
+        ),
+        (
+            session_caller("ee4b153d-a45d-51fe-bdfa-1896c399c1b6"),
+            corpus!("demote_memory_from_global_internal_error"),
+        ),
+        (
+            api_key_caller("589bd79c-316a-56be-aba6-d38fed36683e"),
+            corpus!("move_memory_internal_error"),
+        ),
+    ] {
+        let before = memory_rows(&db).await;
+        let (actual, expected, name) = replay(&family, &caller, fixture, true).await;
+        assert_eq!(actual, expected, "{name}");
+        assert_eq!(memory_rows(&db).await, before, "{name} left no effect");
+    }
+}
+
+fn foreign_memory() -> String {
+    format!(
+        "{} INSERT INTO memories (id,project_id,is_global,memory_type,content,source_type,tags, \
+             rationale,created_at,updated_at,deleted_at,dream_action) \
+         VALUES ('{FOREIGN_MEMORY}','{OWNER_PROJECT}',true,'fact','Owned by another project.', \
+             'user','[]'::jsonb,'Scope probe.','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00', \
+             NULL,NULL);",
+        projects(&[OWNER_PROJECT, CALLER_PROJECT])
+    )
+}
+
+#[tokio::test]
+async fn write_scope_hides_other_project_rows() {
+    let db = database(false).await;
+    execute(&db, foreign_memory()).await;
+    let family = started(&db).await;
+    let before = memory_rows(&db).await;
+    let caller = session_caller(CALLER_PROJECT);
+    for (tool, arguments) in [
+        (
+            "update_memory",
+            json!({"memory_id":FOREIGN_MEMORY,"tags":["probe"]}),
+        ),
+        ("delete_memory", json!({"memory_id":FOREIGN_MEMORY})),
+        ("restore_memory", json!({"memory_id":FOREIGN_MEMORY})),
+        (
+            "promote_memory_to_global",
+            json!({"memory_id":FOREIGN_MEMORY}),
+        ),
+        (
+            "demote_memory_from_global",
+            json!({"memory_id":FOREIGN_MEMORY}),
+        ),
+        (
+            "move_memory",
+            json!({"memory_id":FOREIGN_MEMORY,"new_project_id":CALLER_PROJECT}),
+        ),
+    ] {
+        assert_eq!(
+            call(&family, tool, &caller, arguments).await,
+            json!({"success":false,"error":format!("Memory {FOREIGN_MEMORY} not found")}),
+            "{tool}"
+        );
+        assert_eq!(memory_rows(&db).await, before, "{tool} left no effect");
+    }
+}
+
+#[tokio::test]
+async fn write_scope_refuses_move_outside_project() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{}\n{}",
+            projects(&[MOVE_PROJECT, MOVE_PEER]),
+            seed!("move_memory_ok")
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let before = memory_rows(&db).await;
+    let reply = call(
+        &family,
+        "move_memory",
+        &session_caller(MOVE_PROJECT),
+        json!({"memory_id":MOVE_MEMORY,"new_project_id":MOVE_PEER}),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        json!({"success":false,
+               "error":format!("Memory {MOVE_MEMORY} cannot be moved outside its project")})
+    );
+    assert_eq!(memory_rows(&db).await, before);
+}
+
+#[tokio::test]
+async fn write_scope_refuses_forged_provenance() {
+    let db = database(false).await;
+    execute(
+        &db,
+        format!(
+            "{}\n{}",
+            projects(&[CREATE_PROJECT]),
+            calling_session("claude")
+        ),
+    )
+    .await;
+    let family = started(&db).await;
+    let caller = session_caller(CREATE_PROJECT);
+    let base = json!({"content":"Forged provenance probe.","rationale":"Scope probe."});
+    for (field, value, error) in [
+        (
+            "session_id",
+            OTHER_SESSION,
+            "session_id does not name the calling session",
+        ),
+        (
+            "created_by_agent",
+            "another-agent",
+            "created_by_agent does not name the calling agent",
+        ),
+    ] {
+        let mut arguments = base.clone();
+        arguments[field] = json!(value);
+        assert_eq!(
+            call(&family, "create_memory", &caller, arguments).await,
+            json!({"success":false,"error":error}),
+            "{field}"
+        );
+        assert!(memory_rows(&db).await.is_empty(), "{field} wrote nothing");
+    }
+    // The caller's own session and derived agent are not forgeries.
+    let mut own = base.clone();
+    own["session_id"] = json!(SESSION);
+    own["created_by_agent"] = json!("claude");
+    let reply = call(&family, "create_memory", &caller, own).await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(reply["memory"]["created_by_agent"], "claude");
+}
+
+#[tokio::test]
+async fn write_scope_refuses_unverified_caller() {
+    let db = database(false).await;
+    execute(&db, foreign_memory()).await;
+    let family = started(&db).await;
+    let before = memory_rows(&db).await;
+    let unverified = ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(OWNER_PROJECT.into()),
+        ..ToolContext::default()
+    };
+    // Daemon-owned work has no memory write door yet; a later lane opens it red-first.
+    let daemon_owned = ToolContext {
+        caller: Some(ToolCaller::DaemonOwned {
+            launcher: LauncherScope::Bound {
+                user_id: Some(USER.into()),
+            },
+        }),
+        ..unverified.clone()
+    };
+    for caller in [&unverified, &daemon_owned] {
+        for (tool, arguments) in [
+            (
+                "create_memory",
+                json!({"content":"Unverified probe.","rationale":"Scope probe."}),
+            ),
+            (
+                "update_memory",
+                json!({"memory_id":FOREIGN_MEMORY,"tags":["probe"]}),
+            ),
+            ("delete_memory", json!({"memory_id":FOREIGN_MEMORY})),
+            ("restore_memory", json!({"memory_id":FOREIGN_MEMORY})),
+            (
+                "promote_memory_to_global",
+                json!({"memory_id":FOREIGN_MEMORY}),
+            ),
+            (
+                "demote_memory_from_global",
+                json!({"memory_id":FOREIGN_MEMORY}),
+            ),
+            (
+                "move_memory",
+                json!({"memory_id":FOREIGN_MEMORY,"new_project_id":CALLER_PROJECT}),
+            ),
+        ] {
+            assert_eq!(
+                call(&family, tool, caller, arguments).await,
+                json!({"success":false,"error":"Memory tools require a verified caller"}),
+                "{tool} {:?}",
+                caller.caller
+            );
+            assert_eq!(memory_rows(&db).await, before, "{tool} left no effect");
+        }
+    }
+}
