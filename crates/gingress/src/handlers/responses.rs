@@ -1,5 +1,6 @@
 //! Pure session-start response composition, independent of session storage.
 
+use gobby_workflows::event::HookResponse;
 use serde_json::{Map, Value};
 
 /// Resolved session identifiers and context supplied by the lifecycle flow.
@@ -16,20 +17,11 @@ pub struct SessionStartResponseInput<'a> {
     pub terminal_context: Option<&'a Map<String, Value>>,
 }
 
-/// Fields of the allowing session-start response; the manager binds these to
-/// the workflow response and applies its debug presentation separately.
-pub struct SessionStartResponse {
-    pub system_message: Option<String>,
-    pub context: Option<String>,
-    pub context_parts: Vec<(String, String)>,
-    pub metadata: Map<String, Value>,
-}
-
 fn optional_string(value: Option<&str>) -> Value {
     value.map(Value::from).unwrap_or(Value::Null)
 }
 
-pub fn compose_session_response(input: SessionStartResponseInput<'_>) -> SessionStartResponse {
+pub fn compose_session_response(input: SessionStartResponseInput<'_>) -> HookResponse {
     let session_ref = input.session_ref.or(input.session_id);
     let system_message = session_ref
         .filter(|reference| !reference.is_empty())
@@ -89,11 +81,12 @@ pub fn compose_session_response(input: SessionStartResponseInput<'_>) -> Session
                 .map(|(key, value)| (format!("terminal_{key}"), value.clone())),
         );
     }
-    SessionStartResponse {
+    HookResponse {
         system_message,
         context,
         context_parts,
         metadata,
+        ..HookResponse::default()
     }
 }
 
