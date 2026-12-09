@@ -29,16 +29,35 @@ pub trait EnforcementSubject {
 }
 
 pub fn subject() -> impl EnforcementSubject {
-    AllowAllEnforcement
+    EngineEnforcement
 }
 
-struct AllowAllEnforcement;
+/// The engine's policy decision over the test-owned request.
+struct EngineEnforcement;
 
-impl EnforcementSubject for AllowAllEnforcement {
-    fn evaluate(&self, _request: &Request<'_>) -> Decision {
+impl EnforcementSubject for EngineEnforcement {
+    fn evaluate(&self, request: &Request<'_>) -> Decision {
+        use gobby_workflows::engine::enforcement::{
+            PolicyDenial, StepAllowlist, ToolPolicyDecision, ToolPolicyRequest, decide,
+        };
+
+        let production = ToolPolicyRequest {
+            tool: request.tool,
+            agent_blocked: request.agent_denied,
+            step_blocked: request.step_denied,
+            step_allowed: StepAllowlist::Only(request.step_allowed),
+            capability_neutral: request.neutral,
+            // Read-only is registration metadata; an unregistered tool has none.
+            read_only: request.registered && request.read_only,
+        };
+        let denial = match decide(&production) {
+            ToolPolicyDecision::Admit => None,
+            ToolPolicyDecision::Deny(PolicyDenial::Agent) => Some(Denial::AgentPolicy),
+            ToolPolicyDecision::Deny(PolicyDenial::Step) => Some(Denial::StepPolicy),
+        };
         Decision {
-            denial: None,
-            dispatch_eligible: true,
+            denial,
+            dispatch_eligible: denial.is_none(),
         }
     }
 }
