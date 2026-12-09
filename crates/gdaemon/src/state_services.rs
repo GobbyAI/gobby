@@ -1,6 +1,8 @@
 //! Terminal authority and retention exist only while the native runtime is active.
 
 #[cfg(test)]
+mod after_admission_tests;
+#[cfg(test)]
 #[path = "../tests/fixtures/host_process.rs"]
 mod host_process_fixture;
 pub(crate) mod terminal_effects;
@@ -325,8 +327,15 @@ pub(crate) mod tests {
     /// A process with a terminal handle, a serve pool that is never connected, and the
     /// terminal family activated as `backend`.
     fn terminal_process(backend: RouteBackend) -> Result<ProcessFamilies> {
-        use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
-        let mut extensions = Extensions::new();
+        terminal_process_with(backend, gobby_core::family::Extensions::new())
+    }
+
+    /// [`terminal_process`] with `extensions` in its context beside the terminal handle.
+    pub(super) fn terminal_process_with(
+        backend: RouteBackend,
+        mut extensions: gobby_core::family::Extensions,
+    ) -> Result<ProcessFamilies> {
+        use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
         extensions.insert(TerminalHandle::default());
         let pool = Pool::build(
             "postgresql://fixture@127.0.0.1:1/fixture",
