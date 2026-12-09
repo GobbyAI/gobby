@@ -108,10 +108,15 @@ pub(crate) fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(
 }
 
 /// Holds `path`: walks from `/` to the root by `openat` without following a symlink, checks the
-/// writer boundary on each ancestor and on the root, and opens the sibling capture directory.
+/// writer boundary on each ancestor and on the root, and, when `capture`, opens or creates the
+/// sibling capture directory. Without `capture` nothing beside the root is opened or created.
 /// The root's parent is resolved first, so a symlinked ancestor is anchored at its target; the
 /// root itself is never followed.
-pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), FilesHomeError> {
+pub(super) fn hold(
+    path: &Path,
+    capture: bool,
+    hooks: &Hooks,
+) -> Result<(Held, Vec<RelName>), FilesHomeError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -194,15 +199,19 @@ pub(super) fn hold(path: &Path, hooks: &Hooks) -> Result<(Held, Vec<RelName>), F
         identity: sys::identity(&status),
     };
 
-    let capture_name = capture_name(name.as_bytes())?;
-    let capture = open_capture(
-        &parent,
-        &capture_name,
-        root_anchor.identity.dev,
-        euid,
-        true,
-        hooks,
-    );
+    let capture = if capture {
+        let capture_name = capture_name(name.as_bytes())?;
+        open_capture(
+            &parent,
+            &capture_name,
+            root_anchor.identity.dev,
+            euid,
+            true,
+            hooks,
+        )
+    } else {
+        None
+    };
     let parked = match &capture {
         Some(capture) => list_parked(capture),
         None => Vec::new(),
