@@ -8,6 +8,9 @@ use gobby_skills::parser::{
 use gobby_skills::scanner::{ScanError, ScanFile, Scanner, ServeMode, Severity};
 use serde_json::{Value, json};
 
+#[path = "content/registry_projections.rs"]
+mod registry_projections;
+
 const FRONTMATTER: &str = "name: synthetic-skill\ndescription: Synthetic skill\n";
 const RULES: &str = r#"[
     {
