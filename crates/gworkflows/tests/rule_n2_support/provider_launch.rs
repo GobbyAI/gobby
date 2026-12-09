@@ -21,9 +21,27 @@ const LAUNCH_ENTRY: &str = "gobby.hooks.provider_launch_guard.blocks_direct_prov
 const DIRECT_ROW: &str = "entry-blocks_direct_provider_launch";
 const PYTHON_314: &str = include_str!("../fixtures/rule_n2/python_source_3_14.json");
 const PYTHON_313: &str = include_str!("../fixtures/rule_n2/python_source_3_13.json");
+/// Lane-local waivers for verdicts stricter than Python's guard.
+const PARSE_REFUSAL: &str = "provider-launch.inline-python-parse-refusal";
+const SHORT_LOOPS: &str = "provider-launch.zsh-short-loops";
 
 fn require_launch() -> Launch {
     LAUNCH.expect("missing RULE-N2 provider launch guard")
+}
+
+/// A row that departs from Python's verdict cites a waiver entry the lane holds.
+fn waived(id: &str) {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/rule_n2/waivers.json")).expect("waivers");
+    let entries = fixture["waivers"].as_array().expect("waiver entries");
+    assert!(
+        entries.iter().any(|entry| entry["id"] == id),
+        "missing lane waiver {id}"
+    );
+}
+
+fn nested_repeat(count: usize) -> String {
+    "repeat 1 ".repeat(count) + "echo sample"
 }
 
 fn oracle_case<'a>(rows: &'a Value, collection: &str, id: &str) -> &'a Value {
@@ -133,6 +151,32 @@ fn provider_launch_vectors_equal() {
             "{command}"
         );
     }
+
+    // Python's guard read the loop keyword as the command and allowed both.
+    waived(SHORT_LOOPS);
+    for command in [
+        format!("repeat 1 sh -c '{direct}'"),
+        format!("echo '{direct}' | repeat 1 sh"),
+    ] {
+        assert_eq!(
+            launch(tool, &command, 0, parse_module),
+            Verdict::DirectLaunch,
+            "{command}"
+        );
+    }
+
+    // A fed-stdin source keeps Python's allow, even where Ruff cannot parse it.
+    for command in [
+        "printf '%s\\n' 'import os' | python3",
+        "python3 <<< 'def (:'",
+        "python3 <<'EOF'\ndef (:\nEOF",
+    ] {
+        assert_eq!(
+            launch(tool, command, 0, parse_module),
+            Verdict::Allow,
+            "{command}"
+        );
+    }
 }
 
 #[test]
@@ -182,6 +226,8 @@ fn launch_refuses_any_ruff_parse_error() {
     let Err(injected @ PythonSourceError::Syntax { .. }) = injected_ruff_rejection(accepted) else {
         panic!("injected Ruff error must have a syntax reason");
     };
+    // Python's guard allowed the CPython SyntaxError.
+    waived(PARSE_REFUSAL);
     let accepted_command = inline_python(accepted);
     assert_eq!(
         launch("Bash", &inline_python(invalid), 0, parse_module),
@@ -264,6 +310,15 @@ fn provider_launch_bounds_are_exact() {
             launch("Bash", "echo sample", depth, parse_module),
             expected,
             "{depth}"
+        );
+    }
+    // Each short-loop prefix is one launch level; Python's guard allowed both depths.
+    waived(SHORT_LOOPS);
+    for (count, expected) in [(24, Verdict::Allow), (25, Verdict::LaunchDepth)] {
+        assert_eq!(
+            launch("Bash", &nested_repeat(count), 0, parse_module),
+            expected,
+            "{count} nested repeat prefixes"
         );
     }
     for (length, expected) in [

@@ -7,6 +7,20 @@
       "behaviour": "The native command matcher treats a shell reading piped or process-substituted text as a stdin-fed launch, and matches rule command patterns against that text, where Python's command_patterns_match does not.",
       "decision": "#26018",
       "replacement": "Stricter only: the native matcher blocks more and never less."
+    },
+    {
+      "id": "provider-launch.inline-python-parse-refusal",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "The native launch guard refuses `python -c` source that Ruff (Python 3.14 grammar) cannot parse, with the typed reason, where Python's guard allowed a CPython SyntaxError. Fed-stdin sources keep Python's reading.",
+      "decision": "#26018",
+      "replacement": "Stricter only: the native guard blocks more and never less."
+    },
+    {
+      "id": "provider-launch.zsh-short-loops",
+      "surface": "HTTP POST /api/hooks/execute",
+      "behaviour": "The native launch guard reads zsh short loops (repeat WORD command; for/foreach NAME... (LIST) command) through to the command they run, for its command words and its stdin-consumer reads, up to 24 nested prefixes; a 25th refuses at the launch depth bound. Python read the loop keyword as the command.",
+      "decision": "#26018",
+      "replacement": "Stricter only: the native guard blocks more and never less."
     }
   ]
 }
