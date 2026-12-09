@@ -312,7 +312,7 @@ fn read_limits_preserve_exact_edges() {
 }
 
 /// `path_execution` on a local file: null, or its script fields.
-const PATH_EXECUTION: Option<Handler> = None;
+const PATH_EXECUTION: Option<Handler> = Some(probes::path_execution_probe);
 /// Lane-local waiver for a header read that cuts the first line.
 const HEADER_CUT: &str = "shell-execution.script-header-cut-line";
 
