@@ -132,3 +132,29 @@ fn grok_state_legacy_delivery_requeues_in_order_and_ignores_other_envelope() {
     assert_eq!(state.briefing.pending()[1].id, "briefing:first");
     assert!(!state.requeue_delivery("old"));
 }
+
+#[test]
+fn grok_scoped_mutation_reads_without_rewriting() {
+    let mut stored = variables();
+    let before = stored.clone();
+    let (result, changed) = super::mutate_state(&mut stored, |state| {
+        (state.briefing.pending()[0].text.clone(), false)
+    });
+    assert_eq!(result.unwrap(), "first");
+    assert!(!changed);
+    assert_eq!(stored, before);
+}
+
+#[test]
+fn grok_scoped_mutation_persists_queue_and_preserves_other_values() {
+    let mut stored = variables();
+    let (result, changed) = super::mutate_state(&mut stored, |state| {
+        state.briefing.enqueue(item("briefing:new", "new"));
+        ((), true)
+    });
+    result.unwrap();
+    assert!(changed);
+    let decoded = PendingState::from_variables(&stored).unwrap();
+    assert_eq!(decoded.briefing.pending()[1].id, "briefing:new");
+    assert_eq!(stored["unrelated"], json!({"keep": true}));
+}
