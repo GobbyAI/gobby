@@ -3,10 +3,13 @@
 //! Family crates depend inward on this module. The hub gateway owns registry
 //! composition, caller authentication, policy, and backend selection.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fmt::Write;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use jsonschema::{Draft, JSONSchema};
 use schemars::{JsonSchema, generate::SchemaSettings};
@@ -28,6 +31,9 @@ pub struct ToolContext {
     pub machine_id: Option<String>,
     pub intent: Option<String>,
     pub origin: Option<String>,
+    /// The receipt of the verified invocation this call runs in, which a nested in-process
+    /// call passes on. Only the gateway fills it; a family never builds one.
+    pub dispatch_authority: Option<DispatchAuthority>,
 }
 
 /// The class and user of a call's verified caller, set by the gateway from the authority it
@@ -72,6 +78,31 @@ pub enum LauncherScope {
     },
 }
 
+/// The opaque authority of one verified invocation, carried to an in-process call. It
+/// holds a receipt whose type only the gateway can name, so an empty carrier, a carrier
+/// holding any other value, and a context a family builds itself confer nothing.
+#[derive(Clone, Default)]
+pub struct DispatchAuthority(Option<Arc<dyn Any + Send + Sync>>);
+
+impl DispatchAuthority {
+    /// A carrier holding `receipt`.
+    pub fn new<R: Any + Send + Sync>(receipt: R) -> Self {
+        Self(Some(Arc::new(receipt)))
+    }
+
+    /// The receipt, when the carrier holds one of type `R`.
+    pub fn receipt<R: Any + Send + Sync>(&self) -> Option<&R> {
+        self.0.as_deref()?.downcast_ref()
+    }
+}
+
+/// Redacted: a receipt binds a verified credential.
+impl fmt::Debug for DispatchAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DispatchAuthority(..)")
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error("unknown tool {server}/{tool}")]
@@ -113,6 +144,7 @@ pub struct ToolDefinition {
     context_in_schema: bool,
     read_only: bool,
     relay_argument: Option<&'static str>,
+    terminal_control: bool,
     handler: Handler,
 }
 
@@ -133,6 +165,7 @@ impl ToolDefinition {
             context_in_schema,
             read_only: false,
             relay_argument: None,
+            terminal_control: false,
             handler: Box::new(move |ctx, arguments| {
                 // The registry validates first. Serde can still reject custom
                 // constraints that JSON Schema cannot express.
@@ -168,6 +201,12 @@ impl ToolDefinition {
     /// serve. The gateway relays such a call whole, before any policy pass or effect.
     pub fn relay_with(mut self, argument: &'static str) -> Self {
         self.relay_argument = Some(argument);
+        self
+    }
+
+    /// Classify terminal access in the registry, including read-only access.
+    pub fn terminal_control(mut self, terminal_control: bool) -> Self {
+        self.terminal_control = terminal_control;
         self
     }
 }
@@ -227,6 +266,9 @@ impl RegisteredTool {
         self.definition
             .relay_argument
             .is_some_and(|argument| arguments.contains_key(argument))
+    }
+    pub fn terminal_control(&self) -> bool {
+        self.definition.terminal_control
     }
     pub fn definition_hash(&self) -> &str {
         &self.definition_hash

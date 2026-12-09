@@ -12,6 +12,15 @@ filter = '''package(gobby-client) & binary(suite) & (
 )'''
 setup = 'gclient-test-gterm'
 
+# The child-process tests launch gobby-core's harness-free test binaries by the paths these
+# variables name. A variable already set overrides its build.
+[scripts.setup.gcore-child-fixtures]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "acp-client,fake-child", "GOBBY_TEST_CHILD_FIXTURE=child_tree_fixture", "GOBBY_TEST_ACP_SUPERVISOR=acp_supervisor_fixture", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
+setup = 'gcore-child-fixtures'
+
 [store]
 dir = ".nextest"
 
@@ -204,13 +213,38 @@ filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::st
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
+# These periodic tests drive real worker children and under load run past the leak-timeout
+# period (each named test has taken 50 s or more, most stop tests 10 s or more). A test
+# spawned beside one can inherit a capture pipe and read as leaky (see the leak-timeout
+# note above), so each runs alone. The test group set above still applies.
+filter = '''package(gobby-daemon) & (
+    test(/^lifecycle::backend::periodic::tests::stop_tests::/) |
+    test(=lifecycle::backend::periodic::tests::a_drain_that_raised_attaches_nothing_while_the_native_group_runs) |
+    test(=lifecycle::backend::periodic::tests::a_failed_agent_lifecycle_monitor_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_failed_core_services_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_failed_cron_scheduler_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_failed_system_automation_start_slot_withholds_exactly_its_groups) |
+    test(=lifecycle::backend::periodic::tests::a_lookup_failure_attaches_nothing_while_the_native_group_runs) |
+    test(=lifecycle::backend::periodic::tests::a_second_retire_for_a_replaced_generation_through_the_public_sender_is_ignored) |
+    test(=lifecycle::backend::periodic::tests::a_stop_drain_sends_the_signalled_worker_no_periodic_frame) |
+    test(=lifecycle::backend::periodic::tests::an_announced_stop_sends_the_worker_no_further_periodic_frame) |
+    test(=lifecycle::backend::periodic::tests::python_mode_starts_neither_driver_binds_no_native_and_sends_no_periodic_frame) |
+    test(=lifecycle::backend::periodic::tests::ready_arm_creates_an_exchange_driver_and_attaches_it) |
+    test(=lifecycle::backend::periodic::tests::retire_arm_ignores_a_stale_generation_and_the_current_worker_keeps_serving) |
+    test(=lifecycle::backend::periodic::tests::retire_arm_marks_recovery_pending_before_backoff_and_respawns) |
+    test(=lifecycle::backend::periodic::tests::retire_revokes_published_readiness_before_backoff) |
+    test(=lifecycle::backend::periodic::tests::the_worker_ops_handle_follows_each_generation_with_a_fresh_stop_flag)
+)'''
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 # The support crate's database tests create and drop per-run databases on the shared test hub,
 # so they join the serial database group with the other DB-backed suites.
 filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
-filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/))'
+filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/) | test(/^terminal_tools::tests::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -256,3 +290,19 @@ setup = 'gdaemon-test-gmcp'
 [[profile.default.scripts]]
 filter = 'package(gobby-client) & binary(suite) & test(/^mcp_server::/)'
 setup = 'gdaemon-test-gmcp'
+
+# The ACP wire tests spawn the harness-free supervisor fixture through
+# GOBBY_TEST_ACP_SUPERVISOR. Build it and export its exact executable path, which
+# Cargo reports for test targets only in its JSON messages.
+[scripts.setup.gcore-acp-supervisor-fixture]
+command = ["sh", "-c", '''
+set -eu
+exe=$(cargo test --locked --no-run -p gobby-core --features acp-client --test acp_supervisor_fixture --message-format=json \
+  | sed -n 's/.*"name":"acp_supervisor_fixture".*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+test -x "$exe"
+printf 'GOBBY_TEST_ACP_SUPERVISOR=%s\n' "$exe" >> "$NEXTEST_ENV"
+''']
+
+[[profile.default.scripts]]
+filter = 'package(gobby-core) & binary(acp_clients_wire)'
+setup = 'gcore-acp-supervisor-fixture'

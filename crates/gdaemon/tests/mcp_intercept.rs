@@ -1472,10 +1472,10 @@ async fn the_wrapper_reads_its_arguments_as_pythons_mcp_tool_does() {
     assert_eq!(observed, wanted);
 }
 
-/// The Unicode name aliases gmcp's wrapper contract reads a `\N{...}` escape with.
+/// The Unicode name aliases the call_tool wrapper canonicalizer reads a `\N{...}` escape with.
 const NAME_ALIASES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../gmcp/contracts/unicode_name_aliases.v16.json"
+    "/../gcore/contracts/unicode_name_aliases.v16.json"
 ));
 
 /// A `\N{...}` escape is no JSON escape, so a wrapper `arguments` string that writes one
@@ -2485,7 +2485,7 @@ async fn a_native_call_outlives_its_dropped_connection() {
             true,
             true,
             vec![tool.to_owned()],
-            vec![json!({"success": true, "released": true})],
+            vec![json!({"released": true})],
         ));
     }
     assert_eq!(observed, wanted);

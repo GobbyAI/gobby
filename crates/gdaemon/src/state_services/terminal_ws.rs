@@ -1,0 +1,289 @@
+//! The terminal WebSocket family's effects while Python owns the terminal host.
+
+use super::terminal_effects;
+use crate::family_start::ProcessFamilies;
+use crate::lifecycle::worker_ops::WorkerOps;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::postgres_pool::Pool;
+use gobby_terminals::control::Snapshot;
+use gobby_terminals::family::SupervisorMode;
+use gobby_terminals::frames::RenderEncoding;
+use gobby_terminals::repository::{self, Terminal};
+use gobby_terminals::write::BoxFuture;
+use gobby_terminals::ws::{
+    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream,
+    HOST_UPGRADE_BUDGET, HostAttach, Locator, TerminalEffects, TerminalHandle, TerminalLease,
+};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
+
+/// Whether this daemon serves the terminal WebSocket family beside Python's host owner.
+pub(super) fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMode) -> bool {
+    mode != SupervisorMode::Owner
+        && families.activation.iter().any(|entry| {
+            entry.backend == RouteBackend::Native
+                && entry.family.name() == gobby_terminals::FAMILY_NAME
+        })
+}
+
+pub(super) fn bind_terminal_ws(
+    families: &ProcessFamilies,
+    host: Option<HostAttach>,
+) -> Option<Arc<TerminalHandle>> {
+    let handle = families.ctx.extension::<TerminalHandle>()?;
+    let pool = families.ctx.serve_pool()?;
+    let ops = families.ctx.extension::<WorkerOps>();
+    handle.bind(TerminalLease::new(Arc::new(TerminalWsEffects {
+        pool,
+        host,
+        ops,
+    })));
+    Some(handle)
+}
+
+/// `ATTACH_HISTORY_LINES` in Python's `config/terminals.py`.
+pub(super) const ATTACH_HISTORY_LINES: usize = 500;
+
+pub(super) struct TerminalWsEffects {
+    pub(super) pool: Arc<Pool>,
+    /// Absent when the terminal host is disabled.
+    pub(super) host: Option<HostAttach>,
+    pub(super) ops: Option<Arc<WorkerOps>>,
+}
+
+impl TerminalEffects for TerminalWsEffects {
+    fn operator_write<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        request: &'a gobby_terminals::ws::OperatorWrite,
+    ) -> BoxFuture<
+        'a,
+        Result<gobby_terminals::turn_observer::OperatorWriteOutcome, EffectUnavailable>,
+    > {
+        Box::pin(async move {
+            Ok(terminal_effects::operator(self.ops.as_deref(), terminal, request).await)
+        })
+    }
+
+    fn terminal(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| repository::get(tx, id).await)
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
+    fn machine_owner(
+        &self,
+        machine: Uuid,
+    ) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| {
+                    let row = tx
+                        .query_opt(
+                            "SELECT owner_user_id FROM machines WHERE id = $1",
+                            &[&machine],
+                        )
+                        .await?;
+                    anyhow::Ok(row.map(|owner| owner.try_get(0)).transpose()?)
+                })
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
+    fn locate<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+    ) -> BoxFuture<'a, Result<Locator, AttachFailure>> {
+        Box::pin(async move {
+            let host = self
+                .host
+                .as_ref()
+                .ok_or(AttachFailure::RuntimeUnavailable)?;
+            host.locate(terminal).await
+        })
+    }
+
+    fn open<'a>(
+        &'a self,
+        locator: &'a Locator,
+        encoding: RenderEncoding,
+    ) -> BoxFuture<'a, Result<Box<dyn FrameStream>, AttachFailure>> {
+        Box::pin(async move {
+            let host = self.host.as_ref().ok_or(AttachFailure::ProxyUnavailable)?;
+            host.open(locator, encoding).await
+        })
+    }
+
+    fn history<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+    ) -> BoxFuture<'a, Result<Snapshot, EffectUnavailable>> {
+        Box::pin(async move {
+            let host = self.host.as_ref().ok_or(EffectUnavailable)?;
+            let lines = self.history_lines().await.map_err(|_| EffectUnavailable)?;
+            host.history(terminal, lines).await
+        })
+    }
+
+    fn create(&self, request: CreateTerminal) -> BoxFuture<'_, CreateOutcome> {
+        Box::pin(async move {
+            let params = json!({
+                "project_id": request.project_id,
+                "rows": request.rows,
+                "cols": request.cols,
+                "cwd": request.cwd,
+                "command": request.command,
+                "terminal_theme": request.terminal_theme,
+            });
+            let answer = self.invoke("spawn_web_terminal", params).await;
+            let outcome = answer.and_then(|answer| {
+                serde_json::from_value::<Spawned>(answer).map_err(|_| UNREADABLE.to_owned())
+            });
+            match outcome {
+                Ok(spawned) => CreateOutcome {
+                    terminal_id: spawned.terminal_id,
+                    success: spawned.success,
+                    error: spawned.error,
+                    error_detail: spawned.error_detail,
+                },
+                Err(reason) => CreateOutcome {
+                    terminal_id: None,
+                    success: false,
+                    error: None,
+                    error_detail: Some(reason),
+                },
+            }
+        })
+    }
+
+    fn kill<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let params = json!({"terminal_id": terminal.id});
+            let answer = self.invoke("terminate_terminal", params).await?;
+            let killed: Killed =
+                serde_json::from_value(answer).map_err(|_| UNREADABLE.to_owned())?;
+            killed.error.map_or(Ok(killed.killed), Err)
+        })
+    }
+
+    fn inventory(
+        &self,
+        query: gobby_terminals::inventory::InventoryQuery,
+    ) -> BoxFuture<'_, Result<gobby_terminals::inventory::InventoryPage, EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| repository::inventory(tx, query).await)
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
+    fn inventory_metadata<'a>(
+        &'a self,
+        rows: &'a [Terminal],
+    ) -> BoxFuture<'a, std::collections::HashMap<Uuid, gobby_terminals::inventory::InventoryMetadata>>
+    {
+        Box::pin(async move {
+            use gobby_terminals::inventory::InventoryMetadata;
+
+            let Some(host) = &self.host else {
+                return Default::default();
+            };
+            let locators = host.inventory_locators(rows).await;
+            let pids: serde_json::Map<_, _> = locators
+                .iter()
+                .filter_map(|(id, (_, pid))| Some((id.to_string(), json!((*pid)?))))
+                .collect();
+            let mut metadata: std::collections::HashMap<Uuid, InventoryMetadata> =
+                Default::default();
+            if !pids.is_empty()
+                && let Ok(reply) = self
+                    .invoke("terminal_inventory_processes", json!({"pids": pids}))
+                    .await
+            {
+                metadata = serde_json::from_value(reply).unwrap_or_default();
+            }
+            locators
+                .into_iter()
+                .map(|(id, (locator, _))| {
+                    let mut item = metadata.remove(&id).unwrap_or_default();
+                    item.locator = Some(locator);
+                    (id, item)
+                })
+                .collect()
+        })
+    }
+
+    fn resize<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
+        Box::pin(async move {
+            let params = json!({
+                "terminal_id": terminal.id,
+                "host_epoch": terminal.host_epoch,
+                "attempt_generation": terminal.attempt_generation,
+                "rows": rows,
+                "cols": cols,
+            });
+            match self.invoke("resize_terminal", params).await {
+                Ok(reply) if reply["applied"] == true => Ok(()),
+                Ok(reply) => {
+                    tracing::warn!(terminal_id = %terminal.id, refusal = ?reply["refusal"], "terminal resize refused");
+                    Err(EffectUnavailable)
+                }
+                Err(error) => {
+                    tracing::warn!(terminal_id = %terminal.id, %error, "terminal resize worker failed");
+                    Err(EffectUnavailable)
+                }
+            }
+        })
+    }
+
+    fn record_dimensions_for<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| {
+                    repository::record_dimensions(tx, terminal, rows, cols).await
+                })
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
+    fn reopen_window(&self) -> Duration {
+        self.host
+            .as_ref()
+            .map_or(HOST_UPGRADE_BUDGET, HostAttach::reopen_window)
+    }
+}
+
+const UNREADABLE: &str = "the worker's answer is unreadable";
+
+/// The answer of the `spawn_web_terminal` worker op.
+#[derive(serde::Deserialize)]
+struct Spawned {
+    success: bool,
+    terminal_id: Option<Uuid>,
+    error: Option<String>,
+    error_detail: Option<String>,
+}
+
+/// The answer of the `terminate_terminal` worker op.
+#[derive(serde::Deserialize)]
+struct Killed {
+    killed: bool,
+    error: Option<String>,
+}

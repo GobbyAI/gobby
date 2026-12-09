@@ -65,13 +65,20 @@ pub(super) async fn serve_owned(
     let runtime = Some(Arc::clone(&state));
     let native_ws = doors.shared.native_ws.clone();
     let owned_ws = native_ws.clone();
+    let native_routes = doors.shared.native.clone();
     let (context, mut lifecycle) = match started {
         Ok(families) => (
             Some(Arc::new(families.ctx.clone())),
             tokio::spawn(async move {
                 state
                     .run(
-                        supervisor, shutdown, bootstrap, terminals, home, families, owned_ws,
+                        supervisor,
+                        shutdown,
+                        bootstrap,
+                        terminals,
+                        home,
+                        (families, native_routes),
+                        owned_ws,
                     )
                     .await
             }),

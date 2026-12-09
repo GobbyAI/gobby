@@ -363,13 +363,22 @@ fn qdrant_http_client() -> Result<reqwest::blocking::Client, VectorLifecycleErro
     if let Some(client) = QDRANT_HTTP_CLIENT.get() {
         return Ok(client.clone());
     }
-    let client =
-        gobby_core::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
-            .timeout(qdrant_delete_timeout())
-            .build()
-            .map_err(|err| VectorLifecycleError::QdrantOperation(err.to_string()))?;
+    let client = build_qdrant_client(qdrant_delete_timeout())?;
     let _ = QDRANT_HTTP_CLIENT.set(client.clone());
     Ok(client)
+}
+
+/// Builds the client for every request that carries the Qdrant api-key.
+pub(super) fn build_qdrant_client(
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client, VectorLifecycleError> {
+    gobby_core::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
+        .timeout(timeout)
+        // reqwest keeps custom headers on a redirect, so following one could send
+        // the api-key to another origin.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| VectorLifecycleError::QdrantOperation(err.to_string()))
 }
 
 fn qdrant_delete_timeout() -> Duration {
@@ -423,6 +432,15 @@ fn delete_qdrant_collection(
         return Err(qdrant_http_error("delete collection", status, resp));
     }
     Ok(1)
+}
+
+pub(crate) fn clear_project_points(
+    qdrant: &QdrantConfig,
+    project_id: &str,
+) -> Result<usize, VectorLifecycleError> {
+    let client = qdrant_http_client()?;
+    let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, project_id)?;
+    delete_vectors_for_filter(&client, qdrant, &collection, project_id, None)
 }
 
 pub(super) fn delete_vectors_for_filter(

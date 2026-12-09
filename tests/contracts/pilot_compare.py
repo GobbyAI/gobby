@@ -2,8 +2,9 @@
 
 Run ``python -m tests.contracts.pilot_compare <committed_dir> <scratch_dir> [--cases NAME,...]
 [--family F]``. For each named case (by default every case of the family in the committed
-manifest) both JSON files are loaded and their ``head:<sha>`` tag is replaced by ``head:*``; one
-line is printed per differing or missing case, with the JSON pointer of the first difference.
+manifest) both JSON files are loaded and their ``head:<sha>`` tag is removed, with the ``tags``
+key itself when it held nothing else; one line is printed per differing or missing case, with
+the JSON pointer of the first difference.
 The exit status is 1 on any difference or missing file. Recordings made at one head therefore
 compare exactly.
 """
@@ -19,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
-ANY_HEAD = "head:*"
 
 
 @dataclass(frozen=True)
@@ -39,13 +39,23 @@ class CompareReport:
 
 
 def _without_head(case: Any) -> Any:
-    if isinstance(case, dict) and isinstance(case.get("tags"), list):
-        tags = [
-            ANY_HEAD if isinstance(tag, str) and HEAD_TAG.fullmatch(tag) else tag
-            for tag in case["tags"]
-        ]
-        return {**case, "tags": tags}
-    return case
+    """``case`` without its head tag, and without its ``tags`` key when that was the only tag.
+
+    A case committed before head tags existed has no ``tags`` key, while the recorder now writes
+    one ahead of ``ledger_key``, so a key holding only the head tag is dropped rather than
+    compared by its position. A case with no head tag, an explicit ``tags: []`` included, is
+    returned unchanged.
+    """
+    if not isinstance(case, dict) or not isinstance(case.get("tags"), list):
+        return case
+    tags = [tag for tag in case["tags"] if not (isinstance(tag, str) and HEAD_TAG.fullmatch(tag))]
+    if len(tags) == len(case["tags"]):
+        return case
+    return {
+        key: tags if key == "tags" else value
+        for key, value in case.items()
+        if key != "tags" or tags
+    }
 
 
 def _token(key: str | int) -> str:
