@@ -30,6 +30,24 @@ pub use spill::{GROK_SPILL_LIMIT, GrokSpillReader};
 
 const POLICY_BLOCK_REASON: &str = "Blocked by Gobby hook";
 
+/// Caller-confirmed durable retention of the full denial reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DenialReasonRetention {
+    DurablyRetained,
+}
+
+/// Render an intact reason within the provider budget.
+pub fn render_denial_reason(
+    reason: &str,
+    _retention: Option<DenialReasonRetention>,
+) -> Result<String, ContextError> {
+    if reason.chars().count() <= 256 {
+        Ok(reason.to_owned())
+    } else {
+        Err(ContextError::QueueUnavailable(vec!["denial reason".into()]))
+    }
+}
+
 const GROK_TOOL_NAMES: &[(&str, &str)] = &[
     ("run_terminal_command", "Bash"),
     ("run_terminal_cmd", "Bash"),
@@ -441,5 +459,34 @@ impl<'a> GrokAdapter<'a> {
             result.remove("decision");
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod denial_reason_tests {
+    use super::{ContextError, DenialReasonRetention, render_denial_reason};
+
+    #[test]
+    fn intact_reason_preserves_provider_budget_boundary() {
+        let reason = "é".repeat(256);
+        assert_eq!(render_denial_reason(&reason, None), Ok(reason));
+    }
+
+    #[test]
+    fn retained_reason_uses_complete_marker() {
+        let reason = "The requested operation is unavailable. ".repeat(10);
+        assert_eq!(
+            render_denial_reason(&reason, Some(DenialReasonRetention::DurablyRetained)),
+            Ok("Blocked by Gobby hook. Full denial reason retained.".into()),
+        );
+    }
+
+    #[test]
+    fn unavailable_retention_returns_typed_error() {
+        let reason = "The requested operation is unavailable. ".repeat(10);
+        assert_eq!(
+            render_denial_reason(&reason, None),
+            Err(ContextError::QueueUnavailable(vec!["denial reason".into()])),
+        );
     }
 }
