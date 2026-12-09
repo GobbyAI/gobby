@@ -7,6 +7,7 @@ mod families;
 pub mod handlers;
 pub mod host;
 pub mod llm;
+pub mod local_context;
 pub mod providers;
 pub mod registry;
 
@@ -22,6 +23,7 @@ pub use families::{AI, AI_EMBEDDING_SWITCH, DormantFamily, PROVIDERS};
 
 use config::{AiConfigSnapshot, SecretSource};
 use host::AiHost;
+use local_context::LocalContextService;
 use providers::version_gate::VersionGate;
 
 /// Local observation storage and the identity of the serving machine.
@@ -39,6 +41,7 @@ pub struct AiState {
     host: Arc<dyn AiHost>,
     version_gate: VersionGate,
     local_store: Option<LocalStore>,
+    local_context: Option<Arc<LocalContextService>>,
 }
 
 impl AiState {
@@ -57,17 +60,26 @@ impl AiState {
         host: Arc<dyn AiHost>,
         local_store: Option<LocalStore>,
     ) -> Arc<AiState> {
+        let local_context = local_store
+            .as_ref()
+            .map(|store| Arc::new(LocalContextService::new(store.clone(), host.clone())));
         Arc::new(AiState {
             config,
             secrets,
             host,
             version_gate: VersionGate::default(),
             local_store,
+            local_context,
         })
     }
 
     pub fn local_store(&self) -> Option<&LocalStore> {
         self.local_store.as_ref()
+    }
+
+    /// Local context service is available only for a serving state with persistent storage.
+    pub fn local_context(&self) -> Option<&Arc<LocalContextService>> {
+        self.local_context.as_ref()
     }
 
     /// The configuration snapshot published most recently, if one has been captured.

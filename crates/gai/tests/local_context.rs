@@ -13,6 +13,7 @@ use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
 use gobby_ai::llm::generation_router;
+use gobby_ai::local_context::LocalContextRoute;
 use gobby_ai::{AiState, LocalStore};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -179,6 +180,19 @@ struct Fixture {
     router: Router,
     host: Arc<LocalHost>,
     config: watch::Sender<Option<Arc<AiConfigSnapshot>>>,
+    state: Arc<AiState>,
+}
+
+impl Fixture {
+    fn context_route(&self, model: &str) -> LocalContextRoute {
+        let config = self.state.config().expect("fixture config");
+        let endpoint = config
+            .generation_endpoints()
+            .remove("fixture")
+            .expect("fixture endpoint");
+        LocalContextRoute::from_endpoint(MACHINE, "fixture", &endpoint, model, None)
+            .expect("fixture context route")
+    }
 }
 
 fn fixture(
@@ -208,9 +222,10 @@ fn fixture(
         None => AiState::new(config, Arc::new(NoSecrets), host.clone()),
     };
     Fixture {
-        router: generation_router(state),
+        router: generation_router(state.clone()),
         host,
         config: publisher,
+        state,
     }
 }
 
@@ -323,6 +338,7 @@ async fn generation_without_pool_skips_local_context_collectors() {
         ("ollama", &["POST /api/chat"][..]),
     ] {
         let mut fixture = fixture(protocol, None, None, false);
+        assert!(fixture.state.local_context().is_none());
         assert_eq!(
             generate(&mut fixture.router).await["text"],
             ANSWER,
@@ -566,6 +582,7 @@ async fn local_observation_transactions_match_python() {
         .expect("hold provider lock");
     let mut fixture = fixture("openai-compatible", Some(&pool), None, false);
     let host = fixture.host.clone();
+    drop(fixture.state);
     let generation = tokio::spawn(async move { generate(&mut fixture.router).await });
     // Confirm a real waiter in this fixture database rather than infer blocking
     // from elapsed time alone: under load a task may simply not have run yet.
@@ -694,11 +711,37 @@ async fn local_refresh_is_shared_and_best_effort() {
         rows(&pool, GENERIC_NAMESPACE).await[0]["context_length"],
         16384
     );
+    let route = fixture.context_route(MODEL);
+    let service = fixture
+        .state
+        .local_context()
+        .expect("local context service");
+    assert_eq!(
+        service
+            .get_observation(&route)
+            .await
+            .expect("fresh observation")
+            .effective_limit,
+        Some(16384)
+    );
 
     // Another service instance cannot reuse persisted evidence as current-process freshness.
     let mut another = self::fixture("openai-compatible", Some(&pool), None, false);
+    let other_service = another
+        .state
+        .local_context()
+        .expect("second context service");
+    assert!(other_service.get_observation(&route).await.is_none());
     assert_eq!(generate(&mut another.router).await["text"], ANSWER);
     assert_eq!(another.host.generic_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        other_service
+            .get_observation(&route)
+            .await
+            .expect("fresh second service observation")
+            .effective_limit,
+        Some(16384)
+    );
 
     let mut failure = self::fixture("openai-compatible", Some(&pool), None, true);
     assert_eq!(
@@ -743,6 +786,20 @@ async fn local_refresh_is_shared_and_best_effort() {
         "late obsolete observation cannot replace current route"
     );
     assert_eq!(latest[0]["context_length"], 4096);
+    let current_service = superseded
+        .state
+        .local_context()
+        .expect("updated context service");
+    assert!(current_service.get_observation(&route).await.is_none());
+    let current_route = superseded.context_route(NEW_MODEL);
+    assert_eq!(
+        current_service
+            .get_observation(&current_route)
+            .await
+            .expect("latest context observation")
+            .effective_limit,
+        Some(4096)
+    );
     drop(superseded);
     drop(failure);
     drop(another);

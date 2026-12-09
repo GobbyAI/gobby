@@ -2496,13 +2496,17 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "bytes",
+ "chrono",
  "gobby-core",
  "gobby-runtime",
  "gobby-test-support",
  "http-body-util",
+ "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
  "tower-service",
+ "url",
  "winapi-util",
 ]
 

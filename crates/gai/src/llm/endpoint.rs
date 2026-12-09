@@ -101,6 +101,17 @@ pub(super) async fn generate(
     } else {
         requested
     };
+    if let (Some(store), Some(service)) = (state.local_store(), state.local_context())
+        && let Some(route) = crate::local_context::LocalContextRoute::from_endpoint(
+            &store.machine_id,
+            name,
+            &endpoint,
+            &model,
+            None,
+        )
+    {
+        service.refresh(route).await;
+    }
     let images = match request.images.as_deref() {
         Some(images) if !images.is_empty() => prepare_image_inputs(images).await?,
         _ => Vec::new(),
