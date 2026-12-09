@@ -2761,6 +2761,7 @@ dependencies = [
  "postgres-openssl",
  "rand 0.8.6",
  "redis",
+ "regex",
  "reqwest",
  "schemars",
  "scrypt",

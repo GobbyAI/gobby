@@ -5,10 +5,12 @@
 //! capability matrix names one, so it is refused `route_not_permitted` before any liveness
 //! read, as Python's middleware refuses it (`tests/servers/routes/test_agents_routes.py`,
 //! `test_signed_spawned_agent_bearer_cannot_read_definition_credentials`). A credential whose
-//! lookup cannot be made is the shared 503 and is never admitted. Behind the front door, the
-//! family's own gate answers an admitted agent with Python's 403 (`agents.py:138-144`) and
-//! hands back every refusal the front door made. No family start hook runs here: the gate
-//! answers before any service exists, and no refused request is forwarded.
+//! lookup cannot be made is the shared 503 and is never admitted. The break-glass operator
+//! passes the gate and gets the typed unavailable while no handler serves the route, and is
+//! never forwarded. Behind the front door, the family's own gate answers an admitted agent
+//! with Python's 403 (`agents.py:138-144`) and hands back every refusal the front door made.
+//! No family start hook runs here: the gate answers before any service exists, and no
+//! refused request is forwarded.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -18,12 +20,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
+use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
 use gobby_core::admission::{
     ADMISSION_UNAVAILABLE, Admission, AgentClaims, Caller, LOGIN_GUIDANCE, REQUEST_REJECTED,
     Refusal,
 };
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::grant::{DirectConnections, managed_direct_grant};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::auth::{AuthState, KeyResolver, ResolveFuture};
@@ -54,6 +58,8 @@ const ID: &str = "6f000000-0000-4000-8000-000000000001";
 const DETAIL: &str = "Agent API tokens cannot access agent definitions";
 /// How long a refused request is watched for a late backend dial.
 const QUIET: Duration = Duration::from_millis(200);
+/// The answer an admitted operator gets on a definition route no handler serves yet.
+const UNWIRED: &str = "definition_route_unavailable";
 
 /// Every method and path the definition routes answer (`agents.py:181-581`, `:836`).
 fn claimed() -> Vec<(Method, String)> {
@@ -257,6 +263,14 @@ async fn send(door: &FrontDoor, request: Request<Body>) -> (u16, Value) {
     read(door.handle(request, peer(), false).await).await
 }
 
+/// One front-door row: its label, the door, the request headers and the expected answer.
+type DoorRow<'a> = (
+    &'a str,
+    &'a FrontDoor,
+    Vec<(&'a str, &'a str)>,
+    (u16, Value),
+);
+
 /// The family's own answer to `request`, which carries the admission under test.
 async fn gate(state: &FrontDoorState, request: Request<Body>) -> (u16, Value) {
     let label = format!("{} {}", request.method(), request.uri());
@@ -266,8 +280,8 @@ async fn gate(state: &FrontDoorState, request: Request<Body>) -> (u16, Value) {
     }
 }
 
-fn agent() -> Admission {
-    Admission::Admitted(Caller::Agent(AgentClaims {
+fn claims() -> AgentClaims {
+    AgentClaims {
         kind: "agent_run".into(),
         session_id: SESSION.into(),
         project_id: PROJECT.into(),
@@ -276,7 +290,25 @@ fn agent() -> Admission {
         managed_execution_id: None,
         iat: 0,
         exp: 0,
-    }))
+    }
+}
+
+fn agent() -> Admission {
+    Admission::Admitted(Caller::Agent(claims()))
+}
+
+/// A runtime grant admitted with `bearer` as the credential that presented it.
+fn runtime_grant(bearer: GrantBearer) -> Admission {
+    let grant = managed_direct_grant(
+        PROJECT,
+        MACHINE,
+        &DirectConnections::postgres("postgresql://fixture@127.0.0.1:1/fixture"),
+    );
+    Admission::Admitted(Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+        principal: grant.principal.clone(),
+        grant,
+        bearer,
+    })))
 }
 
 /// The shared 503 a credential gets when its lookup cannot be made.
@@ -309,7 +341,13 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for (method, path) in claimed() {
-        let rows: [(&str, &FrontDoor, Vec<(&str, &str)>, (u16, Value)); 4] = [
+        let rows: [DoorRow<'_>; 5] = [
+            (
+                "the break-glass operator reaches the gate and no handler yet",
+                &native,
+                vec![("x-gobby-break-glass", BREAK_GLASS)],
+                refused(503, REQUEST_REJECTED, UNWIRED),
+            ),
             (
                 "a live agent bearer is off the capability matrix",
                 &native,
@@ -352,15 +390,35 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
     // Behind the front door the gate answers every claimed route itself: Python's 403 for an
     // admitted agent, the front door's own refusal handed back, the login guidance for a
     // caller the front door did not authenticate, and the shared 503 for a request the front
-    // door never admitted.
+    // door never admitted. Python's guard alone would give a rejected or missing credential
+    // its 403, but Python's auth middleware refuses both first with the same 401s
+    // (`src/gobby/servers/auth_service.py:358`), so the HTTP answers match. An agent renewal
+    // gets the agent's 403. A runtime grant cannot reach these routes, since the family binds
+    // no grant row; the gate refuses one whatever credential presented it, so a grant
+    // presented by break-glass gets the 403 too, a fail-closed answer on an unreachable state.
     let gate_state = state(backend);
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for (method, path) in claimed() {
-        let rows: [(&str, Option<Admission>, (u16, Value)); 5] = [
+        let rows: [(&str, Option<Admission>, (u16, Value)); 8] = [
             (
                 "an admitted agent",
                 Some(agent()),
+                (403, json!({"detail": DETAIL})),
+            ),
+            (
+                "an agent renewal",
+                Some(Admission::Admitted(Caller::AgentRenewal(claims()))),
+                (403, json!({"detail": DETAIL})),
+            ),
+            (
+                "a runtime grant presented by an agent",
+                Some(runtime_grant(GrantBearer::Agent(claims()))),
+                (403, json!({"detail": DETAIL})),
+            ),
+            (
+                "a runtime grant presented by break-glass, fail closed on an unreachable state",
+                Some(runtime_grant(GrantBearer::BreakGlass)),
                 (403, json!({"detail": DETAIL})),
             ),
             (

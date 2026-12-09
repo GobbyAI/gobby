@@ -239,6 +239,9 @@ fn agent_export_yaml_preserves_document_type_values_and_key_order() {
         .unwrap()
         .extend(body.document_body().as_object().unwrap().clone());
     let yaml = body.export_yaml().unwrap();
+    assert!(yaml.starts_with("type: agent\n"));
+    assert!(yaml.contains("word: 'yes'"));
+    assert!(yaml.contains("number: '0123'"));
     let actual: Value = serde_yaml::from_str(&yaml).unwrap();
     assert_eq!(actual, expected);
     assert_eq!(
