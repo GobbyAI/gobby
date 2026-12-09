@@ -1,6 +1,7 @@
 //! Task read routing through the real front door, against recorded Python answers.
 //!
-//! Every test builds its doors over the compiled `FAMILIES` with the `tasks` entry of the
+//! Every test builds its doors over the compiled `FAMILIES` plus the Tasks family, which the
+//! activation commit registers in `FAMILIES`, with the `tasks` entry of the
 //! `front_door.routes` map set as the case needs, a family context whose serve pool reads an
 //! isolated, seeded run database, and a fake Python backend that answers the recorded Python
 //! response and logs each request it receives. The doors are driven in-process with
@@ -38,7 +39,7 @@ use gobby_core::family::lifecycle::start_families;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions as ContextExtensions};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BROWSER_COOKIE_PREFIX, BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -83,13 +84,21 @@ use crate::fixture_database::migrated_database;
 use crate::http_replay::normalize::{document_rules, sort_collections};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
-/// The `front_door.routes` key of the native Tasks family. Commit 6 registers a family of this
-/// name in `FAMILIES`; until then the key names no family and the table ignores it.
+/// The `front_door.routes` key of the native Tasks family.
 const TASKS: &str = "tasks";
 /// The path prefix the Tasks family owns.
 const TASKS_PREFIX: &str = "/api/tasks";
 /// The MCP servers whose read tools the Tasks family contributes to the production registry.
 const TASK_SERVERS: [&str; 3] = ["gobby-tasks", "gobby-tasks-ops", "gobby-hub"];
+
+/// The route families this suite mounts: the compiled `FAMILIES` plus the Tasks family. The
+/// activation commit registers the Tasks family in `FAMILIES` and drops this list; until then a
+/// production door has no Tasks family, so its `/api/tasks` requests stay with Python.
+fn task_families() -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
+    let mut families = FAMILIES.to_vec();
+    families.push(&gobby_tasks::family::TASKS);
+    families
+}
 
 /// The Host every request carries and the loopback peer it arrives from.
 const HOST: &str = "127.0.0.1:60887";
@@ -1196,7 +1205,7 @@ impl Harness {
             .map(|backend| (TASKS.to_owned(), backend))
             .into_iter()
             .collect();
-        let families = mount.families(FAMILIES);
+        let families = mount.families(&task_families());
         let tasks_entries: Vec<_> = activation_plan(&families, &routes)
             .into_iter()
             .filter(|entry| entry.family.name() == TASKS)
@@ -2901,7 +2910,7 @@ fn tasks_default_routing_stays_proxy() {
             );
         }
 
-        for family in FAMILIES {
+        for family in task_families() {
             if family
                 .prefixes()
                 .iter()
