@@ -24,6 +24,13 @@ use config::{AiConfigSnapshot, SecretSource};
 use host::AiHost;
 use providers::version_gate::VersionGate;
 
+/// Local observation storage and the identity of the serving machine.
+#[derive(Clone)]
+pub struct LocalStore {
+    pub pool: Arc<Pool>,
+    pub machine_id: String,
+}
+
 /// The shared state of the AI family: the published configuration, the secret source and the
 /// host seam that every provider call and child process goes through.
 pub struct AiState {
@@ -31,7 +38,7 @@ pub struct AiState {
     secrets: Arc<dyn SecretSource>,
     host: Arc<dyn AiHost>,
     version_gate: VersionGate,
-    serve_pool: Option<Arc<Pool>>,
+    local_store: Option<LocalStore>,
 }
 
 impl AiState {
@@ -43,24 +50,24 @@ impl AiState {
         Self::with_serve_pool(config, secrets, host, None)
     }
 
-    /// Construct family state with the daemon's optional serve pool.
+    /// Construct family state with the daemon's optional local observation store.
     pub fn with_serve_pool(
         config: watch::Receiver<Option<Arc<AiConfigSnapshot>>>,
         secrets: Arc<dyn SecretSource>,
         host: Arc<dyn AiHost>,
-        serve_pool: Option<Arc<Pool>>,
+        local_store: Option<LocalStore>,
     ) -> Arc<AiState> {
         Arc::new(AiState {
             config,
             secrets,
             host,
             version_gate: VersionGate::default(),
-            serve_pool,
+            local_store,
         })
     }
 
-    pub fn serve_pool(&self) -> Option<Arc<Pool>> {
-        self.serve_pool.clone()
+    pub fn local_store(&self) -> Option<&LocalStore> {
+        self.local_store.as_ref()
     }
 
     /// The configuration snapshot published most recently, if one has been captured.
