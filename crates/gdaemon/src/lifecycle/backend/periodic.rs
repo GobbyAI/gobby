@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
@@ -91,6 +92,8 @@ pub(super) struct LeaseWork {
     cron_lease: Mutex<Option<Arc<CronLease>>>,
     /// The families this process runs Native; only their family-gated natives bind.
     native_families: BTreeSet<&'static str>,
+    /// The process's family context, which every native constructor receives.
+    family: Option<FamilyContext>,
 }
 
 impl LeaseWork {
@@ -110,6 +113,7 @@ impl LeaseWork {
             cron_source: None,
             cron_lease: Mutex::new(None),
             native_families: BTreeSet::new(),
+            family: None,
         }
     }
 }
@@ -124,7 +128,7 @@ fn daemon_lease(
     entries: &[NativeEntry],
     native_families: &BTreeSet<&'static str>,
     fence: Option<&WriteFence>,
-    _family: Option<&FamilyContext>,
+    family: Option<&FamilyContext>,
     native_cron: bool,
 ) -> (Arc<Registry>, AdmissionDeps) {
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
@@ -163,8 +167,8 @@ fn daemon_lease(
             database_url: &database_url,
             home,
             fence,
-            family: None,
-            clock: None,
+            family,
+            clock: Some(SystemTime::now),
         },
         native_families,
         deps.hub,
@@ -203,27 +207,29 @@ fn bind_natives(
             );
             continue;
         }
-        let bound = (entry.construct)(context)
-            .map_err(anyhow::Error::from)
-            .and_then(|step| {
-                registry
-                    .bind_native(entry.step, step)
-                    .map_err(|refused| anyhow::anyhow!("{refused:?}"))
-            });
-        match bound {
-            Ok(()) => {
-                if let Some(resolve) = entry.cadence {
-                    registry.set_captured_cadence(entry.group, resolve);
-                }
-                if let Some(ready) = entry.ready {
-                    registry.set_ready(entry.group, ready);
-                }
-            }
-            Err(error) => tracing::warn!(
+        // A constructor's error may carry the database URL or another credential, so the
+        // diagnostics name only the step and which stage refused it.
+        let Ok(step) = (entry.construct)(context) else {
+            tracing::warn!(
                 target: "gobby.lifecycle",
-                "periodic native {} unbound: {error:#}",
+                "periodic native {} unbound: its constructor failed",
                 entry.step
-            ),
+            );
+            continue;
+        };
+        if registry.bind_native(entry.step, step).is_err() {
+            tracing::warn!(
+                target: "gobby.lifecycle",
+                "periodic native {} unbound: the registry refused the binding",
+                entry.step
+            );
+            continue;
+        }
+        if let Some(resolve) = entry.cadence {
+            registry.set_captured_cadence(entry.group, resolve);
+        }
+        if let Some(ready) = entry.ready {
+            registry.set_ready(entry.group, ready);
         }
     }
 }
@@ -254,8 +260,13 @@ impl BackendSupervisor {
     /// Binds each lease's family-gated periodic natives for the families `activation`
     /// resolves to Native. Without it, or for a family under Proxy or Compare, such a step
     /// stays unbound and the worker keeps running it.
-    pub fn with_native_families<S>(mut self, activation: &[ActivationEntry<S>]) -> Self {
+    pub fn with_native_families<S>(
+        mut self,
+        ctx: &FamilyContext,
+        activation: &[ActivationEntry<S>],
+    ) -> Self {
         self.lease_work.native_families = native_families(activation);
+        self.lease_work.family = Some(ctx.clone());
         self
     }
 
@@ -297,7 +308,7 @@ impl BackendSupervisor {
                 NATIVE_STEPS,
                 &self.lease_work.native_families,
                 self.fence.as_ref(),
-                None,
+                self.lease_work.family.as_ref(),
                 source.is_some(),
             ),
             LeaseSource::Given { build, deps } => (build(), *deps),
