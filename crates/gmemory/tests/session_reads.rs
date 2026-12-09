@@ -71,6 +71,31 @@ async fn summary_memory_snippets_match_python() {
     )
     .await;
     assert_eq!(summary_context(&pool, id(SESSION)).await, "");
+    execute(
+        &db,
+        format!(
+            r#"
+        UPDATE memories SET tags = '[1e400]' WHERE source_session_id = '{SESSION}'
+        AND content = 'older-4';
+    "#
+        ),
+    )
+    .await;
+    assert_eq!(summary_context(&pool, id(SESSION)).await, "");
+
+    // Python only joins arrays; valid non-array JSON keeps its original text.
+    execute(
+        &db,
+        format!(
+            r#"
+        UPDATE memories SET tags = '1e400' WHERE source_session_id = '{SESSION}'
+        AND content = 'older-4';
+    "#
+        ),
+    )
+    .await;
+    lines[19] = format!("- [fact] older-4 (tags: 1{})", "0".repeat(400));
+    assert_eq!(summary_context(&pool, id(SESSION)).await, lines.join("\n"));
 }
 
 #[tokio::test]
