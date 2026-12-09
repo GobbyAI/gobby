@@ -94,7 +94,16 @@
           "data": []
         }
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "refreshed": false,
+          "requests": [
+            "GET https://openrouter.ai/api/v1/models"
+          ],
+          "registry_url": "https://openrouter.ai/api/v1/models",
+          "rows": []
+        }
+      }
     },
     {
       "id": "metadata_duplicate_context",
@@ -124,7 +133,28 @@
           ]
         }
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "refreshed": true,
+          "requests": [
+            "GET https://openrouter.ai/api/v1/models"
+          ],
+          "registry_url": "https://openrouter.ai/api/v1/models",
+          "rows": [
+            [
+              "fixture/model",
+              2000,
+              100,
+              false,
+              null,
+              null,
+              null,
+              null,
+              "registry"
+            ]
+          ]
+        }
+      }
     }
   ]
 }

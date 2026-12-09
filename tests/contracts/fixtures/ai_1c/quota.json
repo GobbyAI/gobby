@@ -1766,7 +1766,63 @@
       "kind": "vector",
       "target": "tests.contracts.test_ai_1c_recording:quota_pane_generations",
       "kwargs": {},
-      "expect": {}
+      "expect": {
+        "result": {
+          "admitted": [
+            true,
+            false,
+            true,
+            true
+          ],
+          "writes": [
+            {
+              "observed_at": "2026-08-04T12:00:00+00:00",
+              "written": true
+            },
+            {
+              "observed_at": "2026-08-04T12:00:00.000001+00:00",
+              "written": true
+            },
+            {
+              "observed_at": "2026-08-04T12:00:00.000002+00:00",
+              "written": true
+            },
+            {
+              "observed_at": "2026-08-04T12:00:00.000003+00:00",
+              "written": true
+            }
+          ],
+          "row": {
+            "state": "available",
+            "observed_at": "2026-08-04T12:00:00.000003+00:00",
+            "windows": [],
+            "reason": null,
+            "source_version": "unknown",
+            "details": {
+              "quota_components": {},
+              "pane_hints": {},
+              "quota_alerts": {},
+              "pane_hint_alerts": {
+                "generations": {
+                  "live": {
+                    "digests": [
+                      "918c951a1c0cfdcc81633db6272321eb00d6d7add637730b6f99c32f32d8075f"
+                    ],
+                    "owner": "owner-a"
+                  },
+                  "other": {
+                    "digests": [
+                      "918c951a1c0cfdcc81633db6272321eb00d6d7add637730b6f99c32f32d8075f"
+                    ],
+                    "owner": "owner-b"
+                  }
+                },
+                "notified_at": "2026-08-04T12:00:00+00:00"
+              }
+            }
+          }
+        }
+      }
     }
   ]
 }

@@ -324,7 +324,24 @@
           }
         }
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "run": [
+                "agy",
+                "--output-format",
+                "json",
+                "models"
+              ]
+            }
+          ],
+          "raised": {
+            "type": "RuntimeError",
+            "message": "fixture source unavailable"
+          }
+        }
+      }
     },
     {
       "id": "collector_claude_ok",
@@ -794,7 +811,29 @@
           }
         }
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "effort-docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/effort.md"
+            },
+            {
+              "fetch": "model-config",
+              "url": "https://code.claude.com/docs/en/model-config.md"
+            },
+            {
+              "fetch": "models-overview",
+              "url": "https://platform.claude.com/docs/en/about-claude/models/overview.md"
+            }
+          ],
+          "raised": {
+            "type": "ClaudeSourceError",
+            "message": "Claude source 'models-overview' failed: fetch failed: RuntimeError: fixture source unavailable",
+            "source_key": "models-overview"
+          }
+        }
+      }
     },
     {
       "id": "collector_codex_ok",
@@ -1070,7 +1109,20 @@
           }
         }
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "app-server-model-list"
+            }
+          ],
+          "raised": {
+            "type": "CodexSourceError",
+            "message": "Codex source 'app-server-model-list' failed: model/list failed: fixture source unavailable",
+            "source_key": "app-server-model-list"
+          }
+        }
+      }
     },
     {
       "id": "collector_droid_ok",
@@ -1326,7 +1378,20 @@
           }
         }
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "factory-models",
+              "url": "https://docs.factory.ai/models.md"
+            }
+          ],
+          "raised": {
+            "type": "DroidSourceError",
+            "message": "factory-models: fetch failed: RuntimeError: fixture source unavailable"
+          }
+        }
+      }
     },
     {
       "id": "collector_grok_ok",
@@ -1614,7 +1679,20 @@
           ]
         }
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "local-model-discovery"
+            }
+          ],
+          "raised": {
+            "type": "GrokSourceError",
+            "message": "Grok source 'local-model-discovery' failed: fixture source unavailable",
+            "source_key": "local-model-discovery"
+          }
+        }
+      }
     },
     {
       "id": "refresh_prepare_seed",

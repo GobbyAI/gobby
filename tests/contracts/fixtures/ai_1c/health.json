@@ -8,7 +8,25 @@
       "kwargs": {
         "mode": "pending"
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "pending": [
+            {
+              "name": "local",
+              "protocol": "openai-compatible",
+              "provider_label": "OpenAI Compatible",
+              "wire_api": "chat-completions",
+              "api_base": "http://127.0.0.1:1/v1",
+              "model": "fixture-a",
+              "healthy": false,
+              "served_model": null,
+              "model_count": null,
+              "error": "probe pending"
+            }
+          ],
+          "calls": []
+        }
+      }
     },
     {
       "id": "health_failure",
@@ -17,7 +35,44 @@
       "kwargs": {
         "mode": "failure"
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "pending": [
+            {
+              "name": "local",
+              "protocol": "openai-compatible",
+              "provider_label": "OpenAI Compatible",
+              "wire_api": "chat-completions",
+              "api_base": "http://127.0.0.1:1/v1",
+              "model": "fixture-a",
+              "healthy": false,
+              "served_model": null,
+              "model_count": null,
+              "error": "probe pending"
+            }
+          ],
+          "between": [],
+          "final": [
+            {
+              "name": "local",
+              "protocol": "openai-compatible",
+              "provider_label": "OpenAI Compatible",
+              "wire_api": "chat-completions",
+              "api_base": "http://127.0.0.1:1/v1",
+              "model": "fixture-a",
+              "healthy": false,
+              "served_model": null,
+              "model_count": null,
+              "error": "fixture probe unavailable"
+            }
+          ],
+          "calls": [
+            [
+              "fixture-a"
+            ]
+          ]
+        }
+      }
     },
     {
       "id": "health_config_epoch",
@@ -26,7 +81,60 @@
       "kwargs": {
         "mode": "epoch"
       },
-      "expect": {}
+      "expect": {
+        "result": {
+          "pending": [
+            {
+              "name": "local",
+              "protocol": "openai-compatible",
+              "provider_label": "OpenAI Compatible",
+              "wire_api": "chat-completions",
+              "api_base": "http://127.0.0.1:1/v1",
+              "model": "fixture-a",
+              "healthy": false,
+              "served_model": null,
+              "model_count": null,
+              "error": "probe pending"
+            }
+          ],
+          "between": [
+            {
+              "name": "local",
+              "protocol": "openai-compatible",
+              "provider_label": "OpenAI Compatible",
+              "wire_api": "chat-completions",
+              "api_base": "http://127.0.0.1:1/v1",
+              "model": "fixture-b",
+              "healthy": false,
+              "served_model": null,
+              "model_count": null,
+              "error": "probe pending"
+            }
+          ],
+          "final": [
+            {
+              "name": "local",
+              "protocol": "openai-compatible",
+              "provider_label": "OpenAI Compatible",
+              "wire_api": "chat-completions",
+              "api_base": "http://127.0.0.1:1/v1",
+              "model": "fixture-b",
+              "healthy": true,
+              "served_model": "fixture-b",
+              "model_count": 1,
+              "error": null
+            }
+          ],
+          "calls": [
+            [
+              "fixture-a"
+            ],
+            [
+              "fixture-b"
+            ]
+          ]
+        }
+      }
     }
   ]
 }
