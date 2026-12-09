@@ -2,9 +2,10 @@
 //! end of the subject or before a final newline, and `\Z` only at the very end. Both native
 //! engines read `$` as the very end and lack Python's `\Z`, so `compile()` rewrites them first.
 //!
-//! A `$` that ends the pattern at top level, with no top-level alternation, becomes a trailing
-//! `(\n)?\z` group that the compiled pattern hides, so the linear engine still serves it. Any
-//! other end anchor becomes the lookahead `(?=\n?\z)`, which only the fallback engine accepts.
+//! When every top-level branch ends in a top-level `$` and the pattern has no other `$`, those
+//! anchors become one trailing `(\n)?\z` group around the whole pattern, which the compiled
+//! pattern hides, so the linear engine still serves it. Any other `$` becomes the lookahead
+//! `(?=\n?\z)`, which only the fallback engine accepts.
 //! A `$` inside a class, after an escape, in a comment or under the multiline flag is left as
 //! Python reads it.
 
@@ -46,22 +47,22 @@ impl Edit {
 }
 
 pub(super) fn python_anchors(pattern: &str) -> Anchored<'_> {
-    let (edits, top_level_alternation) = scan(pattern.as_bytes());
+    let (edits, branch_ends) = scan(pattern.as_bytes());
     if edits.is_empty() {
         return Anchored {
             pattern: Cow::Borrowed(pattern),
             final_newline: false,
         };
     }
-    let ends = edits
-        .iter()
-        .filter(|edit| matches!(edit, Edit::End { .. }))
-        .count();
-    let final_newline = !top_level_alternation
-        && ends == 1
-        && edits.iter().any(
-            |edit| matches!(edit, Edit::End { at, top_level: true } if *at + 1 == pattern.len()),
-        );
+    let mut ends = edits.iter().filter_map(|edit| match *edit {
+        Edit::End { at, top_level } => Some((at, top_level)),
+        Edit::StrictEnd(_) => None,
+    });
+    // Each top-level branch, in order, ends in its own top-level `$`, and no other `$` exists.
+    let final_newline = branch_ends.iter().all(|&branch_end| {
+        ends.next()
+            .is_some_and(|(at, top_level)| top_level && at + 1 == branch_end)
+    }) && ends.next().is_none();
     let mut rewritten = String::with_capacity(pattern.len() + 16);
     if final_newline {
         rewritten.push_str("(?:");
@@ -90,10 +91,11 @@ pub(super) fn python_anchors(pattern: &str) -> Anchored<'_> {
     }
 }
 
-/// The end anchors of `pattern` in order, and whether it alternates at top level.
-fn scan(pattern: &[u8]) -> (Vec<Edit>, bool) {
+/// The end anchors of `pattern` in order, and where each top-level branch ends: at each
+/// top-level `|`, then at the end of the pattern.
+fn scan(pattern: &[u8]) -> (Vec<Edit>, Vec<usize>) {
     let mut edits = Vec::new();
-    let mut top_level_alternation = false;
+    let mut branch_ends = Vec::new();
     let mut scopes = vec![Flags::default()];
     let mut rest = pattern;
     while let Some((&byte, tail)) = rest.split_first() {
@@ -138,7 +140,9 @@ fn scan(pattern: &[u8]) -> (Vec<Edit>, bool) {
                 tail
             }
             (b'|', tail) => {
-                top_level_alternation |= scopes.len() == 1;
+                if scopes.len() == 1 {
+                    branch_ends.push(at);
+                }
                 tail
             }
             (b'#', tail) if flags.verbose => tail
@@ -155,7 +159,8 @@ fn scan(pattern: &[u8]) -> (Vec<Edit>, bool) {
             (_, tail) => tail,
         };
     }
-    (edits, top_level_alternation)
+    branch_ends.push(pattern.len());
+    (edits, branch_ends)
 }
 
 /// An inline flag group after `(?`: its flags, whether they scope a group (`(?m:`) rather than
@@ -193,6 +198,11 @@ mod tests {
             (r"(?:^git push)(\n)?\z".into(), true)
         );
         assert_eq!(rewritten("a|b$"), (r"a|b(?=\n?\z)".into(), false));
+        assert_eq!(rewritten("^a$|^b$"), (r"(?:^a|^b)(\n)?\z".into(), true));
+        assert_eq!(
+            rewritten("a$b|c$"),
+            (r"a(?=\n?\z)b|c(?=\n?\z)".into(), false)
+        );
         assert_eq!(rewritten("(a$)"), (r"(a(?=\n?\z))".into(), false));
     }
 
