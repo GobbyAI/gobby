@@ -170,8 +170,19 @@ pub async fn admit_team<P: AdmissionRecords + TeamTreeEffects + ?Sized>(
         .acquire_landing_lock(&landing_lock_key(&caller.project_id))
         .await?;
     // Admission may have waited while its execution stopped or its admit row changed, so the
-    // caller is verified again under the lock (ruling cf66ca6d), before the task is reread.
-    let caller = team_caller(ports, request).await?;
+    // caller is verified again under the lock (ruling cf66ca6d), before the task is reread. It
+    // must still belong to the project whose lock is held (ruling efc2b75c).
+    let rechecked = team_caller(ports, request).await?;
+    if rechecked.project_id != caller.project_id {
+        return refuse(
+            Code::TeamCallerInvalid,
+            format!(
+                "caller session {} changed project while admission waited",
+                request.caller_session_id
+            ),
+        );
+    }
+    let caller = rechecked;
     // Admission may have waited while the task was closed or escalated.
     let task = open_task(ports, &request.task, &caller.project_id).await?;
     let own = recorded_team(Some(&caller.step));
