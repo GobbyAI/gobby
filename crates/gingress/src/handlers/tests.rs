@@ -303,8 +303,16 @@ fn agent_run_terminal_outcomes_with_mock_port() {
                 persisted_status: "completed".to_owned(),
             })),
         ),
-        (TerminalAction::Fail { reason: "example" }, "fail: example", Ok(None)),
-        (TerminalAction::Complete, "complete", Err(LifecycleError::Unavailable)),
+        (
+            TerminalAction::Fail { reason: "example" },
+            "fail: example",
+            Ok(None),
+        ),
+        (
+            TerminalAction::Complete,
+            "complete",
+            Err(LifecycleError::Unavailable),
+        ),
     ] {
         let port = FakeTerminalPort {
             requests: RefCell::new(Vec::new()),

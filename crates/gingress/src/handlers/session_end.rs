@@ -80,3 +80,35 @@ pub fn enqueue_auto_link(
         _ => AutoLinkOutcome::Skipped,
     }
 }
+
+/// Provisional local AG-2 contract; confirm with the owning service before binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalAction<'a> {
+    Complete,
+    Fail { reason: &'a str },
+}
+
+/// Already-resolved metadata for the local contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AgentRunTerminationRequest<'a> {
+    pub run_id: &'a str,
+    pub session_id: &'a str,
+    pub action: TerminalAction<'a>,
+    pub result: Option<&'a str>,
+    pub tool_calls_count: u64,
+    pub turns_used: u64,
+}
+
+/// Persisted status reported by the eventual owner, not inferred by ingress.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunTerminalOutcome {
+    pub persisted_status: String,
+}
+
+/// Provisional async port shape only. No service is bound here.
+pub trait AgentRunTermination {
+    fn terminate(
+        &self,
+        request: AgentRunTerminationRequest<'_>,
+    ) -> impl std::future::Future<Output = Result<Option<RunTerminalOutcome>, LifecycleError>>;
+}
