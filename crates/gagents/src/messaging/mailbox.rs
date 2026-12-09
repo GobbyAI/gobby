@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -42,55 +42,110 @@ pub trait WakeDispatcher: Send + Sync {
 
 /// In-process mailbox service; external sender and recipient admission is separate.
 pub struct Mailbox {
-    _pool: Arc<Pool>,
-    _dispatcher: Arc<dyn WakeDispatcher>,
+    pool: Arc<Pool>,
+    dispatcher: Arc<dyn WakeDispatcher>,
 }
 
 impl Mailbox {
     pub fn new(pool: Arc<Pool>, dispatcher: Arc<dyn WakeDispatcher>) -> Self {
-        Self {
-            _pool: pool,
-            _dispatcher: dispatcher,
-        }
+        Self { pool, dispatcher }
     }
 
-    pub async fn get(&self, _id: Uuid) -> Result<Option<Message>, DomainError> {
-        Ok(None)
+    pub async fn get(&self, id: Uuid) -> Result<Option<Message>, DomainError> {
+        self.pool
+            .transaction(None, async |tx| get_in(tx, id).await)
+            .await
+            .map_err(DomainError::internal)
     }
 
-    pub async fn pending(&self, _session_id: Uuid) -> Result<Vec<Message>, DomainError> {
-        Ok(Vec::new())
+    pub async fn pending(&self, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
+        self.pool
+            .transaction(None, async |tx| pending_in(tx, session_id).await)
+            .await
+            .map_err(DomainError::internal)
     }
 
-    pub async fn pending_count(&self, _session_id: Uuid) -> Result<u64, DomainError> {
-        Ok(0)
+    pub async fn pending_count(&self, session_id: Uuid) -> Result<u64, DomainError> {
+        let count = self
+            .pool
+            .transaction(None, async |tx| pending_count_in(tx, session_id).await)
+            .await
+            .map_err(DomainError::internal)?;
+        u64::try_from(count).map_err(DomainError::internal)
     }
 
-    pub async fn has_pending(&self, _session_id: Uuid) -> Result<bool, DomainError> {
-        Ok(false)
+    pub async fn has_pending(&self, session_id: Uuid) -> Result<bool, DomainError> {
+        self.pool
+            .transaction(None, async |tx| has_pending_in(tx, session_id).await)
+            .await
+            .map_err(DomainError::internal)
     }
 
     pub async fn latest_from_sender(
         &self,
-        _session_id: Uuid,
+        session_id: Uuid,
     ) -> Result<Option<Message>, DomainError> {
-        Ok(None)
+        self.pool
+            .transaction(None, async |tx| latest_from_sender_in(tx, session_id).await)
+            .await
+            .map_err(DomainError::internal)
     }
 
-    /// Persist already-resolved rows atomically, then dispatch eligible committed wakes.
+    /// Persist already-resolved rows atomically, then dispatch committed wakes.
     pub(crate) async fn persist_and_dispatch(
         &self,
-        _messages: &[Message],
+        messages: &[Message],
     ) -> Result<Vec<WakeOutcome>, DomainError> {
-        Ok(Vec::new())
+        self.pool
+            .transaction(None, async |tx| {
+                for message in messages {
+                    insert_in(tx, message).await?;
+                }
+                Ok::<_, TransactionError>(())
+            })
+            .await
+            .map_err(DomainError::internal)?;
+        self.dispatch_mailbox_wakes(messages).await
     }
 
-    /// Dispatch a set of already committed message rows.
+    /// Re-read authoritative committed rows before dispatching owed wakes.
     pub async fn dispatch_mailbox_wakes(
         &self,
-        _messages: &[Message],
+        messages: &[Message],
     ) -> Result<Vec<WakeOutcome>, DomainError> {
-        Ok(Vec::new())
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = messages.iter().map(|message| message.id).collect();
+        let owed = self
+            .pool
+            .transaction(None, async |tx| {
+                tx.query_as::<Message>(
+                    "SELECT * FROM inter_session_messages
+                     WHERE id = ANY($1) AND delivered_at IS NULL
+                       AND metadata_json ->> 'wake_requested' = 'true'
+                     ORDER BY array_position($1, id)",
+                    &[&ids],
+                )
+                .await
+            })
+            .await
+            .map_err(DomainError::internal)?;
+        if owed.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.dispatcher.dispatch(&owed).await {
+            Ok(outcomes) => Ok(outcomes),
+            Err(_) => Ok(owed
+                .iter()
+                .map(|message| WakeOutcome {
+                    message_id: message.id,
+                    session_id: message.to_session,
+                    delivered: false,
+                    details: json!({"error_code": "wake_dispatch_failed"}),
+                })
+                .collect()),
+        }
     }
 }
 
