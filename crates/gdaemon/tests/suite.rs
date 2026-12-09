@@ -117,6 +117,9 @@ mod heartbeat;
 #[path = "hooks_ingress.rs"]
 mod hooks_ingress;
 
+#[path = "hooks_node.rs"]
+mod hooks_node;
+
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 
