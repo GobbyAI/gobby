@@ -19,7 +19,12 @@ def record(
     difference: str | None = None,
     native_matches: tuple[bool, ...] | None = None,
     native_verbose: bool = False,
+    compiled_engine: str | None = None,
 ) -> None:
+    # A difference row records the raw engine's own reading and, apart from it, the engine
+    # compile() chooses to give the pattern Python's reading.
+    if (difference is None) != (compiled_engine is None):
+        raise SystemExit(f"{row_id}: a difference row and only one names its compiled engine")
     try:
         compiled = re.compile(pattern)
     except re.PatternError:
@@ -37,19 +42,20 @@ def record(
     elif native_matches is None:
         assert python_matches is not None
         native_matches = tuple(python_matches)
-    ROWS.append(
-        {
-            "id": row_id,
-            "pattern": pattern,
-            "difference": difference,
-            "verbose": verbose,
-            "subjects": subjects,
-            "python_compile": python_compile,
-            "python_matches": python_matches,
-            "native_engine": engine,
-            "native_matches": native_matches,
-        }
-    )
+    row: dict[str, object] = {
+        "id": row_id,
+        "pattern": pattern,
+        "difference": difference,
+        "verbose": verbose,
+        "subjects": subjects,
+        "python_compile": python_compile,
+        "python_matches": python_matches,
+        "native_engine": engine,
+        "native_matches": native_matches,
+    }
+    if compiled_engine is not None:
+        row["compiled_engine"] = compiled_engine
+    ROWS.append(row)
 
 
 def main() -> None:
@@ -67,6 +73,7 @@ def main() -> None:
         "linear",
         ("foo\n", "foo", "fooz"),
         difference="final-newline-anchor",
+        compiled_engine="linear",
         native_matches=(False, True, False),
     )
     record("unicode-decimal", r"\d", "linear", ("٣", "3", "Ⅲ", "x"))
@@ -76,6 +83,7 @@ def main() -> None:
         "incompatible",
         ("٣", "3"),
         difference="unicode-decimal-ascii-scope",
+        compiled_engine="linear",
     )
     record(
         "information-separators",
@@ -83,6 +91,7 @@ def main() -> None:
         "linear",
         ("\x1c", "\x1d", "\x1e", "\x1f", " ", "x"),
         difference="unicode-whitespace-information-separators",
+        compiled_engine="linear",
         native_matches=(False, False, False, False, True, False),
     )
     record("verbose-comment", "(?x) f o o # a comment\n b a r", "linear", ("foobar", "foo bar"))
@@ -92,6 +101,7 @@ def main() -> None:
         "linear",
         (" ", "a", "x"),
         difference="verbose-character-class-space",
+        compiled_engine="linear",
         native_matches=(False, True, False),
     )
     record(
@@ -100,6 +110,7 @@ def main() -> None:
         "incompatible",
         (" 3", " ٣", "x3"),
         difference="verbose-with-python-ascii-scope",
+        compiled_engine="linear",
     )
     # Invalid source around a trailing or inner `$` or `\Z` stays refused after the end-anchor
     # rewrite.

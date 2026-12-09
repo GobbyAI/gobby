@@ -479,6 +479,25 @@ REGEX_CATEGORIES = (
     # simple folding adds only U+017F and U+212A, so no row pins the lane matching more.
     ("regex-fold-dotted-i", "printf İ", r"(?i)^printf [a-z]$", None, True),
     ("regex-fold-dotless-i-exemption", "printf ı", r"^printf", r"(?i)^printf [a-z]$", False),
+    # ASCII with IGNORECASE folds ASCII letters only: a non-ASCII character matches only
+    # itself. Each form blocks its first subject and grants no exemption on its second.
+    *(
+        row
+        for key, pattern, blocked, kept in (
+            ("k", r"(?ai)^printf k$", "K", "\N{KELVIN SIGN}"),
+            ("s", r"(?ai)^printf s$", "S", "\N{LATIN SMALL LETTER LONG S}"),
+            ("class", r"(?ai)^printf [a-z]$", "K", "\N{KELVIN SIGN}"),
+            ("negated-class", r"(?ai)^printf [^a-z]$", "\N{KELVIN SIGN}", "K"),
+            ("latin-literal", "(?ai)^printf é$", "é", "É"),
+            ("kelvin-literal", "(?ai)^printf \N{KELVIN SIGN}$", "\N{KELVIN SIGN}", "k"),
+            ("scoped-ascii", r"(?i)^printf (?a:k)$", "K", "\N{KELVIN SIGN}"),
+            ("scoped-fold", r"(?a)^printf (?i:s)$", "S", "\N{LATIN SMALL LETTER LONG S}"),
+        )
+        for row in (
+            (f"ascii-fold-{key}", f"printf {blocked}", pattern, None, True),
+            (f"ascii-fold-{key}-exemption", f"printf {kept}", r"^printf", pattern, True),
+        )
+    ),
     # regex inline IGNORECASE on caseless symbols, as 3.14 reads them.
     ("regex-fold-version-ellipsis-class", "printf …", r"(?i)^printf [.…]$", None, True),
     ("regex-fold-version-box-class", "printf ━", r"(?i)^printf [─━]$", None, True),

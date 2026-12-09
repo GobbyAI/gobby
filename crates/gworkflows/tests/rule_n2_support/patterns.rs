@@ -179,10 +179,16 @@ fn compiled_patterns_reuse_and_reject() {
         let id = &row["id"];
         let pattern = &row["pattern"];
         let verbose = &row["verbose"];
-        let expected_compile = if row["native_engine"] == "incompatible" {
+        // A difference row names the engine compile() chooses apart from the raw engine's.
+        let engine = if row["difference"].is_null() {
+            &row["native_engine"]
+        } else {
+            &row["compiled_engine"]
+        };
+        let expected_compile = if engine == "incompatible" {
             json!({"err": "incompatible", "verbose": verbose})
         } else {
-            json!({"engine": row["native_engine"], "verbose": verbose})
+            json!({"engine": engine, "verbose": verbose})
         };
         assert_eq!(
             compile(&json!({"pattern": pattern})),
@@ -190,12 +196,12 @@ fn compiled_patterns_reuse_and_reject() {
             "{id}: compile"
         );
 
-        // compile() gives a user pattern's `$` Python's meaning, so the lane reads that
-        // difference row as Python does; the raw engine's own reading stays recorded.
-        let lane_matches = if row["difference"] == "final-newline-anchor" {
-            &row["python_matches"]
-        } else {
+        // compile() gives a user pattern Python's meaning, so the lane reads every difference
+        // row as Python does; the raw engine's own reading stays recorded.
+        let lane_matches = if row["difference"].is_null() {
             &row["native_matches"]
+        } else {
+            &row["python_matches"]
         };
         if let Some(matches) = lane_matches.as_array() {
             assert!(

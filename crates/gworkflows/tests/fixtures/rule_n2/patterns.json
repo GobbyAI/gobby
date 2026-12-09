@@ -114,7 +114,8 @@
         false,
         true,
         false
-      ]
+      ],
+      "compiled_engine": "linear"
     },
     {
       "id": "unicode-decimal",
@@ -157,7 +158,8 @@
         true
       ],
       "native_engine": "incompatible",
-      "native_matches": null
+      "native_matches": null,
+      "compiled_engine": "linear"
     },
     {
       "id": "information-separators",
@@ -189,7 +191,8 @@
         false,
         true,
         false
-      ]
+      ],
+      "compiled_engine": "linear"
     },
     {
       "id": "verbose-comment",
@@ -232,7 +235,8 @@
         false,
         true,
         false
-      ]
+      ],
+      "compiled_engine": "linear"
     },
     {
       "id": "verbose-python-ascii-decimal-scope",
@@ -251,7 +255,8 @@
         false
       ],
       "native_engine": "incompatible",
-      "native_matches": null
+      "native_matches": null,
+      "compiled_engine": "linear"
     },
     {
       "id": "anchor-unclosed-group",
