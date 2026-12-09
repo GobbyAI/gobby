@@ -12,16 +12,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use gobby_agents::messaging::admission::{
     DefinitionFacts, MessagingService, NO_RECIPIENTS, RECIPIENT_REFUSED, REFUSAL, Resolution,
     SENDER_MISMATCH, SeatFacts, SendFacts, SendMessage, Sender, Target, admits_sender,
     withheld_recipients,
 };
-use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome};
+use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome, acknowledge_in};
 use gobby_core::domain_error::DomainError;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::mcp::{LauncherScope, ToolCaller};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use mailbox_support::{Fixture, RecordingWake};
 use serde_json::{Map, Value, json};
@@ -657,5 +658,102 @@ async fn spawned_caller_sends_as_itself_only() -> Result<()> {
         .await?;
     assert_eq!(result.error_code, Some(SENDER_MISMATCH));
     assert!(rows(&fixture.client).await?.is_empty());
+    Ok(())
+}
+
+/// Insert one message row from `from` to `to`, already delivered when `delivered`.
+async fn stored(client: &Client, from: Uuid, to: Uuid, delivered: bool) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO inter_session_messages
+                (id, from_session, to_session, content, priority, sent_at, message_type,
+                 delivered_at)
+             VALUES ($1, $2, $3, 'synthetic hello', 'normal', now(), 'message',
+                     CASE WHEN $4 THEN now() END)",
+            &[&id, &from, &to, &delivered],
+        )
+        .await?;
+    Ok(id)
+}
+
+async fn delivered_at(client: &Client, id: Uuid) -> Result<Option<DateTime<Utc>>> {
+    Ok(client
+        .query_one(
+            "SELECT delivered_at FROM inter_session_messages WHERE id = $1",
+            &[&id],
+        )
+        .await?
+        .get(0))
+}
+
+/// `acknowledge_in` in its own committed transaction; the marked ids, sorted.
+async fn acknowledge(pool: &Pool, session_id: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    let mut marked = pool
+        .transaction(None, async |tx| acknowledge_in(tx, session_id, ids).await)
+        .await?;
+    marked.sort();
+    Ok(marked)
+}
+
+/// Only the session's own undelivered rows are marked; another session's, already-delivered
+/// and unknown ids are skipped silently, and a repeated id counts once
+/// (`storage/inter_session_messages.py:343-363`).
+#[tokio::test]
+async fn acknowledge_marks_only_owned_undelivered() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (me, other) = (seat(None), seat(None));
+    let (to, foreign) = (me.session_id, other.session_id);
+    seed(&fixture.client, &[me, other]).await?;
+    let first = stored(&fixture.client, foreign, to, false).await?;
+    let second = stored(&fixture.client, foreign, to, false).await?;
+    let done = stored(&fixture.client, foreign, to, true).await?;
+    let theirs = stored(&fixture.client, to, foreign, false).await?;
+    let before = delivered_at(&fixture.client, done).await?;
+    let mut owned = vec![first, second];
+    owned.sort();
+    assert!(acknowledge(&fixture.pool, to, &[]).await?.is_empty());
+    let represented = [second, first, second, done, theirs, Uuid::new_v4()];
+    assert_eq!(acknowledge(&fixture.pool, to, &represented).await?, owned);
+    assert!(delivered_at(&fixture.client, first).await?.is_some());
+    assert!(delivered_at(&fixture.client, second).await?.is_some());
+    assert_eq!(
+        delivered_at(&fixture.client, done).await?,
+        before,
+        "an already-delivered row keeps its time"
+    );
+    assert_eq!(
+        delivered_at(&fixture.client, theirs).await?,
+        None,
+        "another session's row is untouched"
+    );
+    assert!(
+        acknowledge(&fixture.pool, to, &owned).await?.is_empty(),
+        "a second acknowledgment marks nothing"
+    );
+    Ok(())
+}
+
+/// `acknowledge_in` joins the caller's transaction and rolls back with it.
+#[tokio::test]
+async fn acknowledge_in_rolls_back_with_its_transaction() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let (me, other) = (seat(None), seat(None));
+    let (to, from) = (me.session_id, other.session_id);
+    seed(&fixture.client, &[me, other]).await?;
+    let id = stored(&fixture.client, from, to, false).await?;
+    let outcome = fixture
+        .pool
+        .transaction(None, async |tx| {
+            assert_eq!(acknowledge_in(tx, to, &[id]).await?, vec![id]);
+            Err::<(), _>(TransactionError::Aborted)
+        })
+        .await;
+    assert!(outcome.is_err());
+    assert_eq!(
+        delivered_at(&fixture.client, id).await?,
+        None,
+        "the rollback undoes the mark"
+    );
     Ok(())
 }

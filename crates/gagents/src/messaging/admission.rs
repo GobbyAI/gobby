@@ -432,3 +432,16 @@ async fn ensure_system_session_in(
     }
     Ok(())
 }
+
+/// Mark `represented_ids` delivered for `session_id` inside the caller's transaction
+/// (Python `mark_delivered_batch`, `storage/inter_session_messages.py:343-363`). Another
+/// session's, already-delivered and unknown ids are skipped; each marked id is returned once,
+/// in no specified order. `Err` is a storage failure only.
+pub async fn acknowledge_in(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    represented_ids: &[Uuid],
+) -> Result<Vec<Uuid>, TransactionError> {
+    let _ = (tx, session_id, represented_ids);
+    Ok(Vec::new())
+}
