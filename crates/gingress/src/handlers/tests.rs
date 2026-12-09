@@ -466,3 +466,63 @@ fn summary_generation_contract_with_mock_port() {
         assert_eq!(port.calls.lock().unwrap().as_slice(), &[session_id]);
     }
 }
+
+#[test]
+fn plan_archive_request_matches_terminal_epic_event() {
+    use serde_json::json;
+
+    use super::plan::{PlanArchiveRequest, plan_archive_request};
+
+    let cases = [
+        (
+            json!({
+                "event_type": "task_closed",
+                "task_ref": "#42",
+                "root_task_ref": "#1",
+                "project_id": "example",
+                "closure_reason": "completed"
+            }),
+            Some(("#42", Some("example"), "closed-completed")),
+        ),
+        (
+            json!({
+                "event_type": "",
+                "type": "task_closed",
+                "task_ref": null,
+                "root_task_ref": "#1",
+                "project_id": "  ",
+                "closure_reason": "",
+                "closed_reason": "cancelled"
+            }),
+            Some(("#1", None, "closed-cancelled")),
+        ),
+        (
+            json!({"status": "closed", "task_ref": " #7 ", "project_id": 12}),
+            Some((" #7 ", None, "closed")),
+        ),
+        (
+            json!({"event_type": "task_closed", "task_ref": "  ", "root_task_ref": "#1"}),
+            None,
+        ),
+        (
+            json!({"event_type": "task_closed", "task_ref": true, "root_task_ref": "#1"}),
+            None,
+        ),
+        (
+            json!({"event_type": "task_created", "type": "task_closed", "task_ref": "#1"}),
+            None,
+        ),
+        (json!({"status": "closed"}), None),
+    ];
+    for (event, expected) in cases {
+        assert_eq!(
+            plan_archive_request(event.as_object().unwrap()),
+            expected.map(|(task_ref, project_id, reason)| PlanArchiveRequest {
+                task_ref,
+                project_id,
+                reason: reason.to_owned(),
+            }),
+            "{event}"
+        );
+    }
+}
