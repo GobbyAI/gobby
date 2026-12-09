@@ -60,8 +60,13 @@ impl AgentRowMetadata<'_> {
 }
 
 /// Present a UTC timestamp at database microsecond precision in Python's ISO format.
-pub fn format_deleted_at(_at: &chrono::DateTime<chrono::Utc>) -> String {
-    String::new()
+pub fn format_deleted_at(at: &chrono::DateTime<chrono::Utc>) -> String {
+    let precision = if at.timestamp_subsec_micros() == 0 {
+        chrono::SecondsFormat::Secs
+    } else {
+        chrono::SecondsFormat::Micros
+    };
+    at.to_rfc3339_opts(precision, false)
 }
 
 pub struct AgentDefinitionBody {
