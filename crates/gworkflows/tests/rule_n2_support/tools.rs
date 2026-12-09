@@ -571,8 +571,8 @@ fn mutation_paths(data: Value) -> Value {
 /// Depth counts walk levels. An array or nested step adds one JSON level, so depth 126
 /// sits under the hook ingress's 128-level parse bound on those routes. A changes step adds
 /// two JSON levels, and content-126 passes 128 once the event wraps it, so those deep rows
-/// exist only on a Value built directly, as every row here is. The depth 1,000 row pins that 1,000 levels work and
-/// nothing panics.
+/// exist only on a Value built directly, as every row here is. The depth 1,000 row pins
+/// that 1,000 levels work and nothing panics.
 #[test]
 fn structured_mutation_paths_have_no_depth_cap() {
     let cases = ["array", "changes", "content", "nested"]

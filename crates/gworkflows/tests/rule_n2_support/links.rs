@@ -3,7 +3,7 @@
 //! every caller stays cautious, where Python kept the looping name literally.
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -413,6 +413,39 @@ fn hub_link_loop_leaves_uv_project_unproven() {
         ),
         // Control: the standalone project itself.
         ("project", lock(text(&uv)), mutation(false), mutation(false)),
+    ];
+    let mismatches = mismatches(rows);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Restores a locked directory's mode so the temp tree can be removed.
+struct Unlock(PathBuf);
+
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// A resolve error other than a loop keeps the name as spelled, as Python does, with no
+/// refusal: a regular file used as a directory component (ENOTDIR) and a link inside a
+/// mode-000 directory (EACCES).
+#[test]
+fn hub_link_resolve_errors_keep_the_literal_name() {
+    let tree = Tree::new();
+    let project = tree.project();
+    let plain = tree.file("project/plain.txt", "x");
+    let locked = tree.dir("locked");
+    tree.link("locked/inner", &project);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock directory");
+    let _unlock = Unlock(locked.clone());
+    let row = |id, target: PathBuf, touches| {
+        let event = write_event(&target, &project, Some(&project));
+        (id, event, mutation(touches), mutation(touches))
+    };
+    let rows = vec![
+        row("enotdir", plain.join("child.txt"), true),
+        row("eacces", locked.join("inner").join("file.txt"), false),
     ];
     let mismatches = mismatches(rows);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
