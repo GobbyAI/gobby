@@ -190,7 +190,10 @@ fn admission_only_accepts_current_owned_step() {
             | "not a pipeline source"
             | "no pipeline prefix"
             | "no caller project" => Some(not_child),
-            "execution not running" | "execution missing" => Some(not_running.as_str()),
+            // Python reads the execution within the caller's project.
+            "execution not running" | "execution missing" | "execution in another project" => {
+                Some(not_running.as_str())
+            }
             "no admit row" => Some(no_admit_row.as_str()),
             _ => None,
         };
@@ -308,6 +311,7 @@ fn admit_option_refusals_precede_the_lock() {
         Some(Code::TeamCallerInvalid),
         "{result:?}"
     );
+    assert!(fixture.writes().is_empty());
     let fixture = RecordedAdmission::base();
     fixture.edit(|state| state.tasks.values_mut().for_each(|task| task.closed = true));
     assert_eq!(
