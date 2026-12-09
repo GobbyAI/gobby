@@ -97,12 +97,13 @@ pub(super) fn backup(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
 /// The refusal of an operator tool to any other caller.
 const OPERATOR_ONLY: &str = "this task operation is restricted to the operator";
 
-/// Admits only the operator: an API key, the bootstrap key included, or an unconfined
-/// browser session. Sessions, agents and daemon-owned callers, and a call with no verified
-/// caller, are refused as `forbidden` before anything is read.
+/// Admits only the operator: a sessionless call from an API key, the bootstrap key included,
+/// or an unconfined browser session. A context that carries a session id resolves to the
+/// session, never the operator (plan 5.1.15). Sessions, agents and daemon-owned callers, and
+/// a call with no verified caller, are refused as `forbidden` before anything is read.
 fn operator_entitled(context: &ToolContext) -> Result<(), ToolError> {
-    match context.caller {
-        Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }) => Ok(()),
+    match (&context.session_id, &context.caller) {
+        (None, Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. })) => Ok(()),
         _ => Err(ToolError::Failed {
             code: DomainErrorClass::Forbidden.as_str().to_owned(),
             message: OPERATOR_ONLY.to_owned(),

@@ -72,14 +72,36 @@ fn timestamp(value: &Value) -> Value {
     parse_timestamp(value).map_or(Value::Null, |time| normalize_timestamp(time).into())
 }
 
-/// Restores `records` and returns the imported plus updated count.
-pub(super) async fn restore(pool: &Pool, records: &[Loaded]) -> Result<u64, WriteError> {
+/// Restores `records`, which [`super::load::load`] bound to project `owner`, and returns the
+/// imported plus updated count.
+pub(super) async fn restore(
+    pool: &Pool,
+    owner: Uuid,
+    records: &[Loaded],
+) -> Result<u64, WriteError> {
     pool.transaction(None, async |tx| {
         tx.execute("SET CONSTRAINTS ALL DEFERRED", &[]).await?;
         let mut tasks = HashMap::new();
         for row in tx.query(&format!("SELECT {META} FROM tasks"), &[]).await? {
             let (id, meta) = meta(&row)?;
             tasks.insert(id, meta);
+        }
+        // A restore writes only `owner`'s tasks: before any write, refuse a record whose id
+        // or parent names another project's task. Python does not check this.
+        let foreign = |id: Uuid| {
+            tasks
+                .get(&id)
+                .is_some_and(|meta| meta.project_id != Some(owner))
+        };
+        for record in records {
+            if Uuid::parse_str(record.id()).is_ok_and(foreign)
+                || uuid(&record.data["parent_id"]).is_some_and(foreign)
+            {
+                return Err(WriteError::Restore(format!(
+                    "Task backup record {} names a task outside project {owner}",
+                    record.id()
+                )));
+            }
         }
         let mut occupied: HashMap<Option<Uuid>, HashSet<i32>> = HashMap::new();
         let mut max_seq: HashMap<Option<Uuid>, i32> = HashMap::new();
@@ -122,6 +144,12 @@ pub(super) async fn restore(pool: &Pool, records: &[Loaded]) -> Result<u64, Writ
                     return Err(WriteError::Restore(format!("Locked task {id} disappeared")));
                 };
                 let (_, locked) = meta(&row)?;
+                if locked.project_id != Some(owner) {
+                    // Moved since the snapshot: refuse, which rolls back the evidence above.
+                    return Err(WriteError::Restore(format!(
+                        "Task {id} left project {owner} during restore"
+                    )));
+                }
                 *slot = locked.clone();
                 if keep_local {
                     continue;
@@ -172,13 +200,25 @@ pub(super) async fn restore(pool: &Pool, records: &[Loaded]) -> Result<u64, Writ
             } else {
                 // A new task keeps its backup sequence number when it is free.
                 let claimed = occupied.entry(project).or_default();
-                let seq = record
+                let free = record
                     .data
                     .get("seq_num")
                     .and_then(Value::as_i64)
                     .and_then(|seq| i32::try_from(seq).ok())
-                    .filter(|seq| !claimed.contains(seq))
-                    .unwrap_or_else(|| max_seq.get(&project).copied().unwrap_or_default() + 1);
+                    .filter(|seq| !claimed.contains(seq));
+                let seq = match free {
+                    Some(seq) => seq,
+                    None => max_seq
+                        .get(&project)
+                        .copied()
+                        .unwrap_or_default()
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            WriteError::Restore(format!(
+                                "No sequence number is left for restored task {id}"
+                            ))
+                        })?,
+                };
                 claimed.insert(seq);
                 let max = max_seq.entry(project).or_default();
                 *max = (*max).max(seq);

@@ -2,7 +2,7 @@
 //! before any database access. Every refusal is [`WriteError::Restore`] with Python's text.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::io::Read;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Map, Value};
@@ -93,14 +93,15 @@ fn repr(value: &Value) -> String {
     }
 }
 
-/// Reads and validates every line of the backup at `path`.
-pub(super) fn load(path: &Path) -> Result<Vec<Loaded>, WriteError> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        WriteError::Restore(format!(
-            "Failed to read task backup {}: {error}",
-            path.display()
-        ))
-    })?;
+/// Reads and validates every line of the admitted backup `file` of `project`. Every record
+/// must belong to `project`, so a restore never writes another project's task; Python's
+/// restore does not check this.
+pub(super) fn load(mut file: impl Read, project: Uuid) -> Result<Vec<Loaded>, WriteError> {
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| WriteError::Restore(format!("Failed to read task backup: {error}")))?;
+    let project = project.to_string();
+    let owner = Value::String(project.clone());
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     for (index, line) in text.lines().enumerate() {
@@ -118,6 +119,9 @@ pub(super) fn load(path: &Path) -> Result<Vec<Loaded>, WriteError> {
         let Value::Object(data) = parsed else {
             return Err(refuse("record must be an object".to_owned()));
         };
+        if data.get("project_id") != Some(&owner) {
+            return Err(refuse(format!("record must belong to project {project}")));
+        }
         records.push(record(data, &mut seen).map_err(refuse)?);
     }
     Ok(records)
@@ -258,9 +262,11 @@ fn record(data: Map<String, Value>, seen: &mut HashSet<String>) -> Result<Loaded
     let history = attestations(data.get("attestations"), &id)?;
     if let Some(seq) = data.get("seq_num")
         && !seq.is_null()
-        && !seq.as_i64().is_some_and(|seq| seq > 0)
+        && !seq
+            .as_i64()
+            .is_some_and(|seq| (1..=i64::from(i32::MAX)).contains(&seq))
     {
-        return Err("seq_num must be a positive integer".to_owned());
+        return Err("seq_num must be a positive integer within the stored range".to_owned());
     }
     Ok(Loaded {
         data,

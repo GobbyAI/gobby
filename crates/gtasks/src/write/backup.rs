@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use gobby_core::durable_file::{durable_replace, exclusive_file_lock};
+use gobby_core::files_home::{FilesHome, FilesHomeError, RelPath};
 use gobby_core::json::{Json, PYTHON, dumps};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
@@ -221,6 +222,12 @@ fn failed(error: impl Display) -> WriteError {
 /// histories reconcile independently (`TaskBackupManager.restore`,
 /// `sync/tasks.py:452-815`). A missing file is [`WriteError::BackupMissing`]. Returns the
 /// restored task count.
+///
+/// The file is read only through a held owner-private root (`files_home`): the gobby home for
+/// the default file, the containing directory for an explicit one. Every component below the
+/// root is opened without following a symlink, and only a regular file with one link is read,
+/// so the reader is the descriptor whose identity was checked. Only processes running as the
+/// daemon's uid can write under such a root. Python reads the path as given.
 pub async fn restore(
     pool: &Pool,
     home: &Path,
@@ -228,11 +235,38 @@ pub async fn restore(
     file: BackupFile<'_>,
 ) -> Result<u64, WriteError> {
     let path = file.path(home, project_id);
-    if !path.exists() {
-        return Err(WriteError::BackupMissing(path));
-    }
-    let records = tokio::task::spawn_blocking(move || load::load(&path))
-        .await
-        .map_err(|error| WriteError::Restore(error.to_string()))??;
-    restore::restore(pool, &records).await
+    let (root, relative) = match file {
+        BackupFile::Default => (
+            home.to_path_buf(),
+            format!("backups/{project_id}/tasks.jsonl"),
+        ),
+        BackupFile::Explicit(explicit) => {
+            let (Some(parent), Some(name)) = (explicit.parent(), explicit.file_name()) else {
+                return Err(WriteError::Restore(format!(
+                    "Task backup path {} names no file",
+                    explicit.display()
+                )));
+            };
+            (parent.to_path_buf(), name.to_string_lossy().into_owned())
+        }
+    };
+    let records = tokio::task::spawn_blocking(move || {
+        let refused = |error: FilesHomeError| match error {
+            FilesHomeError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                WriteError::BackupMissing(path.clone())
+            }
+            error => WriteError::Restore(format!(
+                "Task backup {} is not admitted: {error}",
+                path.display()
+            )),
+        };
+        let relative = RelPath::new(&relative).map_err(&refused)?;
+        let admitted = FilesHome::hold(&root)
+            .and_then(|held| held.open_read(&relative))
+            .map_err(&refused)?;
+        load::load(admitted.get(), project_id)
+    })
+    .await
+    .map_err(|error| WriteError::Restore(error.to_string()))??;
+    restore::restore(pool, project_id, &records).await
 }
