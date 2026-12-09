@@ -2804,6 +2804,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicase",
+ "uuid",
 ]
 
 [[package]]
