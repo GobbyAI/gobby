@@ -319,7 +319,7 @@ fn admitted_operator_callers_receive_ordinary_doctor_report() -> Result<()> {
                 .await?;
             assert_eq!(
                 report,
-                json!({"success":true,"orphan_dependencies":[],"invalid_projects":[],"cycles":[]})
+                json!({"orphan_dependencies":[],"invalid_projects":[],"cycles":[]})
             );
         }
         Ok(())
