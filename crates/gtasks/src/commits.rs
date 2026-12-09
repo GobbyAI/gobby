@@ -11,6 +11,8 @@ mod authority;
 mod history;
 mod service;
 
+pub use authority::{auto_link_commits, auto_link_session_commits};
+
 /// Inputs to a task-filtered or project-wide commit history scan.
 ///
 /// On the hook path the session is the ended session whose immutable event

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 use gobby_core::mcp::{ToolCaller, ToolContext};
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 
@@ -793,9 +793,13 @@ async fn owner_variables(
     })
 }
 
-/// The daemon's session-end auto-link (HOOK-1). The request names the ended session,
-/// whose immutable event supplied the project, machine and checkout; it takes no task
-/// filter. Admission precedes every Git call.
+/// The daemon-internal session-end auto-link lane (HOOK-1). No externally dispatched path
+/// may call it; tool calls go through [`auto_link_session_commits`].
+///
+/// Its provenance is the session record: the ended session must exist, its project and
+/// machine must match the request, the request takes no task filter, and the checkout must
+/// lie inside a registered root of that project on that machine. Admission precedes every
+/// Git call.
 pub async fn auto_link_commits(
     pool: &Pool,
     request: &AutoLinkRequest<'_>,
@@ -819,11 +823,11 @@ async fn auto_link(
     request: &AutoLinkRequest<'_>,
     git: &DaemonGit,
 ) -> Result<AutoLinkResult, CommitError> {
-    let _ = (pool, actor, request, git);
-    Err(refused(
-        "PENDING",
-        "HOOK-1 auto-link wrapper is not implemented.",
-    ))
+    let admitted = {
+        let client = pool.get().await.map_err(TransactionError::from)?;
+        authorize_auto_link(&client, actor, request).await?
+    }; // The connection returns to the pool before the service takes its own.
+    super::service::auto_link_authorized(pool, &admitted, request.since, git).await
 }
 
 #[cfg(test)]
