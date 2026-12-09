@@ -14,9 +14,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gobby_agents::messaging::admission::{
-    DefinitionFacts, MessagingService, NO_RECIPIENTS, RECIPIENT_REFUSED, REFUSAL, Resolution,
-    SENDER_MISMATCH, SeatFacts, SendFacts, SendMessage, Sender, Target, admits_sender,
-    withheld_recipients,
+    DefinitionFacts, DefinitionSource, MessagingService, NO_RECIPIENTS, RECIPIENT_REFUSED, REFUSAL,
+    Resolution, SENDER_MISMATCH, SeatFacts, SendFacts, SendMessage, Sender, Target, admits_sender,
+    durable_seats, withheld_recipients,
 };
 use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome, acknowledge_in};
 use gobby_core::domain_error::DomainError;
@@ -754,6 +754,192 @@ async fn acknowledge_in_rolls_back_with_its_transaction() -> Result<()> {
         delivered_at(&fixture.client, id).await?,
         None,
         "the rollback undoes the mark"
+    );
+    Ok(())
+}
+
+/// Enabled definitions by role; any other role is unresolved or disabled.
+struct FixtureDefinitions;
+
+impl DefinitionSource for FixtureDefinitions {
+    fn enabled<'a>(
+        &'a self,
+        role: &'a str,
+        _project_id: Uuid,
+    ) -> BoxFut<'a, Result<Option<DefinitionFacts>, DomainError>> {
+        Box::pin(async move {
+            Ok(match role {
+                "default" => Some(DefinitionFacts::default()),
+                role if role.starts_with("synthetic-") && role != "synthetic-missing" => {
+                    Some(definition(role))
+                }
+                _ => None,
+            })
+        })
+    }
+}
+
+/// A pinned resolution with seats read from the durable rows.
+struct DurableFacts {
+    resolution: Resolution,
+    pool: Arc<Pool>,
+}
+
+impl SendFacts for DurableFacts {
+    fn resolve<'a>(
+        &'a self,
+        _from_session: Uuid,
+        _target: &'a Target,
+        _project_id: Option<Uuid>,
+    ) -> BoxFut<'a, Result<Resolution, DomainError>> {
+        Box::pin(async move { Ok(self.resolution.clone()) })
+    }
+
+    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+        Box::pin(durable_seats(&self.pool, &FixtureDefinitions, ids))
+    }
+}
+
+/// One session row beside `anchor` (its machine and project), with an agent run when `run`,
+/// `agent_depth` = `depth` and the `_agent_type` session variable `role`.
+async fn durable(
+    client: &Client,
+    anchor: Uuid,
+    run: bool,
+    depth: Option<i32>,
+    role: Option<&str>,
+) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO sessions
+                (id, external_id, machine_id, source, project_id, status, agent_depth)
+             SELECT $1, $2, machine_id, 'codex', project_id, 'idle', $3
+             FROM sessions WHERE id = $4",
+            &[&id, &id.to_string(), &depth, &anchor],
+        )
+        .await?;
+    if run {
+        let run_id = Uuid::new_v4();
+        client
+            .execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt)
+                 SELECT $1, machine_id, id, 'codex', 'synthetic' FROM sessions WHERE id = $2",
+                &[&run_id, &anchor],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                &[&run_id, &id],
+            )
+            .await?;
+    }
+    if let Some(role) = role {
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+                 VALUES ($1, jsonb_build_object('_agent_type', $2::text))",
+                &[&id, &role],
+            )
+            .await?;
+    }
+    Ok(id)
+}
+
+fn facts(session_id: Uuid, operator_terminal: bool, role: Option<&str>) -> SeatFacts {
+    SeatFacts {
+        session_id,
+        operator_terminal,
+        definition: role.map(|role| match role {
+            "default" => DefinitionFacts::default(),
+            role => definition(role),
+        }),
+    }
+}
+
+/// Seat facts come from each session's own row: the operator terminal has no agent run, no
+/// depth and no seat role; a run, a depth or another role makes a seat; an unresolved or
+/// empty role has no definition; an id with no row is omitted
+/// (`agents/team_communications.py:31-51`).
+#[tokio::test]
+async fn durable_seats_match_python() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let anchor = seat(None).session_id;
+    seed(&fixture.client, &[facts(anchor, true, None)]).await?;
+    let client = &fixture.client;
+    let open = "synthetic-open-recipient";
+    let default = durable(client, anchor, false, None, Some("default")).await?;
+    let deep = durable(client, anchor, false, Some(1), None).await?;
+    let run_only = durable(client, anchor, true, Some(0), None).await?;
+    let spawned = durable(client, anchor, true, Some(1), Some(open)).await?;
+    let roled = durable(client, anchor, false, Some(0), Some(open)).await?;
+    let missing = durable(client, anchor, false, Some(0), Some("synthetic-missing")).await?;
+    let empty = durable(client, anchor, false, Some(0), Some("")).await?;
+    let mut expected = vec![
+        facts(anchor, true, None),
+        facts(default, true, Some("default")),
+        facts(deep, false, None),
+        facts(run_only, false, None),
+        facts(spawned, false, Some(open)),
+        facts(roled, false, Some(open)),
+        facts(missing, false, None),
+        facts(empty, false, None),
+    ];
+    expected.sort_by_key(|seat| seat.session_id);
+    let mut ids: Vec<Uuid> = expected.iter().map(|seat| seat.session_id).collect();
+    ids.push(Uuid::new_v4());
+    let mut seats = durable_seats(&fixture.pool, &FixtureDefinitions, &ids).await?;
+    seats.sort_by_key(|seat| seat.session_id);
+    assert_eq!(seats, expected, "a session with no row is omitted");
+    Ok(())
+}
+
+/// The operator terminal reaches a restricted seat; a spawned row with no resolved role is
+/// refused whether the gateway verified a session or an agent caller.
+#[tokio::test]
+async fn durable_seats_admit_by_row_for_both_caller_variants() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let operator = seat(None).session_id;
+    let machine = seed(&fixture.client, &[facts(operator, true, None)]).await?;
+    let client = &fixture.client;
+    let to = durable(
+        client,
+        operator,
+        false,
+        Some(0),
+        Some("synthetic-restricted-recipient"),
+    )
+    .await?;
+    let spawned = durable(client, operator, true, Some(1), None).await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(Arc::clone(&pool), Vec::new(), false);
+    let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), wake));
+    let send_facts = Arc::new(DurableFacts {
+        resolution: direct(to),
+        pool,
+    });
+    let service = MessagingService::new(mailbox, send_facts, machine);
+    let target = || Target::Session(to.to_string());
+    let admitted = service
+        .send(request(session_caller(operator), operator, target()))
+        .await?;
+    assert_eq!(admitted.error_code, None, "{:?}", admitted.error);
+    assert_eq!(admitted.recipient_session_ids, vec![to]);
+    let agent = ToolCaller::Agent {
+        session_id: spawned.to_string(),
+        user_id: None,
+        project_id: Uuid::nil().to_string(),
+        agent_run_id: Some("synthetic-run".into()),
+    };
+    for caller in [session_caller(spawned), agent] {
+        let refused = service.send(request(caller, spawned, target())).await?;
+        assert_eq!(refused.error_code, Some(RECIPIENT_REFUSED));
+    }
+    assert_eq!(
+        rows(&fixture.client).await?.len(),
+        1,
+        "only the operator's message is stored"
     );
     Ok(())
 }

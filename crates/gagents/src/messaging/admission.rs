@@ -8,7 +8,7 @@ use gobby_core::capabilities::holds_capability;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::mcp::ToolCaller;
-use gobby_core::postgres_pool::{LockTarget, Transaction, TransactionError};
+use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -456,4 +456,28 @@ pub async fn acknowledge_in(
     rows.iter()
         .map(|row| row.try_get(0).map_err(TransactionError::from))
         .collect()
+}
+
+/// Installed definitions by seat role (Python `resolve_agent_with_row`). `Ok(None)` when the
+/// role does not resolve or its definition is disabled; `Err` is a storage failure only.
+pub trait DefinitionSource: Send + Sync {
+    fn enabled<'a>(
+        &'a self,
+        role: &'a str,
+        project_id: Uuid,
+    ) -> BoxFut<'a, Result<Option<DefinitionFacts>, DomainError>>;
+}
+
+/// The seat facts of `ids`, each derived from that session's durable row whatever the
+/// caller variant (Python `_SEATS`, `operator_terminal` and `_definition`,
+/// `agents/team_communications.py:31-51`). The operator terminal is a row with no agent
+/// run, no depth and a role that is absent or `default`. An id with no row is omitted, so
+/// it stays an unknown seat; the order is unspecified.
+pub async fn durable_seats(
+    pool: &Pool,
+    definitions: &dyn DefinitionSource,
+    ids: &[Uuid],
+) -> Result<Vec<SeatFacts>, DomainError> {
+    let _ = (pool, definitions, ids);
+    Ok(Vec::new())
 }
