@@ -1188,6 +1188,66 @@ fn ping_carries_host_pid() {
 }
 
 #[test]
+fn ping_counts_live_frame_attachments_by_owner_kind() {
+    use gobby_terminal::protocol::{ClientMessage, ServerMessage};
+
+    let dir = temp_socket_dir();
+    let token = "control-token-frame-counts";
+    write_token(dir.path(), token);
+    std::fs::write(
+        dir.path().join("bootstrap.yaml"),
+        format!("api_key: {}\n", embed_support::LOCAL),
+    )
+    .expect("write isolated frame credentials");
+    let (mut child, mut requests) = authed(dir.path(), token);
+    let pane = committed_pane(
+        &mut child,
+        &mut requests,
+        1,
+        "frame-counts",
+        "exec sleep 60",
+    );
+    let (mut direct, _) = attach_input_frames(&child, &pane.host_terminal_id);
+    let mut observer = connect_ansi_frames(&child);
+    embed_support::write_msg(
+        &mut observer,
+        &ClientMessage::AttachTerminal {
+            host_terminal_id: pane.host_terminal_id,
+            reservation_id: Some(pane.reservation_id),
+        },
+    );
+    let attached = frame_reply(&mut observer);
+    assert!(
+        matches!(attached, ServerMessage::Attached { .. }),
+        "{attached:?}"
+    );
+
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(
+        ping["attachment_counts"],
+        json!({"total": 2, "direct": 1, "proxy": 0, "observer": 1})
+    );
+
+    embed_support::write_msg(&mut direct, &ClientMessage::Detach);
+    embed_support::write_msg(
+        &mut direct,
+        &ClientMessage::ReadText {
+            start_rows_from_live_edge: 0,
+            start_col: 0,
+            end_rows_from_live_edge: 0,
+            end_col: 0,
+        },
+    );
+    let after_detach = frame_reply(&mut direct);
+    assert!(matches!(after_detach, ServerMessage::Error { code, .. } if code == "attach_required"));
+    let ping = rpc(&mut requests, "ping", json!({}));
+    assert_eq!(
+        ping["attachment_counts"],
+        json!({"total": 1, "direct": 0, "proxy": 0, "observer": 1})
+    );
+}
+
+#[test]
 fn operation_seq_ledger_is_total() {
     let dir = temp_socket_dir();
     let token = "control-token-ledger";
