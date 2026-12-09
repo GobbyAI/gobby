@@ -247,3 +247,24 @@ fn auto_link_since_restricts_history() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn auto_link_resolves_decimal_task_numbers() -> Result<()> {
+    with_service(async |client, pool| {
+        let repo = Repo::new()?;
+        let sha = repo.commit(
+            "[seed-primary-#١] [seed-primary-#0] decimal references",
+            "2026-01-01T00:00:00Z",
+        )?;
+        let result = auto_link_authorized(&pool, &repo.admitted(), None, &repo.backend()).await?;
+        assert_eq!(
+            serde_json::to_value(&result)?,
+            json!({
+                "linked_tasks": {"#١": [&sha]}, "total_linked": 1,
+                "skipped": 1, "skipped_refs": {"#0": [&sha]},
+            })
+        );
+        assert_eq!(links(&client, ROOT).await?, json!([sha]));
+        Ok(())
+    })
+}
