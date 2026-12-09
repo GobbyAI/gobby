@@ -1,0 +1,10 @@
+{
+  "chunk": "AG-3",
+  "rows": [
+    {
+      "row": "Mailbox retention and zombie expiry clock",
+      "status": "done",
+      "evidence": "Coordinator ruling fdc3d2fc: native in-process maintenance accepts explicit cutoff and now timestamps; Python uses the database clock (CURRENT_TIMESTAMP / NOW() - ttl). The later scheduler owns clock selection. RED cb27fa7fb03ad397422ad82876b1949c22dd8601, order 147: three intended assertion failures."
+    }
+  ]
+}

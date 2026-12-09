@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
@@ -95,28 +95,45 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 
-    pub async fn pending_wakes(&self, _session_id: Uuid) -> Result<Vec<Message>, DomainError> {
-        Ok(Vec::new())
+    pub async fn pending_wakes(&self, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
+        self.pool
+            .transaction(None, async |tx| pending_wakes_in(tx, session_id).await)
+            .await
+            .map_err(DomainError::internal)
     }
 
     pub async fn wake_recipients(&self) -> Result<Vec<Uuid>, DomainError> {
-        Ok(Vec::new())
+        self.pool
+            .transaction(None, async |tx| wake_recipients_in(tx).await)
+            .await
+            .map_err(DomainError::internal)
     }
 
     pub async fn delete_delivered_before(
         &self,
-        _cutoff: DateTime<Utc>,
-        _limit: u64,
+        cutoff: DateTime<Utc>,
+        limit: u64,
     ) -> Result<u64, DomainError> {
-        Ok(0)
+        let limit = i64::try_from(limit).map_err(|_| {
+            DomainError::new(DomainErrorClass::Validation, "retention limit exceeds i64")
+        })?;
+        self.pool
+            .transaction(None, async |tx| {
+                delete_delivered_before_in(tx, cutoff, limit).await
+            })
+            .await
+            .map_err(DomainError::internal)
     }
 
     pub async fn expire_zombies(
         &self,
-        _now: DateTime<Utc>,
-        _cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+        cutoff: DateTime<Utc>,
     ) -> Result<u64, DomainError> {
-        Ok(0)
+        self.pool
+            .transaction(None, async |tx| expire_zombies_in(tx, now, cutoff).await)
+            .await
+            .map_err(DomainError::internal)
     }
 
     /// Persist already-resolved rows atomically, then dispatch committed wakes.
