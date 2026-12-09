@@ -28,8 +28,7 @@ fn terminal_redaction_scrubs_provider_tokens() {
 fn terminal_redaction_scrubs_aws_key_and_bearer() {
     // Assembled at runtime so the synthetic key id is not a literal for secret scanners.
     let key_id = ["AKIA", "ABCDEFGHIJKLMNOP"].concat();
-    let redacted =
-        redact_terminal_output(&format!("id {key_id} auth Bearer abcdefghijklmnop.qrs"));
+    let redacted = redact_terminal_output(&format!("id {key_id} auth Bearer abcdefghijklmnop.qrs"));
     assert!(!redacted.contains(&key_id), "{redacted}");
     assert_eq!(redacted, "id AKIA<redacted> auth Bearer <redacted>");
 }
@@ -49,20 +48,51 @@ fn terminal_redaction_scrubs_url_credentials() {
 #[test]
 fn terminal_redaction_scrubs_quoted_keys_and_short_values() {
     let cases: [(&str, &str, &str); 10] = [
-        (r#"{"password":"hunter2secret"}"#, "hunter2secret", r#"{"password":<redacted>}"#),
+        (
+            r#"{"password":"hunter2secret"}"#,
+            "hunter2secret",
+            r#"{"password":<redacted>}"#,
+        ),
         ("{'api_key': 'k3y 9'}", "k3y 9", "{'api_key': <redacted>}"),
-        ("password=secret123 next", "secret123", "password=<redacted> next"),
+        (
+            "password=secret123 next",
+            "secret123",
+            "password=<redacted> next",
+        ),
         ("token: ab1", "ab1", "token: <redacted>"),
-        ("client_secret=s3cr retry", "s3cr", "client_secret=<redacted> retry"),
+        (
+            "client_secret=s3cr retry",
+            "s3cr",
+            "client_secret=<redacted> retry",
+        ),
         ("password=ab;c,d} retry", "c,d", "password=<redacted> retry"),
-        (r#"{"password":"ab\"secretTAIL"}"#, "secretTAIL", r#"{"password":<redacted>}"#),
-        (r"{'token': 'ab\'secretTAIL'}", "secretTAIL", "{'token': <redacted>}"),
-        (r#"{"password":"ab\\"} next"#, "ab", r#"{"password":<redacted>} next"#),
-        (r#"body={"password":"hunter2 secretTAIL"#, "secretTAIL", r#"body={"password":<redacted>"#),
+        (
+            r#"{"password":"ab\"secretTAIL"}"#,
+            "secretTAIL",
+            r#"{"password":<redacted>}"#,
+        ),
+        (
+            r"{'token': 'ab\'secretTAIL'}",
+            "secretTAIL",
+            "{'token': <redacted>}",
+        ),
+        (
+            r#"{"password":"ab\\"} next"#,
+            "ab",
+            r#"{"password":<redacted>} next"#,
+        ),
+        (
+            r#"body={"password":"hunter2 secretTAIL"#,
+            "secretTAIL",
+            r#"body={"password":<redacted>"#,
+        ),
     ];
     for (text, secret, expected) in cases {
         let redacted = redact_terminal_output(text);
-        assert!(!redacted.contains(secret), "{secret} leaked from {text}: {redacted}");
+        assert!(
+            !redacted.contains(secret),
+            "{secret} leaked from {text}: {redacted}"
+        );
         assert_eq!(redacted, expected, "input {text}");
     }
 }
@@ -90,7 +120,10 @@ fn terminal_redaction_matches_python_order() {
     let text = "token: bearer ABCDEFGHIJKLMNOPQRST at /Users/sk-ABCDEFGHIJKLMNOPQRSTUV/x";
     let redacted = redact_terminal_output_with_home(text, Some(home));
     assert!(!redacted.contains("ABCDEFGHIJKLMNOPQRST"), "{redacted}");
-    assert_eq!(redacted, "token: <redacted> <redacted> at /Users/sk-<redacted>/x");
+    assert_eq!(
+        redacted,
+        "token: <redacted> <redacted> at /Users/sk-<redacted>/x"
+    );
 }
 
 #[test]

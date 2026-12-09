@@ -122,7 +122,10 @@ static TERMINAL_SECRET_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static
             // Bearer / Authorization tokens
             (r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{16,}", "${1} <redacted>"),
             // Credentials embedded in URLs, such as postgresql://user:pass@host
-            (r"(?i)\b([a-z][a-z0-9+.-]*://[^:/\s@]+:)[^@\s]+(@)", "${1}<redacted>${2}"),
+            (
+                r"(?i)\b([a-z][a-z0-9+.-]*://[^:/\s@]+:)[^@\s]+(@)",
+                "${1}<redacted>${2}",
+            ),
             // Secret-bearing key/value assignments, quoted JSON keys and prefixed keys
             // included. A quoted value is replaced whole (escaped quotes included, an
             // unterminated one runs to the end of the line); a bare value runs to
