@@ -25,6 +25,8 @@ const PROJECT: &str = "51000000-0000-4000-8000-000000000001";
 const AWAY: &str = "51000000-0000-4000-8000-000000000002";
 const SESSION: &str = "52000000-0000-4000-8000-000000000001";
 const AWAY_SESSION: &str = "52000000-0000-4000-8000-000000000002";
+const HOME_PARENT: &str = "52000000-0000-4000-8000-000000000004";
+const HOME_CHILD: &str = "52000000-0000-4000-8000-000000000005";
 const USER: &str = "53000000-0000-4000-8000-000000000001";
 const MACHINE: &str = "54000000-0000-4000-8000-000000000001";
 const CURRENT: &str = "/api/sessions/find_current";
@@ -78,6 +80,19 @@ fn agent() -> Caller {
 }
 
 fn fixture(duplicate: bool, test: impl AsyncFnOnce(Arc<Pool>)) {
+    let seed = if duplicate {
+        format!(
+            "DROP INDEX idx_sessions_unique;
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+            VALUES ('52000000-0000-4000-8000-000000000003', 'lookup-twin', '{MACHINE}', 'claude', '{PROJECT}', 2);"
+        )
+    } else {
+        String::new()
+    };
+    seeded(&seed, test);
+}
+
+fn seeded(seed: &str, test: impl AsyncFnOnce(Arc<Pool>)) {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated hub");
@@ -96,11 +111,10 @@ fn fixture(duplicate: bool, test: impl AsyncFnOnce(Arc<Pool>)) {
                    '{{"parent_pid":424242,"tmux_pane":"%synthetic"}}'::jsonb
             FROM (VALUES ('{SESSION}', '{PROJECT}'), ('{AWAY_SESSION}', '{AWAY}')) AS rows(row_id, project_id);
         "#)).expect("seed projects sharing external and terminal identities");
-        if duplicate {
-            client.batch_execute(&format!("DROP INDEX idx_sessions_unique;
-                INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
-                VALUES ('52000000-0000-4000-8000-000000000003', 'lookup-twin', '{MACHINE}', 'claude', '{PROJECT}', 2);"))
-                .expect("model duplicate canonical identity in the disposable database");
+        if !seed.is_empty() {
+            client
+                .batch_execute(seed)
+                .expect("apply the case seed in the disposable database");
         }
     }
     let pool = Arc::new(
@@ -323,6 +337,61 @@ fn confined_find_terminal_context_uses_verified_project() {
             foreign,
             "sessions_http_admission_post_sessions_find_by_terminal_context_managed_cookie",
         );
+    });
+}
+
+/// The home row's parent is a foreign-project session; a second home row has a home parent.
+fn parent_seed() -> String {
+    format!(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+        VALUES ('{HOME_PARENT}', 'lookup-home-parent', '{MACHINE}', 'claude', '{PROJECT}', 3, 'active');
+        INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, parent_session_id)
+        VALUES ('{HOME_CHILD}', 'lookup-home-child', '{MACHINE}', 'claude', '{PROJECT}', 4, 'active', '{HOME_PARENT}');
+        UPDATE sessions SET parent_session_id = '{AWAY_SESSION}' WHERE id = '{SESSION}';"
+    )
+}
+
+#[test]
+fn confined_lookup_hides_a_foreign_parent() {
+    seeded(&parent_seed(), async |pool| {
+        let router = native_router(&pool);
+        let confined = Admission::Admitted(confined());
+        let mut terminal =
+            recording("sessions_http_find_by_terminal_context")["request"]["body"].clone();
+        terminal
+            .as_object_mut()
+            .expect("terminal request object")
+            .remove("project_id");
+        // A confined reply names no parent outside the caller's project, as detail does.
+        for (path, body) in [
+            (CURRENT, current(None, "lookup-twin")),
+            (TERMINAL, terminal),
+        ] {
+            let (status, reply) = post(&router, path, confined.clone(), &body).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+            assert_eq!(reply["session"]["id"], SESSION, "{path}");
+            assert_eq!(reply["session"]["parent_session_id"], Value::Null, "{path}");
+        }
+        // A parent in the caller's project stays.
+        let (status, reply) = post(
+            &router,
+            CURRENT,
+            confined,
+            &current(None, "lookup-home-child"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["session"]["parent_session_id"], HOME_PARENT);
+        // An unconfined caller keeps Python's stored parent.
+        let (status, reply) = post(
+            &router,
+            CURRENT,
+            Admission::Admitted(key()),
+            &current(Some(PROJECT), "lookup-twin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["session"]["parent_session_id"], AWAY_SESSION);
     });
 }
 
