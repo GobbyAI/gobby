@@ -1672,6 +1672,7 @@ fn hub_bootstrap() -> HubDatabaseBootstrap {
         bind_host: "127.0.0.1".into(),
         daemon_port: 0,
         websocket_port: 0,
+        ui_port: 0,
         front_door: Default::default(),
     }
 }
@@ -1735,7 +1736,13 @@ async fn start_runtime_serving(
     let task = tokio::spawn(async move {
         runner
             .run(
-                supervisor, shutdown, bootstrap, terminals, owner_home, families, native_ws,
+                supervisor,
+                shutdown,
+                bootstrap,
+                terminals,
+                owner_home,
+                (families, Default::default()),
+                native_ws,
             )
             .await
     });

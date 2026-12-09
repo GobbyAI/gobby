@@ -16,12 +16,14 @@ use serde::Serialize;
 
 use crate::route_family::BoxFut;
 
+mod dispatch;
 pub mod grant;
 mod json_body;
 mod node;
 mod peer;
 mod selectors;
 
+pub use dispatch::{DispatchAuthority, InProcessDispatch, InProcessDispatchError};
 pub use json_body::{RepeatedJson, is_py_space, json_media_type, json_text, py_strip};
 pub use node::{
     ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
@@ -281,8 +283,8 @@ pub enum ListScope {
 }
 
 /// The object `lookup` resolves, with the project it belongs to (`None` for a global
-/// object), admitted for the caller of `parts`. A caller that was not admitted is refused
-/// before `lookup` runs. A confined caller is served an object of its own project or a
+/// object), admitted for the caller of `parts`. A caller that was not admitted, an expired
+/// agent bearer and a runtime grant are refused before `lookup` runs. A confined caller is served an object of its own project or a
 /// global one: an object of another project, an unresolved object and a failed lookup all
 /// read as missing, so the answer never reveals that an object exists. Every other caller
 /// is served what the lookup resolved, a missing object reading as missing and a failed
@@ -310,7 +312,7 @@ where
 
 /// The rows `lookup` returns for a [`ListScope`], each with the project it belongs to
 /// (`None` for a global row), filtered for the caller of `parts`. A caller that was not
-/// admitted is refused before `lookup` runs. A confined caller's lookup is asked for the
+/// admitted, an expired agent bearer and a runtime grant are refused before `lookup` runs. A confined caller's lookup is asked for the
 /// caller's project; its rows and the global rows are served and every row of another
 /// project is dropped. Every other caller's lookup is asked for every project and its rows
 /// are served as returned. A failed lookup reads as a 500.
@@ -338,10 +340,10 @@ fn visible(project: Option<&str>, claim: &str) -> bool {
     project.is_none_or(|project| project == claim)
 }
 
-/// The project a confined caller of `parts` is held to, `None` for any other admitted
-/// caller, or the refusal for a caller that was not admitted: the admission's own
-/// refusal, and the login guidance for an unauthenticated caller, since an object route
-/// never serves one.
+/// The project a confined caller of `parts` is held to, `None` for any other caller an
+/// object route serves, or the refusal for a caller it never serves: the admission's own
+/// refusal, the login guidance for an unauthenticated caller, `capability_expired` for an
+/// expired agent bearer and `route_not_permitted` for a runtime grant.
 fn guarded(parts: &Parts) -> Result<Option<&str>, Refusal> {
     match of(parts) {
         Admission::Rejected(refusal) => Err(refusal.clone()),
@@ -351,7 +353,26 @@ fn guarded(parts: &Parts) -> Result<Option<&str>, Refusal> {
         Admission::Admitted(Caller::BrowserConfined(confinement)) => {
             Ok(Some(confinement.project_id.as_str()))
         }
-        Admission::Admitted(_) => Ok(None),
+        Admission::Admitted(
+            Caller::ApiKey { .. }
+            | Caller::BreakGlass
+            | Caller::Browser { .. }
+            | Caller::Agent(_)
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. },
+        ) => Ok(None),
+        // An expired bearer renews only on the runtime handshake; on an object route it is
+        // the expired token it is.
+        Admission::Admitted(Caller::AgentRenewal(_)) => Err(Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("capability_expired"),
+        )),
+        // A runtime grant reaches only the routes its family binds, and an object route
+        // binds none.
+        Admission::Admitted(Caller::RuntimeGrant(_)) => Err(Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("route_not_permitted"),
+        )),
     }
 }
 

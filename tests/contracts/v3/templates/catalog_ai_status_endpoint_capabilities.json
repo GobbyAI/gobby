@@ -39,11 +39,6 @@
       "name": "pattern",
       "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
       "sample": "http://127.0.0.1:9"
-    },
-    "/response/body/capabilities/vision_extract/bindings/0/metadata/api_base": {
-      "name": "pattern",
-      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
-      "sample": "http://127.0.0.1:9"
     }
   },
   "mask": []
