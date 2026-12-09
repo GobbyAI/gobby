@@ -249,3 +249,36 @@ async fn usage_matches_python() {
     }
     assert_eq!(actual, expected, "ordinary capacity snapshot replay");
 }
+
+#[test]
+fn usage_instants_match_python_isoformat() {
+    // Python writes UTC isoformat, accepts legacy naive timestamps, and normalizes
+    // the AGY reporter's Z suffix and other aware timestamps to UTC.
+    for (input, expected) in [
+        ("2026-08-30T12:00:00+00:00", "2026-08-30T12:00:00+00:00"),
+        ("2026-08-27T08:53:33Z", "2026-08-27T08:53:33+00:00"),
+        ("2026-08-30T12:00:00", "2026-08-30T12:00:00+00:00"),
+        ("2026-08-30 12:00:00", "2026-08-30T12:00:00+00:00"),
+        ("2026-08-30T14:30:00+02:30", "2026-08-30T12:00:00+00:00"),
+        ("2026-08-30T09:30:00-02:30", "2026-08-30T12:00:00+00:00"),
+        (
+            "2026-08-30T12:00:00.123456+00:00",
+            "2026-08-30T12:00:00.123456+00:00",
+        ),
+        ("2026-08-30T12:00:00.1Z", "2026-08-30T12:00:00.100000+00:00"),
+        (
+            "2026-08-30T12:00:00.123456789Z",
+            "2026-08-30T12:00:00.123456+00:00",
+        ),
+        (
+            "2026-08-30T12:00:00,123456+00:00",
+            "2026-08-30T12:00:00.123456+00:00",
+        ),
+    ] {
+        assert_eq!(
+            Instant::parse(input).map(|instant| instant.to_string()),
+            Some(expected.to_owned()),
+            "UTC microsecond projection of {input}"
+        );
+    }
+}
