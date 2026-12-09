@@ -36,15 +36,24 @@ pub enum DenialReasonRetention {
     DurablyRetained,
 }
 
-/// Render an intact reason within the provider budget.
+/// The approximate denial reason budget, in characters.
+const DENIAL_REASON_LIMIT: usize = 256;
+
+/// A denial reason within the approximate 256-character budget, intact. A longer reason never shortens:
+/// with the caller's confirmed durable retention it renders as one whole marker, and without
+/// it the typed `QueueUnavailable` error returns so the caller keeps the block.
 pub fn render_denial_reason(
     reason: &str,
-    _retention: Option<DenialReasonRetention>,
+    retention: Option<DenialReasonRetention>,
 ) -> Result<String, ContextError> {
-    if reason.chars().count() <= 256 {
-        Ok(reason.to_owned())
-    } else {
-        Err(ContextError::QueueUnavailable(vec!["denial reason".into()]))
+    if reason.chars().count() <= DENIAL_REASON_LIMIT {
+        return Ok(reason.to_owned());
+    }
+    match retention {
+        Some(DenialReasonRetention::DurablyRetained) => Ok(format!(
+            "{POLICY_BLOCK_REASON}. Full denial reason retained."
+        )),
+        None => Err(ContextError::QueueUnavailable(vec!["denial reason".into()])),
     }
 }
 
