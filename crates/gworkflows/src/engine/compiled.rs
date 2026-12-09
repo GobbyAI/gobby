@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::condition::{Condition, ConditionError, helpers};
+use crate::condition::{Condition, ConditionError, FunctionSet, helpers};
 use crate::definitions::{
     DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
     RuleRepository, RuleTriggerEvent, StoredRule,
@@ -103,25 +103,34 @@ pub fn rule_functions(name: &str) -> bool {
     helpers::is_helper(name)
 }
 
-/// The condition helpers a closure-event rule may name: the non-builtin entries of Python's
-/// closure-policy helper contract (`build_closure_condition_helpers` in
-/// `src/gobby/tasks/closure_policy.py`). Declared for validation only; closure evaluation stays
-/// fail-closed until a native implementation exists.
+/// The functions a closure-event rule may call: exactly the keys of Python's closure-policy
+/// helper contract (`build_closure_condition_helpers` in `src/gobby/tasks/closure_policy.py`),
+/// builtins included. Declared for validation only; closure evaluation stays fail-closed until a
+/// native implementation exists.
 pub fn closure_functions(name: &str) -> bool {
     matches!(
         name,
-        "latest_attestation" | "paths_match" | "holds_capability" | "timestamp"
+        "latest_attestation"
+            | "any"
+            | "all"
+            | "len"
+            | "str"
+            | "int"
+            | "bool"
+            | "paths_match"
+            | "holds_capability"
+            | "timestamp"
     )
 }
 
-/// The helper vocabulary for a rule's conditions, chosen by its trigger event as Python's
-/// `_condition_functions` routes it: closure events use the closure-policy set, every other
-/// event the rule set.
-pub fn condition_functions(event: RuleTriggerEvent) -> fn(&str) -> bool {
+/// The vocabulary for a rule's conditions, chosen by its trigger event as Python's
+/// `_condition_functions` routes it: closure events admit exactly the closure-policy contract,
+/// every other event the rule helpers beside the core builtins.
+pub fn condition_functions(event: RuleTriggerEvent) -> FunctionSet {
     if event.is_closure() {
-        closure_functions
+        FunctionSet::exact(closure_functions)
     } else {
-        rule_functions
+        FunctionSet::with_builtins(rule_functions)
     }
 }
 
