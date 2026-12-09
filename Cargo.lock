@@ -2582,6 +2582,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-agents"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-ai"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "gobby-core",
+ "gobby-runtime",
+ "gobby-test-support",
+ "serde_json",
+ "tokio",
+ "winapi-util",
+]
+
+[[package]]
 name = "gobby-assets"
 version = "0.5.0"
 dependencies = [
@@ -2697,6 +2720,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-codeindex"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-code",
+ "gobby-core",
+ "gobby-runtime",
+ "gobby-test-support",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower-service",
+ "url",
+]
+
+[[package]]
 name = "gobby-core"
 version = "0.10.33"
 dependencies = [
@@ -2732,6 +2773,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "unicode_names2",
  "ureq",
  "urlencoding",
  "uuid",
@@ -2783,10 +2825,15 @@ dependencies = [
  "fancy-regex",
  "form_urlencoded",
  "futures-util",
+ "gobby-agents",
+ "gobby-ai",
+ "gobby-codeindex",
  "gobby-core",
  "gobby-cron",
+ "gobby-obs",
  "gobby-projects",
  "gobby-runtime",
+ "gobby-source",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2865,9 +2912,21 @@ dependencies = [
  "temp-env",
  "tempfile",
  "tokio",
- "unicode_names2",
  "ureq",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-obs"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "gobby-core",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio-postgres",
  "uuid",
 ]
 
@@ -2936,6 +2995,14 @@ dependencies = [
  "url",
  "uuid",
  "yaml_serde",
+]
+
+[[package]]
+name = "gobby-source"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
 ]
 
 [[package]]

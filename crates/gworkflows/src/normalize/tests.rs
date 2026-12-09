@@ -13,6 +13,8 @@ mod normalize_support;
 
 // The pair 6 entries are crate-private, so only the unit tests replay them. Declaring
 // the pair 6 support here keeps it out of the integration target, which cannot use it.
+#[path = "tests/mcp_wrapper.rs"]
+mod mcp_wrapper;
 #[path = "../../tests/normalize_support/pair6.rs"]
 mod normalize_pair6;
 #[path = "tests/pair10.rs"]
@@ -23,6 +25,8 @@ mod pair6;
 mod pair6_hand;
 #[path = "tests/pair8_hand.rs"]
 mod pair8_hand;
+#[path = "tests/tools.rs"]
+mod tools;
 
 use normalize_support::fixture::{self, Call, Route};
 
@@ -243,6 +247,32 @@ fn git_probes_pass_python_hardening() -> std::io::Result<()> {
     );
     assert_eq!(*observed.lock().expect("fixture mutex"), expected);
     assert!(node.is_complete());
+    Ok(())
+}
+
+/// Python's `Path.is_file` reads any stat error as absent, so an ancestor pyproject.toml
+/// that cannot be inspected would count as declaring no workspace. The port fails closed
+/// (coordinator ruling 4f496dcb): only a clean not-found is absent. A self-referencing
+/// link fails stat with ELOOP on every Unix.
+#[cfg(unix)]
+#[test]
+fn uv_uninspectable_pyproject_is_unproven() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = uv_project(root.path())?;
+    let directory = project.to_string_lossy();
+    let ancestor = root.path().join("pyproject.toml");
+    let absent = uv_targets(&directory, EpochScope::Local);
+    std::os::unix::fs::symlink("pyproject.toml", &ancestor)?;
+    let looped_ancestor = uv_targets(&directory, EpochScope::Local);
+    fs::remove_file(&ancestor)?;
+    let own = project.join("pyproject.toml");
+    fs::remove_file(&own)?;
+    std::os::unix::fs::symlink("pyproject.toml", &own)?;
+    let looped_own = uv_targets(&directory, EpochScope::Local);
+    assert_eq!(
+        (absent, looped_ancestor, looped_own),
+        (expected_lock(&directory), None, None)
+    );
     Ok(())
 }
 

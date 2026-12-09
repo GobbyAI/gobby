@@ -1,0 +1,1958 @@
+{
+ "cpython_version": "3.14.3",
+ "recursion_limit": 1000,
+ "rows": [
+  {
+   "id": "bfs_nested_after_top",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path as P\nif x:\n    P('a').touch()\nP('b').touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "b",
+      "a"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "ifexp_test_first",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nos.remove('b') if os.remove('t') else os.remove('c')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "t",
+      "b",
+      "c"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "dict_keys_first",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\n{os.remove('k1'): os.remove('v1'), os.remove('k2'): os.remove('v2')}"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "k1",
+      "k2",
+      "v1",
+      "v2"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "kw_defaults_before_defaults",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\ndef f(a=os.remove('A'), *, b=os.remove('B')):\n    pass"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "B",
+      "A"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "elif_nests",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nif a:\n    pass\nelif b:\n    pass\nelif c:\n    os.remove('deep')\nx = [[os.remove('mid')]]"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "mid",
+      "deep"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "else_inlines",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nif a:\n    pass\nelse:\n    os.remove('e')\nx = [os.remove('m')]"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "e",
+      "m"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "call_args_then_keywords",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nf(k=[os.remove('kw')], *[os.remove('st')])"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "st",
+      "kw"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "decorator_after_body",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\n@g(os.remove('d'))\ndef f(x=os.remove('p')):\n    os.remove('b')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "p",
+      "b",
+      "d"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "fstring_value",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nf\"{os.remove('f')}\""
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "f"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "fstring_spec",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nf\"{x:{os.remove('s')}}\" ; os.remove('t')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "t",
+      "s"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "dedupe",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nos.remove('a'); os.remove('b'); os.remove('a')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a",
+      "b"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "rename_pair",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nos.rename('s', 'd')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "s",
+      "d"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "shutil_copy_dest",
+   "entry": "python_source",
+   "input": {
+    "source": "import shutil\nshutil.copy('s', 'd')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "d"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_value_bound",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_value_rebound",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\np = Path('b')\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_value_escape",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\nq = p\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_replace_needs_path",
+   "entry": "python_source",
+   "input": {
+    "source": "x.replace('a', 'b')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "path_open_write",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\nPath('o').open('w')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "o"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_open_read",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\nprint(Path('o').open().read())"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "open_bytes_mode",
+   "entry": "python_source",
+   "input": {
+    "source": "open('f', b'r')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "f"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "open_read_mode",
+   "entry": "python_source",
+   "input": {
+    "source": "print(open('f', 'rb').read())"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "open_keyword_mode",
+   "entry": "python_source",
+   "input": {
+    "source": "open('f', mode='a')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "f"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "open_unknown_target",
+   "entry": "python_source",
+   "input": {
+    "source": "open(name, 'w')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "io_open",
+   "entry": "python_source",
+   "input": {
+    "source": "import io\nio.open('f', 'w')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "tar_read",
+   "entry": "python_source",
+   "input": {
+    "source": "import tarfile\ntarfile.open('t.tgz', 'r:gz')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "tar_write",
+   "entry": "python_source",
+   "input": {
+    "source": "import tarfile\ntarfile.open('t.tgz', 'w:gz')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "t.tgz"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "zip_write",
+   "entry": "python_source",
+   "input": {
+    "source": "import zipfile\nzipfile.ZipFile('z.zip', 'w')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "z.zip"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "zip_read",
+   "entry": "python_source",
+   "input": {
+    "source": "import zipfile\nprint(zipfile.ZipFile('z.zip').namelist())"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "extractall_dest",
+   "entry": "python_source",
+   "input": {
+    "source": "import zipfile\nzipfile.ZipFile('z.zip').extractall('out')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "out"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "extract_without_archive",
+   "entry": "python_source",
+   "input": {
+    "source": "x.extract('m', 'out')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "extract_with_archive",
+   "entry": "python_source",
+   "input": {
+    "source": "import tarfile\nx.extract('m', path='out')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "out"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "subprocess_rm",
+   "entry": "python_source",
+   "input": {
+    "source": "import subprocess\nsubprocess.run(['rm', 'x'])"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "subprocess_git_commit",
+   "entry": "python_source",
+   "input": {
+    "source": "import subprocess\nsubprocess.run(['git', 'commit'])"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "subprocess_git_filtered",
+   "entry": "python_source",
+   "input": {
+    "source": "import subprocess\nsubprocess.run(['git', 1, 'commit'])"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "subprocess_git_status",
+   "entry": "python_source",
+   "input": {
+    "source": "import subprocess\nsubprocess.run(['git', 'status'])"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "os_system_info_separator",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nos.system('\\x1crm x')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "os_system_blank",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nos.system('   ')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "reflection_eval",
+   "entry": "python_source",
+   "input": {
+    "source": "eval('1')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "dunder_attribute",
+   "entry": "python_source",
+   "input": {
+    "source": "print(x.__class__)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "metadata_dunder",
+   "entry": "python_source",
+   "input": {
+    "source": "import json\nprint(json.__name__)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "modules_attribute",
+   "entry": "python_source",
+   "input": {
+    "source": "import sys\nsys.modules"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "store_on_import",
+   "entry": "python_source",
+   "input": {
+    "source": "import json\njson.x = 1"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "pure_module_io",
+   "entry": "python_source",
+   "input": {
+    "source": "import csv\ncsv.io"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "alias_shadows_reserved",
+   "entry": "python_source",
+   "input": {
+    "source": "import os as json"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "fresh_alias",
+   "entry": "python_source",
+   "input": {
+    "source": "import statistics as st\nprint(st.mean([1]))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "star_import",
+   "entry": "python_source",
+   "input": {
+    "source": "from os import *"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "conflicting_import",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nimport shutil as os"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "rebound_builtin",
+   "entry": "python_source",
+   "input": {
+    "source": "print = 1"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "open_not_called",
+   "entry": "python_source",
+   "input": {
+    "source": "f = open"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "read_only_json",
+   "entry": "python_source",
+   "input": {
+    "source": "import json, sys\nprint(json.load(sys.stdin)['a'])"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "json_load_bad_source",
+   "entry": "python_source",
+   "input": {
+    "source": "import json\njson.load(x)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "json_load_open",
+   "entry": "python_source",
+   "input": {
+    "source": "import json\nprint(json.load(open('a.json')))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "lambda_scope",
+   "entry": "python_source",
+   "input": {
+    "source": "print(sorted([1], key=lambda v: v))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "lambda_unsafe",
+   "entry": "python_source",
+   "input": {
+    "source": "print(sorted([1], key=lambda v: v.foo()))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "filter_none",
+   "entry": "python_source",
+   "input": {
+    "source": "print(list(filter(None, [1])))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "map_bad_callable",
+   "entry": "python_source",
+   "input": {
+    "source": "print(list(map(x.y, [1])))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "iter_sentinel",
+   "entry": "python_source",
+   "input": {
+    "source": "import sys\nfor line in iter(sys.stdin.readline, ''):\n    print(line)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "with_open_read",
+   "entry": "python_source",
+   "input": {
+    "source": "with open('a') as fh:\n    print(fh.read())"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "with_open_write_trusted",
+   "entry": "python_source",
+   "input": {
+    "source": "with open('a', 'w') as fh:\n    fh.write('x')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "with_open_write_reused",
+   "entry": "python_source",
+   "input": {
+    "source": "with open('a', 'w') as fh:\n    fh.write('x')\nfh = 2"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "async_def",
+   "entry": "python_source",
+   "input": {
+    "source": "async def f():\n    pass"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "async_for_mutation",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nasync def f():\n    async for x in y:\n        os.remove('a')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "class_def",
+   "entry": "python_source",
+   "input": {
+    "source": "class A:\n    pass"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "functiondef_safe",
+   "entry": "python_source",
+   "input": {
+    "source": "def f(v):\n    return v + 1\nprint(f(1))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "functiondef_type_params",
+   "entry": "python_source",
+   "input": {
+    "source": "def f[T: os.remove('tp')](v):\n    return v\nprint(f(1))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "tp"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "lambda_in_trusted",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nf = lambda: 1\nos.remove('a')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "comprehension_async",
+   "entry": "python_source",
+   "input": {
+    "source": "async def f():\n    return [x async for x in y]"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "global_stmt",
+   "entry": "python_source",
+   "input": {
+    "source": "global x"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "delete_stmt",
+   "entry": "python_source",
+   "input": {
+    "source": "del x"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "namespace_escape",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\nglobals()\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_inspection_ok",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\nprint(p.name)\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_nonescaping_call",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\nprint(p.exists())\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "path_method_reference",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\nm = p.exists\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "private_attribute",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\nprint(x._y)\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "subscript_store",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\nx[0] = 1\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "walrus_path",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\n(p := Path('a')).touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "annassign_path",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np: Path = Path('a')\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "aug_assign_rebinds",
+   "entry": "python_source",
+   "input": {
+    "source": "from pathlib import Path\np = Path('a')\np += 1\np.touch()"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "type_alias",
+   "entry": "python_source",
+   "input": {
+    "source": "type X = int"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "match_binding",
+   "entry": "python_source",
+   "input": {
+    "source": "match x:\n    case [a, *rest]:\n        print(a)\n    case {'k': v, **others}:\n        print(v)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "except_binding",
+   "entry": "python_source",
+   "input": {
+    "source": "try:\n    pass\nexcept ValueError as err:\n    print(err)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "starred_call",
+   "entry": "python_source",
+   "input": {
+    "source": "print(*x)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "kwargs_call",
+   "entry": "python_source",
+   "input": {
+    "source": "print(**x)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "xml_fromstring",
+   "entry": "python_source",
+   "input": {
+    "source": "import xml.etree.ElementTree as ET\nprint(ET.fromstring('<a/>').tag)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "pure_module_chain",
+   "entry": "python_source",
+   "input": {
+    "source": "import csv\nprint(csv.reader.x)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "pure_module_call",
+   "entry": "python_source",
+   "input": {
+    "source": "import re\nprint(re.compile('a').match('a'))"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "stream_write",
+   "entry": "python_source",
+   "input": {
+    "source": "import sys\nsys.stdout.write('x')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "syntax_error",
+   "entry": "python_source",
+   "input": {
+    "source": "print(1"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "SyntaxError",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "empty",
+   "entry": "python_source",
+   "input": {
+    "source": ""
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "tstring",
+   "entry": "python_source",
+   "input": {
+    "source": "print(t'{x}')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "indeterminate",
+    "mutation": null
+   }
+  },
+  {
+   "id": "global_trusted_write",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nos.remove('a')\nglobal y"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": [
+      "a"
+     ],
+     "unverified": true
+    }
+   }
+  },
+  {
+   "id": "nonlocal_unicode_space",
+   "entry": "python_source",
+   "input": {
+    "source": "import os\nos.system('\\u2003rm x')"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "mutation",
+    "mutation": {
+     "targets": null,
+     "unverified": false
+    }
+   }
+  },
+  {
+   "id": "binop_chain_control",
+   "entry": "python_source",
+   "input": {
+    "source": "print(1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "classification": "read_only",
+    "mutation": null
+   }
+  },
+  {
+   "id": "binop_chain_recursion",
+   "entry": "python_source",
+   "input": {
+    "source": "print(1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1)"
+   },
+   "parse_mode": "exec",
+   "cpython_parse": "accepted",
+   "expected": {
+    "error": "RecursionError"
+   }
+  },
+  {
+   "id": "node_nbsp",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "require('fs')\u00a0.writeFileSync('a','b')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "node_fs_word",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "fs.writeFileSync('a','b')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "node_fs_chain",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "fs.promises.appendFile('a','b')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "node_child_process",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "require('child_process')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "node_child_process_word",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "const cp = child_process"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "node_template",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "console.log(`${x}`)"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_template_plain",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "console.log(`x`)"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "node_require_dynamic",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "require(x)"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_require_string",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "require('path')"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_require_fs_read",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "require('fs').readFileSync('a')"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "node_fs_index",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "fs['writeFileSync']('a')"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_eval",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "eval('1')"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_function_ctor",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "Function ('x')"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_block_comment_open",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "/* unterminated"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_line_comment",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "// fs.writeFileSync('a')\nconsole.log(1)"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "node_unterminated_string",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "console.log('x"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "node_unicode_word_boundary",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "\u00e9fs.writeFileSync('a')"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "node_zwj_boundary",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "\u200dfs.writeFileSync('a')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "node_info_separator_space",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "node",
+    "source": "fs\u001c.writeFileSync('a')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_read",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "puts File.read('a')"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "ruby_delete",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.delete('a')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_fileutils",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "FileUtils.rm_rf('a')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_system",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "system 'ls'"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_backtick",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "puts `ls`"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_open_write",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open('a', 'w') { |f| f.puts 1 }"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_open_read",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open('a', 'r') { |f| puts f.read }"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "ruby_open_no_mode",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open('a') { |f| puts f.read }"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "ruby_open_unclosed",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open('a', 'r'"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "ruby_open_dynamic_mode",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open('a', m)"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "ruby_open_bare_write",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open 'a', 'w' do |f| end"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_open_bare_single",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open 'a' do |f| end"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "ruby_open_bare_then_paren",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open 'a', 'r'; File.open('b', 'w')"
+   },
+   "expected": "mutation"
+  },
+  {
+   "id": "ruby_interpolation",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "puts \"#{x}\""
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "ruby_eval",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "eval('1')"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "ruby_comment",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "# File.delete('a')\nputs 1"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "ruby_mode_plus",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "File.open('a', 'r+')"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "ruby_escape",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "ruby",
+    "source": "puts 'it\\'s'"
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "perl",
+   "entry": "interpreter_source",
+   "input": {
+    "interpreter": "perl",
+    "source": "print 1"
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "argv_eval_equals",
+   "entry": "inline_interpreter",
+   "input": {
+    "interpreter": "node",
+    "arguments": [
+     "--eval=console.log(1)"
+    ]
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "argv_e_missing",
+   "entry": "inline_interpreter",
+   "input": {
+    "interpreter": "ruby",
+    "arguments": [
+     "-e"
+    ]
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "argv_ruby_eval_flag",
+   "entry": "inline_interpreter",
+   "input": {
+    "interpreter": "ruby",
+    "arguments": [
+     "--eval",
+     "puts 1"
+    ]
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "argv_no_flag",
+   "entry": "inline_interpreter",
+   "input": {
+    "interpreter": "node",
+    "arguments": [
+     "script.js"
+    ]
+   },
+   "expected": "indeterminate"
+  },
+  {
+   "id": "argv_first_flag_wins",
+   "entry": "inline_interpreter",
+   "input": {
+    "interpreter": "node",
+    "arguments": [
+     "-e",
+     "console.log(1)",
+     "-e",
+     "fs.rmSync('a')"
+    ]
+   },
+   "expected": "read_only"
+  },
+  {
+   "id": "parts_empty",
+   "entry": "inline_interpreter_parts",
+   "input": {
+    "parts": []
+   },
+   "expected": []
+  },
+  {
+   "id": "parts_plain",
+   "entry": "inline_interpreter_parts",
+   "input": {
+    "parts": [
+     "python3",
+     "-c",
+     "x"
+    ]
+   },
+   "expected": [
+    "python3",
+    "-c",
+    "x"
+   ]
+  },
+  {
+   "id": "parts_uv_run",
+   "entry": "inline_interpreter_parts",
+   "input": {
+    "parts": [
+     "uv",
+     "run",
+     "--with",
+     "x",
+     "/usr/bin/python3",
+     "-c",
+     "x"
+    ]
+   },
+   "expected": [
+    "/usr/bin/python3",
+    "-c",
+    "x"
+   ]
+  },
+  {
+   "id": "parts_uv_run_none",
+   "entry": "inline_interpreter_parts",
+   "input": {
+    "parts": [
+     "uv",
+     "run",
+     "pytest"
+    ]
+   },
+   "expected": []
+  },
+  {
+   "id": "parts_uv_other",
+   "entry": "inline_interpreter_parts",
+   "input": {
+    "parts": [
+     "uv",
+     "pip",
+     "python"
+    ]
+   },
+   "expected": [
+    "uv",
+    "pip",
+    "python"
+   ]
+  },
+  {
+   "id": "parts_uv_path",
+   "entry": "inline_interpreter_parts",
+   "input": {
+    "parts": [
+     "/opt/uv",
+     "run",
+     "node",
+     "-e",
+     "x"
+    ]
+   },
+   "expected": [
+    "node",
+    "-e",
+    "x"
+   ]
+  }
+ ]
+}

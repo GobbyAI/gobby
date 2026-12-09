@@ -2,7 +2,7 @@
 
 pub mod arguments;
 pub mod call_tool;
-pub mod canonical;
+pub use gobby_core::mcp_canonical as canonical;
 pub mod contract;
 pub mod daemon;
 pub mod daemon_start;

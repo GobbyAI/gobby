@@ -19,9 +19,10 @@ use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, Uri};
 use gobby_core::json;
+use gobby_core::postgres_pool::Transaction;
 use openssl::sha::Sha1;
 use serde_json::{Map, Value, json};
-use tokio_postgres::GenericClient;
+use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
@@ -184,8 +185,38 @@ impl Record {
     }
 }
 
+/// The one read the record helpers run: on a pooled client for the read routes, or on the
+/// guarded transaction for the writes.
+trait RecordSource {
+    async fn query_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, Failure>;
+}
+
+impl RecordSource for tokio_postgres::Client {
+    async fn query_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, Failure> {
+        Ok(tokio_postgres::Client::query_opt(self, sql, params).await?)
+    }
+}
+
+impl RecordSource for Transaction<'_> {
+    async fn query_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, Failure> {
+        Ok(Transaction::query_opt(self, sql, params).await?)
+    }
+}
+
 async fn one_record(
-    client: &impl GenericClient,
+    client: &impl RecordSource,
     sql: &str,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<Option<Record>, Failure> {
@@ -199,7 +230,7 @@ async fn one_record(
 
 /// `get_by_name`: the enabled record with project, then global, then bundled precedence.
 async fn effective_record(
-    client: &impl GenericClient,
+    client: &impl RecordSource,
     name: &str,
     project: Option<&String>,
 ) -> Result<Option<Record>, Failure> {
@@ -229,7 +260,7 @@ async fn effective_record(
 
 /// `get_override`: the editable override, enabled or not.
 async fn override_record(
-    client: &impl GenericClient,
+    client: &impl RecordSource,
     name: &str,
     project: Option<&String>,
 ) -> Result<Option<Record>, Failure> {
@@ -257,10 +288,7 @@ async fn override_record(
 }
 
 /// `get_bundled`: the bundled row of `name`, ignoring overrides.
-async fn bundled_record(
-    client: &impl GenericClient,
-    name: &str,
-) -> Result<Option<Record>, Failure> {
+async fn bundled_record(client: &impl RecordSource, name: &str) -> Result<Option<Record>, Failure> {
     let sql = format!(
         "SELECT {} FROM prompts WHERE name = $1 AND scope = 'bundled' LIMIT 1",
         Record::COLUMNS
@@ -718,12 +746,26 @@ async fn store(
     members: &SaveMembers,
 ) -> Result<(), Failure> {
     let project = state.project.as_ref();
-    let mut client = state.hub()?.get().await?;
-    let transaction = client.transaction().await?;
-    let existing = override_record(&*transaction, name, project).await?;
+    state
+        .hub()?
+        .transaction(None, async |tx| {
+            store_in(tx, name, content, members, project).await
+        })
+        .await
+}
+
+/// [`store`]'s reads and write, on the guarded transaction.
+async fn store_in(
+    transaction: &Transaction<'_>,
+    name: &str,
+    content: &str,
+    members: &SaveMembers,
+    project: Option<&String>,
+) -> Result<(), Failure> {
+    let existing = override_record(transaction, name, project).await?;
     let effective = match &existing {
         Some(_) => None,
-        None => effective_record(&*transaction, name, project).await?,
+        None => effective_record(transaction, name, project).await?,
     };
     let inherited = existing.as_ref().or(effective.as_ref());
     let description = members
@@ -794,7 +836,6 @@ async fn store(
                 .await?;
         }
     }
-    transaction.commit().await?;
     Ok(())
 }
 
@@ -808,19 +849,24 @@ pub(crate) async fn reset(State(state): State<Arc<RuntimeState>>, uri: Uri) -> R
 }
 
 /// `delete_override`: finds the override, then deletes it by id. A row gone by then
-/// counts as no override.
+/// counts as no override. Both run on the guarded transaction.
 async fn remove_override(state: &RuntimeState, name: &str) -> Result<bool, Failure> {
-    let client = state.hub()?.get().await?;
-    let Some(record) = override_record(&**client, name, state.project.as_ref()).await? else {
-        return Ok(false);
-    };
-    let deleted = client
-        .execute(
-            "DELETE FROM prompts WHERE id = $1::text::uuid",
-            &[&record.id],
-        )
-        .await?;
-    Ok(deleted > 0)
+    let project = state.project.as_ref();
+    state
+        .hub()?
+        .transaction(None, async |tx| {
+            let Some(record) = override_record(tx, name, project).await? else {
+                return Ok(false);
+            };
+            let deleted = tx
+                .execute(
+                    "DELETE FROM prompts WHERE id = $1::text::uuid",
+                    &[&record.id],
+                )
+                .await?;
+            Ok(deleted > 0)
+        })
+        .await
 }
 
 #[cfg(test)]

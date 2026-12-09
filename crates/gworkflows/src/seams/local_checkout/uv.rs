@@ -4,6 +4,8 @@
 //! The `toml` crate speaks TOML 1.1, so a token and value guard refuses what 1.1 added.
 //! Text either parser refuses counts as declaring a workspace, which leaves the project
 //! unproven. The crate alone refuses nesting 80 deep and dotted keys of 80 or more parts.
+//! An ancestor pyproject.toml whose metadata fails with anything but not-found also
+//! counts as declared, where Python reads it as absent.
 
 use super::LocalProof;
 use super::probes::resolve_lenient;
@@ -33,10 +35,14 @@ pub(super) fn standalone_proof(directory: &Path) -> LocalProof<()> {
     }
 }
 
-/// `_uv_workspace_declared`: unreadable or invalid counts as declared.
+/// `_uv_workspace_declared`: unreadable or invalid counts as declared. Python's `is_file`
+/// reads any stat error as absent; here only a clean not-found is absent, so a file that
+/// cannot be inspected also counts as declared.
 fn workspace_declared(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return false,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
     }
     let Ok(bytes) = std::fs::read(path) else {
         return true;
