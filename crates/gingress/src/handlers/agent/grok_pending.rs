@@ -46,3 +46,6 @@ impl PendingQueue {
 
 #[cfg(test)]
 mod tests;
+
+pub mod state;
+pub use state::{GROK_PENDING_KEYS, QueueCodecError, acknowledge_variables};
