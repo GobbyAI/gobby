@@ -28,6 +28,7 @@ use crate::family::SessionsHost;
 mod control;
 mod dirty_paths;
 pub(crate) mod mutations;
+mod session_artifacts;
 mod terminal_binding;
 mod variables;
 
@@ -37,6 +38,7 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
         .merge(variables::router())
         .merge(dirty_paths::router())
         .merge(terminal_binding::router())
+        .merge(session_artifacts::router())
 }
 
 /// Whether the family answers this request itself.
