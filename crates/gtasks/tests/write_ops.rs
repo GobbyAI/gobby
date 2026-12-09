@@ -27,7 +27,13 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Result<Self> {
         let path = std::env::temp_dir().join(format!("gobby-write-ops-{}", std::process::id()));
-        fs::create_dir(&path)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
         Ok(Self(path))
     }
 }
@@ -322,6 +328,32 @@ fn admitted_operator_callers_receive_ordinary_doctor_report() -> Result<()> {
                 json!({"orphan_dependencies":[],"invalid_projects":[],"cycles":[]})
             );
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn restore_rejects_out_of_range_sequence_without_changing_rows() -> Result<()> {
+    with_database_url(async |client, url| {
+        let home = Scratch::new()?;
+        let pool = fenced(&client, &url).await?;
+        let project = PROJECT.parse::<Uuid>()?;
+        let path = project_backup_path(&home.0, project);
+        backup(&pool, &home.0, project, BackupFile::Default).await?;
+        let export = fs::read_to_string(&path)?;
+        let mut record: Value =
+            serde_json::from_str(export.lines().next().expect("seeded backup"))?;
+        // An ordinary new task in the same synthetic project, with a sequence
+        // outside the storage column's integer range.
+        record["id"] = json!("20000000-0000-0000-0000-000000000099");
+        record["title"] = json!("invalid sequence fixture");
+        record["seq_num"] = json!(i64::from(i32::MAX) + 1);
+        record["path_cache"] = Value::Null;
+        fs::write(&path, format!("{}\n", serde_json::to_string(&record)?))?;
+        let before = snapshot(&client).await?;
+        let result = restore(&pool, &home.0, project, BackupFile::Default).await;
+        assert_eq!(snapshot(&client).await?, before);
+        assert!(matches!(result, Err(WriteError::Restore(_))), "{result:?}");
         Ok(())
     })
 }
