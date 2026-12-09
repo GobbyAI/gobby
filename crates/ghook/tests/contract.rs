@@ -18,6 +18,9 @@ mod daemon_down;
 #[path = "contract/live_decisions.rs"]
 mod live_decisions;
 
+#[path = "contract/unreadable_body.rs"]
+mod unreadable_body;
+
 const VALID_STDIN: &str = r#"{"session_id":"test-session","transcript_path":"/tmp/test.jsonl"}"#;
 
 #[test]
