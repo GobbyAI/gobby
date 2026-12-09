@@ -14,7 +14,8 @@ use super::{
     write_requests::{
         AUTO_SUPERSEDE_SIMILARITY, CreateRequest, IdRequest, MoveRequest, RATIONALE_REQUIRED,
         SIMILAR_EXISTING_LIMIT, UpdateRequest, content_cap_error, create_type, is_ephemeral_note,
-        normalize_rationale, normalize_supersedes, parse, rationale_error, seq_ref, update_type,
+        normalize_rationale, normalize_supersedes, parse, qualified_seq_ref, rationale_error,
+        seq_ref, update_type,
     },
 };
 use crate::{
@@ -201,7 +202,9 @@ async fn update(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Rep
     } else {
         Reach::Visible(scope.project())
     };
-    let record = apply(store, reach, &request.memory_id, id, &change).await?;
+    // update_memory_scoped reports the resolved id when the row is out of reach
+    // (memories_crud.py:663); resolution only ever shows the caller ids it may read.
+    let record = apply(store, reach, &id.to_string(), id, &change).await?;
     Ok(json!({"success":true,"memory":{
         "id": record["id"],
         "updated_at": record["updated_at"],
@@ -366,16 +369,44 @@ async fn calling_session(
     Ok(named)
 }
 
-/// `resolve_session_reference` for `#N` in the project and for a canonical UUID: the primary
-/// key wins, then an external ID unique in the project. Prefix and bare-number forms are not
-/// resolved.
+/// `resolve_session_reference` for `<project>#N`, for `#N` or `N` in the project, and for a
+/// canonical UUID: the primary key wins, then an external ID unique in the project. Session id
+/// and external-id prefixes wait on the Sessions owner's resolver.
 async fn resolve_session(
     store: &MemoryStore,
     reference: &str,
     project: Uuid,
 ) -> Result<Option<Uuid>> {
     let connection = store.pool().get().await?;
-    if let Some(seq_num) = seq_ref(reference) {
+    let (project, seq_num) = match qualified_seq_ref(reference) {
+        Some((project_ref, seq_num)) => {
+            // Python's `_resolve_project_id` (session_resolution.py:24-35): a live project by
+            // UUID, then by name. An unknown project names no session.
+            let mut found = None;
+            if let Ok(id) = Uuid::parse_str(project_ref) {
+                found = connection
+                    .query_opt(
+                        "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL",
+                        &[&id],
+                    )
+                    .await?;
+            }
+            if found.is_none() {
+                found = connection
+                    .query_opt(
+                        "SELECT id FROM projects WHERE name = $1 AND deleted_at IS NULL",
+                        &[&project_ref],
+                    )
+                    .await?;
+            }
+            let Some(row) = found else {
+                return Ok(None);
+            };
+            (row.try_get::<_, Uuid>(0)?, Some(seq_num))
+        }
+        None => (project, seq_ref(reference)),
+    };
+    if let Some(seq_num) = seq_num {
         let row = connection
             .query_opt(
                 "SELECT id FROM sessions WHERE project_id = $1 AND seq_num = $2",

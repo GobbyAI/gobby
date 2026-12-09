@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::read_requests::Filters;
 use crate::{
     store::MemoryType,
     write::policy::{MAX_SUPERSEDES, over_content_cap, py_strip},
@@ -91,20 +92,23 @@ pub(super) fn content_cap_error(content: &str) -> Option<String> {
     ))
 }
 
-/// A create's stored type: `implementation_note` persists as context (memory_write.py:230-233).
+/// A create's stored type, `fact` by default: `implementation_note` persists as context
+/// (memory_write.py:230-233).
 pub(super) fn create_type(memory_type: Option<&str>) -> Result<MemoryType, String> {
     match memory_type {
         Some(IMPLEMENTATION_NOTE) => Ok(MemoryType::Context),
-        other => memory_type_of(other.unwrap_or("fact")),
+        other => Ok(update_type(other)?.unwrap_or(MemoryType::Fact)),
     }
 }
 
+/// Python's `validate_memory_type` (memories_models.py:31), through the read tools' filter,
+/// which already refuses an unknown type with Python's text.
 pub(super) fn update_type(memory_type: Option<&str>) -> Result<Option<MemoryType>, String> {
-    memory_type.map(memory_type_of).transpose()
-}
-
-fn memory_type_of(value: &str) -> Result<MemoryType, String> {
-    serde_json::from_value(Value::from(value)).map_err(|_| "Invalid arguments".to_owned())
+    Filters {
+        memory_type: memory_type.map(str::to_owned),
+        ..Filters::default()
+    }
+    .memory_type()
 }
 
 /// Port of `normalize_supersedes` (memories_crud.py:40-54): canonical, unique and bounded.
@@ -151,10 +155,25 @@ pub(super) fn is_ephemeral_note(content: &str, memory_type: Option<&str>, tags: 
         .any(|marker| content.contains(marker))
 }
 
-/// The sequence number of a `#N` reference. Any other form, and a number past the column's
-/// range, is not one.
+/// The sequence number of a `#N` or bare `N` reference, which Python's session and task
+/// resolvers both read as one (session_resolution.py:102-113, tasks/_id.py:59-66). Any other
+/// form, and a number past the column's range, is not one.
 pub(super) fn seq_ref(reference: &str) -> Option<i32> {
-    let digits = reference.strip_prefix('#')?;
+    seq_digits(reference.strip_prefix('#').unwrap_or(reference))
+}
+
+/// A `<project>#N` session reference: Python's `^(?P<project>[^#\s].*)#(?P<seq>[0-9]+)$`
+/// (session_resolution.py:16), whose `.` stops at a newline.
+pub(super) fn qualified_seq_ref(reference: &str) -> Option<(&str, i32)> {
+    let (project, seq) = reference.rsplit_once('#')?;
+    let first = project.chars().next()?;
+    if first == '#' || first.is_whitespace() || project.contains('\n') {
+        return None;
+    }
+    Some((project, seq_digits(seq)?))
+}
+
+fn seq_digits(digits: &str) -> Option<i32> {
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
@@ -215,10 +234,30 @@ mod tests {
     }
 
     #[test]
-    fn only_hash_numbers_are_sequence_refs() {
+    fn numbers_are_sequence_refs() {
         assert_eq!(seq_ref("#7"), Some(7));
-        for other in ["7", "#", "#-1", "#+1", "#7a", "#99999999999"] {
+        assert_eq!(seq_ref("7"), Some(7));
+        for other in ["", "#", "#-1", "#+1", "#7a", "a7", "#99999999999"] {
             assert_eq!(seq_ref(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn project_qualified_refs_match_python() {
+        assert_eq!(qualified_seq_ref("gobby#11265"), Some(("gobby", 11265)));
+        assert_eq!(qualified_seq_ref("a#b#5"), Some(("a#b", 5)));
+        for other in ["#5", "##5", " p#5", "p\nq#5", "p#", "p#5a", "5"] {
+            assert_eq!(qualified_seq_ref(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_memory_types_are_refused_like_python() {
+        let refusal = "Invalid memory_type 'note'; expected one of: fact, preference, pattern, \
+                       context";
+        assert_eq!(update_type(Some("note")).err().as_deref(), Some(refusal));
+        assert_eq!(create_type(Some("note")).err().as_deref(), Some(refusal));
+        assert!(matches!(create_type(None), Ok(MemoryType::Fact)));
+        assert!(matches!(update_type(None), Ok(None)));
     }
 }

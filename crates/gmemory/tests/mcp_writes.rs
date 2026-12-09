@@ -561,8 +561,10 @@ async fn write_tools_create_resolves_task_refs_like_python() {
     )
     .await;
     let family = started(&db).await;
-    // Python reads bare N as #N (storage/tasks/_id.py:59-80). It has no <project>#N task form,
-    // so that is an unknown format and a miss.
+    // Python reads bare N as #N (storage/tasks/_id.py:59-80). It has no <project>#N task form;
+    // natively an unknown form names no task and records none. Python sends '<uuid>#7' down its
+    // five-part UUID branch (:92-100) and fails the create with an uncaught database error, a
+    // recorded divergence (coordinator 05bc9848).
     let qualified = format!("{CREATE_PROJECT}#7");
     for (case, (reference, expected)) in [
         ("#7", json!(TASK)),
