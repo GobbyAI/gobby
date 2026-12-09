@@ -24,6 +24,10 @@ impl PendingQueue {
         self.components.push(component);
     }
 
+    pub fn acknowledge(&mut self, _represented_ids: &[String]) -> bool {
+        false
+    }
+
     pub fn pending(&self) -> &[PendingComponent] {
         &self.components
     }

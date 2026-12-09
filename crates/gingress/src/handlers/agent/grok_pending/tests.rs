@@ -30,3 +30,27 @@ fn grok_pending_context_keeps_complete_oversized_reason() {
     queue.enqueue(complete.clone());
     assert_eq!(queue.pending(), &[complete]);
 }
+
+#[test]
+fn grok_pending_context_read_does_not_ack_and_ack_removes_only_represented() {
+    let mut queue = PendingQueue::default();
+    let first = component(0, "first".to_owned());
+    let second = component(1, "second".to_owned());
+    queue.enqueue(first.clone());
+    queue.enqueue(second.clone());
+    assert_eq!(queue.pending(), &[first.clone(), second.clone()]);
+    assert_eq!(queue.pending(), &[first.clone(), second]);
+    assert!(queue.acknowledge(&["context:example:1".to_owned(), "absent".to_owned()]));
+    assert_eq!(queue.pending(), &[first.clone()]);
+    assert!(!queue.acknowledge(&["context:example:1".to_owned()]));
+    assert_eq!(queue.pending(), &[first]);
+}
+
+#[test]
+fn grok_pending_context_duplicate_enqueue_preserves_original() {
+    let mut queue = PendingQueue::default();
+    let original = component(0, "original".to_owned());
+    queue.enqueue(original.clone());
+    queue.enqueue(component(0, "duplicate".to_owned()));
+    assert_eq!(queue.pending(), &[original]);
+}
