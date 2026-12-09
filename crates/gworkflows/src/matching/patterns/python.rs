@@ -14,6 +14,10 @@
 //!   crates pair only `I` with `i`. This is the only difference between the two case tables.
 //!   Under IGNORECASE and the ASCII flag together, Python folds ASCII letters only, so there the
 //!   regex crates' case folding is turned off and each ASCII letter is spelled with its pair.
+//! - Class syntax. Inside a class Python reads `[`, `&&`, `~~` and `--` as literal characters,
+//!   and a `-` as a range only between two items; the regex crates read nested classes, set
+//!   operations and ranges there. Each class is rebuilt from Python's items with those
+//!   characters escaped.
 //! - Verbose whitespace. Python's verbose flag skips only ASCII whitespace, and never inside a
 //!   class. The regex crates skip all Unicode whitespace, inside classes too.
 //!
@@ -34,6 +38,9 @@ const ASCII_DIGIT: &str = "0-9";
 /// The letters Python's IGNORECASE folds together, beyond the regex crates' `I` and `i`.
 const DOTTED_I: [char; 4] = ['I', 'i', '\u{130}', '\u{131}'];
 const ANY_DOTTED_I: &str = "[Ii\u{130}\u{131}]";
+/// Characters Python reads literally inside a class, where the regex crates read nested
+/// classes, set operations, ranges or negation.
+const CLASS_SYNTAX: [char; 6] = ['[', ']', '-', '&', '~', '^'];
 /// The whitespace Python's verbose flag skips outside a class.
 const VERBOSE_SKIPPED: [char; 6] = [' ', '\t', '\n', '\r', '\x0B', '\x0C'];
 
@@ -230,7 +237,7 @@ fn literal(c: char, flags: Flags, in_class: bool) -> Option<String> {
         return Some(r"\#".to_owned());
     }
     if in_class {
-        return None;
+        return CLASS_SYNTAX.contains(&c).then(|| format!(r"\{c}"));
     }
     if folds_ascii_only(flags) && c.is_ascii_alphabetic() {
         return Some(ascii_pair(c));
@@ -362,43 +369,32 @@ fn class(text: &str, flags: Flags) -> (usize, Option<String>) {
     if text[head..].starts_with('^') {
         head += 1;
     }
+    // Python's items in order: a `-` is a range only between two items, and every other
+    // character is literal, so each is spelled for the crates' class syntax.
     let mut body = String::new();
-    let mut changed = false;
     let mut at = head;
-    if text[at..].starts_with(']') {
-        body.push(']');
-        at += 1;
-    }
     loop {
-        let Some(c) = text[at..].chars().next() else {
+        if at > head && text[at..].starts_with(']') {
+            break;
+        }
+        let Some((len, item)) = class_item(&text[at..], flags) else {
             return (text.len(), None);
         };
-        match c {
-            ']' => break,
-            '\\' => {
-                let (len, native) = class_escape(&text[at..], flags);
-                changed |= native != text[at..at + len];
-                body.push_str(&native);
-                at += len;
-            }
-            c => {
-                match literal(c, flags, true) {
-                    Some(native) => {
-                        changed = true;
-                        body.push_str(&native);
-                    }
-                    None => body.push(c),
-                }
-                at += c.len_utf8();
-            }
+        body.push_str(&item);
+        at += len;
+        let rest = &text[at..];
+        if rest.starts_with('-') && !rest[1..].starts_with(']') {
+            let Some((len, end)) = class_item(&rest[1..], flags) else {
+                return (text.len(), None);
+            };
+            body.push('-');
+            body.push_str(&end);
+            at += 1 + len;
         }
     }
     let head_text = &text[..head];
-    // A leading `^` in the body is a literal once the body is nested.
-    let nested = match body.strip_prefix('^') {
-        Some(rest) => format!(r"[\^{rest}]"),
-        None => format!("[{body}]"),
-    };
+    let changed = body != text[head..at];
+    let nested = format!("[{body}]");
     let folded = if folds_dotted_i(flags) {
         let holds = members(&format!("(?i:{nested})"), &DOTTED_I)
             .next()
@@ -425,6 +421,17 @@ fn class(text: &str, flags: Flags) -> (usize, Option<String>) {
         None => changed.then(|| format!("{head_text}{body}]")),
     };
     (at + 1, native)
+}
+
+/// One Python class item at the start of `text`: its byte length and native text, or `None`
+/// at the end of the pattern.
+fn class_item(text: &str, flags: Flags) -> Option<(usize, Cow<'_, str>)> {
+    let c = text.chars().next()?;
+    if c == '\\' {
+        return Some(class_escape(text, flags));
+    }
+    let native = literal(c, flags, true).map_or(Cow::Borrowed(&text[..c.len_utf8()]), Cow::Owned);
+    Some((c.len_utf8(), native))
 }
 
 /// The characters of `candidates` that the class `class`, read by the linear engine, holds.
@@ -511,17 +518,10 @@ mod tests {
 
     #[test]
     fn literal_and_multiline_dollars_stay() {
-        for pattern in [
-            r"a\$",
-            "[$]",
-            "[]$]",
-            "(?m)a$",
-            "(?m:a$)",
-            "(?#$)a",
-            "(?x)a # $\n",
-        ] {
+        for pattern in [r"a\$", "[$]", "(?m)a$", "(?m:a$)", "(?#$)a", "(?x)a # $\n"] {
             assert_eq!(translated(pattern), (pattern.into(), false), "{pattern}");
         }
+        assert_eq!(translated("[]$]"), (r"[\]$]".into(), false));
         assert_eq!(
             translated("(?m:a$)b$"),
             (r"(?:(?m:a$)b)(\n)?\z".into(), true)
@@ -565,8 +565,8 @@ mod tests {
         assert_eq!(translated("(?ai)(?-i:k)").0, "(?-i)(?-i:k)");
         assert_eq!(translated(r"(?ai)\x4B").0, "(?-i)[kK]");
         assert_eq!(translated("(?ai)[a-c]").0, "(?-i)[[a-c]ABC]");
-        assert_eq!(translated("(?ai)[^K-]").0, "(?-i)[^[K-]k]");
-        assert_eq!(translated("(?ai)[^^]").0, "(?-i)[^^]");
+        assert_eq!(translated("(?ai)[^K-]").0, r"(?-i)[^[K\-]k]");
+        assert_eq!(translated("(?ai)[^^]").0, r"(?-i)[^\^]");
         assert_eq!(translated("(?ai)[^^k]").0, r"(?-i)[^[\^k]K]");
         assert_eq!(translated("(?ai-x:[1])").0, "(?-xi:[1])");
     }
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn ignore_case_folds_the_dotted_i_letters() {
         assert_eq!(translated("(?i)[a-z]").0, "(?i)[[a-z]\u{130}\u{131}]");
-        assert_eq!(translated("(?i)[i-]").0, "(?i)[[i-]\u{130}\u{131}]");
+        assert_eq!(translated("(?i)[i-]").0, "(?i)[[i\\-]\u{130}\u{131}]");
         assert_eq!(translated("(?i)[^a-h]").0, "(?i)[^a-h]");
         assert_eq!(translated("(?i)pi").0, "(?i)p[Ii\u{130}\u{131}]");
         assert_eq!(translated(r"(?i)\x49").0, "(?i)[Ii\u{130}\u{131}]");
@@ -589,5 +589,17 @@ mod tests {
         assert_eq!(translated("(?x)[#]").0, r"(?x)[\#]");
         assert_eq!(translated("(?x)a\u{a0}b").0, r"(?x)a\x{A0}b");
         assert_eq!(translated("(?x)a b").0, "(?x)a b");
+    }
+
+    #[test]
+    fn class_syntax_python_reads_literally_is_escaped() {
+        assert_eq!(translated("[[:digit:]]").0, r"[\[:digit:]]");
+        assert_eq!(translated("[a&&b]").0, r"[a\&\&b]");
+        assert_eq!(translated("[a~~b]").0, r"[a\~\~b]");
+        assert_eq!(translated("[+--]").0, r"[+-\-]");
+        assert_eq!(translated("[--a]").0, r"[\--a]");
+        assert_eq!(translated("[a-z0-9_]").0, "[a-z0-9_]");
+        assert_eq!(translated(r"[\]-a]").0, r"[\]-a]");
+        assert_eq!(translated("[a").0, "[a");
     }
 }
