@@ -7509,6 +7509,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### CHAT-1
 
 <!-- gport:kept found:CHAT-1 -->
+- CHAT-1 (registration): `crates/gdaemon/src/front_door/registry.rs` gains one FAMILIES line and its `use` for `gobby_chat::CHAT` (crates/gchat/src/family.rs). Proxy default, no claim rows, no other frozen file changes.
 <!-- gport:end found:CHAT-1 -->
 
 ### CHAT-2

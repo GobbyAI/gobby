@@ -10,6 +10,7 @@ use anyhow::{Result, anyhow};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
+use gobby_chat::{CHAT, ConfinedHistory};
 use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::bootstrap::RouteBackend;
@@ -51,31 +52,6 @@ const FULL_PATH: &str = "/api/chat/corpus-chat-read/messages";
 const DELETE_PATH: &str = "/api/chat/corpus-chat-delete/messages";
 const DELETE_KEY: &str = "corpus-chat-delete";
 const BACKEND_BODY: &str = "python history fixture";
-
-// Replaced by the production family and its S3 fixture option in the green commit.
-#[derive(Clone, Copy)]
-enum ConfinedHistory {
-    PythonOwned,
-    NativeRefusal,
-}
-
-struct ChatFamily;
-
-static CHAT: ChatFamily = ChatFamily;
-
-impl RouteFamily<FrontDoorState> for ChatFamily {
-    fn name(&self) -> &'static str {
-        "chat"
-    }
-
-    fn prefixes(&self) -> &'static [&'static str] {
-        &["/api/chat"]
-    }
-
-    fn router(&self) -> Router<FrontDoorState> {
-        Router::new()
-    }
-}
 
 struct TestKey;
 

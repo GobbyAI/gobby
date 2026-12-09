@@ -2502,15 +2502,20 @@ name = "gobby-chat"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
+ "form_urlencoded",
  "gobby-core",
+ "gobby-projects",
  "gobby-test-support",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2692,6 +2697,7 @@ dependencies = [
  "fancy-regex",
  "form_urlencoded",
  "futures-util",
+ "gobby-chat",
  "gobby-core",
  "gobby-cron",
  "gobby-projects",
