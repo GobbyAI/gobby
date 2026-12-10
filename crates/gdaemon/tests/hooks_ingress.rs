@@ -13,10 +13,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderValue, Request, Response};
+use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
@@ -27,6 +28,7 @@ use gobby_core::hook_ledger::{ENVELOPE_PROCESSING_LEASE_TTL_SECONDS, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::selectable;
@@ -36,6 +38,7 @@ use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher}
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
+use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -48,6 +51,17 @@ const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
 /// Python recorded the rows with every request authenticated as break-glass and no identity
 /// (`tests/servers/conftest.py` `authenticate_test_server`), so an unkeyed post presents it.
 static BREAK_GLASS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+/// The capability signing key every test home holds, generated once per test process. A post
+/// that names its session presents that session's own token signed with it, as ghook presents
+/// the credential Python's `issue_session_api_token` minted: a session selector beside
+/// break-glass is refused 403 `session_requires_bound_credential`, in Python as here.
+static SIGNING_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key
+});
+const PROJECT_HEADER: &str = "x-gobby-project-id";
 const HOST: &str = "127.0.0.1:60887";
 /// The backend the proxy would reach; nothing listens there.
 const BACKEND: &str = "127.0.0.1:9";
@@ -138,12 +152,34 @@ fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDo
     );
     let backend: SocketAddr = BACKEND.parse().expect("the backend address");
     let mut state = FrontDoorState::new(backend, BackendState::Down, auth)
-        .with_credential_home(home.to_path_buf());
+        .with_credential_home(home.to_path_buf())
+        .with_agent_authority(Arc::new(LiveSessions));
     state.context = Arc::new(context(home, parts));
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);
     let table = RouteTable::new(&families, &routes, &state);
     FrontDoor::new(state, table)
+}
+
+/// Hub state under which every session a test token names is live. Production reads the
+/// session row (`HubAgentAuthority`); these homes carry no hub.
+struct LiveSessions;
+
+impl AgentAuthority for LiveSessions {
+    fn is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(claims.kind == "session") })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        _reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 struct Home {
@@ -163,6 +199,7 @@ impl Home {
         std::fs::write(&break_glass, BREAK_GLASS.as_str()).expect("the break-glass credential");
         std::fs::set_permissions(&break_glass, std::fs::Permissions::from_mode(0o600))
             .expect("an owner-only break-glass file");
+        write_capability_signing_key(&path, &SIGNING_KEY).expect("the capability signing key");
         Self { _dir: dir, path }
     }
 
@@ -1000,13 +1037,30 @@ async fn adapter_runs_first_delivery_and_expired_stops() {
 
 const SESSION_HEADER: &str = "x-gobby-session-id";
 
-/// A hook post that names its platform session, so the door admits it per session.
+/// A hook post that names its platform session, so the door admits it per session. It carries
+/// what ghook sends for a bound caller: the session's own token as the bearer, the session it
+/// names and its project.
 fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
-    let mut request = hook_post(envelope_id, body, None);
-    request.headers_mut().insert(
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after the epoch")
+        .as_secs();
+    let now = i64::try_from(now).expect("seconds that fit an i64");
+    let token = mint_session_token(
+        &*SIGNING_KEY,
+        session,
+        PROJECT_ID,
+        HUB_MACHINE_ID,
+        now,
+        3600,
+    );
+    let mut request = hook_post(envelope_id, body, Some(&token));
+    let headers = request.headers_mut();
+    headers.insert(
         SESSION_HEADER,
         HeaderValue::from_str(session).expect("a session header"),
     );
+    headers.insert(PROJECT_HEADER, HeaderValue::from_static(PROJECT_ID));
     request
 }
 
