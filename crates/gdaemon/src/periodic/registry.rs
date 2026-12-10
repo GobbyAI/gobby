@@ -84,6 +84,13 @@ impl GroupSpec {
         )
     }
 
+    /// Whether a Python segment of this group holds `step`.
+    fn holds_python(&self, step: &str) -> bool {
+        self.segments.iter().any(|segment| {
+            matches!(segment, SegmentSpec::Python { steps } if steps.iter().any(|name| name == step))
+        })
+    }
+
     /// Splits `step` out of its Python segment into a native segment at the same ordinal,
     /// keeping its Python siblings on either side. Returns false when no Python segment of
     /// this group names it.
@@ -241,6 +248,28 @@ impl Statuses {
     }
 }
 
+/// Why a staged cohort stayed with the worker, recorded as `<group>:<reason>` in
+/// [`Statuses::refused_bindings`]; it never carries a constructor's error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CohortRefusal {
+    /// A wanted member is missing, ineligible or failed to construct.
+    Incomplete,
+    /// The registration itself is wrong.
+    Invalid,
+    /// The driver had started, so bindings were closed.
+    Started,
+}
+
+impl CohortRefusal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Incomplete => "cohort_incomplete",
+            Self::Invalid => "cohort_invalid",
+            Self::Started => "cohort_started",
+        }
+    }
+}
+
 struct RegistryState {
     /// The table's groups, in order. A binding may split a worker row's Python segment, but
     /// groups are never added or removed, so statuses stay index-aligned.
@@ -382,6 +411,64 @@ impl Registry {
         }
         state.natives.insert(step.to_owned(), native);
         Ok(())
+    }
+
+    /// Binds every member of one staged cohort in row `group` under one lock, or none of
+    /// them: each member must be an unbound step of that row and the driver must not have
+    /// started. A refusal records the cohort's fixed reason in [`Registry::statuses`].
+    pub(crate) fn bind_cohort(
+        &self,
+        group: &str,
+        members: Vec<(&str, Arc<dyn NativeStep>)>,
+    ) -> bool {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        let refusal = if state.started {
+            Some(CohortRefusal::Started)
+        } else if let Some(row) = state.groups.iter().find(|spec| spec.group == group)
+            && members.iter().all(|(step, _)| {
+                !state.natives.contains_key(*step)
+                    && (row.has_native(step)
+                        || (row.origin == GroupOrigin::WorkerRow && row.holds_python(step)))
+            })
+        {
+            None
+        } else {
+            Some(CohortRefusal::Invalid)
+        };
+        if let Some(refusal) = refusal {
+            state
+                .refused_bindings
+                .push(format!("{group}:{}", refusal.as_str()));
+            return false;
+        }
+        if let Some(row) = state.groups.iter_mut().find(|spec| spec.group == group) {
+            for (step, _) in &members {
+                if !row.has_native(step) {
+                    // The preflight proved this row's Python segment holds `step`.
+                    let _ = row.split_python(step);
+                }
+            }
+        }
+        for (step, native) in members {
+            state
+                .natives
+                .insert(step.to_owned(), BoundStep::Shared(native));
+        }
+        true
+    }
+
+    /// Records that the cohort of row `group` stays with the worker, for `reason`.
+    pub(crate) fn refuse_cohort(&self, group: &str, reason: CohortRefusal) {
+        self.state()
+            .refused_bindings
+            .push(format!("{group}:{}", reason.as_str()));
+    }
+
+    /// Records that the independent step `step` stays with the worker, in the same bare-key
+    /// form a binding refused after start records.
+    pub(crate) fn refuse_step(&self, step: &str) {
+        self.state().refused_bindings.push(step.to_owned());
     }
 
     pub fn statuses(&self) -> Statuses {

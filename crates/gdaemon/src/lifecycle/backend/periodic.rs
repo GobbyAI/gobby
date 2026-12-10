@@ -28,8 +28,12 @@ use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, 
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
-use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
-use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor};
+use crate::periodic::natives::{CohortPolicy, NATIVE_STEPS, NativeContext, NativeEntry};
+use crate::periodic::registry::CohortRefusal;
+use crate::periodic::{
+    self, AdmissionDeps, Attachment, DriverHandle, GroupSpec, NativeStep, Registry, SegmentSpec,
+    agent_monitor,
+};
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -180,6 +184,10 @@ fn daemon_lease(
 /// that family is in `native_families`, the families this process runs Native; under Proxy or
 /// Compare it stays unbound, so admission leaves its step in the Python segment. A hub-only
 /// entry binds only when `hub` is set; on a node it stays with the worker the same way.
+/// A staged cohort binds whole or not at all: its members are planned from the declared
+/// table before anything binds, and it binds after every independent entry, in one registry
+/// lock, only when its registration is valid and every wanted member is eligible and
+/// constructed.
 fn bind_natives(
     registry: &Registry,
     entries: &[NativeEntry],
@@ -187,34 +195,56 @@ fn bind_natives(
     native_families: &BTreeSet<&'static str>,
     hub: bool,
 ) {
+    // Nothing binds before this pass, so the table is still the declared inventory.
+    let inventory = registry.groups();
+    let mut cohorts = plan_cohorts(entries, &inventory);
+    let contested = contested_settings(entries);
     for entry in entries {
-        if entry.hub_only && !hub {
-            tracing::info!(
-                target: "gobby.lifecycle",
-                "periodic native {} unbound: it is hub-only and this lease is a node",
-                entry.step
-            );
+        let key = (entry.group, entry.step);
+        if let Some(policy) = entry.cohort {
+            let step = construct(entry, context, native_families, hub);
+            let group = cohort_group(entry, policy);
+            if let Some(cohort) = cohorts
+                .iter_mut()
+                .find(|cohort| cohort.policy == policy && cohort.group == group)
+            {
+                cohort.invalid |= contested.contains(&key);
+                cohort.staged.push((entry, step));
+            }
             continue;
         }
-        if let Some(family) = entry.family
-            && !native_families.contains(family)
-        {
-            tracing::info!(
-                target: "gobby.lifecycle",
-                "periodic native {} unbound: family {family} does not run Native, so the \
-                 worker keeps the step",
-                entry.step
-            );
-            continue;
-        }
-        // A constructor's error may carry the database URL or another credential, so the
-        // diagnostics name only the step and which stage refused it.
-        let Ok(step) = (entry.construct)(context) else {
+        if !row_steps(&inventory, entry.group).contains(&entry.step) {
             tracing::warn!(
                 target: "gobby.lifecycle",
-                "periodic native {} unbound: its constructor failed",
+                "periodic native {} unbound: its row does not declare the step",
                 entry.step
             );
+            registry.refuse_step(entry.step);
+            continue;
+        }
+        if let Some(cohort) = cohorts
+            .iter_mut()
+            .find(|cohort| cohort.claims(entry.group, entry.step))
+        {
+            tracing::warn!(
+                target: "gobby.lifecycle",
+                "periodic native {} unbound: a staged cohort claims its step",
+                entry.step
+            );
+            cohort.invalid = true;
+            continue;
+        }
+        if contested.contains(&key) {
+            tracing::warn!(
+                target: "gobby.lifecycle",
+                "periodic native {} unbound: another registration in its row declares the same \
+                 setting",
+                entry.step
+            );
+            registry.refuse_step(entry.step);
+            continue;
+        }
+        let Some(step) = construct(entry, context, native_families, hub) else {
             continue;
         };
         if registry.bind_native(entry.step, step).is_err() {
@@ -225,12 +255,235 @@ fn bind_natives(
             );
             continue;
         }
-        if let Some(resolve) = entry.cadence {
-            registry.set_captured_cadence(entry.group, resolve);
+        publish_settings(registry, entry);
+    }
+    for cohort in cohorts {
+        publish_cohort(registry, cohort);
+    }
+}
+
+/// The entry's constructed step, or None with a fixed diagnostic when the lease's hub role,
+/// the family's backend or the constructor leaves the step with the worker.
+fn construct(
+    entry: &NativeEntry,
+    context: &NativeContext<'_>,
+    native_families: &BTreeSet<&'static str>,
+    hub: bool,
+) -> Option<Arc<dyn NativeStep>> {
+    if entry.hub_only && !hub {
+        tracing::info!(
+            target: "gobby.lifecycle",
+            "periodic native {} unbound: it is hub-only and this lease is a node",
+            entry.step
+        );
+        return None;
+    }
+    if let Some(family) = entry.family
+        && !native_families.contains(family)
+    {
+        tracing::info!(
+            target: "gobby.lifecycle",
+            "periodic native {} unbound: family {family} does not run Native, so the \
+             worker keeps the step",
+            entry.step
+        );
+        return None;
+    }
+    // A constructor's error may carry the database URL or another credential, so the
+    // diagnostics name only the step and which stage refused it.
+    let Ok(step) = (entry.construct)(context) else {
+        tracing::warn!(
+            target: "gobby.lifecycle",
+            "periodic native {} unbound: its constructor failed",
+            entry.step
+        );
+        return None;
+    };
+    Some(step)
+}
+
+/// The captured cadence and ready receipt a bound entry's group takes.
+fn publish_settings(registry: &Registry, entry: &NativeEntry) {
+    if let Some(resolve) = entry.cadence {
+        registry.set_captured_cadence(entry.group, resolve);
+    }
+    if let Some(ready) = entry.ready {
+        registry.set_ready(entry.group, ready);
+    }
+}
+
+/// One staged cohort: the member keys its registration wants, and the entries that named it.
+struct Cohort<'a> {
+    policy: CohortPolicy,
+    /// The row the cohort stages, and the key of its fixed refusal.
+    group: &'static str,
+    /// The (group, step) keys the cohort binds: its explicit list, or every step of its row.
+    wanted: Vec<(&'a str, &'a str)>,
+    /// Each entry that named the cohort, with its step when it was eligible and constructed.
+    staged: Vec<(&'a NativeEntry, Option<Arc<dyn NativeStep>>)>,
+    /// Set when the registration itself is wrong, including a member whose ready receipt or
+    /// cadence another registration in its row also declares.
+    invalid: bool,
+}
+
+impl Cohort<'_> {
+    fn claims(&self, group: &str, step: &str) -> bool {
+        self.wanted.contains(&(group, step))
+    }
+
+    /// Whether the registration is wrong: planned invalid, or a member key outside or repeated
+    /// in the wanted set.
+    fn is_invalid(&self) -> bool {
+        let keys: Vec<(&str, &str)> = self
+            .staged
+            .iter()
+            .map(|(entry, _)| (entry.group, entry.step))
+            .collect();
+        let repeated = keys
+            .iter()
+            .enumerate()
+            .any(|(index, key)| keys[..index].contains(key));
+        self.invalid || repeated || keys.iter().any(|(group, step)| !self.claims(group, step))
+    }
+}
+
+/// The row a cohort entry stages: its explicit list's row, or the entry's own row.
+fn cohort_group(entry: &NativeEntry, policy: CohortPolicy) -> &'static str {
+    match policy {
+        CohortPolicy::Members(members) => members.first().map_or(entry.group, |(group, _)| *group),
+        CohortPolicy::AtomicRow => entry.group,
+    }
+}
+
+/// Every step, Python or native, that the declared inventory places in row `group`.
+fn row_steps<'a>(inventory: &'a [GroupSpec], group: &str) -> Vec<&'a str> {
+    inventory
+        .iter()
+        .filter(|spec| spec.group == group)
+        .flat_map(|spec| spec.segments.iter())
+        .flat_map(|segment| match segment {
+            SegmentSpec::Python { steps } => steps.iter().map(String::as_str).collect(),
+            SegmentSpec::Native { step, .. } => vec![step.as_str()],
+        })
+        .collect()
+}
+
+/// The (group, step) keys of every registration that declares a ready receipt, or a captured
+/// cadence, in a row where another registration declares the same setting. A row has one slot
+/// of each, so every such declarer is refused and none wins, whatever the entries' order.
+fn contested_settings(entries: &[NativeEntry]) -> Vec<(&'static str, &'static str)> {
+    let declarers: [fn(&NativeEntry) -> bool; 2] = [
+        |entry| entry.ready.is_some(),
+        |entry| entry.cadence.is_some(),
+    ];
+    let mut contested = Vec::new();
+    for declares in declarers {
+        for entry in entries.iter().filter(|entry| declares(entry)) {
+            let row_declarers = entries
+                .iter()
+                .filter(|other| declares(other) && other.group == entry.group)
+                .count();
+            if row_declarers > 1 {
+                contested.push((entry.group, entry.step));
+            }
         }
-        if let Some(ready) = entry.ready {
-            registry.set_ready(entry.group, ready);
+    }
+    contested
+}
+
+/// Plans every cohort the entries register, from the declared inventory, before anything
+/// binds. A list naming a key its row lacks, a repeated key or a second row, a row the table
+/// lacks, or a key two cohorts claim, makes the registration invalid.
+fn plan_cohorts<'a>(entries: &'a [NativeEntry], inventory: &'a [GroupSpec]) -> Vec<Cohort<'a>> {
+    let mut cohorts: Vec<Cohort<'a>> = Vec::new();
+    for entry in entries {
+        let Some(policy) = entry.cohort else {
+            continue;
+        };
+        let group = cohort_group(entry, policy);
+        if cohorts
+            .iter()
+            .any(|cohort| cohort.policy == policy && cohort.group == group)
+        {
+            continue;
         }
+        let row_steps = row_steps(inventory, group);
+        let (wanted, invalid) = match policy {
+            CohortPolicy::Members(members) => {
+                let wanted: Vec<(&str, &str)> = members.to_vec();
+                let invalid = wanted.iter().enumerate().any(|(index, key)| {
+                    key.0 != group || !row_steps.contains(&key.1) || wanted[..index].contains(key)
+                });
+                (wanted, invalid)
+            }
+            CohortPolicy::AtomicRow => {
+                (row_steps.iter().map(|step| (group, *step)).collect(), false)
+            }
+        };
+        let invalid = invalid || wanted.is_empty();
+        cohorts.push(Cohort {
+            policy,
+            group,
+            wanted,
+            staged: Vec::new(),
+            invalid,
+        });
+    }
+    let overlaps: Vec<bool> = cohorts
+        .iter()
+        .enumerate()
+        .map(|(index, cohort)| {
+            cohorts.iter().enumerate().any(|(other_index, other)| {
+                other_index != index && cohort.wanted.iter().any(|key| other.wanted.contains(key))
+            })
+        })
+        .collect();
+    for (cohort, overlap) in cohorts.iter_mut().zip(overlaps) {
+        cohort.invalid |= overlap;
+    }
+    cohorts
+}
+
+/// Binds a valid cohort whose wanted members are all eligible and constructed, all in one
+/// registry lock; otherwise the whole cohort stays with the worker under one fixed refusal.
+fn publish_cohort(registry: &Registry, cohort: Cohort<'_>) {
+    let reason = if cohort.is_invalid() {
+        Some(CohortRefusal::Invalid)
+    } else if cohort.wanted.iter().any(|(group, step)| {
+        !cohort
+            .staged
+            .iter()
+            .any(|(entry, built)| built.is_some() && entry.group == *group && entry.step == *step)
+    }) {
+        Some(CohortRefusal::Incomplete)
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        tracing::warn!(
+            target: "gobby.lifecycle",
+            "periodic native cohort {} unbound: {}",
+            cohort.group,
+            reason.as_str()
+        );
+        registry.refuse_cohort(cohort.group, reason);
+        return;
+    }
+    let members = cohort
+        .staged
+        .iter()
+        .filter_map(|(entry, step)| step.as_ref().map(|step| (entry.step, Arc::clone(step))))
+        .collect();
+    if !registry.bind_cohort(cohort.group, members) {
+        tracing::warn!(
+            target: "gobby.lifecycle",
+            "periodic native cohort {} unbound: the registry refused the binding",
+            cohort.group
+        );
+        return;
+    }
+    for (entry, _) in &cohort.staged {
+        publish_settings(registry, entry);
     }
 }
 
