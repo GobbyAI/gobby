@@ -19,6 +19,9 @@ use super::adapter::owned::{ChildSpec, OwnedChild, OwnerLoss, StdioSpec, Watchdo
 use super::adapter::{EnvPolicy, ProviderEnvironment};
 use super::one_shot::Reports;
 
+#[path = "staged.rs"]
+mod staged;
+
 /// A synthetic secret the driver receives through its environment and must never print.
 const SENTINEL_KEY: &str = "GOBBY_S13_FAKE_SENTINEL";
 const SENTINEL: &str = "s13-fake-sentinel-7f3a";

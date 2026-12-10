@@ -262,6 +262,11 @@ fn describe(outcome: &RunOutcome) -> String {
         RunOutcome::Cancelled { capture, cleanup } => {
             format!("Cancelled({}, {cleanup:?})", sizes(capture))
         }
+        RunOutcome::StageUnmet {
+            cause,
+            capture,
+            cleanup,
+        } => format!("StageUnmet({cause:?}, {}, {cleanup:?})", sizes(capture)),
         RunOutcome::SpawnFailed(error) => format!("SpawnFailed({error:?})"),
     }
 }

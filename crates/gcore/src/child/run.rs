@@ -262,6 +262,11 @@ pub enum RunOutcome {
         capture: Captured,
         cleanup: Cleanup,
     },
+    StageUnmet {
+        cause: super::StageCause,
+        capture: Captured,
+        cleanup: Cleanup,
+    },
     SpawnFailed(ChildError),
 }
 

@@ -91,6 +91,9 @@ pub(super) async fn generate(
             format_g(timeout_seconds)
         ))),
         RunOutcome::Cancelled { .. } => Err(cancellation_error()),
+        RunOutcome::StageUnmet { .. } => Err(GenerationError::Failed(format!(
+            "{provider} CLI input stage was not met"
+        ))),
         RunOutcome::SpawnFailed(_) => Err(GenerationError::Failed(format!(
             "Could not launch {provider} CLI"
         ))),

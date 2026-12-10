@@ -14,6 +14,7 @@ pub(crate) mod env;
 pub mod fake;
 mod owned;
 mod run;
+mod staged;
 mod survive;
 #[cfg(any(windows, test))]
 mod teardown;
@@ -40,6 +41,7 @@ pub use run::{
     CancelSignal, Capture, Captured, ChildError, ChildSpec, Cleanup, LeaderExit, RunOutcome,
     RunSpec, SpawnFailure, StopLadder, run, run_blocking,
 };
+pub use staged::{LinePredicate, StageCause, StagedInput, run_staged};
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};
 
 #[cfg(any(unix, windows))]
