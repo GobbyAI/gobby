@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use gobby_core::child::{ChildSpec, EnvPolicy, ProviderEnvironment};
 
+use super::codex::KEY_VARIABLE;
 use crate::llm::generation::GenerationError;
 
 const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
@@ -47,7 +48,11 @@ pub(crate) fn prepare(
     let args = protective_args(provider, &cwd, &home, args)?;
     let (remove, mut overlay) = policy(provider, &cwd)?;
     overlay.extend(extra);
-    let snapshot: ProviderEnvironment = std::env::vars_os().collect();
+    let mut snapshot: ProviderEnvironment = std::env::vars_os().collect();
+    // An endpoint credential the daemon inherited reaches no child; an endpoint child gets its
+    // own only through `extra`. It leaves the snapshot because the remove set applies after the
+    // overlay. Python passes it through (child env :190-193); operator ruling "7. Strip".
+    snapshot.remove(OsStr::new(KEY_VARIABLE));
     if provider == "droid" {
         seed_droid_factory(&snapshot, &cwd.join("home"))
             .map_err(|_| failed("could not seed the Droid isolated home"))?;
