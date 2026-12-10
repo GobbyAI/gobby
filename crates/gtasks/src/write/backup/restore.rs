@@ -122,6 +122,7 @@ pub(super) async fn restore(
         let known = |session: Option<Uuid>| session.filter(|id| sessions.contains(id));
 
         let mut restored = 0;
+        let mut parents = HashSet::new();
         let mut pending_deps = Vec::new();
         let mut rebuilds = Vec::new();
         let mut handled = HashSet::new();
@@ -177,6 +178,7 @@ pub(super) async fn restore(
                 closed: uuid(&values["closed_in_session_id"]),
                 labels: existing.as_ref().and_then(|meta| meta.labels.clone()),
             };
+            let parent = row_meta.parent;
             if let Some(meta) = existing {
                 let changed = tx
                     .execute(
@@ -191,6 +193,7 @@ pub(super) async fn restore(
                 if changed == 0 {
                     continue;
                 }
+                parents.extend(parent);
                 let updated = Meta {
                     seq_num: meta.seq_num,
                     path_cache: meta.path_cache,
@@ -237,6 +240,7 @@ pub(super) async fn restore(
                 if inserted == 0 {
                     continue;
                 }
+                parents.extend(parent);
                 // Paths are rebuilt once every task exists, so file order cannot truncate
                 // a child's hierarchy.
                 rebuilds.push(id);
@@ -300,6 +304,7 @@ pub(super) async fn restore(
                 restore_attestations(tx, id, &record.history).await?;
             }
         }
+        verify_parents(tx, owner, &parents).await?;
         Ok(restored)
     })
     .await
@@ -430,7 +435,34 @@ async fn verify_parents(
     owner: Uuid,
     parents: &HashSet<Uuid>,
 ) -> Result<(), WriteError> {
-    let _ = (tx, owner, parents);
+    let parents: Vec<Uuid> = parents.iter().copied().collect();
+    let mut held = HashMap::new();
+    for row in tx
+        .query(
+            "SELECT id, project_id FROM tasks WHERE id = ANY($1) FOR SHARE",
+            &[&parents],
+        )
+        .await?
+    {
+        let id: Uuid = row.try_get(0).map_err(TransactionError::from)?;
+        let project: Option<Uuid> = row.try_get(1).map_err(TransactionError::from)?;
+        held.insert(id, project);
+    }
+    for parent in parents {
+        match held.get(&parent) {
+            Some(Some(project)) if *project == owner => {}
+            Some(_) => {
+                return Err(WriteError::Restore(format!(
+                    "Restored parent task {parent} is outside project {owner}"
+                )));
+            }
+            None => {
+                return Err(WriteError::Restore(format!(
+                    "Restored parent task {parent} does not exist"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
