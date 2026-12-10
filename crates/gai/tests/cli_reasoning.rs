@@ -263,13 +263,16 @@ async fn agy_without_model_adds_no_model_flag() {
     let result = fixture
         .service
         .generate_result(TextGenerationRequest {
-            provider: Some("agy".into()),
             prompt: PROMPT.into(),
             ..Default::default()
         })
         .await;
     assert!(result.is_ok());
     let record = fixture.record();
+    assert_eq!(
+        record.argv.first(),
+        Some(&fixture.dir.path().join("agy").into_os_string())
+    );
     assert!(!record.argv.iter().any(|arg| arg == "--model"));
 }
 
