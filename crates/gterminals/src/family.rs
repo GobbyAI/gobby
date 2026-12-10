@@ -14,6 +14,15 @@ use crate::write_api::{Route, TokenSlot};
 /// Lifecycle events buffered before publication faults.
 pub(crate) const LIFECYCLE_CAPACITY: usize = 256;
 
+/// Compiled terminal ownership default, separate from the terminal_ws route backend.
+/// TERM-HOST activation flips this at CP-WAVE5-CUT.
+pub const OWNERSHIP_DEFAULT: RouteBackend = RouteBackend::Proxy;
+
+/// The terminal ownership mode passed to the Python child.
+pub fn ownership_env(_route: RouteBackend) -> &'static str {
+    ""
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorMode {
     Observer,
