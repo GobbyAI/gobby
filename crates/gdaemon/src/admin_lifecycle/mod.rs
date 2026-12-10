@@ -21,6 +21,7 @@ pub mod blockers;
 pub mod bodies;
 pub mod handlers;
 pub mod handoff_guard;
+pub mod native_activation;
 pub mod ports;
 
 pub const RESTART_PATH: &str = "/api/admin/restart";
@@ -112,7 +113,9 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             {
                 return Err(closed(bodies::unavailable));
             }
-            let caller = admission::admit(state, &ports, &parts, body).await?;
+            let caller = admission::admit(state, &ports, &parts, body)
+                .await
+                .map_err(|refusal| *refusal)?;
             let result = match parts.uri.path() {
                 RESTART_PATH => handlers::restart(state, &ports, &parts, &caller, admitted).await,
                 SHUTDOWN_PATH => handlers::shutdown(state, &ports, &parts, &caller, admitted).await,
@@ -121,7 +124,7 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             };
             Err(match result {
                 Ok(body) => bodies::response(StatusCode::OK, body),
-                Err(response) => response,
+                Err(response) => *response,
             })
         })
     }

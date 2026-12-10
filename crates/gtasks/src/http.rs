@@ -704,6 +704,52 @@ fn id(task: &Value) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gobby_core::admission::AgentClaims;
+    use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
+    use gobby_core::grant::{DirectConnections, managed_direct_grant};
+
+    #[tokio::test]
+    async fn task_list_refuses_route_limited_callers() {
+        let renewal = Caller::AgentRenewal(AgentClaims {
+            kind: "session".into(),
+            session_id: "test-session".into(),
+            project_id: "test-project".into(),
+            machine_id: "test-machine".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 1_700_000_000,
+            exp: 1_700_003_600,
+        });
+        let grant = managed_direct_grant(
+            "test-project",
+            "test-machine",
+            &DirectConnections::postgres("postgresql://fixture@127.0.0.1:1/fixture"),
+        );
+        let runtime = Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+            principal: grant.principal.clone(),
+            grant,
+            bearer: GrantBearer::BreakGlass,
+        }));
+
+        for (caller, code) in [
+            (renewal, "capability_expired"),
+            (runtime, "route_not_permitted"),
+        ] {
+            let (mut parts, ()) = axum::http::Request::get("/api/tasks")
+                .body(())
+                .expect("a task list request")
+                .into_parts();
+            parts.extensions.insert(Admission::Admitted(caller));
+            let response = list(State(None), parts).await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("a short refusal body");
+            let body: Value = serde_json::from_slice(&body).expect("a JSON refusal");
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(body, json!({"error": "Request rejected", "code": code}));
+        }
+    }
 
     /// The answers of FastAPI 0.136.1 with pydantic 2.12.5 for `limit: int`.
     #[test]

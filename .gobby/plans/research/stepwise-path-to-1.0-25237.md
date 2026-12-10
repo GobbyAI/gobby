@@ -1636,7 +1636,7 @@ These 134 snapshot rows have no completion placement above. Exclusion changes no
 | #23731 | Plan hash advances in the DB without regenerating the coverage manifest | deferred Rust-port-candidates root; no required inbound prerequisite |
 | #23738 | Agent health logs 'Managed tmux termination failed' for an already-terminal native run | deferred Rust-port-candidates root; no required inbound prerequisite |
 | #23756 | require-dart-skill gate fires on Gobby's own .gobby/build.yaml | deferred Rust-port-candidates root; no required inbound prerequisite |
-| #23768 | Replace chatterbox-tts with crane for local TTS | deferred Rust-port-candidates root; no required inbound prerequisite |
+| #23768 | Replace embedded Python TTS with Crane for local TTS | deferred Rust-port-candidates root; no required inbound prerequisite |
 | #23776 | Defer claude_agent_sdk/mcp.types and the app_context/memory chain off the daemon HTTP import path | deferred Rust-port-candidates root; no required inbound prerequisite |
 | #23869 | Operator WS input misses kitty-encoded Enter as a composer submit | deferred Rust-port-candidates root; no required inbound prerequisite |
 | #23891 | Step-enforcement skill-gate denial says all declared skills are loaded while required references are still missing | deferred Rust-port-candidates root; no required inbound prerequisite |

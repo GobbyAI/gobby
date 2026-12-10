@@ -10,14 +10,14 @@ use std::path::Path;
 use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::compare::Outcome;
-use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
+use gobby_test_support::corpus_v2::{cite_http_fixtures, load_all_cases, load_manifest};
 use serde_json::{Map, Value, json};
 
 use crate::common::fixture_isolation::isolated_command;
 
 use super::backend::{PROBE, read_records};
 use super::corpus::{Case, Kind, parse_case};
-use super::soak::{HEALTH_FIXTURE_FAMILIES, SIDECAR_FILE, Soak, SoakRun};
+use super::soak::{SIDECAR_FILE, SOAK_FIXTURE_FAMILIES, Soak, SoakRun};
 
 /// The summary file the run home receives.
 pub const SUMMARY_FILE: &str = "soak-summary.json";
@@ -152,7 +152,10 @@ fn failures(run: &SoakRun) -> Result<Vec<Value>, SummaryError> {
 
 fn corpus() -> Vec<Case> {
     let manifest = load_manifest();
-    load_all_cases(&manifest)
+    // The same corpus the soak partitions, with the D48 fixture citations written in.
+    let mut cases = load_all_cases(&manifest);
+    cite_http_fixtures(&mut cases);
+    cases
         .iter()
         .map(|document| parse_case(document).expect("v2 case parses"))
         .collect()
@@ -218,7 +221,7 @@ async fn run_soak(
 #[tokio::test]
 async fn compare_report_passes_on_a_match_only_window() {
     let home = tempfile::tempdir().expect("home");
-    let run = run_soak(&corpus(), HEALTH_FIXTURE_FAMILIES, 2, home.path()).await;
+    let run = run_soak(&corpus(), SOAK_FIXTURE_FAMILIES, 2, home.path()).await;
     let report = compare_report(&run.home, run.since).expect("compare-report");
     assert!(
         report.success,
@@ -245,7 +248,7 @@ async fn compare_report_fails_on_a_diff() {
 #[tokio::test]
 async fn summarize_passes_a_match_only_run() {
     let home = tempfile::tempdir().expect("home");
-    let run = run_soak(&corpus(), HEALTH_FIXTURE_FAMILIES, 2, home.path()).await;
+    let run = run_soak(&corpus(), SOAK_FIXTURE_FAMILIES, 2, home.path()).await;
     let summary = summarize(&run).expect("summary");
     assert!(summary.passed);
     assert_eq!(summary.json["expected"], summary.json["recorded"]);
@@ -255,7 +258,7 @@ async fn summarize_passes_a_match_only_run() {
 #[tokio::test]
 async fn summary_json_has_the_documented_fields() {
     let home = tempfile::tempdir().expect("home");
-    let run = run_soak(&corpus(), HEALTH_FIXTURE_FAMILIES, 2, home.path()).await;
+    let run = run_soak(&corpus(), SOAK_FIXTURE_FAMILIES, 2, home.path()).await;
     let summary = summarize(&run).expect("summary");
     let json = &summary.json;
     assert_eq!(json["iterations"], 2);
@@ -300,7 +303,7 @@ async fn a_diff_run_fails_and_lists_the_failing_case() {
 #[tokio::test]
 async fn the_summary_file_is_written_into_the_run_home() {
     let home = tempfile::tempdir().expect("home");
-    let run = run_soak(&corpus(), HEALTH_FIXTURE_FAMILIES, 1, home.path()).await;
+    let run = run_soak(&corpus(), SOAK_FIXTURE_FAMILIES, 1, home.path()).await;
     let summary = summarize(&run).expect("summary");
     let written: Value = serde_json::from_str(
         &std::fs::read_to_string(run.home.join(SUMMARY_FILE)).expect("summary file"),
@@ -317,7 +320,7 @@ async fn the_summary_file_is_written_into_the_run_home() {
 #[tokio::test]
 async fn a_missing_record_fails_the_summary_though_the_report_passes() {
     let home = tempfile::tempdir().expect("home");
-    let run = run_soak(&corpus(), HEALTH_FIXTURE_FAMILIES, 2, home.path()).await;
+    let run = run_soak(&corpus(), SOAK_FIXTURE_FAMILIES, 2, home.path()).await;
     let log = gobby_daemon::front_door::compare::log_path(&run.home);
     let text = std::fs::read_to_string(&log).expect("run log");
     let mut lines: Vec<&str> = text.lines().collect();

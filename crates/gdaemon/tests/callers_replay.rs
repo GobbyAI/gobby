@@ -11,6 +11,9 @@
 //! `{error, code}` refusal body, or the middleware's own `{error}` body. Refusals are compared
 //! whole, status, body and CORS headers. Every other recorded answer is an admitted answer, and
 //! only the caller class the admission decided is compared.
+//!
+//! `code_index_grant_dispatch_matches_python` replays the recorded `code_index_*` cases that carry
+//! a runtime grant through the production families instead.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
@@ -33,7 +36,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -55,6 +58,16 @@ use serde_json::{Value, json};
 
 use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use crate::http_replay::corpus::{self, Case};
+
+/// The code-index crate's own hub and graph fixtures.
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "../../gcodeindex/tests/support"]
+mod code_index_support {
+    mod fixture;
+    pub(super) use fixture::*;
+    pub(super) mod projection;
+}
 
 /// The front door's shared secret. It is not a credential any recording sends.
 const FRONT_DOOR_SECRET: &str = "callers-replay-front-door-secret";
@@ -160,8 +173,8 @@ fn admitted_parts(method: &Method, route: &str) -> Parts {
 /// The front-door recordings whose method and path name a signed or runtime-grant route.
 const SIGNED_OR_GRANT_CASES: usize = 82;
 
-/// Whether `method` and `path` name a signed route or one of the runtime-grant routes, which no
-/// native family may claim.
+/// Whether `method` and `path` name a signed route or one of the runtime-grant routes, which
+/// [`CallersProbe`] does not claim.
 fn is_signed_or_grant(method: &Method, path: &str) -> bool {
     match_grant_route(method, path).is_some()
         || signed_routes().iter().any(|(signed_method, route)| {
@@ -1166,9 +1179,9 @@ fn recorded_callers_corpus_loads_through_the_pilot_loader() {
     assert_eq!(backend, 43, "callers cases with target backend");
 }
 
-/// `admission_local/units.rs` asserts the same for the runtime-grant routes, in
-/// `no_registered_family_or_surface_claims_a_grant_route`, so this test covers the signed routes
-/// only.
+/// The claims on the runtime-grant routes are tested in `admission_local/units.rs`, by
+/// `only_code_index_claims_a_grant_route_and_for_every_admission`, so this test covers the signed
+/// routes only.
 #[test]
 fn recorded_callers_signed_routes_are_claimed_by_no_family() {
     let home = Path::new("/nonexistent/gobby-home");
@@ -1219,7 +1232,7 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
             for claim in family.route_claims() {
                 // An upgrade row that names no path takes every WebSocket upgrade; a signed route
                 // is never one, so only a row naming a path is read for upgrades.
-                let names_path = !matches!(claim.path, PathMatch::Any);
+                let names_path = claim.path.names_path();
                 if claim.matches(&method, route, false)
                     || (names_path && claim.matches(&method, route, true))
                 {
@@ -1329,7 +1342,7 @@ fn unbound_grant_claims(
                 claimed.push((family.name(), path, "preflight"));
             }
             for claim in family.route_claims() {
-                let names_path = !matches!(claim.path, PathMatch::Any);
+                let names_path = claim.path.names_path();
                 if claim.matches(&method, path, false)
                     || (names_path && claim.matches(&method, path, true))
                 {
@@ -1383,8 +1396,8 @@ impl RouteFamily<FrontDoorState> for GrantBinder {
 }
 
 /// R7: no family claims a grant route unless it binds the runtime-grant class for that route.
-/// No production family or surface binds it, so none claims one; a family claims a grant route
-/// only on the rows it binds.
+/// In production only the code-index family binds it. A family claims a grant route only on the
+/// rows it binds.
 #[test]
 fn grant_routes_unclaimed_unless_runtime_grant_bound() {
     let home = Path::new("/nonexistent/gobby-home");
@@ -1420,6 +1433,175 @@ fn grant_routes_unclaimed_unless_runtime_grant_bound() {
             ("grant_greedy", "/api/embeddings/doctor", "claims"),
         ]
     );
+}
+
+/// The code-index recordings on the runtime-grant routes, and whether each needs the graph
+/// store. The invalidation is last, because it ends the project's selection.
+#[cfg(unix)]
+const CODE_INDEX_GRANT_CASES: [(&str, bool); 6] = [
+    ("code_index_graph_clear_missing_project", false),
+    ("code_index_graph_rebuild_unknown_project", false),
+    ("code_index_invalidate_missing_project", false),
+    ("code_index_graph_clear_ok", true),
+    ("code_index_graph_rebuild_ok", true),
+    ("code_index_invalidate_ok", false),
+];
+
+/// The front door's answer in the form a recording holds it.
+#[cfg(unix)]
+async fn recorded_form(door: &FrontDoor, request: Request<Body>) -> Value {
+    let (status, headers, body) = crate::front_door::door_answer(door, request).await;
+    let content_type = headers
+        .get("content-type")
+        .map(|value| value.to_str().expect("a text content type"));
+    let body = serde_json::from_slice(&body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+    json!({
+        "status": status.as_u16(),
+        "headers": {"content-type": content_type},
+        "body": body,
+    })
+}
+
+/// Replays the recorded code-index requests that carry a runtime grant through the production
+/// families and the grant table built from them.
+///
+/// Compare goes first on the same hub. It passes each request to the backend once and logs that
+/// no native handler ran, and the recorded invalidation still finds its project afterwards.
+/// Native then gives the recorded answers with no call to the backend. The request whose body is
+/// a 422 is a 401 without its grant, so admission comes before the body.
+#[cfg(unix)]
+#[test]
+fn code_index_grant_dispatch_matches_python() {
+    use std::sync::atomic::Ordering;
+
+    use code_index_support::projection::Projection;
+    use code_index_support::{Fixture, PROJECT, runtime};
+    use gobby_core::family::Extensions;
+    use gobby_daemon::front_door::admission::grant::GrantService;
+    use gobby_daemon::front_door::compare::{CompareLog, log_path};
+    use gobby_test_support::falkor_store::isolated_falkor;
+
+    use crate::common::recording_listener;
+    use crate::front_door::code_index::{self, Callers, Grants, Presenter, signed};
+
+    let fixture = Fixture::new();
+    let home = fixture.home(true);
+    let falkor = isolated_falkor().expect("the graph store's settings");
+    let graph = falkor.is_some();
+    if !graph {
+        eprintln!("the recorded graph successes require GOBBY_TEST_FALKOR_PASSWORD");
+    }
+    let project = falkor.as_ref().map_or_else(
+        || PROJECT.to_owned(),
+        |falkor| fixture.projected_checkout(falkor),
+    );
+    let _projection = falkor.map(|falkor| Projection::new(&project, falkor));
+    let cases: Vec<Value> = CODE_INDEX_GRANT_CASES
+        .iter()
+        .filter(|(_, needs_graph)| graph || !needs_graph)
+        .map(|(name, _)| {
+            let case = recording(name).to_string().replace(PROJECT, &project);
+            serde_json::from_str(&case).expect("a recording of the fixture's project")
+        })
+        .collect();
+
+    // The recorder sent an operator key beside the grant.
+    let [caller, _] = Presenter::operators();
+    let request = |case: &Value, granted: bool| {
+        let spec = &case["request"];
+        let route = code_index::GRANT_ROUTES
+            .iter()
+            .find(|route| spec["path"] == route.path)
+            .expect("a recorded grant route");
+        let grant = signed(&caller.grant(route.store, route.operation()));
+        let mut headers = caller.headers(granted.then_some(grant.as_str()));
+        if !spec["body"].is_null() {
+            headers.push(header("content-type", "application/json"));
+        }
+        wire_request(spec, &headers).0
+    };
+    let callers = Callers::new();
+    let door = |backend: SocketAddr, mode: RouteBackend| {
+        callers.door(backend, &[("code_index", mode)], |mut state| {
+            let grants: Arc<dyn GrantService> = Arc::new(Grants::Valid);
+            let mut extensions = Extensions::new();
+            extensions.insert(grants);
+            state.context = Arc::new(fixture.context(home, extensions));
+            state.compare_log = Some(Arc::new(CompareLog::open(home).expect("the compare log")));
+            state
+        })
+    };
+
+    let observed = runtime().block_on(async {
+        let (backend, dials) = recording_listener(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+        let compare = door(backend, RouteBackend::Compare);
+        let mut proxied = Vec::new();
+        for case in &cases {
+            proxied.push(recorded_form(&compare, request(case, true)).await);
+        }
+        let compare_dials = dials.load(Ordering::SeqCst);
+
+        let door = door(backend, RouteBackend::Native);
+        let invalid = cases
+            .iter()
+            .find(|case| case["response"]["status"] == 422)
+            .expect("a recorded 422");
+        let refused = recorded_form(&door, request(invalid, false)).await;
+        let mut native = Vec::new();
+        for case in &cases {
+            native.push(recorded_form(&door, request(case, true)).await);
+        }
+        json!({
+            "compare": proxied,
+            "compare_dials": compare_dials,
+            "without_grant": [refused["status"], refused["body"]["code"]],
+            "native": native,
+            "native_dials": dials.load(Ordering::SeqCst) - compare_dials,
+        })
+    });
+    let log = std::fs::read_to_string(log_path(home)).expect("the compare log");
+    let logged: Vec<Value> = log
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).expect("a compare record");
+            record
+                .as_object_mut()
+                .expect("a compare record is an object")
+                .remove("ts");
+            record
+        })
+        .collect();
+
+    let expected = json!({
+        "compare": vec![
+            json!({
+                "status": 200,
+                "headers": {"content-type": "text/plain"},
+                "body": "recorded",
+            });
+            cases.len()
+        ],
+        "compare_dials": cases.len(),
+        "without_grant": [401, "missing_grant"],
+        "native": cases.iter().map(|case| &case["response"]).collect::<Vec<_>>(),
+        "native_dials": 0,
+    });
+    let skipped: Vec<Value> = cases
+        .iter()
+        .map(|case| {
+            json!({
+                "family": "code_index",
+                "method": "POST",
+                "path": case["request"]["path"],
+                "outcome": "skipped",
+                "native_status": null,
+                "proxied_status": 200,
+                "detail": null,
+            })
+        })
+        .collect();
+    assert_eq!((observed, logged), (expected, skipped));
 }
 
 #[test]

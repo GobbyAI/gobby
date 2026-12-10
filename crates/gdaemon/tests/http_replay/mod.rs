@@ -14,7 +14,19 @@
 
 mod adapters;
 #[cfg(unix)]
+mod admin_auth_binding;
+#[cfg(unix)]
 mod admin_lifecycle;
+#[cfg(test)]
+mod auth_bootstrap;
+#[cfg(test)]
+mod auth_keys;
+#[cfg(test)]
+mod auth_login;
+#[cfg(test)]
+mod auth_sign_in;
+#[cfg(test)]
+mod auth_status;
 mod b64_json;
 mod backend;
 pub(crate) mod body_placeholders;
@@ -27,6 +39,9 @@ mod cited_fixture_tests;
 mod cli_files_tests;
 #[cfg(test)]
 mod cli_key_tests;
+mod cli_native;
+#[cfg(test)]
+mod cli_native_tests;
 mod cli_observe;
 #[cfg(test)]
 mod cli_replay_tests;
@@ -727,7 +742,7 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 /// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
 /// `@pattern@` sits inside a string, not as the whole of it, and is expanded by
 /// [`with_pattern_samples`] instead.
-fn expanded(value: Value, window: &Window) -> Value {
+pub(crate) fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
 }
@@ -868,34 +883,46 @@ fn v3_case(file: &str) -> (Value, Case) {
     (value, case)
 }
 
+async fn assert_v2_proxy_cases<'a>(cases: impl IntoIterator<Item = &'a Case>) {
+    let manifest = read_value(&v2_manifest());
+    let backend_down = parse_case(&read_value(
+        &contracts_dir().join("http/front_door_backend_down.json"),
+    ))
+    .expect("backend-down contract");
+    let home = tempfile::tempdir().expect("home");
+    let window = open_window();
+    for case in cases {
+        let observed = observe(case, home.path(), &window, &Transports::recorded())
+            .await
+            .expect("observe");
+        // Native parity is checked in http_contracts. With an unreachable backend,
+        // the forced-Proxy leg returns the front door's outage response instead.
+        let expected = if case.backend == "down"
+            && manifest["families"][&case.family]["parity"].as_str() == Some("native")
+        {
+            &backend_down
+        } else {
+            case
+        };
+        let replay = classify(expected, &no_waivers(), &observed, &window).expect("classify");
+        assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
+    }
+}
+
 #[tokio::test]
 async fn v2_down_cases_in_process() {
     let cases = proxied_cases(&v2_manifest());
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
-    assert_eq!(down.len(), 9, "the v2 corpus has nine backend-down cases");
-    let home = tempfile::tempdir().expect("home");
-    for case in down {
-        let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
-            .await
-            .expect("observe");
-        let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
-        assert_eq!(replay, Replay::Match, "{}", case.name);
-    }
+    assert_eq!(down.len(), 10, "the v2 corpus has ten backend-down cases");
+    assert_v2_proxy_cases(down).await;
 }
 
 #[tokio::test]
 async fn v2_proxy_driver_replay() {
     let cases = proxied_cases(&v2_manifest());
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 22, "the v2 corpus has twenty-two cases");
-    let home = tempfile::tempdir().expect("home");
-    for case in &cases {
-        let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
-            .await
-            .expect("observe");
-        let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
-        assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
-    }
+    assert_eq!(cases.len(), 23, "the v2 corpus has twenty-three cases");
+    assert_v2_proxy_cases(&cases).await;
 }
 
 #[tokio::test]

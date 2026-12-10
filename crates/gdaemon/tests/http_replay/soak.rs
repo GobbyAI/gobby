@@ -13,11 +13,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
+use gobby_cron::family::CRON;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::compare::{Outcome, Record, log_path};
 use gobby_daemon::front_door::health::HealthFamily;
 use gobby_daemon::front_door::routes::FAMILIES;
-use gobby_test_support::corpus_v2::{load_all_cases, load_manifest, request_target};
+use gobby_test_support::corpus_v2::{
+    cite_http_fixtures, load_all_cases, load_manifest, request_target,
+};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -32,7 +35,10 @@ use super::body_placeholders::holds_body_placeholders;
 use super::corpus::{Case, Kind, parse_case};
 use super::differential::recorded_target_task;
 
-pub(super) const HEALTH_FIXTURE_FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[&HealthFamily];
+/// The front-door families whose corpus cases this fixture serves without a database: cron
+/// (`cron_list_missing_auth` refuses before any read) and health.
+pub(super) const SOAK_FIXTURE_FAMILIES: &[&dyn RouteFamily<FrontDoorState>] =
+    &[&CRON, &HealthFamily];
 
 /// The sidecar the run writes into its home: one JSON line per iteration.
 pub const SIDECAR_FILE: &str = "soak.jsonl";
@@ -49,6 +55,11 @@ pub const REASON_NO_RECORDING: &str = "the case has no recorded response";
 /// serves the recording as held and observes no answer to contract, so it never runs such a case.
 pub const REASON_BODY_PLACEHOLDER: &str =
     "the case holds a body placeholder, which a soak leg would send as held";
+/// The case cites a waiver, committed or a D48 fixture copy under
+/// tests/contracts/fixtures/http_cited: its native answer differs from the recording by decision,
+/// so scoring it would put a known diff in a match-only window.
+pub const REASON_WAIVED: &str =
+    "the case cites a parity waiver: its native answer differs by decision";
 
 /// The longest one request of a leg may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -292,6 +303,9 @@ fn exclusion(
     if !matches!(method(case).as_str(), "GET" | "HEAD") {
         return Some(REASON_NON_GET);
     }
+    if case.waiver.is_some() {
+        return Some(REASON_WAIVED);
+    }
     let target = target(case);
     let claimed =
         native_family(families, &case.family).is_ok_and(|family| claims_path(family, &target));
@@ -436,7 +450,9 @@ fn now_seconds() -> i64 {
 
 fn corpus() -> Vec<Case> {
     let manifest = load_manifest();
-    load_all_cases(&manifest)
+    let mut cases = load_all_cases(&manifest);
+    cite_http_fixtures(&mut cases);
+    cases
         .iter()
         .map(|document| parse_case(document).expect("v2 case parses"))
         .collect()
@@ -450,11 +466,19 @@ fn json_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn health_counts(matches: u64) -> Counts {
-    Counts::from([(
-        "health".to_owned(),
-        BTreeMap::from([(Outcome::Match, matches)]),
-    )])
+/// Each scored case once per iteration, as Match: the two health cases and
+/// `cron_list_missing_auth`.
+fn scored_counts(iterations: u64) -> Counts {
+    Counts::from([
+        (
+            "cron".to_owned(),
+            BTreeMap::from([(Outcome::Match, iterations)]),
+        ),
+        (
+            "health".to_owned(),
+            BTreeMap::from([(Outcome::Match, 2 * iterations)]),
+        ),
+    ])
 }
 
 const SEED: u64 = 11;
@@ -500,24 +524,37 @@ fn order_depends_on_the_seed_and_the_iteration() {
 #[test]
 fn expected_counts_are_the_case_list_minus_the_excluded_set() {
     let cases = corpus();
-    let (scored, excluded) = partition(&cases, HEALTH_FIXTURE_FAMILIES);
+    let (scored, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     let mut names: Vec<&str> = scored.iter().map(|case| case.name.as_str()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["health_backend_down", "health_ok"]);
+    assert_eq!(
+        names,
+        ["cron_list_missing_auth", "health_backend_down", "health_ok"]
+    );
     assert_eq!(scored.len() + excluded.len(), cases.len());
-    assert_eq!(expected_counts(&scored, 5), health_counts(10));
+    assert_eq!(expected_counts(&scored, 5), scored_counts(5));
 }
 
 #[test]
 fn excluded_cases_are_listed_with_their_reason() {
     let cases = corpus();
-    let (_, excluded) = partition(&cases, HEALTH_FIXTURE_FAMILIES);
-    assert_eq!(excluded.len(), 20, "22 v2 cases minus the two health cases");
+    let (_, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
+    assert_eq!(
+        excluded.len(),
+        20,
+        "23 v2 cases minus the two health cases and cron_list_missing_auth"
+    );
     let expected: BTreeMap<_, _> = cases
         .iter()
-        .filter(|case| !matches!(case.name.as_str(), "health_backend_down" | "health_ok"))
+        .filter(|case| {
+            !matches!(
+                case.name.as_str(),
+                "cron_list_missing_auth" | "health_backend_down" | "health_ok"
+            )
+        })
         .map(|case| {
             let reason = match method(case).as_str() {
+                "GET" | "HEAD" if case.waiver.is_some() => REASON_WAIVED,
                 "GET" | "HEAD" => REASON_NO_NATIVE,
                 _ => REASON_NON_GET,
             };
@@ -531,7 +568,13 @@ fn excluded_cases_are_listed_with_their_reason() {
     assert_eq!(by_name.len(), excluded.len());
     assert_eq!(by_name, expected);
     assert_eq!(by_name["tasks_list"], REASON_NO_NATIVE);
-    assert_eq!(by_name["terminal_backend_down"], REASON_NO_NATIVE);
+    // A new waiver on a scored case changes this list on purpose.
+    let waived: Vec<&str> = excluded
+        .iter()
+        .filter(|entry| entry.reason == REASON_WAIVED)
+        .map(|entry| entry.case.as_str())
+        .collect();
+    assert_eq!(waived, ["terminal_backend_down"]);
     assert_eq!(by_name["hooks_execute_ok"], REASON_NON_GET);
     assert_eq!(by_name["startup_progress_backend_down"], REASON_NON_GET);
 }
@@ -649,7 +692,7 @@ async fn a_run_scores_every_scored_case_as_match() {
     let cases = corpus();
     let run = Soak {
         cases: &cases,
-        families: HEALTH_FIXTURE_FAMILIES,
+        families: SOAK_FIXTURE_FAMILIES,
         seed: SEED,
         hours: 1.0,
         iterations: Some(2),
@@ -659,14 +702,18 @@ async fn a_run_scores_every_scored_case_as_match() {
     .await
     .expect("run");
     let records = read_records(&run.home);
-    assert_eq!(records.len(), 4, "two scored cases, two iterations");
-    assert!(records.iter().all(|record| record.family == "health"));
+    assert_eq!(records.len(), 6, "three scored cases, two iterations");
+    assert!(
+        records
+            .iter()
+            .all(|record| record.family == "health" || record.family == "cron")
+    );
     assert!(
         records
             .iter()
             .all(|record| record.outcome == Outcome::Match)
     );
-    assert_eq!(run.expected, health_counts(4));
+    assert_eq!(run.expected, scored_counts(2));
 }
 
 #[tokio::test]
@@ -707,7 +754,7 @@ async fn runs_until_budget() {
     let budget = 0.001 * 3600.0;
     let run = Soak {
         cases: &cases,
-        families: HEALTH_FIXTURE_FAMILIES,
+        families: SOAK_FIXTURE_FAMILIES,
         seed: SEED,
         hours: 0.001,
         iterations: None,
@@ -724,7 +771,7 @@ async fn runs_until_budget() {
     );
     assert!(run.elapsed_seconds < budget + 60.0, "stops at the deadline");
     assert_eq!(run.hours, 0.001);
-    assert_eq!(read_records(&run.home).len() as u64, 2 * run.iterations);
+    assert_eq!(read_records(&run.home).len() as u64, 3 * run.iterations);
 }
 
 /// Whether `127.0.0.1:port` binds without `SO_REUSEADDR`. A socket in TIME_WAIT on the port

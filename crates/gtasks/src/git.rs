@@ -4,7 +4,9 @@
 //! checkout lookups in `storage/project_checkouts.py:291-427` and the machine check in
 //! `storage/workspace_machine_scope.py:15-69`. A path is validated before any Git spawn.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use tokio_postgres::{Client, Error};
@@ -336,60 +338,154 @@ struct Identity(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
 /// `_stat_existing_dir` / `_open_dir_no_symlinks`: walk `path` one component at a time,
 /// refusing a symlink or non-directory component, and open each directory.
 fn stat_existing_dir(path: &Path, label: &str) -> Result<Identity, String> {
+    walk_existing_dir(path, label, |_| {})
+}
+
+/// The walk behind [`stat_existing_dir`]. `before_open` runs between a component's check
+/// and its open, where a test swaps the component for a symlink.
+fn walk_existing_dir(
+    path: &Path,
+    label: &str,
+    mut before_open: impl FnMut(&Path),
+) -> Result<Identity, String> {
     if !path.is_absolute() {
         return Err(format!(
             "{label} must be an absolute path: {}",
             path.display()
         ));
     }
-    let fail = |error: &std::io::Error| match error.kind() {
-        std::io::ErrorKind::NotFound => format!("{label} does not exist: {}", path.display()),
-        std::io::ErrorKind::NotADirectory => {
+    // `_raise_path_error`.
+    let fail = |error: &io::Error| match error.kind() {
+        io::ErrorKind::NotFound => format!("{label} does not exist: {}", path.display()),
+        io::ErrorKind::NotADirectory => {
             format!("{label} is not a directory: {}", path.display())
+        }
+        #[cfg(unix)]
+        _ if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            format!("{label} contains symlink component: {}", path.display())
         }
         _ => format!(
             "{label} cannot be opened safely: {}: {error}",
             path.display()
         ),
     };
-    let mut current = PathBuf::new();
-    let mut checked = None;
-    for component in path.components() {
-        current.push(component);
-        if matches!(component, Component::Prefix(_) | Component::RootDir) {
-            continue;
+    let root = path.ancestors().last().unwrap_or(path);
+    let mut current = root.to_path_buf();
+    let mut dir = Walker::open_root(root).map_err(|error| fail(&error))?;
+    for component in path.components().skip(root.components().count()) {
+        let name = component.as_os_str();
+        current.push(name);
+        match dir.kind(name).map_err(|error| fail(&error))? {
+            Kind::Directory => {}
+            Kind::Symlink => {
+                return Err(format!(
+                    "{label} contains symlink component: {}",
+                    current.display()
+                ));
+            }
+            Kind::Other => {
+                return Err(format!("{label} is not a directory: {}", path.display()));
+            }
         }
-        let metadata = std::fs::symlink_metadata(&current).map_err(|error| fail(&error))?;
-        if metadata.file_type().is_symlink() {
-            return Err(format!(
-                "{label} contains symlink component: {}",
-                current.display()
-            ));
-        }
-        if !metadata.is_dir() {
-            return Err(format!("{label} is not a directory: {}", path.display()));
-        }
-        // Python opens each directory, so an unreadable one is refused here too.
-        #[cfg(unix)]
-        std::fs::File::open(&current).map_err(|error| fail(&error))?;
-        checked = Some(metadata);
+        before_open(&current);
+        dir.enter(name).map_err(|error| fail(&error))?;
     }
-    let metadata = match checked {
-        Some(metadata) => metadata,
-        None => std::fs::metadata(&current).map_err(|error| fail(&error))?,
-    };
-    Ok(identity(&metadata, path))
+    dir.identity(path).map_err(|error| fail(&error))
 }
+
+/// What the walk saw at a component, without following it.
+enum Kind {
+    Directory,
+    Symlink,
+    Other,
+}
+
+/// The directory the walk holds: each component is checked and opened relative to its
+/// parent's descriptor, so no component is resolved by path a second time.
+#[cfg(unix)]
+struct Walker(std::fs::File);
 
 #[cfg(unix)]
-fn identity(metadata: &std::fs::Metadata, _path: &Path) -> Identity {
-    use std::os::unix::fs::MetadataExt as _;
-    Identity((metadata.dev(), metadata.ino()))
+impl Walker {
+    /// `os.open(parts[0], O_RDONLY | O_DIRECTORY)`.
+    fn open_root(root: &Path) -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        Ok(Self(
+            retry(|| rustix::fs::open(root, flags, Mode::empty()))?.into(),
+        ))
+    }
+
+    /// `os.stat(part, dir_fd=fd, follow_symlinks=False)`.
+    fn kind(&self, name: &OsStr) -> io::Result<Kind> {
+        use rustix::fs::{AtFlags, FileType};
+        let status = retry(|| rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW))?;
+        Ok(match FileType::from_raw_mode(status.st_mode) {
+            FileType::Directory => Kind::Directory,
+            FileType::Symlink => Kind::Symlink,
+            _ => Kind::Other,
+        })
+    }
+
+    /// `os.open(part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=fd)`: a component swapped
+    /// for a symlink after `kind` fails here (ELOOP on Linux, ENOTDIR on Darwin). An
+    /// unreadable directory is refused.
+    fn enter(&mut self, name: &OsStr) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        self.0 = retry(|| rustix::fs::openat(&self.0, name, flags, Mode::empty()))?.into();
+        Ok(())
+    }
+
+    /// `os.fstat` of the final descriptor.
+    fn identity(&self, _path: &Path) -> io::Result<Identity> {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = self.0.metadata()?;
+        Ok(Identity((metadata.dev(), metadata.ino())))
+    }
 }
 
+/// Repeats a call interrupted by a signal, as Python's `os` functions do (PEP 475).
+#[cfg(unix)]
+fn retry<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(rustix::io::Errno::INTR) => {}
+            result => return result.map_err(io::Error::from),
+        }
+    }
+}
+
+/// Without descriptor-relative calls, each component is checked by path.
 #[cfg(not(unix))]
-fn identity(_metadata: &std::fs::Metadata, path: &Path) -> Identity {
-    Identity(path.to_path_buf())
+struct Walker(PathBuf);
+
+#[cfg(not(unix))]
+impl Walker {
+    fn open_root(root: &Path) -> io::Result<Self> {
+        Ok(Self(root.to_path_buf()))
+    }
+
+    fn kind(&self, name: &OsStr) -> io::Result<Kind> {
+        let metadata = std::fs::symlink_metadata(self.0.join(name))?;
+        Ok(if metadata.file_type().is_symlink() {
+            Kind::Symlink
+        } else if metadata.is_dir() {
+            Kind::Directory
+        } else {
+            Kind::Other
+        })
+    }
+
+    fn enter(&mut self, name: &OsStr) -> io::Result<()> {
+        self.0.push(name);
+        Ok(())
+    }
+
+    fn identity(&self, path: &Path) -> io::Result<Identity> {
+        std::fs::metadata(&self.0)?;
+        Ok(Identity(path.to_path_buf()))
+    }
 }
 
 /// `_is_under_any_root`: `candidate` is, or descends from, an existing root directory.
@@ -424,4 +520,76 @@ fn is_same_or_descendant(candidate: &Path, candidate_identity: &Identity, root: 
         }
     }
     false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::walk_existing_dir;
+
+    /// A scratch tree under the real (symlink-free) temp directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical temp dir")
+                .join(format!("gtasks-{name}-{}", std::process::id()));
+            std::fs::create_dir(&base).expect("scratch dir");
+            Self(base)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `_open_dir_no_symlinks` opens each component relative to its parent with
+    /// `O_NOFOLLOW`, so a component swapped for a symlink after its check is refused by
+    /// the open itself (security review F2, ruling ccc0c1e8). The walk must never reach
+    /// the swapped-in directory.
+    #[test]
+    fn a_component_swapped_for_a_symlink_after_its_check_is_refused() {
+        let scratch = Scratch::new("swap");
+        let real = scratch.0.join("real");
+        let decoy = scratch.0.join("decoy");
+        std::fs::create_dir_all(real.join("inner")).expect("checked tree");
+        std::fs::create_dir_all(decoy.join("inner")).expect("decoy tree");
+        let target = real.join("inner");
+
+        let result = walk_existing_dir(&target, "project_path", |current: &Path| {
+            if current == real {
+                std::fs::rename(&real, scratch.0.join("moved")).expect("move the checked dir");
+                std::os::unix::fs::symlink(&decoy, &real).expect("swap in a symlink");
+            }
+        });
+
+        // `_raise_path_error` (task_repo_paths.py:430) maps the errno of the
+        // `O_DIRECTORY | O_NOFOLLOW` open of the swapped component, and platforms differ on
+        // that errno for a final-component symlink. Repeat the same open here and expect
+        // Python's message for the errno this platform returns.
+        let opened = rustix::fs::open(
+            &real,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+        let reason = match opened.err() {
+            Some(rustix::io::Errno::LOOP) => "contains symlink component",
+            Some(rustix::io::Errno::NOTDIR) => "is not a directory",
+            other => panic!(
+                "opening the swapped component must fail with ELOOP or ENOTDIR, got {other:?}"
+            ),
+        };
+        assert_eq!(
+            result.err(),
+            Some(format!("project_path {reason}: {}", target.display()))
+        );
+    }
 }

@@ -72,8 +72,14 @@ pub(super) fn open_sidecar(dir: &Dir) -> Result<File, MetadataRefusal> {
     Ok(sidecar)
 }
 
-/// No release step: closing the sidecar descriptor drops its flock.
-pub(super) fn release(_sidecar: &File) {}
+/// Unlocks the sidecar before its descriptor closes. A child forked before its exec holds a copy
+/// of every open file description, so a flock released only by the close would stay held until
+/// that child execs.
+pub(super) fn release(sidecar: &File) {
+    // SAFETY: `flock` reads only the descriptor, which `sidecar` owns and keeps open here. A
+    // failed unlock leaves the close to release the lock, so it is ignored.
+    let _ = unsafe { libc::flock(sidecar.as_raw_fd(), libc::LOCK_UN) };
+}
 
 /// Checks `.project-update-recovery` under the held lock: absent or an empty owner-only 0700
 /// directory permits access; any entry is pending evidence; anything else is invalid.

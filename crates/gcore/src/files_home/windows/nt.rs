@@ -1,0 +1,393 @@
+//! The native calls the Windows carrier makes. Every child is opened by one component relative
+//! to a held directory handle with reparse processing disabled (`NtCreateFile`, as
+//! `acp/filesystem.rs` does). Identity is the full `FILE_ID_INFO`; renames name their target
+//! relative to a handle; deletion is by disposition on a checked handle; enumeration reads
+//! literal names from an independent handle (`NtQueryDirectoryFile`, `FileNamesInformation`).
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::io::{AsRawHandle, FromRawHandle as _, OwnedHandle};
+use std::path::Path;
+
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileNamesInformation, FileRenameInformation, NtCreateFile,
+    NtQueryDirectoryFile, NtSetInformationFile,
+};
+use windows_sys::Win32::Foundation::{
+    INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    STATUS_NO_MORE_FILES, UNICODE_STRING,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
+    FileBasicInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers,
+    GetFileInformationByHandleEx, GetFullPathNameW, OPEN_EXISTING, SYNCHRONIZE,
+    SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+use super::super::windows_grammar::FileId;
+
+/// Sharing that lets others read and write but never rename or delete while the handle is open.
+pub(super) const SHARE_NO_DELETE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+/// Sharing that admits everything, for handles that pin nothing.
+pub(super) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+/// The access a held or descended directory handle needs.
+pub(super) const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+
+/// What an open handle names.
+pub(super) struct Info {
+    pub(super) identity: FileId,
+    attributes: u32,
+    pub(super) len: u64,
+    pub(super) links: u32,
+}
+
+impl Info {
+    pub(super) fn is_reparse(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+
+    pub(super) fn is_directory(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+}
+
+/// The status as an `io::Error` through its Win32 code.
+fn nt_result(status: NTSTATUS) -> io::Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: a pure conversion of the status value.
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    Err(io::Error::from_raw_os_error(code as i32))
+}
+
+/// One literal entry name in UTF-16: no separator, NUL, `:` (no stream alias), `.` or `..`.
+pub(super) fn entry_name(name: &OsStr) -> io::Result<Vec<u16>> {
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let refused =
+        |unit: &u16| [u16::from(b'\\'), u16::from(b'/'), u16::from(b':'), 0].contains(unit);
+    if wide.is_empty()
+        || name == "."
+        || name == ".."
+        || wide.iter().any(refused)
+        || wide.len() > usize::from(u16::MAX / 2)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(wide)
+}
+
+/// `path` made absolute as Win32 does: a drive-relative path against that drive's current
+/// directory, a relative one against the process's.
+pub(super) fn full_path(path: &Path) -> io::Result<Vec<u16>> {
+    let mut input: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if input.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    input.push(0);
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let capacity = u32::try_from(buffer.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: `input` is NUL-terminated and `buffer` holds `capacity` units; both outlive
+        // the call, and no file part is requested.
+        let length = unsafe {
+            GetFullPathNameW(
+                input.as_ptr(),
+                capacity,
+                buffer.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < buffer.len() {
+            buffer.truncate(length);
+            return Ok(buffer);
+        }
+        buffer.resize(length, 0);
+    }
+}
+
+/// Opens the volume or share root `prefix` itself, never following a reparse point.
+pub(super) fn open_prefix(prefix: &[u16]) -> io::Result<OwnedHandle> {
+    let mut path = prefix.to_vec();
+    path.push(0);
+    // SAFETY: `path` is NUL-terminated and outlives the call; no security attributes or
+    // template are passed.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            DIRECTORY_ACCESS | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a valid handle this function exclusively owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Opens `name` (one component; empty reopens `directory` itself) relative to `directory`,
+/// with reparse processing disabled.
+pub(super) fn open_at(
+    directory: &impl AsRawHandle,
+    name: &[u16],
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+) -> io::Result<OwnedHandle> {
+    let mut name = name.to_vec();
+    let length = u16::try_from(name.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: if name.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            name.as_mut_ptr()
+        },
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: directory.as_raw_handle(),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: the directory handle, name and out-parameters outlive the call.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share,
+            disposition,
+            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    nt_result(status)?;
+    // SAFETY: a valid handle this function exclusively owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Reads one fixed-size information class of `handle`.
+fn information<T: Default>(handle: &impl AsRawHandle, class: i32) -> io::Result<T> {
+    let mut value = T::default();
+    // SAFETY: `value` is a plain structure of the class's size and outlives the call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            class,
+            (&raw mut value).cast(),
+            size_of::<T>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+/// The identity, attributes, length and link count of `handle`. A file system that reports no
+/// file ID is refused as unsupported.
+pub(super) fn info(handle: &impl AsRawHandle) -> io::Result<Info> {
+    let id: FILE_ID_INFO = information(handle, FileIdInfo)?;
+    let basic: FILE_BASIC_INFO = information(handle, FileBasicInfo)?;
+    let standard: FILE_STANDARD_INFO = information(handle, FileStandardInfo)?;
+    let identity = FileId::admit(id.VolumeSerialNumber, id.FileId.Identifier).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the file system reports no file identity",
+        )
+    })?;
+    Ok(Info {
+        identity,
+        attributes: basic.FileAttributes,
+        len: u64::try_from(standard.EndOfFile).unwrap_or(0),
+        links: standard.NumberOfLinks,
+    })
+}
+
+/// Renames the object `handle` names to `name`, relative to `root` when given and otherwise
+/// within its own directory, replacing an existing target only when `replace`.
+pub(super) fn rename(
+    handle: &impl AsRawHandle,
+    root: Option<&OwnedHandle>,
+    name: &[u16],
+    replace: bool,
+) -> io::Result<()> {
+    let name_bytes = name.len() * 2;
+    let length = u32::try_from(name_bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let size = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    let information = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: the buffer is zeroed, aligned for the structure and large enough for it and the
+    // name, and it, the handles and the name outlive the call.
+    let status = unsafe {
+        (*information).Anonymous.ReplaceIfExists = replace;
+        (*information).RootDirectory =
+            root.map_or(std::ptr::null_mut(), |root| root.as_raw_handle());
+        (*information).FileNameLength = length;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*information).FileName).cast::<u16>(),
+            name.len(),
+        );
+        NtSetInformationFile(
+            handle.as_raw_handle(),
+            &mut status_block,
+            information.cast(),
+            u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?,
+            FileRenameInformation,
+        )
+    };
+    nt_result(status)
+}
+
+/// Deletes the object `handle` names when the handle closes. The handle needs `DELETE` access.
+pub(super) fn delete(handle: &impl AsRawHandle) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the structure and handle outlive the call.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Flushes `handle`'s buffers to the device.
+pub(super) fn flush(handle: &impl AsRawHandle) -> io::Result<()> {
+    // SAFETY: the handle outlives the call.
+    if unsafe { FlushFileBuffers(handle.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// An independent enumeration of one directory's literal names, `.` and `..` skipped.
+pub(super) struct Listing {
+    handle: OwnedHandle,
+    buffer: Vec<u64>,
+    filled: usize,
+    offset: usize,
+    done: bool,
+}
+
+impl Listing {
+    /// Opens an enumeration handle of its own on `directory`, so its cursor is independent.
+    pub(super) fn open(directory: &impl AsRawHandle) -> io::Result<Self> {
+        let handle = open_at(
+            directory,
+            &[],
+            FILE_LIST_DIRECTORY,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )?;
+        Ok(Self {
+            handle,
+            buffer: vec![0; 8 * 1024],
+            filled: 0,
+            offset: 0,
+            done: false,
+        })
+    }
+
+    /// The next name, or `None` once the directory is exhausted. A malformed entry is an error.
+    pub(super) fn next_name(&mut self) -> io::Result<Option<OsString>> {
+        let malformed =
+            || io::Error::new(io::ErrorKind::InvalidData, "a malformed directory entry");
+        loop {
+            if self.offset < self.filled {
+                // SAFETY: the system wrote `filled` bytes into the buffer, which it still owns.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), self.filled)
+                };
+                let field = |at: usize| -> io::Result<u32> {
+                    let raw = bytes.get(at..at + 4).ok_or_else(malformed)?;
+                    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                };
+                let entry = self.offset;
+                let next = field(entry)? as usize;
+                let length = field(entry + 8)? as usize;
+                let start = entry + 12;
+                let raw = bytes.get(start..start + length).ok_or_else(malformed)?;
+                if length % 2 != 0 || (next != 0 && next < 12 + length) {
+                    return Err(malformed());
+                }
+                self.offset = if next == 0 { self.filled } else { entry + next };
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                let name = OsString::from_wide(&units);
+                if name == "." || name == ".." {
+                    continue;
+                }
+                return Ok(Some(name));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            let mut status_block = IO_STATUS_BLOCK::default();
+            let capacity = u32::try_from(self.buffer.len() * 8).map_err(|_| malformed())?;
+            // SAFETY: the buffer is 8-byte aligned and holds `capacity` bytes; it, the handle and
+            // the status block outlive the synchronous call.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    self.handle.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null(),
+                    &mut status_block,
+                    self.buffer.as_mut_ptr().cast(),
+                    capacity,
+                    FileNamesInformation,
+                    false,
+                    std::ptr::null(),
+                    false,
+                )
+            };
+            if status == STATUS_NO_MORE_FILES {
+                self.done = true;
+                return Ok(None);
+            }
+            nt_result(status)?;
+            self.filled = status_block.Information.min(self.buffer.len() * 8);
+            self.offset = 0;
+            if self.filled == 0 {
+                self.done = true;
+            }
+        }
+    }
+}
