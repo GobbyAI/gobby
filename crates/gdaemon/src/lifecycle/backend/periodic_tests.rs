@@ -2790,3 +2790,43 @@ fn native_context_carries_lease_fence() {
     );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }
+#[test]
+fn spec_declared_row_admits_only_its_declaring_entry() {
+    const BORROWED_STEP: &str = "probe-borrowed-step";
+    static BUILT: AtomicBool = AtomicBool::new(false);
+    fn declaring_group() -> GroupSpec {
+        let mut declared = native_group();
+        declared.segments.push(SegmentSpec::Native {
+            step: BORROWED_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        });
+        declared
+    }
+    fn borrowing(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        BUILT.store(true, Ordering::SeqCst);
+        probe_native(context)
+    }
+    let registry = Registry::new(Vec::new());
+    let entries = [
+        NativeEntry::generation(
+            NATIVE_GROUP,
+            NATIVE_STEP,
+            None,
+            false,
+            declaring_group,
+            probe_native,
+        ),
+        NativeEntry::existing(NATIVE_GROUP, BORROWED_STEP, None, false, borrowing),
+    ];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.statuses().refused_bindings,
+            BUILT.load(Ordering::SeqCst)
+        ),
+        (vec![BORROWED_STEP.to_owned()], false),
+        "only the entry whose spec declares the row may use it; any other entry gets the \
+         table-only refusal before construction"
+    );
+}
