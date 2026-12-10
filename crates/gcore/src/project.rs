@@ -9,6 +9,9 @@ use uuid::Uuid;
 /// Canonical personal-project id. Matches the Python `PERSONAL_PROJECT_ID`.
 pub const PERSONAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000060887";
 
+/// Canonical global-project id. Matches the Python `GLOBAL_PROJECT_ID`.
+pub const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
+
 /// Stable namespace for deterministic code-index UUIDs (symbols and overlay
 /// project ids). Must match Python `CODE_INDEX_UUID_NAMESPACE` and the SQL
 /// `gobby_agent_auth.code_index_project_id` helper:

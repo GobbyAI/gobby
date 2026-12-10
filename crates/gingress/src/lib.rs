@@ -7,5 +7,7 @@ mod hook_responses;
 pub mod inbox;
 pub mod maintenance;
 pub mod pipeline;
+pub mod project;
+pub mod project_checkouts;
 pub mod seams;
 pub mod sessions;
