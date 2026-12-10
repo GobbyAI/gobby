@@ -1,8 +1,9 @@
 //! Child isolation and cleanup for one-shot CLI text generation, against the shared synthetic
 //! driver: complete argv, working directory, scoped environment and surviving processes.
 //!
-//! The process environment (a synthetic home, a sentinel agent token and `CLAUDECODE`) comes from
-//! the `gai-cli-isolation-env` nextest setup script, so the target runs only under nextest.
+//! The process environment (a synthetic home, a sentinel agent token, a sentinel endpoint
+//! credential and `CLAUDECODE`) comes from the `gai-cli-isolation-env` nextest setup script, so
+//! the target runs only under nextest.
 //! Nothing here prints argv or environment values: comparisons use `assert!` with fixed text.
 #![cfg(unix)]
 #![allow(dead_code, unused_imports)]
@@ -18,6 +19,13 @@ use gobby_ai::llm::GenerationError;
 /// A synthetic agent token the daemon process could hold; no child may inherit it.
 const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
 const SENTINEL: &str = "synthetic-agent-token-0001";
+/// The variable that carries a Codex endpoint credential to its own child. A value the daemon
+/// process inherits reaches no child (operator ruling "7. Strip"; Python passes it through at
+/// _text_generation_adapters.py:190-193).
+const ENDPOINT_KEY: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
+const ENDPOINT_SENTINEL: &str = "synthetic-daemon-endpoint-value-0001";
+/// What every child loses from the inherited environment.
+const STRIPPED: [&str; 2] = [AGENT_TOKEN, ENDPOINT_KEY];
 /// Pinned claude-agent-sdk version (`uv.lock`), which the SDK writes into the child environment.
 const SDK_VERSION: &str = "0.2.144";
 
@@ -26,6 +34,7 @@ const SDK_VERSION: &str = "0.2.144";
 fn isolated_process_env() -> String {
     assert!(
         std::env::var(AGENT_TOKEN).as_deref() == Ok(SENTINEL)
+            && std::env::var(ENDPOINT_KEY).as_deref() == Ok(ENDPOINT_SENTINEL)
             && std::env::var("CLAUDECODE").as_deref() == Ok("1"),
         "run under nextest: the gai-cli-isolation-env setup script supplies the environment"
     );
@@ -163,14 +172,10 @@ async fn runner_isolation_and_cleanup_match_python() {
         !Path::new(&cwd).exists(),
         "the neutral cwd is removed with the call"
     );
-    // Python: the inherited environment minus the agent token, with hooks disabled.
+    // Python: the inherited environment minus the agent token, with hooks disabled; the port
+    // also strips an inherited endpoint credential.
     assert!(
-        child_env(&record)
-            == with(
-                parent_env(),
-                &[("GOBBY_HOOKS_DISABLED", "1")],
-                &[AGENT_TOKEN]
-            ),
+        child_env(&record) == with(parent_env(), &[("GOBBY_HOOKS_DISABLED", "1")], &STRIPPED),
         "codex environment is the scoped parent environment"
     );
     assert!(
@@ -185,7 +190,7 @@ async fn cli_argv_and_environment_match_python() {
     let scoped = |add: &[(&str, &str)]| {
         let mut add = add.to_vec();
         add.push(("GOBBY_HOOKS_DISABLED", "1"));
-        with(parent_env(), &add, &[AGENT_TOKEN])
+        with(parent_env(), &add, &STRIPPED)
     };
     let directive = composed_prompt();
 
@@ -362,8 +367,8 @@ async fn cli_argv_and_environment_match_python() {
     );
     // The SDK environment (SubprocessCLITransport.connect): inherited minus CLAUDECODE, plus
     // its entrypoint, the textgen env (claude_sdk.py:50), its version and PWD. Python leaves
-    // the agent token in place here; the port removes it from every child (plan, trust
-    // boundaries: scoped credentials never leak to a child).
+    // the agent token and an inherited endpoint credential in place here; the port removes both
+    // from every child (plan, trust boundaries: scoped credentials never leak to a child).
     assert!(
         child_env(&record)
             == with(
@@ -374,8 +379,60 @@ async fn cli_argv_and_environment_match_python() {
                     ("CLAUDE_AGENT_SDK_VERSION", SDK_VERSION),
                     ("PWD", claude_cwd.as_str()),
                 ],
-                &["CLAUDECODE", AGENT_TOKEN],
+                &["CLAUDECODE", AGENT_TOKEN, ENDPOINT_KEY],
             ),
         "claude environment"
+    );
+}
+
+/// A Responses-wire endpoint child carries its own configured credential under the key
+/// variable, never the value the daemon process inherited.
+#[tokio::test]
+async fn endpoint_child_carries_its_own_credential_only() {
+    isolated_process_env();
+    const ENDPOINT: &str = "synthetic-strip-endpoint";
+    const MODEL: &str = "synthetic-strip-model";
+    const KEY: &str = "synthetic-strip-credential";
+    let prefix = format!("ai.generation.endpoints.{ENDPOINT}");
+    let fixture = Fixture::with_values(
+        "codex",
+        "launch *\nread-stdin\nwrite last-message.txt The synthetic fixture is ready.\nexit 0\n",
+        json!({
+            (format!("{prefix}.api_base")): "https://synthetic-strip-endpoint.example.test/v1",
+            (format!("{prefix}.wire_api")): "responses",
+            (format!("{prefix}.model")): MODEL,
+            (format!("{prefix}.api_key")): KEY,
+        }),
+    );
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some(format!("endpoint:{ENDPOINT}")),
+            model: Some(MODEL.into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        result.is_ok_and(|result| result.text == ANSWER),
+        "the endpoint generates through the Codex CLI"
+    );
+    let record = fixture.record();
+    let values: Vec<&OsString> = record
+        .env
+        .iter()
+        .filter(|(name, _)| name == ENDPOINT_KEY)
+        .map(|(_, value)| value)
+        .collect();
+    assert!(
+        values.len() == 1 && values[0] == KEY,
+        "the key variable holds the endpoint's own credential"
+    );
+    assert!(
+        record
+            .env
+            .iter()
+            .all(|(_, value)| value != ENDPOINT_SENTINEL),
+        "the inherited endpoint value reaches no child variable"
     );
 }
