@@ -972,3 +972,6 @@ async fn local_worktree_is_deleting_until_held_removal_refuses() -> Result<()> {
 
 #[path = "remaining.rs"]
 mod remaining;
+
+#[path = "cargo_target.rs"]
+mod cargo_target;
