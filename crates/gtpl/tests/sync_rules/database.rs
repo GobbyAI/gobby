@@ -553,6 +553,33 @@ fn replay_case(id: &str) -> Option<(Vec<Value>, Vec<Value>)> {
 }
 
 #[test]
+fn stale_fence_refuses_rule_publication_and_orphan_cleanup() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let tree = |name| {
+        BTreeMap::from([(
+            format!("{RULE_ROOT}/{name}.yaml"),
+            format!(
+                "rules:\n  {name}:\n    event: before_tool\n    effect: {{type: set_variable, variable: v, value: true}}\n"
+            ),
+        )])
+    };
+    assert_eq!(
+        fixture.sync(&tree("synth-previous"), &Value::Null)["synced"],
+        1
+    );
+    let before = (fixture.rows(), fixture.revision());
+    crate::common::bind_stale_fence(&mut fixture.client, &fixture.pool);
+
+    let report = fixture.sync(&tree("synth-replacement"), &Value::Null);
+
+    assert_eq!((fixture.rows(), fixture.revision()), before);
+    assert!(!report["errors"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn rule_sync_checks_integer_range_at_publication() {
     let Some(db) = isolated_database() else {
         return;

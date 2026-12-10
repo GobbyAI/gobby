@@ -13,10 +13,23 @@ use std::path::{Path, PathBuf};
 use fancy_regex::Regex;
 
 /// The crates whose code runs on the daemon's native pools.
-const CRATES: [&str; 5] = ["gdaemon", "gruntime", "gterminals", "gprojects", "gcore"];
+const CRATES: [&str; 6] = [
+    "gdaemon",
+    "gruntime",
+    "gterminals",
+    "gprojects",
+    "gcore",
+    "gtpl",
+];
 
 /// The guarded transaction itself, which owns the prelude.
 const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
+
+/// Dormant writers whose listed activation pairs must remove these exceptions.
+const ALLOWED: [(&str, &str); 1] = [(
+    "gtpl/src/sync/mcp_templates/instances.rs::refresh_all",
+    "DORMANT, no live caller. Remove in 29–30 before managed MCP refresh.",
+)];
 
 /// Schema functions that write, so a `SELECT` of one is DML.
 const WRITING_FUNCTIONS: [&str; 12] = [
@@ -33,9 +46,6 @@ const WRITING_FUNCTIONS: [&str; 12] = [
     "cancel_principal_rotation",
     "drain_rotation_predecessors",
 ];
-
-/// Raw checkouts that write by design, each with why the fence does not apply.
-const ALLOWED: [(&str, &str); 0] = [];
 
 fn crates_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

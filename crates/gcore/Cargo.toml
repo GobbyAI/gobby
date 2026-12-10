@@ -47,6 +47,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 schemars = "1.2"
 jsonschema = { version = "0.17", default-features = false }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
+regex = "1"
 thiserror = "2"
 
 postgres = { version = "0.19", optional = true, features = ["with-uuid-1"] }

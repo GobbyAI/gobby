@@ -329,6 +329,15 @@ mod startup_readiness_config;
 #[cfg(unix)]
 mod startup_sequence;
 
+#[path = "tpl_agent_http.rs"]
+mod tpl_agent_http;
+
+#[path = "tpl_retention.rs"]
+mod tpl_retention;
+
+#[path = "tpl_startup.rs"]
+mod tpl_startup;
+
 #[path = "waivers.rs"]
 mod waivers;
 

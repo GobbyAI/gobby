@@ -4,10 +4,10 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use gobby_core::write_fence::WriteFence;
+use gobby_core::{postgres_pool::Pool, write_fence::WriteFence};
 
 use crate::periodic::agent_monitor;
-use crate::periodic::registry::NativeStep;
+use crate::periodic::registry::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 
@@ -41,6 +41,37 @@ fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     )?)))
 }
 
+pub(super) const DEFINITION_PURGE: &str = "soft-deleted-definition-purge";
+
+fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+        .map_err(io::Error::other)?
+        .active;
+    if context.fence.is_none() {
+        pool.revoke_fence();
+    }
+    Ok(Arc::new(DefinitionPurge(Arc::new(pool))))
+}
+
+struct DefinitionPurge(Arc<Pool>);
+
+impl NativeStep for DefinitionPurge {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        let pool = Arc::clone(&self.0);
+        Box::pin(async move {
+            gobby_templates::retention::purge_expired(&pool, |kind, error| {
+                let error = anyhow::Error::from(error);
+                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
+            })
+            .await;
+            NativeOutcome {
+                ok: true,
+                error: None,
+            }
+        })
+    }
+}
+
 /// Every native step, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry {
@@ -56,5 +87,12 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         family: Some("runtime"),
         hub_only: false,
         construct: runtime_rotation::step,
+    },
+    NativeEntry {
+        step: DEFINITION_PURGE,
+        group: "session-expire",
+        family: Some(gobby_templates::ROUTE_FAMILY),
+        hub_only: true,
+        construct: definition_purge,
     },
 ];

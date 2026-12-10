@@ -54,6 +54,7 @@ pub(crate) mod mid_spawn;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod pyyaml;
 pub mod session_credential;
 pub mod startup_step;
 pub mod tailscale;

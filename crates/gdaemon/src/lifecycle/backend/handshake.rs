@@ -27,7 +27,10 @@ use crate::lifecycle::{
         handshake_outcome,
     },
     worker_ops::WorkerOps,
-    worker_phases::{RecoveryFailure, WorkerStartError, initialize_phases, public_refusal_reason},
+    worker_phases::{
+        RecoveryFailure, WorkerStartError, initialize_phases_with_native_templates,
+        public_refusal_reason,
+    },
 };
 use crate::startup::progress::shared;
 
@@ -192,7 +195,14 @@ impl BackendSupervisor {
                 WorkerStartError::from_exchange("handshake", error, WorkerStartError::Handshake)
             })?;
         let order = if let WorkerHandshake::Ready(_) = handshake {
-            initialize_phases(&mut channel, session, CONTENT_STEPS, progress).await?;
+            initialize_phases_with_native_templates(
+                &mut channel,
+                session,
+                CONTENT_STEPS,
+                progress,
+                self.native_templates.as_ref(),
+            )
+            .await?;
             run_worker_start(
                 &mut channel,
                 session,

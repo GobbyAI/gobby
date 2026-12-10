@@ -1083,6 +1083,64 @@ async fn unbound_native_segment_runs_python_step() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn tpl_retention_failure_keeps_the_worker_suffix_and_configured_cadence() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    const GROUP: &str = "session-expire";
+    const PURGE: &str = "soft-deleted-definition-purge";
+    let mut spec = steps::groups()
+        .into_iter()
+        .find(|spec| spec.group == GROUP)
+        .expect("the session expiration group is registered");
+    spec.slots.clear();
+    let registry = Arc::new(Registry::new(vec![spec]));
+    let probe = ProbeNative {
+        ok: false,
+        ..ProbeNative::new(PURGE, SECOND)
+    };
+    assert_eq!(registry.bind_native(PURGE, Arc::new(probe.clone())), Ok(()));
+    let worker = FakeWorker::scheduling(&[(
+        GROUP,
+        0,
+        &["python", "native:soft-deleted-definition-purge", "python"],
+    )]);
+    let configured = 37 * SECOND;
+    for segment in [0, 2] {
+        worker.script(
+            GROUP,
+            segment,
+            SegScript {
+                next_delay: configured,
+                ..SegScript::default()
+            },
+        );
+    }
+    let handle = driver(&registry);
+    let origin = Instant::now();
+    attach(&handle, GENERATION, &worker);
+    sleep(20 * SECOND).await;
+
+    assert_eq!(probe.run_count(), 1);
+    let starts = worker.starts(GROUP);
+    assert_eq!(
+        starts.iter().map(|frame| frame.segment).collect::<Vec<_>>(),
+        [Some(0), Some(2)]
+    );
+    assert!(starts[1].skip_scopes.is_empty());
+    let result = last_result(&registry, GROUP).expect("the first iteration finished");
+    assert!(!result.ok);
+    assert!(!result.skipped_rest);
+
+    sleep(configured).await;
+    let starts = offsets(&worker.starts(GROUP), origin);
+    assert_eq!(
+        probe.run_count(),
+        2,
+        "the worker's configured delay drives the repeat"
+    );
+    assert!(starts[2] - starts[0] >= configured);
+}
+
+#[tokio::test(start_paused = true)]
 async fn iteration_timeout_spans_a_native_segment_and_skips_the_rest() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let probe = ProbeNative::new("slow-step", 60 * SECOND);
