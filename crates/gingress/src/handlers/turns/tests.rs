@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use gobby_agents::turn::{Cursor, TurnEvidence};
+use gobby_agents::turn::TurnEvidence;
 use gobby_core::json::Json;
 use gobby_workflows::event::{
     HookEvent, HookEventType, HookLifecycle, ProtocolCursor, SessionSource,
@@ -54,7 +54,7 @@ fn turn_evidence_preserves_text_cursor_and_observation_fields() {
             generation: None,
             provider_turn_key: Some("turn-example".into()),
             request_id: Some("request-example".into()),
-            cursor: Some(Cursor::Text("cursor-example".into())),
+            cursor: Some(ProtocolCursor::try_from(&Json::Str("cursor-example".into())).unwrap()),
             event_time: timestamp(),
         })
     );
@@ -73,7 +73,7 @@ fn turn_evidence_preserves_unsigned_cursor() {
             generation: None,
             provider_turn_key: None,
             request_id: None,
-            cursor: Some(Cursor::Offset(42)),
+            cursor: Some(ProtocolCursor::try_from(&Json::Int("42".into())).unwrap()),
             event_time: timestamp(),
         })
     );
@@ -93,4 +93,32 @@ fn turn_evidence_preserves_absent_optional_fields() {
             event_time: timestamp(),
         })
     );
+}
+
+#[test]
+fn turn_evidence_preserves_bool_signed_and_large_integer_cursors() {
+    for raw in [
+        Json::Bool(true),
+        Json::Bool(false),
+        Json::Int("-71".into()),
+        Json::Int("18446744073709551633".into()),
+    ] {
+        let cursor = ProtocolCursor::try_from(&raw).unwrap();
+        let event = event(HookLifecycle {
+            protocol_cursor: Some(cursor.clone()),
+            ..HookLifecycle::default()
+        });
+        assert_eq!(
+            project_turn_evidence(&event),
+            Ok(TurnEvidence {
+                source: "grok".into(),
+                generation: None,
+                provider_turn_key: None,
+                request_id: None,
+                cursor: Some(cursor),
+                event_time: timestamp(),
+            }),
+            "{raw:?}"
+        );
+    }
 }
