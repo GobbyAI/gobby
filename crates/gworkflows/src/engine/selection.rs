@@ -1,25 +1,45 @@
 //! Which loaded rules apply to this event (`rule_selection.py`), and which effects the event
 //! selects (`_effect_matches_event`).
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value as Json};
 
 use crate::definitions::EffectType;
-use crate::matching::selectors::agent_scope_matches;
+use crate::matching::selectors::{
+    RuleFacts, Selection, agent_scope_matches, binds_named_definition, parse_selector,
+};
 use crate::matching::{CommandPatterns, command_patterns_match};
 use crate::normalize::is_shell_tool;
 
 use super::compiled::{CompiledEffect, CompiledRule, PatternSlot};
 
-/// Mandatory rules whose audience, agent scope and rule-level tools admit this event.
-/// Tag and active-rule composition (pair 4A) adds the other selected rules.
+/// Active rules (`_filter_by_active_rules`, rule_selection.py:110-139) whose audience, agent
+/// scope and rule-level tools admit this event. Mandatory rules are always active; a resolved
+/// agent adds the rules its selection matches; with none resolved, an unbound session adds the
+/// rules tagged `default` and a named one adds nothing.
 pub(super) fn selected(
     rule: &CompiledRule,
     data: &Map<String, Json>,
     variables: &Map<String, Json>,
     is_spawned_agent: bool,
+    agent: Option<&Selection<'_>>,
 ) -> bool {
     let agent_type = variables.get("_agent_type").and_then(Json::as_str);
-    rule.body.mandatory
+    let active = rule.body.mandatory
+        || match agent {
+            Some(selection) => without_source(selection).matches_rule(&RuleFacts {
+                name: &rule.name,
+                // Unread: `without_source` leaves no selector on this dimension.
+                source: "",
+                tags: &rule.tags,
+                definition: &rule.definition,
+            }),
+            None => {
+                !binds_named_definition(agent_type) && rule.tags.iter().any(|tag| tag == "default")
+            }
+        };
+    active
         && audience_matches(
             rule.body.audience.as_deref(),
             variables.get("_audience").and_then(Json::as_str),
@@ -28,6 +48,31 @@ pub(super) fn selected(
         )
         && agent_scope_matches(rule.body.agent_scope.as_deref(), agent_type)
         && rule_tools_match(rule.body.tools.as_deref(), data)
+}
+
+/// The rule's stored source is not loaded yet, so a `source:` include or exclude selects
+/// nothing rather than matching an invented value.
+fn without_source<'a, 's>(selection: &'a Selection<'s>) -> Cow<'a, Selection<'s>> {
+    let other = |selectors: &[&'s str]| -> Vec<&'s str> {
+        selectors
+            .iter()
+            .copied()
+            .filter(|selector| parse_selector(selector).0 != "source")
+            .collect()
+    };
+    let sourced = |selectors: &[&str]| {
+        selectors
+            .iter()
+            .any(|selector| parse_selector(selector).0 == "source")
+    };
+    if !sourced(&selection.include) && !sourced(&selection.exclude) {
+        return Cow::Borrowed(selection);
+    }
+    Cow::Owned(Selection {
+        include: other(&selection.include),
+        exclude: other(&selection.exclude),
+        ..selection.clone()
+    })
 }
 
 fn audience_matches(

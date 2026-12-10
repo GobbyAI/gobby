@@ -12,6 +12,7 @@ use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperFuture, Scope};
 use crate::definitions::{EffectType, RuleTriggerEvent};
 use crate::event::{ContextPart, HookDecision, HookResponse};
+use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::{RenderError, TemplateMode};
@@ -43,6 +44,9 @@ pub struct PassInput<'a> {
     pub metadata: &'a Map<String, Json>,
     pub variables: &'a Map<String, Json>,
     pub is_spawned_agent: bool,
+    /// The session's resolved, enabled agent definition selection, as the caller resolved it;
+    /// `None` when no definition resolved.
+    pub agent: Option<&'a Selection<'a>>,
     pub tool_classes: &'a ToolClassPolicy,
     pub host: &'a dyn HelperHost,
     /// Whether the provider runs a rewritten input, as normalization needs to know.
@@ -141,11 +145,16 @@ impl Run<'_, '_> {
         gates: &mut Vec<String>,
     ) -> Result<bool, PassError> {
         let data = self.input.data;
-        if !selected(rule, data, &self.variables, self.input.is_spawned_agent)
-            || !rule
-                .effects
-                .iter()
-                .any(|effect| effect_matches_event(effect, data))
+        if !selected(
+            rule,
+            data,
+            &self.variables,
+            self.input.is_spawned_agent,
+            self.input.agent,
+        ) || !rule
+            .effects
+            .iter()
+            .any(|effect| effect_matches_event(effect, data))
         {
             return Ok(false);
         }

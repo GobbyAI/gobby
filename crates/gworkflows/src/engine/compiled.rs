@@ -162,6 +162,11 @@ pub struct CompiledRule {
     pub name: String,
     pub priority: i32,
     pub body: RuleDefinitionBody,
+    /// The stored definition JSON an agent's selectors read (`group`, `category`,
+    /// `agent_scope`, `mandatory`).
+    pub definition: Value,
+    /// The row's stored tags.
+    pub tags: Vec<String>,
     pub when: Option<CompiledCondition>,
     pub effects: Vec<CompiledEffect>,
     /// Why load refused this row; it then keeps only its block effects, which fail closed.
@@ -382,6 +387,8 @@ impl CompiledRules {
             when,
             effects,
             body,
+            definition: definition.clone(),
+            tags: row.tags.clone(),
             refused: None,
         };
         let Some(detail) = refusal else {

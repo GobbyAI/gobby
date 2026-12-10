@@ -208,6 +208,7 @@ fn rule(id: u128) -> StoredRule {
         name: format!("fixture-{id}"),
         priority: 100,
         definition: Some(rule_body(BeforeTool)),
+        tags: Vec::new(),
     }
 }
 

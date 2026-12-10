@@ -17,6 +17,7 @@ use gobby_workflows::engine::compiled::{
 };
 use gobby_workflows::engine::pass::{HelperHost, PassDriver, PassInput};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::matching::selectors::Selection;
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use gobby_workflows::templates::Templates;
@@ -40,8 +41,6 @@ pub fn note(
     mandatory: bool,
     tags: Option<&[&str]>,
 ) -> StoredRule {
-    // Binding point: `StoredRule` has no tags field before the 4A green.
-    let _ = tags;
     StoredRule {
         id: Uuid::from_u128(id),
         project_id,
@@ -52,28 +51,27 @@ pub fn note(
             "mandatory": mandatory,
             "effects": [{"type": "set_variable", "variable": format!("note_{id}"), "value": true}],
         })),
+        tags: tags
+            .unwrap_or_default()
+            .iter()
+            .map(|&tag| tag.to_owned())
+            .collect(),
     }
 }
 
 /// The tags a stored row read from the hub.
 pub fn stored_tags(row: &StoredRule) -> Vec<String> {
-    // Binding point: `StoredRule` has no tags field before the 4A green.
-    let _ = row;
-    Vec::new()
+    row.tags.clone()
 }
 
 /// The tags a cached, validated row kept.
 pub fn loaded_tags(rule: &LoadedRule) -> Vec<String> {
-    // Binding point: `LoadedRule` has no tags field before the 4A green.
-    let _ = rule;
-    Vec::new()
+    rule.tags.clone()
 }
 
 /// The tags a compiled row kept.
 pub fn compiled_tags(rule: &CompiledRule) -> Vec<String> {
-    // Binding point: `CompiledRule` has no tags field before the 4A green.
-    let _ = rule;
-    Vec::new()
+    rule.tags.clone()
 }
 
 /// In-memory rule rows behind a settable revision vector, counting row loads.
@@ -177,8 +175,13 @@ pub async fn applied_notes(
     agent_type: Option<&str>,
     agent: Option<ResolvedAgent<'_>>,
 ) -> Vec<Uuid> {
-    // Binding point: the engine pass input carries no resolved agent before the 4A green.
-    let _ = agent;
+    // The engine reads the pin's name and the selection data; the revision and hash stay inert.
+    let selection = agent.map(|(pin, selectors, explicit)| Selection {
+        name: &pin.identity.name,
+        explicit: explicit.to_vec(),
+        include: selectors.include.iter().map(String::as_str).collect(),
+        exclude: selectors.exclude.iter().map(String::as_str).collect(),
+    });
     let mut variables = Map::new();
     if let Some(agent_type) = agent_type {
         variables.insert("_agent_type".into(), Value::from(agent_type));
@@ -195,6 +198,7 @@ pub async fn applied_notes(
         metadata: &empty,
         variables: &variables,
         is_spawned_agent: false,
+        agent: selection.as_ref(),
         tool_classes: &tool_classes,
         host: &NoHelpers,
         can_rewrite_input: false,

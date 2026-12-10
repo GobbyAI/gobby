@@ -296,6 +296,7 @@ impl RulePass for EngineRulePass {
             metadata: &input.metadata,
             variables: &input.variables,
             is_spawned_agent: input.is_spawned_agent,
+            agent: None,
             tool_classes: &tool_classes,
             host: &host,
             can_rewrite_input: false,
@@ -335,6 +336,7 @@ pub fn row(
         name: name.to_owned(),
         priority,
         definition: Some(definition),
+        tags: Vec::new(),
     }
 }
 

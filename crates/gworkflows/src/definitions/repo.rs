@@ -42,6 +42,9 @@ pub struct StoredRule {
     /// `None` when the stored JSON holds a value `serde_json` cannot represent. The cache skips
     /// and counts that row like any other invalid body.
     pub definition: Option<Value>,
+    /// The `rule_definitions.tags` column, apart from the body. NULL, a non-array value and
+    /// non-string elements read as no tags.
+    pub tags: Vec<String>,
 }
 
 /// Where rule rows and their revision come from.
@@ -80,7 +83,7 @@ const REVISION_SQL: &str = "SELECT revision FROM definition_revisions WHERE doma
 // A NULL $2 matches no project row, so `None` reads global rows only. The ORDER BY gives the
 // within-key order Python inherits from its query (`ORDER BY priority, name`).
 const ROWS_SQL: &str = "SELECT id, project_id, name, priority, definition_json::text, \
-     definition_json->>'event' \
+     definition_json->>'event', tags::text \
      FROM rule_definitions \
      WHERE deleted_at IS NULL AND enabled = true \
      AND (project_id IS NULL OR project_id = $2::uuid) \
@@ -133,6 +136,7 @@ impl RuleDefinitionSource for RuleRepository {
                     // PostgreSQL emits only valid JSON, so a decode failure is a value out of
                     // `serde_json`'s range, a property of the body rather than of the read.
                     definition: serde_json::from_str(&text).ok(),
+                    tags: decode_tags(row.try_get(6).ok()?),
                 };
                 Some((trigger_index, stored))
             };
@@ -144,4 +148,19 @@ impl RuleDefinitionSource for RuleRepository {
         });
         Ok(ordered.into_iter().map(|(_, stored)| stored).collect())
     }
+}
+
+/// `decode_json_list` over the stored tags text (src/gobby/storage/definitions/_shared.py:97),
+/// for string elements.
+fn decode_tags(text: Option<String>) -> Vec<String> {
+    let Some(Ok(Value::Array(items))) = text.map(|text| serde_json::from_str(&text)) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Value::String(tag) => Some(tag),
+            _ => None,
+        })
+        .collect()
 }
