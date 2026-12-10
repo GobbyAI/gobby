@@ -183,6 +183,23 @@ fn the_production_hook_contributes_the_task_and_session_reads_on_proxy() {
     assert_eq!(routed, proxied);
 }
 
+#[test]
+fn the_production_registry_serves_the_python_sessions_description() {
+    let mut services = Extensions::new();
+    let mut deps = serve_deps(&mut services);
+    let registry = production_registry(&mut deps).expect("registry");
+    // Python's sessions registry (src/gobby/mcp_proxy/tools/sessions/_factory.py).
+    assert_eq!(
+        registry
+            .servers()
+            .find(|(server, _)| *server == "gobby-sessions"),
+        Some((
+            "gobby-sessions",
+            "Session management and message querying - CRUD, retrieval, search"
+        ))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_production_hook_registers_terminal_tools_without_activating_them() {
