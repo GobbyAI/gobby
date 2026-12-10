@@ -706,3 +706,78 @@ async fn capability_expiry_notice_matches_existing_recovery_row() -> Result<()> 
     assert!(wake.seen.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn delivery_batch_reads_known_rows_in_caller_transaction() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let first = fixture.message().await?;
+    let second = Message {
+        id: Uuid::new_v4(),
+        message_type: "command_result".into(),
+        ..first.clone()
+    };
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            insert_in(tx, &first).await?;
+            insert_in(tx, &second).await?;
+            assert!(super::deliveries_in(tx, &[]).await?.is_empty());
+            let mut rows = super::deliveries_in(
+                tx,
+                &[second.id, Uuid::new_v4(), first.id, second.id],
+            )
+            .await?;
+            rows.sort_by_key(|message| message.id);
+            let mut expected = vec![first.clone(), second.clone()];
+            expected.sort_by_key(|message| message.id);
+            assert_eq!(rows, expected);
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_delivery_is_idempotent_in_caller_transaction() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| {
+            insert_in(tx, &message).await?;
+            assert!(super::close_delivery_in(tx, message.id).await?);
+            let closed = get_in(tx, message.id).await?.unwrap();
+            assert!(closed.delivered_at.is_some());
+            assert!(!super::close_delivery_in(tx, message.id).await?);
+            assert_eq!(get_in(tx, message.id).await?, Some(closed));
+            assert!(!super::close_delivery_in(tx, Uuid::new_v4()).await?);
+            Ok::<_, TransactionError>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_delivery_rolls_back_with_caller_transaction() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let message = fixture.message().await?;
+    fixture
+        .pool
+        .transaction(None, async |tx| insert_in(tx, &message).await)
+        .await?;
+    let aborted: Result<(), TransactionError> = fixture
+        .pool
+        .transaction(None, async |tx| {
+            assert!(super::close_delivery_in(tx, message.id).await?);
+            assert!(get_in(tx, message.id).await?.unwrap().delivered_at.is_some());
+            Err(TransactionError::Aborted)
+        })
+        .await;
+    assert!(matches!(aborted, Err(TransactionError::Aborted)));
+    let persisted = fixture
+        .pool
+        .transaction(None, async |tx| get_in(tx, message.id).await)
+        .await?;
+    assert_eq!(persisted, Some(message));
+    Ok(())
+}

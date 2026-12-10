@@ -553,3 +553,21 @@ pub(crate) async fn expire_zombies_in(
 
 #[cfg(test)]
 mod tests;
+
+/// Read deliveries selected from the daemon caller's authorized communication rows.
+/// This transaction-local helper is not a route or an authorization check.
+pub async fn deliveries_in(
+    _tx: &Transaction<'_>,
+    _ids: &[Uuid],
+) -> Result<Vec<Message>, TransactionError> {
+    Ok(Vec::new())
+}
+
+/// Close a delivery selected from the daemon caller's authorized communication rows.
+/// The caller owns authorization and the surrounding transaction.
+pub async fn close_delivery_in(
+    _tx: &Transaction<'_>,
+    _id: Uuid,
+) -> Result<bool, TransactionError> {
+    Ok(false)
+}
