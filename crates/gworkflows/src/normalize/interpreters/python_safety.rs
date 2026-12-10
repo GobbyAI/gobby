@@ -276,15 +276,25 @@ pub(super) fn safe_callbacks(call: &ExprCall, call_name: &str, bindings: &Bindin
 /// Pending sub-proofs, each a node and the index of the name scope it is checked under.
 struct Proof<'a, 'b> {
     bindings: &'b Bindings,
-    scopes: Vec<Cow<'b, HashSet<&'a str>>>,
+    scopes: Vec<Scope<'a, 'b>>,
     work: Vec<(Node<'a>, usize)>,
+}
+
+/// One function scope: the names it binds itself and the scope that encloses it. A name
+/// is local when the scope or any enclosing scope binds it, so no scope copies its parent.
+struct Scope<'a, 'b> {
+    parent: Option<usize>,
+    names: Cow<'b, HashSet<&'a str>>,
 }
 
 impl<'a, 'b> Proof<'a, 'b> {
     fn new(local_names: Cow<'b, HashSet<&'a str>>, bindings: &'b Bindings) -> Self {
         Self {
             bindings,
-            scopes: vec![local_names],
+            scopes: vec![Scope {
+                parent: None,
+                names: local_names,
+            }],
             work: Vec::new(),
         }
     }
@@ -307,13 +317,22 @@ impl<'a, 'b> Proof<'a, 'b> {
     }
 
     fn local(&self, scope: usize, name: &str) -> bool {
-        self.scopes[scope].contains(name)
+        let mut current = Some(scope);
+        while let Some(index) = current {
+            let scope = &self.scopes[index];
+            if scope.names.contains(name) {
+                return true;
+            }
+            current = scope.parent;
+        }
+        false
     }
 
     fn scope_with(&mut self, scope: usize, parameters: Option<&'a Parameters>) -> usize {
-        let mut names = self.scopes[scope].clone().into_owned();
-        names.extend(argument_names(parameters));
-        self.scopes.push(Cow::Owned(names));
+        self.scopes.push(Scope {
+            parent: Some(scope),
+            names: Cow::Owned(argument_names(parameters).collect()),
+        });
         self.scopes.len() - 1
     }
 
@@ -563,6 +582,6 @@ pub(super) fn safe_node_scope_entries<'a>(
 #[cfg(test)]
 impl Proof<'_, '_> {
     fn scope_entries(&self) -> usize {
-        self.scopes.iter().map(|names| names.len()).sum()
+        self.scopes.iter().map(|scope| scope.names.len()).sum()
     }
 }
