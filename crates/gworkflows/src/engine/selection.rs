@@ -1,13 +1,11 @@
 //! Which loaded rules apply to this event (`rule_selection.py`), and which effects the event
 //! selects (`_effect_matches_event`).
 
-use std::borrow::Cow;
-
 use serde_json::{Map, Value as Json};
 
 use crate::definitions::EffectType;
 use crate::matching::selectors::{
-    RuleFacts, Selection, agent_scope_matches, binds_named_definition, parse_selector,
+    RuleFacts, Selection, agent_scope_matches, binds_named_definition,
 };
 use crate::matching::{CommandPatterns, command_patterns_match};
 use crate::normalize::is_shell_tool;
@@ -28,10 +26,9 @@ pub(super) fn selected(
     let agent_type = variables.get("_agent_type").and_then(Json::as_str);
     let active = rule.body.mandatory
         || match agent {
-            Some(selection) => without_source(selection).matches_rule(&RuleFacts {
+            Some(selection) => selection.matches_rule(&RuleFacts {
                 name: &rule.name,
-                // Unread: `without_source` leaves no selector on this dimension.
-                source: "",
+                source: &rule.source,
                 tags: &rule.tags,
                 definition: &rule.definition,
             }),
@@ -48,31 +45,6 @@ pub(super) fn selected(
         )
         && agent_scope_matches(rule.body.agent_scope.as_deref(), agent_type)
         && rule_tools_match(rule.body.tools.as_deref(), data)
-}
-
-/// The rule's stored source is not loaded yet, so a `source:` include or exclude selects
-/// nothing rather than matching an invented value.
-fn without_source<'a, 's>(selection: &'a Selection<'s>) -> Cow<'a, Selection<'s>> {
-    let other = |selectors: &[&'s str]| -> Vec<&'s str> {
-        selectors
-            .iter()
-            .copied()
-            .filter(|selector| parse_selector(selector).0 != "source")
-            .collect()
-    };
-    let sourced = |selectors: &[&str]| {
-        selectors
-            .iter()
-            .any(|selector| parse_selector(selector).0 == "source")
-    };
-    if !sourced(&selection.include) && !sourced(&selection.exclude) {
-        return Cow::Borrowed(selection);
-    }
-    Cow::Owned(Selection {
-        include: other(&selection.include),
-        exclude: other(&selection.exclude),
-        ..selection.clone()
-    })
 }
 
 fn audience_matches(

@@ -45,6 +45,9 @@ pub struct StoredRule {
     /// The `rule_definitions.tags` column, apart from the body. NULL, a non-array value and
     /// non-string elements read as no tags.
     pub tags: Vec<String>,
+    /// The `rule_definitions.source` column, apart from the body: `installed`, `custom` or
+    /// `project`, which the schema guarantees.
+    pub source: String,
 }
 
 /// Where rule rows and their revision come from.
@@ -83,7 +86,7 @@ const REVISION_SQL: &str = "SELECT revision FROM definition_revisions WHERE doma
 // A NULL $2 matches no project row, so `None` reads global rows only. The ORDER BY gives the
 // within-key order Python inherits from its query (`ORDER BY priority, name`).
 const ROWS_SQL: &str = "SELECT id, project_id, name, priority, definition_json::text, \
-     definition_json->>'event', tags::text \
+     definition_json->>'event', tags::text, source \
      FROM rule_definitions \
      WHERE deleted_at IS NULL AND enabled = true \
      AND (project_id IS NULL OR project_id = $2::uuid) \
@@ -137,6 +140,7 @@ impl RuleDefinitionSource for RuleRepository {
                     // `serde_json`'s range, a property of the body rather than of the read.
                     definition: serde_json::from_str(&text).ok(),
                     tags: decode_tags(row.try_get(6).ok()?),
+                    source: row.try_get(7).ok()?,
                 };
                 Some((trigger_index, stored))
             };

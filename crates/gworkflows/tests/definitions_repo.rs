@@ -209,6 +209,7 @@ fn rule(id: u128) -> StoredRule {
         priority: 100,
         definition: Some(rule_body(BeforeTool)),
         tags: Vec::new(),
+        source: "installed".to_owned(),
     }
 }
 

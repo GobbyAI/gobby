@@ -337,6 +337,7 @@ pub fn row(
         priority,
         definition: Some(definition),
         tags: Vec::new(),
+        source: "installed".to_owned(),
     }
 }
 

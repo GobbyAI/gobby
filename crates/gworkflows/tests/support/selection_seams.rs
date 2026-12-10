@@ -40,16 +40,15 @@ pub fn sourced_note(
     tags: Option<&[&str]>,
     source: &str,
 ) -> StoredRule {
-    // Binding point: `StoredRule` has no source field before the source green.
-    let _ = source;
-    note(id, name, priority, None, mandatory, tags)
+    StoredRule {
+        source: source.to_owned(),
+        ..note(id, name, priority, None, mandatory, tags)
+    }
 }
 
 /// The source a stored row read from the hub; `None` when the row carries no source.
 pub fn stored_source(row: &StoredRule) -> Option<String> {
-    // Binding point: `StoredRule` has no source field before the source green.
-    let _ = row;
-    None
+    Some(row.source.clone())
 }
 
 /// An observational turn-end note row. `tags` is the stored `rule_definitions.tags` column:
@@ -77,6 +76,7 @@ pub fn note(
             .iter()
             .map(|&tag| tag.to_owned())
             .collect(),
+        source: "installed".to_owned(),
     }
 }
 

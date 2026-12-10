@@ -167,6 +167,8 @@ pub struct CompiledRule {
     pub definition: Value,
     /// The row's stored tags.
     pub tags: Vec<String>,
+    /// The row's stored source, which `source:` selectors read.
+    pub source: String,
     pub when: Option<CompiledCondition>,
     pub effects: Vec<CompiledEffect>,
     /// Why load refused this row; it then keeps only its block effects, which fail closed.
@@ -389,6 +391,7 @@ impl CompiledRules {
             body,
             definition: definition.clone(),
             tags: row.tags.clone(),
+            source: row.source.clone(),
             refused: None,
         };
         let Some(detail) = refusal else {
