@@ -1,0 +1,502 @@
+//! `POST /api/hooks/execute`: the native hook door (Python's `execute_hook`).
+//!
+//! Order: parse, capability floor, machine check, envelope claim or replay, session
+//! admission, then the adapter under one deadline that covers admission and execution.
+//! Adapter work goes only through [`AdapterExecutionPort`]; an absent port runs
+//! [`UnboundAdapterExecution`], whose typed unavailable answer is never an allow.
+//!
+//! The Python steps this door does not run yet (the session-start claim, the AGY startup
+//! preflight, hold-open and web-chat approval, and delivery receipts) stay on the commit 26
+//! readiness list.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use gobby_core::family::FamilyContext;
+use gobby_core::hook_ledger::{EpochScope, Ledger};
+use gobby_core::machine::read_machine_id_from_home;
+use serde_json::{Map, Value};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::adapter_execution::{
+    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
+    AdmittedDelivery, UnboundAdapterExecution,
+};
+use crate::adapters::capabilities::is_tool_decision;
+use crate::envelope::{Envelope, EnvelopeError};
+use crate::hook_responses as answer;
+
+const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
+const SESSION_HEADER: &str = "x-gobby-session-id";
+const LIVE_HEADER: &str = "x-gobby-live-decision-id";
+const RESPONSE_CAPABILITY: &str = "hook-response.v1";
+const SUPPORTED_SOURCES: &str = "claude, grok, codex, droid, agy, git";
+const TIMEOUT_KEY: &str = "hooks.adapter_timeout";
+/// `HookTimeoutConfig.adapter_timeout`'s default.
+const DEFAULT_TIMEOUT_SECONDS: f64 = 26.0;
+/// A holder older than this many adapter timeouts is abandoned (`ADMISSION_ABANDON_TIMEOUTS`).
+const ABANDON_TIMEOUTS: u32 = 2;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const RENEW_INTERVAL: Duration = Duration::from_secs(5);
+const LOG: &str = "gobby.hooks";
+
+/// The door's per-router state: one admission table for the sessions it serves.
+#[derive(Default)]
+pub struct Door {
+    admission: Arc<Admission>,
+}
+
+/// Answers one hook delivery.
+pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY_BYTES).await else {
+        return answer::detail(StatusCode::BAD_REQUEST, "JSON object required");
+    };
+    let wire: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let headers = &parts.headers;
+    let envelope_header = header(headers, ENVELOPE_HEADER);
+    let envelope_id = envelope_header.map(str::trim).filter(|id| !id.is_empty());
+    let parsed = Envelope::parse(&wire);
+    // The envelope's shape is refused before a live decision is checked, and its fields after.
+    if let Err(error @ (EnvelopeError::InvalidObject | EnvelopeError::UnsupportedVersion)) = &parsed
+    {
+        return refusal(error, &wire);
+    }
+    let live = header(headers, LIVE_HEADER);
+    if let Some(live_id) = live {
+        let decision = matches!(
+            (wire["source"].as_str(), wire["hook_type"].as_str()),
+            (Some(source), Some(hook_type)) if is_tool_decision(source, hook_type)
+        );
+        if envelope_id.is_some() || !canonical_uuid(live_id) || !decision {
+            return answer::detail(StatusCode::BAD_REQUEST, "Invalid live decision request");
+        }
+    }
+    let envelope = match parsed {
+        Ok(envelope) => envelope,
+        Err(error) => return refusal(&error, &wire),
+    };
+    if envelope.response_capability != RESPONSE_CAPABILITY {
+        tracing::warn!(target: LOG, "rejecting hook below hook-response capability floor");
+        return answered(answer::graceful("hook-response capability below floor"));
+    }
+    let hub = read_machine_id_from_home(context.home());
+    let caller = context.caller(&parts);
+    let scope = match EpochScope::admit(
+        envelope.input_data["machine_id"].as_str(),
+        caller.as_ref().map(|identity| identity.machine_id.as_str()),
+        hub.as_deref(),
+    ) {
+        Ok(scope) => scope,
+        Err(_) => return answer::machine_mismatch(),
+    };
+
+    let hook_type = envelope.hook_type.clone();
+    let critical = envelope.critical;
+    let ledger = Ledger::new(context.home().join("hooks/inbox"));
+    let claim = match envelope_id {
+        None => None,
+        Some(id) => match claim_or_replay(&ledger, id, scope).await {
+            Ok(Claimed::Owned(token)) => Some(Lease {
+                ledger,
+                id: id.to_owned(),
+                token,
+            }),
+            Ok(Claimed::Answer(response)) => return response,
+            Err(error) => {
+                tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
+                return answered(answer::exception(&hook_type, critical, &error.to_string()));
+            }
+        },
+    };
+
+    let session = header(headers, SESSION_HEADER)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let timeout = adapter_timeout(context);
+    let deadline = Instant::now() + timeout;
+    let slot = match &session {
+        None => None,
+        Some(session) => match door.admission.acquire(session, timeout, deadline).await {
+            Some(slot) => Some(slot),
+            None => {
+                release(claim).await;
+                return answer::retry("adapter_timeout");
+            }
+        },
+    };
+
+    let port: Arc<dyn AdapterExecution> = match context.extension::<AdapterExecutionPort>() {
+        Some(port) => Arc::clone(&port.0),
+        None => Arc::new(UnboundAdapterExecution),
+    };
+    let delivery = AdmittedDelivery {
+        envelope,
+        admitted_header: envelope_header.map(str::to_owned),
+        platform_session_id: session,
+    };
+    let renewal = claim.as_ref().map(Lease::renewal);
+    let mut worker: JoinHandle<Result<AdapterOutcome, AdapterExecutionError>> =
+        tokio::spawn(async move {
+            let _renewal = renewal;
+            let _slot = slot;
+            port.execute(delivery).await
+        });
+    let joined = match tokio::time::timeout_at(deadline, &mut worker).await {
+        Ok(joined) => joined,
+        Err(_) => {
+            if let Some(lease) = claim {
+                tokio::spawn(lease.finalize_late(worker, hook_type));
+            }
+            tracing::warn!(target: LOG, "retrying hook after adapter timeout");
+            return answer::retry("adapter_timeout");
+        }
+    };
+    let result = joined.unwrap_or_else(|error| {
+        Err(AdapterExecutionError::Failed {
+            message: error.to_string(),
+        })
+    });
+    settle(result, claim, &hook_type, critical, live.is_some()).await
+}
+
+/// The in-time answer to one adapter run. Every error class is named, so `Unavailable`
+/// can never reach an allowing arm.
+async fn settle(
+    result: Result<AdapterOutcome, AdapterExecutionError>,
+    claim: Option<Lease>,
+    hook_type: &str,
+    critical: bool,
+    live: bool,
+) -> Response<Body> {
+    match result {
+        Ok(outcome) => {
+            let denies = answer::encodes_denial(&outcome.response);
+            if live && !outcome.evaluated && !denies {
+                release(claim).await;
+                return answer::retry("no_verdict");
+            }
+            let mut response = processed(claim, outcome.response, hook_type).await;
+            if live {
+                response.headers_mut().insert(
+                    answer::VERDICT_HEADER,
+                    HeaderValue::from_static("evaluated"),
+                );
+            }
+            response
+        }
+        Err(AdapterExecutionError::Unavailable { message }) => {
+            tracing::warn!(target: LOG, "hook adapter execution unavailable: {message}");
+            release(claim).await;
+            answer::manager_unavailable()
+        }
+        Err(AdapterExecutionError::AgentRunIdentityPending { .. }) => {
+            release(claim).await;
+            answer::backpressure("agent_run_identity_pending")
+        }
+        Err(AdapterExecutionError::DaemonNotReady { .. }) => {
+            release(claim).await;
+            answer::backpressure("daemon_not_ready")
+        }
+        Err(
+            AdapterExecutionError::InvalidRequest { message }
+            | AdapterExecutionError::Failed { message },
+        ) => {
+            tracing::warn!(target: LOG, "hook execution failed: {message}");
+            processed(
+                claim,
+                answer::exception(hook_type, critical, &message),
+                hook_type,
+            )
+            .await
+        }
+    }
+}
+
+/// Records `response` as the envelope's terminal answer and returns it.
+async fn processed(
+    claim: Option<Lease>,
+    response: Map<String, Value>,
+    hook_type: &str,
+) -> Response<Body> {
+    let body = Value::Object(response);
+    if let Some(lease) = claim
+        && let Err(error) = lease
+            .ledger
+            .finalize(&lease.id, &lease.token, Some(body.clone()), Some(hook_type))
+            .await
+    {
+        tracing::warn!(target: LOG, "failed to finalize hook envelope {}: {error}", lease.id);
+    }
+    answer::json(StatusCode::OK, &body)
+}
+
+async fn release(claim: Option<Lease>) {
+    if let Some(lease) = claim {
+        lease.release().await;
+    }
+}
+
+/// A 200 answer the ledger does not record.
+fn answered(body: Map<String, Value>) -> Response<Body> {
+    answer::json(StatusCode::OK, &Value::Object(body))
+}
+
+fn refusal(error: &EnvelopeError, wire: &Value) -> Response<Body> {
+    let message = match error {
+        EnvelopeError::MissingHookType => "hook_type required".to_owned(),
+        EnvelopeError::MissingSource => "source required".to_owned(),
+        EnvelopeError::UnsupportedSource => format!(
+            "Unsupported source: {}. Supported: {SUPPORTED_SOURCES}",
+            python_str(&wire["source"])
+        ),
+        EnvelopeError::InvalidObject => "JSON object required".to_owned(),
+        EnvelopeError::UnsupportedVersion => format!(
+            "Unsupported schema_version: {}. Supported: 1",
+            python_str(&wire["schema_version"])
+        ),
+    };
+    answer::detail(StatusCode::BAD_REQUEST, &message)
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// Python's `str(UUID(value)) == value`.
+fn canonical_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|id| id.hyphenated().to_string() == value)
+}
+
+/// Python's `f"{value}"` for the scalar values a refusal names.
+fn python_str(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn adapter_timeout(context: &FamilyContext) -> Duration {
+    let seconds = context
+        .config_epoch()
+        .active_values
+        .get(TIMEOUT_KEY)
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+    Duration::from_secs_f64(seconds)
+}
+
+enum Claimed {
+    Owned(String),
+    Answer(Response<Body>),
+}
+
+/// Claims the envelope, or answers its replay or its duplicate refusal.
+async fn claim_or_replay(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Claimed> {
+    if let Some(token) = ledger.claim(id).await? {
+        return Ok(Claimed::Owned(token));
+    }
+    if let Some(response) = ledger
+        .terminal_response_for_machine(id, scope.machine(), None)
+        .await?
+    {
+        return Ok(Claimed::Answer(answer::json(StatusCode::OK, &response)));
+    }
+    let marker = ledger.marker(id).await?;
+    if (marker.is_none() || ledger.clear_stale(id, None).await?)
+        && let Some(token) = ledger.claim(id).await?
+    {
+        return Ok(Claimed::Owned(token));
+    }
+    let (status, reason) = match marker.as_ref().and_then(|value| value["status"].as_str()) {
+        None => ("malformed_marker", "duplicate envelope marker malformed"),
+        Some("processing") => ("processing", "duplicate envelope already processing"),
+        Some(status) => (status, "duplicate envelope previously processed"),
+    };
+    Ok(Claimed::Answer(answer::duplicate(status, reason)))
+}
+
+/// The processing claim this request took on its envelope.
+struct Lease {
+    ledger: Ledger,
+    id: String,
+    token: String,
+}
+
+impl Lease {
+    /// Keeps the claim alive while the worker runs; dropping it stops the renewal.
+    fn renewal(&self) -> Renewal {
+        let (ledger, id, token) = (self.ledger.clone(), self.id.clone(), self.token.clone());
+        Renewal(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(RENEW_INTERVAL);
+            loop {
+                interval.tick().await;
+                match ledger.renew(&id, &token).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(target: LOG, "hook envelope {id} renewal failed: {error}");
+                        break;
+                    }
+                }
+            }
+        }))
+    }
+
+    async fn release(self) {
+        if let Err(error) = self.ledger.release(&self.id, &self.token).await {
+            tracing::warn!(target: LOG, "failed to release hook envelope {}: {error}", self.id);
+        }
+    }
+
+    /// The one finalizer of a worker that outlived its request: an answer is recorded for
+    /// replay, and a failure releases the claim so a redelivery runs again.
+    async fn finalize_late(
+        self,
+        worker: JoinHandle<Result<AdapterOutcome, AdapterExecutionError>>,
+        hook_type: String,
+    ) {
+        match worker.await {
+            Ok(Ok(outcome)) => {
+                let response = Some(Value::Object(outcome.response));
+                if let Err(error) = self
+                    .ledger
+                    .finalize(&self.id, &self.token, response, Some(&hook_type))
+                    .await
+                {
+                    tracing::warn!(target: LOG, "late hook envelope {} not finalized: {error}", self.id);
+                }
+            }
+            Ok(Err(_)) | Err(_) => self.release().await,
+        }
+    }
+}
+
+struct Renewal(JoinHandle<()>);
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Per-session admission: a session's hooks take the adapter one at a time.
+#[derive(Default)]
+struct Admission {
+    state: Mutex<Sessions>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    next_generation: u64,
+    by_id: HashMap<String, Session>,
+}
+
+#[derive(Default)]
+struct Session {
+    holder: Option<Holder>,
+    /// The abandoned worker still running, if any. While one runs the current holder is
+    /// never abandoned, so one session cannot take every worker.
+    abandoned: Option<u64>,
+    released: Arc<Notify>,
+}
+
+struct Holder {
+    generation: u64,
+    abandon_at: Instant,
+}
+
+/// A session's admission, held by the worker until its adapter run returns.
+struct Slot {
+    admission: Arc<Admission>,
+    session: String,
+    generation: u64,
+}
+
+impl Admission {
+    /// Waits for the session's slot until `deadline`. A holder older than two timeouts is
+    /// abandoned when a hook arrives or is woken, never at its abandon time, so a hook
+    /// queued behind it times out on its own deadline.
+    async fn acquire(
+        self: &Arc<Self>,
+        session: &str,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> Option<Slot> {
+        loop {
+            let released = {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let sessions = &mut *guard;
+                let generation = sessions.next_generation;
+                let now = Instant::now();
+                let entry = sessions.by_id.entry(session.to_owned()).or_default();
+                if let Some(holder) = &entry.holder
+                    && entry.abandoned.is_none()
+                    && now >= holder.abandon_at
+                {
+                    tracing::error!(target: LOG, "abandoned wedged hook adapter worker");
+                    entry.abandoned = Some(holder.generation);
+                    entry.holder = None;
+                }
+                if entry.holder.is_none() {
+                    entry.holder = Some(Holder {
+                        generation,
+                        abandon_at: now + timeout * ABANDON_TIMEOUTS,
+                    });
+                    sessions.next_generation += 1;
+                    return Some(Slot {
+                        admission: Arc::clone(self),
+                        session: session.to_owned(),
+                        generation,
+                    });
+                }
+                let mut released = Box::pin(Arc::clone(&entry.released).notified_owned());
+                released.as_mut().enable();
+                released
+            };
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = sessions.by_id.get_mut(&self.session) else {
+            return;
+        };
+        if entry
+            .holder
+            .as_ref()
+            .is_some_and(|holder| holder.generation == self.generation)
+        {
+            entry.holder = None;
+            entry.released.notify_waiters();
+        } else if entry.abandoned == Some(self.generation) {
+            entry.abandoned = None;
+        }
+        if entry.holder.is_none()
+            && entry.abandoned.is_none()
+            && Arc::strong_count(&entry.released) == 1
+        {
+            sessions.by_id.remove(&self.session);
+        }
+    }
+}

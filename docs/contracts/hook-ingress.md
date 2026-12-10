@@ -56,6 +56,10 @@ Missing required fields and an unsupported source also return HTTP 400:
 
 The unsupported source value in that detail is the submitted value.
 
+A `hook_type` that is not a non-empty string, a number for example, gets
+HTTP 400 `{"detail":"hook_type required"}` in the native door. Python ran such
+a delivery through its adapter (D18 correction).
+
 The corpus's `schema_version: 2` describes the recording format, independently
 of envelope `schema_version: 1`.
 
@@ -102,6 +106,14 @@ HTTP 403:
 {"code":"hook_machine_mismatch"}
 ```
 
+The native door adds two refusals with the same HTTP 403, where Python ran the
+delivery (D18 corrections):
+
+- When the hub's machine id is missing, every hook gets the 403, a hook with
+  verified front-door identity included.
+- A machine other than the hub's must be a UUID. A verified key whose machine
+  is not a UUID gets the 403 even when the envelope names that machine.
+
 Replaying the same envelope cannot change its machine, so the hub's inbox drain
 quarantines a spooled envelope that gets this response and does not replay it.
 Session lookups then bind only rows owned by that machine.
@@ -147,7 +159,11 @@ host applies its ordinary permissions. An evaluated denial applies to both.
 
 An uninitialized hook manager returns HTTP 503
 `{"detail":"HookManager not initialized"}`. This is not a retry envelope;
-it has no `status` or `retry_kind` fields.
+it has no `status` or `retry_kind` fields. The native door answers it when a
+delivery reaches adapter execution with no adapter bound, after the machine
+check and the envelope claim, and it releases the claim first. Python answers
+it before both. The ledger entry for `POST /api/hooks/execute` records that
+order difference at the flip (D84).
 
 Retryable failures release the processing claim and return HTTP 503 with one
 of these bodies. ghook retains the spool envelope for retry:

@@ -2897,6 +2897,7 @@ name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "gobby-core",
  "gobby-test-support",
@@ -2909,6 +2910,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicase",
+ "uuid",
 ]
 
 [[package]]
