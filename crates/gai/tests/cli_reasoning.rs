@@ -338,3 +338,116 @@ async fn nul_effort_is_refused_before_launch() {
     ));
     assert!(Record::read(fixture.dir.path(), 1).is_none());
 }
+
+// Not in Python, which hands the caller's model to the CLI unchecked: a model that could read
+// as a CLI option, or that no argv can carry, is refused before launch (docs/port/record.md,
+// debt:AI-1B).
+async fn assert_model_refused_before_launch(provider: &'static str, model: &str) {
+    let fixture = Fixture::new(
+        provider,
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await;
+    let expected = format!("Invalid model for provider '{provider}'");
+    assert!(
+        matches!(&result, Err(gobby_ai::llm::GenerationError::Rejected(message)) if *message == expected),
+        "{provider}: {result:?}"
+    );
+    assert!(Record::read(fixture.dir.path(), 1).is_none());
+}
+
+#[tokio::test]
+async fn claude_leading_dash_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("claude", "-sonnet").await;
+}
+
+#[tokio::test]
+async fn claude_nul_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("claude", "son\0net").await;
+}
+
+#[tokio::test]
+async fn codex_leading_dash_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("codex", "-gpt-5").await;
+}
+
+#[tokio::test]
+async fn codex_nul_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("codex", "gpt\0-5").await;
+}
+
+#[tokio::test]
+async fn droid_leading_dash_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("droid", "-claude-sonnet-4-6").await;
+}
+
+#[tokio::test]
+async fn droid_nul_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("droid", "claude\0-sonnet-4-6").await;
+}
+
+#[tokio::test]
+async fn grok_leading_dash_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("grok", "-grok-4").await;
+}
+
+#[tokio::test]
+async fn grok_nul_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("grok", "grok\0-4").await;
+}
+
+#[tokio::test]
+async fn agy_leading_dash_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("agy", "-gemini-3.7-flash").await;
+}
+
+#[tokio::test]
+async fn agy_nul_model_is_refused_before_launch() {
+    assert_model_refused_before_launch("agy", "gemini\0-3.7-flash").await;
+}
+
+#[tokio::test]
+async fn codex_responses_endpoint_leading_dash_model_launches_inside_config_value() {
+    // Python: the endpoint path carries its configured model JSON-encoded inside a `-c` value
+    // (src/gobby/ai/_text_generation_adapters.py:458-466), where a leading dash reads as no
+    // option, so the model guard on the `--model` element does not reach it.
+    const ENDPOINT: &str = "synthetic-endpoint";
+    const MODEL: &str = "-synthetic-endpoint-model";
+    let prefix = format!("ai.generation.endpoints.{ENDPOINT}");
+    let fixture = Fixture::with_values(
+        "codex",
+        "launch *\nread-stdin\nwrite last-message.txt The synthetic fixture is ready.\nexit 0\n",
+        json!({
+            (format!("{prefix}.api_base")): "https://synthetic-endpoint.example.test/v1",
+            (format!("{prefix}.wire_api")): "responses",
+            (format!("{prefix}.model")): MODEL,
+            (format!("{prefix}.api_key")): "synthetic-endpoint-credential",
+        }),
+    );
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some(format!("endpoint:{ENDPOINT}")),
+            model: Some(MODEL.into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    let record = fixture.record();
+    assert!(
+        record
+            .argv
+            .iter()
+            .any(|arg| arg.to_str() == Some(format!("model=\"{MODEL}\"").as_str()))
+    );
+    assert!(!record.argv.iter().any(|arg| arg == MODEL));
+}
