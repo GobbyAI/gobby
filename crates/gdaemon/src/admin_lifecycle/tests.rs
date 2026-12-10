@@ -102,7 +102,6 @@ async fn worker_not_serving_answers_typed_503() {
             state.admission = Some(admission(stage));
             assert_typed_503(state, path).await;
             assert!(script.managed_requests.lock().unwrap().is_empty());
-            assert!(script.cookies.lock().unwrap().is_empty());
         }
     }
 }

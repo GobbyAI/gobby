@@ -704,7 +704,7 @@ fn plain_path(claim: &RouteClaim) -> Option<String> {
             Some(path.to_owned())
         }
         PathMatch::RawPrefix(prefix) => Some(format!("{prefix}decoded")),
-        PathMatch::Any => None,
+        PathMatch::Any | PathMatch::AnyExcept(_) => None,
     }
 }
 

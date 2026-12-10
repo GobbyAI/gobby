@@ -133,7 +133,7 @@ async def test_readiness_request_fragmented_pcm_and_unload(config: VoiceConfig) 
     status = registered.get_status()
     assert status.available and status.backend_kind == "external"
     assert status.capabilities.supports_reference_text and status.capabilities.supports_streaming
-    assert VoiceConfig().tts_provider == "chatterbox"
+    assert VoiceConfig().tts_provider == "crane"
 
 
 def test_endpoint_changes_invalidate_voice_configuration(config: VoiceConfig) -> None:

@@ -12,6 +12,8 @@ use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::intercept::NativeTools;
 
 /// The gateway's `NativeTools`, for a family composed before serve builds them.
@@ -64,10 +66,20 @@ pub struct ServeDeps<'a> {
     /// only be built after the registry (one that needs the registry itself) goes in as a
     /// holder such as `Arc<OnceLock<Service>>` that serve fills once it exists.
     pub services: &'a mut Extensions,
+    #[cfg(unix)]
+    pub worker_ops: WorkerOps,
 }
 
 /// The native tool families of the production gateway, in listing order.
-pub fn production_families(_deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    #[cfg(unix)]
+    return vec![crate::terminal_tools::family(
+        Arc::clone(&deps.pool),
+        deps.worker_ops.clone(),
+    )];
+    #[cfg(not(unix))]
+    let _ = deps;
+    #[cfg(not(unix))]
     Vec::new()
 }
 

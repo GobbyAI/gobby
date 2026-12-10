@@ -603,3 +603,72 @@ fn fresh_effective_cache_drops_when_postgres_revision_differs() {
     write_fresh_effective_cache(home.path(), current.saturating_add(1));
     assert!(read_fresh_effective_cache(home.path()).is_none());
 }
+
+/// Answers one request. Sends the listener's name and whether it was sent a bearer token
+/// before answering, and never the token itself.
+fn answer_once(
+    name: &'static str,
+    status: &'static str,
+    headers: String,
+    body: &'static str,
+    sender: std::sync::mpsc::Sender<(&'static str, bool)>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept a request");
+        let request = read_http_request(&mut stream).expect("read the request");
+        let bearer = request
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(header, _)| header.eq_ignore_ascii_case(AUTHORIZATION_HEADER))
+            });
+        sender.send((name, bearer)).expect("record the request");
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("answer the request");
+    });
+    url
+}
+
+/// The effective-config fetch carries the daemon token, so it must not follow a
+/// redirect to another origin, even one that differs only by port.
+#[test]
+fn effective_config_fetch_does_not_follow_redirects() {
+    let (sender, requests) = std::sync::mpsc::channel();
+    let target = answer_once(
+        "target",
+        "200 OK",
+        String::new(),
+        r#"{"revision":7,"config":{"ai.embeddings.model":"nomic-embed-text"}}"#,
+        sender.clone(),
+    );
+    let daemon = answer_once(
+        "daemon",
+        "302 Found",
+        format!("location: {target}{EFFECTIVE_CONFIG_PATH}\r\n"),
+        "",
+        sender,
+    );
+
+    let result = fetch_daemon_served_config_at_with_timeout(
+        &daemon,
+        Some("synthetic-token"),
+        Duration::from_secs(2),
+    );
+
+    let error = result.err();
+    assert_eq!(
+        (error, requests.try_iter().collect::<Vec<_>>()),
+        (
+            Some(EffectiveConfigError::HttpStatus { status: 302 }),
+            vec![("daemon", true)]
+        ),
+        "(error returned, whether each listener was sent the bearer token)"
+    );
+}

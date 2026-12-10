@@ -95,7 +95,7 @@ CLIs, and unclassified Responses endpoints keep their complete feature sets.
 - Direct `text` generation remains eligible for short-context models under its
   own capability checks. Coding ineligibility never marks transport connectivity
   unhealthy.
-- faster-whisper STT, Chatterbox TTS, and image generation remain separate
+- faster-whisper STT, the former embedded TTS engine, and image generation remain separate
   provider systems.
 - UI-TARS remains the post-0.5 local/offline computer-use fallback. Its task
   lifecycle is already landed: #20405 sits under #18498 (path `18498.20405`)

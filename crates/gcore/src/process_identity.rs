@@ -5,6 +5,8 @@
 //! the hooks and is replaced on `/compress` and `/clear`; the TUI is the terminal's
 //! stable identity. This mirrors `_stable_cli_process` in the Python hook tooling.
 
+pub mod table;
+
 /// What the process table reports for one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
@@ -88,8 +90,9 @@ fn parent_pid() -> Option<u32> {
     None
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(target_os = "macos")]
-fn process_info(pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     let (parent, name) = macos::bsd_info(pid)?;
     Some(ProcessInfo {
         parent: parent.filter(|parent| *parent != 0),
@@ -98,8 +101,9 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(target_os = "linux")]
-fn process_info(pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(pid: u32) -> Option<ProcessInfo> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (name, parent) = parse_stat(&stat)?;
     let argv = std::fs::read(format!("/proc/{pid}/cmdline"))
@@ -112,8 +116,9 @@ fn process_info(pid: u32) -> Option<ProcessInfo> {
     })
 }
 
+/// The parent, name and arguments of `pid`, or `None` when the OS reports none.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn process_info(_pid: u32) -> Option<ProcessInfo> {
+pub fn process_info(_pid: u32) -> Option<ProcessInfo> {
     None
 }
 
@@ -169,32 +174,42 @@ fn parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
 mod macos {
     use std::ffi::c_void;
     use std::mem::{MaybeUninit, size_of};
-    use std::ptr;
+    use std::{io, ptr};
 
     use libc::c_int;
 
+    /// What the kernel reports for one process under one `proc_pidinfo` flavor.
+    ///
+    /// A zombie is not found, and another user's process is a permission error.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the struct that `flavor` fills, and all zeroes a valid value of it.
+    pub(super) unsafe fn pid_info<T>(pid: u32, flavor: c_int) -> io::Result<T> {
+        let pid = c_int::try_from(pid).map_err(io::Error::other)?;
+        let size = c_int::try_from(size_of::<T>()).map_err(io::Error::other)?;
+        let mut info = MaybeUninit::<T>::zeroed();
+        // SAFETY: `info` holds exactly one T and `size` is its size, so the kernel
+        // writes only inside it.
+        let written =
+            unsafe { libc::proc_pidinfo(pid, flavor, 0, info.as_mut_ptr().cast::<c_void>(), size) };
+        if written != size {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the caller vouches that zeroed is valid for T, and a full-size write
+        // initialized the fields the kernel fills.
+        Ok(unsafe { info.assume_init() })
+    }
+
+    /// The kernel's basic record of one process.
+    pub(super) fn basic_info(pid: u32) -> io::Result<libc::proc_bsdinfo> {
+        // SAFETY: this flavor fills a proc_bsdinfo, which is integers throughout.
+        unsafe { pid_info(pid, libc::PROC_PIDTBSDINFO) }
+    }
+
     /// The parent pid and short name the kernel reports for one process.
     pub(super) fn bsd_info(pid: u32) -> Option<(Option<u32>, String)> {
-        let pid = c_int::try_from(pid).ok()?;
-        let size = c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
-        let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-        // SAFETY: `info` holds exactly one proc_bsdinfo and `size` is its size, so the
-        // kernel writes only inside it.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast::<c_void>(),
-                size,
-            )
-        };
-        if written != size {
-            return None;
-        }
-        // SAFETY: zeroed is a valid bit pattern for this struct, and a full-size write
-        // initialized the fields the kernel fills.
-        let info = unsafe { info.assume_init() };
+        let info = basic_info(pid).ok()?;
         let comm = info.pbi_comm;
         // SAFETY: pbi_comm is an inline array of MAXCOMLEN one-byte c_char values, so
         // viewing its bytes as u8 stays in bounds and every byte is initialized.

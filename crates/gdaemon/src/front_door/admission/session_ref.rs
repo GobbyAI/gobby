@@ -193,7 +193,7 @@ fn like_prefix(prefix: &str) -> String {
 /// The canonical spelling of `text` when Python's `uuid.UUID(text)` accepts it: `urn:` and
 /// `uuid:` removed, braces stripped from both ends, hyphens removed, then 32 characters
 /// that `int(hex, 16)` reads as a value in 128 bits.
-fn python_uuid(text: &str) -> Option<String> {
+pub(crate) fn python_uuid(text: &str) -> Option<String> {
     let hex = text.replace("urn:", "").replace("uuid:", "");
     let hex = hex.trim_matches(['{', '}']).replace('-', "");
     if hex.chars().count() != 32 {

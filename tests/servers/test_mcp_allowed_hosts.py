@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.requests import HTTPConnection
 
 from gobby.app_context import ServiceContainer
 from gobby.config.app import DaemonConfig, McpExposureConfig
-from gobby.config.bootstrap import BootstrapConfig
+from gobby.config.bootstrap import BootstrapConfig, bootstrap_from_mapping
 from gobby.servers.app_factory import _mcp_transport_security
 from gobby.servers.auth_service import AuthService
 from gobby.servers.grant_auth import AuthDecision
@@ -75,6 +77,49 @@ def _bearer_gate(_service: AuthService, request: HTTPConnection) -> AuthDecision
     return AuthDecision(allowed=False, code="missing_auth", status_code=401)
 
 
+def _http_server(
+    session_storage: SessionManager, startup_config: DaemonConfig, bootstrap: BootstrapConfig
+) -> HTTPServer:
+    services = ServiceContainer(
+        database=session_storage.db,
+        session_manager=session_storage,
+        task_manager=MagicMock(),
+        mcp_manager=MagicMock(),
+    )
+    return HTTPServer(
+        services=services,
+        startup_config=startup_config,
+        port=60887,
+        test_mode=True,
+        bootstrap_config=bootstrap,
+    )
+
+
+def test_bracketed_loopback_bind_host_in_bootstrap_gets_the_loopback_policy(
+    session_storage: SessionManager, tmp_path: Path
+) -> None:
+    """The MCP app checks Host for `[::1]` as it does for `::1`.
+
+    `create_app` (src/gobby/servers/app_factory.py:154-163) reads the bind host stored by
+    `bootstrap_from_mapping`, and only an exact loopback spelling turns the check on.
+    """
+
+    def mcp_settings(bind_host: str) -> TransportSecuritySettings | None:
+        bootstrap = bootstrap_from_mapping({"files_home": str(tmp_path), "bind_host": bind_host})
+        mcp_server = _http_server(session_storage, DaemonConfig(), bootstrap)._mcp_server
+        assert mcp_server is not None
+        settings: TransportSecuritySettings | None = mcp_server.session_manager.security_settings
+        return settings
+
+    loopback_policy = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=LOOPBACK_HOSTS,
+        allowed_origins=LOOPBACK_ORIGINS,
+    )
+    assert mcp_settings("::1") == loopback_policy
+    assert mcp_settings("[::1]") == loopback_policy
+
+
 def _post_initialize(
     session_storage: SessionManager,
     allowed_hosts: list[str],
@@ -84,21 +129,13 @@ def _post_initialize(
     origin: str | None = None,
     exposure: McpExposureConfig | None = None,
 ) -> httpx2.Response:
-    services = ServiceContainer(
-        database=session_storage.db,
-        session_manager=session_storage,
-        task_manager=MagicMock(),
-        mcp_manager=MagicMock(),
-    )
-    server = HTTPServer(
-        services=services,
-        startup_config=DaemonConfig(
+    server = _http_server(
+        session_storage,
+        DaemonConfig(
             mcp_allowed_hosts=allowed_hosts,
             mcp_exposure=exposure or McpExposureConfig(),
         ),
-        port=60887,
-        test_mode=True,
-        bootstrap_config=BootstrapConfig(),
+        BootstrapConfig(),
     )
     headers = {"Host": host, "Accept": "application/json, text/event-stream"}
     if bearer:

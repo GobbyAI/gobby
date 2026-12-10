@@ -674,15 +674,21 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "terminal_ws",
+            "ui",
         ]
     );
 
@@ -761,7 +767,7 @@ fn no_registered_family_owns_its_route_table_preflights() {
             | PathMatch::Segment(path)
             | PathMatch::RawPrefix(path)
             | PathMatch::Template(path) => path,
-            PathMatch::Any => "/",
+            PathMatch::Any | PathMatch::AnyExcept(_) => "/",
         });
         for path in family.prefixes().iter().copied().chain(claimed) {
             for method in &methods {
@@ -787,7 +793,19 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["cron", "health", "projects", "ws_native"]);
+    assert_eq!(
+        scoped,
+        [
+            "auth",
+            "cron",
+            "code_index",
+            "health",
+            "projects",
+            "source_control",
+            "ui",
+            "ws_native"
+        ]
+    );
 }
 
 #[test]
@@ -798,15 +816,21 @@ fn families_list_holds_no_surface() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "terminal_ws",
+            "ui",
         ]
     );
 }
@@ -1296,15 +1320,21 @@ fn activation_plan_excludes_surfaces() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "terminal_ws",
+            "ui",
         ],
         "no surface is activated"
     );
@@ -1342,15 +1372,21 @@ async fn composition_preserves_startup() {
         [
             "ai",
             "ai-embedding-switch",
+            "auth",
             "admin_lifecycle",
+            "checkouts",
             "cron",
+            "code_index",
             "health",
+            "obs",
             "projects",
             "providers",
             "rules",
             "runtime_signed",
+            "source_control",
             "startup_progress",
-            "terminal_ws"
+            "terminal_ws",
+            "ui",
         ],
         "projects sits at its sorted place without a pool"
     );
@@ -1373,16 +1409,23 @@ async fn composition_preserves_startup() {
             [
                 "ai",
                 "ai-embedding-switch",
+                "auth",
                 "admin_lifecycle",
+                "checkouts",
                 "cron",
+                "code_index",
                 "health",
+                "obs",
                 "projects",
                 "providers",
                 "rules",
                 "runtime_signed",
+                "source_control",
                 "startup_progress",
                 "terminal_ws",
-                "runtime"
+                "runtime",
+                // G3 gives UiFamily the maximum start_rank.
+                "ui",
             ],
             "projects sits at its sorted place with a pool"
         );

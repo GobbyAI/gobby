@@ -206,7 +206,10 @@ def _start_daemon() -> None:
 
     svc = get_service_status()
     if svc.get("installed"):
-        service_start()
+        started = service_start()
+        if started.get("success"):
+            return
+        failure = f"the service start failed: {started.get('error', 'no error given')}"
     else:
         command = [sys.executable, "-m", "gobby.cli", "start"]
         try:
@@ -217,9 +220,9 @@ def _start_daemon() -> None:
             if returncode == 0:
                 return
             failure = f"`gobby start` exited with code {returncode}"
-        raise click.ClickException(
-            f"The Gobby daemon is down or not ready: {failure}. Run `gobby start`."
-        )
+    raise click.ClickException(
+        f"The Gobby daemon is down or not ready: {failure}. Run `gobby start`."
+    )
 
 
 def _get_pack_size_estimate() -> int:

@@ -572,13 +572,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn join_closes_a_started_output_reader_with_a_live_writer() {
         use std::future::{Future, poll_fn};
-        use std::io::Write;
         use std::task::Poll;
+        use tokio::io::AsyncWriteExt;
 
-        let (reader, mut writer) = output_pipe().unwrap();
+        // An in-process duplex cannot inherit an OS pipe reader into another test's child.
+        let (reader, mut writer) = tokio::io::duplex(64);
         let output = Arc::new(std::sync::Mutex::new(Output::default()));
         let mut reader = Some(start_output_reader(reader, output.clone(), READ_CHUNK));
-        writer.write_all(b"ready").unwrap();
+        writer.write_all(b"ready").await.unwrap();
         while output.lock().unwrap().data != b"ready" {
             tokio::task::yield_now().await;
         }
@@ -588,7 +589,7 @@ mod tests {
         tokio::time::advance(READER_JOIN).await;
         join.await;
 
-        let result = writer.write_all(b"late");
+        let result = writer.write_all(b"late").await;
         drop(writer);
         assert_eq!(
             result

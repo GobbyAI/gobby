@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "oracle_base": "0eaf280a68e6061152973e45f57b311bbc555035",
+  "remote_corpus": "tests/contracts/checkouts_remote/manifest.json",
+  "schemas": {
+    "MCP gobby-worktrees:create_worktree": {
+      "json": "{\"name\":\"create_worktree\",\"description\":\"Create a new git worktree for isolated development.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"branch_name\":{\"type\":\"string\"},\"base_branch\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"},\"worktree_path\":{\"type\":\"string\"},\"create_branch\":{\"type\":\"boolean\",\"default\":true},\"project_path\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\",\"enum\":[\"claude\",\"codex\",\"droid\"]}},\"required\":[\"branch_name\"]}}",
+      "sha256": "770cf3dd65f07beadb5a2e5fcf158c8b3a57f5d5d52003682dbbafcf98cf482b"
+    },
+    "MCP gobby-worktrees:get_worktree": {
+      "json": "{\"name\":\"get_worktree\",\"description\":\"Get details of a specific worktree.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "fc3835dc541fa5c24d046c193732acde57af5b695c43267a07659d3cd926d7ad"
+    },
+    "MCP gobby-worktrees:list_worktrees": {
+      "json": "{\"name\":\"list_worktrees\",\"description\":\"List worktrees with optional filters. Accepts #N, N, UUID, or prefix for agent_session_id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"agent_session_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"default\":50},\"project_id\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"machine_id\":{\"type\":\"string\"}},\"required\":[]}}",
+      "sha256": "78505b69089c0ecbdd36030309bc57ffbb879e84f67b5b52ebe33adaf7e5a797"
+    },
+    "MCP gobby-worktrees:get_worktree_stats": {
+      "json": "{\"name\":\"get_worktree_stats\",\"description\":\"Get worktree statistics for the project.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"}},\"required\":[]}}",
+      "sha256": "d6e0c41a158f27afa743a722ee4b022c3bfc09ebe118398ebb089d3492c9e46a"
+    },
+    "MCP gobby-worktrees:get_worktree_by_task": {
+      "json": "{\"name\":\"get_worktree_by_task\",\"description\":\"Get worktree linked to a specific task.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"}},\"required\":[\"task_id\"]}}",
+      "sha256": "4fc35d1aaf5094d9349f5b12a39312b9ca8837af266a0e8be90f22e91ee00882"
+    },
+    "MCP gobby-worktrees:claim_worktree": {
+      "json": "{\"name\":\"claim_worktree\",\"description\":\"Claim ownership of a worktree for an agent session. Accepts #N, N, UUID, or prefix for session_id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"}},\"required\":[\"worktree_id\",\"session_id\"]}}",
+      "sha256": "51d46bee864ba9337d6b4db507569c6b69f949b790eedab30d0e85dd9be3f06b"
+    },
+    "MCP gobby-worktrees:release_worktree": {
+      "json": "{\"name\":\"release_worktree\",\"description\":\"Release ownership of a worktree.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "b656fe4b9f7bd76f1065d667cdaffa5722251b52ac55da003d98190e1d85dc0f"
+    },
+    "MCP gobby-worktrees:delete_worktree": {
+      "json": "{\"name\":\"delete_worktree\",\"description\":\"Delete a registered worktree by ID, or adopt and delete an existing linked worktree by path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"},\"worktree_path\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\",\"default\":false},\"force_delete_branch\":{\"type\":\"boolean\",\"default\":false},\"project_path\":{\"type\":\"string\"},\"merged_into\":{\"type\":\"string\",\"description\":\"Local final landing branch for verified deletion; defaults to the stored base\"}},\"oneOf\":[{\"required\":[\"worktree_id\"],\"not\":{\"required\":[\"worktree_path\"]}},{\"required\":[\"worktree_path\"],\"not\":{\"required\":[\"worktree_id\"]}}]}}",
+      "sha256": "69ff6ab702395688e2c71702f2f9090cddd0f67781f5da960685b52ff5717358"
+    },
+    "MCP gobby-worktrees:mark_worktree_merged": {
+      "json": "{\"name\":\"mark_worktree_merged\",\"description\":\"Mark a worktree as merged (ready for cleanup).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "ba798754898c89b030ec399d4b2ee21bce7ada29f92661436adc5d02ccf31c55"
+    },
+    "MCP gobby-worktrees:abandon_worktree": {
+      "json": "{\"name\":\"abandon_worktree\",\"description\":\"Mark a worktree as abandoned.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "42390fd7b0820790fb706e5a2e8c1d3e65fe88ad7941931b16407ebea15608b8"
+    },
+    "MCP gobby-worktrees:reactivate_worktree": {
+      "json": "{\"name\":\"reactivate_worktree\",\"description\":\"Reactivate a worktree without merging or deleting it.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "3a3c9ac0b11c50dc3be164002aeba40b0823c9db8a3bb3871e6ab7a31d259215"
+    },
+    "MCP gobby-worktrees:link_task_to_worktree": {
+      "json": "{\"name\":\"link_task_to_worktree\",\"description\":\"Link a task to an existing worktree.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"},\"task_id\":{\"type\":\"string\"}},\"required\":[\"worktree_id\",\"task_id\"]}}",
+      "sha256": "8ee971b103c6cf6373c93ef484f6d945542de8ad34353ab7f0fc43765e214c4f"
+    },
+    "MCP gobby-worktrees:set_worktree_note": {
+      "json": "{\"name\":\"set_worktree_note\",\"description\":\"Record the owner, next action and blocker for a registered worktree. The status report shows the note only while it is newer than the tree's last commit or dirty change. An empty blocker records that nothing blocks the tree.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"next_action\":{\"type\":\"string\"},\"blocker\":{\"type\":\"string\"},\"eta\":{\"type\":\"string\"}},\"required\":[\"worktree_id\",\"owner\",\"next_action\",\"blocker\"]}}",
+      "sha256": "c68e13b4daa12362422d2f15b9bf09f0aa05114172483d0858602afc8ec23ce4"
+    },
+    "MCP gobby-worktrees:sync_worktree": {
+      "json": "{\"name\":\"sync_worktree\",\"description\":\"Sync a worktree with the main branch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"},\"strategy\":{\"type\":\"string\",\"default\":\"merge\"},\"source_branch\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "e13fce4221546cde7ca512c2bcb767587133212f63fc12a093fc8d896388e0ca"
+    },
+    "MCP gobby-worktrees:merge_worktree": {
+      "json": "{\"name\":\"merge_worktree\",\"description\":\"Merge a worktree's branch into its base branch (or a specified target), reporting any required schema cutover without executing it.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"},\"source_branch\":{\"type\":\"string\"},\"target_branch\":{\"type\":\"string\"},\"push\":{\"type\":\"boolean\",\"default\":false},\"prefer_remote\":{\"type\":\"boolean\",\"default\":false},\"project_path\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "a4a6af5ae0019788ee6a8b1cab1ccbee386db3eba29e69da5991c2a8c58cedf1"
+    },
+    "MCP gobby-worktrees:push_branch": {
+      "json": "{\"name\":\"push_branch\",\"description\":\"Push a worktree branch to a remote branch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"worktree_id\":{\"type\":\"string\"},\"branch\":{\"type\":\"string\"},\"remote\":{\"type\":\"string\",\"default\":\"origin\"},\"target_branch\":{\"type\":\"string\"},\"force_with_lease\":{\"type\":\"boolean\",\"default\":false},\"project_path\":{\"type\":\"string\"}},\"required\":[\"worktree_id\"]}}",
+      "sha256": "cdd566f1b478024459ff545ec7e53c42315a9cf57429b7b80415c91db978dc2b"
+    },
+    "MCP gobby-worktrees:detect_stale_worktrees": {
+      "json": "{\"name\":\"detect_stale_worktrees\",\"description\":\"Find worktrees with no activity for a period.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"hours\":{\"type\":\"integer\",\"default\":24},\"limit\":{\"type\":\"integer\",\"default\":50}},\"required\":[]}}",
+      "sha256": "22ca9f39e01d7ea4644f180508cbeba986346bb41cda5d74ae5af3367df21abb"
+    },
+    "MCP gobby-worktrees:cleanup_stale_worktrees": {
+      "json": "{\"name\":\"cleanup_stale_worktrees\",\"description\":\"Mark and optionally delete stale worktrees.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"hours\":{\"type\":\"integer\",\"default\":24},\"dry_run\":{\"type\":\"boolean\",\"default\":true},\"delete_git\":{\"type\":\"boolean\",\"default\":false},\"force_delete_branch\":{\"type\":\"boolean\",\"default\":false}},\"required\":[]}}",
+      "sha256": "4a58decea26cd915cd3d85912e9df4e01e5a7c81dacd4c62d5b95f7b83f14fc4"
+    },
+    "MCP gobby-clones:create_clone": {
+      "json": "{\"name\":\"create_clone\",\"description\":\"Create a new git clone for isolated development\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"branch_name\":{\"type\":\"string\",\"description\":\"Branch to create in the clone (external clones check it out)\"},\"clone_path\":{\"type\":\"string\",\"description\":\"Path directly under ~/.gobby/clones/{project}; any other path is refused. Omitted: ~/.gobby/clones/{project}/{branch_name}\"},\"remote_url\":{\"type\":\"string\",\"description\":\"External repository to shallow-clone; omit to clone the local repository\"},\"task_id\":{\"type\":\"string\",\"description\":\"Optional task ID to link\"},\"base_branch\":{\"type\":\"string\",\"description\":\"Local fork base: a branch or origin/<branch> (omitted: the caller's HEAD)\"},\"depth\":{\"type\":\"integer\",\"description\":\"External clone depth (default: 1)\",\"default\":1}},\"required\":[\"branch_name\"]}}",
+      "sha256": "0c066a35323d43b8846b0ba10a8c1a6f409369533ac996a40b873961ba1c8927"
+    },
+    "MCP gobby-clones:get_clone": {
+      "json": "{\"name\":\"get_clone\",\"description\":\"Get clone by ID\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clone_id\":{\"type\":\"string\",\"description\":\"Clone ID\"}},\"required\":[\"clone_id\"]}}",
+      "sha256": "22b7906214d8e0efb4d443000a0ca1f2264b0af579ec43b6d06cc2f3e5fae9c2"
+    },
+    "MCP gobby-clones:list_clones": {
+      "json": "{\"name\":\"list_clones\",\"description\":\"List clones with optional status filter\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"description\":\"Filter by status\",\"enum\":[\"active\",\"syncing\",\"stale\",\"merged\",\"cleanup\",\"deleting\"]},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of results\",\"default\":50},\"machine_id\":{\"type\":\"string\",\"description\":\"Machine whose clones to list. Omitted or this machine lists local rows; another machine lists its rows through the hub.\"}}}}",
+      "sha256": "e524331001de5b7da23b64ea9ad690dc924d5cf343d977f1bd2d177c2209bf70"
+    },
+    "MCP gobby-clones:claim_clone": {
+      "json": "{\"name\":\"claim_clone\",\"description\":\"Claim ownership of a clone for an agent session\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clone_id\":{\"type\":\"string\",\"description\":\"Clone ID to claim\"}},\"required\":[\"clone_id\"]}}",
+      "sha256": "02fd5ebc1e392d3b3f1119607df33d031c11e785660c92a5cb554f3ccc703faf"
+    },
+    "MCP gobby-clones:release_clone": {
+      "json": "{\"name\":\"release_clone\",\"description\":\"Release ownership of a clone\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clone_id\":{\"type\":\"string\",\"description\":\"Clone ID to release\"}},\"required\":[\"clone_id\"]}}",
+      "sha256": "b50986eb97cac41389cd87a532e6d3b64205a4c921482621ae9196c70f729647"
+    },
+    "MCP gobby-clones:get_clone_by_task": {
+      "json": "{\"name\":\"get_clone_by_task\",\"description\":\"Get clone linked to a specific task\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\",\"description\":\"Task ID to look up\"}},\"required\":[\"task_id\"]}}",
+      "sha256": "2188928e0b4934ae970ace7274e95105d9f54c7c85869ca9a12d205787679753"
+    },
+    "MCP gobby-clones:link_task_to_clone": {
+      "json": "{\"name\":\"link_task_to_clone\",\"description\":\"Link a task to an existing clone\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clone_id\":{\"type\":\"string\",\"description\":\"Clone ID\"},\"task_id\":{\"type\":\"string\",\"description\":\"Task ID to link\"}},\"required\":[\"clone_id\",\"task_id\"]}}",
+      "sha256": "d15f0f5354f3c316b0ed917673d94c222494e0587236b24b8ed25e617873891b"
+    },
+    "MCP gobby-clones:get_clone_stats": {
+      "json": "{\"name\":\"get_clone_stats\",\"description\":\"Get clone statistics (counts by status) for the project\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}",
+      "sha256": "9f79011e899b3f337fe6951d6fcfb37c30545f247161ea20edac14be43389b7f"
+    },
+    "MCP gobby-clones:delete_clone": {
+      "json": "{\"name\":\"delete_clone\",\"description\":\"Delete a clone and its files\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clone_id\":{\"type\":\"string\",\"description\":\"Clone ID to delete\"},\"clone_path\":{\"type\":\"string\",\"description\":\"Managed clone path to adopt and delete\"},\"force\":{\"type\":\"boolean\",\"description\":\"Force deletion even with uncommitted changes\",\"default\":false}},\"oneOf\":[{\"required\":[\"clone_id\"],\"not\":{\"required\":[\"clone_path\"]}},{\"required\":[\"clone_path\"],\"not\":{\"required\":[\"clone_id\"]}}]}}",
+      "sha256": "fd1471a9a87957f40353a328ea0decee86db5c90f87255782d7143b2dd32f579"
+    },
+    "MCP gobby-clones:sync_clone": {
+      "json": "{\"name\":\"sync_clone\",\"description\":\"Sync a clone with its remote repository\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clone_id\":{\"type\":\"string\",\"description\":\"Clone ID to sync\"},\"direction\":{\"type\":\"string\",\"description\":\"Sync direction\",\"enum\":[\"pull\",\"push\",\"both\"],\"default\":\"pull\"}},\"required\":[\"clone_id\"]}}",
+      "sha256": "b1a23658fb3552ee5e1dbfd379af050543a57d447ac4f39e8af2b7755d8ca4b9"
+    },
+    "MCP gobby-clones:merge_clone": {
+      "json": "{\"name\":\"merge_clone\",\"description\":\"Merge clone branch to target branch in main repository\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clone_id\":{\"type\":\"string\",\"description\":\"Clone ID to merge\"},\"target_branch\":{\"type\":\"string\",\"description\":\"Target branch to merge into\",\"default\":\"main\"}},\"required\":[\"clone_id\"]}}",
+      "sha256": "d9c2aae27ccbcc66b4b491512548f494df9c5768e170222ced39fcf226921d35"
+    },
+    "MCP gobby-clones:detect_stale_clones": {
+      "json": "{\"name\":\"detect_stale_clones\",\"description\":\"Find clones with no activity for a period\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Hours of inactivity threshold\",\"default\":24},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum results\",\"default\":50}}}}",
+      "sha256": "0bb05d68864d79f164e512cd2ed33746aeb8f31e49e5adda96e2fb88eaa2a369"
+    },
+    "MCP gobby-clones:cleanup_stale_clones": {
+      "json": "{\"name\":\"cleanup_stale_clones\",\"description\":\"Mark and optionally delete stale clones\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Hours of inactivity threshold\",\"default\":24},\"dry_run\":{\"type\":\"boolean\",\"description\":\"If true, only report what would be cleaned\",\"default\":true},\"delete_files\":{\"type\":\"boolean\",\"description\":\"If true, also delete clone files on disk\",\"default\":false}}}}",
+      "sha256": "e0d69bad5dbc573190bf191e97251e818f1a3dd1b3ba65de840e02cbac947a3e"
+    }
+  },
+  "platform_expectations": {
+    "windows": {
+      "paths": "Use native Windows paths for the actual checkout; fixture paths are root-relative or placeholders.",
+      "line_endings": "Compare tracked bytes with checkout conversion controlled by core.autocrlf; Git refs and database identities do not depend on checkout line endings.",
+      "recorded": false
+    }
+  }
+}

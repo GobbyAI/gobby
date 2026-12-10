@@ -45,19 +45,37 @@ pub async fn call_with_runtime(
     arguments: &Value,
     runtime: Runtime<'_>,
 ) -> Result<Value, DomainError> {
-    let scoped_caller = effective_caller(caller);
-    if matches!(scoped_caller, Caller::BrowserConfined(_)) {
-        return Err(DomainError::new(
-            Class::Forbidden,
-            "Confined browser credentials cannot use Cron tools",
-        ));
-    }
-    let agent = matches!(scoped_caller, Caller::Agent(_));
-    if let Caller::Agent(claims) = scoped_caller
-        && Uuid::parse_str(&claims.project_id).ok() != Some(project)
-    {
-        return Err(DomainError::new(Class::Missing, "Project not found"));
-    }
+    let agent = match effective_caller(caller) {
+        Caller::BrowserConfined(_) => {
+            return Err(DomainError::new(
+                Class::Forbidden,
+                "Confined browser credentials cannot use Cron tools",
+            ));
+        }
+        Caller::Agent(claims) => {
+            if Uuid::parse_str(&claims.project_id).ok() != Some(project) {
+                return Err(DomainError::new(Class::Missing, "Project not found"));
+            }
+            true
+        }
+        Caller::AgentRenewal(_) => {
+            return Err(
+                DomainError::new(Class::Forbidden, "Agent credential expired")
+                    .with_detail(json!({"code": "capability_expired"})),
+            );
+        }
+        Caller::RuntimeGrant(_) => {
+            return Err(
+                DomainError::new(Class::Forbidden, "Runtime grant cannot use Cron tools")
+                    .with_detail(json!({"code": "route_not_permitted"})),
+            );
+        }
+        Caller::ApiKey { .. }
+        | Caller::BreakGlass
+        | Caller::Browser { .. }
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. } => false,
+    };
     let args = arguments
         .as_object()
         .ok_or_else(|| DomainError::new(Class::Validation, "Invalid cron arguments"))?;
@@ -208,7 +226,17 @@ fn effective_caller(caller: &Caller) -> &Caller {
             on_behalf: Some(caller),
             ..
         } => effective_caller(caller),
-        _ => caller,
+        Caller::ApiKey { .. }
+        | Caller::BreakGlass
+        | Caller::Browser { .. }
+        | Caller::BrowserConfined(_)
+        | Caller::Agent(_)
+        | Caller::AgentRenewal(_)
+        | Caller::RuntimeGrant(_)
+        | Caller::Internal {
+            on_behalf: None, ..
+        }
+        | Caller::DaemonOwned { .. } => caller,
     }
 }
 

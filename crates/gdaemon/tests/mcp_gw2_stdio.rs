@@ -688,7 +688,9 @@ fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
         assert_eq!(
             called,
             (
-                gmcp_reply(&json!({"success": true, "echo": {"a": 1}})),
+                // The internal result loses its `"success": true` (tool_execution.py:760), so
+                // the REST answer gmcp relays wraps it under `result` (execution.py:80-93).
+                gmcp_reply(&json!({"success": true, "result": {"echo": {"a": 1}}})),
                 vec![format!("POST /api/mcp/{NATIVE}/tools/native_tool")]
             )
         );

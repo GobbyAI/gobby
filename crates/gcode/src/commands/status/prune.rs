@@ -3,9 +3,14 @@ use std::time::{Duration, Instant};
 use crate::cli_error::CliError;
 use crate::config::{self, Context};
 use crate::daemon::GlobalPruneOutcome;
-use crate::index_lock::{IndexLockPolicy, IndexLockResult, LockDiagnostics, lock_project_by_id};
+use crate::index_lock::{
+    IndexLockPolicy, IndexLockResult, LockDiagnostics, ProjectIndexLock, lock_project_by_id,
+};
 
-use super::content_gc::{ContentGcCandidate, discover_content_gc, prune_content_versions};
+use super::content_gc::{
+    ContentGcCandidate, ContentGcTotals, discover_content_gc, prune_content_versions,
+    prune_content_versions_locked,
+};
 use super::invalidate::invalidate_project_locked;
 use super::projects::stale_projects;
 use super::shared::{collect_projects_from, display_name};
@@ -132,12 +137,26 @@ fn prune_project_scoped(
         deadline,
     )?;
     print_content_gc_totals(&content_gc_totals);
-    let content_gc_failures =
-        content_gc_totals.failed_versions + content_gc_totals.orphan_sweep_failures;
-    if stale_totals.has_failures() || content_gc_failures > 0 {
+    check_prune_failures(&stale_totals, &content_gc_totals)
+}
+
+pub(crate) fn prune_project_unattended(
+    ctx: &Context,
+    retention_days: u32,
+    deadline: Instant,
+    lock: &ProjectIndexLock,
+) -> anyhow::Result<()> {
+    let candidates = discover_content_gc(ctx, retention_days)?;
+    let content = prune_content_versions_locked(ctx, &candidates, Some(deadline), lock)?;
+    check_prune_failures(&ReconcileTotals::default(), &content)
+}
+
+fn check_prune_failures(stale: &ReconcileTotals, content: &ContentGcTotals) -> anyhow::Result<()> {
+    let content_failures = content.failed_versions + content.orphan_sweep_failures;
+    if stale.has_failures() || content_failures > 0 {
         anyhow::bail!(
             "gcode prune completed with {} reconciliation failure(s)",
-            stale_totals.failed + content_gc_failures
+            stale.failed + content_failures
         );
     }
     Ok(())

@@ -247,6 +247,22 @@ class TerminalWsMixin(TerminalWriteMixin):
             )
             log_slow(code, row.id, row_loaded, row_loaded, row_loaded)
             return
+        # A confined browser reaches only what its terminal_list shows: its own project.
+        browser = getattr(websocket, "browser_session", None)
+        if browser is not None and row.project_id != browser.claims.project_id:
+            await self._send_json(
+                websocket,
+                {
+                    "type": "terminal_attach_result",
+                    "request_id": request_id,
+                    "success": False,
+                    "code": "terminal_out_of_scope",
+                    "reason": "terminal belongs to a project this caller is not held to",
+                    "terminal_id": terminal_id,
+                },
+            )
+            log_slow("terminal_out_of_scope", row.id, row_loaded, row_loaded, row_loaded)
+            return
         registry = self._leases()
         # Every daemon WebSocket attach is a web viewer: the socket carries one
         # bearer identity, so a viewer label it sends is never trusted.
