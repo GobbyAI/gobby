@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::time::SystemTime;
 
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use uuid::Uuid;
 
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus};
@@ -64,9 +65,32 @@ pub struct JoinedRunSummary {
 
 /// Read metadata through the supplied run reader.
 pub async fn read_run_summary(
-    _pool: &Pool,
-    _reader: &impl RunRowRead,
-    _run_id: Uuid,
+    pool: &Pool,
+    reader: &impl RunRowRead,
+    run_id: Uuid,
 ) -> Result<Option<JoinedRunSummary>, RunReadError> {
-    Ok(None)
+    pool.read_snapshot(async |tx| {
+        let Some(row) = reader.run_row(tx, run_id).await? else {
+            return Ok(None);
+        };
+        let child_status = match row.child_session_id {
+            Some(child) => session_rows(tx, SessionSelector::SessionIds(&[child]), RowLock::None)
+                .await?
+                .into_iter()
+                .next()
+                .and_then(|session| session.status),
+            None => None,
+        };
+        Ok(Some(JoinedRunSummary {
+            run: RunSummary {
+                id: row.id,
+                parent_session_id: row.parent_session_id,
+                child_session_id: row.child_session_id,
+                status: row.status,
+                created_at: row.created_at,
+            },
+            child_status,
+        }))
+    })
+    .await
 }
