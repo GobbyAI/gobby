@@ -365,3 +365,132 @@ async fn restore_rejects_malformed_or_missing_owner_without_writes() {
     let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn restore_rejects_non_exporter_timestamp_forms_atomically() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let valid = incoming(MEMORY, "Valid first row");
+    for timestamp in [
+        "2026-01-01T00:00",
+        "2026-01-01T00",
+        "20260101T000000Z",
+        "2026-01-01X00:00:00",
+        "2026-01-01T00:00:00,5",
+        "2026-01-01T00:00:00+0000",
+    ] {
+        let mut second = incoming("00000000-0000-4000-8000-000000000013", "Second row");
+        second["updated_at"] = json!(timestamp);
+        fs::write(&path, format!("{valid}\n{second}\n")).unwrap();
+        assert_eq!(
+            family.restore_file_fixture(&path).await,
+            Err(BackupFixtureError::Failed),
+            "hand-edited timestamp: {timestamp}"
+        );
+        let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn restore_rejects_non_exporter_jsonl_forms_atomically() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let valid = incoming(MEMORY, "Valid first row");
+    let second = incoming("00000000-0000-4000-8000-000000000013", "Second row");
+    let duplicate = incoming(&MEMORY.to_uppercase(), "Case variant duplicate");
+    let mut nonstring_rationale = second.clone();
+    nonstring_rationale["rationale"] = json!(123);
+    let mut nonstring_agent = second.clone();
+    nonstring_agent["created_by_agent"] = json!(true);
+    let second_text = second.to_string();
+    let prefix = second_text.strip_suffix('}').unwrap();
+    let cases = [
+        ("lone CR", format!("{valid}\r{second}\r")),
+        ("case variant duplicate", format!("{valid}\n{duplicate}\n")),
+        (
+            "nonstring rationale",
+            format!("{valid}\n{nonstring_rationale}\n"),
+        ),
+        ("nonstring agent", format!("{valid}\n{nonstring_agent}\n")),
+        (
+            "ignored NaN",
+            format!("{valid}\n{prefix},\"extra\":NaN}}\n"),
+        ),
+        (
+            "ignored Infinity",
+            format!("{valid}\n{prefix},\"extra\":Infinity}}\n"),
+        ),
+        (
+            "ignored negative Infinity",
+            format!("{valid}\n{prefix},\"extra\":-Infinity}}\n"),
+        ),
+    ];
+    for (label, contents) in cases {
+        fs::write(&path, contents).unwrap();
+        assert_eq!(
+            family.restore_file_fixture(&path).await,
+            Err(BackupFixtureError::Failed),
+            "hand-edited JSONL: {label}"
+        );
+        let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn export_restore_preserves_unicode_separators_and_microseconds() {
+    let source = database(true).await;
+    let content = "NEL\u{85}LS\u{2028}PS\u{2029}end";
+    execute(
+        &source,
+        format!(
+            "UPDATE memories SET content='{content}', created_at='2026-01-01T00:00:00.123456Z',
+                updated_at='2026-01-01T00:00:00.654321Z' WHERE id='{MEMORY}'"
+        ),
+    )
+    .await;
+    let source_family = family(&source).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    assert_eq!(
+        source_family
+            .backup_file_fixture(&path, Some(PROJECT), ready(()))
+            .await,
+        Ok(1)
+    );
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert!(bytes.contains(content));
+    let record: Value = serde_json::from_str(bytes.trim_end_matches('\n')).unwrap();
+    assert_eq!(record["created_at"], "2026-01-01T00:00:00.123456+00:00");
+    assert_eq!(record["updated_at"], "2026-01-01T00:00:00.654321+00:00");
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(destination_family.restore_file_fixture(&path).await, Ok(1));
+    let (_, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(restored["content"], content);
+    assert_eq!(restored["created_at"], record["created_at"]);
+    assert_eq!(restored["updated_at"], record["updated_at"]);
+}
+
+#[tokio::test]
+async fn restore_leap_second_uses_native_timestamp_normalization() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let family = family(&db).await;
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let mut row = incoming(MEMORY, "Leap second timestamp");
+    row["created_at"] = json!("2016-12-31T23:59:60Z");
+    fs::write(&path, format!("{row}\n")).unwrap();
+    assert_eq!(family.restore_file_fixture(&path).await, Ok(1));
+    let (_, restored) = get(&family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(restored["created_at"], "2017-01-01T00:00:00+00:00");
+}
