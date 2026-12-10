@@ -1,7 +1,13 @@
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
+use super::python_ast::{Node, walk};
+use super::python_mutation::imported_bindings;
+use super::python_safety::safe_node_scope_entries;
 use super::{Interpreters, classify_interpreter_source, classify_stdin_python};
 use crate::normalize::interpreter_segments::{InlineProgram, InterpreterSource, PythonExecution};
+use crate::normalize::python_source::parse_module;
 use crate::normalize::segments::{Confidence, SegmentKind, ShellSegmentMetadata};
 
 const CONTRASTS: &str = include_str!("../../../tests/fixtures/rule_n2/interpreter_contrasts.json");
@@ -169,4 +175,40 @@ fn stdin_needs_one_flagged_segment_and_one_body() {
     let mut empty = stdin_segment("python3");
     empty.stdin_program_interpreter = Some(String::new());
     assert_eq!(classify_stdin_python(vec![empty.clone()], &body), [empty]);
+}
+
+/// Each closure scope holds its own parameters, so scope storage stays linear in the
+/// program: module names plus one entry per parameter.
+#[test]
+fn closure_scopes_stay_linear_in_the_program() {
+    let names: String = (0..100).map(|index| format!("a{index} = 0\n")).collect();
+    let lambdas = vec!["lambda p: p"; 100].join(", ");
+    let functions: String = (0..100)
+        .map(|index| format!("def f{index}(q):\n    return q\n"))
+        .collect();
+    let script = format!("{names}b = [{lambdas}]\n{functions}");
+    let module = parse_module(&script).expect("parsed script");
+    let walked = walk(Node::Module(module.body()));
+    let bindings = imported_bindings(&walked).expect("no imports");
+    // The module names `source_evidence` collects: assignments, functions and parameters.
+    let defined: Vec<String> = (0..100)
+        .flat_map(|index| [format!("a{index}"), format!("f{index}")])
+        .chain(["b", "p", "q"].map(str::to_owned))
+        .collect();
+    let module_names: HashSet<&str> = defined.iter().map(String::as_str).collect();
+    let (holds, entries) =
+        safe_node_scope_entries(Node::Module(module.body()), &module_names, &bindings);
+    assert!(holds, "the closures are read-only");
+    assert!(
+        entries <= module_names.len() + 200,
+        "{entries} scope entries for {} module names and 200 parameters",
+        module_names.len()
+    );
+}
+
+#[test]
+fn nested_closures_read_outer_parameters_and_module_names() {
+    let read = |script: &str| python_name(super::python_pipeline::source_evidence(script).0);
+    assert_eq!(read("a0 = 0\ng = lambda x: (lambda y: x + y + a0)\n"), "read_only");
+    assert_eq!(read("a0 = 0\ng = lambda x: (lambda y: x + y + zz)\n"), "indeterminate");
 }

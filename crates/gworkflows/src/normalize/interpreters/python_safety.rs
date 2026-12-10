@@ -539,3 +539,30 @@ impl<'a, 'b> Proof<'a, 'b> {
         }
     }
 }
+
+/// Runs the proof as `safe_node` does and reports the scope entries it held at the end.
+/// Scopes are only ever added, so the final count is the peak.
+#[cfg(test)]
+pub(super) fn safe_node_scope_entries<'a>(
+    node: Node<'a>,
+    local_names: &HashSet<&'a str>,
+    bindings: &Bindings,
+) -> (bool, usize) {
+    let mut proof = Proof::new(Cow::Borrowed(local_names), bindings);
+    proof.push(node, 0);
+    let mut holds = true;
+    while let Some((node, scope)) = proof.work.pop() {
+        if !proof.node(node, scope) {
+            holds = false;
+            break;
+        }
+    }
+    (holds, proof.scope_entries())
+}
+
+#[cfg(test)]
+impl Proof<'_, '_> {
+    fn scope_entries(&self) -> usize {
+        self.scopes.iter().map(|names| names.len()).sum()
+    }
+}
