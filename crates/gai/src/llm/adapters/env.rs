@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gobby_core::child::{ChildSpec, EnvPolicy, KeyCase, ProviderEnvironment};
+use gobby_core::child::{ChildSpec, EnvPolicy, KeyCase, ProviderEnvironment, compose_env_with};
 
 use super::codex::KEY_VARIABLE;
 use crate::llm::generation::GenerationError;
@@ -62,9 +62,12 @@ pub(crate) fn prepare(
 }
 
 /// The inherited environment without the endpoint credential, with keys compared under `case`.
-fn strip_endpoint_key(mut snapshot: ProviderEnvironment, _case: KeyCase) -> ProviderEnvironment {
-    snapshot.remove(OsStr::new(KEY_VARIABLE));
-    snapshot
+fn strip_endpoint_key(snapshot: ProviderEnvironment, case: KeyCase) -> ProviderEnvironment {
+    let policy = EnvPolicy::Inherit {
+        remove: &[KEY_VARIABLE],
+        overlay: ProviderEnvironment::new(),
+    };
+    compose_env_with(&snapshot, &policy, case)
 }
 
 /// Copies only the auth and config support of the real Factory home into the Droid isolated
