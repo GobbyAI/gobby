@@ -28,6 +28,15 @@ command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py
 filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(cli_isolation))'
 setup = 'gai-fake-child'
 
+# The isolation tests read a synthetic home (a fresh owner-only directory) and a sentinel agent
+# token from their environment, since the crate forbids unsafe and so cannot set its own.
+[scripts.setup.gai-cli-isolation-env]
+command = ["sh", "-c", 'home=$(mktemp -d -t gai-cli-home-XXXXXX) && printf "HOME=%s\nGOBBY_AGENT_API_TOKEN=synthetic-agent-token-0001\nCLAUDECODE=1\n" "$home" >> "$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+filter = 'package(gobby-ai) & binary(cli_isolation)'
+setup = 'gai-cli-isolation-env'
+
 [store]
 dir = ".nextest"
 

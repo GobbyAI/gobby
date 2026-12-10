@@ -1,8 +1,8 @@
 //! Child isolation and cleanup for one-shot CLI text generation, against the shared synthetic
 //! driver: complete argv, working directory, scoped environment and surviving processes.
 //!
-//! These tests set process environment variables, so they rely on nextest running each test in
-//! its own process; the target is not supported under a shared-process `cargo test`.
+//! The process environment (a synthetic home, a sentinel agent token and `CLAUDECODE`) comes from
+//! the `gai-cli-isolation-env` nextest setup script, so the target runs only under nextest.
 //! Nothing here prints argv or environment values: comparisons use `assert!` with fixed text.
 #![cfg(unix)]
 #![allow(dead_code, unused_imports)]
@@ -21,20 +21,28 @@ const SENTINEL: &str = "synthetic-agent-token-0001";
 /// Pinned claude-agent-sdk version (`uv.lock`), which the SDK writes into the child environment.
 const SDK_VERSION: &str = "0.2.144";
 
-/// Gives this test process a synthetic home and the sentinel agent token.
-fn isolated_process_env() -> TempDir {
-    let home = tempfile::Builder::new()
-        .prefix("gai-cli-home-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
-        .expect("synthetic home");
-    // SAFETY: nextest runs this test alone in its own process, and the current-thread test
-    // runtime starts no other thread, so nothing reads the environment concurrently.
-    unsafe {
-        std::env::set_var("HOME", home.path());
-        std::env::set_var(AGENT_TOKEN, SENTINEL);
-        std::env::set_var("CLAUDECODE", "1");
-    }
+/// The synthetic home, sentinel agent token and `CLAUDECODE` that the `gai-cli-isolation-env`
+/// nextest setup script gives this process; returns the home's path.
+fn isolated_process_env() -> String {
+    assert!(
+        std::env::var(AGENT_TOKEN).as_deref() == Ok(SENTINEL)
+            && std::env::var("CLAUDECODE").as_deref() == Ok("1"),
+        "run under nextest: the gai-cli-isolation-env setup script supplies the environment"
+    );
+    let home = std::env::var("HOME").expect("synthetic home");
+    let name = Path::new(&home)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("");
+    assert!(
+        name.starts_with("gai-cli-home-"),
+        "HOME is the setup script's synthetic home"
+    );
+    let mode = std::fs::metadata(&home)
+        .expect("synthetic home")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "the synthetic home is owner-only");
     home
 }
 
@@ -174,7 +182,6 @@ async fn runner_isolation_and_cleanup_match_python() {
 #[tokio::test]
 async fn cli_argv_and_environment_match_python() {
     let home = isolated_process_env();
-    let home = home.path().to_str().expect("synthetic home").to_owned();
     let scoped = |add: &[(&str, &str)]| {
         let mut add = add.to_vec();
         add.push(("GOBBY_HOOKS_DISABLED", "1"));
