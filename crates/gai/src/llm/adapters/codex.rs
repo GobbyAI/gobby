@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gobby_runtime::json::{Json, dumps};
 use gobby_runtime::probe::ProbeEndpoint;
@@ -72,6 +72,7 @@ pub(super) fn prepare(
     model: Option<&str>,
     cwd: &Path,
     overrides: Option<&[String]>,
+    image_paths: &[PathBuf],
 ) -> Invocation {
     let output = cwd.join("last-message.txt");
     let mut args = Vec::new();
@@ -97,6 +98,10 @@ pub(super) fn prepare(
     ]);
     if overrides.is_none() {
         model_arg(&mut args, model);
+    }
+    for path in image_paths {
+        args.push(OsString::from("--image"));
+        args.push(path.as_os_str().to_owned());
     }
     args.push(OsString::from("-"));
     Invocation {

@@ -8,8 +8,7 @@ use super::generation::{GenerationError, TextGenerationRequest, TextResult};
 mod agy;
 mod claude;
 pub(super) mod codex;
-#[cfg(test)]
-mod codex_images;
+pub(super) mod codex_images;
 mod droid;
 pub(super) mod env;
 mod grok;
@@ -68,9 +67,10 @@ pub(super) fn prepare(
     cwd: &Path,
     timeout_seconds: f64,
     overrides: Option<&[String]>,
+    image_paths: &[PathBuf],
 ) -> Result<Invocation, GenerationError> {
     match provider {
-        "codex" => Ok(codex::prepare(request, model, cwd, overrides)),
+        "codex" => Ok(codex::prepare(request, model, cwd, overrides, image_paths)),
         "droid" => Ok(droid::prepare(request, model)),
         "grok" => Ok(grok::prepare(request, model)),
         "agy" => agy::prepare(request, model, timeout_seconds),

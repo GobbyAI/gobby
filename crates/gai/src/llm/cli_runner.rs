@@ -35,9 +35,20 @@ pub(super) async fn generate(
     let limit = budget(timeout_seconds)
         .and_then(|duration| Instant::now().checked_add(duration))
         .ok_or_else(|| GenerationError::Failed("Invalid CLI generation timeout".into()))?;
-    let cwd = tokio::task::spawn_blocking(workspace)
-        .await
-        .map_err(|_| GenerationError::Failed("Could not create generation workspace".into()))??;
+    let prepared_images = if provider == "codex"
+        && let Some(images) = request.images.as_deref()
+    {
+        super::images::prepare_image_inputs(images).await?
+    } else {
+        Vec::new()
+    };
+    let (cwd, image_paths) = tokio::task::spawn_blocking(move || {
+        let cwd = workspace()?;
+        let paths = adapters::codex_images::materialize(&prepared_images, cwd.path())?;
+        Ok::<_, GenerationError>((cwd, paths))
+    })
+    .await
+    .map_err(|_| GenerationError::Failed("Could not create generation workspace".into()))??;
     let result: Result<TextResult, GenerationError> = async {
         let Invocation {
             args,
@@ -53,6 +64,7 @@ pub(super) async fn generate(
             endpoint
                 .as_ref()
                 .map(|endpoint| endpoint.overrides.as_slice()),
+            &image_paths,
         )?;
         // The endpoint key reaches only this child's environment, never its arguments.
         let extra = endpoint

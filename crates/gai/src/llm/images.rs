@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gobby_runtime::pystr::{isspace, lower, repr};
 
@@ -17,10 +17,14 @@ const MAX_REQUEST_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const SUPPORTED_MIME_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// One prepared image: its standard base64 and its `data:` URL.
+/// One prepared image: its standard base64, its `data:` URL, its accepted MIME type and,
+/// for a local image, its path in pathlib form (image_payloads.py:66, 107).
 pub(super) struct PreparedImage {
     pub encoded: String,
     pub data_url: String,
+    pub mime_type: &'static str,
+    /// `None` for a `data:` URL.
+    pub path: Option<PathBuf>,
 }
 
 /// `prepare_image_inputs` (image_payloads.py:118-136): count, per-image and aggregate bounds,
@@ -100,7 +104,11 @@ fn prepare_image(image: &str) -> Result<(usize, PreparedImage), GenerationError>
     let mime_type = guess_mime_type(path);
     match mime_type {
         Some(mime_type) if SUPPORTED_MIME_TYPES.contains(&mime_type) => {
-            Ok((bytes.len(), encode_image(mime_type, &bytes)))
+            let normalized = path.components().collect();
+            Ok((
+                bytes.len(),
+                encode_image(Some(normalized), mime_type, &bytes),
+            ))
         }
         Some(other) => Err(rejected(format!(
             "Disallowed image MIME type {}: {image}",
@@ -192,14 +200,19 @@ fn prepare_data_url(image: &str) -> Result<(usize, PreparedImage), GenerationErr
             bytes.len()
         )));
     }
-    Ok((bytes.len(), encode_image(mime_type, &bytes)))
+    Ok((bytes.len(), encode_image(None, mime_type, &bytes)))
 }
 
 /// `_encode_image` (image_payloads.py:29-31).
-fn encode_image(mime_type: &str, bytes: &[u8]) -> PreparedImage {
+fn encode_image(path: Option<PathBuf>, mime_type: &'static str, bytes: &[u8]) -> PreparedImage {
     let encoded = encode_base64(bytes);
     let data_url = format!("data:{mime_type};base64,{encoded}");
-    PreparedImage { encoded, data_url }
+    PreparedImage {
+        encoded,
+        data_url,
+        mime_type,
+        path,
+    }
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -224,7 +237,7 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 /// `base64.b64decode(value, validate=True)`: the input must match `[A-Za-z0-9+/]*={0,2}`,
 /// and binascii's non-strict decoder then refuses a dangling character or missing padding.
-fn decode_base64(value: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_base64(value: &str) -> Option<Vec<u8>> {
     let data = value.trim_end_matches('=');
     let pads = value.len() - data.len();
     if pads > 2 {
