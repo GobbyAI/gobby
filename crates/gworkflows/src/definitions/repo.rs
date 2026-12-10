@@ -42,8 +42,9 @@ pub struct StoredRule {
     /// `None` when the stored JSON holds a value `serde_json` cannot represent. The cache skips
     /// and counts that row like any other invalid body.
     pub definition: Option<Value>,
-    /// The `rule_definitions.tags` column, apart from the body. NULL, a non-array value and
-    /// non-string elements read as no tags.
+    /// The `rule_definitions.tags` column, apart from the body, as Python decodes it: a list
+    /// from array text or from a JSON string holding list text, each element rendered as
+    /// `str()` renders it; any other value reads as no tags.
     pub tags: Vec<String>,
     /// The `rule_definitions.source` column, apart from the body: `installed`, `custom` or
     /// `project`, which the schema guarantees.
@@ -154,17 +155,31 @@ impl RuleDefinitionSource for RuleRepository {
     }
 }
 
-/// `decode_json_list` over the stored tags text (src/gobby/storage/definitions/_shared.py:97),
-/// for string elements.
+/// `decode_json_list` over the stored tags text (src/gobby/storage/definitions/_shared.py:97).
+/// Python's pool hands an array on as JSON text and a scalar as its value
+/// (src/gobby/storage/hub/postgres_pool.py:703-707), so a JSON string holding list text also
+/// reads as that list.
 fn decode_tags(text: Option<String>) -> Vec<String> {
-    let Some(Ok(Value::Array(items))) = text.map(|text| serde_json::from_str(&text)) else {
-        return Vec::new();
+    let items = match text.and_then(|text| serde_json::from_str(&text).ok()) {
+        Some(Value::Array(items)) => items,
+        Some(Value::String(inner)) => match serde_json::from_str(&inner) {
+            Ok(Value::Array(items)) => items,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
     };
-    items
-        .into_iter()
-        .filter_map(|item| match item {
-            Value::String(tag) => Some(tag),
-            _ => None,
-        })
-        .collect()
+    items.into_iter().map(python_str).collect()
+}
+
+/// `str()` of a decoded JSON element. Strings, 64-bit integers, booleans and null match
+/// Python; a float, a wider integer or a nested container renders as its JSON text, where
+/// Python's `str()` can differ.
+fn python_str(item: Value) -> String {
+    match item {
+        Value::String(text) => text,
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Null => "None".to_owned(),
+        other => other.to_string(),
+    }
 }
