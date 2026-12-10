@@ -12,6 +12,7 @@ use gobby_core::periodic::NativeStep;
 use serde_json::Map;
 
 use super::*;
+use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP};
 
 /// The epoch revision the synthetic family context publishes.
 const REVISION: i64 = 7;
@@ -73,19 +74,19 @@ impl Write for TraceBuffer {
 }
 
 /// Builds the daemon's lease over a hub bootstrap with `construct` as its sole native entry,
-/// and returns the registry and everything the lease logged.
+/// and returns the registry and everything the lease logged. The entry takes the sweep's
+/// step, which the lease's loop table holds, so a constructed step can bind.
 fn lease_with(
     construct: fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>,
     service: bool,
 ) -> (Arc<Registry>, String) {
     let home = lease_home(HUB_BOOTSTRAP);
     let family = family(home.path(), service);
-    let entries = [NativeEntry::generation(
-        NATIVE_GROUP,
-        NATIVE_STEP,
+    let entries = [NativeEntry::existing(
+        SWEEP_GROUP,
+        SWEEP_STEP,
         None,
         false,
-        native_group,
         construct,
     )];
     let trace = TraceBuffer::default();
@@ -114,7 +115,7 @@ fn bound(registry: &Registry) -> bool {
     registry
         .bound_natives()
         .iter()
-        .any(|step| step == NATIVE_STEP)
+        .any(|step| step == SWEEP_STEP)
 }
 
 #[test]
