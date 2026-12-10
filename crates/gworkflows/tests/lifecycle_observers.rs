@@ -3177,3 +3177,548 @@ async fn terminal_dispatch_removes_hosting_from_the_view_only() {
         );
     }
 }
+
+// Red 9e. The authored-merge read is owed (plan-drift D3). With a working directory and a lone
+// command the closed grammar names (workflows/git_lone_command.py:14-27), Python reads HEAD and
+// HEAD^2 (workflows/observer_commits.py:99-142). Native writes the commit credit (:170-174) and
+// never `_authored_merge_commits`; Python writes the same when that HEAD read yields nothing.
+#[tokio::test]
+async fn owed_merge_read_writes_only_the_commit_credit() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let shell = |command: &str, output: &str| {
+        let mut call = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_output": output}),
+        );
+        call.cwd = Some("fixture/repo".into());
+        call
+    };
+    let none = Map::new();
+
+    // A credited lone commit (:170-174, :115-125): the credit only.
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &shell(
+            "git commit -m 'fixture'",
+            "[main abc1234] fixture\n 1 file changed",
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}))
+    );
+    assert!(reads.is_empty());
+
+    // A clean lone merge is the owed read itself (:128-142, :157-159): nothing is written.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &shell(
+            "git merge --no-ff fixture-branch",
+            "Merge made by the 'ort' strategy.\n",
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9e. link_commit and auto_link_commits credit a commit on any envelope that is not a
+// failure (workflows/observer_commits.py:49-79, 82-96).
+#[tokio::test]
+async fn commit_link_tools_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let tasks =
+        |data: serde_json::Value| event(HookEventType::AfterTool, SessionSource::Claude, data);
+    let committed = changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}));
+    let none = Map::new();
+
+    // A result envelope, and no output at all (`or {}`), both credit (:72-79).
+    for data in [
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "link_commit", "tool_output": {"result": {"linked": true}}}),
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "auto_link_commits"}),
+    ] {
+        let (result, _) =
+            observe(ScriptedReads::default(), Kind::Commit, &tasks(data), &none).await;
+        assert_eq!(result, committed);
+    }
+
+    // A truthy non-mapping `arguments` raises inside detect_commit_link (:68), an observer
+    // failure (observer_dispatch.py:78-89).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &tasks(json!({
+            "mcp_server": "gobby-tasks",
+            "mcp_tool": "close_task",
+            "tool_input": {"arguments": "fixture text"},
+            "tool_output": {"result": {"closed": true}},
+        })),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: an error status and an errored result credit nothing (:73-78).
+    for data in [
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "link_commit", "tool_output": {"status": "error"}}),
+        json!({"mcp_server": "gobby-tasks", "mcp_tool": "auto_link_commits", "tool_output": {"result": {"error": "fixture failure"}}}),
+    ] {
+        let (result, _) =
+            observe(ScriptedReads::default(), Kind::Commit, &tasks(data), &none).await;
+        assert_eq!(result, ObserverResult::Unchanged);
+    }
+}
+
+// Red 9e. The Codex interrupt from rollout markers, and a Claude user-rejected tool denial
+// (sessions/transcript_interrupt.py:58-82, 124-156, 186-197).
+#[tokio::test]
+async fn codex_and_denial_interrupts_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, changed, event, observe};
+
+    let aborted = r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#;
+    let started = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+    let user = r#"{"type":"response_item","payload":{"type":"message","role":"user"}}"#;
+    let assistant = r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#;
+    let denied = r#"{"type":"user","toolDenialKind":"user-rejected","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}"#;
+    let result_only = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}"#;
+    let stop = |source: SessionSource| {
+        event(
+            HookEventType::Stop,
+            source,
+            json!({"transcript_path": "fixture/rollout.jsonl"}),
+        )
+    };
+    let transcript = |text: String| ScriptedReads {
+        transcript: Read::Available(text),
+        ..Default::default()
+    };
+    let interrupted = |flag: bool| changed(json!({"turn_interrupt_initiated": flag}));
+    let none = Map::new();
+
+    // An abort then a task start ends the event markers (:124-134, :138-140).
+    let (result, reads) = observe(
+        transcript([aborted, started].join("\n")),
+        Kind::Interrupt,
+        &stop(SessionSource::Codex),
+        &none,
+    )
+    .await;
+    assert_eq!(result, interrupted(true));
+    assert_eq!(
+        reads,
+        vec![ReadCall::Transcript {
+            path: "fixture/rollout.jsonl".into(),
+            tail: Some(256 * 1024)
+        }]
+    );
+
+    for (source, lines, expected) in [
+        // A task start present: only the event markers decide (:139-140).
+        (SessionSource::Codex, vec![started, aborted], false),
+        // No task start: a user response item is the prompt (:142-156).
+        (SessionSource::Codex, vec![aborted, user], true),
+        (SessionSource::Codex, vec![aborted, assistant], false),
+        // A user-rejected denial is an interrupt even over a tool result (:64-65); without
+        // it the tool-result record is skipped (:80-81).
+        (SessionSource::Claude, vec![denied], true),
+        (SessionSource::Claude, vec![result_only], false),
+    ] {
+        let (result, _) = observe(
+            transcript(lines.join("\n")),
+            Kind::Interrupt,
+            &stop(source),
+            &none,
+        )
+        .await;
+        assert_eq!(result, interrupted(expected), "{lines:?}");
+    }
+}
+
+// Red 9e. A truthy MCP server or tool name that is not a string raises in Python, an observer
+// failure (workflows/observer_mcp.py:266-314; observer_dispatch.py:78-89). Each fixture holds
+// a ledger so the raise comes before any write.
+#[tokio::test]
+async fn mcp_non_string_names_fail() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, event, observe};
+
+    let call = |server: serde_json::Value, tool: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": server, "mcp_tool": tool, "tool_output": {"result": {"ok": true}}}),
+        )
+    };
+
+    // An unhashable server name raises at the held ledger's lookup (:301).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(json!(["fixture"]), json!("fixture-tool")),
+        &red9c_vars(json!({"mcp_calls": {}})),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // A held integer tool name is not appended again (:307); its len() raises (:310-312).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(json!("fixture-server"), json!(7)),
+        &red9c_vars(json!({"mcp_calls": {"fixture-server": [7]}})),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: a falsy name is not tracked (:29-30).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(json!(0), json!("fixture-tool")),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9e. Skill results behind proxy envelopes, and requested names from JSON-string arguments
+// (workflows/observer_mcp.py:140-168, 226-263).
+#[tokio::test]
+async fn mcp_skill_unwrapping_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let skills = |tool: &str, output: serde_json::Value, input: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-skills", "mcp_tool": tool, "tool_output": output, "tool_input": input}),
+        )
+    };
+    let none = Map::new();
+
+    // structuredContent is unwrapped (:167); with no result key the summary is null (:287,
+    // :342-347).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill",
+            json!({"structuredContent": {"skill": {"name": "fixture-skill", "content": "x"}, "page": {"complete": true}}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": null}},
+            "loaded_skills": ["fixture-skill"],
+        }))
+    );
+
+    // An isError result is a failed instruction (:140-146, :155-156) but a tracked call
+    // (:279-289), so nothing is credited.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill",
+            json!({"result": {"isError": true, "skill": {"name": "fixture-skill", "content": "x"}, "page": {"complete": true}}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {"isError": true}}},
+        }))
+    );
+
+    // `args` as a JSON string names the requested skill (:230-235).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill",
+            json!({"error": "fixture failure", "error_code": "not_found"}),
+            json!({"args": "{\"name\": \"fixture-extra\"}"}),
+        ),
+        &red9c_vars(json!({"claimed_task_extra_skills": ["fixture-extra"]})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"unresolvable_claimed_task_extra_skills": ["fixture-extra"]}))
+    );
+
+    // `arguments` as a JSON string names a reference identity (:243-249), and not_found is
+    // read through structuredContent (:254-263).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &skills(
+            "get_skill_file",
+            json!({"error": "fixture failure", "structuredContent": {"error_code": "not_found"}}),
+            json!({"arguments": "{\"name\": \"fixture-skill\", \"path\": \"references/a.md\"}"}),
+        ),
+        &red9c_vars(json!({"claimed_task_extra_skills": ["fixture-skill:references/a.md"]})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(
+            json!({"unresolvable_claimed_task_extra_skills": ["fixture-skill:references/a.md"]})
+        )
+    );
+}
+
+// Red 9e. Parser paths reached through the commit observer: eval, an unquoted heredoc's
+// substitution, the nesting limit and the unscannable fallback
+// (workflows/git_commit_parsing.py:57-84, 366-380).
+#[tokio::test]
+async fn commit_parser_paths_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let shell = |command: &str| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_output": "[main abc1234] fixture"}),
+        )
+    };
+    let committed = changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}));
+    let groups = |count: usize| format!("{}true{}", "( ".repeat(count), " )".repeat(count));
+    let none = Map::new();
+
+    for command in [
+        // eval hands its words to a nested parse (:373).
+        "eval 'git commit -m fixture'".to_owned(),
+        // An unquoted heredoc's substitution is parsed (:66-68).
+        "cat <<EOF\n$(git commit -m fixture)\nEOF".to_owned(),
+        // A body past the nesting limit is a commit (:58-59).
+        groups(25),
+        // An unscannable command with `$` or a backtick may commit (:70-84).
+        "echo $fixture 'unterminated".to_owned(),
+        "echo `fixture` 'unterminated".to_owned(),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(&command),
+            &none,
+        )
+        .await;
+        assert_eq!(result, committed, "{command}");
+    }
+
+    // Born-passing: a quoted heredoc is data (:67), and 24 groups stay within the limit (:58).
+    for command in [
+        "cat <<'EOF'\n$(git commit -m fixture)\nEOF".to_owned(),
+        groups(24),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(&command),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{command}");
+    }
+}
+
+// Red 9e. Turn sequencing at turn start (workflows/observer_context_usage.py:93, 133, 136,
+// 448-468).
+#[tokio::test]
+async fn context_turn_sequence_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let usage = || ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(1_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let quiet = |extra: serde_json::Value| {
+        let mut entries = red9c_vars(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }));
+        entries.extend(red9c_vars(extra));
+        ObserverResult::Changed(entries)
+    };
+
+    for (held, expected) in [
+        // The fallback counter: this turn is 3 + 1, three past the compaction (:448-468).
+        (
+            json!({"_context_usage_turn_seq": 3, "last_compacted_turn_seq": 1}),
+            json!({"_context_usage_turn_seq": 4, "turns_since_compact": 3}),
+        ),
+        // A parent sequence wins and the fallback counter is not recorded (:451-452, :458).
+        (
+            json!({"parent_turn_seq": 6, "_context_usage_turn_seq": 3, "last_compacted_turn_seq": 2}),
+            json!({"turns_since_compact": 5}),
+        ),
+        // A compaction ahead of this turn floors at zero (:465-466).
+        (
+            json!({"last_compacted_turn_seq": 9}),
+            json!({"_context_usage_turn_seq": 1, "turns_since_compact": 0}),
+        ),
+    ] {
+        let (result, _) = observe(usage(), Kind::Context, &start, &red9c_vars(held)).await;
+        assert_eq!(result, quiet(expected));
+    }
+}
+
+// Red 9e. A configured tool-call cadence, and a non-positive one taking the default of 5
+// (workflows/observer_context_usage.py:29, 402-404, 533-535, 226-241).
+#[tokio::test]
+async fn context_nudge_cadence_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ContextConfig, Read, ScriptedReads, SessionRow, changed, event, observe};
+
+    let tool = event(HookEventType::AfterTool, SessionSource::Claude, json!({}));
+    let every = |calls: i64| ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(210_000),
+            ..Default::default()
+        }),
+        config: Some(ContextConfig {
+            warn_every_tool_calls: Some(calls),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let held = red9c_vars(json!({
+        "context_compact_mid_turn_pressure_band": "warn",
+        "context_compact_tool_calls_since_nudge": 1,
+    }));
+
+    // The second call reaches a cadence of 2 and announces (:231-241).
+    let (result, _) = observe(every(2), Kind::Context, &tool, &held).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // A cadence of 0 takes the default 5, so the second call only counts (:231-236).
+    let (result, _) = observe(every(0), Kind::Context, &tool, &held).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 2,
+        }))
+    );
+}
+
+// Red 9e. Python value parsing: int() of a float truncates, int() of text takes whitespace, a
+// sign and single underscores and refuses the rest (workflows/observer_context_usage.py:524-530),
+// and bytes.splitlines() ends a line at a bare carriage return
+// (sessions/transcript_interrupt.py:43).
+#[tokio::test]
+async fn observer_value_parsing_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, changed, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let usage = || ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(1_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // int(11.9) is 11 and int(" +1_0 ") is 10: this turn is 12, two past the compaction.
+    let (result, _) = observe(
+        usage(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"parent_turn_seq": 11.9, "last_compacted_turn_seq": " +1_0 "})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "turns_since_compact": 2,
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+
+    // An unparseable compaction sequence falls back to the stored count, int("4") + 1.
+    for last in ["1.5", "1__0"] {
+        let (result, _) = observe(
+            usage(),
+            Kind::Context,
+            &start,
+            &red9c_vars(json!({"last_compacted_turn_seq": last, "turns_since_compact": "4"})),
+        )
+        .await;
+        assert_eq!(
+            result,
+            changed(json!({
+                "context_compact_guidance_kind": "",
+                "context_compact_guidance_message": "",
+                "_context_usage_turn_seq": 1,
+                "turns_since_compact": 5,
+                "context_compact_mid_turn_pressure_band": "none",
+                "context_compact_block_message": "",
+            })),
+            "{last}"
+        );
+    }
+
+    // Two Codex markers split only by a carriage return are two records.
+    let (result, _) = observe(
+        ScriptedReads {
+            transcript: Read::Available(
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\r{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}".into(),
+            ),
+            ..Default::default()
+        },
+        Kind::Interrupt,
+        &event(
+            HookEventType::Stop,
+            SessionSource::Codex,
+            json!({"transcript_path": "fixture/rollout.jsonl"}),
+        ),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, changed(json!({"turn_interrupt_initiated": true})));
+}
