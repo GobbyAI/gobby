@@ -8,17 +8,32 @@ use std::fmt;
 use std::sync::Arc;
 
 use gobby_core::route_family::BoxFut;
+use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value};
 
 use crate::envelope::{AdapterDelivery, Envelope};
 
 /// One admitted delivery, owned so its execution can outlive the request.
-#[derive(Debug)]
 pub struct AdmittedDelivery {
     pub envelope: Envelope,
     /// The envelope id header admission accepted, before stripping.
     pub admitted_header: Option<String>,
     pub platform_session_id: Option<String>,
+    /// The session's admission, for the rule pass to give up before an external wait
+    /// (Python's `release_session_admission_for_external_wait`). Releasing is idempotent,
+    /// and the worker's end releases whatever is still held.
+    pub admission: Box<dyn AdmissionRelease>,
+}
+
+impl fmt::Debug for AdmittedDelivery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AdmittedDelivery")
+            .field("envelope", &self.envelope)
+            .field("admitted_header", &self.admitted_header)
+            .field("platform_session_id", &self.platform_session_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AdmittedDelivery {

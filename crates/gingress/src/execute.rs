@@ -19,6 +19,7 @@ use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
+use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -153,6 +154,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         envelope,
         admitted_header: envelope_header.map(str::to_owned),
         platform_session_id: session,
+        admission: Box::new(HeldAdmission),
     };
     let worker = pending.worker.insert(tokio::spawn(async move {
         let _renewal = renewal;
@@ -514,6 +516,14 @@ struct Slot {
     admission: Arc<Admission>,
     session: String,
     generation: u64,
+}
+
+/// The admission handle a delivery carries. Releasing it gives up nothing: the worker
+/// holds the session's slot until its adapter run returns.
+struct HeldAdmission;
+
+impl AdmissionRelease for HeldAdmission {
+    fn release(&mut self) {}
 }
 
 impl Admission {

@@ -792,6 +792,9 @@ enum Step {
     Stall(Duration),
     /// Signals `started`, then runs until the test opens the gate.
     Gated(Arc<Gate>),
+    /// Releases the session's admission, as the rule pass does before an external wait,
+    /// then runs as `Gated`.
+    ReleaseThenGated(Arc<Gate>),
     /// Answers with this exact outcome, evaluated flag included.
     Outcome(AdapterOutcome),
 }
@@ -873,6 +876,7 @@ impl AdapterExecution for ScriptedAdapter {
             .lock()
             .expect("the deliveries")
             .push((delivery.admitted_header, delivery.platform_session_id));
+        let mut admission = delivery.admission;
         let step = self.script.lock().expect("the script").pop_front();
         Box::pin(async move {
             match step {
@@ -881,6 +885,12 @@ impl AdapterExecution for ScriptedAdapter {
                 Some(Step::Outcome(outcome)) => Ok(outcome),
                 Some(Step::Stall(delay)) => {
                     tokio::time::sleep(delay).await;
+                    Ok(continue_answer())
+                }
+                Some(Step::ReleaseThenGated(gate)) => {
+                    admission.release();
+                    gate.started.notify_one();
+                    gate.release.notified().await;
                     Ok(continue_answer())
                 }
                 Some(Step::Gated(gate)) => {
@@ -1391,6 +1401,234 @@ async fn wedged_holder_abandoned_after_two_timeouts_admits_next_hook() {
         observe_with_calls(response, &adapter).await,
         with_calls(&markers["first_delivery"], 3),
         "the session admits again after the abandoned worker exits"
+    );
+}
+
+/// The rule pass may give up its session's admission before an external wait (Python's
+/// `release_session_admission_for_external_wait`, adapter_execution.py:70-74): the session's
+/// next hook is admitted while the first worker still runs.
+#[tokio::test]
+async fn early_release_admits_next_same_session_hook() {
+    let markers = corpus_rows("execute_markers");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let first = Gate::new(false);
+    let adapter = ScriptedAdapter::new([Step::ReleaseThenGated(Arc::clone(&first))]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 2.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let session = "synthetic-early-release-session";
+
+    let running = door.handle(
+        session_post(
+            "n-1767225600000-fixture-early-release-first",
+            &body,
+            session,
+        ),
+        peer,
+        false,
+    );
+    let next = async {
+        first.wait_started().await;
+        let response = door
+            .handle(
+                session_post("n-1767225600000-fixture-early-release-next", &body, session),
+                peer,
+                false,
+            )
+            .await;
+        let observed = observe_with_calls(response, &adapter).await;
+        first.open();
+        observed
+    };
+    let (_, observed) = tokio::join!(running, next);
+    assert_eq!(
+        observed,
+        with_calls(&markers["first_delivery"], 2),
+        "an early release admits the session's next hook while the first worker still runs"
+    );
+}
+
+/// A worker that gave up its admission early releases nothing again when it ends (Python
+/// guards `end_worker_admission` under a lock, adapter_execution.py:344-356): the hook
+/// admitted in its place keeps the slot, and a third hook queues behind it.
+#[tokio::test]
+async fn early_release_then_worker_end_releases_nothing_twice() {
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let first = Gate::new(false);
+    let second = Gate::new(false);
+    let adapter = ScriptedAdapter::new([
+        Step::ReleaseThenGated(Arc::clone(&first)),
+        Step::Gated(Arc::clone(&second)),
+    ]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 1.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let session = "synthetic-early-release-once-session";
+    let first_done = Notify::new();
+
+    let running = async {
+        let response = door
+            .handle(
+                session_post("n-1767225600000-fixture-release-once-first", &body, session),
+                peer,
+                false,
+            )
+            .await;
+        first_done.notify_one();
+        response
+    };
+    let rest = async {
+        first.wait_started().await;
+        let holding = door.handle(
+            session_post(
+                "n-1767225600000-fixture-release-once-second",
+                &body,
+                session,
+            ),
+            peer,
+            false,
+        );
+        let third = async {
+            assert!(
+                tokio::time::timeout(BOUND, second.wait_started())
+                    .await
+                    .is_ok(),
+                "the hook admitted after an early release runs while the first worker runs"
+            );
+            first.open();
+            first_done.notified().await;
+            let response = door
+                .handle(
+                    session_post("n-1767225600000-fixture-release-once-third", &body, session),
+                    peer,
+                    false,
+                )
+                .await;
+            let observed = observe_with_calls(response, &adapter).await;
+            second.open();
+            observed
+        };
+        tokio::join!(holding, third).1
+    };
+    let (_, observed) = tokio::join!(running, rest);
+    assert_eq!(
+        observed,
+        with_calls(&retry["adapter_timeout"], 2),
+        "the early-released worker's end releases nothing twice: the third hook queues"
+    );
+}
+
+/// A worker that gave up its admission early is never counted as abandoned (Python keeps
+/// the abandoned-worker accounting apart from the admission release,
+/// adapter_execution.py:354-356): a hook wedged after it is still abandoned after two
+/// timeouts and the session admits its next hook.
+#[tokio::test]
+async fn early_release_leaves_abandoned_worker_count_unchanged() {
+    let markers = corpus_rows("execute_markers");
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let released = Gate::new(false);
+    let wedged = Gate::new(false);
+    let adapter = ScriptedAdapter::new([
+        Step::ReleaseThenGated(Arc::clone(&released)),
+        Step::Gated(Arc::clone(&wedged)),
+    ]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 0.2}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let session = "synthetic-early-release-abandon-session";
+
+    let response = door
+        .handle(
+            session_post(
+                "n-1767225600000-fixture-release-abandon-first",
+                &body,
+                session,
+            ),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        retry["adapter_timeout"],
+        "the early-released worker's request departs at its deadline"
+    );
+    released.wait_started().await;
+
+    let response = door
+        .handle(
+            session_post(
+                "n-1767225600000-fixture-release-abandon-wedged",
+                &body,
+                session,
+            ),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&retry["adapter_timeout"], 2),
+        "the hook after an early release is admitted while the released worker still runs"
+    );
+    wedged.wait_started().await;
+
+    let deadline = tokio::time::Instant::now() + BOUND;
+    let mut attempt = 0;
+    let admitted = loop {
+        attempt += 1;
+        let envelope_id = format!("n-1767225600000-fixture-release-abandon-next-{attempt}");
+        let response = door
+            .handle(session_post(&envelope_id, &body, session), peer, false)
+            .await;
+        let observed = observe_with_calls(response, &adapter).await;
+        if observed["status"] != retry["adapter_timeout"]["status"]
+            || observed["body"] != retry["adapter_timeout"]["body"]
+        {
+            break observed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the wedged hook after an early release was never abandoned"
+        );
+    };
+    assert_eq!(
+        admitted,
+        with_calls(&markers["first_delivery"], 3),
+        "the early-released worker is not counted as abandoned: the wedged hook after it is"
+    );
+
+    released.open();
+    wedged.open();
+    let response = door
+        .handle(
+            session_post(
+                "n-1767225600000-fixture-release-abandon-final",
+                &body,
+                session,
+            ),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&markers["first_delivery"], 4),
+        "the session admits again after both workers exit"
     );
 }
 
