@@ -6,6 +6,7 @@ use std::time::Duration;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Barrier;
 
 use super::config::isolated_database;
@@ -124,10 +125,39 @@ async fn capability_seed_and_cooldown_match_python() {
     let service = Maintenance::new(&pool);
     insert_model(&pool, "claude", "claude-live-model").await;
     service.prepare(SEED_CLOCK, Box::pin(async {})).await;
-    for row in vector("refresh_prepare_seed")["expect"]["result"]["seeded"]
-        .as_array()
-        .unwrap()
-    {
+    let mut recording = vector("refresh_prepare_seed");
+    let seeded = recording["expect"]["result"]["seeded"]
+        .as_array_mut()
+        .unwrap();
+    for (provider, digest) in [
+        (
+            "agy",
+            "314607d89a840f77c21e36410864f169c5c9ea695a82d57517b7ae7e5fa7c9b9",
+        ),
+        (
+            "droid",
+            "82a8db48d6109ed5360107f09d0451cfc5e547cc41def2c10d91a4c6c86a6c8f",
+        ),
+    ] {
+        let row = seeded
+            .iter_mut()
+            .find(|row| row["provider"] == provider)
+            .expect("recorded seed provider");
+        let models = row["models"].as_array_mut().expect("recorded model ids");
+        assert!(!models.is_empty(), "recorded {provider} seed was nonempty");
+        let actual_digest: String = Sha256::digest(serde_json::to_vec(models).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            actual_digest, digest,
+            "exact recorded model ids for {provider}"
+        );
+        // Operator ruling: no hardcoded AGY or Droid models. Patch only this
+        // recorded field; the digest guards the exact ordered original IDs.
+        models.clear();
+    }
+    for row in seeded {
         let provider = row["provider"].as_str().unwrap();
         let mut expected: Vec<String> = serde_json::from_value(row["models"].clone()).unwrap();
         expected.sort();
@@ -145,7 +175,7 @@ async fn capability_seed_and_cooldown_match_python() {
             "SELECT DISTINCT provenance->'canonical_model'->>'observed_at' FROM provider_model_capabilities WHERE provider = $1",
             &[&provider],
         ).await.unwrap().iter().map(|row| row.get(0)).collect();
-        assert_eq!(observed, [SEED_CLOCK]);
+        assert!(observed.is_empty(), "empty model set has no provenance");
     }
     assert_eq!(model_names(&pool, "claude").await, ["claude-live-model"]);
     let expected = vector("refresh_provider_cooldown");
@@ -185,6 +215,53 @@ async fn capability_seed_and_cooldown_match_python() {
 }
 
 #[tokio::test]
+async fn capability_claude_cold_seed_uses_short_names() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let service = Maintenance::new(&pool);
+    service.prepare(SEED_CLOCK, Box::pin(async {})).await;
+    assert_eq!(
+        model_names(&pool, "claude").await,
+        ["fable", "haiku", "opus", "sonnet"]
+    );
+    let rows = pool.get().await.unwrap().query(
+        "SELECT canonical_model, display_name, aliases::text, supported_efforts::text, reasoning, default_effort, provenance->'canonical_model'->>'observed_at' FROM provider_model_capabilities WHERE provider = 'claude' ORDER BY canonical_model",
+        &[],
+    ).await.unwrap();
+    for (row, (model, display, aliases)) in rows.iter().zip([
+        ("fable", "Claude Fable", json!([])),
+        ("haiku", "Claude Haiku", json!([])),
+        ("opus", "Claude Opus", json!(["opus[1m]", "opusplan"])),
+        ("sonnet", "Claude Sonnet", json!(["sonnet[1m]"])),
+    ]) {
+        assert_eq!(row.get::<_, String>(0), model);
+        assert_eq!(row.get::<_, String>(1), display);
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.get::<_, String>(2)).unwrap(),
+            aliases
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.get::<_, String>(3)).unwrap(),
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(row.get::<_, String>(4), "known");
+        assert_eq!(row.get::<_, Option<String>>(5), None);
+        assert_eq!(row.get::<_, String>(6), SEED_CLOCK);
+    }
+    for key in ["models-overview", "model-config", "effort-docs"] {
+        assert_eq!(
+            source(&pool, "claude", key).await,
+            Some(json!({"state":"stale","attempts":0,"last_error":null}))
+        );
+    }
+}
+
+#[tokio::test]
 async fn capability_seed_never_overwrites_peer_snapshot() {
     let Some(database) = tokio::task::spawn_blocking(isolated_database)
         .await
@@ -197,18 +274,21 @@ async fn capability_seed_never_overwrites_peer_snapshot() {
     service
         .prepare(
             SEED_CLOCK,
-            Box::pin(insert_model(&pool, "agy", "peer-model")),
+            Box::pin(insert_model(&pool, "claude", "peer-model")),
         )
         .await;
     assert_eq!(
-        model_names(&pool, "agy").await,
+        model_names(&pool, "claude").await,
         ["peer-model"],
         "peer publication wins after seed absence check"
     );
-    assert!(
-        !model_names(&pool, "droid").await.is_empty(),
-        "other seed still published"
-    );
+    for (provider, key) in [("agy", "bundled"), ("droid", "factory-models")] {
+        assert!(model_names(&pool, provider).await.is_empty());
+        assert_eq!(
+            source(&pool, provider, key).await,
+            Some(json!({"state":"stale","attempts":0,"last_error":null}))
+        );
+    }
 }
 
 #[tokio::test]
