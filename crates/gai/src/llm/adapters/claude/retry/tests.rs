@@ -6,6 +6,13 @@ fn failed(message: &str) -> GenerationError {
     GenerationError::Failed(message.into())
 }
 
+#[test]
+fn blank_content_is_not_transient() {
+    assert!(!is_transient_error(&failed(
+        "Claude returned blank content"
+    )));
+}
+
 #[tokio::test]
 async fn transient_then_success() {
     let mut calls = 0;

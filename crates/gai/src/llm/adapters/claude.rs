@@ -198,3 +198,7 @@ fn normalize_usage(value: &Value) -> Option<Map<String, Value>> {
 }
 
 pub(in crate::llm) mod retry;
+
+#[cfg(test)]
+#[path = "claude/tests.rs"]
+mod tests;
