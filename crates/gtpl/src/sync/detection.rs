@@ -6,7 +6,7 @@ use std::path::Path;
 use gobby_core::postgres_pool::Pool;
 
 use super::detection_schema::Manifest;
-use super::revisions::database_error;
+use super::revisions::pool_database_error;
 use crate::agent_model::python::repr;
 
 /// One candidate from the bundled detection directory scan.
@@ -60,73 +60,66 @@ pub async fn sync_bundled_detection_manifests(
         }
     }
 
-    let mut client = pool.get().await.map_err(|error| error.to_string())?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(|error| database_error(&error))?;
-    // Make each complete scan atomic with other registry writes. Readers can
-    // continue to see the previous committed inventory while the scan runs.
-    transaction
-        .batch_execute("LOCK TABLE detection_manifests IN SHARE ROW EXCLUSIVE MODE")
-        .await
-        .map_err(|error| database_error(&error))?;
-    for (manifest, content) in validated {
-        let existing = transaction
-            .query_opt(
-                "SELECT source FROM detection_manifests WHERE provider_id = $1",
-                &[&manifest.id],
+    pool.transaction(None, async |transaction| {
+        // Readers continue to see the previous inventory while a complete scan holds this lock.
+        transaction
+            .execute(
+                "LOCK TABLE detection_manifests IN SHARE ROW EXCLUSIVE MODE",
+                &[],
             )
-            .await
-            .map_err(|error| database_error(&error))?;
-        let Some(existing) = existing else {
-            transaction.execute(
+            .await?;
+        for (manifest, content) in validated {
+            let existing = transaction
+                .query_opt(
+                    "SELECT source FROM detection_manifests WHERE provider_id = $1",
+                    &[&manifest.id],
+                )
+                .await?;
+            let Some(existing) = existing else {
+                transaction.execute(
                 "INSERT INTO detection_manifests (provider_id, version, engine, content, source)
                  VALUES ($1, $2, $3, $4, 'bundled')",
                 &[&manifest.id, &manifest.version, &manifest.engine, &content.as_ref()],
-            ).await.map_err(|error| database_error(&error))?;
-            report.synced += 1;
-            continue;
-        };
-        // Decide ownership before applying database checks to a proposed row.
-        if existing.get::<_, &str>(0) == "user" {
-            report.skipped += 1;
-            continue;
-        }
-        let updated = transaction
-            .execute(
-                "UPDATE detection_manifests SET version = $2, engine = $3, content = $4,
+            ).await?;
+                report.synced += 1;
+                continue;
+            };
+            // Decide ownership before applying database checks to a proposed row.
+            if existing.get::<_, &str>(0) == "user" {
+                report.skipped += 1;
+                continue;
+            }
+            let updated = transaction
+                .execute(
+                    "UPDATE detection_manifests SET version = $2, engine = $3, content = $4,
                  updated_at = CURRENT_TIMESTAMP
              WHERE provider_id = $1 AND source = 'bundled'
                AND (version, engine, content) IS DISTINCT FROM ($2, $3, $4)",
-                &[
-                    &manifest.id,
-                    &manifest.version,
-                    &manifest.engine,
-                    &content.as_ref(),
-                ],
-            )
-            .await
-            .map_err(|error| database_error(&error))?;
-        if updated > 0 {
-            report.updated += 1;
-        } else {
-            report.skipped += 1;
+                    &[
+                        &manifest.id,
+                        &manifest.version,
+                        &manifest.engine,
+                        &content.as_ref(),
+                    ],
+                )
+                .await?;
+            if updated > 0 {
+                report.updated += 1;
+            } else {
+                report.skipped += 1;
+            }
         }
-    }
-    transaction
-        .execute(
-            "DELETE FROM detection_manifests
+        transaction
+            .execute(
+                "DELETE FROM detection_manifests
          WHERE source = 'bundled' AND NOT (provider_id = ANY($1::text[]))",
-            &[&present],
-        )
-        .await
-        .map_err(|error| database_error(&error))?;
-    transaction
-        .commit()
-        .await
-        .map_err(|error| database_error(&error))?;
-    Ok(report)
+                &[&present],
+            )
+            .await?;
+        Ok(report)
+    })
+    .await
+    .map_err(pool_database_error)
 }
 
 fn bundled_manifest<'a>(
@@ -154,16 +147,18 @@ fn bundled_manifest<'a>(
 /// Validate and save a user-owned manifest, returning its provider ID.
 pub async fn save_user_detection_manifest(pool: &Pool, contents: &str) -> Result<String, String> {
     let manifest = Manifest::parse(contents)?;
-    let client = pool.get().await.map_err(|error| error.to_string())?;
-    client
-        .execute(
-            "INSERT INTO detection_manifests (provider_id, version, engine, content, source)
+    pool.transaction(None, async |transaction| {
+        transaction
+            .execute(
+                "INSERT INTO detection_manifests (provider_id, version, engine, content, source)
          VALUES ($1, $2, $3, $4, 'user') ON CONFLICT (provider_id) DO UPDATE SET
              version = EXCLUDED.version, engine = EXCLUDED.engine, content = EXCLUDED.content,
              source = EXCLUDED.source, updated_at = CURRENT_TIMESTAMP",
-            &[&manifest.id, &manifest.version, &manifest.engine, &contents],
-        )
-        .await
-        .map_err(|error| database_error(&error))?;
-    Ok(manifest.id)
+                &[&manifest.id, &manifest.version, &manifest.engine, &contents],
+            )
+            .await?;
+        Ok(manifest.id)
+    })
+    .await
+    .map_err(pool_database_error)
 }

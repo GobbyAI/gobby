@@ -37,6 +37,8 @@ class PhaseGate:
     def __init__(self) -> None:
         loop = asyncio.get_running_loop()
         self.content_steps = ContentSteps()
+        self.check_bundled_content = True
+        self.content_check_skipped = False
         self.owner: object | None = None
         self.parked: InitPhase | None = None
         self.completed: list[InitPhase] = []
@@ -99,6 +101,12 @@ def current_content_steps() -> ContentSteps:
     """The startup_content steps of the active gate. With no gate, both steps run."""
     gate = _ACTIVE.get()
     return ContentSteps() if gate is None else gate.content_steps
+
+
+def should_check_bundled_content() -> bool:
+    """Run the refusal check unless the active worker requested a native owner."""
+    gate = _ACTIVE.get()
+    return gate is None or gate.check_bundled_content
 
 
 def worker_gate_active() -> bool:

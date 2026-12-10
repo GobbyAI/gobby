@@ -6,6 +6,8 @@ use gobby_templates::rule_normalization::{
 };
 use serde_json::Value;
 
+mod common;
+
 fn python_oracle() -> Value {
     serde_json::from_str(include_str!("fixtures/rule_sync_oracle.json"))
         .expect("valid Python rule oracle")

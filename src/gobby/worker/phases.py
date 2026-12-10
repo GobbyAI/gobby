@@ -50,6 +50,7 @@ class _Sentinel:
 
 UNUSABLE: Final = _Sentinel("UNUSABLE")
 OUT_OF_ORDER: Final = _Sentinel("OUT_OF_ORDER")
+INVALID_CONTENT_STEPS: Final = _Sentinel("INVALID_CONTENT_STEPS")
 
 
 def runner_create_factory(
@@ -83,6 +84,11 @@ class PhaseDriver:
         return self._gate.unusable
 
     @property
+    def content_check_skipped(self) -> bool:
+        """Whether the refusal phase successfully skipped its bundled-content check."""
+        return self._gate.content_check_skipped
+
+    @property
     def ready(self) -> bool:
         return self._next == len(PHASE_ORDER) and not self._gate.unusable
 
@@ -101,29 +107,45 @@ class PhaseDriver:
         return task.result()
 
     async def initialize(
-        self, phase: InitPhase, steps: ContentSteps = ContentSteps()
+        self,
+        phase: InitPhase,
+        steps: ContentSteps = ContentSteps(),
+        *,
+        check_bundled_content: bool = True,
     ) -> PhaseOutcome | _Sentinel:
-        """Run one phase. Returns a PhaseOutcome, or UNUSABLE, or OUT_OF_ORDER.
+        """Run one phase or return the reason its permit was not released.
 
         ``steps`` selects the optional startup_content steps; it is read only by that phase.
+        ``check_bundled_content`` applies only to content_refusal.
         """
         async with self._lock:
             if self._gate.unusable:
                 return UNUSABLE
             if self._next == len(PHASE_ORDER) or PHASE_ORDER[self._next] != phase:
                 return OUT_OF_ORDER
+            if (
+                phase is InitPhase.STARTUP_CONTENT
+                and self.content_check_skipped
+                and steps.sync_bundled
+            ):
+                return INVALID_CONTENT_STEPS
             if self._task is None:
                 self._task = self._start_create()
             task = self._task
             if phase is InitPhase.STARTUP_CONTENT:
                 # Set before the permit is released, so the phase body reads these steps.
                 self._gate.content_steps = steps
+            elif phase is InitPhase.CONTENT_REFUSAL:
+                self._gate.check_bundled_content = check_bundled_content
             permit = self._gate.permits[phase]
             if not permit.done():
                 permit.set_result(None)
             following = PHASE_ORDER[self._next + 1] if self._next + 1 < len(PHASE_ORDER) else None
             try:
-                return await self._settle(phase, following, task)
+                outcome = await self._settle(phase, following, task)
+                if phase is InitPhase.CONTENT_REFUSAL and outcome.status is PhaseStatus.READY:
+                    self._gate.content_check_skipped = not check_bundled_content
+                return outcome
             except asyncio.CancelledError:
                 # The waiter was cancelled: mark unusable, stop create, and let its rollback
                 # finish before the cancellation propagates with no response.

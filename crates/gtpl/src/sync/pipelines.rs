@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use gobby_assets::BUNDLED;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::{Map, Value};
 
 use crate::agent_model::python::{lax_bool, strip};
@@ -13,7 +13,7 @@ use crate::yaml;
 use super::BUNDLED_TAG;
 use super::pipeline_store::{self, Publication};
 use super::python_value::value_repr;
-use super::revisions::database_error;
+use super::revisions::pool_database_error;
 
 const WORKFLOWS_ROOT: &str = "workflows";
 const PIPELINES_ROOT: &str = "workflows/pipelines";
@@ -72,6 +72,13 @@ pub async fn sync_embedded_pipelines(pool: &Pool) -> PipelineSyncReport {
 /// Reconcile installed pipeline rows from an enumerated bundle. Callers must
 /// only supply bundled assets, which pass the generic engine validation gate.
 pub async fn sync_bundled_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> PipelineSyncReport {
+    FenceCapture::current()
+        .unwrap_or_else(|| pool.capture_fence())
+        .scope(sync_pipelines(pool, files))
+        .await
+}
+
+async fn sync_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> PipelineSyncReport {
     let mut report = PipelineSyncReport::default();
     let mut candidates: Vec<_> = files
         .iter()
@@ -88,15 +95,6 @@ pub async fn sync_bundled_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> 
     if !complete {
         return report;
     }
-    let mut client = match pool.get().await {
-        Ok(client) => client,
-        Err(error) => {
-            report
-                .errors
-                .push(format!("Failed to open pipeline registry: {error}"));
-            return report;
-        }
-    };
     let mut on_disk = HashSet::new();
     for file in candidates {
         match file
@@ -105,7 +103,7 @@ pub async fn sync_bundled_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> 
             .and_then(prepare_bundled_pipeline)
         {
             Ok(Some(pipeline)) => {
-                match pipeline_store::publish(&mut client, &pipeline).await {
+                match pipeline_store::publish(pool, &pipeline).await {
                     Ok(Publication::Created) => report.synced += 1,
                     Ok(Publication::Updated) => report.updated += 1,
                     Ok(Publication::Skipped) => report.skipped += 1,
@@ -113,7 +111,7 @@ pub async fn sync_bundled_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> 
                         complete = false;
                         report
                             .errors
-                            .push(file_error(file.relative_path, &database_error(&error)));
+                            .push(file_error(file.relative_path, &pool_database_error(error)));
                     }
                 }
                 on_disk.insert(pipeline.name);
@@ -127,11 +125,11 @@ pub async fn sync_bundled_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> 
     }
     if complete
         && let Err(error) =
-            pipeline_store::retire_missing(&mut client, &on_disk, &mut report.orphaned).await
+            pipeline_store::retire_missing(pool, &on_disk, &mut report.orphaned).await
     {
         report.errors.push(format!(
             "Failed to retire pipelines: {}",
-            database_error(&error)
+            pool_database_error(error)
         ));
     }
     report

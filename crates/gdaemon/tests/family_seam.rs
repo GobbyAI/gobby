@@ -793,7 +793,14 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .collect();
     assert_eq!(
         scoped,
-        ["cron", "code_index", "health", "projects", "source_control", "ws_native"]
+        [
+            "cron",
+            "code_index",
+            "health",
+            "projects",
+            "source_control",
+            "ws_native"
+        ]
     );
 }
 

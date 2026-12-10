@@ -11,7 +11,10 @@ description = "Bundled content and definition registries for the Gobby daemon"
 [dependencies]
 gobby-assets = { path = "../gassets" }
 gobby-core = { path = "../gcore", default-features = false, features = ["route-family"] }
+axum = { version = "0.8", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 fancy-regex = "0.11"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 sha2 = "0.11"
@@ -19,6 +22,7 @@ tokio-postgres = "0.7"
 toml = "1"
 toml_parser = { version = "1", default-features = false }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
+url = "2"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]

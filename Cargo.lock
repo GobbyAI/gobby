@@ -2744,6 +2744,7 @@ dependencies = [
  "gobby-projects",
  "gobby-runtime",
  "gobby-source",
+ "gobby-templates",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -2920,11 +2921,14 @@ dependencies = [
 name = "gobby-templates"
 version = "0.5.0"
 dependencies = [
+ "axum",
+ "chrono",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",
  "gobby-test-support",
  "postgres",
+ "serde",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
@@ -2933,6 +2937,7 @@ dependencies = [
  "toml",
  "toml_parser",
  "unicode-properties",
+ "url",
  "uuid",
  "yaml_serde",
 ]
