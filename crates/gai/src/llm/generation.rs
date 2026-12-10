@@ -227,6 +227,7 @@ impl TextGenerationService {
         budgets: &GenerationBudgets,
         signal: watch::Receiver<bool>,
     ) -> Result<TextGenerationResult, GenerationError> {
+        candidates::gate_cli_model(attempt)?;
         let binding = candidates::select(
             status,
             attempt.provider.as_deref(),

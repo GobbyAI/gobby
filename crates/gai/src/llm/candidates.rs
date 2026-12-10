@@ -479,6 +479,27 @@ fn selection_failure_reason(
     reasons.join("; ")
 }
 
+/// Not in Python: a model the five CLI adapters would place after `--model` that could read
+/// as an option, or that no argv can carry, is refused before any launch (documented in
+/// docs/port/record.md, debt:AI-1B). Endpoint providers carry the model elsewhere. It runs
+/// before `select`, which can refuse the model first, and keys the provider as `select` does.
+pub(super) fn gate_cli_model(attempt: &Attempt) -> Result<(), GenerationError> {
+    let refused = attempt
+        .model
+        .as_deref()
+        .is_some_and(|model| model.starts_with('-') || model.contains('\0'));
+    let provider = attempt
+        .provider
+        .as_deref()
+        .map(|provider| lower(strip(provider)));
+    match provider {
+        Some(provider) if refused && super::adapters::supports(&provider) => Err(
+            GenerationError::Rejected(format!("Invalid model for provider {}", repr(&provider))),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// `_gate_reasoning_effort` and `resolve_binding_reasoning` without a capability resolver
 /// (_text_generation_service.py:135-172, ai/_reasoning.py:40-103): returns the transport effort.
 pub(super) fn gate_reasoning(
