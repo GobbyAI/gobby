@@ -2073,6 +2073,132 @@ fn gated_lease() -> (Registry, [NativeEntry; 2]) {
     )
 }
 
+const STAGED_GROUP: &str = "probe-staged";
+const STAGED_A: &str = "probe-staged-a";
+const STAGED_B: &str = "probe-staged-b";
+const STAGED_SINGLE: &str = "probe-staged-single";
+const STAGED_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_A), (STAGED_GROUP, STAGED_B)];
+
+fn refused_native(_context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+    Err(std::io::Error::other("fixture constructor refused"))
+}
+
+/// An atomic row contains only A and B; an explicit cohort leaves the independent
+/// singleton in the same row, so it can bind even when the pair cannot.
+fn staged_fixture(
+    atomic_row: bool,
+    second: Option<crate::periodic::natives::Construct>,
+) -> (Registry, Vec<NativeEntry>) {
+    let mut group = python_group(STAGED_GROUP, Vec::new());
+    let mut steps = vec![STAGED_A.to_owned(), STAGED_B.to_owned()];
+    let single_group = if atomic_row {
+        STAGED_SINGLE
+    } else {
+        STAGED_GROUP
+    };
+    if !atomic_row {
+        steps.push(STAGED_SINGLE.to_owned());
+    }
+    group.segments = vec![SegmentSpec::Python { steps }];
+    let mut groups = vec![group];
+    if atomic_row {
+        let mut single = python_group(single_group, Vec::new());
+        single.segments = vec![SegmentSpec::Python {
+            steps: vec![STAGED_SINGLE.to_owned()],
+        }];
+        groups.push(single);
+    }
+    let stage = |entry: NativeEntry| {
+        if atomic_row {
+            entry.atomic_row()
+        } else {
+            entry.cohort(STAGED_KEYS)
+        }
+    };
+    let mut entries = vec![stage(NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_A,
+        None,
+        false,
+        probe_native,
+    ))];
+    if let Some(construct) = second {
+        entries.push(stage(NativeEntry::existing(
+            STAGED_GROUP,
+            STAGED_B,
+            None,
+            false,
+            construct,
+        )));
+    }
+    entries.push(NativeEntry::existing(
+        single_group,
+        STAGED_SINGLE,
+        None,
+        false,
+        probe_native,
+    ));
+    (Registry::new(groups), entries)
+}
+
+#[test]
+fn missing_cohort_member_keeps_all_python() {
+    for atomic_row in [false, true] {
+        for second in [
+            None,
+            Some(refused_native as crate::periodic::natives::Construct),
+        ] {
+            let (registry, entries) = staged_fixture(atomic_row, second);
+            super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+
+            assert_eq!(
+                registry.bound_natives(),
+                [STAGED_SINGLE.to_owned()],
+                "a missing or refused member must leave the entire pair in Python"
+            );
+            let groups = registry.groups();
+            assert_eq!(
+                groups[0].segments[0],
+                SegmentSpec::Python {
+                    steps: vec![STAGED_A.to_owned(), STAGED_B.to_owned()],
+                }
+            );
+            assert_eq!(
+                registry.statuses().refused_bindings,
+                [format!("{STAGED_GROUP}:cohort_incomplete")],
+                "record one fixed cohort refusal, with no constructor error detail"
+            );
+        }
+    }
+}
+
+#[test]
+fn staged_group_binds_all_once() {
+    for atomic_row in [false, true] {
+        let (registry, entries) = staged_fixture(atomic_row, Some(probe_native));
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+        assert_eq!(
+            registry.bound_natives(),
+            [
+                STAGED_A.to_owned(),
+                STAGED_B.to_owned(),
+                STAGED_SINGLE.to_owned()
+            ]
+        );
+        let projected: Vec<String> = registry
+            .groups()
+            .into_iter()
+            .flat_map(|group| group.segments)
+            .map(|segment| match segment {
+                SegmentSpec::Native { step, .. } => step,
+                SegmentSpec::Python { steps } => panic!("unexpected Python stages: {steps:?}"),
+            })
+            .collect();
+        assert_eq!(projected, [STAGED_A, STAGED_B, STAGED_SINGLE]);
+        assert!(registry.statuses().refused_bindings.is_empty());
+    }
+}
+
 #[test]
 fn a_family_gated_native_binds_when_its_family_runs_native() {
     let (registry, entries) = gated_lease();

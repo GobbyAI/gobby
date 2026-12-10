@@ -13,6 +13,15 @@ use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 /// Builds a native step from the lease's context.
 pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;
 
+/// The steps staged together before a native binding is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CohortPolicy {
+    /// The explicit complete set of ordered (group, step) keys.
+    Members(&'static [(&'static str, &'static str)]),
+    /// Every step in the existing worker row.
+    AtomicRow,
+}
+
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
 /// its binding (`None`: no family gate), and whether it binds only on a hub.
 pub struct NativeEntry {
@@ -33,6 +42,8 @@ pub struct NativeEntry {
     /// Whether the owner has a ready receipt for the admitted generation. `None` starts the
     /// group for every admitted generation whose slots succeeded.
     pub ready: Option<ReadyReceipt>,
+    /// `None` leaves this step an independent binding.
+    pub cohort: Option<CohortPolicy>,
 }
 
 impl NativeEntry {
@@ -54,6 +65,7 @@ impl NativeEntry {
             construct,
             cadence: None,
             ready: None,
+            cohort: None,
         }
     }
 
@@ -75,6 +87,7 @@ impl NativeEntry {
             construct,
             cadence: None,
             ready: None,
+            cohort: None,
         }
     }
 
@@ -90,6 +103,22 @@ impl NativeEntry {
     pub const fn ready(self, predicate: ReadyReceipt) -> Self {
         Self {
             ready: Some(predicate),
+            ..self
+        }
+    }
+
+    /// Stage the explicitly named members together.
+    pub const fn cohort(self, members: &'static [(&'static str, &'static str)]) -> Self {
+        Self {
+            cohort: Some(CohortPolicy::Members(members)),
+            ..self
+        }
+    }
+
+    /// Stage the entire existing worker row together.
+    pub const fn atomic_row(self) -> Self {
+        Self {
+            cohort: Some(CohortPolicy::AtomicRow),
             ..self
         }
     }
