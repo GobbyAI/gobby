@@ -102,7 +102,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     let ledger = Ledger::new(context.home().join("hooks/inbox"));
     let claim = match envelope_id {
         None => None,
-        Some(id) => match claim_or_replay(&ledger, id, scope).await {
+        Some(id) => match claim_detached(&ledger, id, scope).await {
             Ok(Claimed::Owned(token)) => Some(Lease {
                 ledger,
                 id: id.to_owned(),
@@ -114,6 +114,13 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
                 return answered(answer::exception(&hook_type, critical, &error.to_string()));
             }
         },
+    };
+    // The claim renews from here, through queued admission, until its worker ends.
+    let renewal = claim.as_ref().map(Lease::renewal);
+    let mut pending = Pending {
+        lease: claim,
+        worker: None,
+        hook_type: hook_type.clone(),
     };
 
     let session = header(headers, SESSION_HEADER)
@@ -127,11 +134,18 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         Some(session) => match door.admission.acquire(session, timeout, deadline).await {
             Some(slot) => Some(slot),
             None => {
-                release(claim).await;
+                release(pending.disarm()).await;
                 return answer::retry("adapter_timeout");
             }
         },
     };
+    if let Some(lease) = &pending.lease
+        && !lease.owned().await
+    {
+        // Another owner holds the envelope now: answer as its duplicate and run nothing.
+        pending.disarm();
+        return answer::duplicate("processing", "duplicate envelope already processing");
+    }
 
     let port: Arc<dyn AdapterExecution> = match context.extension::<AdapterExecutionPort>() {
         Some(port) => Arc::clone(&port.0),
@@ -142,29 +156,62 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         admitted_header: envelope_header.map(str::to_owned),
         platform_session_id: session,
     };
-    let renewal = claim.as_ref().map(Lease::renewal);
-    let mut worker: JoinHandle<Result<AdapterOutcome, AdapterExecutionError>> =
-        tokio::spawn(async move {
-            let _renewal = renewal;
-            let _slot = slot;
-            port.execute(delivery).await
-        });
-    let joined = match tokio::time::timeout_at(deadline, &mut worker).await {
-        Ok(joined) => joined,
-        Err(_) => {
-            if let Some(lease) = claim {
-                tokio::spawn(lease.finalize_late(worker, hook_type));
-            }
-            tracing::warn!(target: LOG, "retrying hook after adapter timeout");
-            return answer::retry("adapter_timeout");
-        }
+    let worker = pending.worker.insert(tokio::spawn(async move {
+        let _renewal = renewal;
+        let _slot = slot;
+        port.execute(delivery).await
+    }));
+    let Ok(joined) = tokio::time::timeout_at(deadline, worker).await else {
+        // Dropping the armed guard hands the worker to its one late finalizer.
+        drop(pending);
+        tracing::warn!(target: LOG, "retrying hook after adapter timeout");
+        return answer::retry("adapter_timeout");
     };
+    let claim = pending.disarm();
     let result = joined.unwrap_or_else(|error| {
         Err(AdapterExecutionError::Failed {
             message: error.to_string(),
         })
     });
     settle(result, claim, &hook_type, critical, live.is_some()).await
+}
+
+/// The request's claim and worker until the request settles them. Dropped while armed (a
+/// timeout, or a request cancelled by its client), it leaves one finalizer: the worker's
+/// late settlement when a worker runs, else the claim's release.
+struct Pending {
+    lease: Option<Lease>,
+    worker: Option<JoinHandle<Result<AdapterOutcome, AdapterExecutionError>>>,
+    hook_type: String,
+}
+
+impl Pending {
+    /// Takes the claim for the request to settle itself.
+    fn disarm(&mut self) -> Option<Lease> {
+        self.worker = None;
+        self.lease.take()
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(target: LOG, "hook envelope {} left to its lease: no runtime", lease.id);
+            return;
+        };
+        match self.worker.take() {
+            Some(worker) => {
+                let hook_type = std::mem::take(&mut self.hook_type);
+                runtime.spawn(lease.finalize_late(worker, hook_type));
+            }
+            None => {
+                runtime.spawn(lease.release());
+            }
+        }
+    }
 }
 
 /// The in-time answer to one adapter run. Every error class is named, so `Unavailable`
@@ -302,6 +349,25 @@ enum Claimed {
     Answer(Response<Body>),
 }
 
+/// Runs [`claim_or_replay`] on a task of its own. Ledger writes finish on a blocking thread
+/// even when the request is dropped, so a claim taken for a request that is gone would
+/// otherwise outlive it while its owner process lives; the task releases that claim.
+async fn claim_detached(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Claimed> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let (ledger, id) = (ledger.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let claimed = claim_or_replay(&ledger, &id, scope).await;
+        if let Err(Ok(Claimed::Owned(token))) = sender.send(claimed)
+            && let Err(error) = ledger.release(&id, &token).await
+        {
+            tracing::warn!(target: LOG, "failed to release abandoned hook envelope {id}: {error}");
+        }
+    });
+    receiver
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("hook envelope claim task ended")))
+}
+
 /// Claims the envelope, or answers its replay or its duplicate refusal.
 async fn claim_or_replay(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Claimed> {
     if let Some(token) = ledger.claim(id).await? {
@@ -352,6 +418,17 @@ impl Lease {
                 }
             }
         }))
+    }
+
+    /// Whether this request still owns the envelope; renewing proves it.
+    async fn owned(&self) -> bool {
+        match self.ledger.renew(&self.id, &self.token).await {
+            Ok(owned) => owned,
+            Err(error) => {
+                tracing::warn!(target: LOG, "hook envelope {} ownership check failed: {error}", self.id);
+                false
+            }
+        }
     }
 
     async fn release(self) {
