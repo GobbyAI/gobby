@@ -7,11 +7,12 @@
 //! a run database follow (red 2b-door). Rows Python recorded over a synthetic adapter wait
 //! for the scripted dispatch port (red 2b-seam).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderValue, Request, Response};
@@ -21,17 +22,22 @@ use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
     config_channel,
 };
-use gobby_core::hook_ledger::Ledger;
+use gobby_core::hook_ledger::{ENVELOPE_PROCESSING_LEASE_TTL_SECONDS, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::selectable;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
-use serde_json::{Value, json};
+use gobby_ingress::adapter_execution::{
+    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdmittedDelivery,
+};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -83,30 +89,39 @@ fn known_key() -> String {
     api_key_format::encode(&[7; 32])
 }
 
-fn context(home: &Path, serve_pool: Option<Arc<Pool>>) -> FamilyContext {
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+/// What a test door's context carries beyond the defaults.
+#[derive(Default)]
+struct DoorParts {
+    serve_pool: Option<Arc<Pool>>,
+    extensions: ContextExtensions,
+    config: Option<ConfigEpoch>,
+}
+
+fn context(home: &Path, parts: DoorParts) -> FamilyContext {
+    let epoch = parts.config.unwrap_or_else(ConfigEpoch::unpublished);
+    let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
         lease: None,
         budget: None,
-        serve_pool,
+        serve_pool: parts.serve_pool,
         config,
         home: home.to_path_buf(),
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
-        extensions: ContextExtensions::new(),
+        extensions: parts.extensions,
     })
 }
 
 /// The front door with the hooks family routed Native over `home`.
 fn door(home: &Path, resolver: Arc<RemoteKey>) -> FrontDoor {
-    pooled_door(home, resolver, None)
+    door_with(home, resolver, DoorParts::default())
 }
 
-/// The hooks-Native door whose context carries `serve_pool`.
-fn pooled_door(home: &Path, resolver: Arc<RemoteKey>, serve_pool: Option<Arc<Pool>>) -> FrontDoor {
+/// The hooks-Native door whose context carries `parts`.
+fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -117,7 +132,7 @@ fn pooled_door(home: &Path, resolver: Arc<RemoteKey>, serve_pool: Option<Arc<Poo
     );
     let backend: SocketAddr = BACKEND.parse().expect("the backend address");
     let mut state = FrontDoorState::new(backend, BackendState::Down, auth);
-    state.context = Arc::new(context(home, serve_pool));
+    state.context = Arc::new(context(home, parts));
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);
     let table = RouteTable::new(&families, &routes, &state);
@@ -581,7 +596,14 @@ fn five_cli_decisions_and_git_exit_codes() {
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        let door = pooled_door(&home.path, unkeyed_resolver(), Some(run_pool(run.url())));
+        let door = door_with(
+            &home.path,
+            unkeyed_resolver(),
+            DoorParts {
+                serve_pool: Some(run_pool(run.url())),
+                ..DoorParts::default()
+            },
+        );
         let peer: SocketAddr = PEER.parse().expect("the peer address");
         let mut rows = Rows::default();
         let deliver = async |envelope_id: &str, body: Value| {
@@ -701,4 +723,493 @@ async fn absent_manager_answers_retry_unavailable() {
         observe(response).await,
     );
     rows.finish();
+}
+
+// Red 2b-seam: rows Python recorded over a synthetic adapter. A scripted binding of the
+// adapter execution port stands in for the CLI adapter, so each row also asserts how many
+// times the door ran it (the corpus's adapter_calls).
+
+/// One scripted adapter outcome.
+enum Step {
+    Fail(AdapterExecutionError),
+    /// Answers only after `Duration`, past any short adapter deadline.
+    Stall(Duration),
+    /// Signals `started`, then runs until the test opens the gate.
+    Gated(Arc<Gate>),
+}
+
+/// A worker the test holds open: it answers `{"continue": true}`, or fails when `fails`.
+#[derive(Default)]
+struct Gate {
+    started: Notify,
+    release: Notify,
+    fails: bool,
+}
+
+impl Gate {
+    fn new(fails: bool) -> Arc<Self> {
+        Arc::new(Self {
+            fails,
+            ..Self::default()
+        })
+    }
+
+    /// Waits a bounded time, so a red door that never runs the adapter fails instead of hanging.
+    async fn wait_started(&self) {
+        tokio::time::timeout(BOUND, self.started.notified())
+            .await
+            .expect("the gated worker never started");
+    }
+
+    fn open(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// The longest any red wait may take before it fails.
+const BOUND: Duration = Duration::from_secs(10);
+
+/// Answers deliveries in order from its script, then `{"continue": true}`; counts every run.
+struct ScriptedAdapter {
+    calls: AtomicUsize,
+    script: Mutex<VecDeque<Step>>,
+    /// The admitted envelope header and platform session of each delivery, in run order.
+    seen: Mutex<Vec<(Option<String>, Option<String>)>>,
+}
+
+impl ScriptedAdapter {
+    fn new(steps: impl IntoIterator<Item = Step>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            script: Mutex::new(steps.into_iter().collect()),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn seen(&self) -> Vec<(Option<String>, Option<String>)> {
+        self.seen.lock().expect("the deliveries").clone()
+    }
+}
+
+fn continue_answer() -> Map<String, Value> {
+    let mut answer = Map::new();
+    answer.insert("continue".into(), Value::Bool(true));
+    answer
+}
+
+impl AdapterExecution for ScriptedAdapter {
+    fn execute(
+        &self,
+        delivery: AdmittedDelivery,
+    ) -> BoxFut<'_, Result<Map<String, Value>, AdapterExecutionError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen
+            .lock()
+            .expect("the deliveries")
+            .push((delivery.admitted_header, delivery.platform_session_id));
+        let step = self.script.lock().expect("the script").pop_front();
+        Box::pin(async move {
+            match step {
+                None => Ok(continue_answer()),
+                Some(Step::Fail(error)) => Err(error),
+                Some(Step::Stall(delay)) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(continue_answer())
+                }
+                Some(Step::Gated(gate)) => {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                    if gate.fails {
+                        Err(AdapterExecutionError::Failed {
+                            message: "synthetic worker failure".into(),
+                        })
+                    } else {
+                        Ok(continue_answer())
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// A hooks-Native door whose adapter execution port is `adapter`, with `values` published.
+fn scripted_door(home: &Path, adapter: Arc<ScriptedAdapter>, values: Value) -> FrontDoor {
+    let mut extensions = ContextExtensions::new();
+    extensions.insert(AdapterExecutionPort(adapter));
+    let Value::Object(values) = values else {
+        panic!("config values must be an object");
+    };
+    door_with(
+        home,
+        unkeyed_resolver(),
+        DoorParts {
+            extensions,
+            config: Some(ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(values),
+            }),
+            ..DoorParts::default()
+        },
+    )
+}
+
+/// A row's status and body plus the adapter runs seen so far.
+async fn observe_with_calls(response: Response<Body>, adapter: &ScriptedAdapter) -> Value {
+    with_adapter_calls(observe(response).await, adapter)
+}
+
+fn with_adapter_calls(mut observed: Value, adapter: &ScriptedAdapter) -> Value {
+    observed["adapter_calls"] = json!(adapter.calls());
+    observed
+}
+
+/// The three adapter-raised retry classes: each answers 503 retry and runs the adapter once.
+/// `preflight_timeout` is held with the AGY rows, so the counts start at the adapter timeout.
+#[tokio::test]
+async fn adapter_retry_classes_answer_retry() {
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([
+        Step::Stall(Duration::from_secs(5)),
+        Step::Fail(AdapterExecutionError::AgentRunIdentityPending {
+            reason: "synthetic identity pending".into(),
+        }),
+        Step::Fail(AdapterExecutionError::DaemonNotReady {
+            reason: "synthetic daemon start".into(),
+        }),
+    ]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 0.2}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let mut rows = Rows::default();
+    for name in [
+        "adapter_timeout",
+        "agent_run_identity_pending",
+        "daemon_not_ready",
+    ] {
+        let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+        let envelope_id = format!("n-1767225600000-fixture-retry-{name}");
+        let response = door
+            .handle(hook_post(&envelope_id, &body, None), peer, false)
+            .await;
+        rows.check(
+            name,
+            retry[name].clone(),
+            observe_with_calls(response, &adapter).await,
+        );
+    }
+    rows.finish();
+}
+
+/// Writes a processed STOP marker whose hold was recorded `age` ago.
+fn stop_marker(home: &Home, envelope_id: &str, age: time::Duration) {
+    let processed_at = (time::OffsetDateTime::now_utc() - age)
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("an RFC 3339 time");
+    let marker = json!({
+        "envelope_id": envelope_id,
+        "status": "processed",
+        "hook_type": "Stop",
+        "processed_at": processed_at,
+        "response": {"decision": "block", "reason": "synthetic stop hold"},
+    });
+    std::fs::write(home.marker_path(envelope_id), marker.to_string()).expect("the STOP marker");
+}
+
+/// A first delivery runs the adapter and its replay does not; a STOP hold past the replay
+/// grace, or recorded before the stop epoch, is dropped and the adapter runs again.
+#[tokio::test]
+async fn adapter_runs_first_delivery_and_expired_stops() {
+    let markers = corpus_rows("execute_markers");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let grace = "n-1767225600000-fixture-stop-grace";
+    let epoch = "n-1767225600000-fixture-stop-epoch";
+    stop_marker(&home, grace, time::Duration::seconds(120));
+    stop_marker(&home, epoch, time::Duration::seconds(81));
+    let adapter = ScriptedAdapter::new([]);
+    let door = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let mut rows = Rows::default();
+    for (name, envelope_id, hook_type) in [
+        (
+            "first_delivery",
+            "n-1767225600000-fixture-terminal",
+            "Notification",
+        ),
+        (
+            "duplicate_terminal_response",
+            "n-1767225600000-fixture-terminal",
+            "Notification",
+        ),
+        ("stop_grace_elapsed", grace, "Stop"),
+        ("stop_before_epoch", epoch, "Stop"),
+    ] {
+        if name == "stop_before_epoch" {
+            home.ledger()
+                .bump_stop_epoch(Some(
+                    time::OffsetDateTime::now_utc() - time::Duration::seconds(80),
+                ))
+                .await
+                .expect("the stop epoch");
+        }
+        let body = envelope(HUB_MACHINE_ID, json!(hook_type));
+        let response = door
+            .handle(hook_post(envelope_id, &body, None), peer, false)
+            .await;
+        rows.check(
+            name,
+            markers[name].clone(),
+            observe_with_calls(response, &adapter).await,
+        );
+    }
+    rows.finish();
+}
+
+const SESSION_HEADER: &str = "x-gobby-session-id";
+
+/// A hook post that names its platform session, so the door admits it per session.
+fn session_post(envelope_id: &str, body: &Value, session: &str) -> Request<Body> {
+    let mut request = hook_post(envelope_id, body, None);
+    request.headers_mut().insert(
+        SESSION_HEADER,
+        HeaderValue::from_str(session).expect("a session header"),
+    );
+    request
+}
+
+/// A recorded row's status and body, with the adapter call count this sequence expects.
+fn with_calls(row: &Value, calls: usize) -> Value {
+    json!({"status": row["status"], "body": row["body"], "adapter_calls": calls})
+}
+
+/// Redelivers `envelope_id` while the door answers 409 processing, then returns the answer
+/// that follows; bounded so a lease that is never finalized fails the test.
+async fn redeliver_until_settled(
+    door: &FrontDoor,
+    envelope_id: &str,
+    session: &str,
+    adapter: &ScriptedAdapter,
+) -> Value {
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let processing = corpus_rows("execute_markers")["processing"].clone();
+    let deadline = tokio::time::Instant::now() + BOUND;
+    loop {
+        let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+        let response = door
+            .handle(session_post(envelope_id, &body, session), peer, false)
+            .await;
+        let observed = observe(response).await;
+        if observed["status"] != processing["status"] || observed["body"] != processing["body"] {
+            return with_adapter_calls(observed, adapter);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{envelope_id} stayed processing after its worker exited"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One admitted delivery reaches the bound adapter once, carrying its envelope id and session.
+#[tokio::test]
+async fn forced_native_admission_runs_adapter() {
+    let markers = corpus_rows("execute_markers");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 5.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let envelope_id = "n-1767225600000-fixture-forced-native";
+    let session = "synthetic-forced-native-session";
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let response = door
+        .handle(session_post(envelope_id, &body, session), peer, false)
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        markers["first_delivery"],
+        "the first delivery runs the adapter once"
+    );
+    assert_eq!(
+        adapter.seen(),
+        vec![(Some(envelope_id.to_owned()), Some(session.to_owned()))],
+        "the adapter receives the admitted envelope id and platform session"
+    );
+}
+
+/// A worker that outlives its request keeps the envelope lease past the lease TTL, then one
+/// finalizer settles it: a completed worker's answer replays, a failed worker's claim is
+/// released and the next delivery runs again.
+#[tokio::test]
+async fn late_worker_keeps_then_finalizes_lease() {
+    let markers = corpus_rows("execute_markers");
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let completes = Gate::new(false);
+    let fails = Gate::new(true);
+    let adapter = ScriptedAdapter::new([
+        Step::Gated(Arc::clone(&completes)),
+        Step::Gated(Arc::clone(&fails)),
+    ]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 0.2}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+
+    let kept = "n-1767225600000-fixture-late-kept";
+    let kept_session = "synthetic-late-kept-session";
+    let response = door
+        .handle(session_post(kept, &body, kept_session), peer, false)
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        retry["adapter_timeout"],
+        "the request departs at its deadline"
+    );
+    completes.wait_started().await;
+    // Past the lease TTL the live worker still owns the envelope, so nothing reclaims it.
+    tokio::time::sleep(Duration::from_secs_f64(
+        ENVELOPE_PROCESSING_LEASE_TTL_SECONDS + 1.0,
+    ))
+    .await;
+    let response = door
+        .handle(session_post(kept, &body, kept_session), peer, false)
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&markers["processing"], 1),
+        "a redelivery during the late worker finds the lease held"
+    );
+    completes.open();
+    assert_eq!(
+        redeliver_until_settled(&door, kept, kept_session, &adapter).await,
+        with_calls(&markers["duplicate_terminal_response"], 1),
+        "the finalizer records the late worker's answer for replay"
+    );
+
+    let released = "n-1767225600000-fixture-late-released";
+    let released_session = "synthetic-late-released-session";
+    let response = door
+        .handle(session_post(released, &body, released_session), peer, false)
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&retry["adapter_timeout"], 2),
+        "the failing worker's request departs at its deadline"
+    );
+    fails.wait_started().await;
+    fails.open();
+    assert_eq!(
+        redeliver_until_settled(&door, released, released_session, &adapter).await,
+        with_calls(&markers["first_delivery"], 3),
+        "the finalizer releases a failed worker's claim, so the redelivery runs again"
+    );
+}
+
+/// A wedged worker holds its session's admission until it has outlived two adapter
+/// timeouts; then the watchdog abandons it and the session's next hook is admitted.
+#[tokio::test]
+async fn wedged_holder_abandoned_after_two_timeouts_admits_next_hook() {
+    let markers = corpus_rows("execute_markers");
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let wedged = Gate::new(false);
+    let adapter = ScriptedAdapter::new([Step::Gated(Arc::clone(&wedged))]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 0.2}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let session = "synthetic-wedged-session";
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+
+    let response = door
+        .handle(
+            session_post("n-1767225600000-fixture-wedged", &body, session),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        retry["adapter_timeout"],
+        "the wedged worker's request departs at its deadline"
+    );
+    wedged.wait_started().await;
+
+    // The wedged worker still holds the slot, so the next hook waits out its own
+    // deadline in admission and never reaches the adapter.
+    let response = door
+        .handle(
+            session_post("n-1767225600000-fixture-wedged-queued", &body, session),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&retry["adapter_timeout"], 1),
+        "a hook queued behind the wedged holder times out in admission"
+    );
+
+    // Once the holder has outlived two timeouts the watchdog abandons it. Python's watchdog
+    // ticks every 5 s; BOUND covers that cadence.
+    let deadline = tokio::time::Instant::now() + BOUND;
+    let mut attempt = 0;
+    let admitted = loop {
+        attempt += 1;
+        let envelope_id = format!("n-1767225600000-fixture-wedged-next-{attempt}");
+        let response = door
+            .handle(session_post(&envelope_id, &body, session), peer, false)
+            .await;
+        let observed = observe_with_calls(response, &adapter).await;
+        if observed["status"] != retry["adapter_timeout"]["status"]
+            || observed["body"] != retry["adapter_timeout"]["body"]
+        {
+            break observed;
+        }
+        assert_eq!(
+            observed["adapter_calls"],
+            json!(1),
+            "no queued hook reaches the adapter while the holder is wedged"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the wedged holder was never abandoned"
+        );
+    };
+    assert_eq!(
+        admitted,
+        with_calls(&markers["first_delivery"], 2),
+        "the next hook is admitted once the wedged holder is abandoned"
+    );
+
+    // The abandoned worker exiting later releases nothing twice; the session keeps admitting.
+    wedged.open();
+    let response = door
+        .handle(
+            session_post("n-1767225600000-fixture-wedged-final", &body, session),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&markers["first_delivery"], 3),
+        "the session admits again after the abandoned worker exits"
+    );
 }
