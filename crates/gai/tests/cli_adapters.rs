@@ -6,9 +6,11 @@ include!("cli_adapters/support.rs");
 #[tokio::test]
 async fn claude_adapter_matches_python() {
     let model = "claude-sonnet-4-6";
+    // Pinned SDK _internal/query.py:124, 231-279, 320-328: the adapter writes the initialize
+    // control request first and sends the user line only after the matching reply.
     let fixture = Fixture::new(
         "claude",
-        "launch *\nstdout {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"The synthetic fixture is ready.\",\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}\nread-stdin\nexit 0\n",
+        "launch *\nreply-json {\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$request_id\",\"response\":{}}}\nstdout {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"The synthetic fixture is ready.\",\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}\nread-stdin\nexit 0\n",
     );
     // Python: src/gobby/llm/claude_payloads.py:20-77.
     let usage = json!({
@@ -40,8 +42,9 @@ async fn claude_adapter_matches_python() {
         .expect("UTF-8 user input")
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("JSON input line"))
-        .filter(|line| line.get("type") == Some(&json!("user")))
         .collect();
+    // The initialize request was the first line and the reply step consumed it, so the rest of
+    // standard input is the user line alone.
     assert!(
         users
             == [json!({
@@ -51,6 +54,29 @@ async fn claude_adapter_matches_python() {
                 "parent_tool_use_id": null,
             })],
         "exact synthetic user message"
+    );
+}
+
+#[tokio::test]
+async fn claude_adapter_fails_without_initialize_reply() {
+    // Pinned SDK _internal/query.py:231-279: the initialize request must be answered before the
+    // user line is written; a child whose output ends without the reply fails the generation.
+    let fixture = Fixture::new(
+        "claude",
+        "launch *\nstdout {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"The synthetic fixture is ready.\"}\nexit 0\n",
+    );
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some("claude".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        result.is_err(),
+        "a child that never answers initialize must fail"
     );
 }
 
