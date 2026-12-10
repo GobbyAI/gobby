@@ -1,8 +1,16 @@
 //! Lane-local team worktree adoption inspection seam and shared Git hygiene.
 
 use gobby_core::deployment::resolve_user_path;
+use gobby_core::git_child::{GitChildError, GitOutput, run_git};
 use serde_json::Value;
-use std::{fs, io, path::Path, process::Command};
+use std::{ffi::OsString, fs, io, path::Path, process::Command, time::Duration};
+
+// Matches daemon_git.run's default timeout (src/gobby/utils/daemon_git.py).
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+#[path = "tree_adoption/tests.rs"]
+mod tests;
 
 /// Recorded facts the adoption policy consumes before inspecting the checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,28 +41,41 @@ pub async fn adoption_refusal(
     let checkout = tree.worktree_path.clone();
     let main = main_path.to_owned();
     let task = tokio::task::spawn_blocking(move || {
-        let worktree = Path::new(&checkout);
-        let status = Command::new("git")
-            .current_dir(worktree)
-            .args(["status", "--porcelain"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .ok()
-            .filter(|result| result.status.success())
-            .and_then(|result| String::from_utf8(result.stdout).ok());
-        let Some(status) = status else {
-            return Some("its status could not be read".into());
-        };
-        if blocking_status_lines(&status, worktree, Some(Path::new(&main))).is_empty() {
-            None
-        } else {
-            Some("it has uncommitted changes".into())
-        }
+        status_refusal(
+            Path::new(&checkout),
+            Path::new(&main),
+            STATUS_TIMEOUT,
+            run_git,
+        )
     });
     match task.await {
         Ok(refusal) => refusal,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => Some("its status could not be read".into()),
+    }
+}
+
+fn status_refusal(
+    worktree: &Path,
+    main: &Path,
+    _timeout: Duration,
+    _run: impl FnOnce(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>,
+) -> Option<String> {
+    let status = Command::new("git")
+        .current_dir(worktree)
+        .args(["status", "--porcelain"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()
+        .filter(|result| result.status.success())
+        .and_then(|result| String::from_utf8(result.stdout).ok());
+    let Some(status) = status else {
+        return Some("its status could not be read".into());
+    };
+    if blocking_status_lines(&status, worktree, Some(main)).is_empty() {
+        None
+    } else {
+        Some("it has uncommitted changes".into())
     }
 }
 
