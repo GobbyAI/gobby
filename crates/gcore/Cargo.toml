@@ -20,7 +20,7 @@ postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep
 falkor = ["dep:redis"]
 qdrant = ["dep:reqwest", "dep:urlencoding"]
 indexing = ["dep:ignore"]
-search = []
+search = ["dep:icu_casemap"]
 # Enables the in-memory graph analytics module; no optional dependency is needed.
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
@@ -35,6 +35,7 @@ hook-ledger = ["dep:time", "dep:tokio"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
+icu_casemap = { version = "~2.1", optional = true }
 anyhow = "1"
 crc32fast = "1"
 dirs = "6"
@@ -90,6 +91,7 @@ axum = { version = "0.8", default-features = false, optional = true }
 # The Vite server's: the job object that holds its tree, and the owners of listening ports.
 # The hook ledger's: LockFileEx and process start times.
 # The ACP client's Windows leg: owner-only pipe and staging ACLs, the job-object watchdog.
+# The process birth identity probe.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",
@@ -120,6 +122,11 @@ gobby-test-support = { path = "../gtest-support" }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "keyword_backend"
+path = "tests/keyword_backend.rs"
+required-features = ["search"]
 
 [[test]]
 name = "catalog_manifest_freshness"

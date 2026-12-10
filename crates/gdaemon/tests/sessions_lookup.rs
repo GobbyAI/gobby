@@ -1,0 +1,697 @@
+//! Native Sessions lookup contracts over synthetic callers and isolated hub rows.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::json::{Json, RAW_CANONICAL, dumps};
+use gobby_core::mcp::ToolContext;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::front_door::cors::CorsPolicy;
+use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tower_service::Service;
+
+use super::fixture_database::migrated_database;
+
+const PROJECT: &str = "51000000-0000-4000-8000-000000000001";
+const AWAY: &str = "51000000-0000-4000-8000-000000000002";
+const SESSION: &str = "52000000-0000-4000-8000-000000000001";
+const AWAY_SESSION: &str = "52000000-0000-4000-8000-000000000002";
+const USER: &str = "53000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "54000000-0000-4000-8000-000000000001";
+const CURRENT: &str = "/api/sessions/find_current";
+const TERMINAL: &str = "/api/sessions/find_by_terminal_context";
+const ORIGIN: &str = "http://localhost:5173";
+const MCP_SERVER: &str = "gobby-sessions";
+const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3/");
+
+fn recording(name: &str) -> Value {
+    let bytes = std::fs::read(format!("{RECORDINGS}{name}.json")).expect("Sessions recording");
+    serde_json::from_slice(&bytes).expect("valid Session recording")
+}
+
+fn key() -> Caller {
+    Caller::ApiKey {
+        user_id: USER.into(),
+        machine_id: MACHINE.into(),
+        key_id: "synthetic".into(),
+    }
+}
+
+fn confined() -> Caller {
+    Caller::BrowserConfined(Confinement {
+        user_id: USER.into(),
+        project_id: PROJECT.into(),
+        session_id: None,
+        run_id: None,
+        expires_at: i64::MAX,
+    })
+}
+
+fn agent() -> Caller {
+    Caller::Agent(AgentClaims {
+        kind: "session".into(),
+        session_id: SESSION.into(),
+        project_id: PROJECT.into(),
+        machine_id: MACHINE.into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    })
+}
+
+fn fixture(duplicate: bool, test: impl AsyncFnOnce(Arc<Pool>)) {
+    let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated hub");
+    let database = migrated_database(&guard).expect("migrate the disposable Sessions database");
+    {
+        let mut client = connect_readwrite_without_grant(database.url()).expect("open fixture");
+        client.batch_execute(&format!(r#"
+            INSERT INTO users (id, email, name, password_hash)
+            VALUES ('{USER}', 'sessions-lookup@example.test', 'Synthetic', 'synthetic');
+            INSERT INTO machines (id, hostname, owner_user_id)
+            VALUES ('{MACHINE}', 'sessions-lookup', '{USER}');
+            INSERT INTO projects (id, name)
+            VALUES ('{PROJECT}', 'lookup-home'), ('{AWAY}', 'lookup-away');
+            INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, terminal_context)
+            SELECT row_id::uuid, 'lookup-twin', '{MACHINE}', 'claude', project_id::uuid, 1, 'active',
+                   '{{"parent_pid":424242,"tmux_pane":"%synthetic"}}'::jsonb
+            FROM (VALUES ('{SESSION}', '{PROJECT}'), ('{AWAY_SESSION}', '{AWAY}')) AS rows(row_id, project_id);
+        "#)).expect("seed projects sharing external and terminal identities");
+        if duplicate {
+            client.batch_execute(&format!("DROP INDEX idx_sessions_unique;
+                INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+                VALUES ('52000000-0000-4000-8000-000000000003', 'lookup-twin', '{MACHINE}', 'claude', '{PROJECT}', 2);"))
+                .expect("model duplicate canonical identity in the disposable database");
+        }
+    }
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-sessions-lookup".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("pool for the isolated Sessions database"),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("Sessions test runtime")
+        .block_on(test(pool));
+    database
+        .teardown()
+        .expect("drop the Sessions test database");
+}
+
+fn native_router(pool: &Arc<Pool>) -> Router {
+    gobby_sessions::http::lookup_router(Arc::clone(pool))
+}
+
+async fn post(router: &Router, path: &str, caller: Admission, body: &Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(caller)
+        .body(Body::from(body.to_string()))
+        .expect("native lookup request");
+    let reply = router
+        .clone()
+        .call(request)
+        .await
+        .expect("native lookup router");
+    let (parts, body) = reply.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.expect("lookup body");
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("lookup response is JSON")
+    };
+    (parts.status, body)
+}
+
+fn current(project: Option<&str>, external_id: &str) -> Value {
+    let mut body = json!({"external_id": external_id, "source": "claude"});
+    if let Some(project) = project {
+        body["project_id"] = json!(project);
+    }
+    body
+}
+
+fn assert_found((status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::OK, "lookup response: {body}");
+    assert_eq!(
+        body["session"]["id"], SESSION,
+        "lookup returns the exact home row"
+    );
+}
+
+fn assert_recorded_refusal((status, body): (StatusCode, Value), name: &str) {
+    let expected = recording(name);
+    assert_eq!(
+        json!(status.as_u16()),
+        expected["response"]["status"],
+        "{name}"
+    );
+    assert_eq!(body, expected["response"]["body"], "{name}");
+}
+
+#[test]
+fn find_current_ambiguity_is_internal_error() {
+    fixture(true, async |pool| {
+        let router = native_router(&pool);
+        let caller = Admission::Admitted(key());
+        let ambiguous = post(
+            &router,
+            CURRENT,
+            caller.clone(),
+            &current(Some(PROJECT), "lookup-twin"),
+        )
+        .await;
+        let missing = post(
+            &router,
+            CURRENT,
+            caller,
+            &current(Some(PROJECT), "lookup-missing"),
+        )
+        .await;
+        assert_eq!(
+            ambiguous,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"detail": "Internal server error"})
+            )
+        );
+        assert_eq!(missing, (StatusCode::OK, json!({"session": null})));
+    });
+}
+
+#[test]
+fn sessions_admission_matches_matrix() {
+    fixture(false, async |pool| {
+        let router = native_router(&pool);
+        let home = current(Some(PROJECT), "lookup-twin");
+        let missing = post(&router, CURRENT, Admission::Unauthenticated, &home).await;
+        let agent_refusal = post(&router, CURRENT, Admission::Admitted(agent()), &home).await;
+        let Caller::Agent(claims) = agent() else {
+            unreachable!("agent() builds an agent caller")
+        };
+        let renewal = post(
+            &router,
+            CURRENT,
+            Admission::Admitted(Caller::AgentRenewal(claims)),
+            &home,
+        )
+        .await;
+        let foreign = post(
+            &router,
+            CURRENT,
+            Admission::Admitted(confined()),
+            &current(Some(AWAY), "lookup-twin"),
+        )
+        .await;
+        assert_eq!(
+            pool.status().size,
+            0,
+            "refused lookups open no hub connection"
+        );
+        let result = post(&router, CURRENT, Admission::Admitted(key()), &home).await;
+        assert_found(result);
+        assert_recorded_refusal(
+            missing,
+            "sessions_http_admission_post_sessions_find_current_none",
+        );
+        assert_recorded_refusal(
+            agent_refusal,
+            "sessions_http_admission_post_sessions_find_current_agent_token",
+        );
+        // A renewal bearer authenticates only the runtime handshake; Sessions refuses it as it
+        // refuses the agent token it renews.
+        assert_recorded_refusal(
+            renewal,
+            "sessions_http_admission_post_sessions_find_current_agent_token",
+        );
+        assert_recorded_refusal(
+            foreign,
+            "sessions_http_admission_post_sessions_find_current_managed_cookie",
+        );
+        let cors = CorsPolicy::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, ORIGIN.parse().expect("fixture origin"));
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            "POST".parse().expect("fixture method"),
+        );
+        let ok = cors.preflight(&headers);
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], ORIGIN);
+        headers.insert(
+            header::ORIGIN,
+            "https://outside.example.test"
+                .parse()
+                .expect("fixture origin"),
+        );
+        let refused = cors.preflight(&headers);
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            !refused
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+    });
+}
+
+async fn confined_replies(
+    pool: &Arc<Pool>,
+    path: &str,
+    body: Value,
+) -> ((StatusCode, Value), (StatusCode, Value)) {
+    let router = native_router(pool);
+    let admitted = Admission::Admitted(confined());
+    let mut foreign_body = body.clone();
+    foreign_body["project_id"] = json!(AWAY);
+    let foreign = post(&router, path, admitted.clone(), &foreign_body).await;
+    assert_eq!(
+        pool.status().size,
+        0,
+        "foreign selectors are refused before hub access"
+    );
+    let home = post(&router, path, admitted, &body).await;
+    (home, foreign)
+}
+
+#[test]
+fn confined_find_current_uses_verified_project() {
+    fixture(false, async |pool| {
+        let (home, foreign) = confined_replies(&pool, CURRENT, current(None, "lookup-twin")).await;
+        assert_eq!(
+            home.0,
+            StatusCode::OK,
+            "current lookup response: {}",
+            home.1
+        );
+        assert_eq!(home.1["session"]["id"], SESSION);
+        assert_recorded_refusal(
+            foreign,
+            "sessions_http_admission_post_sessions_find_current_managed_cookie",
+        );
+    });
+}
+
+#[test]
+fn confined_find_terminal_context_uses_verified_project() {
+    fixture(false, async |pool| {
+        let mut body =
+            recording("sessions_http_find_by_terminal_context")["request"]["body"].clone();
+        body.as_object_mut()
+            .expect("terminal request object")
+            .remove("project_id");
+        let (home, foreign) = confined_replies(&pool, TERMINAL, body).await;
+        assert_eq!(
+            home.0,
+            StatusCode::OK,
+            "terminal lookup response: {}",
+            home.1
+        );
+        assert_eq!(home.1["session"]["id"], SESSION);
+        assert_recorded_refusal(
+            foreign,
+            "sessions_http_admission_post_sessions_find_by_terminal_context_managed_cookie",
+        );
+    });
+}
+
+#[test]
+fn agent_token_keeps_python_mcp_admission() {
+    fixture(false, async |pool| {
+        let refusal = post(
+            &native_router(&pool),
+            CURRENT,
+            Admission::Admitted(agent()),
+            &current(Some(PROJECT), "lookup-twin"),
+        )
+        .await;
+        let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool,
+        })
+        .expect("production MCP registry");
+        let expected = recording("sessions_mcp_get_current_session");
+        let mut args = expected["invocation"]["arguments"].clone();
+        args["external_id"] = json!("lookup-twin");
+        let reply = registry
+            .call(
+                MCP_SERVER,
+                "get_current_session",
+                ToolContext {
+                    session_id: Some(SESSION.into()),
+                    project_id: Some(PROJECT.into()),
+                    machine_id: Some(MACHINE.into()),
+                    ..ToolContext::default()
+                },
+                args,
+            )
+            .await
+            .expect("the admitted agent lookup reaches a native candidate");
+        assert_eq!(reply["found"], expected["response"]["result"]["found"]);
+        assert_eq!(reply["session_id"], SESSION);
+        assert_eq!(reply["project_id"], PROJECT);
+        assert_recorded_refusal(
+            refusal,
+            "sessions_http_admission_post_sessions_find_current_agent_token",
+        );
+    });
+}
+
+#[test]
+fn api_key_keeps_python_unconfined_project_lookup() {
+    fixture(false, async |pool| {
+        let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool,
+        })
+        .expect("production MCP registry");
+        let expected = recording("sessions_mcp_get_session");
+        let reply = registry
+            .call(
+                MCP_SERVER,
+                "get_session",
+                ToolContext {
+                    session_id: Some(SESSION.into()),
+                    project_id: Some(PROJECT.into()),
+                    principal: Some(USER.into()),
+                    machine_id: Some(MACHINE.into()),
+                    ..ToolContext::default()
+                },
+                json!({"session_id": AWAY_SESSION}),
+            )
+            .await
+            .expect("the admitted API key lookup reaches a native candidate");
+        assert_eq!(reply["found"], expected["response"]["result"]["found"]);
+        assert_eq!(reply["id"], AWAY_SESSION);
+        assert_eq!(reply["project_id"], AWAY);
+    });
+}
+
+#[test]
+fn get_session_lists_task_refs_by_role() {
+    fixture(false, async |pool| {
+        pool.get()
+            .await
+            .expect("fixture connection")
+            .batch_execute(&format!(
+                "INSERT INTO tasks (id, project_id, title, seq_num, created_in_session_id)
+                 VALUES ('55000000-0000-4000-8000-000000000001', '{PROJECT}', 'later', 9, '{SESSION}'),
+                        ('55000000-0000-4000-8000-000000000002', '{AWAY}', 'sooner', 4, '{SESSION}'),
+                        ('55000000-0000-4000-8000-000000000003', '{PROJECT}', 'unnumbered', NULL, '{SESSION}');"
+            ))
+            .await
+            .expect("seed created tasks");
+        let registry = production_registry(&mut ServeDeps {
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                tokio::sync::watch::channel(None).1,
+            ),
+            services: &mut gobby_core::family::Extensions::new(),
+            pool,
+        })
+        .expect("production MCP registry");
+        let reply = registry
+            .call(
+                MCP_SERVER,
+                "get_session",
+                ToolContext::default(),
+                json!({"session_id": SESSION}),
+            )
+            .await
+            .expect("session with task refs");
+        assert_eq!(reply["created_task_refs"], json!([4, 9]));
+        assert_eq!(reply["claimed_task_refs"], json!([]));
+        assert_eq!(reply["closed_task_refs"], json!([]));
+    });
+}
+
+#[tokio::test]
+async fn native_schemas_match_the_recorded_hashes() {
+    let pool = Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-sessions-schema".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .expect("lazy pool");
+    let registry = production_registry(&mut ServeDeps {
+        composer_release: None,
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
+        services: &mut gobby_core::family::Extensions::new(),
+        pool: Arc::new(pool),
+    })
+    .expect("production MCP registry");
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(format!("{RECORDINGS}../sessions_mcp_schema_hashes.json"))
+            .expect("recorded schema hashes"),
+    )
+    .expect("valid schema hashes");
+    for (name, read_only) in [
+        ("get_session", true),
+        ("get_current_session", true),
+        ("register_session", false),
+        ("hold_session_claims", false),
+        ("release_session_claims_hold", false),
+        ("feedback", false),
+        ("get_handoff", false),
+        ("set_handoff", false),
+    ] {
+        let tool = registry.tool(MCP_SERVER, name).expect("registered tool");
+        let definition = json!({
+            "name": tool.name(),
+            "description": tool.description(),
+            "inputSchema": tool.input_schema(),
+        });
+        let text = dumps(&Json::from(&definition), RAW_CANONICAL).expect("canonical schema");
+        let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let key = format!("{MCP_SERVER}:{name}");
+        let expected = recorded
+            .as_array()
+            .expect("hash list")
+            .iter()
+            .find(|entry| entry["tool"] == key)
+            .expect("recorded tool hash");
+        assert_eq!(expected["sha256"], hash, "{name}");
+        assert_eq!(tool.read_only(), read_only, "{name}");
+    }
+    // Python's description gained a sentence after this recording, so only the schema is
+    // compared.
+    let status_line = registry
+        .tool(MCP_SERVER, "set_status_line")
+        .expect("registered tool");
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(format!(
+            "{RECORDINGS}sessions_mcp_schema_set_status_line.json"
+        ))
+        .expect("recorded schema"),
+    )
+    .expect("valid recording");
+    assert_eq!(
+        status_line.input_schema(),
+        &recorded["response"]["result"]["structuredContent"]["tool"]["inputSchema"]
+    );
+    assert!(!status_line.read_only());
+}
+
+#[cfg(unix)]
+mod gateway {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gobby_core::admission::InternalCall;
+    use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
+    use gobby_core::mcp::{ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+    use gobby_core::route_family::{BoxFut, RouteFamily};
+    use gobby_daemon::front_door::FrontDoorState;
+    use gobby_daemon::front_door::health::BackendState;
+    use gobby_daemon::front_door::internal_call::InternalCaller;
+    use gobby_daemon::mcp::caller_sessions::HubCallerSessions;
+    use gobby_daemon::mcp::dispatch::{
+        CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
+    };
+    use gobby_daemon::mcp::intercept::NativeTools;
+    use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+    use gobby_daemon::mcp::runtime::NativeRuntime;
+    use gobby_daemon::mcp::surface::{GatewayMount, GatewaySurface};
+    use tokio::sync::watch;
+
+    use crate::mcp_intercept::{FixedKey, api_key_owner, auth, stub_backend, stub_body};
+    use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+    use super::*;
+
+    const HANDSHAKE: &str = "sessions-lookup-handshake";
+    const TOOL: &str = "get_current_session";
+
+    struct ReadSpy(Arc<AtomicUsize>);
+
+    impl ToolFamily for ReadSpy {
+        fn server(&self) -> ToolServer {
+            let calls = Arc::clone(&self.0);
+            ToolServer::new(
+                MCP_SERVER,
+                "Synthetic Sessions relay fixture",
+                vec![ToolDefinition::new(
+                    TOOL,
+                    "Count native reads",
+                    move |_, _: Value| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        async { Ok(json!({"native": true})) }
+                    },
+                )],
+            )
+        }
+    }
+
+    struct AllowPolicy;
+
+    impl PreDispatch for AllowPolicy {
+        fn deadline(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+
+        fn before<'a>(
+            &'a self,
+            _: &'a CallContext,
+            _: &'a CanonicalCall,
+        ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+            Box::pin(async { Ok(PolicyOutcome::Allow) })
+        }
+    }
+
+    #[test]
+    fn gateway_relays_mcp_without_outbound_authority() {
+        fixture(false, async |pool| {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let spy = ToolRegistry::new(vec![Box::new(ReadSpy(Arc::clone(&hits)))])
+                .expect("spy registry");
+            let table = BackendTable::new(
+                [(ToolKey::new(MCP_SERVER, TOOL), Backend::Native)],
+                Some(Arc::new(AllowPolicy)),
+            )
+            .expect("native candidate with fixture policy");
+            let (backend, relays) = stub_backend(Arc::new(Mutex::new(200))).await;
+            let mut state = FrontDoorState::new(
+                backend,
+                BackendState::Down,
+                auth(Arc::new(FixedKey("synthetic"))),
+            );
+            let mut extensions = Extensions::new();
+            extensions
+                .insert(Arc::new(InternalCaller::new(state.clone())) as Arc<dyn InternalCall>);
+            extensions.insert(NativeTools::new(
+                spy,
+                table,
+                Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
+            ));
+            let (_status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+            let context = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+                .install(extensions, GatewayMount::Native, no_node_name())
+                .await;
+            let runtime = context
+                .extension::<NativeRuntime>()
+                .expect("native gateway mounted");
+            let sessions = runtime.sessions().expect("handshake table installed");
+            sessions.admit(HANDSHAKE, api_key_owner("synthetic"), &sessions.snapshot());
+
+            state.context = Arc::new(context);
+            let payload = json!({
+                "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+                "params": {"name":"call_tool", "arguments": {
+                    "server_name": MCP_SERVER, "tool_name": TOOL, "session_id": SESSION,
+                    "arguments": {"external_id":"lookup-twin", "source":"claude"}
+                }}
+            })
+            .to_string();
+            let expected = stub_body(&Method::POST, payload.as_bytes());
+            let peer = "127.0.0.1:4567".parse().expect("fixture peer");
+            for caller in [
+                Some(confined()),
+                Some(Caller::BreakGlass),
+                None,
+                Some(key()),
+            ] {
+                let mut request = Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .header("mcp-protocol-version", "2025-06-18")
+                    .header("mcp-session-id", HANDSHAKE)
+                    .body(Body::from(payload.clone()))
+                    .expect("whole MCP request");
+                if let Some(caller) = caller {
+                    request.extensions_mut().insert(Admission::Admitted(caller));
+                }
+                let response = GatewaySurface
+                    .serve_claim(&state, peer, request)
+                    .await
+                    .expect_err("gateway answers with the Python relay");
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("relay body");
+                assert_eq!(body.as_ref(), expected.as_bytes());
+                let mut received = relays.lock().expect("Python fixture requests");
+                assert_eq!(received.len(), 1, "exactly one Python relay per call");
+                let request = received.pop().expect("relayed request");
+                assert_eq!(request.method, Method::POST);
+                assert_eq!(request.target, "/mcp");
+                assert_eq!(request.body.as_ref(), payload.as_bytes());
+            }
+            assert_eq!(
+                hits.load(Ordering::Relaxed),
+                0,
+                "no native read was dispatched"
+            );
+            let registry = production_registry(&mut ServeDeps {
+                composer_release: None,
+                #[cfg(unix)]
+                worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+                    tokio::sync::watch::channel(None).1,
+                ),
+                services: &mut gobby_core::family::Extensions::new(),
+                pool,
+            })
+            .expect("production MCP registry");
+            assert!(
+                registry.tool(MCP_SERVER, TOOL).is_some(),
+                "production Sessions candidate is registered"
+            );
+        });
+    }
+}

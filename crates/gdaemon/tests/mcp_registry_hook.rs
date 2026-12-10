@@ -14,7 +14,7 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::registry_hook::{
     NativeToolsSlot, ServeDeps, fill_native_tools, production_families, production_registry,
 };
-use gobby_daemon::mcp::routing::BackendTable;
+use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,10 +59,10 @@ impl ToolFamily for Family {
 
 #[cfg(unix)]
 #[test]
-fn the_production_hook_registers_terminal_tools_without_activating_them() {
+fn the_production_hook_contributes_the_sessions_then_terminal_tools_all_on_proxy() {
     let mut services = Extensions::new();
     let mut deps = serve_deps(&mut services);
-    assert_eq!(production_families(&mut deps).len(), 1);
+    assert_eq!(production_families(&mut deps).len(), 2);
     let registry = production_registry(&mut deps).expect("registry");
     let terminal_tools = [
         "capture_output",
@@ -70,11 +70,11 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
         "send_wake",
         "terminate_terminal",
     ];
-    assert!(
-        registry
-            .tools("gobby-sessions")
-            .map(|tool| tool.name())
-            .eq(terminal_tools)
+    let mut expected = SESSIONS_TOOLS.to_vec();
+    expected.extend(terminal_tools);
+    assert_eq!(
+        contributed(&registry),
+        [("gobby-sessions", SESSIONS_DESCRIPTION, expected)]
     );
 
     let recorded_schemas = [
@@ -103,17 +103,74 @@ fn the_production_hook_registers_terminal_tools_without_activating_them() {
     }
 
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(table.entries().count(), terminal_tools.len());
-    for tool in terminal_tools {
-        assert_eq!(
-            table.backend("gobby-sessions", tool),
-            gobby_daemon::mcp::routing::Backend::Proxy,
-        );
-    }
+    assert_eq!(
+        table.entries().count(),
+        SESSIONS_TOOLS.len() + terminal_tools.len()
+    );
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn the_production_hook_contributes_only_the_sessions_tools_off_unix() {
+    let mut services = Extensions::new();
+    let mut deps = serve_deps(&mut services);
+    assert_eq!(production_families(&mut deps).len(), 1);
+    let registry = production_registry(&mut deps).expect("registry");
+    assert_eq!(
+        contributed(&registry),
+        [(
+            "gobby-sessions",
+            SESSIONS_DESCRIPTION,
+            SESSIONS_TOOLS.to_vec()
+        )]
+    );
+    let table = BackendTable::compiled_default(&registry);
+    assert_eq!(table.entries().count(), SESSIONS_TOOLS.len());
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
+}
+
+/// The canonical Python Sessions server description.
+const SESSIONS_DESCRIPTION: &str =
+    "Session management and message querying - CRUD, retrieval, search";
+
+/// The Sessions family's tools, in discovery order.
+const SESSIONS_TOOLS: [&str; 11] = [
+    "get_session",
+    "get_current_session",
+    "register_session",
+    "set_status_line",
+    "hold_session_claims",
+    "release_session_claims_hold",
+    "feedback",
+    "get_handoff",
+    "set_handoff",
+    "release_composer",
+    "mark_loop_complete",
+];
+
+/// Every listed server, its description, and its tools in discovery order.
+fn contributed(registry: &ToolRegistry) -> Vec<(&str, &str, Vec<&str>)> {
+    registry
+        .servers()
+        .map(|(server, description)| {
+            let tools = registry.tools(server).map(|tool| tool.name()).collect();
+            (server, description, tools)
+        })
+        .collect()
 }
 
 fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
     ServeDeps {
+        composer_release: None,
         pool: lazy_pool(),
         services,
         #[cfg(unix)]
@@ -121,20 +178,6 @@ fn serve_deps(services: &mut Extensions) -> ServeDeps<'_> {
             tokio::sync::watch::channel(None).1,
         ),
     }
-}
-
-#[cfg(not(unix))]
-#[test]
-fn the_production_hook_contributes_no_tools_on_non_unix() {
-    let mut services = Extensions::new();
-    let mut deps = serve_deps(&mut services);
-    assert!(production_families(&mut deps).is_empty());
-    let registry = production_registry(&mut deps).expect("registry");
-    assert_eq!(registry.servers().count(), 0);
-    assert_eq!(
-        BackendTable::compiled_default(&registry).entries().count(),
-        0
-    );
 }
 
 #[test]
