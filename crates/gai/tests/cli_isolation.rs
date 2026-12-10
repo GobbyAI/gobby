@@ -1,0 +1,369 @@
+//! Child isolation and cleanup for one-shot CLI text generation, against the shared synthetic
+//! driver: complete argv, working directory, scoped environment and surviving processes.
+//!
+//! These tests set process environment variables, so they rely on nextest running each test in
+//! its own process; the target is not supported under a shared-process `cargo test`.
+//! Nothing here prints argv or environment values: comparisons use `assert!` with fixed text.
+#![cfg(unix)]
+#![allow(dead_code, unused_imports)]
+
+include!("cli_adapters/support.rs");
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::time::Instant;
+
+use gobby_ai::llm::GenerationError;
+
+/// A synthetic agent token the daemon process could hold; no child may inherit it.
+const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
+const SENTINEL: &str = "synthetic-agent-token-0001";
+/// Pinned claude-agent-sdk version (`uv.lock`), which the SDK writes into the child environment.
+const SDK_VERSION: &str = "0.2.144";
+
+/// Gives this test process a synthetic home and the sentinel agent token.
+fn isolated_process_env() -> TempDir {
+    let home = tempfile::Builder::new()
+        .prefix("gai-cli-home-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("synthetic home");
+    // SAFETY: nextest runs this test alone in its own process, and the current-thread test
+    // runtime starts no other thread, so nothing reads the environment concurrently.
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::set_var(AGENT_TOKEN, SENTINEL);
+        std::env::set_var("CLAUDECODE", "1");
+    }
+    home
+}
+
+fn parent_env() -> BTreeMap<OsString, OsString> {
+    std::env::vars_os().collect()
+}
+
+fn child_env(record: &Record) -> BTreeMap<OsString, OsString> {
+    record.env.iter().cloned().collect()
+}
+
+fn with(
+    mut env: BTreeMap<OsString, OsString>,
+    add: &[(&str, &str)],
+    remove: &[&str],
+) -> BTreeMap<OsString, OsString> {
+    for key in remove {
+        env.remove(OsStr::new(key));
+    }
+    for (key, value) in add {
+        env.insert((*key).into(), (*value).into());
+    }
+    env
+}
+
+/// Python `neutral_textgen_cwd` (src/gobby/llm/textgen_cwd.py:20-36): a fresh
+/// `gobby-textgen-*` directory directly under the temp root. Returns the path as Python spells
+/// it, `gettempdir()/<name>`.
+fn neutral_cwd(record: &Record) -> String {
+    let name = record
+        .cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("neutral cwd name");
+    assert!(name.starts_with("gobby-textgen-"), "neutral cwd prefix");
+    let root = std::env::temp_dir();
+    assert!(
+        record.cwd.parent() == Some(root.canonicalize().expect("temp root").as_path()),
+        "neutral cwd sits directly under the temp root"
+    );
+    format!(
+        "{}/{name}",
+        root.to_str().expect("temp root").trim_end_matches('/')
+    )
+}
+
+fn assert_argv(record: &Record, expected: &[&str], label: &str) {
+    let actual: Vec<&str> = record
+        .argv
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_str().expect("UTF-8 argument"))
+        .collect();
+    assert!(
+        actual == expected,
+        "{label}: complete argv differs from Python"
+    );
+}
+
+async fn generate_raw(
+    fixture: &Fixture,
+    provider: &str,
+    model: &str,
+    total: Option<f64>,
+) -> Result<TextGenerationResult, GenerationError> {
+    fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+            prompt: PROMPT.into(),
+            total_timeout_seconds: total,
+            ..Default::default()
+        })
+        .await
+}
+
+/// Whether `pid` names a live process; a zombie awaiting its reaper counts as gone, as in
+/// gcore's child_tree tests. Each probe runs `ps`, which also paces the bounded wait below.
+fn alive(pid: i32) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && !String::from_utf8_lossy(&out.stdout)
+                    .trim_start()
+                    .starts_with('Z')
+        })
+}
+
+#[tokio::test]
+async fn runner_isolation_and_cleanup_match_python() {
+    let _home = isolated_process_env();
+    let fixture = Fixture::new("codex", "launch *\nignore-term\ngrandchild\nhang\n");
+    let result = generate_raw(&fixture, "codex", "gpt-5", Some(1.0)).await;
+    // Python: the outer budget cancels the call, and `_run_cli_text_generation_command`
+    // (src/gobby/ai/_text_generation_adapters.py:177-227) cleans the process group up through
+    // `_cleanup_cli_process` (:240-300): TERM to the group, then KILL after 2 s.
+    assert!(
+        matches!(&result, Err(GenerationError::Failed(message))
+            if message == "Text generation exceeded total timeout (1s)"),
+        "the hanging provider is cancelled by the total budget"
+    );
+    let record = Record::read(fixture.dir.path(), 1).expect("the provider was launched");
+    let cwd = neutral_cwd(&record);
+    let grandchild = record.grandchild.expect("the provider left a grandchild");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Python awaits the group's cleanup before the cancelled call returns; allow only the
+    // kernel's reaping of the killed group.
+    while alive(grandchild) && Instant::now() < deadline {}
+    assert!(
+        !alive(grandchild),
+        "no process of the provider's group survives cleanup"
+    );
+    assert!(
+        !Path::new(&cwd).exists(),
+        "the neutral cwd is removed with the call"
+    );
+    // Python: the inherited environment minus the agent token, with hooks disabled.
+    assert!(
+        child_env(&record)
+            == with(
+                parent_env(),
+                &[("GOBBY_HOOKS_DISABLED", "1")],
+                &[AGENT_TOKEN]
+            ),
+        "codex environment is the scoped parent environment"
+    );
+    assert!(
+        record.env.iter().all(|(_, value)| value != SENTINEL),
+        "the agent token value reaches no child variable"
+    );
+}
+
+#[tokio::test]
+async fn cli_argv_and_environment_match_python() {
+    let home = isolated_process_env();
+    let home = home.path().to_str().expect("synthetic home").to_owned();
+    let scoped = |add: &[(&str, &str)]| {
+        let mut add = add.to_vec();
+        add.push(("GOBBY_HOOKS_DISABLED", "1"));
+        with(parent_env(), &add, &[AGENT_TOKEN])
+    };
+    let directive = composed_prompt();
+
+    // Expected vectors come from each adapter's `build_command` under default config
+    // (src/gobby/ai/_text_generation_builder.py:95-110; timeout 1200 s).
+    let fixture = Fixture::new(
+        "codex",
+        "launch *\nread-stdin\nwrite last-message.txt The synthetic fixture is ready.\nexit 0\n",
+    );
+    fixture.generate("codex", "gpt-5", None).await;
+    let record = fixture.record();
+    let cwd = neutral_cwd(&record);
+    let output = format!("{cwd}/last-message.txt");
+    // Python: _text_generation_adapters.py:446-493.
+    assert_argv(
+        &record,
+        &[
+            "--ask-for-approval",
+            "never",
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "--ignore-rules",
+            "--sandbox",
+            "read-only",
+            "--output-last-message",
+            &output,
+            "--model",
+            "gpt-5",
+            "-",
+        ],
+        "codex",
+    );
+    assert!(child_env(&record) == scoped(&[]), "codex environment");
+
+    let fixture = Fixture::new(
+        "grok",
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    fixture.generate("grok", "grok-4", None).await;
+    let record = fixture.record();
+    let cwd = neutral_cwd(&record);
+    let socket = format!("{cwd}/leader.sock");
+    // Python: _text_generation_adapters.py:317-356.
+    assert_argv(
+        &record,
+        &[
+            "--output-format",
+            "plain",
+            "--permission-mode",
+            "plan",
+            "--max-turns",
+            "1",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--deny",
+            "*",
+            "--disallowed-tools",
+            "*",
+            "--leader-socket",
+            &socket,
+            "--model",
+            "grok-4",
+            "--single",
+            &directive,
+        ],
+        "grok",
+    );
+    assert!(child_env(&record) == scoped(&[]), "grok environment");
+
+    let fixture = Fixture::new(
+        "agy",
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    fixture.generate("agy", "gemini-3.7-flash", None).await;
+    let record = fixture.record();
+    neutral_cwd(&record);
+    // Python: _text_generation_adapters.py:373-405.
+    assert_argv(
+        &record,
+        &[
+            "--sandbox",
+            "--print-timeout",
+            "1200s",
+            "--model",
+            "Gemini 3.7 Flash (Medium)",
+            "--print",
+            &directive,
+        ],
+        "agy",
+    );
+    assert!(child_env(&record) == scoped(&[]), "agy environment");
+
+    let fixture = Fixture::new(
+        "droid",
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    fixture.generate("droid", "claude-sonnet-4-6", None).await;
+    let record = fixture.record();
+    let cwd = neutral_cwd(&record);
+    // Python: _text_generation_adapters.py:657-702, environment from `_droid_isolated_env`
+    // (:534-555) rooted at `<cwd>/home`.
+    assert_argv(
+        &record,
+        &[
+            "exec",
+            "--output-format",
+            "text",
+            "--model",
+            "claude-sonnet-4-6",
+            PROMPT,
+        ],
+        "droid",
+    );
+    let droid_home = format!("{cwd}/home");
+    let config = format!("{droid_home}/.config");
+    let data = format!("{droid_home}/.local/share");
+    let state = format!("{droid_home}/.local/state");
+    let cache = format!("{droid_home}/.cache");
+    assert!(
+        child_env(&record)
+            == scoped(&[
+                ("HOME", droid_home.as_str()),
+                ("XDG_CONFIG_HOME", config.as_str()),
+                ("XDG_DATA_HOME", data.as_str()),
+                ("XDG_STATE_HOME", state.as_str()),
+                ("XDG_CACHE_HOME", cache.as_str()),
+            ]),
+        "droid environment"
+    );
+
+    let fixture = Fixture::new(
+        "claude",
+        "launch *\nstdout {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"The synthetic fixture is ready.\",\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}\nread-stdin\nexit 0\n",
+    );
+    let result = generate_raw(&fixture, "claude", "claude-sonnet-4-6", None).await;
+    assert!(result.is_ok(), "claude generation succeeds");
+    let record = fixture.record();
+    // Python: src/gobby/llm/claude_sdk.py:86-101 options, rendered by the pinned SDK's
+    // SubprocessCLITransport._build_command.
+    assert_argv(
+        &record,
+        &[
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--system-prompt",
+            "You are a helpful assistant.",
+            "--tools",
+            "",
+            "--max-turns",
+            "8",
+            "--model",
+            "claude-sonnet-4-6",
+            "--permission-mode",
+            "default",
+            "--input-format",
+            "stream-json",
+        ],
+        "claude",
+    );
+    // Python: fixed_textgen_cwd (textgen_cwd.py:39-51) under the home directory.
+    let claude_cwd = format!("{home}/.gobby/tmp/textgen");
+    assert!(
+        record.cwd == Path::new(&claude_cwd).canonicalize().expect("claude cwd"),
+        "claude runs in the fixed textgen directory"
+    );
+    // The SDK environment (SubprocessCLITransport.connect): inherited minus CLAUDECODE, plus
+    // its entrypoint, the textgen env (claude_sdk.py:50), its version and PWD. Python leaves
+    // the agent token in place here; the port removes it from every child (plan, trust
+    // boundaries: scoped credentials never leak to a child).
+    assert!(
+        child_env(&record)
+            == with(
+                parent_env(),
+                &[
+                    ("CLAUDE_CODE_ENTRYPOINT", "sdk-py"),
+                    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+                    ("CLAUDE_AGENT_SDK_VERSION", SDK_VERSION),
+                    ("PWD", claude_cwd.as_str()),
+                ],
+                &["CLAUDECODE", AGENT_TOKEN],
+            ),
+        "claude environment"
+    );
+}

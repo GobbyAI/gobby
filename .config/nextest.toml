@@ -25,7 +25,7 @@ setup = 'gcore-child-fixtures'
 command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "fake-child", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
 
 [[profile.default.scripts]]
-filter = 'package(gobby-ai) & binary(cli_adapters)'
+filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(cli_isolation))'
 setup = 'gai-fake-child'
 
 [store]

@@ -54,3 +54,7 @@ path = "tests/local_context_keyed.rs"
 [[test]]
 name = "cli_adapters"
 path = "tests/cli_adapters.rs"
+
+[[test]]
+name = "cli_isolation"
+path = "tests/cli_isolation.rs"
