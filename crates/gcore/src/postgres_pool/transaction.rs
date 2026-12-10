@@ -32,6 +32,13 @@ pub trait LockTarget: Sync {
     fn priority(&self) -> i32;
     /// Locked in order, each with `pg_advisory_xact_lock(hashtext(key))`.
     fn keys(&self) -> Vec<String>;
+    /// True for a target that, once held, covers each later one-key target of its priority
+    /// whose key it holds, as Python's `SessionVariableTransfer` covers a
+    /// `SessionVariableMutation`. Such a target never equals one that is not, even when
+    /// their keys match.
+    fn covers_member_keys(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,8 +70,8 @@ pub struct Transaction<'c> {
     /// transaction, and the seam has no savepoint to recover it, so a closure
     /// that swallows the error and returns `Ok` gets `Aborted` instead.
     failed: AtomicBool,
-    /// `(priority, keys)` of each lock target held, outermost first.
-    locks: Mutex<Vec<(i32, Vec<String>)>>,
+    /// `(priority, keys, covers_member_keys)` of each lock target held, outermost first.
+    locks: Mutex<Vec<(i32, Vec<String>, bool)>>,
     callbacks: Mutex<Vec<Callback>>,
 }
 
@@ -135,19 +142,32 @@ impl Transaction<'_> {
     }
 
     /// Take `target`'s locks until the transaction ends. A target already
-    /// held is a no-op; any other must outrank every target held, and both
-    /// refusals are decided before any SQL is sent.
+    /// held is a no-op, and so is a one-key target whose key a held covering
+    /// target of its priority holds; any other must outrank every target held,
+    /// and both refusals are decided before any SQL is sent.
     pub async fn acquire_lock(&self, target: &dyn LockTarget) -> Result<(), TransactionError> {
-        let identity = (target.priority(), target.keys());
+        let identity = (
+            target.priority(),
+            target.keys(),
+            target.covers_member_keys(),
+        );
         {
             let locks = locked(&self.locks);
             if locks.contains(&identity) {
                 return Ok(());
             }
+            // Python's postgres_pool.py:520-524 scans every held lock, not only the last.
+            if let (priority, [key], false) = (identity.0, identity.1.as_slice(), identity.2)
+                && locks
+                    .iter()
+                    .any(|(held, keys, covers)| *covers && *held == priority && keys.contains(key))
+            {
+                return Ok(());
+            }
             if identity.1.is_empty() {
                 return Err(TransactionError::EmptyLockTarget);
             }
-            if let Some(&(held, _)) = locks.last()
+            if let Some(&(held, _, _)) = locks.last()
                 && identity.0 <= held
             {
                 return Err(TransactionError::LockOrder {
