@@ -280,7 +280,7 @@ async fn file_projection_uses_one_revision_and_exact_budgets() -> Result<()> {
 }
 
 #[tokio::test]
-async fn file_write_cannot_escape_or_mutate_foreign_companion() -> Result<()> {
+async fn file_write_and_snapshot_select_companion_by_skill_id() -> Result<()> {
     let Some(fix) = Fixture::open().await? else {
         return Ok(());
     };
@@ -313,11 +313,16 @@ async fn file_write_cannot_escape_or_mutate_foreign_companion() -> Result<()> {
         .await?;
     assert_eq!(own_row.get::<_, String>(0), revised);
     assert_eq!(own_row.get::<_, i32>(1), i32::try_from(revised.len())?);
+    // Python selects a companion by skill id alone; a cross-project restriction is a
+    // Gobby rule over the tool call, never a native clause.
+    let crossed = "Crossed by id";
+    let foreign_write = fix
+        .registry
+        .write_file(Some(caller), foreign, path, crossed)
+        .await?;
     assert!(
-        fix.registry
-            .write_file(Some(caller), foreign, path, "unavailable")
-            .await?
-            .is_none()
+        foreign_write.is_some(),
+        "another project's companion must be written by skill id"
     );
     assert!(
         fix.registry
@@ -329,7 +334,8 @@ async fn file_write_cannot_escape_or_mutate_foreign_companion() -> Result<()> {
         fix.registry
             .file_snapshot(Some(caller), foreign)
             .await?
-            .is_none()
+            .is_some(),
+        "another project's skill must be snapshotted by skill id"
     );
     let other_row = fix
         .client
@@ -338,7 +344,7 @@ async fn file_write_cannot_escape_or_mutate_foreign_companion() -> Result<()> {
             &[&foreign_file],
         )
         .await?;
-    assert_eq!(other_row.get::<_, String>(0), "other text");
+    assert_eq!(other_row.get::<_, String>(0), crossed);
     Ok(())
 }
 
