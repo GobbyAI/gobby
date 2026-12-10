@@ -981,3 +981,28 @@ async fn session_caller_sends_as_itself_only() -> Result<()> {
     assert_eq!(own.error_code, None, "{:?}", own.error);
     Ok(())
 }
+
+/// A session caller whose verified session does not parse proves no sender, so its send is
+/// refused before anything is written (fails closed; decision #26208, coordinator 50c480d5).
+#[tokio::test]
+async fn unparsed_session_caller_is_refused() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let sender = seat(Some("synthetic-capable-sender"));
+    let recipient = seat(Some("synthetic-open-recipient"));
+    let (me, to) = (sender.session_id, recipient.session_id);
+    let seats = vec![sender, recipient];
+    let machine = seed(&fixture.client, &seats).await?;
+    let (service, wake) = service(fixture.pool, seats, direct(to), machine);
+    let caller = ToolCaller::Session {
+        session_id: "synthetic-unparsed-session".into(),
+        user_id: None,
+        project_id: Uuid::nil().to_string(),
+    };
+    let result = service
+        .send(request(caller, me, Target::Session(to.to_string())))
+        .await?;
+    assert_eq!(result.error_code, Some(SENDER_MISMATCH));
+    assert!(rows(&fixture.client).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
