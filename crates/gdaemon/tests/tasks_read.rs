@@ -1921,7 +1921,7 @@ const PEER_COMMENT: &str = "7e000000-0000-4000-8000-0000000000c1";
 const LOCAL_ROOT: &str = "c0c0e512-4a1b-4c2d-8e3f-000000003501";
 const LOCAL_BLOCKER: &str = "c0c0e512-4a1b-4c2d-8e3f-000000003502";
 const PEER_TASK: &str = "c0c0e512-4a1b-4c2d-8e3f-000000003201";
-const LOCAL_TASK: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4e31";
+const LOCAL_TASK: &str = "b0e1ab70-1d2e-4b6a-8c90-5e1f2a3b4e31";
 
 /// The approved H1 answer to a confined caller addressing a foreign object.
 fn not_found() -> Value {
