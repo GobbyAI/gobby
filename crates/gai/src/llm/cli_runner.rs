@@ -31,24 +31,18 @@ pub(super) async fn generate(
     let limit = budget(timeout_seconds)
         .and_then(|duration| Instant::now().checked_add(duration))
         .ok_or_else(|| GenerationError::Failed("Invalid CLI generation timeout".into()))?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("gobby-textgen-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let cwd = builder.tempdir().map_err(|error| {
-        GenerationError::Failed(format!("Could not create generation workspace: {error}"))
-    })?;
+    let cwd = tokio::task::spawn_blocking(workspace)
+        .await
+        .map_err(|_| GenerationError::Failed("Could not create generation workspace".into()))??;
     let Invocation {
         args,
         stdin,
         stage,
         output,
     } = adapters::prepare(provider, request, model, cwd.path(), timeout_seconds)?;
-    let prepared =
-        prepare_child(state, provider, cwd.path(), args)?.stop(child::StopLadder::graceful(
+    let prepared = prepare_child(state, provider, cwd.path(), args)
+        .await?
+        .stop(child::StopLadder::graceful(
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(2),
         ));
@@ -107,7 +101,23 @@ pub(super) async fn generate(
     }
 }
 
-fn prepare_child(
+/// The owner-only generation workspace. It runs on the blocking pool.
+fn workspace() -> Result<tempfile::TempDir, GenerationError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("gobby-textgen-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().map_err(|error| {
+        GenerationError::Failed(format!("Could not create generation workspace: {error}"))
+    })
+}
+
+/// Resolves the CLI, then runs the child preparation's file work (the Claude textgen directory,
+/// the Droid home and its seed) on the blocking pool.
+async fn prepare_child(
     state: &AiState,
     provider: &str,
     cwd: &Path,
@@ -116,7 +126,11 @@ fn prepare_child(
     let program = state.host().which(provider).ok_or_else(|| {
         GenerationError::Failed(format!("No {provider} CLI executable available"))
     })?;
-    prepare_real(provider, &program, cwd, args)
+    let owned_provider = provider.to_owned();
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || prepare_real(&owned_provider, &program, &cwd, args))
+        .await
+        .map_err(|_| GenerationError::Failed(format!("Could not prepare the {provider} CLI")))?
 }
 
 /// Every CLI launch passes through the provider-specific protective preparation policy.
