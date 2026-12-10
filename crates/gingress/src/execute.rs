@@ -100,15 +100,18 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     let hook_type = envelope.hook_type.clone();
     let critical = envelope.critical;
     let ledger = Ledger::new(context.home().join("hooks/inbox"));
-    let claim = match envelope_id {
-        None => None,
+    let mut pending = match envelope_id {
+        None => Pending {
+            lease: None,
+            worker: None,
+            hook_type: hook_type.clone(),
+        },
         Some(id) => match claim_detached(&ledger, id, scope).await {
-            Ok(Claimed::Owned(token)) => Some(Lease {
-                ledger,
-                id: id.to_owned(),
-                token,
-            }),
-            Ok(Claimed::Answer(response)) => return response,
+            Ok(Taken::Owned(mut pending)) => {
+                pending.hook_type.clone_from(&hook_type);
+                pending
+            }
+            Ok(Taken::Answer(response)) => return response,
             Err(error) => {
                 tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
                 return answered(answer::exception(&hook_type, critical, &error.to_string()));
@@ -116,12 +119,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         },
     };
     // The claim renews from here, through queued admission, until its worker ends.
-    let renewal = claim.as_ref().map(Lease::renewal);
-    let mut pending = Pending {
-        lease: claim,
-        worker: None,
-        hook_type: hook_type.clone(),
-    };
+    let renewal = pending.lease.as_ref().map(Lease::renewal);
 
     let session = header(headers, SESSION_HEADER)
         .map(str::trim)
@@ -349,19 +347,36 @@ enum Claimed {
     Answer(Response<Body>),
 }
 
+/// What the claim task hands the request: a claim inside the guard that settles it, or the
+/// answer for a claim not taken.
+enum Taken {
+    Owned(Pending),
+    Answer(Response<Body>),
+}
+
 /// Runs [`claim_or_replay`] on a task of its own. Ledger writes finish on a blocking thread
 /// even when the request is dropped, so a claim taken for a request that is gone would
-/// otherwise outlive it while its owner process lives; the task releases that claim.
-async fn claim_detached(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Claimed> {
+/// otherwise outlive it while its owner process lives. The claim travels inside its
+/// [`Pending`] guard: a value no request receives, unsent or unread, drops that guard, which
+/// releases the claim, and a request that receives it adopts the guard.
+async fn claim_detached(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Taken> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let (ledger, id) = (ledger.clone(), id.to_owned());
     tokio::spawn(async move {
-        let claimed = claim_or_replay(&ledger, &id, scope).await;
-        if let Err(Ok(Claimed::Owned(token))) = sender.send(claimed)
-            && let Err(error) = ledger.release(&id, &token).await
-        {
-            tracing::warn!(target: LOG, "failed to release abandoned hook envelope {id}: {error}");
-        }
+        let taken = claim_or_replay(&ledger, &id, scope)
+            .await
+            .map(|claimed| match claimed {
+                // With no worker, dropping this guard only releases the claim, so its hook
+                // type stays empty until the request that receives it sets it.
+                Claimed::Owned(token) => Taken::Owned(Pending {
+                    lease: Some(Lease { ledger, id, token }),
+                    worker: None,
+                    hook_type: String::new(),
+                }),
+                Claimed::Answer(response) => Taken::Answer(response),
+            });
+        // An unsent value comes back here and drops; an unread one drops with the channel.
+        drop(sender.send(taken));
     });
     receiver
         .await
