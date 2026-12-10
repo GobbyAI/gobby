@@ -154,7 +154,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         envelope,
         admitted_header: envelope_header.map(str::to_owned),
         platform_session_id: session,
-        admission: Box::new(HeldAdmission),
+        admission: Box::new(AdmissionHandle::of(slot.as_ref())),
     };
     let worker = pending.worker.insert(tokio::spawn(async move {
         let _renewal = renewal;
@@ -518,12 +518,49 @@ struct Slot {
     generation: u64,
 }
 
-/// The admission handle a delivery carries. Releasing it gives up nothing: the worker
-/// holds the session's slot until its adapter run returns.
-struct HeldAdmission;
+/// The admission handle a delivery carries: the rule pass's early release of its session's
+/// slot. It frees the slot only while this delivery still holds it, so a second release, or
+/// the worker's end after an early release, gives up nothing. A delivery with no session
+/// holds no slot and releases nothing.
+struct AdmissionHandle(Option<(Arc<Admission>, String, u64)>);
 
-impl AdmissionRelease for HeldAdmission {
-    fn release(&mut self) {}
+impl AdmissionHandle {
+    fn of(slot: Option<&Slot>) -> Self {
+        Self(slot.map(|slot| {
+            (
+                Arc::clone(&slot.admission),
+                slot.session.clone(),
+                slot.generation,
+            )
+        }))
+    }
+}
+
+impl AdmissionRelease for AdmissionHandle {
+    fn release(&mut self) {
+        let Some((admission, session, generation)) = self.0.take() else {
+            return;
+        };
+        let mut sessions = admission
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = sessions.by_id.get_mut(&session) else {
+            return;
+        };
+        if !entry
+            .holder
+            .as_ref()
+            .is_some_and(|holder| holder.generation == generation)
+        {
+            return;
+        }
+        entry.holder = None;
+        entry.released.notify_waiters();
+        if entry.abandoned.is_none() && Arc::strong_count(&entry.released) == 1 {
+            sessions.by_id.remove(&session);
+        }
+    }
 }
 
 impl Admission {
