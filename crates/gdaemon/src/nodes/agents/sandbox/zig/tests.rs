@@ -178,7 +178,7 @@ fn mirror_extracts_ustar_prefix_gnu_long_names_and_pax_paths() {
     let machine = tmp.path().join("machine");
     fs::create_dir_all(&machine).unwrap();
     let deep = format!("{PKGID}/{}/deep.zig", "d".repeat(120));
-    let long = format!("{PKGID}/{}/long.zig", "l".repeat(260));
+    let long = format!("{PKGID}/{0}/{0}/long.zig", "l".repeat(130));
     let pax = format!("{PKGID}/{}/pax.zig", "x".repeat(200));
     tarball(
         &machine.join(format!("{PKGID}.tar.gz")),
