@@ -3,6 +3,7 @@
 //! Each submodule owns one step; `resolve_srt_policy` runs them in oracle order.
 
 mod caches;
+mod cargo;
 pub mod external_roots;
 mod grant_glob;
 mod grok_home;
@@ -16,6 +17,8 @@ mod settings;
 mod tables;
 mod verify;
 mod workspace_scope;
+mod zig;
+mod zig_tar;
 
 pub use operator_account::operator_bootstrap_path;
 

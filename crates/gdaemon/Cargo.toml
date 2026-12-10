@@ -54,6 +54,8 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", 
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 serde = { version = "1", features = ["derive"] }
 fancy-regex = "0.11"
+flate2 = "1"
+regex = "1"
 toml = "1"
 toml_edit = "0.25"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }

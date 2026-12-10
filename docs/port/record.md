@@ -3909,6 +3909,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:AG-1 -->
+- Zig package tarball links (D125, coordinator ruling `57c44efa`). Python extracts each package with `tarfile`'s data filter (`src/gobby/agents/zig_packages.py:49`), which extracts a symlink or hard link whose target stays inside the destination. Native reads the gzip ustar stream through flate2 in `crates/gdaemon/src/nodes/agents/sandbox/zig_tar.rs`. It accepts regular files, directories, the ustar name prefix, GNU long names and local pax path records. It refuses absolute and `..` member paths and every other member type, every link type and global pax headers included, each with a named error. A scan of the 26 machine package tarballs read 19,887 headers and found no link, so no recorded package differs.
 <!-- gport:end debt:AG-1 -->
 
 ### AG-2: Agents 2: runs lifecycle and watchdog
