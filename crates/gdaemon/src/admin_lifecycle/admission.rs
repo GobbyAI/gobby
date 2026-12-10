@@ -68,7 +68,7 @@ pub async fn admit(
     ports: &AdminLifecyclePorts,
     parts: &Parts,
     body: Body,
-) -> Result<Caller, Response<Body>> {
+) -> Result<Caller, Box<Response<Body>>> {
     let headers = &parts.headers;
     let path = parts.uri.path();
     let bearer = agent_bearer(headers);
@@ -88,7 +88,7 @@ pub async fn admit(
     let browser_cookie = cookie
         .as_deref()
         .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
-    let principal = principal(state, parts).map_err(|refusal| *refusal)?;
+    let principal = principal(state, parts)?;
     let break_glass = match principal {
         Some(Principal::BreakGlass) => headers
             .get(break_glass::HEADER)
@@ -99,7 +99,7 @@ pub async fn admit(
     // principal it never verified.
     let repeated_authorization = headers.get_all(AUTHORIZATION).iter().nth(1).is_some();
     if repeated_authorization || (bearer.is_some() && !restart_intent(parts)) {
-        return Err(presence_refusal(path));
+        return Err(Box::new(presence_refusal(path)));
     }
 
     let api_key = principal == Some(Principal::ApiKey);
@@ -108,14 +108,14 @@ pub async fn admit(
             .iter()
             .any(|name| headers.contains_key(*name))
     {
-        return Err(refusal(
+        return Err(Box::new(refusal(
             StatusCode::FORBIDDEN,
             "Session selection requires a credential bound to that session",
             "session_requires_bound_credential",
-        ));
+        )));
     }
     if browser_cookie {
-        return Err(browser_authority_refused());
+        return Err(Box::new(browser_authority_refused()));
     }
     if let Some(bearer) = bearer {
         // Managed admission answers only a bearer shared admission verified as an agent, or
@@ -123,29 +123,29 @@ pub async fn admit(
         return match principal {
             Some(Principal::BreakGlass) => break_glass
                 .map(|credential| Caller::BreakGlass(credential.to_owned()))
-                .ok_or_else(missing_auth),
+                .ok_or_else(|| Box::new(missing_auth())),
             Some(Principal::Agent | Principal::ApiKey) => {
                 admit_managed(state, ports, parts, body, Some(bearer), Caller::Managed).await
             }
-            Some(Principal::Browser) => Err(presence_refusal(path)),
-            None => Err(missing_auth()),
+            Some(Principal::Browser) => Err(Box::new(presence_refusal(path))),
+            None => Err(Box::new(missing_auth())),
         };
     }
     match principal {
-        None => Err(missing_auth()),
+        None => Err(Box::new(missing_auth())),
         Some(Principal::ApiKey) => Ok(Caller::ApiKey(copy_headers(
             headers,
             authenticated_headers(),
         ))),
         Some(Principal::BreakGlass) => break_glass
             .map(|credential| Caller::BreakGlass(credential.to_owned()))
-            .ok_or_else(missing_auth),
+            .ok_or_else(|| Box::new(missing_auth())),
         Some(Principal::Browser) => {
             // Shared admission verified this token once; reading the session row again would
             // be a second lookup. The protected-run read sends it on as a header, so it keeps
             // only the bytes a minted token has.
             let Some(cookie) = class_a_candidate(headers) else {
-                return Err(missing_auth());
+                return Err(Box::new(missing_auth()));
             };
             if !cookie.is_empty()
                 && cookie
@@ -154,14 +154,14 @@ pub async fn admit(
             {
                 return Ok(Caller::Cookie(cookie));
             }
-            Err(refusal(
+            Err(Box::new(refusal(
                 StatusCode::UNAUTHORIZED,
                 LOGIN_GUIDANCE,
                 "session_invalid",
-            ))
+            )))
         }
         // An agent principal whose first `Authorization` value is no agent token.
-        Some(Principal::Agent) => Err(presence_refusal(path)),
+        Some(Principal::Agent) => Err(Box::new(presence_refusal(path))),
     }
 }
 
@@ -315,13 +315,13 @@ async fn admit_managed(
     body: Body,
     bearer: Option<&str>,
     caller: Caller,
-) -> Result<Caller, Response<Body>> {
+) -> Result<Caller, Box<Response<Body>>> {
     let (signed, body) = if has_signed_restart_headers(parts) {
-        let signed = signed_shape(parts).ok_or_else(signed_rejected)?;
+        let signed = signed_shape(parts).ok_or_else(|| Box::new(signed_rejected()))?;
         let body = within_pre_proof_deadline(to_bytes(body, MAX_MANAGED_BODY))
             .await
             .and_then(Result::ok)
-            .ok_or_else(signed_rejected)?;
+            .ok_or_else(|| Box::new(signed_rejected()))?;
         (Some(signed), body)
     } else {
         // Bearer verification reads only the header and request target.
@@ -338,8 +338,8 @@ async fn admit_managed(
     };
     match ports.managed.admit(request).await {
         Ok(ManagedVerdict::Admitted) => Ok(caller),
-        Ok(ManagedVerdict::Refused { status, body }) => Err(response(status, body)),
-        Err(_) => Err(unavailable(state)),
+        Ok(ManagedVerdict::Refused { status, body }) => Err(Box::new(response(status, body))),
+        Err(_) => Err(Box::new(unavailable(state))),
     }
 }
 

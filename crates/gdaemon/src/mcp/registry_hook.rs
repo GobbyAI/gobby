@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_tasks::mcp::{compose, read_fragments};
 
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -72,15 +73,14 @@ pub struct ServeDeps<'a> {
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut families = compose(read_fragments(Arc::clone(&deps.pool)));
     #[cfg(unix)]
-    return vec![crate::terminal_tools::family(
+    families.push(crate::terminal_tools::family(
         Arc::clone(&deps.pool),
         deps.worker_ops.clone(),
-    )];
-    #[cfg(not(unix))]
-    let _ = deps;
-    #[cfg(not(unix))]
-    Vec::new()
+    ));
+    families
 }
 
 /// The production registry: an empty `NativeToolsSlot` in the bag, then

@@ -73,6 +73,10 @@ mod auth_family;
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
+#[cfg(unix)]
+#[path = "child_watchdog.rs"]
+mod child_watchdog;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
@@ -179,6 +183,9 @@ mod mcp_gw2_agent;
 
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_native.rs"]
+mod mcp_gw2_native;
 
 #[path = "mcp_gw2_replay.rs"]
 mod mcp_gw2_replay;
@@ -327,6 +334,9 @@ mod startup_readiness_config;
 #[path = "startup_sequence.rs"]
 #[cfg(unix)]
 mod startup_sequence;
+
+#[path = "tasks_read.rs"]
+mod tasks_read;
 
 mod terminal_family_inventory;
 #[cfg(unix)]

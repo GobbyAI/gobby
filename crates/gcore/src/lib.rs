@@ -23,6 +23,8 @@ pub mod acp;
 pub mod agent_build;
 pub mod ai_context;
 pub mod ai_types;
+#[cfg(feature = "child-process")]
+pub mod child;
 pub mod config;
 pub mod degradation;
 pub mod deployment;
@@ -45,6 +47,8 @@ pub mod loopback;
 pub mod machine;
 pub mod markdown;
 pub mod mcp;
+#[cfg(feature = "mcp-canonical")]
+pub mod mcp_canonical;
 pub mod mermaid;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
@@ -85,6 +89,9 @@ pub mod hook_ledger;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+#[cfg(feature = "daemon-git")]
+pub mod daemon_git;
+
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
 #[cfg(feature = "postgres-pool")]
@@ -120,6 +127,8 @@ pub mod family;
 pub mod recovery_step;
 #[cfg(feature = "route-family")]
 pub mod route_family;
+#[cfg(feature = "route-family")]
+pub mod session_ref;
 
 #[cfg(any(test, feature = "vite-process"))]
 pub mod vite_process;

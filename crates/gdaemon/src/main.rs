@@ -86,7 +86,11 @@ const INHERITED_IDENTITY: [&str; 8] = [
 ];
 
 fn main() -> Result<()> {
-    // SAFETY: this is the first statement of `main`, so no other thread reads the environment.
+    if let Some(code) = gobby_core::child::dispatch_watchdog() {
+        std::process::exit(code);
+    }
+    // SAFETY: only the watchdog dispatch, which starts no thread when it returns, runs before
+    // this, so no other thread reads the environment.
     let inherited = unsafe { InheritedClaimInput::capture() };
     for name in INHERITED_IDENTITY {
         // SAFETY: still before any thread, logging, runtime or subprocess exists.

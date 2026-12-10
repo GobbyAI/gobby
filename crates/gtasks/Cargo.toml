@@ -1,0 +1,55 @@
+[package]
+name = "gobby-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon task reads and route family"
+autotests = false
+
+[lib]
+name = "gobby_tasks"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
+gobby-core = { path = "../gcore", features = ["daemon-git", "postgres-pool", "route-family", "search"] }
+schemars = "1.2"
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+sha2 = "0.11"
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tracing = "0.1"
+uuid = "1"
+
+# The checkout walk opens each component relative to its parent (`openat`, `fstatat`).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+anyhow = "1"
+gobby-test-support = { path = "../gtest-support" }
+tokio = { version = "1", features = ["rt"] }
+
+[[test]]
+name = "refs"
+path = "tests/refs.rs"
+
+[[test]]
+name = "reads"
+path = "tests/reads.rs"
+
+[[test]]
+name = "detail"
+path = "tests/detail.rs"
+
+[[test]]
+name = "mcp"
+path = "tests/mcp.rs"

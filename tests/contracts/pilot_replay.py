@@ -778,7 +778,8 @@ class GroupDaemon:
         self.edge = edge
         try:
             self.run = self._stack.enter_context(recorder_v3.open_run_database())
-            daemon = self._stack.enter_context(
+            self._daemon_stack = self._stack.enter_context(ExitStack())
+            daemon = self._daemon_stack.enter_context(
                 recorder_v3_isolation.isolated_recorder_daemon(
                     self.run, run_root=run_root, startup=self.startup, edge=edge
                 )
@@ -826,6 +827,10 @@ class GroupDaemon:
                 entry.get("recorded") for entry in recorded.get("side_effects", []) or []
             ],
         )
+
+    def stop_daemon(self) -> None:
+        """Stop the recorder and its children while keeping the seeded run database open."""
+        self._daemon_stack.close()
 
     def close(self) -> None:
         self._stack.close()

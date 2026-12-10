@@ -20,7 +20,7 @@ use rand::rngs::OsRng;
 use uuid::Uuid;
 
 use crate::front_door::admission::cookie::token_hash;
-use crate::front_door::admission::session_ref::python_uuid;
+use gobby_core::session_ref::python_uuid;
 
 /// A session's lifetime without remember-me (`SESSION_DURATION`).
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);

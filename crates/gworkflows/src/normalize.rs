@@ -1,38 +1,64 @@
-//! Shell command normalization and the Python text semantics it depends on.
+//! Shell command and Python source normalization shared by rule evaluation.
 
 mod ansi_c;
 // Segment classification is wired into canonical normalization by RULE-N2.
 macro_rules! dormant_modules {
-    ($($name:ident),* $(,)?) => {
+    ($($vis:vis $name:ident),* $(,)?) => {
         $(
             #[cfg_attr(
                 not(test),
                 allow(dead_code, reason = "segment classifiers are wired in by RULE-N2")
             )]
-            mod $name;
+            $vis mod $name;
         )*
     };
 }
 dormant_modules!(
     archives,
+    canonical,
     commands,
     compound,
+    pub(crate) cwd,
     env,
     execution,
     git,
     interpreter_segments,
+    interpreters,
+    mcp,
     metadata,
-    navigation,
+    pub(crate) navigation,
+    notifications,
     operands,
     patch,
-    paths,
+    pub(crate) path_scope,
+    pub(crate) paths,
     perl,
     pipeline,
     redirects,
     sed,
-    segments,
+    pub(crate) segments,
+    shell_execution,
+    tool_input,
+    tools,
 );
+pub(crate) mod command_match;
+mod launch;
+#[cfg(feature = "test-support")]
+pub use canonical::cwd_scoped_segments;
+#[cfg(feature = "test-support")]
+pub mod scope_probes;
+#[cfg(feature = "test-support")]
+pub use cwd::directory_segments as cwd_directory_segments;
+#[cfg(feature = "test-support")]
+pub mod interpreter_probes;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod probe_json;
 pub(crate) mod pyre;
+pub mod python_source;
+#[cfg(feature = "test-support")]
+pub mod regex_probes;
+#[cfg(feature = "test-support")]
+pub mod tool_probes;
 // Segment and rule-normalization callers arrive in the next port pair.
 #[cfg_attr(
     not(test),
@@ -60,6 +86,15 @@ pub(crate) mod words;
 pub use shell::{
     HeredocBody, ShellDialect, ShellParseError, ShellScan, ShellToken, extract_heredoc_bodies,
     scan_shell_command, tokenize_shell_command,
+};
+
+pub use canonical::ShellError;
+pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
+pub use mcp::normalize_mcp_fields;
+pub use notifications::normalize_notification_input;
+pub use tools::{
+    canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,
+    normalize_tool_fields,
 };
 
 #[cfg(test)]
