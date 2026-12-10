@@ -3,9 +3,10 @@
 use std::cmp::Reverse;
 use std::time::SystemTime;
 
+use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
-use crate::runs::{AgentRunRow, RunStatus};
+use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus};
 
 /// List metadata without any raw capture or prompt content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,4 +53,20 @@ pub fn count_run_statuses(rows: &[AgentRunRow]) -> Vec<(RunStatus, usize)> {
         }
     }
     counts
+}
+
+/// Ordinary joined metadata, without session or run raw content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinedRunSummary {
+    pub run: RunSummary,
+    pub child_status: Option<String>,
+}
+
+/// Read metadata through the supplied run reader.
+pub async fn read_run_summary(
+    _pool: &Pool,
+    _reader: &impl RunRowRead,
+    _run_id: Uuid,
+) -> Result<Option<JoinedRunSummary>, RunReadError> {
+    Ok(None)
 }

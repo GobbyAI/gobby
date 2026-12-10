@@ -2519,7 +2519,10 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "gobby-core",
+ "gobby-sessions",
+ "gobby-test-support",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
