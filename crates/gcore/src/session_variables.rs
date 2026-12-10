@@ -51,9 +51,11 @@ pub struct SessionVariableTransfer {
 impl SessionVariableTransfer {
     /// The sessions sorted and deduplicated, as Python's `__post_init__` stores them.
     pub fn new(session_ids: impl IntoIterator<Item = Uuid>) -> Self {
-        Self {
-            session_ids: session_ids.into_iter().collect(),
-        }
+        // Uuid order is its lowercase hex text order, Python's `sorted` over the id strings.
+        let mut session_ids: Vec<Uuid> = session_ids.into_iter().collect();
+        session_ids.sort_unstable();
+        session_ids.dedup();
+        Self { session_ids }
     }
 
     pub fn session_ids(&self) -> &[Uuid] {
@@ -69,7 +71,15 @@ impl LockTarget for SessionVariableTransfer {
 
     /// Each listed session's `SessionVariableMutation` key, in order.
     fn keys(&self) -> Vec<String> {
-        Vec::new()
+        self.session_ids
+            .iter()
+            .flat_map(|&session_id| advisory_lock_keys(&SessionVariableMutation { session_id }))
+            .collect()
+    }
+
+    /// A held transfer covers each listed session's `SessionVariableMutation`.
+    fn covers_member_keys(&self) -> bool {
+        true
     }
 }
 
