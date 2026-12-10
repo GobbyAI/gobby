@@ -23,6 +23,11 @@
   ],
   "required": {
     "case": [
+      "ag1-claim-task",
+      "ag1-unclaimed-task",
+      "ag1-closed-task-refused",
+      "ag1-resume-expired",
+      "ag1-resume-active-refused",
       "capture-conflict-competing-terminator",
       "capture-conflict-sync-competing-terminator",
       "capture-intent-persist-failed",

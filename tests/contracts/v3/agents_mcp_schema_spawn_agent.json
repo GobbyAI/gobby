@@ -1,0 +1,164 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_spawn_agent",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:8654b06686f84247a4d777c14e2875a45302f33a"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "spawn_agent",
+      "project_id": "d56e5a40-0fed-5933-8aa7-c77781141a5a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"spawn_agent\",\n    \"description\": \"Spawn a subagent to execute a task. Supports checkout modes: 'none' (work in current directory), 'worktree' (create git worktree), 'clone' (create shallow clone). Can use named agent definitions or raw parameters. Accepts #N, N, UUID, or prefix for parent_session_id.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"prompt\": {\n          \"type\": \"string\"\n        },\n        \"agent\": {\n          \"type\": \"string\",\n          \"default\": \"default\"\n        },\n        \"task_id\": {\n          \"type\": \"string\"\n        },\n        \"allow_closed_task\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"claim\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        },\n        \"checkout_mode\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"none\",\n            \"worktree\",\n            \"clone\"\n          ]\n        },\n        \"branch_name\": {\n          \"type\": \"string\"\n        },\n        \"base_branch\": {\n          \"type\": \"string\"\n        },\n        \"clone_id\": {\n          \"type\": \"string\"\n        },\n        \"worktree_id\": {\n          \"type\": \"string\"\n        },\n        \"cleanup_isolation_on_failure\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"workflow\": {\n          \"type\": \"string\"\n        },\n        \"execution_mode\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"one_shot\",\n            \"interactive\"\n          ]\n        },\n        \"provider\": {\n          \"type\": \"string\"\n        },\n        \"resume_session_id\": {\n          \"type\": \"string\"\n        },\n        \"model\": {\n          \"type\": \"string\"\n        },\n        \"reasoning_effort\": {\n          \"type\": \"string\"\n        },\n        \"reasoning_required\": {\n          \"type\": \"boolean\"\n        },\n        \"timeout\": {\n          \"type\": \"number\"\n        },\n        \"parent_session_id\": {\n          \"type\": \"string\"\n        },\n        \"project_path\": {\n          \"type\": \"string\"\n        },\n        \"notify_parent_on_completion\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        },\n        \"droid_mode\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"exec\",\n            \"interactive\"\n          ],\n          \"default\": \"exec\"\n        },\n        \"extra_write_paths\": {\n          \"type\": \"array\"\n        },\n        \"write_paths_reason\": {\n          \"type\": \"string\"\n        },\n        \"network\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"none\",\n            \"trusted\"\n          ]\n        },\n        \"reserved_run_id\": {\n          \"type\": \"string\"\n        },\n        \"placement\": {\n          \"type\": \"object\"\n        },\n        \"machine\": {\n          \"type\": \"string\"\n        },\n        \"seat_context\": {\n          \"type\": \"object\"\n        }\n      },\n      \"required\": [\n        \"prompt\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "spawn_agent",
+          "description": "Spawn a subagent to execute a task. Supports checkout modes: 'none' (work in current directory), 'worktree' (create git worktree), 'clone' (create shallow clone). Can use named agent definitions or raw parameters. Accepts #N, N, UUID, or prefix for parent_session_id.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "prompt": {
+                "type": "string"
+              },
+              "agent": {
+                "type": "string",
+                "default": "default"
+              },
+              "task_id": {
+                "type": "string"
+              },
+              "allow_closed_task": {
+                "type": "boolean",
+                "default": false
+              },
+              "claim": {
+                "type": "boolean",
+                "default": true
+              },
+              "checkout_mode": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "worktree",
+                  "clone"
+                ]
+              },
+              "branch_name": {
+                "type": "string"
+              },
+              "base_branch": {
+                "type": "string"
+              },
+              "clone_id": {
+                "type": "string"
+              },
+              "worktree_id": {
+                "type": "string"
+              },
+              "cleanup_isolation_on_failure": {
+                "type": "boolean",
+                "default": false
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "execution_mode": {
+                "type": "string",
+                "enum": [
+                  "one_shot",
+                  "interactive"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "resume_session_id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "reasoning_effort": {
+                "type": "string"
+              },
+              "reasoning_required": {
+                "type": "boolean"
+              },
+              "timeout": {
+                "type": "number"
+              },
+              "parent_session_id": {
+                "type": "string"
+              },
+              "project_path": {
+                "type": "string"
+              },
+              "notify_parent_on_completion": {
+                "type": "boolean",
+                "default": true
+              },
+              "droid_mode": {
+                "type": "string",
+                "enum": [
+                  "exec",
+                  "interactive"
+                ],
+                "default": "exec"
+              },
+              "extra_write_paths": {
+                "type": "array"
+              },
+              "write_paths_reason": {
+                "type": "string"
+              },
+              "network": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "trusted"
+                ]
+              },
+              "reserved_run_id": {
+                "type": "string"
+              },
+              "placement": {
+                "type": "object"
+              },
+              "machine": {
+                "type": "string"
+              },
+              "seat_context": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "prompt"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

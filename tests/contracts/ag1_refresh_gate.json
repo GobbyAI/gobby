@@ -1,0 +1,13 @@
+{
+  "hit": null,
+  "miss": {
+    "success": false,
+    "error_code": "incompatible_model_provider",
+    "error": "Model 'synthetic-missing-model' is not supported by provider 'claude'.",
+    "model": "synthetic-missing-model",
+    "provider": "claude"
+  },
+  "refresh": [
+    "claude"
+  ]
+}

@@ -9,7 +9,7 @@
     {
       "item": "The managed terminal spawn of POST /api/agents/spawn and /api/agents/spawn/batch",
       "reason": "A spawn that is not a web chat goes past the task lookup into the terminal launch; the recorded successes are the web-chat branch, which writes one session and starts no run or terminal",
-      "owner": "the agents_launch vector family (local and remote spawn on the fake launcher)"
+      "owner": "the agents_launch vector family (AG-1 claim, resume, local and remote spawn on the fake launcher)"
     },
     {
       "item": "The stale transition of POST /api/agents/cleanup",

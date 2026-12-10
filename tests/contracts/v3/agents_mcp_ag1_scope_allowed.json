@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_ag1_scope_allowed",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "tags": [
+    "head:3a95c97b80f06265bb39cb367013069840622a14"
+  ],
+  "ledger_key": "MCP gobby-agents:can_spawn_agent",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "can_spawn_agent",
+    "arguments": {
+      "parent_session_id": "@session_id:other@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-open-recipient"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "other",
+        "agent": "synthetic-open-recipient"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "can_spawn": true,
+      "reason": "OK"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

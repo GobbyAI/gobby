@@ -2501,6 +2501,23 @@
     "agents_mcp_schema_wait_for_coordination.json",
     "agents_mcp_schema_admit_team.json",
     "agents_mcp_schema_check_runbook_seats.json",
+    "agents_mcp_schema_spawn_agent.json",
+    "agents_mcp_schema_evaluate_spawn.json",
+    "agents_mcp_schema_can_spawn_agent.json",
+    "agents_mcp_schema_apply_agent_definition.json",
+    "agents_mcp_schema_apply_persona.json",
+    "agents_mcp_ag1_spawn_agent_refused.json",
+    "agents_mcp_ag1_evaluate_spawn_missing.json",
+    "agents_mcp_ag1_evaluate_spawn_explicit.json",
+    "agents_mcp_ag1_evaluate_spawn_suggested.json",
+    "agents_mcp_ag1_can_spawn_success.json",
+    "agents_mcp_ag1_can_spawn_refused.json",
+    "agents_mcp_ag1_scope_allowed.json",
+
+    "agents_mcp_ag1_apply_definition_success.json",
+    "agents_mcp_ag1_apply_definition_refused.json",
+    "agents_mcp_ag1_apply_persona_success.json",
+    "agents_mcp_ag1_apply_persona_refused.json",
     "agents_mcp_send_empty_content.json",
     "agents_mcp_send_no_target.json",
     "agents_mcp_send_global_target_id.json",
@@ -7986,6 +8003,9 @@
       }
     },
     "agents_mcp": {
+      "fake_agents": {
+        "claude": "agents/chat_ws_claude.json"
+      },
       "definitions": {
         "agents": [
           {
@@ -8011,6 +8031,30 @@
               "name": "synthetic-open-recipient",
               "prompts": {
                 "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-ag1-model",
+            "definition": {
+              "name": "synthetic-ag1-model",
+              "provider": "claude",
+              "model": "claude-sonnet-4-5",
+              "surfaces": [
+                "spawn",
+                "persona"
+              ],
+              "prompts": {
+                "agent": "Synthetic AG-1 model seat.",
+                "persona": "Synthetic AG-1 persona."
               },
               "workflows": {
                 "rule_selectors": {

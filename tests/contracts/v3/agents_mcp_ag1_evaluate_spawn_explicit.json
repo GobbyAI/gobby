@@ -1,0 +1,124 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_ag1_evaluate_spawn_explicit",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:8654b06686f84247a4d777c14e2875a45302f33a"
+  ],
+  "ledger_key": "MCP gobby-agents:evaluate_spawn",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "evaluate_spawn",
+    "arguments": {
+      "agent": "synthetic-ag1-model",
+      "provider": "claude",
+      "model": "claude-sonnet-4-5"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-open-recipient"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "can_spawn": true,
+      "items": [
+        {
+          "layer": "agent",
+          "level": "info",
+          "code": "AGENT_RESOLVED",
+          "message": "Agent 'synthetic-ag1-model' found: provider=claude, checkout_mode=inherit",
+          "detail": {
+            "provider": "claude",
+            "checkout_mode": "inherit",
+            "model": "claude-sonnet-4-5",
+            "timeout": 0
+          }
+        },
+        {
+          "layer": "model",
+          "level": "info",
+          "code": "MODEL_RESOLVED",
+          "message": "Model resolved to 'claude-sonnet-4-5' for provider claude",
+          "detail": {
+            "model": "claude-sonnet-4-5",
+            "reasoning_effort": "medium",
+            "fallbacks": []
+          }
+        },
+        {
+          "layer": "workflow_resolution",
+          "level": "info",
+          "code": "NO_WORKFLOW",
+          "message": "No workflow configured — agent will run without workflow enforcement"
+        },
+        {
+          "layer": "runtime",
+          "level": "info",
+          "code": "SPAWN_DEPTH_OK",
+          "message": "Spawn depth check passed: OK"
+        },
+        {
+          "layer": "runtime",
+          "level": "info",
+          "code": "TERMINALS_AVAILABLE",
+          "message": "Native terminal runtime is configured"
+        }
+      ],
+      "agent_name": "synthetic-ag1-model",
+      "agent_found": true,
+      "effective_workflow": null,
+      "effective_checkout_mode": "inherit",
+      "effective_provider": "claude",
+      "branch_name": null,
+      "workflow_evaluation": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

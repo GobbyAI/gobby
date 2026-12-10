@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+    "head:8654b06686f84247a4d777c14e2875a45302f33a"
   ],
   "ledger_key": "HTTP POST /api/agents/spawn",
   "request": {

@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_ag1_scope_allowed",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "ledger_key": "MCP gobby-agents:can_spawn_agent",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "can_spawn_agent",
+    "arguments": {
+      "parent_session_id": "@session_id:other@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-open-recipient"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "other",
+        "agent": "synthetic-open-recipient"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}
