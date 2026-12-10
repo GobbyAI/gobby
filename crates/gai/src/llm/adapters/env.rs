@@ -24,10 +24,6 @@ const REMOVE_CLAUDE: &[&str] = &["CLAUDECODE", AGENT_TOKEN];
 /// The child for `provider`, from its ordinary arguments. Claude runs in the fixed textgen
 /// directory under the home directory in place of `cwd`. Any provider or argument shape this
 /// policy does not know is refused, so no unprotected launch is possible.
-#[allow(
-    dead_code,
-    reason = "the CLI runner's real preparation calls this once it is wired"
-)]
 pub(crate) fn prepare(
     provider: &str,
     program: &Path,
