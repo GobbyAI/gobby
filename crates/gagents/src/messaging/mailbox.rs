@@ -587,3 +587,39 @@ pub async fn close_delivery_in(
 
 #[cfg(test)]
 mod tests;
+
+/// Direction of read-only mailbox history for an authorized session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDirection {
+    Inbox,
+    Sent,
+    All,
+}
+
+impl HistoryDirection {
+    pub fn parse(_direction: &str) -> Result<Self, DomainError> {
+        Ok(Self::All)
+    }
+}
+
+/// Page and filters for the storage-layer history query.
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryQuery<'a> {
+    pub direction: HistoryDirection,
+    pub undelivered_only: bool,
+    pub message_type: Option<&'a str>,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+impl Mailbox {
+    /// Read history for a daemon-validated session. Never acknowledges delivery.
+    /// The caller must establish authorization to read this session's mailbox.
+    pub async fn history(
+        &self,
+        _session_id: Uuid,
+        _query: HistoryQuery<'_>,
+    ) -> Result<Vec<Message>, DomainError> {
+        Ok(Vec::new())
+    }
+}

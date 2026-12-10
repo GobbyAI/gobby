@@ -781,3 +781,211 @@ async fn close_delivery_rolls_back_with_caller_transaction() -> Result<()> {
     assert_eq!(persisted, Some(message));
     Ok(())
 }
+
+#[test]
+fn history_direction_parses_python_aliases() -> Result<()> {
+    use super::HistoryDirection;
+
+    assert_eq!(HistoryDirection::parse("received")?, HistoryDirection::Inbox);
+    assert_eq!(HistoryDirection::parse(" INBOX ")?, HistoryDirection::Inbox);
+    assert_eq!(HistoryDirection::parse("SeNt")?, HistoryDirection::Sent);
+    assert_eq!(HistoryDirection::parse("all")?, HistoryDirection::All);
+    Ok(())
+}
+
+#[test]
+fn history_direction_rejects_unknown() {
+    use super::HistoryDirection;
+
+    let result = HistoryDirection::parse("sideways");
+    assert!(result.is_err());
+    let invalid = result.unwrap_err();
+    assert_eq!(
+        invalid.class(),
+        gobby_core::domain_error::DomainErrorClass::Validation
+    );
+    assert_eq!(
+        invalid.message(),
+        "Invalid direction 'sideways'. Expected one of: all, inbox, received, sent"
+    );
+}
+
+#[tokio::test]
+async fn history_filters_and_pages_own_messages() -> Result<()> {
+    use super::{HistoryDirection, HistoryQuery};
+
+    let fixture = Fixture::open().await?;
+    let inbox = fixture.message().await?;
+    let seat = inbox.to_session;
+    let sent = Message {
+        id: Uuid::new_v4(),
+        from_session: seat,
+        to_session: inbox.from_session,
+        sent_at: inbox.sent_at + TimeDelta::seconds(1),
+        ..inbox.clone()
+    };
+    let delivered = Message {
+        id: Uuid::new_v4(),
+        sent_at: inbox.sent_at + TimeDelta::seconds(2),
+        delivered_at: Some(inbox.sent_at + TimeDelta::seconds(3)),
+        message_type: "command_result".into(),
+        ..inbox.clone()
+    };
+    let pool = Arc::new(fixture.pool);
+    pool.transaction(None, async |tx| {
+        for message in [&sent, &inbox, &delivered] {
+            insert_in(tx, message).await?;
+        }
+        Ok::<_, TransactionError>(())
+    })
+    .await?;
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let query = HistoryQuery {
+        direction: HistoryDirection::All,
+        undelivered_only: false,
+        message_type: None,
+        limit: 10,
+        offset: 0,
+    };
+    assert_eq!(
+        mailbox.history(seat, query).await?,
+        vec![delivered.clone(), sent.clone(), inbox.clone()]
+    );
+    assert_eq!(
+        mailbox
+            .history(
+                seat,
+                HistoryQuery {
+                    direction: HistoryDirection::Inbox,
+                    ..query
+                },
+            )
+            .await?,
+        vec![delivered.clone(), inbox.clone()]
+    );
+    assert_eq!(
+        mailbox
+            .history(
+                seat,
+                HistoryQuery {
+                    direction: HistoryDirection::Sent,
+                    ..query
+                },
+            )
+            .await?,
+        vec![sent.clone()]
+    );
+    assert_eq!(
+        mailbox
+            .history(
+                seat,
+                HistoryQuery {
+                    undelivered_only: true,
+                    ..query
+                },
+            )
+            .await?,
+        vec![sent.clone(), inbox.clone()]
+    );
+    assert_eq!(
+        mailbox
+            .history(
+                seat,
+                HistoryQuery {
+                    message_type: Some("command_result"),
+                    ..query
+                },
+            )
+            .await?,
+        vec![delivered.clone()]
+    );
+    assert_eq!(
+        mailbox
+            .history(
+                seat,
+                HistoryQuery {
+                    limit: 1,
+                    offset: 1,
+                    ..query
+                },
+            )
+            .await?,
+        vec![sent.clone()]
+    );
+    assert!(
+        mailbox
+            .history(seat, HistoryQuery { limit: 0, ..query })
+            .await?
+            .is_empty()
+    );
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_read_leaves_delivery_rows_unchanged() -> Result<()> {
+    use super::{HistoryDirection, HistoryQuery};
+
+    let fixture = Fixture::open().await?;
+    let inbox = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    pool.transaction(None, async |tx| insert_in(tx, &inbox).await)
+        .await?;
+    let mailbox = Mailbox::new(pool.clone(), RecordingWake::new(pool, vec![], false));
+    let query = HistoryQuery {
+        direction: HistoryDirection::Inbox,
+        undelivered_only: true,
+        message_type: None,
+        limit: 50,
+        offset: 0,
+    };
+    assert_eq!(
+        mailbox.history(inbox.to_session, query).await?,
+        vec![inbox.clone()]
+    );
+    assert_eq!(mailbox.get(inbox.id).await?, Some(inbox));
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_rejects_out_of_range_page() -> Result<()> {
+    use super::{HistoryDirection, HistoryQuery};
+
+    let fixture = Fixture::open().await?;
+    let inbox = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let mailbox = Mailbox::new(pool.clone(), RecordingWake::new(pool, vec![], false));
+    let query = HistoryQuery {
+        direction: HistoryDirection::Inbox,
+        undelivered_only: true,
+        message_type: None,
+        limit: 50,
+        offset: 0,
+    };
+    assert!(
+        mailbox
+            .history(
+                inbox.to_session,
+                HistoryQuery {
+                    limit: u64::MAX,
+                    ..query
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        mailbox
+            .history(
+                inbox.to_session,
+                HistoryQuery {
+                    offset: u64::MAX,
+                    ..query
+                },
+            )
+            .await
+            .is_err()
+    );
+    Ok(())
+}
