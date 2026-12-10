@@ -18,33 +18,33 @@ WS_TYPES = {
     "voice_status_request",
     "tts_stop",
 }
-# Exact observed order; absence of a later phase also pins negative cases.
+IDLE = "tts_status:idle"  # Actual frame emitted by the cancellation path.
 EXPECTED_PHASES = {
-    "audio_missing_audio_with_id": ["cancel", "voice_status:error"],
-    "audio_missing_audio_null_id": ["cancel", "voice_status:error"],
-    "audio_malformed": ["cancel", "voice_status:transcribing", "voice_status:error"],
-    "audio_tiny": ["cancel", "voice_status:transcribing", "stt", "voice_status:error"],
-    "audio_no_stt": ["cancel", "voice_status:error"],
-    "audio_timeout": ["cancel", "voice_status:transcribing", "stt", "voice_status:error"],
-    "audio_generic_failure": ["cancel", "voice_status:transcribing", "stt", "voice_status:error"],
-    "audio_empty": ["cancel", "voice_status:transcribing", "stt", "voice_status:empty"],
+    "audio_missing_audio_with_id": [IDLE, "voice_status:error"],
+    "audio_missing_audio_null_id": [IDLE, "voice_status:error"],
+    "audio_malformed": [IDLE, "voice_status:transcribing", "voice_status:error"],
+    "audio_tiny": [IDLE, "voice_status:transcribing", "stt", "voice_status:error"],
+    "audio_no_stt": [IDLE, "voice_status:error"],
+    "audio_timeout": [IDLE, "voice_status:transcribing", "stt", "voice_status:error"],
+    "audio_generic_failure": [IDLE, "voice_status:transcribing", "stt", "voice_status:error"],
+    "audio_empty": [IDLE, "voice_status:transcribing", "stt", "voice_status:empty"],
     "audio_chat": [
-        "cancel",
+        IDLE,
         "voice_status:transcribing",
         "stt",
         "voice_transcription",
         "chat_message",
     ],
     "audio_attached": [
-        "cancel",
+        IDLE,
         "voice_status:transcribing",
         "stt",
         "voice_transcription",
         "send_to_cli_session",
     ],
     "toggle_on": ["warmup", "voice_status:voice_mode_on"],
-    "toggle_off": ["cancel", "voice_status:voice_mode_off"],
-    "stop": ["cancel"],
+    "toggle_off": [IDLE, "voice_status:voice_mode_off"],
+    "stop": [IDLE],
     "status_ready": ["voice_status:snapshot"],
     "status_loading": ["voice_status:snapshot"],
     "status_error": ["voice_status:snapshot"],
@@ -117,6 +117,12 @@ def test_manifest_covers_voice_launch_contract() -> None:
         for event in record["trace"]:
             if event["phase"] in {"binary", "stt"}:
                 _assert_synthetic_binary(event)
+            if event["phase"] == IDLE:
+                assert event["payload"] == {
+                    "type": "tts_status",
+                    "conversation_id": record["request"]["conversation_id"],
+                    "status": "idle",
+                }
 
     traces = {record["id"]: record["trace"] for record in records}
     assert (
