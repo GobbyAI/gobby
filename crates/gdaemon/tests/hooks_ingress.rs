@@ -736,6 +736,8 @@ enum Step {
     Stall(Duration),
     /// Signals `started`, then runs until the test opens the gate.
     Gated(Arc<Gate>),
+    /// Answers with this exact outcome, evaluated flag included.
+    Outcome(AdapterOutcome),
 }
 
 /// A worker the test holds open: it answers `{"continue": true}`, or fails when `fails`.
@@ -820,6 +822,7 @@ impl AdapterExecution for ScriptedAdapter {
             match step {
                 None => Ok(continue_answer()),
                 Some(Step::Fail(error)) => Err(error),
+                Some(Step::Outcome(outcome)) => Ok(outcome),
                 Some(Step::Stall(delay)) => {
                     tokio::time::sleep(delay).await;
                     Ok(continue_answer())
@@ -1215,5 +1218,168 @@ async fn wedged_holder_abandoned_after_two_timeouts_admits_next_hook() {
         observe_with_calls(response, &adapter).await,
         with_calls(&markers["first_delivery"], 3),
         "the session admits again after the abandoned worker exits"
+    );
+}
+
+const LIVE_HEADER: &str = "x-gobby-live-decision-id";
+const VERDICT_HEADER: &str = "x-gobby-hook-verdict";
+
+/// A live tool decision as ghook sends it: no envelope id, a live decision id and a session.
+fn live_post(live_id: &str, body: &Value, session: &str) -> Request<Body> {
+    let mut request = session_post("unused", body, session);
+    let headers = request.headers_mut();
+    headers.remove(ENVELOPE_HEADER);
+    headers.insert(
+        LIVE_HEADER,
+        HeaderValue::from_str(live_id).expect("a live decision header"),
+    );
+    request
+}
+
+/// Status, body, verdict header and adapter calls of one answer.
+async fn observe_verdict(response: Response<Body>, adapter: &ScriptedAdapter) -> Value {
+    let verdict = response
+        .headers()
+        .get(VERDICT_HEADER)
+        .map(|value| json!(value.to_str().expect("an ASCII verdict header")))
+        .unwrap_or(Value::Null);
+    let mut observed = observe_with_calls(response, adapter).await;
+    observed["verdict"] = verdict;
+    observed
+}
+
+/// Python's `_result_encodes_denial` (hook_responses.py:229-251).
+fn encodes_denial(body: &Value) -> bool {
+    let denies = |value: &Value, word: &str| {
+        value
+            .as_str()
+            .is_some_and(|text| text.eq_ignore_ascii_case(word))
+    };
+    let output = &body["hookSpecificOutput"];
+    body["continue"] == json!(false)
+        || denies(&body["decision"], "block")
+        || denies(&body["decision"], "deny")
+        || denies(&body["permissionDecision"], "deny")
+        || output["decision"]["behavior"] == json!("deny")
+        || denies(&output["permissionDecision"], "deny")
+}
+
+fn outcome(response: Value, evaluated: bool) -> Step {
+    let Value::Object(response) = response else {
+        panic!("a scripted response must be an object");
+    };
+    Step::Outcome(AdapterOutcome {
+        response,
+        evaluated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Red A: the evaluated signal (its own commit)
+
+/// A live decision answers only on an evaluated verdict: an unevaluated allow retries as
+/// no_verdict, a denial binds whether or not the rule pass finished, and only live decisions
+/// carry the verdict header (hooks.py:595-663).
+#[tokio::test]
+async fn live_decision_answers_only_an_evaluated_verdict() {
+    let markers = corpus_rows("execute_markers");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let denial = json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "synthetic denial",
+    }});
+    let adapter = ScriptedAdapter::new([
+        outcome(json!({"continue": true}), false),
+        outcome(denial, false),
+        outcome(json!({"continue": true}), true),
+        outcome(json!({"continue": true}), false),
+    ]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 5.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let session = "synthetic-live-decision-session";
+    let decision = envelope(HUB_MACHINE_ID, json!("PreToolUse"));
+
+    let response = door
+        .handle(
+            live_post("0b9c3f6e-2a71-4d8e-9f10-3c5b7a2d4e61", &decision, session),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_verdict(response, &adapter).await,
+        json!({
+            "status": 503,
+            "body": {"status": "retry", "retry_kind": "no_verdict"},
+            "adapter_calls": 1,
+            "verdict": null,
+        }),
+        "an unevaluated allow retries as no_verdict"
+    );
+
+    let response = door
+        .handle(
+            live_post("1c8d4a7f-3b82-4e9f-a021-4d6c8b3e5f72", &decision, session),
+            peer,
+            false,
+        )
+        .await;
+    let denied = observe_verdict(response, &adapter).await;
+    assert_eq!(
+        (
+            &denied["status"],
+            &denied["verdict"],
+            &denied["adapter_calls"]
+        ),
+        (&json!(200), &json!("evaluated"), &json!(2)),
+        "a denial binds before the rule pass finishes: {denied}"
+    );
+    assert!(
+        encodes_denial(&denied["body"]),
+        "the denial reaches the host: {denied}"
+    );
+
+    let response = door
+        .handle(
+            live_post("2d9e5b80-4c93-4fa0-b132-5e7d9c4f6083", &decision, session),
+            peer,
+            false,
+        )
+        .await;
+    let allowed = observe_verdict(response, &adapter).await;
+    assert_eq!(
+        (
+            &allowed["status"],
+            &allowed["verdict"],
+            &allowed["adapter_calls"]
+        ),
+        (&json!(200), &json!("evaluated"), &json!(3)),
+        "an evaluated allow carries the verdict header: {allowed}"
+    );
+    assert!(
+        !encodes_denial(&allowed["body"]),
+        "an evaluated allow does not deny: {allowed}"
+    );
+
+    // An envelope delivery is not live: the flag neither retries nor marks it.
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let response = door
+        .handle(
+            session_post("n-1767225600000-fixture-not-live", &body, session),
+            peer,
+            false,
+        )
+        .await;
+    let mut want = with_calls(&markers["first_delivery"], 4);
+    want["verdict"] = Value::Null;
+    assert_eq!(
+        observe_verdict(response, &adapter).await,
+        want,
+        "an envelope delivery ignores the evaluated flag"
     );
 }
