@@ -345,11 +345,11 @@ fn session_declared_paths_cover_matches_declared_scope() {
 }
 
 #[test]
-fn assistant_response_scan_limit_is_exact() {
+fn assistant_response_scans_the_complete_value() {
     // The corpus boundary case uses offsets 7,999, 8,000 and 8,001.
-    // assistant_response_matching.py:93–99 truncates characters before masking.
+    // D33: the whole response is scanned, so a match past Python's 8,000-character cut is found.
     let text = format!("{}abc", "é".repeat(7_998));
-    for (pattern, expected) in [("a", json!("a")), ("b", json!("b")), ("c", Value::Null)] {
+    for (pattern, expected) in [("a", json!("a")), ("b", json!("b")), ("c", json!("c"))] {
         check(
             HelperCase::AssistantResponse,
             json!({"text": text, "patterns": [pattern], "regex": false}),
