@@ -56,5 +56,9 @@ name = "cli_adapters"
 path = "tests/cli_adapters.rs"
 
 [[test]]
+name = "claude_initialize"
+path = "tests/claude_initialize.rs"
+
+[[test]]
 name = "cli_isolation"
 path = "tests/cli_isolation.rs"
