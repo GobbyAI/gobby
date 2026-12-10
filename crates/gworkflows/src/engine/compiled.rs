@@ -298,7 +298,7 @@ impl CompiledRules {
                 }
                 Err(Refusal { detail, rule }) => {
                     refused.push((row.id, format!("rule {}: {detail}", row.name)));
-                    rules.extend(rule);
+                    rules.extend(rule.map(|rule| *rule));
                 }
             }
         }
@@ -407,7 +407,7 @@ impl CompiledRules {
             } else {
                 format!("{detail}; row skipped")
             },
-            rule: keeps_policy.then_some(rule),
+            rule: keeps_policy.then(|| Box::new(rule)),
         })
     }
 }
@@ -415,7 +415,7 @@ impl CompiledRules {
 /// A row load refused, and the fail-closed rule it leaves when it carries a block effect.
 struct Refusal {
     detail: String,
-    rule: Option<CompiledRule>,
+    rule: Option<Box<CompiledRule>>,
 }
 
 /// D33 compile through RULE-N2's engine, after the verbose-flag refusal (GO disposition,

@@ -40,7 +40,7 @@ pub trait ToolEnforcement: Send + Sync {
 pub enum ProxyResult {
     Unchanged,
     Changed(Map<String, Value>),
-    Block(HookResponse),
+    Block(Box<HookResponse>),
 }
 
 pub trait ProxyHooks: Send + Sync {
