@@ -551,23 +551,39 @@ pub(crate) async fn expire_zombies_in(
     .await
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Read deliveries selected from the daemon caller's authorized communication rows.
 /// This transaction-local helper is not a route or an authorization check.
 pub async fn deliveries_in(
-    _tx: &Transaction<'_>,
-    _ids: &[Uuid],
+    tx: &Transaction<'_>,
+    ids: &[Uuid],
 ) -> Result<Vec<Message>, TransactionError> {
-    Ok(Vec::new())
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    tx.query_as::<Message>(
+        "SELECT id, from_session, to_session, content, priority, sent_at,
+                message_type, metadata_json, delivered_at
+         FROM inter_session_messages WHERE id = ANY($1)",
+        &[&ids],
+    )
+    .await
 }
 
 /// Close a delivery selected from the daemon caller's authorized communication rows.
 /// The caller owns authorization and the surrounding transaction.
 pub async fn close_delivery_in(
-    _tx: &Transaction<'_>,
-    _id: Uuid,
+    tx: &Transaction<'_>,
+    id: Uuid,
 ) -> Result<bool, TransactionError> {
-    Ok(false)
+    let changed = tx
+        .execute(
+            "UPDATE inter_session_messages SET delivered_at = now()
+             WHERE id = $1 AND delivered_at IS NULL",
+            &[&id],
+        )
+        .await?;
+    Ok(changed == 1)
 }
+
+#[cfg(test)]
+mod tests;
