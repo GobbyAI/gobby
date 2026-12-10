@@ -326,8 +326,10 @@ async fn cli_argv_and_environment_match_python() {
     let result = generate_raw(&fixture, "claude", "claude-sonnet-4-6", None).await;
     assert!(result.is_ok(), "claude generation succeeds");
     let record = fixture.record();
-    // Python: src/gobby/llm/claude_sdk.py:86-101 options, rendered by the pinned SDK's
-    // SubprocessCLITransport._build_command.
+    // Python: src/gobby/llm/claude_sdk.py:86-101 options, with the settings defaults
+    // execute_sdk_query adds (src/gobby/llm/claude_runtime.py:22 and :179-182), rendered by the
+    // pinned SDK's SubprocessCLITransport._build_command.
+    let settings = format!("{home}/.gobby/settings/headless.json");
     assert_argv(
         &record,
         &[
@@ -344,6 +346,9 @@ async fn cli_argv_and_environment_match_python() {
             "claude-sonnet-4-6",
             "--permission-mode",
             "default",
+            "--settings",
+            &settings,
+            "--setting-sources=",
             "--input-format",
             "stream-json",
         ],
