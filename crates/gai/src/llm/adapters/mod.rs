@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::generation::{GenerationError, TextGenerationRequest, TextResult};
 
 mod agy;
+mod claude;
 mod codex;
 mod droid;
 pub(super) mod env;
@@ -26,6 +27,7 @@ pub(super) enum Output {
     Stdout,
     LastMessage(PathBuf),
     NonemptyStdout,
+    ClaudeResult,
 }
 
 impl Output {
@@ -39,6 +41,7 @@ impl Output {
             ),
             Self::Stdout => (String::from_utf8_lossy(stdout).into_owned(), false),
             Self::NonemptyStdout => (String::from_utf8_lossy(stdout).into_owned(), true),
+            Self::ClaudeResult => return claude::finish(stdout),
         };
         let text = text.trim().to_owned();
         if nonempty && text.is_empty() {
@@ -51,6 +54,7 @@ impl Output {
 }
 
 pub(super) fn supports(provider: &str) -> bool {
+    // Claude must remain unavailable until its transport performs session setup before user input.
     matches!(provider, "codex" | "droid" | "grok" | "agy")
 }
 
@@ -66,6 +70,7 @@ pub(super) fn prepare(
         "droid" => Ok(droid::prepare(request, model)),
         "grok" => Ok(grok::prepare(request, model)),
         "agy" => agy::prepare(request, model, timeout_seconds),
+        "claude" => claude::prepare(request, model),
         _ => Err(GenerationError::Failed(
             "No native CLI adapter registered".into(),
         )),
