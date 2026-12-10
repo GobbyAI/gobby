@@ -308,6 +308,61 @@ async fn source_selectors_read_the_stored_source() {
     );
 }
 
+#[test]
+fn malformed_tags_read_like_python_rows() {
+    let Some(run) = migrated_database() else {
+        return;
+    };
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect to fixture");
+    let definition = json!({
+        "event": "turn_end",
+        "effects": [{"type": "set_variable", "variable": "note_seen", "value": true}],
+    })
+    .to_string();
+    // Python's pool hands a stored array on as JSON text and a stored scalar as its value;
+    // `decode_json_list` keeps only a list, read from that text or from a JSON string holding
+    // list text, and renders each element with `str()`.
+    for (id, name, priority, tags) in [
+        (
+            1_u128,
+            "fixture-mixed-tags",
+            10,
+            r#"[7, "sample-a", true, null]"#,
+        ),
+        (2, "fixture-list-text-tags", 20, r#""[\"default\", 3]""#),
+        (3, "fixture-string-tags", 30, r#""default""#),
+        (4, "fixture-object-tags", 40, r#"{"tags": ["default"]}"#),
+        (5, "fixture-number-tags", 50, "12"),
+    ] {
+        client
+            .execute(
+                "INSERT INTO rule_definitions (id, name, priority, definition_json, tags)
+                 VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)",
+                &[&Uuid::from_u128(id), &name, &priority, &definition, &tags],
+            )
+            .expect("seed rule row");
+    }
+    drop(client);
+    let pool = fixture_pool(run.url());
+    let rows = fixture_runtime().block_on(async {
+        RuleRepository::new(pool)
+            .load(&[RuleTriggerEvent::TurnEnd], None)
+            .await
+            .expect("global scope")
+    });
+    let tags: Vec<Vec<String>> = rows.iter().map(stored_tags).collect();
+    assert_eq!(
+        tags,
+        [
+            vec!["7", "sample-a", "True", "None"],
+            vec!["default", "3"],
+            vec![],
+            vec![],
+            vec![],
+        ]
+    );
+}
+
 fn foreign() -> Uuid {
     Uuid::from_u128(101)
 }
