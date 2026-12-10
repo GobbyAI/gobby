@@ -434,7 +434,7 @@ fn helper_read_limits_match_python() -> Result<(), String> {
 
 // Keep the shell-helper pending cases executable and the pending inventory
 // explicit until their owning green binds them.
-const SHELL_HELPERS_PENDING: &[(&str, fn())] =
+const SHELL_HELPERS_PENDING: &[(&str, fn() -> Result<(), String>)] =
     &[("remote_fetch_read_limits", remote_fetch_read_limits)];
 
 #[test]
