@@ -6,7 +6,11 @@
 //! The native write takes the union under the row lock instead, so two approvals that overlap
 //! both persist.
 
+use std::collections::BTreeSet;
+
+use chrono::Utc;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
+use serde_json::Value;
 use uuid::Uuid;
 
 /// Add `key` to the session's approved tools, in the caller's transaction.
@@ -21,6 +25,30 @@ pub async fn add_approved_tool_in(
     key: &str,
     normalize: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<(), TransactionError> {
-    let _ = (tx, session_id, key, normalize);
+    let Some(row) = tx
+        .query_opt(
+            "SELECT approved_tools_json FROM sessions WHERE id = $1 FOR UPDATE",
+            &[&session_id],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let stored: Option<Value> = row.try_get(0)?;
+    let mut approved: BTreeSet<String> = match stored {
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(normalize)
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    approved.insert(key.to_string());
+    let approved = Value::Array(approved.into_iter().map(Value::String).collect());
+    tx.execute(
+        "UPDATE sessions SET approved_tools_json = $2, updated_at = $3 WHERE id = $1",
+        &[&session_id, &approved, &Utc::now()],
+    )
+    .await?;
     Ok(())
 }
