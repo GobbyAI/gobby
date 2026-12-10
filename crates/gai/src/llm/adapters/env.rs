@@ -23,12 +23,14 @@ const REMOVE_CLAUDE: &[&str] = &["CLAUDECODE", AGENT_TOKEN];
 
 /// The child for `provider`, from its ordinary arguments. Claude runs in the fixed textgen
 /// directory under the home directory in place of `cwd`. Any provider or argument shape this
-/// policy does not know is refused, so no unprotected launch is possible.
+/// policy does not know is refused, so no unprotected launch is possible. `extra` joins the
+/// provider's overlay for this launch only.
 pub(crate) fn prepare(
     provider: &str,
     program: &Path,
     cwd: &Path,
     args: Vec<OsString>,
+    extra: ProviderEnvironment,
 ) -> Result<ChildSpec<'static>, GenerationError> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -43,7 +45,8 @@ pub(crate) fn prepare(
         cwd.to_path_buf()
     };
     let args = protective_args(provider, &cwd, &home, args)?;
-    let (remove, overlay) = policy(provider, &cwd)?;
+    let (remove, mut overlay) = policy(provider, &cwd)?;
+    overlay.extend(extra);
     let snapshot: ProviderEnvironment = std::env::vars_os().collect();
     if provider == "droid" {
         seed_droid_factory(&snapshot, &cwd.join("home"))
@@ -179,7 +182,14 @@ fn protective_args(
     let shape = || failed("unexpected ordinary CLI arguments");
     match provider {
         "codex" => {
-            if !starts_with(&args, &["exec"]) {
+            // An endpoint's `-c` overrides come before `exec` (Python
+            // `_text_generation_adapters.py:482`).
+            let exec = args
+                .chunks(2)
+                .take_while(|pair| pair.len() == 2 && pair[0] == "-c")
+                .count()
+                * 2;
+            if args.get(exec).is_none_or(|arg| arg != "exec") {
                 return Err(shape());
             }
             let after_exec = os(&[
@@ -190,7 +200,7 @@ fn protective_args(
                 "--sandbox",
                 "read-only",
             ]);
-            args.splice(1..1, after_exec);
+            args.splice(exec + 1..exec + 1, after_exec);
             args.splice(0..0, os(&["--ask-for-approval", "never"]));
         }
         "grok" => {

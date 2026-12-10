@@ -5,7 +5,7 @@
 
 mod app_server;
 mod chat;
-mod codex;
+pub mod codex;
 mod tls;
 
 use std::ffi::OsString;

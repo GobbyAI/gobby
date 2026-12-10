@@ -7,7 +7,7 @@ use super::generation::{GenerationError, TextGenerationRequest, TextResult};
 
 mod agy;
 mod claude;
-mod codex;
+pub(super) mod codex;
 mod droid;
 pub(super) mod env;
 mod grok;
@@ -65,9 +65,10 @@ pub(super) fn prepare(
     model: Option<&str>,
     cwd: &Path,
     timeout_seconds: f64,
+    overrides: Option<&[String]>,
 ) -> Result<Invocation, GenerationError> {
     match provider {
-        "codex" => Ok(codex::prepare(request, model, cwd)),
+        "codex" => Ok(codex::prepare(request, model, cwd, overrides)),
         "droid" => Ok(droid::prepare(request, model)),
         "grok" => Ok(grok::prepare(request, model)),
         "agy" => agy::prepare(request, model, timeout_seconds),

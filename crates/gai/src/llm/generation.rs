@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
+use super::adapters::codex;
 use super::candidates::{self, Attempt};
 use super::{adapters, cli_runner, endpoint};
 use crate::AiState;
@@ -249,9 +250,9 @@ impl TextGenerationService {
             reasoning_effort: effort.clone(),
             ..attempt.clone()
         };
-        native_adapter(binding)?;
+        let adapter = native_adapter(&self.state, config, binding).await?;
         let outcome = self
-            .admitted(request, &attempt, binding, config, budgets, signal)
+            .admitted(request, &attempt, binding, adapter, budgets, signal)
             .await;
         let result = match outcome {
             Ok(result) => result,
@@ -280,7 +281,7 @@ impl TextGenerationService {
         request: &TextGenerationRequest,
         attempt: &Attempt,
         binding: &CapabilityBinding,
-        config: &AiConfigSnapshot,
+        adapter: Adapter<'_>,
         budgets: &GenerationBudgets,
         signal: watch::Receiver<bool>,
     ) -> Result<TextResult, GenerationError> {
@@ -305,21 +306,35 @@ impl TextGenerationService {
         };
         let (cancel, candidate_signal) = watch::channel(false);
         let call = async {
-            if adapters::supports(&binding.provider) {
-                cli_runner::generate(
-                    &self.state,
-                    &binding.provider,
-                    request,
-                    attempt.model.as_deref(),
-                    budgets.timeout_seconds,
-                    candidate_signal,
-                )
-                .await
-            } else {
-                tokio::select! {
+            match adapter {
+                Adapter::Cli => {
+                    cli_runner::generate(
+                        &self.state,
+                        &binding.provider,
+                        request,
+                        attempt.model.as_deref(),
+                        budgets.timeout_seconds,
+                        candidate_signal,
+                        None,
+                    )
+                    .await
+                }
+                Adapter::CodexEndpoint(endpoint) => {
+                    cli_runner::generate(
+                        &self.state,
+                        "codex",
+                        request,
+                        attempt.model.as_deref(),
+                        budgets.timeout_seconds,
+                        candidate_signal,
+                        Some(endpoint),
+                    )
+                    .await
+                }
+                Adapter::ChatEndpoint(config) => tokio::select! {
                     result = endpoint::generate(&self.state, config, binding, request, attempt) => result,
                     _ = cancellation_requested(candidate_signal) => Err(cancellation_error()),
-                }
+                },
             }
         };
         tokio::pin!(call);
@@ -359,14 +374,35 @@ fn spawn_cold(binding: &CapabilityBinding) -> bool {
     )
 }
 
-/// `_adapter_for_provider` (_text_generation_service.py:802-821): only Chat-Completions
-/// endpoints have a native adapter so far; any other binding fails as Python fails a provider
-/// with no registered factory, and the fallback loop continues.
-fn native_adapter(binding: &CapabilityBinding) -> Result<(), GenerationError> {
-    let endpoint = binding.provider.starts_with("endpoint:")
-        && binding.metadata.get("wire_api").and_then(Value::as_str) != Some("responses");
-    if endpoint || adapters::supports(&binding.provider) {
-        return Ok(());
+/// The adapter a binding generates through.
+enum Adapter<'a> {
+    /// A native CLI provider.
+    Cli,
+    /// A Responses-wire endpoint, served through the Codex CLI.
+    CodexEndpoint(codex::Endpoint),
+    /// A Chat-Completions endpoint, served over HTTP.
+    ChatEndpoint(&'a AiConfigSnapshot),
+}
+
+/// `_adapter_for_provider` (_text_generation_service.py:802-821), before the candidate is
+/// admitted: a provider with no adapter fails as Python fails one with no registered factory,
+/// a Responses-wire endpoint resolves its key and overrides as Python's factory does, and the
+/// fallback loop continues past either failure.
+async fn native_adapter<'a>(
+    state: &AiState,
+    config: &'a AiConfigSnapshot,
+    binding: &CapabilityBinding,
+) -> Result<Adapter<'a>, GenerationError> {
+    if binding.provider.starts_with("endpoint:") {
+        if binding.metadata.get("wire_api").and_then(Value::as_str) == Some("responses") {
+            return codex::endpoint(state, config, binding)
+                .await
+                .map(Adapter::CodexEndpoint);
+        }
+        return Ok(Adapter::ChatEndpoint(config));
+    }
+    if adapters::supports(&binding.provider) {
+        return Ok(Adapter::Cli);
     }
     Err(GenerationError::Failed(format!(
         "No text_generate adapter registered for provider {}",

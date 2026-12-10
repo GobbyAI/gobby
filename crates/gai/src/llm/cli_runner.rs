@@ -4,10 +4,13 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::Instant;
 
-use gobby_core::child::{self, CancelSignal, Capture, ChildSpec, LeaderExit, RunOutcome, RunSpec};
+use gobby_core::child::{
+    self, CancelSignal, Capture, ChildSpec, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
+};
 use gobby_runtime::pystr::format_g;
 use tokio::sync::watch;
 
+use super::adapters::codex::{Endpoint, KEY_VARIABLE};
 use super::adapters::{self, Invocation};
 use super::generation::{
     GenerationError, TextGenerationRequest, TextResult, budget, cancellation_error,
@@ -22,6 +25,7 @@ pub(super) async fn generate(
     model: Option<&str>,
     timeout_seconds: f64,
     signal: watch::Receiver<bool>,
+    endpoint: Option<Endpoint>,
 ) -> Result<TextResult, GenerationError> {
     let timeout_seconds = if provider == "droid" {
         600.0
@@ -40,8 +44,21 @@ pub(super) async fn generate(
             stdin,
             stage,
             output,
-        } = adapters::prepare(provider, request, model, cwd.path(), timeout_seconds)?;
-        let prepared = prepare_child(state, provider, cwd.path(), args)
+        } = adapters::prepare(
+            provider,
+            request,
+            model,
+            cwd.path(),
+            timeout_seconds,
+            endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.overrides.as_slice()),
+        )?;
+        // The endpoint key reaches only this child's environment, never its arguments.
+        let extra = endpoint
+            .map(|endpoint| ProviderEnvironment::from([(KEY_VARIABLE.into(), endpoint.key.into())]))
+            .unwrap_or_default();
+        let prepared = prepare_child(state, provider, cwd.path(), args, extra)
             .await?
             .stop(child::StopLadder::graceful(
                 std::time::Duration::from_secs(2),
@@ -134,13 +151,14 @@ async fn prepare_child(
     provider: &str,
     cwd: &Path,
     args: Vec<OsString>,
+    extra: ProviderEnvironment,
 ) -> Result<ChildSpec<'static>, GenerationError> {
     let program = state.host().which(provider).ok_or_else(|| {
         GenerationError::Failed(format!("No {provider} CLI executable available"))
     })?;
     let owned_provider = provider.to_owned();
     let cwd = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || prepare_real(&owned_provider, &program, &cwd, args))
+    tokio::task::spawn_blocking(move || prepare_real(&owned_provider, &program, &cwd, args, extra))
         .await
         .map_err(|_| GenerationError::Failed(format!("Could not prepare the {provider} CLI")))?
 }
@@ -151,6 +169,7 @@ fn prepare_real(
     program: &Path,
     cwd: &Path,
     args: Vec<OsString>,
+    extra: ProviderEnvironment,
 ) -> Result<ChildSpec<'static>, GenerationError> {
-    adapters::env::prepare(provider, program, cwd, args)
+    adapters::env::prepare(provider, program, cwd, args, extra)
 }
