@@ -32,6 +32,13 @@ pub trait LockTarget: Sync {
     fn priority(&self) -> i32;
     /// Locked in order, each with `pg_advisory_xact_lock(hashtext(key))`.
     fn keys(&self) -> Vec<String>;
+    /// True for a target that, once held, covers each later one-key target of its priority
+    /// whose key it holds, as Python's `SessionVariableTransfer` covers a
+    /// `SessionVariableMutation`. Such a target never equals one that is not, even when
+    /// their keys match.
+    fn covers_member_keys(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

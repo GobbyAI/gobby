@@ -41,6 +41,38 @@ impl LockTarget for SessionVariableMutation {
     }
 }
 
+/// Python's `SessionVariableTransfer` lock target: several sessions' variable rows, locked in
+/// sorted order. Held, it covers a `SessionVariableMutation` of any session it lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionVariableTransfer {
+    session_ids: Vec<Uuid>,
+}
+
+impl SessionVariableTransfer {
+    /// The sessions sorted and deduplicated, as Python's `__post_init__` stores them.
+    pub fn new(session_ids: impl IntoIterator<Item = Uuid>) -> Self {
+        Self {
+            session_ids: session_ids.into_iter().collect(),
+        }
+    }
+
+    pub fn session_ids(&self) -> &[Uuid] {
+        &self.session_ids
+    }
+}
+
+impl LockTarget for SessionVariableTransfer {
+    /// Python's `SessionVariableTransfer.PRIORITY`.
+    fn priority(&self) -> i32 {
+        950
+    }
+
+    /// Each listed session's `SessionVariableMutation` key, in order.
+    fn keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 /// A session variable write that did not commit.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionVariableError {

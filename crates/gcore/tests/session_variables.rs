@@ -11,11 +11,12 @@ use std::future::Future;
 use std::time::Duration;
 
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings};
+use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings, TransactionError};
 use gobby_core::schema::SchemaRunner;
 use gobby_core::session_variables::{
-    SessionVariableError, SessionVariableMutation, UNLOCKED_TOOLS, advisory_lock_keys,
-    append_to_set_variable_in, append_unlocked_tool, merge_variables_in, mutate_in,
+    SessionVariableError, SessionVariableMutation, SessionVariableTransfer, UNLOCKED_TOOLS,
+    advisory_lock_keys, append_to_set_variable_in, append_unlocked_tool, merge_variables_in,
+    mutate_in,
 };
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -292,6 +293,29 @@ impl Hub {
     }
 }
 
+/// Once any session waits on exactly `key`'s advisory lock in this run database, how many do.
+async fn waiters_on(holder: &tokio_postgres::Client, key: &str) -> i64 {
+    let mut poll = tokio::time::interval(Duration::from_millis(20));
+    loop {
+        poll.tick().await;
+        let waiting: i64 = holder
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                 AND NOT granted AND objsubid = 1 \
+                 AND ((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint \
+                 AND database = \
+                 (SELECT oid FROM pg_database WHERE datname = current_database())",
+                &[&key],
+            )
+            .await
+            .expect("read pg_locks")
+            .get(0);
+        if waiting > 0 {
+            return waiting;
+        }
+    }
+}
+
 #[test]
 fn lock_key_is_pythons_session_variable_mutation_key() {
     // Python: advisory_lock_keys(SessionVariableMutation(session_id=...)) and its PRIORITY.
@@ -345,32 +369,10 @@ fn append_waits_for_pythons_lock_on_the_session() {
                 .await
                 .map(|_| ())
         });
-        // A waiter on exactly this key's advisory lock, in this run database.
-        let waiting_on_key = async {
-            let mut poll = tokio::time::interval(Duration::from_millis(20));
-            loop {
-                poll.tick().await;
-                let waiting: i64 = holder
-                    .query_one(
-                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
-                         AND NOT granted AND objsubid = 1 \
-                         AND ((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint \
-                         AND database = \
-                         (SELECT oid FROM pg_database WHERE datname = current_database())",
-                        &[&key],
-                    )
-                    .await
-                    .expect("read pg_locks")
-                    .get(0);
-                if waiting > 0 {
-                    return waiting;
-                }
-            }
-        };
         let observed = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::select! {
                 _ = &mut append => None,
-                waiting = waiting_on_key => Some(waiting),
+                waiting = waiters_on(&holder, &key) => Some(waiting),
             }
         })
         .await
@@ -725,4 +727,234 @@ fn set_append_and_merge_with_nothing_write_nothing() {
     hub.set_append(unseeded, "fixture_tags", &[], true);
     hub.merge(unseeded, json!({}));
     assert_eq!(hub.row(unseeded), None);
+}
+
+// The cases below pin `SessionVariableTransfer` (protocol.py:292-301), its keys
+// (`advisory_lock_keys`, postgres_pool.py:858-863), the cover a held transfer gives a
+// `SessionVariableMutation` (:520-524, any held lock), and the order refusal every other
+// equal-priority request gets (`_acquire_lock`, :931-939).
+
+/// Session ids of the Python-computed key vectors.
+const TRANSFER_A: &str = "5f0c1e2a-3b4d-4e6f-8a9b-0c1d2e3f4a5b";
+const TRANSFER_B: &str = "00000000-0000-4000-8000-0000000000a1";
+const TRANSFER_C: &str = "ffffffff-0000-4000-8000-00000000000c";
+const TRANSFER_D: &str = "a0000000-0000-4000-8000-000000000001";
+const TRANSFER_E: &str = "9fffffff-ffff-4fff-bfff-ffffffffffff";
+
+fn transfer(session_ids: &[&str]) -> SessionVariableTransfer {
+    SessionVariableTransfer::new(session_ids.iter().map(|id| Uuid::parse_str(id).unwrap()))
+}
+
+fn mutation(session_id: &str) -> SessionVariableMutation {
+    SessionVariableMutation {
+        session_id: Uuid::parse_str(session_id).unwrap(),
+    }
+}
+
+/// A synthetic lock above the session variable locks.
+struct HigherLock;
+
+impl LockTarget for HigherLock {
+    fn priority(&self) -> i32 {
+        960
+    }
+
+    fn keys(&self) -> Vec<String> {
+        vec!["fixture_higher_lock".to_string()]
+    }
+}
+
+impl Hub {
+    /// `inner` requested inside a transaction opened with `outer`.
+    fn nested(
+        &self,
+        outer: &dyn LockTarget,
+        inner: &dyn LockTarget,
+    ) -> Result<(), TransactionError> {
+        let pool = self.pool();
+        self.block_on(pool.transaction(Some(outer), async |txn| txn.acquire_lock(inner).await))
+    }
+}
+
+/// Python's `LockAcquisitionOrderError` for a second lock at the transfer's priority.
+fn assert_refused_in_order(outcome: Result<(), TransactionError>) {
+    assert!(
+        matches!(
+            outcome,
+            Err(TransactionError::LockOrder {
+                held: 950,
+                requested: 950
+            })
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn transfer_lock_keys_are_pythons() {
+    // Python: SessionVariableTransfer(session_ids=...).session_ids, advisory_lock_keys and PRIORITY.
+    let vectors: [(&[&str], &[&str]); 5] = [
+        (&[TRANSFER_A], &[TRANSFER_A]),
+        (&[TRANSFER_A, TRANSFER_B], &[TRANSFER_B, TRANSFER_A]),
+        (
+            &[TRANSFER_B, TRANSFER_A, TRANSFER_A],
+            &[TRANSFER_B, TRANSFER_A],
+        ),
+        (
+            &[TRANSFER_C, TRANSFER_A, TRANSFER_B],
+            &[TRANSFER_B, TRANSFER_A, TRANSFER_C],
+        ),
+        (&[TRANSFER_D, TRANSFER_E], &[TRANSFER_E, TRANSFER_D]),
+    ];
+    for (input, sorted) in vectors {
+        let lock = transfer(input);
+        let ids: Vec<Uuid> = sorted
+            .iter()
+            .map(|id| Uuid::parse_str(id).unwrap())
+            .collect();
+        let keys: Vec<String> = sorted
+            .iter()
+            .map(|id| format!("session_variable:{id}"))
+            .collect();
+        assert_eq!(lock.session_ids(), ids.as_slice(), "{input:?}");
+        assert_eq!(lock.keys(), keys, "{input:?}");
+        assert_eq!(
+            lock.priority(),
+            950,
+            "Python's SessionVariableTransfer.PRIORITY"
+        );
+        assert!(lock.covers_member_keys(), "{input:?}");
+    }
+    // Equal transfers compare equal, so a nested request for the same rows is the held one.
+    assert_eq!(
+        transfer(&[TRANSFER_A, TRANSFER_B]),
+        transfer(&[TRANSFER_B, TRANSFER_A, TRANSFER_A])
+    );
+    assert!(!mutation(TRANSFER_A).covers_member_keys());
+}
+
+#[test]
+fn mutation_inside_a_held_transfer_is_covered() {
+    let Some(mut hub) = hub() else { return };
+    let (first, second) = (hub.session(), hub.session());
+    let pool = hub.pool();
+    let lock = SessionVariableTransfer::new([second, first]);
+    let committed: Result<(), SessionVariableError> =
+        hub.block_on(pool.transaction(Some(&lock), async |txn| {
+            // An equal transfer, as the additional-lock call sites take it, is the held one.
+            txn.acquire_lock(&SessionVariableTransfer::new([first, second, first]))
+                .await?;
+            append_to_set_variable_in(txn, first, "fixture_tags", &["a".to_string()], false)
+                .await?;
+            let Value::Object(updates) = json!({"fixture_second": 2}) else {
+                unreachable!("an object literal");
+            };
+            merge_variables_in(txn, second, &updates).await?;
+            // Python scans every held lock, so the cover outlasts a later, higher lock.
+            txn.acquire_lock(&HigherLock).await?;
+            mutate_in(txn, second, &["fixture_more"], false, |variables| {
+                variables.insert("fixture_more".to_string(), json!(1));
+                ((), true)
+            })
+            .await
+        }));
+    committed.expect("each covered mutation is a no-op lock, so the transaction commits");
+    assert_eq!(
+        hub.variables(first),
+        row_with(json!({
+            "fixture_tags": ["a"],
+            UNLOCKED_TOOLS: ["fixture-seed:seed_tool"],
+        }))
+    );
+    assert_eq!(
+        hub.variables(second),
+        json!({"fixture_second": 2, "fixture_more": 1})
+    );
+}
+
+#[test]
+fn transfer_waits_for_pythons_session_variable_lock() {
+    let Some(mut hub) = hub() else { return };
+    let (first, second) = (hub.session(), hub.session());
+    let pool = hub.pool();
+    let url = hub.run.url().to_string();
+    hub.block_on(async {
+        let (holder, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect the lock holder");
+        tokio::spawn(connection);
+        // The transfer takes the first key, then waits on the second.
+        let key = format!("session_variable:{second}");
+        holder
+            .execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+            .await
+            .expect("hold Python's lock");
+        let mut held = tokio::spawn(async move {
+            let lock = SessionVariableTransfer::new([first, second]);
+            let Value::Object(updates) = json!({"fixture_moved": true}) else {
+                unreachable!("an object literal");
+            };
+            pool.transaction(Some(&lock), async |txn| {
+                merge_variables_in(txn, first, &updates).await
+            })
+            .await
+        });
+        let observed = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut held => None,
+                waiting = waiters_on(&holder, &key) => Some(waiting),
+            }
+        })
+        .await
+        .expect("within 10 s the transfer either ends or waits on the lock");
+        assert_eq!(
+            observed,
+            Some(1),
+            "the transfer finished while Python's SessionVariableMutation lock was held"
+        );
+        holder
+            .execute("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+            .await
+            .expect("release Python's lock");
+        tokio::time::timeout(Duration::from_secs(10), held)
+            .await
+            .expect("the transfer ends once the lock is free")
+            .expect("the transfer task")
+            .expect("the transfer commits");
+    });
+    assert_eq!(hub.variables(first), json!({"fixture_moved": true}));
+}
+
+#[test]
+fn mutation_of_an_unlisted_session_inside_a_transfer_is_refused() {
+    let Some(hub) = hub() else { return };
+    assert_refused_in_order(
+        hub.nested(&transfer(&[TRANSFER_A, TRANSFER_B]), &mutation(TRANSFER_C)),
+    );
+}
+
+#[test]
+fn transfer_of_a_subset_under_a_transfer_is_refused() {
+    let Some(hub) = hub() else { return };
+    assert_refused_in_order(hub.nested(
+        &transfer(&[TRANSFER_A, TRANSFER_B, TRANSFER_C]),
+        &transfer(&[TRANSFER_A, TRANSFER_B]),
+    ));
+}
+
+#[test]
+fn one_session_transfer_under_a_transfer_is_refused() {
+    let Some(hub) = hub() else { return };
+    // Only a SessionVariableMutation is covered; a transfer of one listed session is not.
+    assert_refused_in_order(hub.nested(
+        &transfer(&[TRANSFER_A, TRANSFER_B]),
+        &transfer(&[TRANSFER_A]),
+    ));
+}
+
+#[test]
+fn transfer_under_its_sessions_mutation_is_refused() {
+    let Some(hub) = hub() else { return };
+    // The two dataclasses never compare equal, though their keys match.
+    assert_refused_in_order(hub.nested(&mutation(TRANSFER_A), &transfer(&[TRANSFER_A])));
 }
