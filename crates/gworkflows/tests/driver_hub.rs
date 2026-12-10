@@ -10,20 +10,17 @@ use std::time::Duration;
 use driver_cases::{Admission, ObserveNote, Probe, event, input, note_row, subject};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
+use gobby_workflows::definitions::StoredRule;
 use gobby_workflows::engine::{driver::RuleDriver, tool_class::ToolClassPolicy};
-use gobby_workflows::event::SessionSource;
+use gobby_workflows::event::{HookDecision, SessionSource};
 use serde_json::{Value, json};
 use step_state_fixtures::seed_step_fixture;
 use support::{fixture_pool, fixture_runtime, migrated_database};
 use uuid::Uuid;
 
 // The red subject has the pure pass but no connection to session storage.
-fn hub_subject(_pool: &Pool, probe: Arc<Probe>) -> impl RuleDriver {
-    subject(
-        vec![note_row()],
-        probe.clone(),
-        Arc::new(ObserveNote::standard(probe)),
-    )
+fn hub_subject(_pool: &Pool, probe: Arc<Probe>, rows: Vec<StoredRule>) -> impl RuleDriver {
+    subject(rows, probe.clone(), Arc::new(ObserveNote::standard(probe)))
 }
 
 #[test]
@@ -35,7 +32,7 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
     seed_step_fixture(db.url(), session);
     let pool = fixture_pool(db.url());
     let probe = Arc::new(Probe::default());
-    let driver = hub_subject(&pool, probe.clone());
+    let driver = hub_subject(&pool, probe.clone(), vec![note_row()]);
     let id = session.to_string();
     let key = advisory_lock_keys(&SessionVariableMutation {
         session_id: session,
@@ -80,7 +77,7 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
 }
 
 #[test]
-fn isolated_benign_rule_has_durable_audit_metadata() {
+fn isolated_workflow_audit_records_only_the_blocking_rule() {
     let Some(db) = migrated_database() else {
         return;
     };
@@ -88,7 +85,16 @@ fn isolated_benign_rule_has_durable_audit_metadata() {
     seed_step_fixture(db.url(), session);
     let pool = fixture_pool(db.url());
     let probe = Arc::new(Probe::default());
-    let driver = hub_subject(&pool, probe);
+    let block = StoredRule {
+        id: Uuid::from_u128(2),
+        name: "fixture-block".into(),
+        priority: 20,
+        definition: Some(
+            json!({"event":"turn_end", "mandatory":true, "effects":[{"type":"block", "reason":"Synthetic observation declined"}]}),
+        ),
+        ..note_row()
+    };
+    let driver = hub_subject(&pool, probe, vec![note_row(), block]);
     let id = session.to_string();
     fixture_runtime().block_on(async {
         let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
@@ -98,9 +104,10 @@ fn isolated_benign_rule_has_durable_audit_metadata() {
         let reader = pool.get().await.expect("fixture audit reader");
         let rows = reader.query("SELECT rule_id, result, event_type FROM workflow_audit_log WHERE session_id = $1::text::uuid ORDER BY id", &[&id]).await.expect("read fixture audit rows");
         assert_eq!(outcome.eager_changes.get("fixture_seen"), Some(&json!(true)));
+        assert_eq!(outcome.response.decision, HookDecision::Block);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get::<_, String>(0), "fixture-note");
-        assert_eq!(rows[0].get::<_, String>(1), "allow");
+        assert_eq!(rows[0].get::<_, String>(0), "fixture-block");
+        assert_eq!(rows[0].get::<_, String>(1), "block");
         assert_eq!(rows[0].get::<_, String>(2), "rule_eval");
     });
 }
