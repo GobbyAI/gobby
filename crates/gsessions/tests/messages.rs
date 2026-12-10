@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod support;
-use support::{MACHINE, PROJECT, USER, with_fixture};
+use support::{MACHINE, PROJECT, USER, with_session};
 
 const CORPUS: &str = include_str!("../../../tests/contracts/sessions_3b/cases/public.json");
 const HTTP_ID: &str = "5a432ab1-5d66-5e26-a7ea-96ddc3fce52d";
@@ -189,7 +189,7 @@ fn message_windows_match_corpus() -> Result<()> {
         "messages.limit_high",
         "messages.archive_fallback",
     ];
-    let actual = with_fixture("active", async |pool, _| {
+    let actual = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let live = home.0.join("live.jsonl");
         write_lines(
@@ -301,7 +301,7 @@ fn message_search_matches_python() -> Result<()> {
     let tied = &corpus["mcp_search_messages.tied_groups"];
     let continuation = &corpus["mcp_search_messages.continuation"];
     let first = &continuation["first_page"];
-    let (actual, multi, next) = with_fixture("active", async |pool, _| {
+    let (actual, multi, next) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let path = home.0.join("search.jsonl");
         let lines = tied["fixture"]
@@ -377,7 +377,7 @@ fn rendered_http_keeps_python_large_page() -> Result<()> {
     let padding_bytes = record["fixture"]["padding_bytes_per_group"]
         .as_u64()
         .expect("recorded padding bytes") as usize;
-    let mut actual = with_fixture("active", async |pool, _| {
+    let mut actual = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let path = home.0.join("large.jsonl");
         let open = json!({"type": "assistant", "uuid": "synthetic-open", "timestamp": TIMESTAMP,
@@ -556,7 +556,7 @@ fn messages_remote_owner_returns_explicit_403() -> Result<()> {
     let corpus: Value = serde_json::from_str(CORPUS)?;
     let remote = declared(&corpus, &REMOTE_OWNER)?;
     let unavailable = declared(&corpus, &UNAVAILABLE_LOCAL)?;
-    let (owned, missing_local, control) = with_fixture("active", async |pool, _| {
+    let (owned, missing_local, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let probe = unreadable(&home.0, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
@@ -612,7 +612,7 @@ fn messages_confined_foreign_project_returns_not_found() -> Result<()> {
         run_id: None,
         expires_at: i64::MAX,
     });
-    let (foreign, foreign_remote, control) = with_fixture("active", async |pool, _| {
+    let (foreign, foreign_remote, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let live = readable(&home.0, "foreign.jsonl")?;
         let probe = unreadable(&home.0, "foreign-remote.jsonl")?;
@@ -683,7 +683,7 @@ fn message_read_checks_scope_before_reader_io() -> Result<()> {
     ];
     let foreign_cursor = corpus["mcp_search_messages.foreign_cursor"]["request"]["body"].clone();
     let malformed = corpus["mcp_search_messages.malformed_cursor"]["request"]["arguments"].clone();
-    let (actual, control) = with_fixture("active", async |pool, _| {
+    let (actual, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let probe = unreadable(&home.0, "probe.jsonl")?;
         let live = readable(&home.0, "live.jsonl")?;
