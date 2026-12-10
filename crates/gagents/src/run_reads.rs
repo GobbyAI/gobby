@@ -1,5 +1,6 @@
 //! Ordinary run metadata projections over rows already selected by the owning reader.
 
+use std::cmp::Reverse;
 use std::time::SystemTime;
 
 use uuid::Uuid;
@@ -18,14 +19,37 @@ pub struct RunSummary {
 
 /// Select and project an already-scoped run list.
 pub fn select_run_summaries(
-    _rows: &[AgentRunRow],
-    _status: Option<RunStatus>,
-    _limit: usize,
+    rows: &[AgentRunRow],
+    status: Option<RunStatus>,
+    limit: usize,
 ) -> Vec<RunSummary> {
-    Vec::new()
+    let mut selected: Vec<_> = rows
+        .iter()
+        .filter(|row| status.is_none_or(|status| row.status == status))
+        .collect();
+    selected.sort_by_key(|row| Reverse(row.created_at));
+    selected
+        .into_iter()
+        .take(limit)
+        .map(|row| RunSummary {
+            id: row.id,
+            parent_session_id: row.parent_session_id,
+            child_session_id: row.child_session_id,
+            status: row.status,
+            created_at: row.created_at,
+        })
+        .collect()
 }
 
 /// Count statuses over an already-scoped run list.
-pub fn count_run_statuses(_rows: &[AgentRunRow]) -> Vec<(RunStatus, usize)> {
-    Vec::new()
+pub fn count_run_statuses(rows: &[AgentRunRow]) -> Vec<(RunStatus, usize)> {
+    let mut counts: Vec<(RunStatus, usize)> = Vec::new();
+    for row in rows {
+        if let Some((_, count)) = counts.iter_mut().find(|(status, _)| *status == row.status) {
+            *count += 1;
+        } else {
+            counts.push((row.status, 1));
+        }
+    }
+    counts
 }
