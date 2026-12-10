@@ -1,0 +1,505 @@
+//! The text generation service: Python `ai/_text_generation_service.py`. One service object
+//! holds the circuit breaker, so its state persists across the requests of one router.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use gobby_runtime::pystr::{format_g, repr};
+use serde_json::{Map, Value};
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+
+use super::candidates::{self, Attempt};
+use super::endpoint;
+use crate::AiState;
+use crate::config::{AiConfigSnapshot, GenerationBudgets};
+use crate::registry::{
+    AdapterStyle, Capability, CapabilityBinding, CapabilityRegistry, CapabilityStatus,
+};
+
+/// `_CIRCUIT_BREAKER_FAILURE_THRESHOLD` (_text_generation_service.py:87).
+const BREAKER_FAILURE_THRESHOLD: u32 = 8;
+/// `_CIRCUIT_BREAKER_COOLDOWN_SECONDS` (_text_generation_service.py:88).
+const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
+/// `_CIRCUIT_BREAKER_MAX_KEYS` (_text_generation_service.py:89).
+const BREAKER_MAX_KEYS: usize = 256;
+/// `_PROMPT_ECHO_PREFIX_MIN_CHARS` (_text_generation_helpers.py:19).
+const PROMPT_ECHO_PREFIX_MIN_CHARS: usize = 200;
+/// The `spawn_cold_max_concurrency` default when no configuration is published yet.
+const DEFAULT_SPAWN_COLD_CONCURRENCY: usize = 3;
+
+/// One text_generate request: Python `TextGenerationRequest` (_text_generation_contracts.py).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextGenerationRequest {
+    pub prompt: String,
+    pub provider: Option<String>,
+    pub profile: Option<String>,
+    /// Each entry is a candidate label string or a `{candidate, reasoning_effort}` object.
+    pub candidates: Vec<Value>,
+    pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub max_tokens: Option<u64>,
+    pub reasoning_effort: Option<String>,
+    pub caller: Option<String>,
+    pub cwd: Option<String>,
+    pub candidate_timeout_seconds: Option<f64>,
+    pub cli_candidate_timeout_seconds: Option<f64>,
+    pub total_timeout_seconds: Option<f64>,
+    pub images: Option<Vec<String>>,
+}
+
+/// A successful generation with the binding identity that produced it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGenerationResult {
+    pub text: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub usage: Option<Map<String, Value>>,
+    pub applied_reasoning_effort: Option<String>,
+}
+
+/// One adapter's output: Python `LLMTextResult`.
+pub(super) struct TextResult {
+    pub text: String,
+    pub usage: Option<Map<String, Value>>,
+}
+
+/// Python `CapabilityUnavailableError` (ai/registry.py:61-81).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityUnavailable {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl CapabilityUnavailable {
+    /// `str(error)`: the reason with the provider and model suffixes.
+    pub fn message(&self) -> String {
+        let mut detail = self
+            .reason
+            .clone()
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or_else(|| "No available binding for text_generate".into());
+        if let Some(provider) = self.provider.as_deref().filter(|value| !value.is_empty()) {
+            detail = format!("{detail} (provider={provider})");
+        }
+        if let Some(model) = self.model.as_deref().filter(|value| !value.is_empty()) {
+            detail = format!("{detail} (model={model})");
+        }
+        detail
+    }
+}
+
+/// A generation failure, classed the way Python's route maps exceptions
+/// (servers/routes/llm.py:268-278).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GenerationError {
+    /// `CapabilityUnavailableError`: 400 with the flat capability body.
+    Unavailable(CapabilityUnavailable),
+    /// A `ValueError`: 400 `{"detail": message}`. Never built from provider response text.
+    Rejected(String),
+    /// `ReasoningEffortRejectedError`, a `ValueError` the fallback loop counts separately.
+    ReasoningRejected(String),
+    /// Any other failure: a masked 500. The text never leaves the process.
+    Failed(String),
+}
+
+/// A positive, representable budget in seconds.
+pub(super) fn budget(seconds: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+pub struct TextGenerationService {
+    state: Arc<AiState>,
+    breaker: Mutex<Breaker>,
+    spawn_cold: Semaphore,
+}
+
+impl TextGenerationService {
+    pub fn new(state: Arc<AiState>) -> TextGenerationService {
+        let permits = state
+            .config()
+            .map(|config| config.generation_budgets().spawn_cold_max_concurrency)
+            .map_or(DEFAULT_SPAWN_COLD_CONCURRENCY, |limit| {
+                usize::try_from(limit).unwrap_or(usize::MAX)
+            })
+            .clamp(1, Semaphore::MAX_PERMITS);
+        TextGenerationService {
+            state,
+            breaker: Mutex::new(Breaker::default()),
+            spawn_cold: Semaphore::new(permits),
+        }
+    }
+
+    pub(super) fn state(&self) -> &AiState {
+        &self.state
+    }
+
+    /// `generate_result` (_text_generation_service.py:361-373): the total budget bounds the
+    /// whole request, admission and every attempt included.
+    pub async fn generate_result(
+        &self,
+        request: TextGenerationRequest,
+    ) -> Result<TextGenerationResult, GenerationError> {
+        let Some(config) = self.state.config() else {
+            return Err(GenerationError::Unavailable(CapabilityUnavailable {
+                provider: None,
+                model: None,
+                reason: None,
+            }));
+        };
+        let Some(total) = request.total_timeout_seconds else {
+            return self.run(&request, &config).await;
+        };
+        let Some(limit) = budget(total) else {
+            return self.run(&request, &config).await;
+        };
+        tokio::time::timeout(limit, self.run(&request, &config))
+            .await
+            .unwrap_or_else(|_| {
+                Err(GenerationError::Failed(format!(
+                    "Text generation exceeded total timeout ({}s)",
+                    format_g(total)
+                )))
+            })
+    }
+
+    /// The JSON entry (plan: green 8 binds JSON execution). Until then it reports the
+    /// capability unavailable through this service and mounts no route.
+    pub async fn generate_json(
+        &self,
+        _request: TextGenerationRequest,
+    ) -> Result<Map<String, Value>, GenerationError> {
+        Err(GenerationError::Unavailable(CapabilityUnavailable {
+            provider: None,
+            model: None,
+            reason: Some("No native text_generate JSON adapter is available.".into()),
+        }))
+    }
+
+    /// `_generate_result` (_text_generation_service.py:375-407) with the candidate loop of
+    /// `_try_generate_result_candidates` (:457-572).
+    async fn run(
+        &self,
+        request: &TextGenerationRequest,
+        config: &AiConfigSnapshot,
+    ) -> Result<TextGenerationResult, GenerationError> {
+        let registry = CapabilityRegistry::build(&self.state);
+        let status = registry.status(Capability::TextGenerate);
+        let mut attempts = candidates::candidate_requests(request, config)?;
+        if request
+            .images
+            .as_ref()
+            .is_some_and(|images| !images.is_empty())
+        {
+            attempts = candidates::admit_images(&status, attempts)?;
+        }
+        let budgets = config.generation_budgets();
+        let mut errors: Vec<(String, GenerationError)> = Vec::new();
+        for attempt in &attempts {
+            match self
+                .attempt(request, attempt, &status, config, &budgets)
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(error) => errors.push((attempt.label(), error)),
+            }
+        }
+        Err(aggregate_failure(errors))
+    }
+
+    async fn attempt(
+        &self,
+        request: &TextGenerationRequest,
+        attempt: &Attempt,
+        status: &CapabilityStatus,
+        config: &AiConfigSnapshot,
+        budgets: &GenerationBudgets,
+    ) -> Result<TextGenerationResult, GenerationError> {
+        let binding = candidates::select(
+            status,
+            attempt.provider.as_deref(),
+            attempt.model.as_deref(),
+        )?;
+        // `candidate.model or next(iter(binding.models), ...)`: an empty model is falsy.
+        let model = attempt
+            .model
+            .clone()
+            .filter(|model| !model.is_empty())
+            .or_else(|| binding.models.first().cloned());
+        let key = format!("{}:{}", binding.provider, model.as_deref().unwrap_or(""));
+        if let Some(wait) = self.breaker().retry_after(&key, Instant::now()) {
+            return Err(GenerationError::Failed(format!(
+                "circuit open for '{key}'; retry in {:.1}s",
+                wait.as_secs_f64()
+            )));
+        }
+        let effort = candidates::gate_reasoning(attempt, binding)?;
+        let attempt = Attempt {
+            reasoning_effort: effort.clone(),
+            ..attempt.clone()
+        };
+        native_adapter(binding)?;
+        let outcome = self
+            .admitted(request, &attempt, binding, config, budgets)
+            .await;
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                // Python reads `exc.retry_after` (_text_generation_service.py:112-122). The
+                // endpoint transports raise OpenAI-SDK and httpx errors, which carry none.
+                self.breaker().record_failure(&key, None, Instant::now());
+                return Err(error);
+            }
+        };
+        self.breaker().record_success(&key, Instant::now());
+        validate_output(request, &result.text)?;
+        Ok(TextGenerationResult {
+            text: result.text,
+            provider: binding.provider.clone(),
+            model,
+            usage: result.usage,
+            applied_reasoning_effort: effort,
+        })
+    }
+
+    /// `_await_admitted_candidate` and `_await_candidate` (_text_generation_service.py:299-350):
+    /// spawn-cold lanes take a gate permit and the cold budget; others take the fast budget.
+    async fn admitted(
+        &self,
+        request: &TextGenerationRequest,
+        attempt: &Attempt,
+        binding: &CapabilityBinding,
+        config: &AiConfigSnapshot,
+        budgets: &GenerationBudgets,
+    ) -> Result<TextResult, GenerationError> {
+        let cold = spawn_cold(binding);
+        let seconds = if cold {
+            request
+                .cli_candidate_timeout_seconds
+                .unwrap_or(budgets.cli_candidate_timeout_seconds)
+        } else {
+            request
+                .candidate_timeout_seconds
+                .unwrap_or(budgets.candidate_timeout_seconds)
+        };
+        let _permit = if cold {
+            Some(
+                self.spawn_cold
+                    .acquire()
+                    .await
+                    .map_err(|_| GenerationError::Failed("spawn-cold gate closed".into()))?,
+            )
+        } else {
+            None
+        };
+        let call = endpoint::generate(&self.state, config, binding, request, attempt);
+        let Some(limit) = budget(seconds) else {
+            return call.await;
+        };
+        tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+            Err(GenerationError::Failed(format!(
+                "candidate timed out after {}s",
+                format_g(seconds)
+            )))
+        })
+    }
+
+    fn breaker(&self) -> MutexGuard<'_, Breaker> {
+        self.breaker.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// `_SPAWN_COLD_ADAPTER_STYLES` (_text_generation_service.py:70-77).
+fn spawn_cold(binding: &CapabilityBinding) -> bool {
+    matches!(
+        binding.adapter_style,
+        AdapterStyle::Cli | AdapterStyle::Daemon | AdapterStyle::LlmProvider | AdapterStyle::Acp
+    )
+}
+
+/// `_adapter_for_provider` (_text_generation_service.py:802-821): only Chat-Completions
+/// endpoints have a native adapter so far; any other binding fails as Python fails a provider
+/// with no registered factory, and the fallback loop continues.
+fn native_adapter(binding: &CapabilityBinding) -> Result<(), GenerationError> {
+    let endpoint = binding.provider.starts_with("endpoint:")
+        && binding.metadata.get("wire_api").and_then(Value::as_str) != Some("responses");
+    if endpoint {
+        return Ok(());
+    }
+    Err(GenerationError::Failed(format!(
+        "No text_generate adapter registered for provider {}",
+        repr(&binding.provider)
+    )))
+}
+
+/// The tail of `_generate_result` (_text_generation_service.py:389-407) and
+/// `_aggregate_unavailable_candidates_error` (:694-711).
+fn aggregate_failure(errors: Vec<(String, GenerationError)>) -> GenerationError {
+    let all_reasoning = !errors.is_empty()
+        && errors
+            .iter()
+            .all(|(_, error)| matches!(error, GenerationError::ReasoningRejected(_)));
+    let all_unavailable = !errors.is_empty()
+        && errors
+            .iter()
+            .all(|(_, error)| matches!(error, GenerationError::Unavailable(_)));
+    if all_reasoning || errors.len() == 1 {
+        if let Some((_, error)) = errors.into_iter().last() {
+            return error;
+        }
+        return GenerationError::Failed("no text generation candidate".into());
+    }
+    if all_unavailable {
+        let details: Vec<String> = errors
+            .iter()
+            .filter_map(|(label, error)| match error {
+                GenerationError::Unavailable(error) => Some(format!(
+                    "{label}: CapabilityUnavailableError: {}",
+                    error.message()
+                )),
+                _ => None,
+            })
+            .collect();
+        return GenerationError::Unavailable(CapabilityUnavailable {
+            provider: None,
+            model: None,
+            reason: Some(format!(
+                "All text generation candidates unavailable: {}",
+                details.join("; ")
+            )),
+        });
+    }
+    GenerationError::Failed("No text generation candidate succeeded".into())
+}
+
+/// `_validate_text_generation_output` (_text_generation_helpers.py:95-130), without the
+/// output-validator hook no route caller sets.
+fn validate_output(request: &TextGenerationRequest, text: &str) -> Result<(), GenerationError> {
+    let normalized = normalize_text(text);
+    if normalized.is_empty() {
+        return Err(GenerationError::Failed(
+            "text generation returned blank output".into(),
+        ));
+    }
+    let composed = match request.system_prompt.as_deref().filter(|s| !s.is_empty()) {
+        Some(system) => format!("{system}\n\n{}", request.prompt),
+        None => request.prompt.clone(),
+    };
+    let mut targets = vec![request.prompt.as_str()];
+    if composed != request.prompt {
+        targets.push(composed.as_str());
+    }
+    for prompt in targets {
+        let prompt = normalize_text(prompt);
+        if prompt.is_empty() {
+            continue;
+        }
+        if normalized == prompt {
+            return Err(GenerationError::Failed(
+                "text generation returned the prompt instead of generated text".into(),
+            ));
+        }
+        if prompt.chars().count() >= PROMPT_ECHO_PREFIX_MIN_CHARS && normalized.starts_with(&prompt)
+        {
+            return Err(GenerationError::Failed(
+                "text generation output started with the prompt instead of generated text".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `" ".join(text.strip().split())`.
+fn normalize_text(text: &str) -> String {
+    text.split(gobby_runtime::pystr::isspace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The breaker state of `TextGenerationService` (_text_generation_service.py:228-297). Both
+/// lists keep Python's dict insertion order, which decides overflow eviction.
+#[derive(Default)]
+struct Breaker {
+    failures: Vec<(String, u32)>,
+    open_until: Vec<(String, Instant)>,
+}
+
+impl Breaker {
+    fn retry_after(&mut self, key: &str, now: Instant) -> Option<Duration> {
+        self.prune(now);
+        self.open_until
+            .iter()
+            .find(|(open, _)| open == key)
+            .map(|(_, until)| until.saturating_duration_since(now))
+            .filter(|wait| !wait.is_zero())
+    }
+
+    fn record_success(&mut self, key: &str, now: Instant) {
+        self.prune(now);
+        self.failures.retain(|(failed, _)| failed != key);
+        self.open_until.retain(|(open, _)| open != key);
+        self.prune(now);
+    }
+
+    fn record_failure(&mut self, key: &str, retry_after: Option<f64>, now: Instant) {
+        self.prune(now);
+        if let Some(until) = retry_after
+            .filter(|seconds| *seconds > 0.0)
+            .and_then(budget)
+            .and_then(|wait| now.checked_add(wait))
+        {
+            self.open(key, until, true);
+            self.prune(now);
+            return;
+        }
+        let failures = match self.failures.iter_mut().find(|(failed, _)| failed == key) {
+            Some((_, count)) => {
+                *count = count.saturating_add(1);
+                *count
+            }
+            None => {
+                self.failures.push((key.to_owned(), 1));
+                1
+            }
+        };
+        if failures >= BREAKER_FAILURE_THRESHOLD
+            && let Some(until) = now.checked_add(BREAKER_COOLDOWN)
+        {
+            self.open(key, until, false);
+        }
+        self.prune(now);
+    }
+
+    /// Sets a key's reopen time in place; `keep_longer` never shortens a longer cooldown.
+    fn open(&mut self, key: &str, until: Instant, keep_longer: bool) {
+        match self.open_until.iter_mut().find(|(open, _)| open == key) {
+            Some((_, current)) if keep_longer => *current = (*current).max(until),
+            Some((_, current)) => *current = until,
+            None => self.open_until.push((key.to_owned(), until)),
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.open_until.retain(|(_, until)| *until > now);
+        let mut keys: Vec<String> = Vec::new();
+        for key in self
+            .failures
+            .iter()
+            .map(|(key, _)| key)
+            .chain(self.open_until.iter().map(|(key, _)| key))
+        {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        let overflow = keys.len().saturating_sub(BREAKER_MAX_KEYS);
+        if overflow == 0 {
+            return;
+        }
+        let evicted = &keys[..overflow];
+        self.failures.retain(|(key, _)| !evicted.contains(key));
+        self.open_until.retain(|(key, _)| !evicted.contains(key));
+    }
+}

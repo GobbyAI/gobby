@@ -31,6 +31,8 @@ pub enum RebuiltSymbol {
     Upserted,
     /// Its source no longer matches the index, so it has no vector.
     Skipped,
+    /// The symbol cannot fit in one daemon request. Its prior vector is retained.
+    Oversize { body_bytes: usize },
 }
 
 #[derive(Debug)]
@@ -99,8 +101,9 @@ impl CodeSymbolVectorLifecycle {
         file_path: &str,
         symbols: &[Symbol],
     ) -> Result<CodeSymbolVectorLifecycleOutput, VectorLifecycleError> {
+        let prepared = self.preflight_file_embedding(symbols)?;
         let schema = self.ensure_collection()?;
-        let points = self.points_for_symbols(symbols, schema.size, &mut |_| {})?;
+        let points = self.points_for_symbols(symbols, prepared.as_deref(), schema.size)?;
         let vectors_upserted = self.upsert_points(points)?;
 
         Ok(self.output(
@@ -181,21 +184,27 @@ impl CodeSymbolVectorLifecycle {
         let schema = self.ensure_collection()?;
         let mut vectors_upserted = 0;
         let mut skipped = 0;
+        let mut oversize = Vec::new();
         let round_size = VECTOR_SYNC_BATCH_SIZE * self.embedding.max_concurrency().max(1);
         for round in symbols.chunks(round_size) {
             let mut batches: Vec<(Vec<&Symbol>, Vec<String>)> = Vec::new();
-            let mut round_skipped: Vec<&Symbol> = Vec::new();
+            let mut round_skipped = Vec::new();
             for batch in round.chunks(VECTOR_SYNC_BATCH_SIZE) {
                 let mut kept = Vec::with_capacity(batch.len());
                 let mut texts = Vec::with_capacity(batch.len());
                 for symbol in batch {
-                    match vector_text_for_symbol_in(&self.project_root, symbol) {
-                        Ok(text) => {
-                            kept.push(symbol);
-                            texts.push(text);
-                        }
-                        Err(_) => round_skipped.push(symbol),
+                    let Ok(text) = vector_text_for_symbol_in(&self.project_root, symbol) else {
+                        skipped += 1;
+                        round_skipped.push((symbol, RebuiltSymbol::Skipped));
+                        continue;
+                    };
+                    if let Some(body_bytes) = self.embedding.oversize_body_len(&text) {
+                        oversize.push(format!("{} ({body_bytes} bytes)", symbol.id));
+                        round_skipped.push((symbol, RebuiltSymbol::Oversize { body_bytes }));
+                        continue;
                     }
+                    kept.push(symbol);
+                    texts.push(text);
                 }
                 if !kept.is_empty() {
                     batches.push((kept, texts));
@@ -227,10 +236,9 @@ impl CodeSymbolVectorLifecycle {
                 kept.iter()
                     .for_each(|symbol| on_done(symbol, RebuiltSymbol::Upserted));
             }
-            skipped += round_skipped.len();
-            round_skipped
-                .into_iter()
-                .for_each(|symbol| on_done(symbol, RebuiltSymbol::Skipped));
+            for (symbol, outcome) in round_skipped {
+                on_done(symbol, outcome);
+            }
         }
 
         let mut output = self.output(
@@ -243,6 +251,13 @@ impl CodeSymbolVectorLifecycle {
         if skipped > 0 {
             output.summary.push_str(&format!(
                 ", {skipped} symbol(s) skipped because their source no longer matches the index"
+            ));
+        }
+        if !oversize.is_empty() {
+            output.summary.push_str(&format!(
+                ", {} oversize symbol(s) skipped: {}",
+                oversize.len(),
+                oversize.join(", ")
             ));
         }
         Ok(output)
@@ -421,39 +436,65 @@ impl CodeSymbolVectorLifecycle {
         }
     }
 
+    fn preflight_file_embedding(
+        &self,
+        symbols: &[Symbol],
+    ) -> Result<Option<Vec<String>>, VectorLifecycleError> {
+        if !self.embedding.uses_daemon_byte_budget() {
+            return Ok(None);
+        }
+
+        // Preflight the whole file before the dimension probe or the first batch.
+        let mut texts = Vec::with_capacity(symbols.len());
+        for symbol in symbols {
+            let text = self.text_for_sync(symbol)?;
+            if let Some(bytes) = self.embedding.oversize_body_len(&text) {
+                return Err(VectorLifecycleError::EmbeddingInput(format!(
+                    "embedding request for symbol {} is {bytes} bytes and exceeds the daemon limit",
+                    symbol.id
+                )));
+            }
+            texts.push(text);
+        }
+        Ok(Some(texts))
+    }
+
     fn points_for_symbols(
         &self,
         symbols: &[Symbol],
+        prepared: Option<&[String]>,
         expected_vector_size: usize,
-        on_embedded: &mut dyn FnMut(&Symbol),
     ) -> Result<Vec<UpsertRequest>, VectorLifecycleError> {
-        if symbols.is_empty() {
-            return Ok(Vec::new());
-        }
-
         let mut points = Vec::with_capacity(symbols.len());
-        for batch in symbols.chunks(VECTOR_SYNC_BATCH_SIZE) {
-            let texts = batch
-                .iter()
-                .map(|symbol| {
-                    vector_text_for_symbol_in(&self.project_root, symbol).map_err(|err| {
-                        match err.downcast::<VectorLifecycleError>() {
-                            Ok(typed) => typed,
-                            Err(err) => VectorLifecycleError::EmbeddingInput(format!(
-                                "symbol {}: {err:#}",
-                                symbol.id
-                            )),
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let vectors = self.embedding.embed_text_batch(&texts)?;
+        for (index, batch) in symbols.chunks(VECTOR_SYNC_BATCH_SIZE).enumerate() {
+            let direct_texts;
+            let texts = if let Some(prepared) = prepared {
+                let start = index * VECTOR_SYNC_BATCH_SIZE;
+                &prepared[start..start + batch.len()]
+            } else {
+                direct_texts = batch
+                    .iter()
+                    .map(|symbol| self.text_for_sync(symbol))
+                    .collect::<Result<Vec<_>, _>>()?;
+                direct_texts.as_slice()
+            };
+            let vectors = self.embedding.embed_text_batch(texts)?;
             let batch: Vec<&Symbol> = batch.iter().collect();
             points.extend(points_from_vectors(&batch, vectors, expected_vector_size)?);
-            batch.iter().for_each(|symbol| on_embedded(symbol));
         }
 
         Ok(points)
+    }
+
+    fn text_for_sync(&self, symbol: &Symbol) -> Result<String, VectorLifecycleError> {
+        vector_text_for_symbol_in(&self.project_root, symbol).map_err(|err| {
+            match err.downcast::<VectorLifecycleError>() {
+                Ok(typed) => typed,
+                Err(err) => {
+                    VectorLifecycleError::EmbeddingInput(format!("symbol {}: {err:#}", symbol.id))
+                }
+            }
+        })
     }
 
     fn qdrant_request(

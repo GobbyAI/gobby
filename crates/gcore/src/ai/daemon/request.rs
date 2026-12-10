@@ -150,6 +150,28 @@ pub(super) fn embeddings_request_body(
     Value::Object(body)
 }
 
+/// Maximum JSON body size accepted by the native embeddings route.
+pub const EMBEDDINGS_MAX_BODY_BYTES: usize = 16_777_216;
+
+/// Returns the serialized daemon request size, including the routing envelope.
+pub fn embedding_request_body_len(
+    cfg: &crate::ai_context::AiContext,
+    input: &[String],
+    is_query: bool,
+) -> usize {
+    let binding = cfg.binding(AiCapability::Embed);
+    let body = embeddings_request_body(
+        input,
+        is_query,
+        cfg.project_id.as_deref(),
+        binding.provider.as_deref(),
+        binding.model.as_deref(),
+    );
+    serde_json::to_vec(&body)
+        .expect("embedding request contains only JSON strings, arrays, and a boolean")
+        .len()
+}
+
 fn insert_optional(body: &mut Map<String, Value>, name: &str, value: Option<&str>) {
     if let Some(value) = non_empty(value) {
         body.insert(name.to_string(), Value::String(value.to_string()));

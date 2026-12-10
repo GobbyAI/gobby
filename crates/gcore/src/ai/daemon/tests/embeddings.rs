@@ -42,6 +42,26 @@ fn embeddings_post_preserves_batch_and_local_token() {
 }
 
 #[test]
+fn embedding_request_body_len_matches_daemon_wire_bytes() {
+    let (port, request) =
+        spawn_server(r#"{"embeddings":[[0.1,0.2],[0.3,0.4]],"model":"embed-model","dim":2}"#);
+    let home = temp_home();
+    let _env = EnvGuard::set_home(home.path());
+    write_daemon_files(home.path(), port, "fixture-token");
+    let cfg = test_context(Some("project-123"));
+    let input = ["é\"\\\n\u{1}".to_owned(), "second".to_owned()];
+
+    embed_via_daemon(&cfg, &input, false).expect("daemon embedding request");
+    let request = request.join().expect("mock thread").expect("mock request");
+    let (_, body) = request.split_once("\r\n\r\n").expect("HTTP request body");
+
+    assert_eq!(
+        crate::ai::embedding_request_body_len(&cfg, &input, false),
+        body.len()
+    );
+}
+
+#[test]
 fn embedding_response_validates_count_and_dimension() {
     let wrong_count = parse_daemon_embeddings(
         serde_json::json!({

@@ -1,5 +1,7 @@
 #[path = "config.rs"]
 mod config;
+#[path = "generation.rs"]
+mod generation;
 #[path = "providers.rs"]
 mod providers;
 #[path = "registry.rs"]
