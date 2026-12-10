@@ -1,0 +1,92 @@
+//! Provider-specific ordinary one-shot generation contracts.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use super::generation::{GenerationError, TextGenerationRequest, TextResult};
+
+mod agy;
+mod codex;
+mod droid;
+pub(super) mod env;
+mod grok;
+
+const ONE_SHOT_DIRECTIVE: &str = "Non-interactive one-shot request: answer directly from the information \
+    in this prompt. Do not use tools, run commands, read or write files, or \
+    explore the workspace; any tool request will be denied. Do not narrate \
+    plans or actions. Reply with only the requested output.";
+
+pub(super) struct Invocation {
+    pub args: Vec<OsString>,
+    pub stdin: Option<Vec<u8>>,
+    pub output: Output,
+}
+
+pub(super) enum Output {
+    Stdout,
+    LastMessage(PathBuf),
+    NonemptyStdout,
+}
+
+impl Output {
+    pub fn finish(self, stdout: &[u8]) -> Result<TextResult, GenerationError> {
+        let (text, nonempty) = match self {
+            Self::LastMessage(path) => (
+                std::fs::read_to_string(path).map_err(|error| {
+                    GenerationError::Failed(format!("Could not read generation result: {error}"))
+                })?,
+                false,
+            ),
+            Self::Stdout => (String::from_utf8_lossy(stdout).into_owned(), false),
+            Self::NonemptyStdout => (String::from_utf8_lossy(stdout).into_owned(), true),
+        };
+        let text = text.trim().to_owned();
+        if nonempty && text.is_empty() {
+            return Err(GenerationError::Failed(
+                "Antigravity CLI returned empty stdout".into(),
+            ));
+        }
+        Ok(TextResult { text, usage: None })
+    }
+}
+
+pub(super) fn supports(provider: &str) -> bool {
+    matches!(provider, "codex" | "droid" | "grok" | "agy")
+}
+
+pub(super) fn prepare(
+    provider: &str,
+    request: &TextGenerationRequest,
+    model: Option<&str>,
+    cwd: &Path,
+    timeout_seconds: f64,
+) -> Result<Invocation, GenerationError> {
+    match provider {
+        "codex" => Ok(codex::prepare(request, model, cwd)),
+        "droid" => Ok(droid::prepare(request, model)),
+        "grok" => Ok(grok::prepare(request, model)),
+        "agy" => agy::prepare(request, model, timeout_seconds),
+        _ => Err(GenerationError::Failed(
+            "No native CLI adapter registered".into(),
+        )),
+    }
+}
+
+fn compose_prompt(request: &TextGenerationRequest, directive: bool) -> String {
+    let system = request
+        .system_prompt
+        .as_deref()
+        .filter(|text| !text.is_empty());
+    match (system, directive) {
+        (Some(system), true) => format!("{system}\n\n{ONE_SHOT_DIRECTIVE}\n\n{}", request.prompt),
+        (None, true) => format!("{ONE_SHOT_DIRECTIVE}\n\n{}", request.prompt),
+        (Some(system), false) => format!("{system}\n\n{}", request.prompt),
+        (None, false) => request.prompt.clone(),
+    }
+}
+
+fn model_arg(args: &mut Vec<OsString>, model: Option<&str>) {
+    if let Some(model) = model.filter(|model| !model.is_empty()) {
+        args.extend([OsString::from("--model"), OsString::from(model)]);
+    }
+}

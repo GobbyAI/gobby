@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use gobby_runtime::pystr::{format_g, repr};
 use serde_json::{Map, Value};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 use super::candidates::{self, Attempt};
-use super::endpoint;
+use super::{adapters, cli_runner, endpoint};
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, GenerationBudgets};
 use crate::registry::{
@@ -148,20 +148,25 @@ impl TextGenerationService {
                 reason: None,
             }));
         };
-        let Some(total) = request.total_timeout_seconds else {
-            return self.run(&request, &config).await;
+        let (cancel, signal) = watch::channel(false);
+        let call = self.run(&request, &config, signal);
+        let Some((total, limit)) = request
+            .total_timeout_seconds
+            .and_then(|total| budget(total).map(|limit| (total, limit)))
+        else {
+            return call.await;
         };
-        let Some(limit) = budget(total) else {
-            return self.run(&request, &config).await;
-        };
-        tokio::time::timeout(limit, self.run(&request, &config))
-            .await
-            .unwrap_or_else(|_| {
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => result,
+            _ = tokio::time::sleep(limit) => {
+                cancel.send_replace(true);
+                let _ = call.await;
                 Err(GenerationError::Failed(format!(
-                    "Text generation exceeded total timeout ({}s)",
-                    format_g(total)
+                    "Text generation exceeded total timeout ({}s)", format_g(total)
                 )))
-            })
+            }
+        }
     }
 
     /// The JSON entry (plan: green 8 binds JSON execution). Until then it reports the
@@ -183,6 +188,7 @@ impl TextGenerationService {
         &self,
         request: &TextGenerationRequest,
         config: &AiConfigSnapshot,
+        signal: watch::Receiver<bool>,
     ) -> Result<TextGenerationResult, GenerationError> {
         let registry = CapabilityRegistry::build(&self.state);
         let status = registry.status(Capability::TextGenerate);
@@ -197,8 +203,11 @@ impl TextGenerationService {
         let budgets = config.generation_budgets();
         let mut errors: Vec<(String, GenerationError)> = Vec::new();
         for attempt in &attempts {
+            if *signal.borrow() {
+                return Err(cancellation_error());
+            }
             match self
-                .attempt(request, attempt, &status, config, &budgets)
+                .attempt(request, attempt, &status, config, &budgets, signal.clone())
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -215,6 +224,7 @@ impl TextGenerationService {
         status: &CapabilityStatus,
         config: &AiConfigSnapshot,
         budgets: &GenerationBudgets,
+        signal: watch::Receiver<bool>,
     ) -> Result<TextGenerationResult, GenerationError> {
         let binding = candidates::select(
             status,
@@ -241,7 +251,7 @@ impl TextGenerationService {
         };
         native_adapter(binding)?;
         let outcome = self
-            .admitted(request, &attempt, binding, config, budgets)
+            .admitted(request, &attempt, binding, config, budgets, signal)
             .await;
         let result = match outcome {
             Ok(result) => result,
@@ -272,6 +282,7 @@ impl TextGenerationService {
         binding: &CapabilityBinding,
         config: &AiConfigSnapshot,
         budgets: &GenerationBudgets,
+        signal: watch::Receiver<bool>,
     ) -> Result<TextResult, GenerationError> {
         let cold = spawn_cold(binding);
         let seconds = if cold {
@@ -284,25 +295,55 @@ impl TextGenerationService {
                 .unwrap_or(budgets.candidate_timeout_seconds)
         };
         let _permit = if cold {
-            Some(
-                self.spawn_cold
-                    .acquire()
-                    .await
+            Some(tokio::select! {
+                permit = self.spawn_cold.acquire() => permit
                     .map_err(|_| GenerationError::Failed("spawn-cold gate closed".into()))?,
-            )
+                _ = cancellation_requested(signal.clone()) => return Err(cancellation_error()),
+            })
         } else {
             None
         };
-        let call = endpoint::generate(&self.state, config, binding, request, attempt);
-        let Some(limit) = budget(seconds) else {
-            return call.await;
+        let (cancel, candidate_signal) = watch::channel(false);
+        let call = async {
+            if adapters::supports(&binding.provider) {
+                cli_runner::generate(
+                    &self.state,
+                    &binding.provider,
+                    request,
+                    attempt.model.as_deref(),
+                    budgets.timeout_seconds,
+                    candidate_signal,
+                )
+                .await
+            } else {
+                tokio::select! {
+                    result = endpoint::generate(&self.state, config, binding, request, attempt) => result,
+                    _ = cancellation_requested(candidate_signal) => Err(cancellation_error()),
+                }
+            }
         };
-        tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
-            Err(GenerationError::Failed(format!(
-                "candidate timed out after {}s",
-                format_g(seconds)
-            )))
-        })
+        tokio::pin!(call);
+        let timeout = async {
+            match budget(seconds) {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            result = &mut call => result,
+            _ = cancellation_requested(signal) => {
+                cancel.send_replace(true);
+                let _ = call.await;
+                Err(cancellation_error())
+            }
+            _ = timeout => {
+                cancel.send_replace(true);
+                let _ = call.await;
+                Err(GenerationError::Failed(format!(
+                    "candidate timed out after {}s", format_g(seconds)
+                )))
+            }
+        }
     }
 
     fn breaker(&self) -> MutexGuard<'_, Breaker> {
@@ -324,13 +365,21 @@ fn spawn_cold(binding: &CapabilityBinding) -> bool {
 fn native_adapter(binding: &CapabilityBinding) -> Result<(), GenerationError> {
     let endpoint = binding.provider.starts_with("endpoint:")
         && binding.metadata.get("wire_api").and_then(Value::as_str) != Some("responses");
-    if endpoint {
+    if endpoint || adapters::supports(&binding.provider) {
         return Ok(());
     }
     Err(GenerationError::Failed(format!(
         "No text_generate adapter registered for provider {}",
         repr(&binding.provider)
     )))
+}
+
+pub(super) async fn cancellation_requested(mut signal: watch::Receiver<bool>) {
+    let _ = signal.wait_for(|cancelled| *cancelled).await;
+}
+
+pub(super) fn cancellation_error() -> GenerationError {
+    GenerationError::Failed("Text generation cancelled".into())
 }
 
 /// The tail of `_generate_result` (_text_generation_service.py:389-407) and

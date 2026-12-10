@@ -20,12 +20,13 @@ workspace = true
 axum = { version = "0.8", default-features = false }
 bytes = "1"
 chrono = "0.4"
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "postgres-pool", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
@@ -35,7 +36,6 @@ winapi-util = "0.1.11"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["fake-child"] }
 gobby-test-support = { path = "../gtest-support" }
 http-body-util = "0.1"
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "test-util"] }
 tower-service = "0.3"
 
