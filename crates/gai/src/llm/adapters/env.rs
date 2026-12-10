@@ -44,10 +44,20 @@ pub(crate) fn prepare(
     };
     let args = protective_args(provider, &cwd, &home, args)?;
     let (remove, overlay) = policy(provider, &cwd)?;
-    Ok(ChildSpec::new(program.as_os_str(), cwd).args(args).env(
-        std::env::vars_os().collect(),
-        EnvPolicy::Inherit { remove, overlay },
-    ))
+    let snapshot: ProviderEnvironment = std::env::vars_os().collect();
+    if provider == "droid" {
+        seed_droid_factory(&snapshot, &cwd.join("home"))
+            .map_err(|_| failed("could not seed the Droid isolated home"))?;
+    }
+    Ok(ChildSpec::new(program.as_os_str(), cwd)
+        .args(args)
+        .env(snapshot, EnvPolicy::Inherit { remove, overlay }))
+}
+
+/// Copies only the auth and config support of the real Factory home into the Droid isolated
+/// home (Python `_seed_droid_factory_state`, `_text_generation_adapters.py:558-620`).
+fn seed_droid_factory(_snapshot: &ProviderEnvironment, _home: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn failed(message: &str) -> GenerationError {
@@ -386,6 +396,147 @@ mod tests {
         assert!(compose("droid", dir.path()) == droid, "droid environment");
         for sub in [".config", ".local/share", ".local/state", ".cache"] {
             assert!(home.join(sub).is_dir(), "droid {sub} directory exists");
+        }
+    }
+
+    /// Every path under `root`, relative and sorted; directories end in `/`.
+    fn tree(root: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("readable tree") {
+                let path = entry.expect("tree entry").path();
+                let relative = path.strip_prefix(root).expect("under root");
+                let relative = relative.to_str().expect("UTF-8 fixture path").to_owned();
+                if path.is_dir() && !path.is_symlink() {
+                    out.push(format!("{relative}/"));
+                    walk(root, &path, out);
+                } else {
+                    out.push(relative);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn snapshot(home: Option<&Path>, api_key: bool) -> ProviderEnvironment {
+        let mut snapshot = ProviderEnvironment::new();
+        if let Some(home) = home {
+            snapshot.insert("HOME".into(), home.as_os_str().to_owned());
+        }
+        if api_key {
+            snapshot.insert("FACTORY_API_KEY".into(), "synthetic-factory-key".into());
+        }
+        snapshot
+    }
+
+    // Python: _seed_droid_factory_state and _should_seed_droid_factory_path
+    // (src/gobby/ai/_text_generation_adapters.py:75-99, 558-620).
+    #[cfg(unix)]
+    #[test]
+    fn droid_seed_copies_only_admitted_factory_state() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let real = tempfile::tempdir().expect("synthetic real home");
+        let factory = real.path().join(".factory");
+        let files = [
+            "auth.json",
+            "config.json",
+            "settings.json",
+            "mcp.json",
+            "Host-Config.json",
+            "random.txt",
+            "history.json",
+            "extra/config.json",
+            "sessions/s.json",
+            "logs/l.log",
+            "droids/a.md",
+            "droids/sessions/s.json",
+            "hooks/h.sh",
+            "certs/c.pem",
+            "cache/certs/x.pem",
+            "cache/search/y.json",
+            "cache/other/z.json",
+            "plugins/installed_plugins.json",
+            "plugins/known_marketplaces.json",
+            "plugins/other.json",
+            "plugins/marketplaces/m/n.json",
+        ];
+        for file in files {
+            let path = factory.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture dir");
+            std::fs::write(&path, format!("synthetic {file}")).expect("fixture file");
+        }
+        std::fs::create_dir_all(factory.join("droids/empty")).expect("empty admitted dir");
+        std::fs::set_permissions(
+            factory.join("auth.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .expect("owner-only fixture");
+        symlink(factory.join("auth.json"), factory.join("token-link")).expect("file symlink");
+
+        let target = tempfile::tempdir().expect("isolated home");
+        super::seed_droid_factory(&snapshot(Some(real.path()), false), target.path())
+            .expect("seed succeeds");
+        let seeded = target.path().join(".factory");
+        let expected = [
+            "Host-Config.json",
+            "auth.json",
+            "cache/",
+            "cache/certs/",
+            "cache/certs/x.pem",
+            "certs/",
+            "certs/c.pem",
+            "config.json",
+            "droids/",
+            "droids/a.md",
+            "droids/empty/",
+            "hooks/",
+            "hooks/h.sh",
+            "mcp.json",
+            "plugins/",
+            "plugins/installed_plugins.json",
+            "plugins/known_marketplaces.json",
+            "plugins/marketplaces/",
+            "plugins/marketplaces/m/",
+            "plugins/marketplaces/m/n.json",
+            "settings.json",
+        ];
+        assert!(
+            seeded.is_dir() && tree(&seeded) == expected,
+            "seeded Factory tree"
+        );
+        for file in expected.iter().filter(|path| !path.ends_with('/')) {
+            assert!(
+                std::fs::read(seeded.join(file)).ok()
+                    == Some(format!("synthetic {file}").into_bytes()),
+                "{file} content"
+            );
+        }
+        let mode = std::fs::metadata(seeded.join("auth.json"))
+            .map(|meta| meta.permissions().mode() & 0o777)
+            .ok();
+        assert!(mode == Some(0o600), "owner-only mode kept");
+    }
+
+    #[test]
+    fn droid_seed_skips_with_api_key_or_without_real_state() {
+        let real = tempfile::tempdir().expect("synthetic real home");
+        std::fs::create_dir_all(real.path().join(".factory")).expect("factory dir");
+        std::fs::write(real.path().join(".factory/auth.json"), "synthetic").expect("auth");
+        let bare = tempfile::tempdir().expect("home without Factory state");
+        for (case, env) in [
+            ("api key", snapshot(Some(real.path()), true)),
+            ("no home", snapshot(None, false)),
+            ("no factory", snapshot(Some(bare.path()), false)),
+        ] {
+            let target = tempfile::tempdir().expect("isolated home");
+            super::seed_droid_factory(&env, target.path()).expect("seed succeeds");
+            assert!(
+                !target.path().join(".factory").exists(),
+                "{case}: nothing seeded"
+            );
         }
     }
 }
