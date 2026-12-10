@@ -3,15 +3,19 @@ use gobby_daemon::nodes::agents::sandbox::checkout_component;
 
 fn targets(fixture: &Fixture) -> Result<[PathBuf; 3]> {
     let build = fixture._home.path().canonicalize()?.join("cache");
+    Ok(targets_at(fixture, &build))
+}
+
+fn targets_at(fixture: &Fixture, build: &Path) -> [PathBuf; 3] {
     let component = checkout_component(&fixture.checkout);
     let project = build
         .join("cargo-target-v2")
         .join(fixture.project.to_string());
-    Ok([
+    [
         project.join(&component),
         project.join(format!("{component}-agent")),
         build.join("sandbox/cargo-target").join(component),
-    ])
+    ]
 }
 
 fn arguments(fixture: &Fixture) -> Value {
@@ -108,4 +112,65 @@ async fn clone_cargo_cleanup_failure_keeps_row() -> Result<()> {
         "Clone files were deleted, but Cargo target cleanup failed: ",
     )
     .await
+}
+
+async fn store_build_root(fixture: &Fixture, value: &str) -> Result<()> {
+    let key = gobby_core::agent_build::AGENT_BUILD_ROOT_KEY;
+    let stored = serde_json::to_string(value)?;
+    fixture.pool.get().await?.execute(
+        "INSERT INTO config_store (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+        &[&key, &stored],
+    ).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_build_root_is_used_for_cargo_cleanup() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let build_root = fixture
+        ._home
+        .path()
+        .canonicalize()?
+        .join("configured-build-root");
+    std::fs::create_dir(&build_root)?;
+    store_build_root(&fixture, build_root.to_str().context("build root")?).await?;
+    let configured_targets = targets_at(&fixture, &build_root);
+    for target in &configured_targets {
+        std::fs::create_dir_all(target)?;
+        std::fs::write(target.join("artifact"), "configured build artifact")?;
+    }
+    let [decoy, ..] = targets(&fixture)?;
+    std::fs::create_dir_all(&decoy)?;
+    std::fs::write(decoy.join("artifact"), "default build artifact")?;
+    let _reply = fixture.mcp_delete(&arguments(&fixture)).await;
+    fixture.assert_deleted().await?;
+    for target in configured_targets {
+        assert!(
+            !target.exists(),
+            "configured Cargo target remains: {}",
+            target.display()
+        );
+    }
+    assert!(decoy.join("artifact").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_stored_build_root_preserves_row_and_default_cache() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    store_build_root(&fixture, "relative/builds").await?;
+    let [decoy, ..] = targets(&fixture)?;
+    std::fs::create_dir_all(&decoy)?;
+    std::fs::write(decoy.join("artifact"), "default build artifact")?;
+    let reply = fixture.mcp_delete(&arguments(&fixture)).await;
+    assert_eq!(reply["error_code"], "cargo_target_cleanup_failed");
+    assert_eq!(reply["success"], false);
+    assert_eq!(reply["git_deleted"], true);
+    assert!(reply["error"].as_str().is_some_and(|message| message.starts_with(
+        "Git worktree files were deleted, but Cargo target cleanup failed: agent_build.build_root is invalid: "
+    )), "{reply}");
+    assert_eq!(fixture.row_status().await?, Some("deleting".into()));
+    assert!(!fixture.checkout.exists());
+    assert!(decoy.join("artifact").is_file());
+    Ok(())
 }
