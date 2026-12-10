@@ -195,8 +195,15 @@ fn bind_natives(
     native_families: &BTreeSet<&'static str>,
     hub: bool,
 ) {
-    // Nothing binds before this pass, so the table is still the declared inventory.
-    let inventory = registry.groups();
+    // Nothing binds before this pass, so the table is still the declared inventory; a
+    // generation-native entry declares its own group through `spec`.
+    let mut inventory = registry.groups();
+    for spec in entries.iter().filter_map(|entry| entry.spec) {
+        let declared = spec();
+        if !inventory.iter().any(|row| row.group == declared.group) {
+            inventory.push(declared);
+        }
+    }
     let mut cohorts = plan_cohorts(entries, &inventory);
     let contested = contested_settings(entries);
     for entry in entries {
