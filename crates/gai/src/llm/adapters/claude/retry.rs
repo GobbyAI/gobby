@@ -13,6 +13,7 @@ fn is_transient_error(error: &GenerationError) -> bool {
             "Text generation cancelled"
                 | "No claude CLI executable available"
                 | "Claude generation failed"
+                | "Claude returned blank content"
                 | "claude CLI terminated by signal 15"
                 | "claude CLI input stage was not met"
         )
