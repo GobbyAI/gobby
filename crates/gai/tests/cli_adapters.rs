@@ -31,6 +31,85 @@ async fn codex_adapter_matches_python() {
 }
 
 #[tokio::test]
+async fn codex_responses_endpoint_matches_python() {
+    const ENDPOINT: &str = "synthetic-endpoint";
+    const MODEL: &str = "synthetic-endpoint-model";
+    const KEY: &str = "synthetic-endpoint-credential";
+    const KEY_VARIABLE: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
+    let prefix = format!("ai.generation.endpoints.{ENDPOINT}");
+    let fixture = Fixture::with_values(
+        "codex",
+        "launch *\nread-stdin\nwrite last-message.txt The synthetic fixture is ready.\nexit 0\n",
+        json!({
+            (format!("{prefix}.api_base")): "https://synthetic-endpoint.example.test/v1",
+            (format!("{prefix}.wire_api")): "responses",
+            (format!("{prefix}.model")): MODEL,
+            (format!("{prefix}.api_key")): KEY,
+        }),
+    );
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some(format!("endpoint:{ENDPOINT}")),
+            model: Some(MODEL.into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        result.is_ok_and(|result| result.text == ANSWER),
+        "a Responses-wire endpoint generates through the Codex CLI"
+    );
+    let record = fixture.record();
+    // Python: src/gobby/ai/_text_generation_builder.py:126-139 and
+    // src/gobby/ai/codex_endpoint.py:68-95, 120-127; a request model drops `model=` from the endpoint overrides and appends its own last
+    // (_text_generation_adapters.py:458-466).
+    let provider_id = format!("gobby_endpoint_{ENDPOINT}");
+    let expected = [
+        format!("model_provider=\"{provider_id}\""),
+        format!("model_providers.{provider_id}.name=\"Synthetic Endpoint\""),
+        format!(
+            "model_providers.{provider_id}.base_url=\"https://synthetic-endpoint.example.test/v1\""
+        ),
+        format!("model_providers.{provider_id}.env_key=\"{KEY_VARIABLE}\""),
+        format!("model_providers.{provider_id}.wire_api=\"responses\""),
+        format!("shell_environment_policy.exclude=[\"{KEY_VARIABLE}\"]"),
+        "features.shell_snapshot=false".to_owned(),
+        format!("model=\"{MODEL}\""),
+    ];
+    let mut overrides = Vec::new();
+    let mut args = record.argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "-c" {
+            overrides.push(
+                args.next()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    assert!(overrides == expected, "Codex endpoint config overrides");
+    assert_ordinary_args(
+        &record,
+        &["exec", "--output-last-message", "last-message.txt", "-"],
+    );
+    assert!(
+        record
+            .env
+            .iter()
+            .any(|(name, value)| name == KEY_VARIABLE && value == KEY),
+        "the endpoint credential reaches the child only through its environment"
+    );
+    assert!(
+        !record
+            .argv
+            .iter()
+            .any(|arg| arg.to_str().is_some_and(|arg| arg.contains(KEY))),
+        "the endpoint credential never appears in argv"
+    );
+}
+
+#[tokio::test]
 async fn droid_adapter_matches_python() {
     let model = "claude-sonnet-4-6";
     let fixture = Fixture::new(

@@ -83,6 +83,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(provider: &'static str, script: &str) -> Self {
+        Self::with_values(provider, script, json!({}))
+    }
+
+    /// A fixture whose active configuration holds `active_values`.
+    fn with_values(provider: &'static str, script: &str, active_values: Value) -> Self {
         let driver = PathBuf::from(std::env::var_os("GOBBY_TEST_FAKE_CHILD").expect(
             "GOBBY_TEST_FAKE_CHILD names the fake_child_driver test binary; cargo nextest sets it",
         ));
@@ -96,7 +101,7 @@ impl Fixture {
         fs::write(dir.path().join(".fake-child-script"), script).expect("fixture script");
         let document = serde_json::from_value(json!({
             "desired_values": {},
-            "active_values": {},
+            "active_values": active_values,
             "desired_overrides": {},
             "pending_restart_keys": [],
             "failed_live_keys": {},
