@@ -1,4 +1,33 @@
 {
   "schema_version": 1,
-  "selection": []
+  "selection": [
+    {"id": "audio_missing_audio_with_id", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_missing_audio_null_id", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_malformed", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_tiny", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_no_stt", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_timeout", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_generic_failure", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_empty", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_chat", "kind": "ws", "operation": "voice_audio"},
+    {"id": "audio_attached", "kind": "ws", "operation": "voice_audio"},
+    {"id": "toggle_on", "kind": "ws", "operation": "voice_mode_toggle"},
+    {"id": "toggle_off", "kind": "ws", "operation": "voice_mode_toggle"},
+    {"id": "stop", "kind": "ws", "operation": "tts_stop"},
+    {"id": "status_ready", "kind": "ws", "operation": "voice_status_request"},
+    {"id": "status_loading", "kind": "ws", "operation": "voice_status_request"},
+    {"id": "status_error", "kind": "ws", "operation": "voice_status_request"},
+    {"id": "prepare", "kind": "ws", "operation": "voice_prepare"},
+    {"id": "tts_order", "kind": "tts", "operation": "synthesize"},
+    {"id": "tts_error", "kind": "tts", "operation": "synthesize"},
+    {"id": "http_status", "kind": "http", "operation": "GET /api/voice/status"},
+    {"id": "http_missing_file", "kind": "http", "operation": "POST /api/voice/transcribe"},
+    {"id": "http_limit", "kind": "http", "operation": "POST /api/voice/transcribe"},
+    {"id": "http_selection_error", "kind": "http", "operation": "POST /api/voice/transcribe"},
+    {"id": "http_no_config", "kind": "http", "operation": "POST /api/voice/transcribe"},
+    {"id": "http_provider_unavailable", "kind": "http", "operation": "POST /api/voice/transcribe"},
+    {"id": "http_timeout", "kind": "http", "operation": "POST /api/voice/transcribe"},
+    {"id": "http_upstream_failure", "kind": "http", "operation": "POST /api/voice/transcribe"},
+    {"id": "http_success", "kind": "http", "operation": "POST /api/voice/transcribe"}
+  ]
 }

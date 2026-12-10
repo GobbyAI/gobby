@@ -1,0 +1,1172 @@
+{
+  "schema_version": 1,
+  "isolation": "class-boundary",
+  "cases": [
+    {
+      "id": "audio_missing_audio_with_id",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:error",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "request_id": "voice-fixture-request",
+            "error": "No audio data provided"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_missing_audio_null_id",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "",
+        "mime_type": "audio/webm",
+        "request_id": null
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:error",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "error": "No audio data provided"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_malformed",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "A",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:transcribing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "transcribing",
+            "request_id": "voice-fixture-request"
+          }
+        },
+        {
+          "phase": "voice_status:error",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "request_id": "voice-fixture-request",
+            "error": "Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_tiny",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "eA==",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:transcribing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "transcribing",
+            "request_id": "voice-fixture-request"
+          }
+        },
+        {
+          "phase": "stt",
+          "mime_type": "audio/webm",
+          "base64": "eA==",
+          "size": 1,
+          "sha256": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+        },
+        {
+          "phase": "voice_status:error",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "request_id": "voice-fixture-request",
+            "error": "Recording too short — try speaking a bit longer."
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_no_stt",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "c3ludGhldGljIGF1ZGlv",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:error",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "request_id": "voice-fixture-request",
+            "error": "Speech-to-text requires the faster-whisper package. Run uv sync in the daemon checkout."
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_timeout",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "c3ludGhldGljIGF1ZGlv",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:transcribing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "transcribing",
+            "request_id": "voice-fixture-request"
+          }
+        },
+        {
+          "phase": "stt",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        },
+        {
+          "phase": "voice_status:error",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "request_id": "voice-fixture-request",
+            "error": "Speech-to-text timed out"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_generic_failure",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "c3ludGhldGljIGF1ZGlv",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:transcribing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "transcribing",
+            "request_id": "voice-fixture-request"
+          }
+        },
+        {
+          "phase": "stt",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        },
+        {
+          "phase": "voice_status:error",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "request_id": "voice-fixture-request",
+            "error": "Speech-to-text failed"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_empty",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "c3ludGhldGljIGF1ZGlv",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:transcribing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "transcribing",
+            "request_id": "voice-fixture-request"
+          }
+        },
+        {
+          "phase": "stt",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        },
+        {
+          "phase": "voice_status:empty",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "empty",
+            "request_id": "voice-fixture-request"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_chat",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-conversation",
+        "audio_data": "c3ludGhldGljIGF1ZGlv",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request",
+        "project_id": "voice-fixture-project"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:transcribing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "transcribing",
+            "request_id": "voice-fixture-request"
+          }
+        },
+        {
+          "phase": "stt",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        },
+        {
+          "phase": "voice_transcription",
+          "payload": {
+            "type": "voice_transcription",
+            "conversation_id": "voice-fixture-conversation",
+            "request_id": "voice-fixture-request",
+            "text": "Synthetic transcription.",
+            "duration_ms": 125
+          }
+        },
+        {
+          "phase": "chat_message",
+          "payload": {
+            "type": "chat_message",
+            "content": "Synthetic transcription.",
+            "conversation_id": "voice-fixture-conversation",
+            "request_id": "voice-fixture-request",
+            "project_id": "voice-fixture-project"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "audio_attached",
+      "kind": "ws",
+      "operation": "voice_audio",
+      "request": {
+        "type": "voice_audio",
+        "conversation_id": "voice-fixture-session",
+        "audio_data": "c3ludGhldGljIGF1ZGlv",
+        "mime_type": "audio/webm",
+        "request_id": "voice-fixture-request"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-session",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:transcribing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-session",
+            "status": "transcribing",
+            "request_id": "voice-fixture-request"
+          }
+        },
+        {
+          "phase": "stt",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        },
+        {
+          "phase": "voice_transcription",
+          "payload": {
+            "type": "voice_transcription",
+            "conversation_id": "voice-fixture-session",
+            "request_id": "voice-fixture-request",
+            "text": "Synthetic transcription.",
+            "duration_ms": 125
+          }
+        },
+        {
+          "phase": "send_to_cli_session",
+          "payload": {
+            "session_id": "voice-fixture-session",
+            "content": "Synthetic transcription.",
+            "client_message_id": "voice-fixture-request"
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "toggle_on",
+      "kind": "ws",
+      "operation": "voice_mode_toggle",
+      "request": {
+        "type": "voice_mode_toggle",
+        "conversation_id": "voice-fixture-conversation",
+        "enabled": true
+      },
+      "trace": [
+        {
+          "phase": "warmup",
+          "payload": {
+            "want_stt": false,
+            "want_tts": true,
+            "started": true
+          }
+        },
+        {
+          "phase": "voice_status:voice_mode_on",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "voice_mode_on",
+            "enabled": true,
+            "stt_enabled": true,
+            "stt_available": true,
+            "stt_reason": "",
+            "whisper_model": "base",
+            "stt_warmup_status": "idle",
+            "stt_warmup_error": "",
+            "tts_enabled": true,
+            "tts_warmup_status": "loading",
+            "tts_warmup_error": "",
+            "voice_ready": false,
+            "voice_loading": true,
+            "tts_provider": "crane",
+            "tts_available": true,
+            "tts_reason": "",
+            "tts_backend_kind": "external",
+            "tts_capabilities": {
+              "supports_reference_audio": true,
+              "supports_reference_text": true,
+              "supports_streaming": true,
+              "supports_voice_cloning": true
+            }
+          }
+        }
+      ],
+      "voice_mode_after": true
+    },
+    {
+      "id": "toggle_off",
+      "kind": "ws",
+      "operation": "voice_mode_toggle",
+      "request": {
+        "type": "voice_mode_toggle",
+        "conversation_id": "voice-fixture-conversation",
+        "enabled": false
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        },
+        {
+          "phase": "voice_status:voice_mode_off",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "voice_mode_off",
+            "enabled": true,
+            "stt_enabled": true,
+            "stt_available": true,
+            "stt_reason": "",
+            "whisper_model": "base",
+            "stt_warmup_status": "idle",
+            "stt_warmup_error": "",
+            "tts_enabled": true,
+            "tts_warmup_status": "idle",
+            "tts_warmup_error": "",
+            "voice_ready": false,
+            "voice_loading": false,
+            "tts_provider": "crane",
+            "tts_available": true,
+            "tts_reason": "",
+            "tts_backend_kind": "external",
+            "tts_capabilities": {
+              "supports_reference_audio": true,
+              "supports_reference_text": true,
+              "supports_streaming": true,
+              "supports_voice_cloning": true
+            }
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "stop",
+      "kind": "ws",
+      "operation": "tts_stop",
+      "request": {
+        "type": "tts_stop",
+        "conversation_id": "voice-fixture-conversation"
+      },
+      "trace": [
+        {
+          "phase": "tts_status:idle",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "idle"
+          }
+        }
+      ],
+      "voice_mode_after": true
+    },
+    {
+      "id": "status_ready",
+      "kind": "ws",
+      "operation": "voice_status_request",
+      "request": {
+        "type": "voice_status_request",
+        "conversation_id": "voice-fixture-conversation",
+        "want_stt": true,
+        "want_tts": false,
+        "request_id": null
+      },
+      "trace": [
+        {
+          "phase": "voice_status:snapshot",
+          "payload": {
+            "type": "voice_status",
+            "status": "snapshot",
+            "conversation_id": "voice-fixture-conversation",
+            "request_id": null,
+            "enabled": true,
+            "stt_enabled": true,
+            "stt_available": true,
+            "stt_reason": "",
+            "whisper_model": "base",
+            "stt_warmup_status": "ready",
+            "stt_warmup_error": "",
+            "tts_enabled": true,
+            "tts_warmup_status": "idle",
+            "tts_warmup_error": "",
+            "voice_ready": true,
+            "voice_loading": false,
+            "tts_provider": "crane",
+            "tts_available": true,
+            "tts_reason": "",
+            "tts_backend_kind": "external",
+            "tts_capabilities": {
+              "supports_reference_audio": true,
+              "supports_reference_text": true,
+              "supports_streaming": true,
+              "supports_voice_cloning": true
+            }
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "status_loading",
+      "kind": "ws",
+      "operation": "voice_status_request",
+      "request": {
+        "type": "voice_status_request",
+        "conversation_id": "voice-fixture-conversation",
+        "want_stt": true,
+        "want_tts": false,
+        "request_id": null
+      },
+      "trace": [
+        {
+          "phase": "voice_status:snapshot",
+          "payload": {
+            "type": "voice_status",
+            "status": "snapshot",
+            "conversation_id": "voice-fixture-conversation",
+            "request_id": null,
+            "enabled": true,
+            "stt_enabled": true,
+            "stt_available": true,
+            "stt_reason": "",
+            "whisper_model": "base",
+            "stt_warmup_status": "loading",
+            "stt_warmup_error": "",
+            "tts_enabled": true,
+            "tts_warmup_status": "idle",
+            "tts_warmup_error": "",
+            "voice_ready": false,
+            "voice_loading": true,
+            "tts_provider": "crane",
+            "tts_available": true,
+            "tts_reason": "",
+            "tts_backend_kind": "external",
+            "tts_capabilities": {
+              "supports_reference_audio": true,
+              "supports_reference_text": true,
+              "supports_streaming": true,
+              "supports_voice_cloning": true
+            }
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "status_error",
+      "kind": "ws",
+      "operation": "voice_status_request",
+      "request": {
+        "type": "voice_status_request",
+        "conversation_id": "voice-fixture-conversation",
+        "want_stt": true,
+        "want_tts": false,
+        "request_id": null
+      },
+      "trace": [
+        {
+          "phase": "voice_status:snapshot",
+          "payload": {
+            "type": "voice_status",
+            "status": "snapshot",
+            "conversation_id": "voice-fixture-conversation",
+            "request_id": null,
+            "enabled": true,
+            "stt_enabled": true,
+            "stt_available": true,
+            "stt_reason": "",
+            "whisper_model": "base",
+            "stt_warmup_status": "error",
+            "stt_warmup_error": "Synthetic STT warmup failure",
+            "tts_enabled": true,
+            "tts_warmup_status": "idle",
+            "tts_warmup_error": "",
+            "voice_ready": false,
+            "voice_loading": false,
+            "tts_provider": "crane",
+            "tts_available": true,
+            "tts_reason": "",
+            "tts_backend_kind": "external",
+            "tts_capabilities": {
+              "supports_reference_audio": true,
+              "supports_reference_text": true,
+              "supports_streaming": true,
+              "supports_voice_cloning": true
+            }
+          }
+        }
+      ],
+      "voice_mode_after": false
+    },
+    {
+      "id": "prepare",
+      "kind": "ws",
+      "operation": "voice_prepare",
+      "request": {
+        "type": "voice_prepare",
+        "conversation_id": "voice-fixture-conversation",
+        "stt_enabled": true,
+        "tts_enabled": true
+      },
+      "trace": [
+        {
+          "phase": "warmup",
+          "payload": {
+            "want_stt": true,
+            "want_tts": true,
+            "started": true
+          }
+        },
+        {
+          "phase": "voice_status:preparing",
+          "payload": {
+            "type": "voice_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "preparing",
+            "enabled": true,
+            "stt_enabled": true,
+            "stt_available": true,
+            "stt_reason": "",
+            "whisper_model": "base",
+            "stt_warmup_status": "loading",
+            "stt_warmup_error": "",
+            "tts_enabled": true,
+            "tts_warmup_status": "loading",
+            "tts_warmup_error": "",
+            "voice_ready": false,
+            "voice_loading": true,
+            "tts_provider": "crane",
+            "tts_available": true,
+            "tts_reason": "",
+            "tts_backend_kind": "external",
+            "tts_capabilities": {
+              "supports_reference_audio": true,
+              "supports_reference_text": true,
+              "supports_streaming": true,
+              "supports_voice_cloning": true
+            }
+          }
+        }
+      ],
+      "voice_mode_after": true
+    },
+    {
+      "id": "tts_order",
+      "kind": "tts",
+      "operation": "synthesize",
+      "request": {
+        "text": "First sentence. Second sentence. "
+      },
+      "synthesized": [
+        "First sentence.",
+        "Second sentence."
+      ],
+      "trace": [
+        {
+          "phase": "tts_audio",
+          "payload": {
+            "type": "tts_audio",
+            "conversation_id": "voice-fixture-conversation",
+            "sample_rate": 24000,
+            "format": "pcm_s16le",
+            "chunk_index": 0
+          }
+        },
+        {
+          "phase": "binary",
+          "base64": "AQA=",
+          "size": 2,
+          "sha256": "47dc540c94ceb704a23875c11273e16bb0b8a87aed84de911f2133568115f254"
+        },
+        {
+          "phase": "tts_audio",
+          "payload": {
+            "type": "tts_audio",
+            "conversation_id": "voice-fixture-conversation",
+            "sample_rate": 24000,
+            "format": "pcm_s16le",
+            "chunk_index": 1
+          }
+        },
+        {
+          "phase": "binary",
+          "base64": "AgA=",
+          "size": 2,
+          "sha256": "99be5efb88ca2013bd8e4eb035fd42d5245468fe9afa70d8ba9c1c419a48c4e8"
+        }
+      ]
+    },
+    {
+      "id": "tts_error",
+      "kind": "tts",
+      "operation": "synthesize",
+      "request": {
+        "text": "First sentence. Second sentence. "
+      },
+      "synthesized": [
+        "First sentence."
+      ],
+      "trace": [
+        {
+          "phase": "tts_status:error",
+          "payload": {
+            "type": "tts_status",
+            "conversation_id": "voice-fixture-conversation",
+            "status": "error",
+            "error": "reference conditioning invalid"
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_status",
+      "kind": "http",
+      "operation": "GET /api/voice/status",
+      "request": {
+        "method": "GET",
+        "path": "/api/voice/status",
+        "query": {
+          "want_stt": true,
+          "want_tts": false
+        }
+      },
+      "adapter_calls": [],
+      "trace": [
+        {
+          "phase": "http:200",
+          "payload": {
+            "enabled": true,
+            "stt_enabled": true,
+            "stt_available": true,
+            "stt_reason": "",
+            "whisper_model": "base",
+            "stt_warmup_status": "idle",
+            "stt_warmup_error": "",
+            "tts_enabled": true,
+            "tts_warmup_status": "idle",
+            "tts_warmup_error": "",
+            "voice_ready": false,
+            "voice_loading": false,
+            "tts_provider": "crane",
+            "tts_available": true,
+            "tts_reason": "",
+            "tts_backend_kind": "external",
+            "tts_capabilities": {
+              "supports_reference_audio": true,
+              "supports_reference_text": true,
+              "supports_streaming": true,
+              "supports_voice_cloning": true
+            },
+            "transcription_enabled": true,
+            "translation_enabled": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_missing_file",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe"
+      },
+      "adapter_calls": [],
+      "trace": [
+        {
+          "phase": "http:422",
+          "payload": {
+            "detail": [
+              {
+                "type": "missing",
+                "loc": [
+                  "body",
+                  "file"
+                ],
+                "msg": "Field required",
+                "input": null
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_limit",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe",
+        "form": {},
+        "file": {
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "MTIzNDU=",
+          "size": 5,
+          "sha256": "5994471abb01112afcc18159f6cc74b4f511b99806da59b3caf5a9c173cacfc5"
+        }
+      },
+      "adapter_calls": [],
+      "trace": [
+        {
+          "phase": "http:413",
+          "payload": {
+            "detail": "Audio exceeds 4 byte limit"
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_selection_error",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe",
+        "form": {
+          "capability": "audio_translate",
+          "provider": "remote-stt"
+        },
+        "file": {
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      },
+      "adapter_calls": [],
+      "trace": [
+        {
+          "phase": "http:400",
+          "payload": {
+            "error": "audio_translate is disabled for this OpenAI-compatible binding. (provider=remote-stt)",
+            "text": "",
+            "code": "capability_unavailable",
+            "capability": "audio_translate",
+            "provider": "remote-stt",
+            "model": null,
+            "reason": "audio_translate is disabled for this OpenAI-compatible binding."
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_no_config",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe",
+        "form": {},
+        "file": {
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      },
+      "adapter_calls": [],
+      "trace": [
+        {
+          "phase": "http:503",
+          "payload": {
+            "error": "Voice not enabled",
+            "text": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_provider_unavailable",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe",
+        "form": {
+          "provider": "remote-stt",
+          "model": "whisper-large-v3"
+        },
+        "file": {
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      },
+      "adapter_calls": [
+        {
+          "capability": "audio_transcribe",
+          "provider": "remote-stt",
+          "model": "whisper-large-v3",
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      ],
+      "trace": [
+        {
+          "phase": "http:503",
+          "payload": {
+            "error": "remote-stt is unavailable",
+            "text": "",
+            "code": "provider_unavailable",
+            "capability": "audio_transcribe",
+            "provider": "remote-stt",
+            "model": "whisper-large-v3",
+            "reason": "remote-stt is unavailable"
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_timeout",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe",
+        "form": {},
+        "file": {
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      },
+      "adapter_calls": [
+        {
+          "capability": "audio_transcribe",
+          "provider": null,
+          "model": null,
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      ],
+      "trace": [
+        {
+          "phase": "http:504",
+          "payload": {
+            "error": "Transcription timed out",
+            "text": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_upstream_failure",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe",
+        "form": {},
+        "file": {
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      },
+      "adapter_calls": [
+        {
+          "capability": "audio_transcribe",
+          "provider": null,
+          "model": null,
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      ],
+      "trace": [
+        {
+          "phase": "http:500",
+          "payload": {
+            "error": "Transcription failed",
+            "text": ""
+          }
+        }
+      ]
+    },
+    {
+      "id": "http_success",
+      "kind": "http",
+      "operation": "POST /api/voice/transcribe",
+      "request": {
+        "method": "POST",
+        "path": "/api/voice/transcribe",
+        "form": {},
+        "file": {
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      },
+      "adapter_calls": [
+        {
+          "capability": "audio_transcribe",
+          "provider": null,
+          "model": null,
+          "filename": "fixture.webm",
+          "mime_type": "audio/webm",
+          "base64": "c3ludGhldGljIGF1ZGlv",
+          "size": 15,
+          "sha256": "bf639d89a3de0c2e761d336fc7bf954cd615c5a65aad89915421e9e95179507e"
+        }
+      ],
+      "trace": [
+        {
+          "phase": "http:200",
+          "payload": {
+            "text": "Synthetic transcription.",
+            "segments": [
+              {
+                "text": "Synthetic transcription.",
+                "start": 0.0,
+                "end": 1.25
+              }
+            ],
+            "language": "en",
+            "task": "transcribe",
+            "bytes": 15,
+            "content_type": "audio/webm",
+            "capability": "audio_transcribe",
+            "provider": "whisper",
+            "model": "base"
+          }
+        }
+      ]
+    }
+  ]
+}
