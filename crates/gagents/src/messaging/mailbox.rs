@@ -23,6 +23,38 @@ pub struct Message {
     pub delivered_at: Option<DateTime<Utc>>,
 }
 
+/// Direction of read-only mailbox history for an authorized session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryDirection {
+    Inbox,
+    Sent,
+    All,
+}
+
+impl HistoryDirection {
+    pub fn parse(direction: &str) -> Result<Self, DomainError> {
+        match direction.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "inbox" | "received" => Ok(Self::Inbox),
+            "sent" => Ok(Self::Sent),
+            _ => Err(DomainError::new(
+                DomainErrorClass::Validation,
+                format!("Invalid direction '{direction}'. Expected one of: all, inbox, received, sent"),
+            )),
+        }
+    }
+}
+
+/// Page and filters for the storage-layer history query.
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryQuery<'a> {
+    pub direction: HistoryDirection,
+    pub undelivered_only: bool,
+    pub message_type: Option<&'a str>,
+    pub limit: u64,
+    pub offset: u64,
+}
+
 /// Trusted recovery facts from a daemon-held run, never a tool caller.
 pub struct AgentRecoveryNotice<'a> {
     pub child_session_id: Uuid,
@@ -68,6 +100,45 @@ impl Mailbox {
     pub async fn get(&self, id: Uuid) -> Result<Option<Message>, DomainError> {
         self.pool
             .transaction(None, async |tx| get_in(tx, id).await)
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    /// Read history for a daemon-validated session. Never acknowledges delivery.
+    /// The caller must establish authorization to read this session's mailbox.
+    pub async fn history(
+        &self,
+        session_id: Uuid,
+        query: HistoryQuery<'_>,
+    ) -> Result<Vec<Message>, DomainError> {
+        let limit = i64::try_from(query.limit).map_err(|_| {
+            DomainError::new(DomainErrorClass::Validation, "history limit exceeds i64")
+        })?;
+        let offset = i64::try_from(query.offset).map_err(|_| {
+            DomainError::new(DomainErrorClass::Validation, "history offset exceeds i64")
+        })?;
+        let inbox = query.direction != HistoryDirection::Sent;
+        let sent = query.direction != HistoryDirection::Inbox;
+        self.pool
+            .transaction(None, async |tx| {
+                tx.query_as::<Message>(
+                    "SELECT * FROM inter_session_messages
+                     WHERE (($2 AND to_session = $1) OR ($3 AND from_session = $1))
+                       AND (NOT $4 OR delivered_at IS NULL)
+                       AND ($5::text IS NULL OR message_type = $5)
+                     ORDER BY sent_at DESC LIMIT $6 OFFSET $7",
+                    &[
+                        &session_id,
+                        &inbox,
+                        &sent,
+                        &query.undelivered_only,
+                        &query.message_type,
+                        &limit,
+                        &offset,
+                    ],
+                )
+                .await
+            })
             .await
             .map_err(DomainError::internal)
     }
@@ -587,39 +658,3 @@ pub async fn close_delivery_in(
 
 #[cfg(test)]
 mod tests;
-
-/// Direction of read-only mailbox history for an authorized session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryDirection {
-    Inbox,
-    Sent,
-    All,
-}
-
-impl HistoryDirection {
-    pub fn parse(_direction: &str) -> Result<Self, DomainError> {
-        Ok(Self::All)
-    }
-}
-
-/// Page and filters for the storage-layer history query.
-#[derive(Clone, Copy, Debug)]
-pub struct HistoryQuery<'a> {
-    pub direction: HistoryDirection,
-    pub undelivered_only: bool,
-    pub message_type: Option<&'a str>,
-    pub limit: u64,
-    pub offset: u64,
-}
-
-impl Mailbox {
-    /// Read history for a daemon-validated session. Never acknowledges delivery.
-    /// The caller must establish authorization to read this session's mailbox.
-    pub async fn history(
-        &self,
-        _session_id: Uuid,
-        _query: HistoryQuery<'_>,
-    ) -> Result<Vec<Message>, DomainError> {
-        Ok(Vec::new())
-    }
-}
