@@ -20,7 +20,7 @@ pub struct Registry {
 }
 
 /// A transaction closure's failure: a domain refusal it chose, or a database error.
-enum Failure {
+pub(crate) enum Failure {
     Domain(DomainError),
     Database(TransactionError),
 }
@@ -74,6 +74,11 @@ impl Registry {
             pool,
             publish: Box::new(publish),
         }
+    }
+
+    /// The registry's pool, for the sibling projection and search modules.
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
     }
 
     /// Python `list_skills` with its default page.
