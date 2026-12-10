@@ -56,7 +56,104 @@ pub(crate) fn prepare(
 
 /// Copies only the auth and config support of the real Factory home into the Droid isolated
 /// home (Python `_seed_droid_factory_state`, `_text_generation_adapters.py:558-620`).
-fn seed_droid_factory(_snapshot: &ProviderEnvironment, _home: &Path) -> std::io::Result<()> {
+fn seed_droid_factory(snapshot: &ProviderEnvironment, home: &Path) -> std::io::Result<()> {
+    const EXCLUDED: [&str; 7] = [
+        "sessions",
+        "logs",
+        "temp",
+        "telemetry",
+        "background-processes.json",
+        "background-tasks.json",
+        "history.json",
+    ];
+    const TOP_LEVEL_DIRS: [&str; 3] = ["certs", "droids", "hooks"];
+    const FILE_KEYWORDS: [&str; 9] = [
+        "auth",
+        "cert",
+        "config",
+        "credential",
+        "hint",
+        "host",
+        "mcp",
+        "setting",
+        "token",
+    ];
+
+    // Python `_should_seed_droid_factory_path`.
+    fn admits(relative: &Path) -> bool {
+        let owned: Vec<String> = relative
+            .iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect();
+        let parts: Vec<&str> = owned.iter().map(String::as_str).collect();
+        if parts.iter().any(|part| EXCLUDED.contains(part)) {
+            return false;
+        }
+        match parts.as_slice() {
+            [] | ["cache", "search", ..] => false,
+            [top, ..] if TOP_LEVEL_DIRS.contains(top) => true,
+            ["cache", second, ..] => *second == "certs",
+            ["plugins", rest @ ..] => matches!(
+                rest,
+                ["installed_plugins.json"] | ["known_marketplaces.json"] | ["marketplaces", ..]
+            ),
+            [name] => {
+                let normalized = name.to_lowercase().replace('-', "_");
+                FILE_KEYWORDS
+                    .iter()
+                    .any(|keyword| normalized.contains(keyword))
+            }
+            _ => false,
+        }
+    }
+
+    if snapshot
+        .get(OsStr::new("FACTORY_API_KEY"))
+        .is_some_and(|key| !key.is_empty())
+    {
+        return Ok(());
+    }
+    let Some(real_home) = snapshot
+        .get(OsStr::new("HOME"))
+        .filter(|home| !home.is_empty())
+    else {
+        return Ok(());
+    };
+    let source = Path::new(real_home).join(".factory");
+    if !source.is_dir() {
+        return Ok(());
+    }
+    let target = home.join(".factory");
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative_dir) = pending.pop() {
+        // As in Python's walk, a directory that cannot be listed is skipped.
+        let Ok(entries) = fs::read_dir(source.join(&relative_dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let relative = relative_dir.join(entry.file_name());
+            // The file type is read without following links, so a symlink is never copied or
+            // walked.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if admits(&relative) {
+                    fs::create_dir_all(target.join(&relative))?;
+                    pending.push(relative);
+                } else if relative == Path::new("cache") || relative == Path::new("plugins") {
+                    // Unadmitted containers are walked because admitted paths sit below them.
+                    pending.push(relative);
+                }
+            } else if kind.is_file() && admits(&relative) {
+                let destination = target.join(&relative);
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(entry.path(), &destination)?;
+            }
+        }
+    }
     Ok(())
 }
 
