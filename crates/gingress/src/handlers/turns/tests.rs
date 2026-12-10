@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{Cursor, TurnEvidence};
 use gobby_core::json::Json;
-use gobby_workflows::event::{HookEvent, HookEventType, HookLifecycle, ProtocolCursor, SessionSource};
+use gobby_workflows::event::{
+    HookEvent, HookEventType, HookLifecycle, ProtocolCursor, SessionSource,
+};
 use serde_json::Map;
 use time::OffsetDateTime;
 
@@ -40,7 +42,9 @@ fn turn_evidence_preserves_text_cursor_and_observation_fields() {
     let event = event(HookLifecycle {
         provider_turn_key: Some("turn-example".into()),
         request_id: Some("request-example".into()),
-        protocol_cursor: Some(ProtocolCursor::try_from(&Json::Str("cursor-example".into())).unwrap()),
+        protocol_cursor: Some(
+            ProtocolCursor::try_from(&Json::Str("cursor-example".into())).unwrap(),
+        ),
         ..HookLifecycle::default()
     });
     assert_eq!(
