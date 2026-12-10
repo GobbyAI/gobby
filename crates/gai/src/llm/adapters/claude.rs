@@ -17,6 +17,7 @@ use crate::llm::{GenerationError, TextGenerationRequest};
 pub(super) fn prepare(
     request: &TextGenerationRequest,
     model: Option<&str>,
+    effort: Option<&str>,
 ) -> Result<Invocation, GenerationError> {
     let system = request
         .system_prompt
@@ -28,6 +29,7 @@ pub(super) fn prepare(
         .map(OsString::from)
         .collect::<Vec<_>>();
     model_arg(&mut args, model);
+    append_effort(&mut args, effort);
     args.extend([
         OsString::from("--input-format"),
         OsString::from("stream-json"),
@@ -199,8 +201,11 @@ fn normalize_usage(value: &Value) -> Option<Map<String, Value>> {
 
 pub(in crate::llm) mod retry;
 
-#[cfg(test)]
-fn append_effort(_args: &mut Vec<OsString>, _effort: Option<&str>) {}
+fn append_effort(args: &mut Vec<OsString>, effort: Option<&str>) {
+    if let Some(effort) = effort {
+        args.extend(["--effort".into(), effort.into()]);
+    }
+}
 
 #[cfg(test)]
 #[path = "claude/tests.rs"]

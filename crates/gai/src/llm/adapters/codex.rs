@@ -70,6 +70,7 @@ pub(crate) async fn endpoint(
 pub(super) fn prepare(
     request: &TextGenerationRequest,
     model: Option<&str>,
+    effort: Option<&str>,
     cwd: &Path,
     overrides: Option<&[String]>,
     image_paths: &[PathBuf],
@@ -98,6 +99,16 @@ pub(super) fn prepare(
     ]);
     if overrides.is_none() {
         model_arg(&mut args, model);
+    }
+    if let Some(effort) = effort {
+        args.push("-c".into());
+        args.push(
+            format!(
+                "model_reasoning_effort={}",
+                serde_json::Value::String(effort.into())
+            )
+            .into(),
+        );
     }
     for path in image_paths {
         args.push(OsString::from("--image"));

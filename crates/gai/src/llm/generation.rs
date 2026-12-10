@@ -312,7 +312,10 @@ impl TextGenerationService {
                         &self.state,
                         &binding.provider,
                         request,
-                        attempt.model.as_deref(),
+                        (
+                            attempt.model.as_deref(),
+                            attempt.reasoning_effort.as_deref(),
+                        ),
                         budgets.timeout_seconds,
                         candidate_signal,
                         None,
@@ -324,7 +327,10 @@ impl TextGenerationService {
                         &self.state,
                         "codex",
                         request,
-                        attempt.model.as_deref(),
+                        (
+                            attempt.model.as_deref(),
+                            attempt.reasoning_effort.as_deref(),
+                        ),
                         budgets.timeout_seconds,
                         candidate_signal,
                         Some(endpoint),

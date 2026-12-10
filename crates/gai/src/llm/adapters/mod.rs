@@ -63,18 +63,25 @@ pub(super) fn supports(provider: &str) -> bool {
 pub(super) fn prepare(
     provider: &str,
     request: &TextGenerationRequest,
-    model: Option<&str>,
+    (model, effort): (Option<&str>, Option<&str>),
     cwd: &Path,
     timeout_seconds: f64,
     overrides: Option<&[String]>,
     image_paths: &[PathBuf],
 ) -> Result<Invocation, GenerationError> {
     match provider {
-        "codex" => Ok(codex::prepare(request, model, cwd, overrides, image_paths)),
-        "droid" => Ok(droid::prepare(request, model)),
-        "grok" => Ok(grok::prepare(request, model)),
-        "agy" => agy::prepare(request, model, timeout_seconds),
-        "claude" => claude::prepare(request, model),
+        "codex" => Ok(codex::prepare(
+            request,
+            model,
+            effort,
+            cwd,
+            overrides,
+            image_paths,
+        )),
+        "droid" => Ok(droid::prepare(request, model, effort)),
+        "grok" => Ok(grok::prepare(request, model, effort)),
+        "agy" => agy::prepare(request, model, effort, timeout_seconds),
+        "claude" => claude::prepare(request, model, effort),
         _ => Err(GenerationError::Failed(
             "No native CLI adapter registered".into(),
         )),
