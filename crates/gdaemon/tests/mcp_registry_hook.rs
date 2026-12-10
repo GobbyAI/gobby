@@ -125,7 +125,10 @@ fn session_fragments() -> Vec<(String, Vec<String>)> {
 
 /// How many tools the session read fragments list.
 fn session_tool_count() -> usize {
-    session_fragments().iter().map(|(_, tools)| tools.len()).sum()
+    session_fragments()
+        .iter()
+        .map(|(_, tools)| tools.len())
+        .sum()
 }
 
 #[test]

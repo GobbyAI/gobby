@@ -39,6 +39,10 @@ fn test_registry(pool: Arc<Pool>) -> ToolRegistry {
     production_registry(&mut ServeDeps {
         pool,
         services: &mut Extensions::new(),
+        #[cfg(unix)]
+        worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
+            tokio::sync::watch::channel(None).1,
+        ),
     })
     .expect("production MCP registry")
 }
