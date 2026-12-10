@@ -1567,7 +1567,7 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
     let retry = corpus_rows("retry_classes");
     let home = Home::new(Some(HUB_MACHINE_ID));
     let stall = || Step::Stall(Duration::from_secs(5));
-    let adapter = ScriptedAdapter::new([stall(), stall(), stall()]);
+    let adapter = ScriptedAdapter::new([stall(), stall()]);
     let door = scripted_door(
         &home.path,
         Arc::clone(&adapter),
@@ -1602,7 +1602,8 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
         "the decision answered at its deadline"
     );
 
-    // An observer without the response capability cannot retry; it answers and never denies.
+    // An observer without the response capability cannot retry. It is below the capability
+    // floor, so it answers gracefully before admission and the adapter never runs for it.
     let mut observer = envelope(HUB_MACHINE_ID, json!("PostToolUse"));
     observer
         .as_object_mut()
@@ -1619,8 +1620,8 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
     let observed = observe_with_calls(response, &adapter).await;
     assert_eq!(
         (&observed["status"], &observed["adapter_calls"]),
-        (&json!(200), &json!(2)),
-        "a timed-out observer answers: {observed}"
+        (&json!(200), &json!(1)),
+        "an observer below the floor answers without the adapter: {observed}"
     );
     assert!(
         !encodes_denial(&observed["body"]),
@@ -1643,7 +1644,7 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
         .await;
     assert_eq!(
         observe_with_calls(response, &adapter).await,
-        with_calls(&retry["adapter_timeout"], 3),
+        with_calls(&retry["adapter_timeout"], 2),
         "a response-capable Stop retries at its deadline"
     );
     assert!(
