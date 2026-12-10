@@ -1,4 +1,4 @@
-//! The Claude initialize exchange against the shared synthetic CLI driver.
+//! The Claude initialize exchange and retries against the shared synthetic CLI driver.
 #![cfg(unix)]
 // The shared support carries the directive prompt helper that only the ordinary target uses.
 #![allow(dead_code)]
@@ -80,4 +80,81 @@ async fn claude_adapter_fails_without_initialize_reply() {
         result.is_err(),
         "a child that never answers initialize must fail"
     );
+    assert_eq!(
+        fixture.launches(),
+        1,
+        "an unmet initialize stage is not retried"
+    );
+}
+
+// Python: src/gobby/llm/claude_sdk.py:162 passes max_retries=3 into retry_async
+// (src/gobby/llm/claude_runtime.py:143-165); is_transient_error (:39-53) stops on permanent text.
+const INITIALIZED: &str = "reply-json {\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$request_id\",\"response\":{}}}";
+
+fn failing_launch(stderr: &str) -> String {
+    format!("{INITIALIZED}\nstderr {stderr}\nexit 1\n")
+}
+
+impl Fixture {
+    fn launches(&self) -> usize {
+        (1..)
+            .take_while(|&launch| Record::read(self.dir.path(), launch).is_some())
+            .count()
+    }
+
+    async fn generate_claude(
+        &self,
+    ) -> Result<TextGenerationResult, gobby_ai::llm::GenerationError> {
+        self.service
+            .generate_result(TextGenerationRequest {
+                provider: Some("claude".into()),
+                model: Some("claude-sonnet-4-6".into()),
+                prompt: PROMPT.into(),
+                ..Default::default()
+            })
+            .await
+    }
+}
+
+#[tokio::test]
+async fn claude_retries_a_transient_failure_once_then_succeeds() {
+    let fixture = Fixture::new(
+        "claude",
+        &format!(
+            "launch 1\n{}launch *\n{INITIALIZED}\nstdout {{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{ANSWER}\"}}\nread-stdin\nexit 0\n",
+            failing_launch("temporary provider failure"),
+        ),
+    );
+    let result = fixture.generate_claude().await;
+    assert!(
+        result.is_ok_and(|result| result.text == ANSWER),
+        "the second launch answers"
+    );
+    assert_eq!(fixture.launches(), 2);
+}
+
+#[tokio::test]
+async fn claude_does_not_retry_a_permanent_failure() {
+    let fixture = Fixture::new(
+        "claude",
+        &format!("launch *\n{}", failing_launch("HTTP 401 from provider")),
+    );
+    assert!(
+        fixture.generate_claude().await.is_err(),
+        "a permanent failure surfaces"
+    );
+    assert_eq!(fixture.launches(), 1);
+}
+
+#[tokio::test]
+async fn claude_stops_after_three_transient_failures() {
+    let fixture = Fixture::new(
+        "claude",
+        &format!("launch *\n{}", failing_launch("temporary provider failure")),
+    );
+    assert!(
+        fixture.generate_claude().await.is_err(),
+        "the last failure surfaces"
+    );
+    assert_eq!(fixture.launches(), 3);
 }
