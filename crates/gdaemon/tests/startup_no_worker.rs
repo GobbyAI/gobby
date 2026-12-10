@@ -447,6 +447,24 @@ fn fixture_isolation_refuses_a_leaking_command() {
     );
 }
 
+#[test]
+fn a_fixture_root_on_the_second_test_hub_writes_its_port_into_the_bootstrap() {
+    let run_url = "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test_undialed";
+    let root = FixtureRoot::new(run_url);
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(root.bootstrap_path()).expect("read the bootstrap"))
+            .expect("the bootstrap is JSON");
+    let database_url = written["database_url"]
+        .as_str()
+        .expect("the bootstrap names a database URL");
+    let parsed: postgres::Config = database_url.parse().expect("the bootstrap URL parses");
+    assert_eq!(
+        parsed.get_ports(),
+        [60893],
+        "the bootstrap keeps the second test hub's port"
+    );
+}
+
 /// The parent-only variable, its name and value unique to this test.
 const PARENT_ONLY_NAME: &str = "GOBBY_PARENT_ONLY_SENTINEL";
 const PARENT_ONLY_VALUE: &str = "parent-only-5d7e";

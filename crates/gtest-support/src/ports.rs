@@ -125,6 +125,14 @@ mod tests {
     /// Linux's default ephemeral range starts at 32768 and macOS's at 49152.
     const FIRST_EPHEMERAL: u16 = 32768;
 
+    /// The live hub and both isolated test hubs are never handed out.
+    #[test]
+    fn every_hub_port_is_excluded() {
+        for port in [60891, 60892, 60893] {
+            assert!(is_excluded(port), "hub port {port} can be handed out");
+        }
+    }
+
     #[test]
     fn a_layout_sits_below_every_ephemeral_range() {
         for _ in 0..50 {
