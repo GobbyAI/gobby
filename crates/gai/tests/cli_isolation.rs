@@ -270,7 +270,8 @@ async fn cli_argv_and_environment_match_python() {
     fixture.generate("agy", "gemini-3.7-flash", None).await;
     let record = fixture.record();
     neutral_cwd(&record);
-    // Python: _text_generation_adapters.py:373-405.
+    // Python: _text_generation_adapters.py:373-405, except that the model passes through
+    // unchanged where Python maps it to a display string (docs/port/record.md, debt:AI-1B).
     assert_argv(
         &record,
         &[
@@ -278,7 +279,7 @@ async fn cli_argv_and_environment_match_python() {
             "--print-timeout",
             "1200s",
             "--model",
-            "Gemini 3.7 Flash (Medium)",
+            "gemini-3.7-flash",
             "--print",
             &directive,
         ],
