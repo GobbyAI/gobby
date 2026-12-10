@@ -603,10 +603,14 @@ fn set_append_sorts_and_dedupes_string_entries() {
     let session_id = hub.session();
     hub.seed(session_id, Some(r#"{"fixture_tags": ["b", 3, "a", "b"]}"#));
     hub.set_append(session_id, "fixture_tags", &["c", "a"], false);
-    // sorted(set(normalized) | set(values)); apply_defaults writes every missing default.
+    // sorted(set(normalized) | set(values)); apply_defaults writes every missing default,
+    // in or out of scope, unlocked_tools among them (state_manager.py:381-389).
     assert_eq!(
         hub.variables(session_id),
-        row_with(json!({"fixture_tags": ["a", "b", "c"]}))
+        row_with(json!({
+            "fixture_tags": ["a", "b", "c"],
+            UNLOCKED_TOOLS: ["fixture-seed:seed_tool"],
+        }))
     );
 }
 
@@ -619,10 +623,14 @@ fn set_append_ordered_keeps_first_seen_order() {
         Some(r#"{"fixture_tags": ["b", "a", "b", null]}"#),
     );
     hub.set_append(session_id, "fixture_tags", &["c", "a", "d", "c"], true);
-    // dict.fromkeys(normalized), then each unseen value in order.
+    // dict.fromkeys(normalized), then each unseen value in order; every missing default is
+    // written too, unlocked_tools among them (state_manager.py:381-389).
     assert_eq!(
         hub.variables(session_id),
-        row_with(json!({"fixture_tags": ["b", "a", "c", "d"]}))
+        row_with(json!({
+            "fixture_tags": ["b", "a", "c", "d"],
+            UNLOCKED_TOOLS: ["fixture-seed:seed_tool"],
+        }))
     );
 }
 
