@@ -203,7 +203,7 @@ fn split_reads_keep_first_snapshot() {
                 database.url(),
                 PoolSettings {
                     max_size: 2,
-                    application_name: "gobby-test-run-reads".into(),
+                    application_name: "gobby-gdaemon-run-reads-test".into(),
                     acquire_timeout: Duration::from_secs(10),
                 },
             )
