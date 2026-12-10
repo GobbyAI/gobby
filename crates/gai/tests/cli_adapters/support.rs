@@ -1,6 +1,6 @@
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,12 +14,22 @@ use gobby_core::child::fake::Record;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
 const PROMPT: &str = "Describe the synthetic fixture.";
 const ANSWER: &str = "The synthetic fixture is ready.";
+
+// Python: src/gobby/ai/_text_generation_helpers.py:208-226.
+fn composed_prompt() -> String {
+    format!(
+        "Non-interactive one-shot request: answer directly from the information \
+         in this prompt. Do not use tools, run commands, read or write files, or \
+         explore the workspace; any tool request will be denied. Do not narrate \
+         plans or actions. Reply with only the requested output.\n\n{PROMPT}"
+    )
+}
 
 struct FakeHost {
     provider: &'static str,
@@ -116,7 +126,7 @@ impl Fixture {
         }
     }
 
-    async fn generate(&self, provider: &str, model: &str) -> TextGenerationResult {
+    async fn generate(&self, provider: &str, model: &str, usage: Option<Map<String, Value>>) {
         let result = self
             .service
             .generate_result(TextGenerationRequest {
@@ -129,10 +139,16 @@ impl Fixture {
         let Ok(result) = result else {
             panic!("ordinary synthetic CLI generation should succeed");
         };
-        assert_eq!(result.text, ANSWER);
-        assert_eq!(result.provider, provider);
-        assert_eq!(result.model.as_deref(), Some(model));
-        result
+        assert_eq!(
+            result,
+            TextGenerationResult {
+                text: ANSWER.into(),
+                provider: provider.into(),
+                model: Some(model.into()),
+                usage,
+                applied_reasoning_effort: None,
+            }
+        );
     }
 
     fn record(&self) -> Record {
@@ -140,16 +156,38 @@ impl Fixture {
     }
 }
 
-fn has_option(record: &Record, name: &str, value: &str) -> bool {
-    record
-        .argv
-        .windows(2)
-        .any(|pair| pair[0] == name && pair[1] == value)
-}
-
-fn has_prompt(record: &Record) -> bool {
-    record
-        .argv
-        .iter()
-        .any(|arg| arg.to_str().is_some_and(|arg| arg.contains(PROMPT)))
+// Project only ordinary generation options and the synthetic positional prompt.
+fn assert_ordinary_args(record: &Record, expected: &[&str]) {
+    let mut actual = Vec::new();
+    let mut args = record.argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { continue };
+        match arg {
+            "--model" | "--output-format" | "--input-format" | "--single" | "--print" => {
+                actual.push(arg);
+                actual.push(
+                    args.next()
+                        .and_then(|v| v.to_str())
+                        .expect("ordinary option value"),
+                );
+            }
+            "--output-last-message" => {
+                actual.push(arg);
+                let path = args.next().expect("last message filename");
+                actual.push(
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .expect("last message basename"),
+                );
+            }
+            "exec" | "-" => actual.push(arg),
+            arg if arg.contains(PROMPT) => actual.push(arg),
+            _ => {}
+        }
+    }
+    assert!(
+        actual == expected,
+        "ordinary CLI argument projection differs"
+    );
 }
