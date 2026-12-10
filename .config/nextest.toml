@@ -34,7 +34,7 @@ setup = 'gai-fake-child'
 command = ["sh", "-c", 'home=$(mktemp -d -t gai-cli-home-XXXXXX) && printf "HOME=%s\nGOBBY_AGENT_API_TOKEN=synthetic-agent-token-0001\nCLAUDECODE=1\n" "$home" >> "$NEXTEST_ENV"']
 
 [[profile.default.scripts]]
-filter = 'package(gobby-ai) & binary(cli_isolation)'
+filter = 'package(gobby-ai) & (binary(claude_initialize) | binary(cli_isolation))'
 setup = 'gai-cli-isolation-env'
 
 [store]
