@@ -5,6 +5,8 @@ use std::{
     future::ready,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
+    time::Duration,
 };
 
 use gobby_core::route_family::RouteFamily;
@@ -493,4 +495,135 @@ async fn restore_leap_second_uses_native_timestamp_normalization() {
     assert_eq!(family.restore_file_fixture(&path).await, Ok(1));
     let (_, restored) = get(&family, &format!("/api/memories/{MEMORY}")).await;
     assert_eq!(restored["created_at"], "2017-01-01T00:00:00+00:00");
+}
+
+#[tokio::test]
+async fn restore_reconciles_only_committed_winning_outcomes() {
+    const REACTIVATED: &str = "00000000-0000-4000-8000-000000000013";
+    const CREATED: &str = "00000000-0000-4000-8000-000000000014";
+    const KEPT: &str = "00000000-0000-4000-8000-000000000015";
+    let db = Arc::new(database(true).await);
+    execute(
+        &db,
+        format!(
+            "INSERT INTO memories (id, project_id, memory_type, content, updated_at,
+                                    deleted_at, vector_needs_reindex)
+             VALUES ('{REACTIVATED}', '{PROJECT}', 'fact', 'Archived content',
+                     '2026-01-01', now(), TRUE),
+                    ('{KEPT}', '{PROJECT}', 'fact', 'Newer stored content',
+                     '2026-01-01', NULL, TRUE)"
+        ),
+    )
+    .await;
+    let (context, _transport) = super::writes::vector_projection_context(&db).await;
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &context).await.unwrap();
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let mut kept = incoming(KEPT, "Stale backup content");
+    kept["updated_at"] = json!("2000-01-01T00:00:00Z");
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n{}\n{kept}\n",
+            incoming(MEMORY, "Winning update"),
+            incoming(REACTIVATED, "Winning reactivation"),
+            incoming(CREATED, "Winning creation"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(family.restore_file_fixture(&path).await, Ok(3));
+    for (id, content) in [
+        (MEMORY, "Winning update"),
+        (REACTIVATED, "Winning reactivation"),
+        (CREATED, "Winning creation"),
+    ] {
+        let (status, row) = get(&family, &format!("/api/memories/{id}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(row["content"], content);
+        assert!(row["deleted_at"].is_null());
+        assert_eq!(row["vector_needs_reindex"], false, "reconciled {id}");
+    }
+    let (_, kept) = get(&family, &format!("/api/memories/{KEPT}")).await;
+    assert_eq!(kept["content"], "Newer stored content");
+    assert_eq!(
+        kept["vector_needs_reindex"], true,
+        "no projection for skipped row"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_restore_finishes_owned_projection() {
+    // Same global projection key and bounded waiter protocol as the write-store fixture.
+    const PROJECTION_FENCE: i64 = 4_607_187_217_790_855_201;
+    const FIXTURE_BUDGET: Duration = Duration::from_secs(5);
+    let db = Arc::new(database(false).await);
+    seed_project(&db).await;
+    let (context, _transport) = super::writes::vector_projection_context(&db).await;
+    let family = Arc::new(MemoryFamily::record_fixture());
+    RouteFamily::<()>::start(family.as_ref(), &context)
+        .await
+        .unwrap();
+    let backup = BackupFile::new();
+    let path = backup.path();
+    fs::write(&path, format!("{}\n", incoming(MEMORY, "Owned restore"))).unwrap();
+    let (client, connection) = tokio_postgres::connect(db.url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let connection = tokio::spawn(connection);
+    client
+        .query_one("SELECT pg_advisory_lock($1)", &[&PROJECTION_FENCE])
+        .await
+        .unwrap();
+
+    let caller_family = Arc::clone(&family);
+    let caller = tokio::spawn(async move { caller_family.restore_file_fixture(&path).await });
+    let waiting = tokio::time::timeout(FIXTURE_BUDGET, async {
+        loop {
+            let count: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_locks holder JOIN pg_locks waiter
+                       USING (locktype, database, classid, objid, objsubid)
+                     WHERE holder.pid = pg_backend_pid() AND holder.locktype = 'advisory'
+                       AND holder.granted AND NOT waiter.granted",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if count == 1 || caller.is_finished() {
+                break count;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    caller.abort();
+    let cancelled = caller.await;
+    let released: bool = client
+        .query_one("SELECT pg_advisory_unlock($1)", &[&PROJECTION_FENCE])
+        .await
+        .unwrap()
+        .get(0);
+    drop(client);
+    connection.await.unwrap().unwrap();
+    assert!(released);
+    assert_eq!(waiting.unwrap(), 1, "restore reached the transaction fence");
+    assert!(cancelled.unwrap_err().is_cancelled());
+
+    let projected = tokio::time::timeout(FIXTURE_BUDGET, async {
+        loop {
+            let (status, row) = get(family.as_ref(), &format!("/api/memories/{MEMORY}")).await;
+            if status == axum::http::StatusCode::OK && row["vector_needs_reindex"] == false {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        projected.is_ok(),
+        "owned projection must finish after caller cancellation"
+    );
+    assert_eq!(projected.unwrap()["content"], "Owned restore");
 }
