@@ -2326,6 +2326,307 @@ fn cohort_with_two_cadence_owners_is_refused() {
 }
 
 #[test]
+fn cohort_binding_after_start_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries.truncate(2); // No independent registration; the whole declared row remains Python.
+    registry.close_bindings();
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_started", true)
+    );
+}
+
+#[test]
+fn cohort_failed_preflight_records_invalid() {
+    let (registry, entries) = staged_fixture(false, Some(probe_native));
+    registry
+        .bind_native(STAGED_B, probe_native(&unused()).expect("probe constructs"))
+        .expect("fixture member binds before the staged pass");
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        (
+            vec![STAGED_B.to_owned(), STAGED_SINGLE.to_owned()],
+            vec![
+                SegmentSpec::Python {
+                    steps: vec![STAGED_A.to_owned()]
+                },
+                SegmentSpec::Native {
+                    step: STAGED_B.to_owned(),
+                    skip_rest_on_error: false,
+                    error_scope: "pass".to_owned()
+                },
+                SegmentSpec::Native {
+                    step: STAGED_SINGLE.to_owned(),
+                    skip_rest_on_error: false,
+                    error_scope: "pass".to_owned()
+                },
+            ],
+            vec![format!("{STAGED_GROUP}:cohort_invalid")],
+        )
+    );
+}
+
+#[test]
+fn empty_cohort_list_is_invalid() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    for entry in &mut entries[..2] {
+        entry.cohort = Some(crate::periodic::natives::CohortPolicy::Members(&[]));
+    }
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+const STAGED_OTHER_ROW: &str = "probe-staged-other-row";
+const CROSS_ROW_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_A), (STAGED_OTHER_ROW, STAGED_B)];
+
+#[test]
+fn cohort_list_across_rows_is_invalid() {
+    let mut first = python_group(STAGED_GROUP, Vec::new());
+    first.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_A.to_owned()],
+    }];
+    let mut second = python_group(STAGED_OTHER_ROW, Vec::new());
+    second.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_B.to_owned()],
+    }];
+    let original = vec![first, second];
+    let registry = Registry::new(original.clone());
+    let entries = [
+        NativeEntry::existing(STAGED_GROUP, STAGED_A, None, false, probe_native)
+            .cohort(CROSS_ROW_KEYS),
+        NativeEntry::existing(STAGED_OTHER_ROW, STAGED_B, None, false, probe_native)
+            .cohort(CROSS_ROW_KEYS),
+    ];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.bound_natives(),
+            registry.groups(),
+            registry.statuses().refused_bindings
+        ),
+        (
+            Vec::<String>::new(),
+            original,
+            vec![format!("{STAGED_GROUP}:cohort_invalid")]
+        )
+    );
+}
+
+const ABSENT_STEP: &str = "probe-absent-step";
+const ABSENT_STEP_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_A), (STAGED_GROUP, ABSENT_STEP)];
+
+#[test]
+fn cohort_list_names_step_its_row_lacks() {
+    let (registry, mut entries) = staged_fixture(false, None);
+    entries[0].cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+        ABSENT_STEP_KEYS,
+    ));
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+const ABSENT_ROW: &str = "probe-absent-row";
+const ABSENT_ROW_KEYS: &[(&str, &str)] = &[(ABSENT_ROW, STAGED_A), (ABSENT_ROW, STAGED_B)];
+
+#[test]
+fn cohort_list_names_absent_row() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    for entry in &mut entries[..2] {
+        entry.group = ABSENT_ROW;
+        entry.cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+            ABSENT_ROW_KEYS,
+        ));
+    }
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    let mut expected = refused_staged_state("cohort_invalid", false);
+    expected.2 = vec![format!("{ABSENT_ROW}:cohort_invalid")];
+    assert_eq!(staged_state(&registry), expected);
+}
+
+const OVERLAP_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_B), (STAGED_GROUP, STAGED_SINGLE)];
+
+#[test]
+fn overlapping_cohorts_are_both_invalid() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[2].cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+        OVERLAP_KEYS,
+    ));
+    entries.push(
+        NativeEntry::existing(STAGED_GROUP, STAGED_B, None, false, probe_native)
+            .cohort(OVERLAP_KEYS),
+    );
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    let mut expected = refused_staged_state("cohort_invalid", true);
+    expected.2.push(format!("{STAGED_GROUP}:cohort_invalid"));
+    assert_eq!(staged_state(&registry), expected);
+}
+
+#[test]
+fn singleton_absent_from_declared_row_is_refused() {
+    let (registry, _) = staged_fixture(true, Some(probe_native));
+    let original = registry.groups();
+    // Both row and step exist, but not as this (group, step) pair.
+    let entries = [NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_SINGLE,
+        None,
+        false,
+        probe_native,
+    )];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.bound_natives(),
+            registry.groups(),
+            registry.statuses().refused_bindings
+        ),
+        (
+            Vec::<String>::new(),
+            original,
+            vec![STAGED_SINGLE.to_owned()]
+        )
+    );
+}
+
+const STAGED_INDEPENDENT: &str = "probe-staged-independent";
+const THIRD_MEMBER_KEYS: &[(&str, &str)] = &[(STAGED_GROUP, STAGED_SINGLE)];
+
+/// Either declarer may be independent or a separately declared cohort. The fourth
+/// registration declares neither setting and must bind even when the others conflict.
+fn row_setting_fixture(
+    first_is_cohort: bool,
+    third_is_cohort: bool,
+) -> (Registry, Vec<NativeEntry>) {
+    let (base, mut entries) = staged_fixture(false, Some(probe_native));
+    let mut groups = base.groups();
+    let SegmentSpec::Python { steps } = &mut groups[0].segments[0] else {
+        panic!("fixture row is Python")
+    };
+    steps.push(STAGED_INDEPENDENT.to_owned());
+    if !first_is_cohort {
+        entries[0].cohort = None;
+        entries[1].cohort = None;
+    }
+    if third_is_cohort {
+        entries[2].cohort = Some(crate::periodic::natives::CohortPolicy::Members(
+            THIRD_MEMBER_KEYS,
+        ));
+    }
+    entries.push(NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_INDEPENDENT,
+        None,
+        false,
+        probe_native,
+    ));
+    (Registry::new(groups), entries)
+}
+
+fn row_setting_state(registry: &Registry) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    let mut state = staged_state(registry);
+    state.2.sort();
+    state
+}
+
+fn refused_row_setting_state(
+    first_is_cohort: bool,
+    third_is_cohort: bool,
+) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    let refusal = |is_cohort, step: &str| {
+        if is_cohort {
+            format!("{STAGED_GROUP}:cohort_invalid")
+        } else {
+            step.to_owned()
+        }
+    };
+    let mut reasons = vec![
+        refusal(first_is_cohort, STAGED_A),
+        refusal(third_is_cohort, STAGED_SINGLE),
+    ];
+    reasons.sort();
+    let native = |step: &str| SegmentSpec::Native {
+        step: step.to_owned(),
+        skip_rest_on_error: false,
+        error_scope: "pass".to_owned(),
+    };
+    let python = |steps: &[&str]| SegmentSpec::Python {
+        steps: steps.iter().map(|step| (*step).to_owned()).collect(),
+    };
+    let (bound, segments) = if first_is_cohort {
+        (
+            vec![STAGED_INDEPENDENT.to_owned()],
+            vec![
+                python(&[STAGED_A, STAGED_B, STAGED_SINGLE]),
+                native(STAGED_INDEPENDENT),
+            ],
+        )
+    } else {
+        (
+            vec![STAGED_B.to_owned(), STAGED_INDEPENDENT.to_owned()],
+            vec![
+                python(&[STAGED_A]),
+                native(STAGED_B),
+                python(&[STAGED_SINGLE]),
+                native(STAGED_INDEPENDENT),
+            ],
+        )
+    };
+    (bound, segments, reasons)
+}
+
+#[test]
+fn row_with_conflicting_ready_owners_refuses_all_declarers() {
+    for first_is_cohort in [true, false] {
+        for third_is_cohort in [false, true] {
+            for reverse in [false, true] {
+                let (registry, mut entries) = row_setting_fixture(first_is_cohort, third_is_cohort);
+                entries[0].ready = Some(|_| true);
+                entries[2].ready = Some(|_| false);
+                if reverse {
+                    entries.reverse();
+                }
+                super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+                assert_eq!(
+                    row_setting_state(&registry),
+                    refused_row_setting_state(first_is_cohort, third_is_cohort),
+                    "first_is_cohort={first_is_cohort}, third_is_cohort={third_is_cohort}, reverse={reverse}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn row_with_conflicting_cadence_owners_refuses_all_declarers() {
+    for first_is_cohort in [true, false] {
+        for third_is_cohort in [false, true] {
+            for reverse in [false, true] {
+                let (registry, mut entries) = row_setting_fixture(first_is_cohort, third_is_cohort);
+                entries[0].cadence = Some(|_| (Duration::from_secs(1), None));
+                entries[2].cadence = Some(|_| (Duration::from_secs(2), None));
+                if reverse {
+                    entries.reverse();
+                }
+                super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+                assert_eq!(
+                    row_setting_state(&registry),
+                    refused_row_setting_state(first_is_cohort, third_is_cohort),
+                    "first_is_cohort={first_is_cohort}, third_is_cohort={third_is_cohort}, reverse={reverse}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_family_gated_native_binds_when_its_family_runs_native() {
     let (registry, entries) = gated_lease();
     let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
