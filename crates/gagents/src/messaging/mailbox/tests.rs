@@ -662,3 +662,47 @@ async fn agent_recovery_without_key_writes_one_queued_row_per_call() -> Result<(
     assert!(wake.seen.lock().unwrap().is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn capability_expiry_notice_matches_existing_recovery_row() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let base = fixture.message().await?;
+    let pool = Arc::new(fixture.pool);
+    let wake = RecordingWake::new(pool.clone(), vec![], false);
+    let mailbox = Mailbox::new(pool, wake.clone());
+    let run_id = Uuid::new_v4();
+    let expiry = 1_800_000_000_i64;
+    let payload = format!(
+        r#"{{"child_session_id": "{}", "dedupe_key": "1800000000", "event": "capability_expired", "run_id": "{run_id}"}}"#,
+        base.from_session
+    );
+    let expected_id = Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("gobby:agent-recovery:{}:{payload}", base.to_session).as_bytes(),
+    );
+    assert!(
+        mailbox
+            .write_capability_expiry(base.from_session, base.to_session, run_id, expiry)
+            .await?
+    );
+    assert!(
+        !mailbox
+            .write_capability_expiry(base.from_session, base.to_session, run_id, expiry)
+            .await?
+    );
+    let row = mailbox.get(expected_id).await?.unwrap();
+    assert_eq!(row.from_session, base.from_session);
+    assert_eq!(row.to_session, base.to_session);
+    assert_eq!(
+        row.content,
+        format!("Managed capability for run {run_id} expired at 1800000000 and could not be renewed; this seat cannot refresh its Gobby access.")
+    );
+    assert_eq!(row.priority, "normal");
+    assert_eq!(row.message_type, "agent_recovery");
+    assert_eq!(row.metadata, Some(serde_json::from_str(&payload)?));
+    assert_eq!(row.delivered_at, None);
+    assert_eq!(mailbox.pending_count(base.to_session).await?, 1);
+    assert!(mailbox.pending_wakes(base.to_session).await?.is_empty());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}

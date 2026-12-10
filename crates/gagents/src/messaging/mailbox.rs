@@ -529,3 +529,16 @@ pub(crate) async fn expire_zombies_in(
 
 #[cfg(test)]
 mod tests;
+
+impl Mailbox {
+    /// Queue an expiry notice using daemon-held run and expiry facts only.
+    pub async fn write_capability_expiry(
+        &self,
+        _child_session_id: Uuid,
+        _parent_session_id: Uuid,
+        _run_id: Uuid,
+        _expiry: i64,
+    ) -> Result<bool, DomainError> {
+        Ok(false)
+    }
+}
