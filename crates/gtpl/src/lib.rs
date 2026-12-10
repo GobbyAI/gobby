@@ -1,6 +1,7 @@
 //! Bundled content and definition registries.
 
 pub mod agent_descriptors;
+mod agent_identity;
 pub mod agent_model;
 mod agent_store;
 pub mod http;
@@ -11,6 +12,10 @@ mod rule_disposition;
 pub mod rule_normalization;
 pub mod sync;
 mod yaml;
+
+pub use agent_identity::{
+    AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, AgentRuleSelectorData,
+};
 
 /// Family key shared by routing and native work admission.
 pub const ROUTE_FAMILY: &str = "templates";
