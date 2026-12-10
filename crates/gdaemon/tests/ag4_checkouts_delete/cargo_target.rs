@@ -174,3 +174,21 @@ async fn invalid_stored_build_root_preserves_row_and_default_cache() -> Result<(
     assert!(decoy.join("artifact").is_file());
     Ok(())
 }
+
+#[tokio::test]
+async fn http_clone_cargo_cleanup_failure_preserves_tool_detail() -> Result<()> {
+    let fixture = Fixture::open(Kind::Clone).await?;
+    store_build_root(&fixture, "relative/builds").await?;
+    let (status, body) = fixture.http_delete().await?;
+    assert_eq!(status, 409);
+    let expected = json!({
+        "success": false,
+        "files_deleted": true,
+        "error_code": "cargo_target_cleanup_failed",
+        "error": "Clone files were deleted, but Cargo target cleanup failed: agent_build.build_root is invalid: agent build root must be absolute: relative/builds",
+    });
+    assert_eq!(body, json!({"detail": expected}));
+    assert_eq!(fixture.row_status().await?, Some("deleting".into()));
+    assert!(!fixture.checkout.exists());
+    Ok(())
+}
