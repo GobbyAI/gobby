@@ -112,6 +112,41 @@ mod records {
 
     use super::*;
 
+    #[tokio::test]
+    async fn reply_json_correlates_one_synthetic_line() {
+        let case = Case::new(
+            "launch *\nreply-json {\"type\":\"reply\",\"request_id\":\"$request_id\",\"payload\":\"fixture\"}\nread-stdin\nexit 0\n",
+        );
+        let spec = case
+            .spec([OsString::from("run")])
+            .stdin(StdioSpec::Piped)
+            .stdout(StdioSpec::Piped)
+            .stderr(StdioSpec::Piped);
+        let mut child = OwnedChild::spawn(spec, case.reap_tree())
+            .await
+            .expect("synthetic driver launch");
+        let mut stdin = child.take_stdin().expect("piped stdin");
+        let written = stdin
+            .write_all(b"{\"request_id\":\"fixture-\\\"id\",\"payload\":\"hello\"}\nremaining synthetic input\n")
+            .await;
+        drop(stdin);
+        let stdout = child.take_stdout().expect("piped stdout");
+        let stderr = child.take_stderr().expect("piped stderr");
+        let (out, err) = tokio::join!(read_all(stdout), read_all(stderr));
+        let status = child.wait().await.expect("driver status");
+        assert_eq!(status.code(), Some(0), "generic reply step should succeed");
+        written.expect("write synthetic input");
+        let reply = serde_json::from_slice::<serde_json::Value>(&out).expect("one JSON reply");
+        assert_eq!(
+            reply,
+            serde_json::json!({"type":"reply","request_id":"fixture-\"id","payload":"fixture"})
+        );
+        assert_eq!(out.iter().filter(|byte| **byte == b'\n').count(), 1);
+        assert!(err.is_empty());
+        let record = case.record(1);
+        assert!(record.stdin.as_deref() == Some(b"remaining synthetic input\n"));
+    }
+
     /// One launch records its arguments, working directory, environment and input, and plays its
     /// script: lines on each stream (the rest of the line verbatim, spaces kept), a file written
     /// in its working directory, the size of a file its arguments name, and its exit code.
