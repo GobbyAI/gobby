@@ -1,9 +1,11 @@
-//! Hook ingress through the native front door: the rows that resolve before any adapter runs.
+//! Hook ingress through the native front door.
 //!
 //! The expected values come from the recorded Python corpus in `tests/contracts/hooks`.
 //! `execute_markers` rows are parity rows. `corrected_outcomes` rows carry the D18 native
-//! refusal under `native`. Each row asserts its own status and body. Rows that reach an
-//! adapter are written against the adapter owners' exports (red 2b).
+//! refusal under `native`. Each row asserts its own status and body. The rows that resolve
+//! before any adapter runs come first; the rows that reach the Claude or Codex adapter over
+//! a run database follow (red 2b-door). Rows Python recorded over a synthetic adapter wait
+//! for the scripted dispatch port (red 2b-seam).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -20,6 +22,8 @@ use gobby_core::family::{
     config_channel,
 };
 use gobby_core::hook_ledger::Ledger;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::selectable;
@@ -79,14 +83,14 @@ fn known_key() -> String {
     api_key_format::encode(&[7; 32])
 }
 
-fn context(home: &Path) -> FamilyContext {
+fn context(home: &Path, serve_pool: Option<Arc<Pool>>) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: None,
+        serve_pool,
         config,
         home: home.to_path_buf(),
         degraded: DegradedServices::default(),
@@ -98,6 +102,11 @@ fn context(home: &Path) -> FamilyContext {
 
 /// The front door with the hooks family routed Native over `home`.
 fn door(home: &Path, resolver: Arc<RemoteKey>) -> FrontDoor {
+    pooled_door(home, resolver, None)
+}
+
+/// The hooks-Native door whose context carries `serve_pool`.
+fn pooled_door(home: &Path, resolver: Arc<RemoteKey>, serve_pool: Option<Arc<Pool>>) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -108,7 +117,7 @@ fn door(home: &Path, resolver: Arc<RemoteKey>) -> FrontDoor {
     );
     let backend: SocketAddr = BACKEND.parse().expect("the backend address");
     let mut state = FrontDoorState::new(backend, BackendState::Down, auth);
-    state.context = Arc::new(context(home));
+    state.context = Arc::new(context(home, serve_pool));
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);
     let table = RouteTable::new(&families, &routes, &state);
@@ -380,4 +389,316 @@ async fn hook_posts_pass_front_door_authentication() {
         );
     }
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 1, "one keyed lookup");
+}
+
+// Red 2b-door: rows that reach the adapter, observed black-box through the door with hooks
+// Native. Python recorded them over a real hook manager, the Claude or Codex adapter and a
+// cloned hub database (`tests/contracts/test_hook_ingress_sequences.py`). The Droid, Grok, AGY
+// and Git parts of the five-CLI decisions wait for their adapters (docs/port/plan-drift.md).
+
+const PROJECT_ID: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
+const PROJECT_NAME: &str = "synthetic-app";
+const USER_ID: &str = "8b1e2b3c-4d5e-4f60-8172-839405162738";
+const SESSION_ID: &str = "3f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
+const CODEX_SESSION_ID: &str = "019a8c2e-4b5d-7e6f-8a9b-0c1d2e3f4a5b";
+
+/// The recorder's denial rule: a Bash `rm -rf` before a tool runs.
+fn denial_rule() -> Value {
+    json!({
+        "event": "before_tool",
+        "effects": [{
+            "type": "block",
+            "tools": ["Bash"],
+            "command_pattern": "\\brm\\s+-rf\\b",
+            "reason": "Recursive removal is not allowed here.",
+        }],
+    })
+}
+
+/// The recorder's context rule, injected on a prompt.
+fn context_rule() -> Value {
+    json!({
+        "event": "before_agent",
+        "effects": [{"type": "inject_context", "template": "synthetic ingress context"}],
+    })
+}
+
+/// Seeds the recorder's user, hub machine and the two synthetic rules.
+fn seed_rule_hub(url: &str) {
+    let mut client = connect_readwrite_without_grant(url).expect("connect the run database");
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ($1::text::uuid, 'corpus@example.invalid', 'synthetic-corpus', 'unused')",
+            &[&USER_ID],
+        )
+        .expect("insert the user");
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1::text::uuid, $2::text::uuid)",
+            &[&HUB_MACHINE_ID, &USER_ID],
+        )
+        .expect("insert the hub machine");
+    for (name, body) in [
+        ("synthetic-ingress-deny-recursive-remove", denial_rule()),
+        ("synthetic-ingress-prompt-context", context_rule()),
+    ] {
+        client
+            .execute(
+                "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags) \
+                 VALUES (gen_random_uuid(), $1, 10, $2::text::jsonb, true, '[\"default\"]'::jsonb)",
+                &[&name, &body.to_string()],
+            )
+            .expect("insert a synthetic rule");
+    }
+}
+
+fn run_pool(url: &str) -> Arc<Pool> {
+    Arc::new(
+        Pool::build(
+            url,
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-hooks-ingress-test".into(),
+                acquire_timeout: std::time::Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool"),
+    )
+}
+
+/// A checkout carrying the synthetic project's marker file, as the recorder builds it.
+fn checkout() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("a temporary checkout");
+    let root = dir
+        .path()
+        .canonicalize()
+        .expect("the canonical checkout")
+        .join("app");
+    std::fs::create_dir_all(root.join(".gobby")).expect("the project directory");
+    std::fs::write(
+        root.join(".gobby/project.json"),
+        json!({"id": PROJECT_ID, "name": PROJECT_NAME}).to_string(),
+    )
+    .expect("the project marker");
+    let root = root.to_str().expect("a UTF-8 checkout path").to_owned();
+    (dir, root)
+}
+
+fn claude_payload(project: &str, event: &str, fields: Value) -> Value {
+    let mut payload = json!({
+        "hook_event_name": event,
+        "session_id": SESSION_ID,
+        "transcript_path": format!("{project}/.provider/{SESSION_ID}.jsonl"),
+        "cwd": project,
+        "machine_id": HUB_MACHINE_ID,
+        "permission_mode": "default",
+    });
+    merge(&mut payload, fields);
+    payload
+}
+
+fn codex_payload(project: &str, event: &str, fields: Value) -> Value {
+    let mut payload = json!({
+        "hook_event_name": event,
+        "session_id": CODEX_SESSION_ID,
+        "turn_id": "turn-1",
+        "transcript_path": format!("{project}/.provider/rollout-{CODEX_SESSION_ID}.jsonl"),
+        "cwd": project,
+        "model": "gpt-5-codex",
+        "machine_id": HUB_MACHINE_ID,
+    });
+    merge(&mut payload, fields);
+    payload
+}
+
+fn merge(payload: &mut Value, fields: Value) {
+    let Value::Object(fields) = fields else {
+        panic!("payload fields must be an object");
+    };
+    payload
+        .as_object_mut()
+        .expect("a payload object")
+        .extend(fields);
+}
+
+fn delivery(source: &str, hook_type: &str, input_data: Value) -> Value {
+    json!({
+        "schema_version": 1,
+        "enqueued_at": "2026-01-01T00:00:00Z",
+        "critical": false,
+        "response_capability": "hook-response.v1",
+        "hook_type": hook_type,
+        "source": source,
+        "input_data": input_data,
+    })
+}
+
+/// The platform session id is minted per run; the recorder scrubs it to `<session>`.
+fn scrub_session(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(scrub_session_text(&text)),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (key, scrub_session(item)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn scrub_session_text(text: &str) -> String {
+    const MARK: &str = "Gobby Session ID: ";
+    let Some(start) = text.find(MARK) else {
+        return text.to_owned();
+    };
+    let after = &text[start + MARK.len()..];
+    let Some(open) = after.find(" (") else {
+        return text.to_owned();
+    };
+    let id_start = start + MARK.len() + open + 2;
+    let id_end = id_start + 36;
+    if text.get(id_end..id_end + 1) != Some(")") {
+        return text.to_owned();
+    }
+    format!("{}<session>{}", &text[..id_start], &text[id_end..])
+}
+
+/// The rule pass renders one synthetic denial for each CLI whose adapter has landed: the
+/// Claude row `denial` and the Codex row `codex_denial`, each after its CLI's SessionStart.
+/// Hub-backed: without DATABASE_URL naming the isolated test hub it prints a skip line.
+#[test]
+fn five_cli_decisions_and_git_exit_codes() {
+    let Some(run) = crate::fixture_database::ready_database() else {
+        return;
+    };
+    seed_rule_hub(run.url());
+    let rules = corpus_rows("rule_outcomes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let (_checkout, project) = checkout();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let door = pooled_door(&home.path, unkeyed_resolver(), Some(run_pool(run.url())));
+        let peer: SocketAddr = PEER.parse().expect("the peer address");
+        let mut rows = Rows::default();
+        let deliver = async |envelope_id: &str, body: Value| {
+            let response = door
+                .handle(hook_post(envelope_id, &body, None), peer, false)
+                .await;
+            let mut observed = observe(response).await;
+            observed["body"] = scrub_session(observed["body"].take());
+            observed
+        };
+        let claude_start = deliver(
+            "n-1767225600000-fixture-session-start",
+            delivery(
+                "claude",
+                "session-start",
+                claude_payload(&project, "SessionStart", json!({"source": "startup"})),
+            ),
+        )
+        .await;
+        rows.check(
+            "claude_session_start_status",
+            json!(200),
+            claude_start["status"].clone(),
+        );
+        // The recorder's prompt delivery precedes the denial; its context row is held.
+        deliver(
+            "n-1767225600000-fixture-rule-context",
+            delivery(
+                "claude",
+                "user-prompt-submit",
+                claude_payload(
+                    &project,
+                    "UserPromptSubmit",
+                    json!({"prompt": "Summarise the open tasks in this project."}),
+                ),
+            ),
+        )
+        .await;
+        let denial = deliver(
+            "n-1767225600000-fixture-rule-denial",
+            delivery(
+                "claude",
+                "pre-tool-use",
+                claude_payload(
+                    &project,
+                    "PreToolUse",
+                    json!({
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "rm -rf build"},
+                        "tool_use_id": "toolu_ingress_denial",
+                    }),
+                ),
+            ),
+        )
+        .await;
+        rows.check("denial", expected(&rules["denial"]), denial);
+        let codex_start = deliver(
+            "n-1767225600000-fixture-codex-session-start",
+            delivery(
+                "codex",
+                "SessionStart",
+                codex_payload(&project, "SessionStart", json!({"source": "startup"})),
+            ),
+        )
+        .await;
+        rows.check(
+            "codex_session_start_status",
+            json!(200),
+            codex_start["status"].clone(),
+        );
+        let codex_denial = deliver(
+            "n-1767225600000-fixture-rule-codex-denial",
+            delivery(
+                "codex",
+                "PreToolUse",
+                codex_payload(
+                    &project,
+                    "PreToolUse",
+                    json!({
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "rm -rf build"},
+                        "tool_use_id": "call_ingress_denial",
+                    }),
+                ),
+            ),
+        )
+        .await;
+        rows.check(
+            "codex_denial",
+            expected(&rules["codex_denial"]),
+            codex_denial,
+        );
+        rows.finish();
+    });
+}
+
+/// With no serve pool the hook manager has nothing to run on, and the door answers as
+/// Python's route does without a manager: 503 `HookManager not initialized`.
+#[tokio::test]
+async fn absent_manager_answers_retry_unavailable() {
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let door = door(&home.path, unkeyed_resolver());
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let response = door
+        .handle(
+            hook_post("n-1767225600000-fixture-manager-unavailable", &body, None),
+            peer,
+            false,
+        )
+        .await;
+    let mut rows = Rows::default();
+    rows.check(
+        "manager_unavailable",
+        expected(&retry["manager_unavailable"]),
+        observe(response).await,
+    );
+    rows.finish();
 }
