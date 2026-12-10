@@ -2199,6 +2199,132 @@ fn staged_group_binds_all_once() {
     }
 }
 
+/// Observe both the advertised bindings and the actual row projection, along with the
+/// fixed status reason. Every red below compares this state at its own assertion.
+fn staged_state(registry: &Registry) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    (
+        registry.bound_natives(),
+        registry.groups().remove(0).segments,
+        registry.statuses().refused_bindings,
+    )
+}
+
+fn refused_staged_state(
+    reason: &str,
+    singleton_claimed: bool,
+) -> (Vec<String>, Vec<SegmentSpec>, Vec<String>) {
+    let mut python = vec![STAGED_A.to_owned(), STAGED_B.to_owned()];
+    let (bound, segments) = if singleton_claimed {
+        python.push(STAGED_SINGLE.to_owned());
+        (Vec::new(), vec![SegmentSpec::Python { steps: python }])
+    } else {
+        (
+            vec![STAGED_SINGLE.to_owned()],
+            vec![
+                SegmentSpec::Python { steps: python },
+                SegmentSpec::Native {
+                    step: STAGED_SINGLE.to_owned(),
+                    skip_rest_on_error: false,
+                    error_scope: "pass".to_owned(),
+                },
+            ],
+        )
+    };
+    (bound, segments, vec![format!("{STAGED_GROUP}:{reason}")])
+}
+
+#[test]
+fn hub_ineligible_cohort_records_one_refusal() {
+    for all_ineligible in [true, false] {
+        let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+        entries[0].hub_only = all_ineligible;
+        entries[1].hub_only = true;
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), false);
+        assert_eq!(
+            staged_state(&registry),
+            refused_staged_state("cohort_incomplete", false),
+            "hub selection: all_ineligible={all_ineligible}"
+        );
+    }
+}
+
+#[test]
+fn family_ineligible_cohort_records_one_refusal() {
+    for all_ineligible in [true, false] {
+        let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+        entries[0].family = all_ineligible.then_some(FAMILY);
+        entries[1].family = Some(FAMILY);
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+        assert_eq!(
+            staged_state(&registry),
+            refused_staged_state("cohort_incomplete", false),
+            "family selection: all_ineligible={all_ineligible}"
+        );
+    }
+}
+
+#[test]
+fn repeated_cohort_member_key_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries.insert(
+        1,
+        NativeEntry::existing(STAGED_GROUP, STAGED_A, None, false, probe_native)
+            .cohort(STAGED_KEYS),
+    );
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+#[test]
+fn cohort_member_under_wrong_group_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[1].group = "probe-wrong-group";
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+#[test]
+fn singleton_in_atomic_row_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].cohort = Some(crate::periodic::natives::CohortPolicy::AtomicRow);
+    entries[1].cohort = Some(crate::periodic::natives::CohortPolicy::AtomicRow);
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", true)
+    );
+}
+
+#[test]
+fn cohort_with_two_ready_owners_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].ready = Some(|_| true);
+    entries[1].ready = Some(|_| false);
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
+#[test]
+fn cohort_with_two_cadence_owners_is_refused() {
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].cadence = Some(|_| (Duration::from_secs(1), None));
+    entries[1].cadence = Some(|_| (Duration::from_secs(2), None));
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        staged_state(&registry),
+        refused_staged_state("cohort_invalid", false)
+    );
+}
+
 #[test]
 fn a_family_gated_native_binds_when_its_family_runs_native() {
     let (registry, entries) = gated_lease();
