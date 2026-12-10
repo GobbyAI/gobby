@@ -31,6 +31,27 @@ pub type ResolvedAgent<'a> = (
     &'a [&'a str],
 );
 
+/// A global note row whose stored `rule_definitions.source` column is `source`.
+pub fn sourced_note(
+    id: u128,
+    name: &str,
+    priority: i32,
+    mandatory: bool,
+    tags: Option<&[&str]>,
+    source: &str,
+) -> StoredRule {
+    // Binding point: `StoredRule` has no source field before the source green.
+    let _ = source;
+    note(id, name, priority, None, mandatory, tags)
+}
+
+/// The source a stored row read from the hub; `None` when the row carries no source.
+pub fn stored_source(row: &StoredRule) -> Option<String> {
+    // Binding point: `StoredRule` has no source field before the source green.
+    let _ = row;
+    None
+}
+
 /// An observational turn-end note row. `tags` is the stored `rule_definitions.tags` column:
 /// `None` is an absent column value.
 pub fn note(

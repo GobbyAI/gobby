@@ -220,6 +220,94 @@ async fn same_revision_vector_reuses_and_each_component_reloads() {
     }
 }
 
+#[test]
+fn source_column_reaches_the_stored_row() {
+    let Some(run) = migrated_database() else {
+        return;
+    };
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect to fixture");
+    // The body carries a decoy `source` key: the row's source comes from the column alone.
+    let definition = json!({
+        "event": "turn_end",
+        "source": "project",
+        "effects": [{"type": "set_variable", "variable": "note_seen", "value": true}],
+    })
+    .to_string();
+    // An omitted column takes the stored default, which Python also reads for an empty value.
+    client
+        .execute(
+            "INSERT INTO rule_definitions (id, name, priority, definition_json)
+             VALUES ($1, 'fixture-default-source', 10, $2::text::jsonb)",
+            &[&Uuid::from_u128(1), &definition],
+        )
+        .expect("seed default-source row");
+    client
+        .execute(
+            "INSERT INTO rule_definitions (id, name, priority, definition_json, source)
+             VALUES ($1, 'fixture-custom-source', 20, $2::text::jsonb, 'custom')",
+            &[&Uuid::from_u128(2), &definition],
+        )
+        .expect("seed custom-source row");
+    drop(client);
+    let pool = fixture_pool(run.url());
+    let rows = fixture_runtime().block_on(async {
+        RuleRepository::new(pool)
+            .load(&[RuleTriggerEvent::TurnEnd], None)
+            .await
+            .expect("global scope")
+    });
+    assert_eq!(rows.len(), 2);
+    assert_eq!(stored_source(&rows[0]).as_deref(), Some("installed"));
+    assert_eq!(stored_source(&rows[1]).as_deref(), Some("custom"));
+}
+
+#[tokio::test]
+async fn source_selectors_read_the_stored_source() {
+    let rows = Rows::new(vec![
+        sourced_note(1, "fixture-mandatory", 10, true, None, "installed"),
+        sourced_note(2, "fixture-custom-note", 20, false, None, "custom"),
+        sourced_note(3, "fixture-installed-note", 30, false, None, "installed"),
+        sourced_note(
+            4,
+            "fixture-project-note",
+            40,
+            false,
+            Some(&["sample-a"]),
+            "project",
+        ),
+    ]);
+    let pin = AgentDefinitionPin {
+        identity: AgentDefinitionIdentity {
+            id: "fixture-agent-id".to_owned(),
+            name: "fixture-agent".to_owned(),
+            project_id: None,
+            step_workflow_id: None,
+        },
+        revision: AgentRegistryRevision {
+            agents: 2,
+            agent_step_workflows: 3,
+        },
+        definition_hash: "00".to_owned(),
+    };
+    // A source include adds the custom note; a source exclusion removes the project note its
+    // tag include would add; the installed note matches neither.
+    let selectors = AgentRuleSelectorData {
+        include: vec!["source:custom".to_owned(), "tag:sample-*".to_owned()],
+        exclude: vec!["source:project".to_owned()],
+    };
+    let explicit: &[&str] = &[];
+    assert_eq!(
+        applied_notes(
+            &rows,
+            None,
+            Some("fixture-agent"),
+            Some((&pin, &selectors, explicit))
+        )
+        .await,
+        ids(&[1, 2])
+    );
+}
+
 fn foreign() -> Uuid {
     Uuid::from_u128(101)
 }
