@@ -25,7 +25,7 @@ setup = 'gcore-child-fixtures'
 command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "fake-child", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
 
 [[profile.default.scripts]]
-filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(claude_initialize) | binary(cli_isolation) | binary(codex_images))'
+filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(claude_initialize) | binary(cli_isolation) | binary(codex_images) | binary(cli_reasoning))'
 setup = 'gai-fake-child'
 
 # The isolation tests read a synthetic home (a fresh owner-only directory), a sentinel agent

@@ -200,5 +200,8 @@ fn normalize_usage(value: &Value) -> Option<Map<String, Value>> {
 pub(in crate::llm) mod retry;
 
 #[cfg(test)]
+fn append_effort(_args: &mut Vec<OsString>, _effort: Option<&str>) {}
+
+#[cfg(test)]
 #[path = "claude/tests.rs"]
 mod tests;

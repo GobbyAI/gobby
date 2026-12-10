@@ -60,6 +60,10 @@ name = "codex_images"
 path = "tests/codex_images.rs"
 
 [[test]]
+name = "cli_reasoning"
+path = "tests/cli_reasoning.rs"
+
+[[test]]
 name = "claude_initialize"
 path = "tests/claude_initialize.rs"
 

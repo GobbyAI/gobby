@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{GenerationError, finish, normalize_usage};
+use super::{GenerationError, append_effort, finish, normalize_usage};
 
 #[test]
 fn blank_result_is_refused() {
@@ -16,6 +16,20 @@ fn nonblank_result_is_returned() {
     let stream = br#"{"type":"result","result":" ordinary text "}"#;
     let result = finish(stream).expect("nonblank result succeeds");
     assert_eq!(result.text, " ordinary text ");
+}
+
+#[test]
+fn effort_appends_cli_pair() {
+    let mut args = vec!["--model".into(), "claude-sonnet-4-6".into()];
+    append_effort(&mut args, Some("high"));
+    assert_eq!(args, ["--model", "claude-sonnet-4-6", "--effort", "high"]);
+}
+
+#[test]
+fn absent_effort_adds_no_argument() {
+    let mut args = vec!["--model".into(), "claude-sonnet-4-6".into()];
+    append_effort(&mut args, None);
+    assert_eq!(args, ["--model", "claude-sonnet-4-6"]);
 }
 
 #[test]
