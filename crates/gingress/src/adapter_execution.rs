@@ -68,12 +68,24 @@ impl fmt::Display for AdapterExecutionError {
 
 impl std::error::Error for AdapterExecutionError {}
 
-/// Runs one admitted delivery through its CLI adapter and returns the CLI response.
+/// What one adapter run returns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdapterOutcome {
+    /// The CLI response the adapter produced.
+    pub response: Map<String, Value>,
+    /// True when the rule pass reached a verdict for this tool decision delivery: Python
+    /// sets it once the hook manager has handled a matching decision event with a platform
+    /// session (`hook_manager.py:759-760`). The door alone turns its absence into the
+    /// `no_verdict` retry and its presence into the evaluated verdict header.
+    pub evaluated: bool,
+}
+
+/// Runs one admitted delivery through its CLI adapter and returns its outcome.
 pub trait AdapterExecution: Send + Sync {
     fn execute(
         &self,
         delivery: AdmittedDelivery,
-    ) -> BoxFut<'_, Result<Map<String, Value>, AdapterExecutionError>>;
+    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>>;
 }
 
 /// Explicit dormant binding. No adapter execution service is available.
@@ -83,7 +95,7 @@ impl AdapterExecution for UnboundAdapterExecution {
     fn execute(
         &self,
         _delivery: AdmittedDelivery,
-    ) -> BoxFut<'_, Result<Map<String, Value>, AdapterExecutionError>> {
+    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
         Box::pin(async {
             Err(AdapterExecutionError::Unavailable {
                 message: "adapter execution is not bound".to_owned(),
