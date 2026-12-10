@@ -435,4 +435,13 @@ async fn endpoint_child_carries_its_own_credential_only() {
             .all(|(_, value)| value != ENDPOINT_SENTINEL),
         "the inherited endpoint value reaches no child variable"
     );
+    // Arguments are visible to every local user through the process table, so neither value
+    // may appear in one, not even inside a `-c` override.
+    assert!(
+        record.argv.iter().all(|arg| {
+            let arg = arg.to_string_lossy();
+            !arg.contains(KEY) && !arg.contains(ENDPOINT_SENTINEL)
+        }),
+        "no child argument carries an endpoint credential"
+    );
 }
