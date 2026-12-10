@@ -56,6 +56,8 @@ serde = { version = "1", features = ["derive"] }
 fancy-regex = "0.11"
 flate2 = "1"
 regex = "1"
+# Private staging directories for the run's Zig package mirror.
+tempfile = "3"
 toml = "1"
 toml_edit = "0.25"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
@@ -85,7 +87,6 @@ serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 schemars = "1.2"
 time = { version = "0.3", features = ["parsing"] }
 assert_cmd = "2"
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"
