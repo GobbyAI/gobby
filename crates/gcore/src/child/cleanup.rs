@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::platform::OneShot;
 use super::run::{Capture, Captured, ChildError, Cleanup, StopLadder};
+use super::staged::LineTap;
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -35,17 +36,6 @@ pub(super) struct Streams {
     pub(super) stdin: Option<File>,
     pub(super) stdout: Output,
     pub(super) stderr: Output,
-}
-
-impl Streams {
-    /// Write `bytes` to the child's stdin on its own thread, then close it.
-    pub(super) fn feed(mut input: File, bytes: Vec<u8>) {
-        let _ = std::thread::Builder::new()
-            .name("child-stdin".into())
-            .spawn(move || {
-                let _ = input.write_all(&bytes);
-            });
-    }
 }
 
 /// The owned tree of a launched run. Until it is released or stopped, dropping it moves the
@@ -180,7 +170,7 @@ pub(super) struct Retained {
 }
 
 impl Retained {
-    pub(super) fn start(output: Output, capture: Capture) -> Self {
+    pub(super) fn start(output: Output, capture: Capture, tap: Option<LineTap>) -> Self {
         let kept = Arc::new(Mutex::new(Kept {
             capture,
             bytes: VecDeque::new(),
@@ -197,7 +187,7 @@ impl Retained {
                 let reader = Arc::clone(&kept);
                 let started = std::thread::Builder::new()
                     .name("child-output".into())
-                    .spawn(move || drain(pipe, &reader, &sender));
+                    .spawn(move || drain(pipe, &reader, &sender, tap));
                 if started.is_err() {
                     lock(&kept).failed = true;
                 }
@@ -235,12 +225,22 @@ fn lock(kept: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
     kept.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn drain(mut pipe: File, kept: &Mutex<Kept>, ended: &watch::Sender<bool>) {
+fn drain(
+    mut pipe: File,
+    kept: &Mutex<Kept>,
+    ended: &watch::Sender<bool>,
+    mut tap: Option<LineTap>,
+) {
     let mut buffer = vec![0_u8; READ_CHUNK];
     loop {
         match pipe.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => lock(kept).push(&buffer[..read]),
+            Ok(read) => {
+                if let Some(tap) = &mut tap {
+                    tap.observe(&buffer[..read]);
+                }
+                lock(kept).push(&buffer[..read]);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => {
                 lock(kept).failed = true;
@@ -248,6 +248,7 @@ fn drain(mut pipe: File, kept: &Mutex<Kept>, ended: &watch::Sender<bool>) {
             }
         }
     }
+    drop(tap);
     let _ = ended.send(true);
 }
 

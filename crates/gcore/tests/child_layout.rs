@@ -15,7 +15,7 @@ fn source(relative: &str) -> Option<String> {
 }
 
 /// The production line budgets of `plan.md` (S13-CHILDTREE), each below the 1,000-line ceiling.
-const BUDGETS: [(&str, usize); 9] = [
+const BUDGETS: [(&str, usize); 10] = [
     ("gcore/src/child.rs", 300),
     ("gcore/src/child/env.rs", 300),
     ("gcore/src/child/watchdog.rs", 350),
@@ -25,6 +25,7 @@ const BUDGETS: [(&str, usize); 9] = [
     ("gcore/src/child/run.rs", 450),
     ("gcore/src/child/cleanup.rs", 300),
     ("gcore/src/child/staged.rs", 200),
+    ("gcore/src/child/staged/tap.rs", 100),
 ];
 
 /// The files the extraction creates.

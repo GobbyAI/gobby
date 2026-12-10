@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, oneshot};
 
-use super::cleanup::{Duty, Retained, Streams, finish_readers};
+use super::cleanup::Retained;
 use super::owned::StdioSpec;
-use super::platform::OneShot;
+use super::staged::run_shared;
 use super::{EnvPolicy, ProviderEnvironment, compose_env};
 
 mod error;
@@ -212,7 +212,7 @@ impl CancelSignal {
         self.0.cancelled.load(Ordering::SeqCst)
     }
 
-    async fn cancelled(&self) {
+    pub(super) async fn cancelled(&self) {
         loop {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);
@@ -274,73 +274,15 @@ pub enum RunOutcome {
     SpawnFailed(ChildError),
 }
 
-/// How the wait for the child ended.
-enum Ending {
-    Finished,
-    TimedOut,
-    Cancelled,
-}
-
 /// Run `spec` to its end, its deadline or its cancellation. A cancel already set, or a deadline
 /// already past, launches nothing.
 pub async fn run(spec: RunSpec<'_>, deadline: Instant, cancel: CancelSignal) -> RunOutcome {
-    if cancel.is_cancelled() {
-        return RunOutcome::Cancelled {
-            capture: Captured::default(),
-            cleanup: Cleanup::Confirmed,
-        };
-    }
-    if Instant::now() >= deadline {
-        return RunOutcome::TimedOut {
-            capture: Captured::default(),
-            cleanup: Cleanup::Confirmed,
-        };
-    }
-    let return_at_exit = matches!(spec.leader_exit, LeaderExit::Return) && cfg!(unix);
-    let (tree, streams) = match OneShot::spawn(&spec, return_at_exit) {
-        Ok(launched) => launched,
-        Err(error) => return RunOutcome::SpawnFailed(error),
-    };
-    let ladder = spec.child.ladder;
-    let mut duty = Duty::new(tree, ladder);
-    let Streams {
-        stdin,
-        stdout,
-        stderr,
-    } = streams;
-    if let (Some(bytes), Some(input)) = (spec.stdin, stdin) {
-        Streams::feed(input, bytes);
-    }
-    let stdout = Retained::start(stdout, spec.stdout);
-    let stderr = Retained::start(stderr, spec.stderr);
-    let exited = duty.exit_watch();
-
-    let ending = tokio::select! {
-        () = finished(exited, &stdout, &stderr, return_at_exit) => Ending::Finished,
-        () = tokio::time::sleep_until(deadline.into()) => Ending::TimedOut,
-        () = cancel.cancelled() => Ending::Cancelled,
-    };
-    match ending {
-        Ending::Finished => {
-            let (status, cleanup) = duty.release(!return_at_exit);
-            let capture = finish_readers(&stdout, &stderr, Duration::ZERO).await;
-            exited_outcome(status, capture, cleanup)
-        }
-        Ending::TimedOut | Ending::Cancelled => {
-            let cleanup = duty.stop().await;
-            let capture = finish_readers(&stdout, &stderr, ladder.force_grace).await;
-            if matches!(ending, Ending::Cancelled) {
-                RunOutcome::Cancelled { capture, cleanup }
-            } else {
-                RunOutcome::TimedOut { capture, cleanup }
-            }
-        }
-    }
+    run_shared(spec, None, deadline, cancel).await
 }
 
 /// Resolves once the leader has exited and, unless the run returns at exit, both output
 /// streams reached their end.
-async fn finished(
+pub(super) async fn finished(
     exited: oneshot::Receiver<()>,
     stdout: &Retained,
     stderr: &Retained,
@@ -355,7 +297,11 @@ async fn finished(
     }
 }
 
-fn exited_outcome(status: Option<ExitStatus>, capture: Captured, cleanup: Cleanup) -> RunOutcome {
+pub(super) fn exited_outcome(
+    status: Option<ExitStatus>,
+    capture: Captured,
+    cleanup: Cleanup,
+) -> RunOutcome {
     match status.and_then(|status| exit_code(&status)) {
         Some(Ok(code)) => RunOutcome::Exited {
             code,
