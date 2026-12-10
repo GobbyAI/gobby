@@ -1,6 +1,7 @@
 //! Replays `tests/agents/test_sandbox_zig_packages.py`, plus the D125 member refusals of the
 //! in-crate tarball reader. Archives are built here from ustar headers and gzip.
 
+use super::super::zig_tar::{ZigTarError, extract_tar_gz};
 use super::{ZIG_PACKAGES, materialize_zig_packages, prepare_zig_system_dir};
 use flate2::{Compression, write::GzEncoder};
 use std::{
@@ -64,10 +65,15 @@ fn header(name: &str, typeflag: u8, size: usize, linkname: &str) -> [u8; 512] {
     block[257..263].copy_from_slice(b"ustar\0");
     block[263..265].copy_from_slice(b"00");
     block[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    seal(&mut block);
+    block
+}
+
+/// Writes the header checksum, the checksum field counted as spaces.
+fn seal(block: &mut [u8; 512]) {
     block[148..156].copy_from_slice(b"        ");
     let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
     block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    block
 }
 
 fn padded(data: &[u8]) -> Vec<u8> {
@@ -81,6 +87,7 @@ enum Member<'a> {
     LongFile(&'a str, &'a [u8]),
     PaxFile(&'a str, &'a [u8]),
     Raw(&'a str, u8, &'a str),
+    Header([u8; 512]),
 }
 
 fn tarball(path: &Path, members: &[Member<'_>]) {
@@ -114,6 +121,7 @@ fn tarball(path: &Path, members: &[Member<'_>]) {
             Member::Raw(name, typeflag, linkname) => {
                 tar.extend(header(name, *typeflag, 0, linkname))
             }
+            Member::Header(block) => tar.extend(block),
         }
     }
     tar.extend([0u8; 1024]);
@@ -446,4 +454,27 @@ fn system_dir_requires_vendored_tree_and_machine_cache() {
         main_copy.join("src")
     );
     assert_eq!(reports, Vec::<String>::new());
+}
+
+/// A directory member whose base-256 size is u64::MAX: rounding it up to a whole block would
+/// pass u64::MAX, and the reader reports a malformed archive instead.
+#[test]
+fn tar_reader_refuses_size_past_block_padding() {
+    let tmp = TempDir::new().unwrap();
+    let mut block = header(&format!("{PKGID}/dir/"), b'5', 0, "");
+    block[124] = 0x80;
+    block[125..128].fill(0);
+    block[128..136].fill(0xff);
+    seal(&mut block);
+    let archive = tmp.path().join("overflow.tar.gz");
+    tarball(&archive, &[Member::Header(block)]);
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+
+    let result = extract_tar_gz(&archive, &dest);
+
+    assert!(
+        matches!(result, Err(ZigTarError::Malformed(_))),
+        "{result:?}"
+    );
 }
