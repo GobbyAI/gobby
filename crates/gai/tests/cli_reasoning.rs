@@ -149,3 +149,49 @@ async fn agy_reasoning_effort_selects_display_model() {
         composed_prompt().into(),
     ]));
 }
+
+fn droid_effort_request(effort: &str) -> TextGenerationRequest {
+    TextGenerationRequest {
+        provider: Some("droid".into()),
+        model: Some("claude-sonnet-4-6".into()),
+        prompt: PROMPT.into(),
+        reasoning_effort: Some(effort.into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn leading_dash_effort_is_refused_before_launch() {
+    let fixture = Fixture::new(
+        "droid",
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    let result = fixture
+        .service
+        .generate_result(droid_effort_request("-high"))
+        .await;
+    assert!(matches!(
+        result,
+        Err(gobby_ai::llm::GenerationError::ReasoningRejected(message))
+            if message == "Invalid reasoning_effort for provider 'droid'"
+    ));
+    assert!(Record::read(fixture.dir.path(), 1).is_none());
+}
+
+#[tokio::test]
+async fn nul_effort_is_refused_before_launch() {
+    let fixture = Fixture::new(
+        "droid",
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    let result = fixture
+        .service
+        .generate_result(droid_effort_request("hi\0gh"))
+        .await;
+    assert!(matches!(
+        result,
+        Err(gobby_ai::llm::GenerationError::ReasoningRejected(message))
+            if message == "Invalid reasoning_effort for provider 'droid'"
+    ));
+    assert!(Record::read(fixture.dir.path(), 1).is_none());
+}
