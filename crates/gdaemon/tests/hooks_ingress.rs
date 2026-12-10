@@ -1126,6 +1126,106 @@ async fn late_worker_keeps_then_finalizes_lease() {
     );
 }
 
+/// A claim queued behind its session's holder keeps renewing while it waits, and a claim
+/// lost while queued is never dispatched: the hook answers as the duplicate it now is.
+#[tokio::test]
+async fn queued_claim_renews_and_lost_claim_never_dispatches() {
+    let markers = corpus_rows("execute_markers");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let ledger = home.ledger();
+    let holder = Gate::new(false);
+    let adapter = ScriptedAdapter::new([Step::Gated(Arc::clone(&holder))]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 30.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let session = "synthetic-queued-claim-session";
+    let held = "n-1767225600000-fixture-queued-holder";
+    let queued = "n-1767225600000-fixture-queued-claim";
+
+    let holding = door.handle(session_post(held, &body, session), peer, false);
+    let waiting = async {
+        holder.wait_started().await;
+        let queued_hook = door.handle(session_post(queued, &body, session), peer, false);
+        let steal = async {
+            let deadline = tokio::time::Instant::now() + BOUND;
+            let renewed = loop {
+                let marker = ledger.marker(queued).await.expect("the queued marker read");
+                if let Some(marker) = marker
+                    && marker["renewed_at"] != marker["claimed_at"]
+                {
+                    break marker;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the queued claim never renewed while it waited for admission"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(
+                adapter.calls(),
+                1,
+                "the queued hook still waits for its session"
+            );
+            let token = renewed["owner_token"]
+                .as_str()
+                .expect("the queued owner token");
+            assert!(
+                ledger.release(queued, token).await.expect("the release"),
+                "the queued claim is released out from under it"
+            );
+            assert!(
+                ledger.claim(queued).await.expect("the claim").is_some(),
+                "another owner takes the envelope"
+            );
+            holder.open();
+        };
+        tokio::join!(queued_hook, steal).0
+    };
+    let (_, response) = tokio::join!(holding, waiting);
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&markers["processing"], 1),
+        "a hook whose claim was lost while queued answers as a duplicate and never runs"
+    );
+}
+
+/// A request dropped while its worker runs leaves the worker the one finalizer, which
+/// records the worker's answer for replay.
+#[tokio::test]
+async fn cancelled_request_leaves_worker_one_finalizer() {
+    let markers = corpus_rows("execute_markers");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let gate = Gate::new(false);
+    let adapter = ScriptedAdapter::new([Step::Gated(Arc::clone(&gate))]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 30.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let cancelled = "n-1767225600000-fixture-cancelled-request";
+    let session = "synthetic-cancelled-request-session";
+
+    // The select drops the request future once its worker runs: the client went away.
+    tokio::select! {
+        _ = door.handle(session_post(cancelled, &body, session), peer, false) => {
+            panic!("the gated request answered before its worker was released")
+        }
+        () = gate.wait_started() => {}
+    }
+    gate.open();
+    assert_eq!(
+        redeliver_until_settled(&door, cancelled, session, &adapter).await,
+        with_calls(&markers["duplicate_terminal_response"], 1),
+        "the dropped request's worker records its answer for replay"
+    );
+}
+
 /// A wedged worker holds its session's admission until it has outlived two adapter
 /// timeouts; then the watchdog abandons it and the session's next hook is admitted.
 #[tokio::test]
