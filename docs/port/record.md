@@ -3437,6 +3437,9 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 <!-- gport:kept debt:AI-1B -->
 - Python's vision extraction feature (`GET /api/llm/vision/status`, `POST /api/llm/vision/extract`, the `vision_extract` capability and grant, the vision temp sweep and Telegram sticker vision descriptions) was removed rather than ported, on Josh's decision of 2026-11-30: "We can probably cut the vision code." and "Make it so". Chat image input stays in scope.
+- Documented difference (coordinator ruling `3172e7ca`, 2026-12-10): when a Claude CLI generation exits nonzero, the retry classifier reads its standard output as well as its standard error, and a permanent word in either ends the retries. Python classifies only the text of the SDK error (`src/gobby/llm/claude_runtime.py:39-53`).
+- Documented difference (same ruling): the permanent word arms (`invalid_api_key`, `authentication`, `unauthorized`, `invalid_request`, `permission denied`, `not_found`) match as substrings of the lowercased text, where Python's pattern bounds each with `\b` (`src/gobby/llm/claude_runtime.py:24-33`). The 401, 403 and 404 arms match as whole words in both.
+- Documented difference (same ruling): one absolute limit, set once from the generation timeout, spans all three Claude attempts and their backoff, so a timed-out attempt ends the generation and is not retried. Python classes a timeout as transient (`src/gobby/llm/claude_runtime.py:39-53`).
 <!-- gport:end debt:AI-1B -->
 
 ### AI-1C: AI-1C: providers routes (health seam, provider list and model catalog, usage)
