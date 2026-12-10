@@ -75,6 +75,46 @@ async fn codex_auto_effort_adds_no_argument() {
 }
 
 #[tokio::test]
+async fn codex_effort_quote_is_serialized_as_string_data() {
+    let model = "gpt-5";
+    let fixture = Fixture::new(
+        "codex",
+        "launch *\nread-stdin\nwrite last-message.txt The synthetic fixture is ready.\nexit 0\n",
+    );
+    let result = generate_effort(&fixture, "codex", model, "hi\"gh").await;
+    assert_eq!(result.applied_reasoning_effort.as_deref(), Some("hi\"gh"));
+    assert!(fixture.record().argv.ends_with(&[
+        "--model".into(),
+        model.into(),
+        "-c".into(),
+        r#"model_reasoning_effort="hi\"gh""#.into(),
+        "-".into(),
+    ]));
+}
+
+#[tokio::test]
+async fn agy_unsupported_effort_is_refused_before_launch() {
+    let fixture = Fixture::new(
+        "agy",
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some("agy".into()),
+            model: Some("gemini-3.1-pro".into()),
+            prompt: PROMPT.into(),
+            reasoning_effort: Some("medium".into()),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(result, Err(gobby_ai::llm::GenerationError::ReasoningRejected(message)) if message == "Unsupported Antigravity reasoning_effort 'medium' for model 'gemini-3.1-pro'; accepted: high, low")
+    );
+    assert!(Record::read(fixture.dir.path(), 1).is_none());
+}
+
+#[tokio::test]
 async fn codex_absent_effort_adds_no_argument() {
     let model = "gpt-5";
     let fixture = Fixture::new(
