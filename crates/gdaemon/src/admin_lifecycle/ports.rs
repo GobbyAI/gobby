@@ -13,7 +13,6 @@ use super::handlers::RestartGate;
 use crate::lifecycle::stop::control::StopControl;
 
 pub struct AdminLifecyclePorts {
-    pub cookie: Arc<dyn CookiePort>,
     pub managed: Arc<dyn ManagedActivationPort>,
     pub protected_runs: Arc<dyn ProtectedRunsPort>,
     pub start_proof: Arc<dyn StartProofPort>,
@@ -27,10 +26,6 @@ pub struct AdminLifecyclePorts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortUnavailable;
-
-pub trait CookiePort: Send + Sync {
-    fn session_live(&self, cookie: &str) -> BoxFuture<'_, Result<bool, PortUnavailable>>;
-}
 
 /// The signed restart's three headers. Its `Debug` renders none of them.
 #[derive(PartialEq, Eq)]

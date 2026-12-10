@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_terminals::family::{
-    RouteLatch, RouteModeError, SupervisorMode, TerminalFamily, WsRoutes,
+    OWNERSHIP_DEFAULT, RouteLatch, RouteModeError, SupervisorMode, TerminalFamily, WsRoutes,
+    ownership_env,
 };
 use gobby_terminals::hold::{
     ActionGate, HOLD_TTL, HoldError, Proof, QUEUE_MAX_AGE, QUEUE_MAX_BYTES, QUEUE_MAX_ITEMS,
@@ -54,6 +55,20 @@ fn owner_for(route: RouteBackend) -> SupervisorMode {
     } else {
         SupervisorMode::Observer
     }
+}
+
+#[test]
+fn the_ownership_default_is_proxy_and_observes() {
+    assert_eq!(OWNERSHIP_DEFAULT, RouteBackend::Proxy);
+    assert_eq!(
+        RouteLatch::new(OWNERSHIP_DEFAULT, WsRoutes::Registered)
+            .unwrap()
+            .mode(),
+        SupervisorMode::Observer
+    );
+    assert_eq!(ownership_env(OWNERSHIP_DEFAULT), "proxy");
+    assert_eq!(ownership_env(RouteBackend::Native), "native");
+    assert_eq!(ownership_env(RouteBackend::Compare), "compare");
 }
 
 #[test]
