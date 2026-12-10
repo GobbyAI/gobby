@@ -425,8 +425,6 @@ fn path_cache(tasks: &HashMap<Uuid, Meta>, id: Uuid) -> String {
     parts.join(".")
 }
 
-/// `restore_attestations` (`tasks/attestations.py:103-134`): appends backup history the task
-/// lacks. Returns whether the stored history diverges from or runs ahead of the backup.
 /// Holds each parent a restored row names until commit and refuses the restore, which rolls
 /// it back, when one is missing or outside `owner`: the foreign key binds the id alone, and
 /// the pre-write snapshot cannot see a parent that moved or was inserted since.
@@ -466,6 +464,8 @@ async fn verify_parents(
     Ok(())
 }
 
+/// `restore_attestations` (`tasks/attestations.py:103-134`): appends backup history the task
+/// lacks. Returns whether the stored history diverges from or runs ahead of the backup.
 async fn restore_attestations(
     tx: &Transaction<'_>,
     task_id: Uuid,
