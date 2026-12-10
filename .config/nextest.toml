@@ -21,6 +21,13 @@ command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py
 filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
 setup = 'gcore-child-fixtures'
 
+[scripts.setup.gai-fake-child]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "fake-child", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-ai) & binary(cli_adapters)'
+setup = 'gai-fake-child'
+
 [store]
 dir = ".nextest"
 
