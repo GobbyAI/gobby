@@ -142,7 +142,6 @@ impl Search {
 
     fn response(self, searched_sessions: usize, next_cursor: Option<String>) -> Value {
         json!({
-            "success": true,
             "query": self.query,
             "returned_count": self.results.len(),
             "results": self.results,

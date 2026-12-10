@@ -12,7 +12,7 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::extract::{Path as RoutePath, Request, State};
 use axum::http::{Response, StatusCode};
-use gobby_core::admission::{self, Admission, Caller, Refusal, query_pairs};
+use gobby_core::admission::{self, Admission, Caller, query_pairs};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
@@ -179,7 +179,6 @@ pub async fn get_session_messages(
         }
     };
     Ok(json!({
-        "success": true,
         "messages": window.groups,
         "total_count": window.total_groups,
         "returned_count": window.returned_count,
@@ -280,7 +279,11 @@ pub(crate) async fn rendered<S: SessionsHost>(
     .await;
     let row = match scoped {
         Ok(scoped) => scoped.get().clone(),
-        Err(refusal) => return Refusal::into_response(refusal),
+        // Python's own 404 detail for a session the caller cannot see.
+        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => {
+            return detail(StatusCode::NOT_FOUND, "Session not found");
+        }
+        Err(refusal) => return refusal.into_response(),
     };
     let limit = clamp(query.limit);
     let order = query.order;
