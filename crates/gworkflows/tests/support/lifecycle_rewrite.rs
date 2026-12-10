@@ -15,8 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::driver_cases::{
-    BlockGate, DeferredProxyHook, DriverLifecycle, LifecycleContext, PassMode, PassResult,
-    PassRunner,
+    BlockGate, DeferredProxyHook, DriverLifecycle, LifecycleContext, PassMode, PassRunner,
 };
 use crate::lifecycle_fixtures::{self, Observers, ScriptedObservers, hook};
 
@@ -181,12 +180,12 @@ pub struct PassCall {
 /// Returns its scripted results in call order and records each call's mode and input.
 #[derive(Default)]
 pub struct ScriptedPasses {
-    pub results: VecDeque<PassResult>,
+    pub results: VecDeque<PassOutcome>,
     pub calls: Vec<PassCall>,
 }
 
 impl ScriptedPasses {
-    pub fn new(results: impl IntoIterator<Item = PassResult>) -> Self {
+    pub fn new(results: impl IntoIterator<Item = PassOutcome>) -> Self {
         Self {
             results: results.into_iter().collect(),
             calls: Vec::new(),
@@ -202,7 +201,7 @@ impl PassRunner for ScriptedPasses {
         _variables: &'a Map<String, Value>,
         _facts: &'a Map<String, Value>,
         mode: PassMode,
-    ) -> BoxFut<'a, Result<PassResult, DriverError>> {
+    ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
             self.calls.push(PassCall {
                 mode,
@@ -232,6 +231,7 @@ pub fn gate(name: &str, reason: &str) -> BlockGate {
     BlockGate {
         rule_name: name.into(),
         reason: reason.into(),
+        condition: None,
         acknowledge_variable: None,
         delivery: Delivery::Eager,
         recovery_when: None,
@@ -243,7 +243,7 @@ pub fn pass(
     modified_input: Option<Map<String, Value>>,
     proxy_hooks: Vec<DeferredProxyHook>,
     gates: Vec<BlockGate>,
-) -> PassResult {
+) -> PassOutcome {
     let mut response = HookResponse::default();
     response.add_context([("fixture-pass".into(), "first pass note".into())], false);
     let outcome = if !gates.is_empty() {
@@ -267,30 +267,27 @@ pub fn pass(
         Outcome::MatchedAllow
     };
     response.modified_input = modified_input;
-    PassResult {
-        pass: PassOutcome {
-            outcome,
-            response,
-            matched: vec![Uuid::from_u128(1)],
-            audit_order: vec![Uuid::from_u128(1)],
-            eager_changes: Map::new(),
-        },
+    PassOutcome {
+        outcome,
+        response,
+        matched: vec![Uuid::from_u128(1)],
+        audit_order: vec![Uuid::from_u128(1)],
+        eager_changes: Map::new(),
         proxy_hooks,
         gates,
     }
 }
 
 /// The block-only replay result: gates only, no response effects of its own.
-pub fn replay(gates: Vec<BlockGate>) -> PassResult {
-    PassResult {
+pub fn replay(gates: Vec<BlockGate>) -> PassOutcome {
+    PassOutcome {
+        outcome: Outcome::ZeroMatch,
+        response: HookResponse::default(),
+        matched: Vec::new(),
+        audit_order: Vec::new(),
+        eager_changes: Map::new(),
+        proxy_hooks: Vec::new(),
         gates,
-        ..PassResult::from(PassOutcome {
-            outcome: Outcome::ZeroMatch,
-            response: HookResponse::default(),
-            matched: Vec::new(),
-            audit_order: Vec::new(),
-            eager_changes: Map::new(),
-        })
     }
 }
 

@@ -43,6 +43,7 @@ dormant_modules!(
     tools,
 );
 pub(crate) mod command_match;
+pub(crate) mod git_commit;
 mod launch;
 #[cfg(feature = "test-support")]
 pub use canonical::cwd_scoped_segments;

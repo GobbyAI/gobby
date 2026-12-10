@@ -8,42 +8,9 @@ use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::lifecycle_fixtures::{
-    ObservationKind, ObserverResult, Observers, ScriptedObservers, hook,
-};
+use crate::lifecycle_fixtures::{ObservationKind, ObserverResult, Observers, hook};
 
-/// A read's outcome: the value, an absent row or file, or a read that failed.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Read<T> {
-    Available(T),
-    Missing,
-    Unavailable,
-}
-
-/// The stored session fields the observers read.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SessionRow {
-    pub session_type: String,
-    pub chat_mode: Option<String>,
-    pub transcript_path: Option<String>,
-    pub context_used_tokens: Option<i64>,
-    pub context_window: Option<i64>,
-}
-
-/// The context-handoff configuration section; `None` fields take Python's defaults
-/// (observer_context_usage.py:21-29).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ContextConfig {
-    pub warn_tokens: Option<i64>,
-    pub block_tokens: Option<i64>,
-    pub small_window_tokens: Option<i64>,
-    pub small_window_warn_ratio: Option<f64>,
-    pub small_window_block_ratio: Option<f64>,
-    pub extended_window_tokens: Option<i64>,
-    pub extended_warn_tokens: Option<i64>,
-    pub extended_block_tokens: Option<i64>,
-    pub warn_every_tool_calls: Option<i64>,
-}
+pub use gobby_workflows::engine::observers::{ContextConfig, ObserverReads, Read, SessionRow};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReadCall {
@@ -54,13 +21,6 @@ pub enum ReadCall {
         path: String,
         tail: Option<u64>,
     },
-}
-
-pub trait ObserverReads: Send + Sync {
-    fn session<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<SessionRow>>;
-    fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<bool>>;
-    fn transcript<'a>(&'a self, path: &'a str, tail: Option<u64>) -> BoxFut<'a, Read<String>>;
-    fn context_config(&self) -> Option<ContextConfig>;
 }
 
 pub struct ScriptedReads {
@@ -140,8 +100,10 @@ impl ObserverReads for ScriptedReads {
 }
 
 /// Green binds the native six observers over this read seam.
-pub fn observers(_reads: Arc<dyn ObserverReads>) -> Arc<dyn Observers> {
-    Arc::new(ScriptedObservers::default())
+pub fn observers(reads: Arc<dyn ObserverReads>) -> Arc<dyn Observers> {
+    Arc::new(gobby_workflows::engine::observers::NativeObservers::new(
+        reads,
+    ))
 }
 
 pub fn event(kind: HookEventType, source: SessionSource, data: Value) -> HookEvent {

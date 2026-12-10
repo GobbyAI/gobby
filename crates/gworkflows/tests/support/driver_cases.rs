@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
-use gobby_workflows::definitions::{
-    DefinitionsUnavailable, Delivery, RuleEffect, RuleTriggerEvent, StoredRule,
-};
+use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
 use gobby_workflows::engine::PassError;
 use gobby_workflows::engine::compiled::{
     CompiledRuleSource, CompiledRules, RevisionVector, rule_functions,
@@ -48,43 +46,7 @@ pub enum PassMode {
     BlockEffectsOnly,
 }
 
-/// A proxy hook the pass deferred until every original-input denial passed
-/// (evaluation.py:79,734).
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeferredProxyHook {
-    pub rule_id: Uuid,
-    pub rule_name: String,
-    pub effect: RuleEffect,
-}
-
-/// One rendered denial with its delivery metadata (evaluation.py:95-105).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BlockGate {
-    pub rule_name: String,
-    pub reason: String,
-    pub acknowledge_variable: Option<String>,
-    pub delivery: Delivery,
-    pub recovery_when: Option<String>,
-}
-
-/// Red-only pass-result carrier (ruling 0bc74acb). The lifecycle assembles the final
-/// response from the first pass plus the block-only replay's gates (core.py:784-805).
-#[derive(Debug, Clone, PartialEq)]
-pub struct PassResult {
-    pub pass: PassOutcome,
-    pub proxy_hooks: Vec<DeferredProxyHook>,
-    pub gates: Vec<BlockGate>,
-}
-
-impl From<PassOutcome> for PassResult {
-    fn from(pass: PassOutcome) -> Self {
-        Self {
-            pass,
-            proxy_hooks: Vec::new(),
-            gates: Vec::new(),
-        }
-    }
-}
+pub use gobby_workflows::engine::pass::{BlockGate, DeferredProxyHook};
 
 pub trait PassRunner: Send {
     fn evaluate<'a>(
@@ -94,7 +56,7 @@ pub trait PassRunner: Send {
         variables: &'a Map<String, Value>,
         facts: &'a Map<String, Value>,
         mode: PassMode,
-    ) -> BoxFut<'a, Result<PassResult, DriverError>>;
+    ) -> BoxFut<'a, Result<PassOutcome, DriverError>>;
 }
 
 pub trait DriverLifecycle: Send + Sync {
@@ -178,8 +140,7 @@ impl DriverLifecycle for ObserveNote {
                     &self.facts,
                     PassMode::Full,
                 )
-                .await?
-                .pass;
+                .await?;
             Ok(DriverOutcome {
                 response: result.response,
                 eager_changes: result.eager_changes,
@@ -329,7 +290,7 @@ impl PassRunner for DirectPass<'_> {
         variables: &'a Map<String, Value>,
         _facts: &'a Map<String, Value>,
         _mode: PassMode,
-    ) -> BoxFut<'a, Result<PassResult, DriverError>> {
+    ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         // Red deliberately ignores trigger cardinality and separate facts.
         Box::pin(async move {
             let local = LocalCheckout::default();
@@ -356,7 +317,6 @@ impl PassRunner for DirectPass<'_> {
             self.driver
                 .evaluate(self.source, &pass, &mut reads)
                 .await
-                .map(PassResult::from)
                 .map_err(pass_error)
         })
     }

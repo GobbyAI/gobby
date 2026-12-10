@@ -30,7 +30,7 @@ regex = "1"
 ruff_python_ast = "=0.0.23"
 ruff_python_parser = { version = "=0.0.23", features = ["stacker"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 # Exact pin (coordinator ruling A, RULE-1H S4): the definition-pins YAML fallback names the
 # error kinds Python also raises by this version's `Debug` form.
 serde_yaml = { package = "yaml_serde", version = "=0.10.4" }

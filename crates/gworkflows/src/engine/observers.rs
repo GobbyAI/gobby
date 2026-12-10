@@ -1,0 +1,108 @@
+//! The six ordinary lifecycle observers (workflows/observer_dispatch.py:34-191), ported as
+//! functions over the read seam, the event and the variable snapshot.
+//!
+//! Each observer returns the variables it assigns. `Changed` is a write-set: it holds every
+//! key the Python observer assigns, including an assignment of the value already held, not a
+//! diff against the snapshot. Each observer gates on its own event types, so dispatching a kind
+//! for an event its Python observer does not run on is `Unchanged`.
+//!
+//! The dispatcher's other observers (task claim and claimed-task reconciliation, task tool
+//! binding cleanup, found work and turn-prompt capture) are not among the six kinds.
+
+mod commit;
+mod context;
+mod handoff_epoch;
+mod interrupt;
+mod mcp;
+mod mcp_skills;
+mod plan;
+mod plan_markers;
+mod reads;
+mod terminal;
+mod values;
+
+use std::sync::Arc;
+
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::event::HookEvent;
+
+pub use reads::{ContextConfig, ObserverReads, Read, SessionRow};
+
+/// The six ordinary observer dispatch kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObservationKind {
+    Interrupt,
+    Terminal,
+    Plan,
+    Context,
+    Commit,
+    Mcp,
+}
+
+/// One observer's outcome. `Failed` is an ordinary observer failure: the dispatch records it
+/// and continues (observer_dispatch.py:78-89). `Deadline` is a database deadline or
+/// cancellation, which Python re-raises (:76-77); the read seam has no deadline outcome, so the
+/// native observers never return it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObserverResult {
+    Changed(Map<String, Value>),
+    Unchanged,
+    Failed,
+    Deadline,
+}
+
+pub trait Observers: Send + Sync {
+    fn observe<'a>(
+        &'a self,
+        kind: ObservationKind,
+        event: &'a HookEvent,
+        variables: &'a Map<String, Value>,
+        session_id: Option<Uuid>,
+    ) -> BoxFut<'a, ObserverResult>;
+}
+
+/// The native observers over an injected read seam.
+pub struct NativeObservers {
+    reads: Arc<dyn ObserverReads>,
+}
+
+impl NativeObservers {
+    pub fn new(reads: Arc<dyn ObserverReads>) -> Self {
+        Self { reads }
+    }
+}
+
+impl Observers for NativeObservers {
+    fn observe<'a>(
+        &'a self,
+        kind: ObservationKind,
+        event: &'a HookEvent,
+        variables: &'a Map<String, Value>,
+        session_id: Option<Uuid>,
+    ) -> BoxFut<'a, ObserverResult> {
+        Box::pin(async move {
+            // Observers read and write session state only under the verified driver id (ruling
+            // S2). Python persists nothing when its session id is empty (workflows/hooks.py:302,
+            // :838); here no observer runs, so no read is made either.
+            let Some(session_id) = session_id else {
+                return ObserverResult::Unchanged;
+            };
+            let reads = self.reads.as_ref();
+            match kind {
+                ObservationKind::Interrupt => interrupt::observe(reads, event, variables).await,
+                ObservationKind::Terminal => {
+                    terminal::observe(reads, event, variables, session_id).await
+                }
+                ObservationKind::Plan => plan::observe(reads, event, variables, session_id).await,
+                ObservationKind::Context => {
+                    context::observe(reads, event, variables, session_id).await
+                }
+                ObservationKind::Commit => commit::observe(event, variables),
+                ObservationKind::Mcp => mcp::observe(event, variables),
+            }
+        })
+    }
+}

@@ -4377,6 +4377,13 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - D84 (9cad4ce7): `{{ none | urlencode }}` renders `None` in Python and an empty string natively. Pinned by `native_urlencode_of_none_is_empty`.
 - D84 (9cad4ce7): `{{ [] | random }}` in the prompt environment raises `UndefinedError` with `No random item, sequence was empty.` in Python and `RenderError::Undefined("undefined value")` natively; both render an empty string in the rule environment (`random_of_an_empty_sequence_is_undefined`). Pinned by `native_random_of_an_empty_sequence_names_no_reason`.
 - D84 (9cad4ce7): a context variable `RAND_SEED` seeds the native `random` filter, so with `RAND_SEED` 7 the eight-letter list in the test renders `a` on every render in both modes; Python ignores the variable and draws from its `random` module. Pinned by `native_random_is_seeded_by_a_rand_seed_variable`.
+- Observer limitation (coordinator gobby#23291, ruling 4d96ffb1): Python's `json.loads` accepts the non-standard `NaN`, `Infinity` and `-Infinity` tokens in a transcript line; the native observers parse with serde_json, which refuses them, so such a line is skipped as unparseable (`values.rs` `json_object`).
+- Observer limitation (4d96ffb1): the plan-marker searches use `re.IGNORECASE`, which also folds a few non-ASCII letters onto ASCII ones (U+017F onto `s`, U+212A onto `k`); native folding is ASCII-only, so a marker spelled with those letters matches in Python and not natively (`plan_markers.rs`).
+- Observer limitation (4d96ffb1): Python `int()` of text accepts Unicode decimal digits (`int("٣")` is 3); the native parse takes ASCII digits only and falls back to the default (`values.rs` `py_int_text`).
+- Observer limitation (4d96ffb1): Python `int()` of text has no bound; the native parse holds an `i64`, so text beyond it, including the `i64` minimum `-9223372036854775808` (its magnitude is parsed first), falls back to the default (`values.rs` `py_int_text`).
+- Observer limitation (4d96ffb1): Python `round()` of a token count has no bound; native `py_round` saturates at the `i64` limits for a value beyond them (`context.rs` `py_round`).
+- Observer limitation (4d96ffb1, red 9e): the bare tool-input fallback in the requested-instruction lookup (observer_mcp.py:230; `mcp_skills.rs` `requested_instruction`) is ported but no row pins it.
+- Observer limitation (4d96ffb1, red 9e): with fresh variables and a non-string MCP server name such as `7`, Python assigns `mcp_calls = {7: [...]}` before `len(7)` raises; natively the observer returns Failed with no writes, one status per kind. Rows that hold a ledger agree (`mcp_non_string_names_fail`).
 <!-- gport:end debt:RULE-1B -->
 
 ### RULE-2: RULE-2: rule CRUD, variables and agent evaluation

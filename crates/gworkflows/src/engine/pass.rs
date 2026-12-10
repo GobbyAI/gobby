@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::condition::helpers::{self, assistant_response::assistant_response_text};
 use crate::condition::value::{Value, truthy};
 use crate::condition::{Args, ConditionError, HelperFuture, Scope};
-use crate::definitions::{EffectType, RuleTriggerEvent};
+use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent};
 use crate::event::{ContextPart, HookDecision, HookResponse};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
@@ -62,6 +62,30 @@ pub enum Outcome {
     Block,
 }
 
+/// A proxy hook the pass deferred until every original-input denial passed
+/// (evaluation.py:79,734).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredProxyHook {
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub effect: RuleEffect,
+}
+
+/// One rendered denial with its delivery metadata (evaluation.py:95-105).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockGate {
+    pub rule_name: String,
+    pub reason: String,
+    /// The rule `when` combined with the effect `when`, as the block audit row records it
+    /// (block_audit.py:25-31; evaluation.py:95-105): the effect condition when the rule has
+    /// none or the two are equal, the rule condition when the effect has none, otherwise
+    /// `{"rule": ..., "effect": ...}`.
+    pub condition: Option<Json>,
+    pub acknowledge_variable: Option<String>,
+    pub delivery: Delivery,
+    pub recovery_when: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PassOutcome {
     pub outcome: Outcome,
@@ -71,6 +95,10 @@ pub struct PassOutcome {
     /// Variables `set_variable` wrote, for the caller to persist.
     pub eager_changes: Map<String, Json>,
     pub audit_order: Vec<Uuid>,
+    /// Proxy hooks deferred until the original input's denials pass, in rule order.
+    pub proxy_hooks: Vec<DeferredProxyHook>,
+    /// The rendered denials with their delivery metadata, in gate order.
+    pub gates: Vec<BlockGate>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -220,6 +248,8 @@ impl Run<'_, '_> {
             audit_order: matched.clone(),
             matched,
             eager_changes: self.eager_changes,
+            proxy_hooks: Vec::new(),
+            gates: Vec::new(),
         }
     }
 
