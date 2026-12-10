@@ -267,7 +267,7 @@ pub(crate) async fn delete(
                 error, error_code, ..
             } if matches!(kind, Kind::Clone) && error_code != "cargo_target_cleanup_failed" => {
                 if !recovery {
-                    let _ = restore_prior_status(pool, table, id, &prior).await;
+                    let _ = restore_prior_status(&pool, table, id, &prior).await;
                 }
                 return Ok(Outcome::Refused(
                     json!({"success":false,"error":format!("Failed to delete clone files: {error}")}),
@@ -292,7 +292,7 @@ pub(crate) async fn delete(
     };
     if let Some(outcome) = result {
         if matches!(outcome, Outcome::Refused(_)) && !recovery {
-            restore_prior_status(pool, table, id, &prior).await?;
+            restore_prior_status(&pool, table, id, &prior).await?;
         }
         return Ok(outcome);
     }
