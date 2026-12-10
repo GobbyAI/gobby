@@ -19,8 +19,12 @@ pub(crate) const LIFECYCLE_CAPACITY: usize = 256;
 pub const OWNERSHIP_DEFAULT: RouteBackend = RouteBackend::Proxy;
 
 /// The terminal ownership mode passed to the Python child.
-pub fn ownership_env(_route: RouteBackend) -> &'static str {
-    ""
+pub fn ownership_env(route: RouteBackend) -> &'static str {
+    match route {
+        RouteBackend::Proxy => "proxy",
+        RouteBackend::Native => "native",
+        RouteBackend::Compare => "compare",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
