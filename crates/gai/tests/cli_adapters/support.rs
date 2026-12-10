@@ -132,12 +132,23 @@ impl Fixture {
     }
 
     async fn generate(&self, provider: &str, model: &str, usage: Option<Map<String, Value>>) {
+        self.generate_with_images(provider, model, usage, None).await;
+    }
+
+    async fn generate_with_images(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: Option<Map<String, Value>>,
+        images: Option<Vec<String>>,
+    ) {
         let result = self
             .service
             .generate_result(TextGenerationRequest {
                 provider: Some(provider.into()),
                 model: Some(model.into()),
                 prompt: PROMPT.into(),
+                images,
                 ..Default::default()
             })
             .await;

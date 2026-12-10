@@ -8,6 +8,8 @@ use super::generation::{GenerationError, TextGenerationRequest, TextResult};
 mod agy;
 mod claude;
 pub(super) mod codex;
+#[cfg(test)]
+mod codex_images;
 mod droid;
 pub(super) mod env;
 mod grok;

@@ -56,6 +56,10 @@ name = "cli_adapters"
 path = "tests/cli_adapters.rs"
 
 [[test]]
+name = "codex_images"
+path = "tests/codex_images.rs"
+
+[[test]]
 name = "claude_initialize"
 path = "tests/claude_initialize.rs"
 
