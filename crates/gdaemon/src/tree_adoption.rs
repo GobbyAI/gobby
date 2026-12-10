@@ -1,9 +1,9 @@
 //! Lane-local team worktree adoption inspection seam and shared Git hygiene.
 
 use gobby_core::deployment::resolve_user_path;
-use gobby_core::git_child::{GitChildError, GitOutput, run_git};
+use gobby_core::git_child::{GitChildError, GitExit, GitOutput, run_git};
 use serde_json::Value;
-use std::{ffi::OsString, fs, io, path::Path, process::Command, time::Duration};
+use std::{ffi::OsString, fs, io, path::Path, time::Duration};
 
 // Matches daemon_git.run's default timeout (src/gobby/utils/daemon_git.py).
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,20 +58,19 @@ pub async fn adoption_refusal(
 fn status_refusal(
     worktree: &Path,
     main: &Path,
-    _timeout: Duration,
-    _run: impl FnOnce(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>,
+    timeout: Duration,
+    run: impl FnOnce(&Path, &[OsString], Option<&[u8]>, Duration) -> Result<GitOutput, GitChildError>,
 ) -> Option<String> {
-    let status = Command::new("git")
-        .current_dir(worktree)
-        .args(["status", "--porcelain"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()
-        .filter(|result| result.status.success())
-        .and_then(|result| String::from_utf8(result.stdout).ok());
-    let Some(status) = status else {
+    let args = [OsString::from("status"), OsString::from("--porcelain")];
+    let Ok(GitOutput {
+        status: GitExit::Code(0),
+        stdout,
+        ..
+    }) = run(worktree, &args, None, timeout)
+    else {
         return Some("its status could not be read".into());
     };
+    let status = String::from_utf8_lossy(&stdout);
     if blocking_status_lines(&status, worktree, Some(main)).is_empty() {
         None
     } else {
