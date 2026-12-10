@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gobby_core::child::{ChildSpec, EnvPolicy, ProviderEnvironment};
+use gobby_core::child::{ChildSpec, EnvPolicy, KeyCase, ProviderEnvironment};
 
 use super::codex::KEY_VARIABLE;
 use crate::llm::generation::GenerationError;
@@ -48,11 +48,10 @@ pub(crate) fn prepare(
     let args = protective_args(provider, &cwd, &home, args)?;
     let (remove, mut overlay) = policy(provider, &cwd)?;
     overlay.extend(extra);
-    let mut snapshot: ProviderEnvironment = std::env::vars_os().collect();
     // An endpoint credential the daemon inherited reaches no child; an endpoint child gets its
     // own only through `extra`. It leaves the snapshot because the remove set applies after the
     // overlay. Python passes it through (child env :190-193); operator ruling "7. Strip".
-    snapshot.remove(OsStr::new(KEY_VARIABLE));
+    let snapshot = strip_endpoint_key(std::env::vars_os().collect(), KeyCase::HOST);
     if provider == "droid" {
         seed_droid_factory(&snapshot, &cwd.join("home"))
             .map_err(|_| failed("could not seed the Droid isolated home"))?;
@@ -60,6 +59,12 @@ pub(crate) fn prepare(
     Ok(ChildSpec::new(program.as_os_str(), cwd)
         .args(args)
         .env(snapshot, EnvPolicy::Inherit { remove, overlay }))
+}
+
+/// The inherited environment without the endpoint credential, with keys compared under `case`.
+fn strip_endpoint_key(mut snapshot: ProviderEnvironment, _case: KeyCase) -> ProviderEnvironment {
+    snapshot.remove(OsStr::new(KEY_VARIABLE));
+    snapshot
 }
 
 /// Copies only the auth and config support of the real Factory home into the Droid isolated
@@ -306,9 +311,35 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use gobby_core::child::{EnvPolicy, ProviderEnvironment, compose_env};
+    use gobby_core::child::{EnvPolicy, KeyCase, ProviderEnvironment, compose_env};
 
-    use super::{os, policy, protective_args};
+    use super::{KEY_VARIABLE, os, policy, protective_args, strip_endpoint_key};
+
+    /// The endpoint credential leaves the inherited environment under the host's key rule: only
+    /// its exact name where keys are byte-exact, and any ASCII spelling where they are not.
+    #[test]
+    fn endpoint_key_strip_follows_the_key_rule() {
+        let spelled = OsString::from("Gobby_Codex_Endpoint_Api_Key");
+        let kept = OsString::from("SYNTHETIC_KEPT");
+        let snapshot = ProviderEnvironment::from([
+            (
+                OsString::from(KEY_VARIABLE),
+                OsString::from("synthetic-exact"),
+            ),
+            (spelled.clone(), OsString::from("synthetic-spelled")),
+            (kept.clone(), OsString::from("synthetic-kept")),
+        ]);
+        let exact = strip_endpoint_key(snapshot.clone(), KeyCase::Exact);
+        assert!(
+            exact.keys().eq([&spelled, &kept]),
+            "byte-exact keys remove only the exact name"
+        );
+        let insensitive = strip_endpoint_key(snapshot, KeyCase::Insensitive);
+        assert!(
+            insensitive.keys().eq([&kept]),
+            "case-insensitive keys remove every spelling of the name"
+        );
+    }
 
     fn protected(provider: &str, ordinary: &[&str]) -> Option<Vec<OsString>> {
         protective_args(provider, Path::new("/w"), Path::new("/h"), os(ordinary)).ok()
