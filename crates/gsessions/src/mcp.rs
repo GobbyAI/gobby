@@ -126,7 +126,7 @@ impl ToolFamily for SessionsTools {
     }
 }
 
-fn failed(error: impl std::fmt::Display) -> ToolError {
+pub(crate) fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed {
         code: "internal".into(),
         message: error.to_string(),
@@ -136,7 +136,7 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
 /// The calling project as a uuid; an empty one is no project. A context project the
 /// hub cannot compare as a uuid fails the lookup's statement in Python, so it fails
 /// here.
-fn context_project(ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
+pub(crate) fn context_project(ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
     ctx.project_id
         .as_deref()
         .filter(|project| !project.is_empty())

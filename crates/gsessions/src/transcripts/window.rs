@@ -67,6 +67,19 @@ pub fn render_window_with_clock(
         }
         None => build_index_with_clock(path, format, session_id, clock.clone())?,
     };
+    render_indexed_window(path, format, session_id, &index, request, clock)
+}
+
+/// Render a page from an index already built for `path`, so a scan over one snapshot
+/// indexes it once. A file that changed since the index was built is refused.
+pub(crate) fn render_indexed_window(
+    path: &Path,
+    format: CliFormat,
+    session_id: &str,
+    index: &TranscriptIndex,
+    request: WindowRequest,
+    clock: impl Fn() -> DateTime<Utc> + Clone + Send + 'static,
+) -> io::Result<WindowResult> {
     let mut result = WindowResult {
         groups: Vec::new(),
         returned_count: 0,

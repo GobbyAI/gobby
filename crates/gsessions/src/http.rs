@@ -43,7 +43,7 @@ pub(crate) fn router<S: SessionsHost>() -> Router<S> {
         .merge(session_artifacts::router())
         .route(
             "/api/sessions/{session_id}/messages",
-            get(|| async { mutations::unavailable() }),
+            get(crate::messages::rendered::<S>),
         )
         .merge(transcripts::router())
 }
@@ -55,6 +55,7 @@ pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
         || dirty_paths::claims(parts)
         || terminal_binding::claims(parts)
         || transcripts::claims(parts)
+        || crate::messages::claims(parts)
 }
 
 const FIND_CURRENT: &str = "/api/sessions/find_current";

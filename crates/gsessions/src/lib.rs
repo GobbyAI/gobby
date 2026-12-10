@@ -27,6 +27,7 @@ pub mod ports;
 pub mod progress;
 pub mod refs;
 pub mod register;
+mod rendered;
 pub mod status_line;
 pub mod stop;
 mod stop_ws;

@@ -37,7 +37,7 @@ use crate::transcripts::window::{WindowOrder, WindowRequest, render_window_with_
 /// Blocking steps the transcript surfaces may run at once, across both transports.
 const BLOCKING_PERMITS: usize = 4;
 /// Python's `RENDERED_LIMIT_MAX`.
-const RENDERED_LIMIT_MAX: i64 = 200;
+pub(crate) const RENDERED_LIMIT_MAX: i64 = 200;
 const ARCHIVE_DIR_KEY: &str = "session_lifecycle.transcript_archive_dir";
 /// Python's `MISSING_TRANSCRIPT_PATH`, the recorded path of a session with no transcript.
 const MISSING_TRANSCRIPT_PATH: &str = "missing_transcript";
@@ -393,7 +393,7 @@ pub async fn get_rendered_messages(
     .map_err(|_: io::Error| TranscriptReaderError::Unavailable)
 }
 
-fn effective_source(path: &Path, stored_source: &str) -> io::Result<String> {
+pub(crate) fn effective_source(path: &Path, stored_source: &str) -> io::Result<String> {
     let sample = if path.extension().is_some_and(|extension| extension == "gz") {
         archive_lines(File::open(path)?)
             .take(SOURCE_SAMPLE_LINES)
