@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_core::route_family::BoxFut;
-use gobby_workflows::definitions::RuleTriggerEvent;
+use gobby_workflows::definitions::{Delivery, RuleTriggerEvent};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
 use gobby_workflows::engine::pass::{Outcome, PassOutcome};
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassRunner, event};
+use crate::driver_cases::{
+    BlockGate, DriverLifecycle, LifecycleContext, PassMode, PassResult, PassRunner, event,
+};
 
 /// Test-owned mirror of the approved six ordinary observer dispatch kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -126,7 +128,8 @@ impl PassRunner for ScriptedPass {
         _data: &'a Map<String, Value>,
         variables: &'a Map<String, Value>,
         _facts: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+        _mode: PassMode,
+    ) -> BoxFut<'a, Result<PassResult, DriverError>> {
         Box::pin(async move {
             self.reads.push(PassRead {
                 triggers: triggers.to_vec(),
@@ -160,12 +163,26 @@ impl PassRunner for ScriptedPass {
             let matched = (0..self.gates.len().max(1))
                 .map(|index| Uuid::from_u128(index as u128 + 1))
                 .collect::<Vec<_>>();
-            Ok(PassOutcome {
-                response,
-                outcome,
-                eager_changes: Map::new(),
-                audit_order: matched.clone(),
-                matched,
+            Ok(PassResult {
+                pass: PassOutcome {
+                    response,
+                    outcome,
+                    eager_changes: Map::new(),
+                    audit_order: matched.clone(),
+                    matched,
+                },
+                proxy_hooks: Vec::new(),
+                gates: self
+                    .gates
+                    .iter()
+                    .map(|gate| BlockGate {
+                        rule_name: gate.name.clone(),
+                        reason: gate.reason.clone(),
+                        acknowledge_variable: None,
+                        delivery: Delivery::Eager,
+                        recovery_when: None,
+                    })
+                    .collect(),
             })
         })
     }
@@ -190,8 +207,10 @@ impl DriverLifecycle for PassThroughLifecycle {
                     &context.event.data,
                     context.variables,
                     &Map::new(),
+                    PassMode::Full,
                 )
-                .await?;
+                .await?
+                .pass;
             Ok(DriverOutcome {
                 response: result.response,
                 eager_changes: result.eager_changes,
@@ -231,6 +250,7 @@ pub async fn run_case(
                 can_rewrite_input: false,
                 is_spawned_agent: false,
                 deadline: Instant::now() + Duration::from_secs(5),
+                base_merge_write: false,
             },
             pass,
         )
