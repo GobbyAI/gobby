@@ -9,6 +9,7 @@ use gobby_core::{
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
+    postgres_pool::Pool,
 };
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
@@ -91,6 +92,24 @@ fn authorized(caller: &Caller, project: Uuid, owner: Option<Uuid>) -> bool {
         }
         _ => false,
     }
+}
+
+async fn restore_prior_status(
+    pool: &Pool,
+    table: &str,
+    id: Uuid,
+    prior: &str,
+) -> Result<(), DomainError> {
+    let conn = pool.get().await.map_err(DomainError::internal)?;
+    conn.execute(
+        &format!(
+            "UPDATE {table} SET status=$2, updated_at=now() WHERE id=$1 AND status='deleting'"
+        ),
+        &[&id, &prior],
+    )
+    .await
+    .map_err(DomainError::internal)?;
+    Ok(())
 }
 
 pub(crate) async fn delete(
@@ -245,6 +264,16 @@ pub(crate) async fn delete(
                 Some(Outcome::Refused(reply))
             }
             LocalRemoveOutcome::Incomplete {
+                error, error_code, ..
+            } if matches!(kind, Kind::Clone) && error_code != "cargo_target_cleanup_failed" => {
+                if !recovery {
+                    let _ = restore_prior_status(pool, table, id, &prior).await;
+                }
+                return Ok(Outcome::Refused(
+                    json!({"success":false,"error":format!("Failed to delete clone files: {error}")}),
+                ));
+            }
+            LocalRemoveOutcome::Incomplete {
                 error,
                 error_code,
                 git_deleted,
@@ -261,13 +290,13 @@ pub(crate) async fn delete(
             }
         }
     };
-    let mut conn = pool.get().await.map_err(DomainError::internal)?;
     if let Some(outcome) = result {
         if matches!(outcome, Outcome::Refused(_)) && !recovery {
-            conn.execute(&format!("UPDATE {table} SET status=$2, updated_at=now() WHERE id=$1 AND status='deleting'"), &[&id, &prior]).await.map_err(DomainError::internal)?;
+            restore_prior_status(pool, table, id, &prior).await?;
         }
         return Ok(outcome);
     }
+    let mut conn = pool.get().await.map_err(DomainError::internal)?;
     let tx = conn.transaction().await.map_err(DomainError::internal)?;
     let artifact_id = format!("{}_id", kind.name());
     let artifacts = tx.execute(&format!("UPDATE task_artifacts SET {artifact_id}=NULL, {path_column}=NULL WHERE {artifact_id}=$1"), &[&id]).await.map_err(DomainError::internal)?;

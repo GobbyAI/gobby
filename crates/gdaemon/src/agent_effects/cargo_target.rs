@@ -38,8 +38,9 @@ pub(super) fn build_root(home: &Path, pool: &Pool) -> anyhow::Result<PathBuf> {
     })?;
     let value = stored
         .as_deref()
-        .map(serde_json::from_str::<String>)
-        .transpose()?;
+        .map(serde_json::from_str::<Option<String>>)
+        .transpose()?
+        .flatten();
     let configured = validate_build_root(value.as_deref()).map_err(anyhow::Error::msg)?;
     Ok(configured.unwrap_or_else(|| home.join("cache")))
 }
