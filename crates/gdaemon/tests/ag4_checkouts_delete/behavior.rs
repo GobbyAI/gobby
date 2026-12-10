@@ -207,6 +207,7 @@ impl Fixture {
             Arc::new(gobby_daemon::agent_effects::AgentEffects::new(
                 canonical_home.clone(),
                 None,
+                Arc::clone(&pool),
             ))
         });
         extensions.insert(effects);

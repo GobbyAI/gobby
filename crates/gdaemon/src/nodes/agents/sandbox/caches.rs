@@ -84,7 +84,7 @@ fn session_of(env: &BTreeMap<String, String>) -> Result<String> {
 }
 
 /// `_safe_component`: replace unsafe characters, trim dashes, and cap the length.
-pub(super) fn safe_component(value: &str, limit: usize, fallback: &str) -> String {
+pub(crate) fn safe_component(value: &str, limit: usize, fallback: &str) -> String {
     let safe: String = value
         .chars()
         .map(|c| {

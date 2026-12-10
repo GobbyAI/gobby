@@ -248,9 +248,17 @@ pub(crate) async fn delete(
                 error,
                 error_code,
                 git_deleted,
-            } => Some(Outcome::Incomplete(
-                json!({"success": false, "error": error, "error_code": error_code, "git_deleted": git_deleted}),
-            )),
+            } => {
+                let mut reply = json!({"success": false, "error": error, "error_code": error_code});
+                let deleted_field =
+                    if matches!(kind, Kind::Clone) && error_code == "cargo_target_cleanup_failed" {
+                        "files_deleted"
+                    } else {
+                        "git_deleted"
+                    };
+                reply[deleted_field] = json!(git_deleted);
+                Some(Outcome::Incomplete(reply))
+            }
         }
     };
     let mut conn = pool.get().await.map_err(DomainError::internal)?;

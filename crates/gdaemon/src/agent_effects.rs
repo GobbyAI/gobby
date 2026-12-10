@@ -9,7 +9,7 @@ use gobby_agents::effects::{
     EffectFailure, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
     MergeOutcome, RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
-use gobby_core::route_family::BoxFut;
+use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use serde_json::json;
 use std::{
     fs,
@@ -20,7 +20,6 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(test)]
 #[path = "agent_effects/cargo_target.rs"]
 mod cargo_target;
 
@@ -28,10 +27,11 @@ mod cargo_target;
 pub struct AgentEffects {
     home: PathBuf,
     nodes: Option<Arc<HubNodes>>,
+    pool: Arc<Pool>,
 }
 impl AgentEffects {
-    pub fn new(home: PathBuf, nodes: Option<Arc<HubNodes>>) -> Self {
-        Self { home, nodes }
+    pub fn new(home: PathBuf, nodes: Option<Arc<HubNodes>>, pool: Arc<Pool>) -> Self {
+        Self { home, nodes, pool }
     }
 }
 fn failure(code: &str, stage: Option<DeliveryStage>) -> EffectFailure {
@@ -85,8 +85,9 @@ impl MachineEffects for AgentEffects {
         request: LocalWorkspaceRemove,
     ) -> BoxFut<'_, LocalRemoveOutcome> {
         let home = self.home.clone();
+        let pool = Arc::clone(&self.pool);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || remove_local(&home, &request))
+            tokio::task::spawn_blocking(move || remove_local(&home, &pool, &request))
                 .await
                 .unwrap_or_else(|_| {
                     incomplete(
@@ -170,7 +171,7 @@ fn git_ok(root: &Path, args: &[&str]) -> bool {
     git(root, args).is_ok_and(|r| r.status.success())
 }
 
-fn remove_local(home: &Path, request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
+fn remove_local(home: &Path, pool: &Pool, request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
     let kind = if request.mode == WorkspaceMode::Worktree {
         "worktrees"
     } else {
@@ -213,10 +214,35 @@ fn remove_local(home: &Path, request: &LocalWorkspaceRemove) -> LocalRemoveOutco
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
-    if request.mode == WorkspaceMode::Clone {
-        return remove_clone(request);
+    let outcome = if request.mode == WorkspaceMode::Clone {
+        remove_clone(request)
+    } else {
+        remove_worktree(request)
+    };
+    if !matches!(outcome, LocalRemoveOutcome::Removed) {
+        return outcome;
     }
-    remove_worktree(request)
+    let cleanup_error = match cargo_target::build_root(home, pool) {
+        Ok(build_root) => cargo_target::cleanup_checkout_cargo_target_dir(
+            &build_root,
+            &request.path,
+            &request.project_id.to_string(),
+        ),
+        Err(error) => Some(format!("agent_build.build_root is invalid: {error}")),
+    };
+    if let Some(error) = cleanup_error {
+        let prefix = if request.mode == WorkspaceMode::Clone {
+            "Clone files were deleted, but Cargo target cleanup failed"
+        } else {
+            "Git worktree files were deleted, but Cargo target cleanup failed"
+        };
+        return incomplete(
+            format!("{prefix}: {error}"),
+            "cargo_target_cleanup_failed",
+            true,
+        );
+    }
+    outcome
 }
 
 fn remove_clone(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {

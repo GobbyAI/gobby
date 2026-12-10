@@ -17,6 +17,7 @@ mod tables;
 mod verify;
 mod workspace_scope;
 
+pub(crate) use caches::safe_component;
 pub use operator_account::operator_bootstrap_path;
 
 use crate::node_commands::{Sandbox, SandboxBackend};

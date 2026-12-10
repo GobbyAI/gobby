@@ -233,6 +233,10 @@ async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<
                 );
             }
 
+            if matches!(kind, CheckoutKind::Clone) {
+                return response(StatusCode::CONFLICT, json!({"detail": value}));
+            }
+
             let mut detail = json!({"success":false,"id":id,"git_deleted":value.get("git_deleted").and_then(Value::as_bool).unwrap_or(false),"git_error":value.get("error"),"message":"Git worktree deletion failed; DB record was preserved"});
             if let Some(code) = value.get("error_code") {
                 detail["error_code"] = code.clone();

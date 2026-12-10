@@ -387,6 +387,7 @@ where
                 NativeRoutes::Hub(nodes) => Some(Arc::clone(nodes)),
                 _ => None,
             },
+            Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         let registry = mcp::registry_hook::production_registry(&mut mcp::registry_hook::ServeDeps {
