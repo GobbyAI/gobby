@@ -98,7 +98,8 @@ pub(super) fn extract_tar_gz(tarball: &Path, dest: &Path) -> Result<(), ZigTarEr
             }
             b'5' => {
                 fs::create_dir_all(&target)?;
-                skip(&mut archive, padded(size))?;
+                skip(&mut archive, size)?;
+                skip(&mut archive, padding(size))?;
             }
             b'1' | b'2' => return Err(ZigTarError::Link(name)),
             _ => return Err(ZigTarError::SpecialFile(name)),
@@ -202,7 +203,7 @@ fn read_meta(archive: &mut impl Read, size: u64) -> Result<Vec<u8>, ZigTarError>
     if body.len() as u64 != size {
         return Err(malformed("unexpected end of data"));
     }
-    skip(archive, padded(size) - size)?;
+    skip(archive, padding(size))?;
     while body.last() == Some(&0) {
         body.pop();
     }
@@ -279,11 +280,12 @@ fn write_member(
         return Err(malformed("unexpected end of data"));
     }
     file.set_permissions(fs::Permissions::from_mode(mode))?;
-    skip(archive, padded(size) - size)
+    skip(archive, padding(size))
 }
 
-fn padded(size: u64) -> u64 {
-    size.div_ceil(BLOCK) * BLOCK
+/// The zero bytes that round a member body up to a whole block; no size can overflow it.
+fn padding(size: u64) -> u64 {
+    (BLOCK - size % BLOCK) % BLOCK
 }
 
 fn skip(archive: &mut impl Read, count: u64) -> Result<(), ZigTarError> {
