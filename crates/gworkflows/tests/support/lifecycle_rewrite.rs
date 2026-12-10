@@ -311,6 +311,29 @@ impl ProcessIdentity for FixedProcess {
     }
 }
 
+/// The default seam admits every tool; a test that needs a decline injects
+/// `RecordingEnforcement`.
+struct AdmitAll;
+
+impl ToolEnforcement for AdmitAll {
+    fn agent<'a>(
+        &'a self,
+        _data: &'a Map<String, Value>,
+        _variables: &'a Map<String, Value>,
+        _base_merge_write: bool,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn step<'a>(
+        &'a self,
+        _data: &'a Map<String, Value>,
+        _variables: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 /// Every constructor-injected pair-5 seam; none has a production default.
 pub struct Seams {
     pub observers: Arc<dyn Observers>,
@@ -323,7 +346,7 @@ impl Default for Seams {
     fn default() -> Self {
         Self {
             observers: Arc::new(ScriptedObservers::default()),
-            enforcement: Arc::new(RecordingEnforcement::default()),
+            enforcement: Arc::new(AdmitAll),
             proxies: Arc::new(ScriptedProxy::new(ProxyResult::Unchanged)),
             process: Arc::new(FixedProcess("fixture-process-a")),
         }

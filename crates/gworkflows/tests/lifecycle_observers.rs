@@ -115,7 +115,7 @@ async fn recovery_updates_only_its_observation_scope() {
     .expect("completed fixture observation");
     assert_eq!(
         result.eager_changes,
-        Map::from_iter([("fixture_observation".into(), json!("new"))])
+        red9d_turn_start(json!({"fixture_observation": "new"}))
     );
     assert_eq!(
         pass.reads[0].variables.get("fixture_sibling"),
@@ -227,20 +227,20 @@ async fn observers_keep_declared_order_and_deltas() {
     assert_eq!(second.response.decision, HookDecision::Allow);
     assert_eq!(
         first.eager_changes,
-        Map::from_iter([
-            ("fixture_interrupt".into(), json!("first")),
-            ("fixture_terminal".into(), json!("terminal")),
-            ("fixture_context".into(), json!("last"))
-        ])
+        red9d_turn_start(json!({
+            "fixture_interrupt": "first",
+            "fixture_terminal": "terminal",
+            "fixture_context": "last",
+        }))
     );
     assert_eq!(
         second.eager_changes,
-        Map::from_iter([
-            ("fixture_interrupt".into(), json!("first")),
-            ("fixture_commit".into(), json!("commit note")),
-            ("fixture_mcp".into(), json!("ordinary metadata")),
-            ("fixture_context".into(), json!("last"))
-        ])
+        red9d_after_tool_reset(json!({
+            "fixture_interrupt": "first",
+            "fixture_commit": "commit note",
+            "fixture_mcp": "ordinary metadata",
+            "fixture_context": "last",
+        }))
     );
 }
 
@@ -2574,13 +2574,13 @@ async fn commit_recognition_matches_python() {
     }
 }
 
-// Red 9c, ruling O2. The terminal observer's leading pop
-// (workflows/observer_terminal_hosting.py:10) is written as null when the key is held, and
-// not written when it is absent.
+// Red 9c; red 9d pop ruling 09c34504 (reverses O2). The terminal observer's leading pop
+// (workflows/observer_terminal_hosting.py:10) emits nothing: Python never persists a top-level
+// pop (workflows/hooks.py:838-852), so the stored value survives the early returns.
 #[tokio::test]
-async fn terminal_pop_writes_null_only_when_held() {
+async fn terminal_pop_emits_nothing_on_early_returns() {
     use gobby_workflows::event::SessionSource;
-    use observer_reads::{Read, ScriptedReads, SessionRow, changed, event, observe};
+    use observer_reads::{Read, ScriptedReads, SessionRow, event, observe};
 
     let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
     let held = red9c_vars(json!({"native_terminal_hosted": true}));
@@ -2591,7 +2591,7 @@ async fn terminal_pop_writes_null_only_when_held() {
         })
     };
 
-    // A held key and a non-terminal session: only the pop (:10, :16-17).
+    // A held key and a non-terminal session: the pop emits nothing (:10, :16-17).
     let (result, _) = observe(
         ScriptedReads {
             session: web_chat(),
@@ -2602,11 +2602,11 @@ async fn terminal_pop_writes_null_only_when_held() {
         &held,
     )
     .await;
-    assert_eq!(result, changed(json!({"native_terminal_hosted": null})));
+    assert_eq!(result, ObserverResult::Unchanged);
 
-    // A held key with no session row: only the pop (:16-17).
+    // A held key with no session row: the pop emits nothing (:16-17).
     let (result, _) = observe(ScriptedReads::default(), Kind::Terminal, &start, &held).await;
-    assert_eq!(result, changed(json!({"native_terminal_hosted": null})));
+    assert_eq!(result, ObserverResult::Unchanged);
 
     // A failed session read is the observer's failure (:16; observer_dispatch.py:78-89).
     let (result, _) = observe(
@@ -2892,4 +2892,288 @@ async fn staged_handoff_binds_the_verified_session() {
             "context_compact_block_message": "",
         }))
     );
+}
+
+// Red 9d (ruling 1b0ed9c1). The lifecycle reports every write it makes, equal values included;
+// the driver filters against its loaded snapshot afterwards (green 12). These helpers are the
+// reset write-sets, plus `extra`.
+fn red9d_merge(
+    base: serde_json::Value,
+    extra: serde_json::Value,
+) -> Map<String, serde_json::Value> {
+    let mut merged = red9c_vars(base);
+    merged.extend(red9c_vars(extra));
+    merged
+}
+
+/// The turn-start reset and initial discovery when no blocked turn end is pending and servers
+/// are not yet listed (core.py:458-479; blocked_tool_recovery.py:208-214;
+/// block_batching.py:126-128).
+fn red9d_turn_start(extra: serde_json::Value) -> Map<String, serde_json::Value> {
+    red9d_merge(
+        json!({
+            "consecutive_tool_blocks": 0,
+            "_last_blocked_tool": "",
+            "_last_blocked_rule_name": "",
+            "_last_blocked_reason": "",
+            "_last_blocked_recovery_conditions": [],
+            "_last_blocked_batch_counted": false,
+            "tool_block_pending": false,
+            "stop_attempts": 0,
+            "_block_reasons_shown": [],
+            "servers_listed": true,
+        }),
+        extra,
+    )
+}
+
+/// The after-tool success reset of one block scope (evaluation.py:284-287).
+fn red9d_after_tool_reset(extra: serde_json::Value) -> Map<String, serde_json::Value> {
+    red9d_merge(
+        json!({
+            "tool_block_pending": false,
+            "_last_blocked_tool": "",
+            "_last_blocked_rule_name": "",
+            "_last_blocked_reason": "",
+            "_last_blocked_recovery_conditions": [],
+            "_last_blocked_batch_counted": false,
+            "consecutive_tool_blocks": 0,
+        }),
+        extra,
+    )
+}
+
+// Red 9d. The turn-start write-set is reported whole, whatever the snapshot holds; the reset
+// stays flat for a subagent context (core.py:458-479).
+#[tokio::test]
+async fn turn_start_write_set_is_reported_whole() {
+    use gobby_workflows::event::SessionSource;
+    use lifecycle_rewrite::{Seams, subject as seams_subject};
+    use observer_reads::event;
+
+    let lifecycle = seams_subject(Seams::default());
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+
+    // An empty snapshot: all ten writes.
+    let mut pass = ScriptedPass::default();
+    let fresh = run_case(&lifecycle, &start, &Map::new(), &mut pass)
+        .await
+        .expect("completed fixture turn start");
+    assert_eq!(fresh.eager_changes, red9d_turn_start(json!({})));
+
+    // A snapshot already holding the nine reset values: still all ten writes.
+    let mut settled = red9d_turn_start(json!({}));
+    settled.remove("servers_listed");
+    let mut pass = ScriptedPass::default();
+    let again = run_case(&lifecycle, &start, &settled, &mut pass)
+        .await
+        .expect("completed fixture turn start");
+    assert_eq!(again.eager_changes, red9d_turn_start(json!({})));
+
+    // A blocked turn end keeps its attempts and shown reasons, and listed servers are not
+    // listed again: those three keys are not written. The top-level pop of
+    // `_blocked_turn_end_pending` (core.py:459) emits nothing (pop ruling 09c34504).
+    let blocked = red9c_vars(json!({
+        "_blocked_turn_end_pending": true,
+        "stop_attempts": 3,
+        "_block_reasons_shown": ["fixture"],
+        "servers_listed": true,
+    }));
+    let mut pass = ScriptedPass::default();
+    let held = run_case(&lifecycle, &start, &blocked, &mut pass)
+        .await
+        .expect("completed fixture turn start");
+    let mut kept = red9d_turn_start(json!({}));
+    for key in ["stop_attempts", "_block_reasons_shown", "servers_listed"] {
+        kept.remove(key);
+    }
+    assert_eq!(held.eager_changes, kept);
+    assert_eq!(held.response.metadata.get("mcp_calls"), None);
+
+    // A subagent context with its own scope: the flat ten, and no scope write.
+    let scoped = red9c_vars(json!({
+        "_last_blocked_scopes": {"fixture-agent": {
+            "consecutive_tool_blocks": 2,
+            "tool_block_pending": true,
+        }},
+    }));
+    let agent_start = event(
+        HookEventType::BeforeAgent,
+        SessionSource::Claude,
+        json!({"agent_id": "fixture-agent"}),
+    );
+    let mut pass = ScriptedPass::default();
+    let own = run_case(&lifecycle, &agent_start, &scoped, &mut pass)
+        .await
+        .expect("completed fixture subagent turn start");
+    assert_eq!(own.eager_changes, red9d_turn_start(json!({})));
+}
+
+// Red 9d. The after-tool success reset is reported whole for the issuing context's block scope
+// (evaluation.py:270-291; event_utils.py:186-190). Scoped, it is one whole
+// `_last_blocked_scopes` value, the nested process-token pop included.
+#[tokio::test]
+async fn after_tool_success_reset_is_reported_whole() {
+    use gobby_workflows::event::SessionSource;
+    use lifecycle_rewrite::{Seams, subject as seams_subject};
+    use observer_reads::event;
+
+    let lifecycle = seams_subject(Seams::default());
+    let succeeded = |data: serde_json::Value| {
+        let mut hook = event(HookEventType::AfterTool, SessionSource::Claude, data);
+        hook.metadata = red9c_vars(json!({"is_failure": false}));
+        hook
+    };
+    let read = json!({"tool_name": "Read", "tool_output": "fixture"});
+    let write = json!({"tool_name": "Write", "canonical_tool_kind": "write", "tool_output": "ok"});
+
+    // Flat, on an empty snapshot: the seven reset writes.
+    let mut pass = ScriptedPass::default();
+    let fresh = run_case(&lifecycle, &succeeded(read.clone()), &Map::new(), &mut pass)
+        .await
+        .expect("completed fixture success");
+    assert_eq!(fresh.eager_changes, red9d_after_tool_reset(json!({})));
+
+    // Flat, already reset: still the seven writes.
+    let reset = red9d_after_tool_reset(json!({}));
+    let mut pass = ScriptedPass::default();
+    let again = run_case(&lifecycle, &succeeded(read.clone()), &reset, &mut pass)
+        .await
+        .expect("completed fixture success");
+    assert_eq!(again.eager_changes, red9d_after_tool_reset(json!({})));
+
+    // Flat, a successful write also settles the edit/write mark. The flat token pop
+    // (event_utils.py:190) emits nothing (pop ruling 09c34504).
+    let pending = red9c_vars(json!({
+        "edit_write_pending": true,
+        "edit_write_pending_process": "fixture-process-a",
+        "edit_write_stop_blocks": 1,
+    }));
+    let settled = red9d_after_tool_reset(json!({
+        "edit_write_pending": false,
+        "edit_write_stop_blocks": 0,
+    }));
+    let mut pass = ScriptedPass::default();
+    let written = run_case(&lifecycle, &succeeded(write.clone()), &pending, &mut pass)
+        .await
+        .expect("completed fixture write success");
+    assert_eq!(written.eager_changes, settled);
+
+    // Flat, a non-write success after a failure leaves the mark unwritten.
+    let failed_turn = red9c_vars(json!({
+        "tool_block_pending": true,
+        "edit_write_pending": true,
+        "edit_write_pending_process": "fixture-process-a",
+    }));
+    let mut pass = ScriptedPass::default();
+    let kept = run_case(
+        &lifecycle,
+        &succeeded(read.clone()),
+        &failed_turn,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture success");
+    assert_eq!(
+        kept.eager_changes.get("tool_block_pending"),
+        Some(&json!(false))
+    );
+    assert_eq!(kept.eager_changes.get("edit_write_pending"), None);
+
+    // Scoped write: one whole `_last_blocked_scopes` value; the flat variables are not written.
+    let mut scoped_write = write;
+    scoped_write["agent_id"] = json!("fixture-agent");
+    let scoped = red9c_vars(json!({
+        "_last_blocked_scopes": {"fixture-agent": {
+            "edit_write_pending": true,
+            "edit_write_pending_process": "fixture-process-a",
+            "edit_write_stop_blocks": 1,
+        }},
+    }));
+    let mut pass = ScriptedPass::default();
+    let own = run_case(&lifecycle, &succeeded(scoped_write), &scoped, &mut pass)
+        .await
+        .expect("completed fixture subagent write success");
+    assert_eq!(
+        own.eager_changes,
+        red9c_vars(json!({"_last_blocked_scopes": {"fixture-agent": settled}}))
+    );
+
+    // Scoped, already reset: still one whole `_last_blocked_scopes` write.
+    let mut scoped_read = read;
+    scoped_read["agent_id"] = json!("fixture-agent");
+    let scoped_reset = red9c_vars(json!({"_last_blocked_scopes": {"fixture-agent": reset}}));
+    let mut pass = ScriptedPass::default();
+    let own_again = run_case(
+        &lifecycle,
+        &succeeded(scoped_read),
+        &scoped_reset,
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture subagent success");
+    assert_eq!(own_again.eager_changes, scoped_reset);
+}
+
+// Red 9d (ruling 98321e8a, option A). Dispatching the terminal kind removes
+// `native_terminal_hosted` from the view, and only the view, before that observer runs
+// (observer_terminal_hosting.py:10; observer_dispatch.py:91-99). Later observers and the pass
+// see it absent unless the observer wrote it, whatever the observer returns; eager_changes
+// does not carry the removal. An event that does not dispatch the terminal kind leaves the
+// view untouched.
+#[tokio::test]
+async fn terminal_dispatch_removes_hosting_from_the_view_only() {
+    const HOSTED: &str = "native_terminal_hosted";
+    let stored_false = Map::from_iter([(HOSTED.into(), json!(false))]);
+    let cases = [
+        // (terminal result, event, view after the terminal kind, eager_changes value)
+        (
+            ObserverResult::Unchanged,
+            HookEventType::BeforeAgent,
+            None,
+            None,
+        ),
+        (
+            ObserverResult::Failed,
+            HookEventType::BeforeAgent,
+            None,
+            None,
+        ),
+        (
+            note(HOSTED, json!(true)),
+            HookEventType::BeforeAgent,
+            Some(json!(true)),
+            Some(json!(true)),
+        ),
+        (
+            ObserverResult::Unchanged,
+            HookEventType::AfterTool,
+            Some(json!(false)),
+            None,
+        ),
+    ];
+    for (terminal, kind, view, written) in cases {
+        let observers = Arc::new(ScriptedObservers::new([(Kind::Terminal, terminal)]));
+        let lifecycle = subject(observers.clone());
+        let mut pass = ScriptedPass::default();
+        let outcome = run_case(&lifecycle, &hook(kind), &stored_false, &mut pass)
+            .await
+            .expect("completed fixture hosting case");
+        let context = observers
+            .reads()
+            .into_iter()
+            .find(|read| read.kind == Kind::Context)
+            .map(|read| read.variables.get(HOSTED).cloned());
+        assert_eq!(context, Some(view.clone()), "{kind:?}");
+        let passed = pass
+            .reads
+            .first()
+            .map(|read| read.variables.get(HOSTED).cloned());
+        assert_eq!(passed, Some(view), "{kind:?}");
+        assert_eq!(
+            outcome.eager_changes.get(HOSTED).cloned(),
+            written,
+            "{kind:?}"
+        );
+    }
 }
