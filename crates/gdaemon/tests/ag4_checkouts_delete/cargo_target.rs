@@ -115,8 +115,12 @@ async fn clone_cargo_cleanup_failure_keeps_row() -> Result<()> {
 }
 
 async fn store_build_root(fixture: &Fixture, value: &str) -> Result<()> {
-    let key = gobby_core::agent_build::AGENT_BUILD_ROOT_KEY;
     let stored = serde_json::to_string(value)?;
+    store_build_root_raw(fixture, &stored).await
+}
+
+async fn store_build_root_raw(fixture: &Fixture, stored: &str) -> Result<()> {
+    let key = gobby_core::agent_build::AGENT_BUILD_ROOT_KEY;
     fixture.pool.get().await?.execute(
         "INSERT INTO config_store (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
         &[&key, &stored],
@@ -190,5 +194,21 @@ async fn http_clone_cargo_cleanup_failure_preserves_tool_detail() -> Result<()> 
     assert_eq!(body, json!({"detail": expected}));
     assert_eq!(fixture.row_status().await?, Some("deleting".into()));
     assert!(!fixture.checkout.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn null_stored_build_root_uses_default_cargo_targets() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    store_build_root_raw(&fixture, "null").await?;
+    let targets = targets(&fixture)?;
+    for target in &targets {
+        std::fs::create_dir_all(target)?;
+        std::fs::write(target.join("artifact"), "default build artifact")?;
+    }
+    let reply = fixture.mcp_delete(&arguments(&fixture)).await;
+    assert_eq!(reply["event"]["event_type"], "worktree_deleted");
+    fixture.assert_deleted().await?;
+    assert!(targets.iter().all(|target| !target.exists()));
     Ok(())
 }

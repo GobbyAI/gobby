@@ -976,3 +976,6 @@ mod remaining;
 
 #[path = "cargo_target.rs"]
 mod cargo_target;
+
+#[path = "clone_failures.rs"]
+mod clone_failures;
