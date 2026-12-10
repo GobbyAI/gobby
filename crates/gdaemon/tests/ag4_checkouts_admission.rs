@@ -382,13 +382,15 @@ impl Door {
         if let Some((name, value)) = header {
             request = request.header(name, value);
         }
-        let body = input
-            .json
-            .as_ref()
-            .map_or_else(Body::empty, |body| Body::from(body.to_string()));
-        if input.json.is_some() {
-            request = request.header("content-type", "application/json");
-        }
+        let body = if let Some(json) = &input.json {
+            let body = json.to_string();
+            request = request
+                .header("content-type", "application/json")
+                .header("content-length", body.len());
+            Body::from(body)
+        } else {
+            Body::empty()
+        };
         if input.uri == "/mcp" {
             request = request
                 .header("accept", "application/json, text/event-stream")
