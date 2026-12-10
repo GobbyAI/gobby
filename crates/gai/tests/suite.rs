@@ -9,3 +9,6 @@ mod registry;
 
 #[path = "usage.rs"]
 mod usage;
+
+#[path = "maintenance.rs"]
+mod maintenance;
