@@ -251,13 +251,13 @@ with export_file_lock(Path(sys.argv[1])):
             .unwrap(),
     );
     let stdout = holder.0.stdout.take().unwrap();
-    let ready = tokio::task::spawn_blocking(move || {
+    let python_ready = tokio::task::spawn_blocking(move || {
         let mut line = String::new();
         BufReader::new(stdout).read_line(&mut line).unwrap();
         line
     });
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(30), ready)
+        tokio::time::timeout(Duration::from_secs(30), python_ready)
             .await
             .unwrap()
             .unwrap(),
