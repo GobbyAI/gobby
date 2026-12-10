@@ -2835,9 +2835,12 @@ name = "gobby-ingress"
 version = "0.5.0"
 dependencies = [
  "chrono",
+ "gobby-agents",
+ "gobby-core",
  "gobby-workflows",
  "serde",
  "serde_json",
+ "time",
  "unicase",
  "uuid",
 ]
