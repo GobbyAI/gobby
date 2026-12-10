@@ -151,7 +151,7 @@ async fn grok_adapter_matches_python() {
 }
 
 #[tokio::test]
-async fn agy_adapter_matches_python() {
+async fn agy_adapter_passes_model_through() {
     let model = "gemini-3.7-flash";
     let fixture = Fixture::new(
         "agy",
@@ -159,16 +159,6 @@ async fn agy_adapter_matches_python() {
     );
     fixture.generate("agy", model, None).await;
     let record = fixture.record();
-    // Python: src/gobby/ai/_text_generation_adapters.py:373-405;
-    // src/gobby/servers/provider_model_defaults.py:67-85.
-    assert_ordinary_args(
-        &record,
-        &[
-            "--model",
-            "Gemini 3.7 Flash (Medium)",
-            "--print",
-            &composed_prompt(),
-        ],
-    );
+    assert_ordinary_args(&record, &["--model", model, "--print", &composed_prompt()]);
     assert!(record.stdin.is_none());
 }

@@ -93,7 +93,7 @@ async fn codex_effort_quote_is_serialized_as_string_data() {
 }
 
 #[tokio::test]
-async fn agy_unsupported_effort_is_refused_before_launch() {
+async fn agy_effort_passes_through_without_model_check() {
     let fixture = Fixture::new(
         "agy",
         "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
@@ -108,10 +108,15 @@ async fn agy_unsupported_effort_is_refused_before_launch() {
             ..Default::default()
         })
         .await;
-    assert!(
-        matches!(result, Err(gobby_ai::llm::GenerationError::ReasoningRejected(message)) if message == "Unsupported Antigravity reasoning_effort 'medium' for model 'gemini-3.1-pro'; accepted: high, low")
-    );
-    assert!(Record::read(fixture.dir.path(), 1).is_none());
+    assert!(result.is_ok());
+    assert!(fixture.record().argv.ends_with(&[
+        "--model".into(),
+        "gemini-3.1-pro".into(),
+        "--effort".into(),
+        "medium".into(),
+        "--print".into(),
+        composed_prompt().into(),
+    ]));
 }
 
 #[tokio::test]
@@ -174,7 +179,7 @@ async fn grok_reasoning_effort_precedes_single_prompt() {
 }
 
 #[tokio::test]
-async fn agy_reasoning_effort_selects_display_model() {
+async fn agy_reasoning_effort_passes_through() {
     let model = "gemini-3.7-flash";
     let fixture = Fixture::new(
         "agy",
@@ -184,97 +189,105 @@ async fn agy_reasoning_effort_selects_display_model() {
     assert_eq!(result.applied_reasoning_effort.as_deref(), Some("high"));
     assert!(fixture.record().argv.ends_with(&[
         "--model".into(),
-        "Gemini 3.7 Flash (High)".into(),
+        model.into(),
+        "--effort".into(),
+        "high".into(),
         "--print".into(),
         composed_prompt().into(),
     ]));
 }
 
-fn agy_fixture() -> Fixture {
-    Fixture::new(
+#[tokio::test]
+async fn agy_alias_shaped_model_passes_through() {
+    let model = "gemini-3.7-flash-low";
+    let fixture = Fixture::new(
         "agy",
         "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
-    )
-}
-
-async fn generate_agy_alias(
-    fixture: &Fixture,
-    model: &str,
-    effort: Option<&str>,
-) -> Result<TextGenerationResult, gobby_ai::llm::GenerationError> {
-    fixture
+    );
+    let result = fixture
         .service
         .generate_result(TextGenerationRequest {
             provider: Some("agy".into()),
             model: Some(model.into()),
             prompt: PROMPT.into(),
-            reasoning_effort: effort.map(str::to_owned),
             ..Default::default()
         })
-        .await
-}
-
-fn agy_display_matches(fixture: &Fixture, display: &str) -> bool {
-    fixture.record().argv.ends_with(&[
+        .await;
+    assert!(result.is_ok());
+    let result = result.expect("ordinary generation succeeds");
+    assert_eq!(result.model.as_deref(), Some(model));
+    assert!(fixture.record().argv.ends_with(&[
         "--model".into(),
-        display.into(),
+        model.into(),
         "--print".into(),
         composed_prompt().into(),
-    ])
+    ]));
 }
 
 #[tokio::test]
-async fn agy_hyphen_alias_selects_effort() {
-    let fixture = agy_fixture();
-    let result = generate_agy_alias(&fixture, "gemini-3.7-flash-low", None).await;
-    assert!(result.is_ok());
-    let result = result.expect("ordinary alias generation succeeds");
-    assert_eq!(result.model.as_deref(), Some("gemini-3.7-flash"));
-    assert_eq!(result.applied_reasoning_effort.as_deref(), Some("low"));
-    assert!(agy_display_matches(&fixture, "Gemini 3.7 Flash (Low)"));
+async fn agy_absent_and_auto_effort_add_no_flag() {
+    let model = "gemini-3.7-flash";
+    for effort in [None, Some("auto")] {
+        let fixture = Fixture::new(
+            "agy",
+            "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+        );
+        let result = fixture
+            .service
+            .generate_result(TextGenerationRequest {
+                provider: Some("agy".into()),
+                model: Some(model.into()),
+                prompt: PROMPT.into(),
+                reasoning_effort: effort.map(str::to_owned),
+                ..Default::default()
+            })
+            .await;
+        assert!(result.is_ok());
+        let record = fixture.record();
+        assert!(record.argv.ends_with(&[
+            "--model".into(),
+            model.into(),
+            "--print".into(),
+            composed_prompt().into(),
+        ]));
+        assert!(!record.argv.iter().any(|arg| arg == "--effort"));
+    }
 }
 
 #[tokio::test]
-async fn agy_colon_alias_selects_effort() {
-    let fixture = agy_fixture();
-    let result = generate_agy_alias(&fixture, "gemini-3.7-flash:low", None).await;
+async fn agy_without_model_adds_no_model_flag() {
+    let fixture = Fixture::new(
+        "agy",
+        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+    );
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some("agy".into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await;
     assert!(result.is_ok());
-    assert!(agy_display_matches(&fixture, "Gemini 3.7 Flash (Low)"));
+    let record = fixture.record();
+    assert!(!record.argv.iter().any(|arg| arg == "--model"));
 }
 
 #[tokio::test]
-async fn agy_display_name_alias_selects_effort() {
-    let fixture = agy_fixture();
-    let result = generate_agy_alias(&fixture, "Gemini 3.7 Flash (High)", None).await;
-    assert!(result.is_ok());
-    assert!(agy_display_matches(&fixture, "Gemini 3.7 Flash (High)"));
-}
-
-#[tokio::test]
-async fn agy_display_suffix_alias_selects_effort() {
-    let fixture = agy_fixture();
-    let result = generate_agy_alias(&fixture, "claude-sonnet-4-6-thinking", None).await;
-    assert!(result.is_ok());
-    assert!(agy_display_matches(
-        &fixture,
-        "Claude Sonnet 4.6 (Thinking)"
-    ));
-}
-
-#[tokio::test]
-async fn agy_alias_is_trimmed_case_folded_and_used_with_auto() {
-    let fixture = agy_fixture();
-    let result = generate_agy_alias(&fixture, "  GEMINI-3.7-FLASH:LOW  ", Some("auto")).await;
-    assert!(result.is_ok());
-    assert!(agy_display_matches(&fixture, "Gemini 3.7 Flash (Low)"));
-}
-
-#[tokio::test]
-async fn agy_explicit_effort_wins_over_alias() {
-    let fixture = agy_fixture();
-    let result = generate_agy_alias(&fixture, "gemini-3.7-flash-low", Some("high")).await;
-    assert!(result.is_ok());
-    assert!(agy_display_matches(&fixture, "Gemini 3.7 Flash (High)"));
+async fn agy_cli_refusal_surfaces_as_generation_error() {
+    let fixture = Fixture::new("agy", "launch *\nstderr Synthetic model refused.\nexit 2\n");
+    let result = fixture
+        .service
+        .generate_result(TextGenerationRequest {
+            provider: Some("agy".into()),
+            model: Some("gemini-3.7-flash".into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        matches!(result, Err(gobby_ai::llm::GenerationError::Failed(message)) if message == "agy CLI failed with exit code 2")
+    );
 }
 
 fn droid_effort_request(effort: &str) -> TextGenerationRequest {
