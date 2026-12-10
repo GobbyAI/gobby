@@ -510,6 +510,14 @@ pub(super) fn gate_reasoning(
             repr(&binding.provider)
         )));
     }
+    // Not in Python: an effort that could read as a CLI option, or that no argv can carry,
+    // is refused before any launch (documented in docs/port/record.md, debt:AI-1B).
+    if normalized.starts_with('-') || normalized.contains('\0') {
+        return Err(GenerationError::ReasoningRejected(format!(
+            "Invalid reasoning_effort for provider {}",
+            repr(&binding.provider)
+        )));
+    }
     Ok(Some(normalized))
 }
 
