@@ -184,7 +184,7 @@ fn launcher_requires_absolute_node() {
     });
     let error = result.expect_err("a relative node spelling is refused");
     assert!(
-        matches!(error, CargoLaunchError::RelativeNode(_)),
+        matches!(error, CargoLaunchError::RelativeNode { .. }),
         "{error:?}"
     );
     assert_eq!(
