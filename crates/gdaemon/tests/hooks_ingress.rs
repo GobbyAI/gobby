@@ -1383,3 +1383,98 @@ async fn live_decision_answers_only_an_evaluated_verdict() {
         "an envelope delivery ignores the evaluated flag"
     );
 }
+
+/// The daemon's half of ruling 44's timeout contract. A timed-out decision gets the same
+/// retry answer whatever the seat: the door sees no spawned flag, and ghook applies the
+/// deny-or-warn split (crates/ghook/tests/contract/live_decisions.rs:127, :139, :151). An
+/// observer never blocks, and a response-capable Stop retries. Every answer arrives near the
+/// deadline while the stalled worker keeps running.
+#[tokio::test]
+async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let stall = || Step::Stall(Duration::from_secs(5));
+    let adapter = ScriptedAdapter::new([stall(), stall(), stall()]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 0.2}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    // Well under the 5 s stall: an answer past it waited on the worker.
+    let prompt = Duration::from_secs(2);
+
+    let decision = envelope(HUB_MACHINE_ID, json!("PreToolUse"));
+    let started = tokio::time::Instant::now();
+    let response = door
+        .handle(
+            live_post(
+                "3e0f6c91-5da4-40b1-8243-6f8e0d5a7194",
+                &decision,
+                "synthetic-timeout-decision-session",
+            ),
+            peer,
+            false,
+        )
+        .await;
+    let mut want = with_calls(&retry["adapter_timeout"], 1);
+    want["verdict"] = Value::Null;
+    assert_eq!(
+        observe_verdict(response, &adapter).await,
+        want,
+        "a timed-out decision retries with no verdict, the same for every seat"
+    );
+    assert!(
+        started.elapsed() < prompt,
+        "the decision answered at its deadline"
+    );
+
+    // An observer without the response capability cannot retry; it answers and never denies.
+    let mut observer = envelope(HUB_MACHINE_ID, json!("PostToolUse"));
+    observer
+        .as_object_mut()
+        .expect("an envelope object")
+        .remove("response_capability");
+    let started = tokio::time::Instant::now();
+    let response = door
+        .handle(
+            hook_post("n-1767225600000-fixture-timeout-observer", &observer, None),
+            peer,
+            false,
+        )
+        .await;
+    let observed = observe_with_calls(response, &adapter).await;
+    assert_eq!(
+        (&observed["status"], &observed["adapter_calls"]),
+        (&json!(200), &json!(2)),
+        "a timed-out observer answers: {observed}"
+    );
+    assert!(
+        !encodes_denial(&observed["body"]),
+        "an observer never blocks: {observed}"
+    );
+    assert!(
+        started.elapsed() < prompt,
+        "the observer answered at its deadline"
+    );
+
+    // Stop with the response capability retries; the Stop row without it is owed (plan-drift).
+    let stop = envelope(HUB_MACHINE_ID, json!("Stop"));
+    let started = tokio::time::Instant::now();
+    let response = door
+        .handle(
+            hook_post("n-1767225600000-fixture-timeout-stop", &stop, None),
+            peer,
+            false,
+        )
+        .await;
+    assert_eq!(
+        observe_with_calls(response, &adapter).await,
+        with_calls(&retry["adapter_timeout"], 3),
+        "a response-capable Stop retries at its deadline"
+    );
+    assert!(
+        started.elapsed() < prompt,
+        "the Stop answered at its deadline"
+    );
+}
