@@ -2832,6 +2832,7 @@ dependencies = [
  "gobby-codeindex",
  "gobby-core",
  "gobby-cron",
+ "gobby-ingress",
  "gobby-obs",
  "gobby-projects",
  "gobby-runtime",

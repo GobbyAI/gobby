@@ -1,0 +1,97 @@
+//! Adapter execution port: the door hands one admitted delivery to its CLI adapter.
+//!
+//! The binding owns the adapter work and everything behind it, the rule pass included
+//! (Python's `adapter.handle_native(payload, hook_manager)`). The caller owns admission,
+//! the adapter deadline and late finalization, so a binding never reports a timeout.
+
+use std::fmt;
+use std::sync::Arc;
+
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value};
+
+use crate::envelope::{AdapterDelivery, Envelope};
+
+/// One admitted delivery, owned so its execution can outlive the request.
+#[derive(Debug)]
+pub struct AdmittedDelivery {
+    pub envelope: Envelope,
+    /// The envelope id header admission accepted, before stripping.
+    pub admitted_header: Option<String>,
+    pub platform_session_id: Option<String>,
+}
+
+impl AdmittedDelivery {
+    /// The adapter's view of this delivery.
+    pub fn adapter_delivery(&self) -> AdapterDelivery<'_> {
+        self.envelope.delivery(
+            self.admitted_header.as_deref(),
+            self.platform_session_id.as_deref(),
+        )
+    }
+}
+
+/// The failures a binding reports, one per branch of Python's route around the adapter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdapterExecutionError {
+    /// No adapter execution service is bound. Fails closed: the caller answers a typed
+    /// unavailable response and never treats it as an allow that skips the rule pass.
+    Unavailable { message: String },
+    /// `AgentRunIngressRetryableError`: 503 ingress backpressure,
+    /// reason `agent_run_identity_pending`.
+    AgentRunIdentityPending { reason: String },
+    /// `DaemonNotReadyError`: 503 ingress backpressure, reason `daemon_not_ready`.
+    DaemonNotReady { reason: String },
+    /// `ValueError`: the adapter refused the request; the CLI receives its exception response.
+    InvalidRequest { message: String },
+    /// Any other adapter failure; the CLI receives its exception response.
+    Failed { message: String },
+}
+
+impl fmt::Display for AdapterExecutionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable { message } => {
+                write!(formatter, "adapter execution unavailable: {message}")
+            }
+            Self::AgentRunIdentityPending { reason } => {
+                write!(formatter, "agent run identity pending: {reason}")
+            }
+            Self::DaemonNotReady { reason } => write!(formatter, "daemon not ready: {reason}"),
+            Self::InvalidRequest { message } => {
+                write!(formatter, "invalid hook request: {message}")
+            }
+            Self::Failed { message } => write!(formatter, "hook execution failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for AdapterExecutionError {}
+
+/// Runs one admitted delivery through its CLI adapter and returns the CLI response.
+pub trait AdapterExecution: Send + Sync {
+    fn execute(
+        &self,
+        delivery: AdmittedDelivery,
+    ) -> BoxFut<'_, Result<Map<String, Value>, AdapterExecutionError>>;
+}
+
+/// Explicit dormant binding. No adapter execution service is available.
+pub struct UnboundAdapterExecution;
+
+impl AdapterExecution for UnboundAdapterExecution {
+    fn execute(
+        &self,
+        _delivery: AdmittedDelivery,
+    ) -> BoxFut<'_, Result<Map<String, Value>, AdapterExecutionError>> {
+        Box::pin(async {
+            Err(AdapterExecutionError::Unavailable {
+                message: "adapter execution is not bound".to_owned(),
+            })
+        })
+    }
+}
+
+/// The context extension that carries the bound port; an absent handle reads as Unbound.
+#[derive(Clone)]
+pub struct AdapterExecutionPort(pub Arc<dyn AdapterExecution>);

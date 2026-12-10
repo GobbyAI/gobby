@@ -38,6 +38,7 @@ deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 postgres = "0.19"
 gobby-ai = { path = "../gai" }
 gobby-codeindex = { path = "../gcodeindex" }
+gobby-ingress = { path = "../gingress" }
 gobby-obs = { path = "../gobs" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
