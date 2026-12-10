@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::generation::{GenerationError, TextGenerationRequest, TextResult};
 
 mod agy;
-mod claude;
+pub(super) mod claude;
 pub(super) mod codex;
 pub(super) mod codex_images;
 mod droid;

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gobby_core::child::{
     self, CancelSignal, Capture, ChildSpec, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
@@ -10,6 +10,7 @@ use gobby_core::child::{
 use gobby_runtime::pystr::format_g;
 use tokio::sync::watch;
 
+use super::adapters::claude::retry::{AttemptFailure, retry};
 use super::adapters::codex::{Endpoint, KEY_VARIABLE};
 use super::adapters::{self, Invocation};
 use super::generation::{
@@ -35,6 +36,68 @@ pub(super) async fn generate(
     let limit = budget(timeout_seconds)
         .and_then(|duration| Instant::now().checked_add(duration))
         .ok_or_else(|| GenerationError::Failed("Invalid CLI generation timeout".into()))?;
+    if provider == "claude" {
+        return retry(
+            || async {
+                if *signal.borrow() {
+                    return Err(cancellation_error().into());
+                }
+                if Instant::now() >= limit {
+                    return Err(GenerationError::Failed(format!(
+                        "{provider} CLI timed out after {}s",
+                        format_g(timeout_seconds)
+                    ))
+                    .into());
+                }
+                generate_once(
+                    state,
+                    provider,
+                    request,
+                    model,
+                    (timeout_seconds, limit),
+                    signal.clone(),
+                    None,
+                )
+                .await
+            },
+            |index| {
+                let signal = signal.clone();
+                async move {
+                    let delay = Duration::from_secs_f64(
+                        if index == 0 { 2.0 } else { 4.0 } + state.host().jitter(0.0, 1.0),
+                    );
+                    tokio::select! {
+                        _ = cancellation_requested(signal) => {},
+                        _ = tokio::time::sleep(delay.min(limit.saturating_duration_since(Instant::now()))) => {},
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(AttemptFailure::into_error);
+    }
+    generate_once(
+        state,
+        provider,
+        request,
+        model,
+        (timeout_seconds, limit),
+        signal,
+        endpoint,
+    )
+    .await
+    .map_err(AttemptFailure::into_error)
+}
+
+async fn generate_once(
+    state: &AiState,
+    provider: &str,
+    request: &TextGenerationRequest,
+    model: Option<&str>,
+    (timeout_seconds, limit): (f64, Instant),
+    signal: watch::Receiver<bool>,
+    endpoint: Option<Endpoint>,
+) -> Result<TextResult, AttemptFailure> {
     let prepared_images = if provider == "codex"
         && let Some(images) = request.images.as_deref()
     {
@@ -49,7 +112,7 @@ pub(super) async fn generate(
     })
     .await
     .map_err(|_| GenerationError::Failed("Could not create generation workspace".into()))??;
-    let result: Result<TextResult, GenerationError> = async {
+    let result: Result<TextResult, AttemptFailure> = async {
         let Invocation {
             args,
             stdin,
@@ -97,7 +160,7 @@ pub(super) async fn generate(
             _ = cancellation_requested(signal) => {
                 cancel.cancel();
                 let _ = call.await;
-                return Err(cancellation_error());
+                return Err(cancellation_error().into());
             }
         };
         match outcome {
@@ -107,31 +170,44 @@ pub(super) async fn generate(
                 if capture.io.is_some() {
                     return Err(GenerationError::Failed(
                         "CLI generation output could not be read".into(),
-                    ));
+                    )
+                    .into());
                 }
                 tokio::task::spawn_blocking(move || output.finish(&capture.stdout))
                     .await
                     .map_err(|_| {
                         GenerationError::Failed("Could not read generation result".into())
                     })?
+                    .map_err(Into::into)
             }
-            RunOutcome::Exited { code, .. } => Err(GenerationError::Failed(format!(
-                "{provider} CLI failed with exit code {code}"
-            ))),
+            RunOutcome::Exited { code, capture, .. } => {
+                let mut failure = AttemptFailure::from(GenerationError::Failed(format!(
+                    "{provider} CLI failed with exit code {code}"
+                )));
+                if provider == "claude" {
+                    failure = failure
+                        .classify_text(&capture.stderr)
+                        .classify_text(&capture.stdout);
+                }
+                Err(failure)
+            }
             RunOutcome::Signaled { signal, .. } => Err(GenerationError::Failed(format!(
                 "{provider} CLI terminated by signal {signal}"
-            ))),
+            ))
+            .into()),
             RunOutcome::TimedOut { .. } => Err(GenerationError::Failed(format!(
                 "{provider} CLI timed out after {}s",
                 format_g(timeout_seconds)
-            ))),
-            RunOutcome::Cancelled { .. } => Err(cancellation_error()),
+            ))
+            .into()),
+            RunOutcome::Cancelled { .. } => Err(cancellation_error().into()),
             RunOutcome::StageUnmet { .. } => Err(GenerationError::Failed(format!(
                 "{provider} CLI input stage was not met"
-            ))),
-            RunOutcome::SpawnFailed(_) => Err(GenerationError::Failed(format!(
-                "Could not launch {provider} CLI"
-            ))),
+            ))
+            .into()),
+            RunOutcome::SpawnFailed(_) => {
+                Err(GenerationError::Failed(format!("Could not launch {provider} CLI")).into())
+            }
         }
     }
     .await;
