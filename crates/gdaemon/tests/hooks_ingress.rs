@@ -33,7 +33,7 @@ use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
-    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdmittedDelivery,
+    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -795,17 +795,21 @@ impl ScriptedAdapter {
     }
 }
 
-fn continue_answer() -> Map<String, Value> {
-    let mut answer = Map::new();
-    answer.insert("continue".into(), Value::Bool(true));
-    answer
+/// `{"continue": true}`, with the scripted rule pass reaching its verdict.
+fn continue_answer() -> AdapterOutcome {
+    let mut response = Map::new();
+    response.insert("continue".into(), Value::Bool(true));
+    AdapterOutcome {
+        response,
+        evaluated: true,
+    }
 }
 
 impl AdapterExecution for ScriptedAdapter {
     fn execute(
         &self,
         delivery: AdmittedDelivery,
-    ) -> BoxFut<'_, Result<Map<String, Value>, AdapterExecutionError>> {
+    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen
             .lock()
