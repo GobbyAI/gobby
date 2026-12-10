@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use gobby_core::route_family::BoxFut;
+pub use gobby_workflows::event::ProtocolCursor as Cursor;
 pub use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
 use uuid::Uuid;
 
@@ -11,13 +12,7 @@ pub struct TurnSnapshot {
     pub provider_turn_key: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Cursor {
-    Text(String),
-    Offset(u64),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TurnEvidence {
     pub source: String,
     pub generation: Option<i64>,
@@ -87,30 +82,6 @@ mod tests {
     use super::*;
     use gobby_core::json::Json;
     use gobby_workflows::event::ProtocolCursor;
-
-    // RED-only bridge: the existing cursor can represent text and u64 offsets only.
-    // GREEN removes this bridge by re-exporting the canonical cursor type.
-    impl TryFrom<&Json> for Cursor {
-        type Error = ();
-
-        fn try_from(value: &Json) -> Result<Self, Self::Error> {
-            match value {
-                Json::Str(value) => Ok(Self::Text(value.clone())),
-                Json::Int(value) => value.parse::<u64>().map(Self::Offset).map_err(|_| ()),
-                _ => Err(()),
-            }
-        }
-    }
-
-    impl PartialEq<ProtocolCursor> for Cursor {
-        fn eq(&self, other: &ProtocolCursor) -> bool {
-            match (self, other.as_ref()) {
-                (Self::Text(value), Json::Str(raw)) => value == raw,
-                (Self::Offset(value), Json::Int(raw)) => value.to_string() == *raw,
-                _ => false,
-            }
-        }
-    }
 
     fn assert_cursor_kept(raw: Json) {
         let expected = ProtocolCursor::try_from(&raw).unwrap();
