@@ -276,6 +276,30 @@ impl Mailbox {
             .map_err(DomainError::internal)
     }
 
+    /// Queue an expiry notice using daemon-held run and expiry facts only.
+    pub async fn write_capability_expiry(
+        &self,
+        child_session_id: Uuid,
+        parent_session_id: Uuid,
+        run_id: Uuid,
+        expiry: i64,
+    ) -> Result<bool, DomainError> {
+        let content = format!(
+            "Managed capability for run {run_id} expired at {expiry} and could not be renewed; \
+             this seat cannot refresh its Gobby access."
+        );
+        let dedupe_key = expiry.to_string();
+        self.write_agent_recovery(AgentRecoveryNotice {
+            child_session_id,
+            parent_session_id,
+            run_id,
+            content: &content,
+            event: "capability_expired",
+            dedupe_key: Some(&dedupe_key),
+        })
+        .await
+    }
+
     /// Persist already-resolved rows atomically, then dispatch committed wakes.
     pub(crate) async fn persist_and_dispatch(
         &self,
