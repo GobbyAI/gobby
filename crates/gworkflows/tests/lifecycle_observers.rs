@@ -1470,3 +1470,1426 @@ async fn lifecycle_corpus_matches_order_overrides_and_agent_recovery() {
     .expect("completed fixture handoff stop");
     assert_eq!(handoff.response.decision, HookDecision::Allow);
 }
+// Red 9c. Branches of the six native observers that red 9b leaves unpinned. Every expected
+// value is the exact write-set the Python observer assigns, cited by path:line under
+// src/gobby/. At red, `observer_reads::observers` binds `ScriptedObservers::default()`, which
+// answers `Unchanged` with no reads.
+
+fn red9c_warn(used: &str, warn: &str, block: &str) -> String {
+    // workflows/observer_context_usage.py:489-496.
+    format!(
+        "Context is {used} tokens (warn {warn}; block {block}). Prepare a concise structured handoff. This warning repeats every turn and at the configured tool-call cadence."
+    )
+}
+
+fn red9c_block(used: &str, warn: &str, block: &str) -> String {
+    // workflows/observer_context_usage.py:499-507.
+    format!(
+        "Context is {used} tokens (warn {warn}; block {block}). Tool use is blocked until a handoff compacts the session. Call get_tool_schema(server_name=\"gobby-sessions\", tool_name=\"feedback\"), then gobby-sessions:feedback with observations=[] when there is nothing to report. Then call set_handoff last with a bounded handoff."
+    )
+}
+
+fn red9c_vars(value: serde_json::Value) -> Map<String, serde_json::Value> {
+    value.as_object().cloned().expect("fixture object")
+}
+
+// Red 9c. Skill instruction ledgers (workflows/observer_mcp.py:21-48, 51-263).
+#[tokio::test]
+async fn mcp_skill_ledgers_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let skills = |tool: &str, output: serde_json::Value, input: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-skills", "mcp_tool": tool, "tool_output": output, "tool_input": input}),
+        )
+    };
+    let none = Map::new();
+
+    // A completed get_skill page credits the skill name (:59-73, :149-178). The result's
+    // mappings are dropped from its summary (:359-365).
+    let loaded = skills(
+        "get_skill",
+        json!({"result": {"skill": {"name": "fixture-skill", "content": "body"}, "page": {"complete": true, "next_cursor": null}}}),
+        json!({}),
+    );
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &loaded, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+            "loaded_skills": ["fixture-skill"],
+        }))
+    );
+
+    // A held truthy non-list ledger becomes a one-item list before the append (:68-73).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &loaded,
+        &red9c_vars(json!({"loaded_skills": "fixture-held"})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+            "loaded_skills": ["fixture-held", "fixture-skill"],
+        }))
+    );
+
+    // An incomplete page credits nothing (:160-163).
+    let partial = skills(
+        "get_skill",
+        json!({"result": {"skill": {"name": "fixture-skill", "content": "body"}, "page": {"complete": true, "next_cursor": "c1"}}}),
+        json!({}),
+    );
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &partial, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+        }))
+    );
+
+    // get_skill_file credits the reference identity (:181-193;
+    // skills/instruction_requirements.py:22-41).
+    let reference = |path: &str| {
+        skills(
+            "get_skill_file",
+            json!({"result": {"file": {"skill_name": "fixture-skill", "path": path, "content": "x"}, "page": {"complete": true}}}),
+            json!({}),
+        )
+    };
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &reference("references/fixture.md"),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill_file"]},
+            "mcp_results": {"gobby-skills": {"get_skill_file": {}}},
+            "loaded_skill_references": ["fixture-skill:references/fixture.md"],
+        }))
+    );
+    // A path outside references/ is not an identity (instruction_requirements.py:31-40).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &reference("notes/fixture.md"),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill_file"]},
+            "mcp_results": {"gobby-skills": {"get_skill_file": {}}},
+        }))
+    );
+
+    // A batch page credits only identities whose content ends with their end marker, and
+    // records unavailable identities (:77-96, :107-137).
+    let batch = skills(
+        "get_skill",
+        json!({"result": {
+            "instructions": [
+                {"identity": "fixture-skill", "content": "text<!-- end: fixture-skill -->\n"},
+                {"identity": "fixture-skill:references/a.md", "content": "no marker"},
+            ],
+            "page": {"completed": ["fixture-skill", "fixture-skill:references/a.md"]},
+            "unavailable": [{"identity": "fixture-missing"}, {"identity": ""}],
+        }}),
+        json!({}),
+    );
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &batch, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"gobby-skills": ["get_skill"]},
+            "mcp_results": {"gobby-skills": {"get_skill": {}}},
+            "loaded_skills": ["fixture-skill"],
+            "unavailable_instructions": ["fixture-missing"],
+        }))
+    );
+
+    // An untracked (failed) call records a claimed-task extra the server reports missing
+    // (:42-48, :196-263).
+    let missing = skills(
+        "get_skill",
+        json!({"error": "fixture failure", "error_code": "not_found"}),
+        json!({"arguments": {"name": "fixture-extra"}}),
+    );
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &missing,
+        &red9c_vars(json!({"claimed_task_extra_skills": ["fixture-extra"]})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"unresolvable_claimed_task_extra_skills": ["fixture-extra"]}))
+    );
+    // Born-passing: a name that is not a claimed extra writes nothing (:207-208).
+    let (result, _) = observe(ScriptedReads::default(), Kind::Mcp, &missing, &none).await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9c. MCP result summaries and their bounds (workflows/observer_mcp.py:266-386).
+#[tokio::test]
+async fn mcp_result_caps_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let call = |server: &str, output: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": server, "mcp_tool": "fixture-tool", "tool_output": output}),
+        )
+    };
+    let none = Map::new();
+
+    // Failure fields first, then keys in order, at most 16 (:349-358).
+    let mut wide = Map::new();
+    for index in 0..20 {
+        wide.insert(format!("fixture-{index:02}"), json!(index));
+    }
+    wide.insert("status".into(), json!("ok"));
+    wide.insert("success".into(), json!(true));
+    let mut summary = Map::from_iter([
+        ("success".to_owned(), json!(true)),
+        ("status".to_owned(), json!("ok")),
+    ]);
+    for index in 0..14 {
+        summary.insert(format!("fixture-{index:02}"), json!(index));
+    }
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"result": wide})),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-server": ["fixture-tool"]},
+            "mcp_results": {"fixture-server": {"fixture-tool": summary}},
+        }))
+    );
+
+    // Strings over 256 characters, names over 128 and containers are dropped (:357-365).
+    let mut bounded = Map::new();
+    bounded.insert("fixture-long".into(), json!("x".repeat(257)));
+    bounded.insert("fixture-edge".into(), json!("y".repeat(256)));
+    bounded.insert("k".repeat(129), json!(1));
+    bounded.insert("fixture-list".into(), json!([1]));
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"result": bounded})),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-server": ["fixture-tool"]},
+            "mcp_results": {"fixture-server": {"fixture-tool": {"fixture-edge": "y".repeat(256)}}},
+        }))
+    );
+
+    // A non-mapping result summarizes to {}; a non-mapping output has no result (:277-287,
+    // :344-347).
+    for (output, expected) in [
+        (json!({"result": "fixture text"}), json!({})),
+        (json!("fixture plain"), json!(null)),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Mcp,
+            &call("fixture-server", output),
+            &none,
+        )
+        .await;
+        assert_eq!(
+            result,
+            changed(json!({
+                "mcp_calls": {"fixture-server": ["fixture-tool"]},
+                "mcp_results": {"fixture-server": {"fixture-tool": expected}},
+            }))
+        );
+    }
+
+    // A call already held in mcp_calls is not reassigned; only the summary is (:294-308, :329).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"result": {"ok": true}})),
+        &red9c_vars(json!({"mcp_calls": {"fixture-server": ["fixture-tool"]}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({"mcp_results": {"fixture-server": {"fixture-tool": {"ok": true}}}}))
+    );
+
+    // A server name over 128 characters is tracked without a summary (:310-314).
+    let long_server = "s".repeat(129);
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call(&long_server, json!({"result": {"ok": true}})),
+        &none,
+    )
+    .await;
+    let calls = Map::from_iter([(long_server.clone(), json!(["fixture-tool"]))]);
+    assert_eq!(result, changed(json!({"mcp_calls": calls})));
+
+    // Past 64 summaries the oldest are evicted, and an emptied server is removed (:369-386).
+    let mut older = Map::new();
+    for index in 0..63 {
+        older.insert(format!("fixture-tool-{index}"), json!(null));
+    }
+    let held = json!({"mcp_results": {
+        "fixture-a": {"fixture-oldest": null},
+        "fixture-b": older.clone(),
+    }});
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-c", json!({"result": {"ok": true}})),
+        &red9c_vars(held),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-c": ["fixture-tool"]},
+            "mcp_results": {"fixture-b": older, "fixture-c": {"fixture-tool": {"ok": true}}},
+        }))
+    );
+    // Within one server the first-inserted summary goes first.
+    let mut full = Map::new();
+    for index in 0..64 {
+        full.insert(format!("fixture-tool-{index}"), json!(null));
+    }
+    let mut kept = full.clone();
+    kept.remove("fixture-tool-0");
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-c", json!({"result": {"ok": true}})),
+        &red9c_vars(json!({"mcp_results": {"fixture-a": full}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "mcp_calls": {"fixture-c": ["fixture-tool"]},
+            "mcp_results": {"fixture-a": kept, "fixture-c": {"fixture-tool": {"ok": true}}},
+        }))
+    );
+
+    // Born-passing: a payload failure is not tracked (:280-292).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Mcp,
+        &call("fixture-server", json!({"success": false})),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9c. The handoff epoch at an after-tool event
+// (workflows/observer_context_usage.py:164-241, 244-354).
+#[tokio::test]
+async fn handoff_epoch_mid_turn_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let sessions = |tool: &str, output: serde_json::Value, input: serde_json::Value| {
+        let mut hook = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-sessions", "mcp_tool": tool, "tool_output": output, "tool_input": input}),
+        );
+        // A provider success, normalized into data by the shell observer before :265
+        // (workflows/observer_utils.py:76-89).
+        hook.metadata.insert("is_failure".into(), json!(false));
+        hook
+    };
+    let none = Map::new();
+
+    // get_handoff found resets the epoch (:259-262, :347-354); the band then reads no usage.
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &sessions(
+            "get_handoff",
+            json!({"success": true, "result": {"found": true}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_tool_calls_since_nudge": 0,
+            "context_compact_block_message": "",
+            "context_compact_handoff_unavailable": false,
+            "context_compact_handoff_delivery_failures": 0,
+            "context_compact_unknown_announced": false,
+            "context_compact_handoff_result": null,
+        }))
+    );
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // A non-retryable compaction failure marks the handoff unavailable and announces the
+    // failure message once (:213-241, :292-301, :510-517).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                context_used_tokens: Some(210_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Context,
+        &sessions(
+            "set_handoff",
+            json!({"success": true, "result": {"compacted": false, "reason": "fixture reason", "error_code": "no_compaction_command"}}),
+            json!({}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": "Context is 210k tokens. set_handoff could not compact (fixture reason). Hand off manually or run the CLI's own compact command.",
+            "context_compact_handoff_result": null,
+            "context_compact_handoff_unavailable": true,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // A pending clear-session attempt gates the band to none without a session read
+    // (:191-194, :303-309, :327-344).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &sessions(
+            "set_handoff",
+            json!({"success": true, "result": {"queued": true, "command_sent": true, "reason": "", "error": "fixture error"}}),
+            json!({"arguments": {"clear_session": true}}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_handoff_result": {"compacted": null, "reason": "fixture error", "attempt_pending": true},
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+
+    // A provider failure records nothing (:265-266); the band still reads no usage.
+    let mut failed = sessions(
+        "set_handoff",
+        json!({"success": true, "result": {"compacted": true}}),
+        json!({}),
+    );
+    failed.metadata.insert("is_failure".into(), json!(true));
+    let (result, _) = observe(ScriptedReads::default(), Kind::Context, &failed, &none).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+}
+
+// Red 9c. The handoff gate at turn start (workflows/observer_context_usage.py:83-161).
+#[tokio::test]
+async fn handoff_epoch_turn_start_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let reset = json!({
+        "context_compact_guidance_kind": "",
+        "context_compact_guidance_message": "",
+        "context_compact_mid_turn_pressure_band": "none",
+        "context_compact_tool_calls_since_nudge": 0,
+        "context_compact_block_message": "",
+        "context_compact_handoff_unavailable": false,
+        "context_compact_handoff_delivery_failures": 0,
+        "context_compact_unknown_announced": false,
+        "context_compact_handoff_result": null,
+    });
+
+    // A failed handoff with retry guidance announces it and clears the result (:119-127).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_result": {"compacted": false, "retry_guidance": "fixture retry"}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "failed",
+            "context_compact_guidance_message": "fixture retry",
+            "context_compact_handoff_result": null,
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+
+    // A delivery failure keeps its result (:124-125).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_result": {"delivery_failed": true, "retry_guidance": "fixture retry"}})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "failed",
+            "context_compact_guidance_message": "fixture retry",
+        }))
+    );
+
+    // A pending handoff resets the epoch (:116-118, :347-354).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_result": {"compacted": true}})),
+    )
+    .await;
+    assert_eq!(result, changed(reset.clone()));
+
+    // An unhosted terminal also resets a pending epoch, then writes the none band (:100-106).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({
+            "native_terminal_hosted": false,
+            "context_compact_handoff_result": {"compacted": true},
+        })),
+    )
+    .await;
+    assert_eq!(result, changed(reset));
+}
+
+// Red 9c. Turn-start context bands and thresholds (workflows/observer_context_usage.py:83-161,
+// 389-423, 489-521).
+#[tokio::test]
+async fn turn_start_context_bands_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let usage = |used: i64, window: Option<i64>| ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(used),
+            context_window: window,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let banded = |band: &str, block: &str, message: String| {
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 1,
+            "context_compact_mid_turn_pressure_band": band,
+            "context_compact_block_message": block,
+            "context_compact_guidance_kind": band,
+            "context_compact_guidance_message": message,
+        }))
+    };
+    let none = Map::new();
+
+    // Block writes the block message twice (:155-161, :432-437).
+    let block = red9c_block("260k", "200k", "256k");
+    let (result, _) = observe(usage(260_000, None), Kind::Context, &start, &none).await;
+    assert_eq!(result, banded("block", &block, block.clone()));
+
+    // An unavailable handoff downgrades block to warn (:153-154).
+    let (result, _) = observe(
+        usage(300_000, None),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"context_compact_handoff_unavailable": true})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        banded("warn", "", red9c_warn("300k", "200k", "256k"))
+    );
+
+    // Python round() is half to even: 202.5 rounds to 202 (:520-521).
+    let (result, _) = observe(usage(202_500, None), Kind::Context, &start, &none).await;
+    assert_eq!(
+        result,
+        banded("warn", "", red9c_warn("202k", "200k", "256k"))
+    );
+
+    // A small window scales by the 0.50/0.75 ratios (:407-414).
+    let (result, _) = observe(usage(60_000, Some(100_000)), Kind::Context, &start, &none).await;
+    assert_eq!(result, banded("warn", "", red9c_warn("60k", "50k", "75k")));
+
+    // An extended window uses the extended thresholds (:415-422).
+    let (result, _) = observe(
+        usage(260_000, Some(1_000_000)),
+        Kind::Context,
+        &start,
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        banded("warn", "", red9c_warn("260k", "250k", "300k"))
+    );
+
+    // Usage unknown for 10 turns announces once (:138-148).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"turns_since_compact": 9})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 10,
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_guidance_kind": "unknown",
+            "context_compact_guidance_message": "Context usage has been unknown for 10 non-plan turns. Call `gobby-sessions:set_handoff` with `clear_session=false` and a concise structured handoff at the next clean boundary.",
+            "context_compact_unknown_announced": true,
+        }))
+    );
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // Plan mode skips the read and writes the none band (:107, :129-131).
+    let (result, reads) = observe(
+        usage(300_000, None),
+        Kind::Context,
+        &start,
+        &red9c_vars(json!({"plan_mode": true})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+}
+
+// Red 9c. After-tool context pressure (workflows/observer_context_usage.py:164-241).
+#[tokio::test]
+async fn mid_turn_context_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let tool = event(HookEventType::AfterTool, SessionSource::Claude, json!({}));
+    let usage = |used: i64| ScriptedReads {
+        session: Read::Available(SessionRow {
+            context_used_tokens: Some(used),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let warn = red9c_warn("210k", "200k", "256k");
+    let blank = json!({
+        "context_compact_guidance_kind": "",
+        "context_compact_guidance_message": "",
+    });
+
+    // A failed session read keeps the blank guidance assigned before it (:174-175, :196-199).
+    let (result, reads) = observe(
+        ScriptedReads {
+            session: Read::Unavailable,
+            ..Default::default()
+        },
+        Kind::Context,
+        &tool,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, changed(blank.clone()));
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // A rising band announces and resets the counter (:226-241).
+    let (result, _) = observe(usage(210_000), Kind::Context, &tool, &Map::new()).await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": warn.clone(),
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // A held band below the cadence only counts (:231-236).
+    let (result, _) = observe(
+        usage(210_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_tool_calls_since_nudge": 1,
+        })),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 2,
+        }))
+    );
+
+    // The fifth call announces at the default cadence (:29, :234).
+    let (result, _) = observe(
+        usage(210_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_tool_calls_since_nudge": 4,
+        })),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": warn,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // Block always announces (:234).
+    let block = red9c_block("300k", "200k", "256k");
+    let (result, _) = observe(
+        usage(300_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"context_compact_mid_turn_pressure_band": "block"})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "block",
+            "context_compact_guidance_message": block.clone(),
+            "context_compact_mid_turn_pressure_band": "block",
+            "context_compact_block_message": block,
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // Below warn resets the counter (:227-229).
+    let (result, _) = observe(
+        usage(1_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"context_compact_tool_calls_since_nudge": 3})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+
+    // Plan mode and a compaction hold write the none band without a read (:187-194).
+    let mut held = event(HookEventType::AfterTool, SessionSource::Claude, json!({}));
+    held.metadata
+        .insert("_compaction_hold_open".into(), json!(true));
+    for (hook, vars) in [(&tool, json!({"mode_level": 0})), (&held, json!({}))] {
+        let (result, reads) = observe(usage(300_000), Kind::Context, hook, &red9c_vars(vars)).await;
+        assert_eq!(
+            result,
+            changed(json!({
+                "context_compact_guidance_kind": "",
+                "context_compact_guidance_message": "",
+                "context_compact_mid_turn_pressure_band": "none",
+                "context_compact_block_message": "",
+                "context_compact_tool_calls_since_nudge": 0,
+            }))
+        );
+        assert_eq!(reads, Vec::new());
+    }
+
+    // An unhosted terminal writes the none band (:179-181).
+    let (result, reads) = observe(
+        usage(300_000),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"native_terminal_hosted": false})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+
+    // A stale pending reset is cleared (:187-190, :200-201, :471-478).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Context,
+        &tool,
+        &red9c_vars(json!({"pending_context_reset": true, "turns_since_compact": 1})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "pending_context_reset": false,
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+}
+
+// Red 9c. Turn-start plan mode from the prompt and its precedence
+// (workflows/observer_plan_mode.py:64-145, 224-273, 320-470).
+#[tokio::test]
+async fn plan_prompt_markers_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe};
+
+    let prompt = |text: &str| {
+        event(
+            HookEventType::BeforeAgent,
+            SessionSource::Claude,
+            json!({"prompt": text}),
+        )
+    };
+    let none = Map::new();
+    let plan = json!({"plan_memory_write_nudge_fired": false, "plan_mode": true, "mode_level": 0});
+    let bypass = json!({"chat_mode": "bypass", "mode_level": 2});
+    let normal = json!({"chat_mode": "normal", "mode_level": 1});
+
+    // A plan indicator in a system reminder; plan is not persisted to chat_mode (:354-361).
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &prompt("<system-reminder>Plan mode is active</system-reminder>"),
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(plan.clone()));
+    assert_eq!(reads, vec![ReadCall::Session]);
+
+    // Conversation history is removed case-insensitively before any marker (:44-47, :329).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &prompt(
+            "<CONVERSATION-HISTORY id=\"x\"><system-reminder>Plan mode is active</system-reminder></conversation-history >\n<chat-mode status=\"act\">",
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(normal.clone()));
+
+    // Each marker family in its order (:363-461).
+    for (text, expected) in [
+        (
+            "<system-reminder>YOLO mode is active</system-reminder>",
+            bypass.clone(),
+        ),
+        (
+            "<system-reminder>Permission mode is default</system-reminder>",
+            normal.clone(),
+        ),
+        (
+            "<system-reminder>Exited Plan Mode</system-reminder>",
+            bypass.clone(),
+        ),
+        ("# Active Approval Mode: Plan", plan.clone()),
+        ("# Active Approval Mode: Execute", bypass.clone()),
+        ("<plan-mode status=\"active\">", plan.clone()),
+        ("<plan-mode status=\"approved\">", bypass.clone()),
+        ("<PLAN-MODE\tdraft>", plan.clone()),
+        ("<chat-mode status=\"yolo\">", bypass.clone()),
+        ("<chat-mode status=\"auto\">", bypass.clone()),
+        ("<chat-mode status=\"act\">", normal.clone()),
+    ] {
+        let (result, _) = observe(ScriptedReads::default(), Kind::Plan, &prompt(text), &none).await;
+        assert_eq!(result, changed(expected), "{text}");
+    }
+
+    // Workflow variables apply, then the markers apply over them (:129-145): chat_mode is
+    // written by the first and kept in the write-set.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &prompt("<system-reminder>Plan mode is active</system-reminder>"),
+        &red9c_vars(json!({"chat_mode": "normal"})),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "chat_mode": "normal",
+            "mode_level": 0,
+            "plan_memory_write_nudge_fired": false,
+            "plan_mode": true,
+        }))
+    );
+
+    // A structured chat_mode wins and is normalized (:93-104, :201-205).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &event(
+            HookEventType::BeforeAgent,
+            SessionSource::Claude,
+            json!({"chat_mode": "Accept-Edits", "prompt": "<plan-mode status=\"active\">"}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, changed(normal));
+
+    // A web-chat session persists its stored mode, plan included (:77-91).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                session_type: "web_chat".into(),
+                chat_mode: Some("plan".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Plan,
+        &prompt("<chat-mode status=\"act\">"),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "plan_memory_write_nudge_fired": false,
+            "plan_mode": true,
+            "chat_mode": "plan",
+            "mode_level": 0,
+        }))
+    );
+
+    // Born-passing: Codex tool events leave the mode to the transcript (:169-170).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &event(
+            HookEventType::BeforeTool,
+            SessionSource::Codex,
+            json!({"permission_mode": "plan"}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Red 9c. Git commit recognition through the commit observer, with no working directory
+// (workflows/observer_commits.py:49-96, 145-186; workflows/git_commit_parsing.py:52-188).
+#[tokio::test]
+async fn commit_recognition_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe};
+
+    let shell = |command: &str, output: &str| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_output": output}),
+        )
+    };
+    let committed = changed(json!({"task_has_commits": true, "_found_work_fix_commit_turn": true}));
+    let none = Map::new();
+    let line = "[main abc1234] fixture\n 1 file changed";
+
+    // Commands the parser reports, each with commit output (:157-175).
+    for command in [
+        "git commit -m fixture",
+        "cd fixture && git commit -am fixture",
+        "git -C fixture commit -m fixture",
+        "git -c user.name=fixture commit -m fixture",
+        "/usr/bin/git --no-pager commit -m fixture",
+        "FIXTURE=1 git commit -m fixture",
+        "bash -c 'git commit -m fixture'",
+        "echo $(git commit -m fixture)",
+        "echo git commit",
+        // Unscannable: the quote-stripped fallback finds a git word (git_commit_parsing.py:70-84).
+        "git commit -m 'unterminated",
+    ] {
+        let (result, reads) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(command, line),
+            &none,
+        )
+        .await;
+        assert_eq!(result, committed, "{command}");
+        assert_eq!(reads, Vec::new());
+    }
+
+    // A provider success with plain output is the fallback credit (:177-185).
+    let mut succeeded = shell("git commit -m fixture", " 1 file changed");
+    succeeded.metadata.insert("is_failure".into(), json!(false));
+    let (result, _) = observe(ScriptedReads::default(), Kind::Commit, &succeeded, &none).await;
+    assert_eq!(result, committed);
+
+    // close_task with a commit sha and a closed result links the commit (:49-96;
+    // observer_utils.py:15-28).
+    let close = |output: serde_json::Value, input: serde_json::Value| {
+        event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({"mcp_server": "gobby-tasks", "mcp_tool": "close_task", "tool_input": input, "tool_output": output}),
+        )
+    };
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &close(
+            json!({"result": {"closed": true}}),
+            json!({"arguments": {"commit_sha": "abc1234"}}),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(result, committed);
+
+    // A truthy non-mapping tool_input raises inside detect_commit_link (:67-68), an observer
+    // failure (observer_dispatch.py:78-89).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Commit,
+        &close(json!({"result": {"closed": true}}), json!("fixture text")),
+        &none,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: commands the parser does not report (git_commit_parsing.py:147-188).
+    for command in [
+        "git status",
+        "git log --grep commit",
+        "gitk commit",
+        "git -C commit status",
+        "# git commit -m fixture",
+        "cd fixture",
+        "echo 'unterminated",
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::Commit,
+            &shell(command, line),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{command}");
+    }
+
+    // Born-passing: a provider failure (:151-153), a no-op commit under success (:44-45), and
+    // close_task without a closed result (:79).
+    let mut failed = shell("git commit -m fixture", line);
+    failed.metadata.insert("is_failure".into(), json!(true));
+    let mut nothing = shell("git commit -m fixture", "nothing added to commit");
+    nothing.metadata.insert("is_failure".into(), json!(false));
+    let open = close(
+        json!({"result": {}}),
+        json!({"arguments": {"commit_sha": "abc1234"}}),
+    );
+    for hook in [&failed, &nothing, &open] {
+        let (result, _) = observe(ScriptedReads::default(), Kind::Commit, hook, &none).await;
+        assert_eq!(result, ObserverResult::Unchanged);
+    }
+}
+
+// Red 9c, ruling O2. The terminal observer's leading pop
+// (workflows/observer_terminal_hosting.py:10) is written as null when the key is held, and
+// not written when it is absent.
+#[tokio::test]
+async fn terminal_pop_writes_null_only_when_held() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, changed, event, observe};
+
+    let start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    let held = red9c_vars(json!({"native_terminal_hosted": true}));
+    let web_chat = || {
+        Read::Available(SessionRow {
+            session_type: "web_chat".into(),
+            ..Default::default()
+        })
+    };
+
+    // A held key and a non-terminal session: only the pop (:10, :16-17).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: web_chat(),
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &held,
+    )
+    .await;
+    assert_eq!(result, changed(json!({"native_terminal_hosted": null})));
+
+    // A held key with no session row: only the pop (:16-17).
+    let (result, _) = observe(ScriptedReads::default(), Kind::Terminal, &start, &held).await;
+    assert_eq!(result, changed(json!({"native_terminal_hosted": null})));
+
+    // A failed session read is the observer's failure (:16; observer_dispatch.py:78-89).
+    let (result, _) = observe(
+        ScriptedReads {
+            session: Read::Unavailable,
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &held,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+
+    // Born-passing: an absent key and no session row write nothing.
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::Terminal,
+        &start,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+// Red 9c, ruling S2. Observers read by the verified driver session id, never by the event's raw
+// `metadata._platform_session_id` (Python reads by the latter: workflows/hooks.py:302). Without
+// a driver id they read nothing and write nothing.
+
+// Red 9c (S2). The id every read asks for is the driver id passed in.
+#[tokio::test]
+async fn observer_reads_ask_the_verified_session_id() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ReadCall, ScriptedReads, SessionRow, changed, event, observe_as};
+    use uuid::Uuid;
+
+    let verified = Uuid::from_u128(777);
+    let raw = Uuid::from_u128(999);
+    let mut start = event(HookEventType::BeforeAgent, SessionSource::Claude, json!({}));
+    start
+        .metadata
+        .insert("_platform_session_id".into(), json!(raw.to_string()));
+
+    // Terminal hosting reads the session row, then the live target
+    // (workflows/observer_terminal_hosting.py:16-20).
+    let (result, reads, asked) = observe_as(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                session_type: "terminal".into(),
+                ..Default::default()
+            }),
+            terminal_live: Read::Available(true),
+            ..Default::default()
+        },
+        Kind::Terminal,
+        &start,
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(result, changed(json!({"native_terminal_hosted": true})));
+    assert_eq!(asked, vec![verified, verified]);
+    assert!(!asked.contains(&raw));
+    assert_eq!(reads, vec![ReadCall::Session, ReadCall::TerminalLive]);
+
+    // Context usage reads the session row (workflows/observer_context_usage.py:109-110, 357-364).
+    let (result, _, asked) = observe_as(
+        ScriptedReads {
+            session: Read::Available(SessionRow {
+                context_used_tokens: Some(210_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Kind::Context,
+        &start,
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_context_usage_turn_seq": 1,
+            "turns_since_compact": 1,
+            "context_compact_mid_turn_pressure_band": "warn",
+            "context_compact_block_message": "",
+            "context_compact_guidance_kind": "warn",
+            "context_compact_guidance_message": red9c_warn("210k", "200k", "256k"),
+        }))
+    );
+    assert_eq!(asked, vec![verified]);
+
+    // Plan resolution loads the session first (workflows/observer_plan_mode.py:71).
+    let (_, _, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::Plan,
+        &start,
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(asked, vec![verified]);
+}
+
+// Red 9c (S2). BORN-PASSING: without a driver id no observer reads or writes, so every kind
+// is `Unchanged` with no read and no id asked, whatever the event and reads would give.
+#[tokio::test]
+async fn observers_without_a_driver_session_read_nothing() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, SessionRow, event, observe_as};
+
+    let scripted = || ScriptedReads {
+        session: Read::Available(SessionRow {
+            session_type: "terminal".into(),
+            context_used_tokens: Some(300_000),
+            transcript_path: Some("fixture/rollout.jsonl".into()),
+            ..Default::default()
+        }),
+        terminal_live: Read::Available(true),
+        transcript: Read::Available(
+            "{\"type\":\"user\",\"message\":{\"content\":\"[Request interrupted by user]\"}}\n"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            Kind::Terminal,
+            event(HookEventType::BeforeAgent, SessionSource::Claude, json!({})),
+        ),
+        (
+            Kind::Context,
+            event(HookEventType::BeforeAgent, SessionSource::Claude, json!({})),
+        ),
+        (
+            Kind::Plan,
+            event(
+                HookEventType::BeforeTool,
+                SessionSource::Claude,
+                json!({"permission_mode": "plan"}),
+            ),
+        ),
+        (
+            Kind::Interrupt,
+            event(
+                HookEventType::Stop,
+                SessionSource::Claude,
+                json!({"transcript_path": "fixture/claude.jsonl"}),
+            ),
+        ),
+        (
+            Kind::Commit,
+            event(
+                HookEventType::AfterTool,
+                SessionSource::Claude,
+                json!({"tool_name": "Bash", "tool_input": {"command": "git commit -m fixture"}, "tool_output": "[main abc1234] fixture"}),
+            ),
+        ),
+        (
+            Kind::Mcp,
+            event(
+                HookEventType::AfterTool,
+                SessionSource::Claude,
+                json!({"mcp_server": "fixture-server", "mcp_tool": "fixture-tool", "tool_output": {"result": {"ok": true}}}),
+            ),
+        ),
+    ];
+    let held = red9c_vars(json!({"native_terminal_hosted": true}));
+    for (kind, hook) in &cases {
+        let (result, reads, asked) = observe_as(scripted(), *kind, hook, &held, None).await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+        assert_eq!(reads, Vec::new(), "{kind:?}");
+        assert_eq!(asked, Vec::<uuid::Uuid>::new(), "{kind:?}");
+    }
+}
+
+// Red 9c (S2). The staged-delivery handoff record (workflows/observer_context_usage.py:268-290)
+// binds to the verified driver id. DIFFERENCE: Python compares the payload's session with
+// `event.metadata.get("_platform_session_id")` (:274); under ruling S2 the raw metadata id
+// never binds.
+#[tokio::test]
+async fn staged_handoff_binds_the_verified_session() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ReadCall, ScriptedReads, changed, event, observe_as};
+    use uuid::Uuid;
+
+    let verified = Uuid::from_u128(777);
+    let raw = Uuid::from_u128(999);
+    let staged = |payload_session: Uuid| {
+        let mut hook = event(
+            HookEventType::AfterTool,
+            SessionSource::Claude,
+            json!({
+                "mcp_server": "gobby-sessions",
+                "mcp_tool": "set_handoff",
+                "tool_input": {},
+                "tool_output": {"success": true, "result": {
+                    "handoff_staged": true,
+                    "delivery_pending": true,
+                    "attempt_id": "fixture-attempt",
+                    "session_id": payload_session.to_string(),
+                    "clear_session": false,
+                }},
+            }),
+        );
+        // A provider success (workflows/observer_utils.py:76-89), and an unverified raw id.
+        hook.metadata.insert("is_failure".into(), json!(false));
+        hook.metadata
+            .insert("_platform_session_id".into(), json!(raw.to_string()));
+        hook
+    };
+
+    // The payload names the verified session: the staged record is written (:268-290), and its
+    // pending delivery gates the band to none with no session read (:191-194, :316-321).
+    let (result, reads, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::Context,
+        &staged(verified),
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_handoff_result": {
+                "handoff_staged": true,
+                "delivery_pending": true,
+                "attempt_id": "fixture-attempt",
+                "clear_session": false,
+            },
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+            "context_compact_tool_calls_since_nudge": 0,
+        }))
+    );
+    assert_eq!(reads, Vec::new());
+    assert_eq!(asked, Vec::<Uuid>::new());
+
+    // The payload names only the raw metadata id: no record (Python would record it, :274).
+    // The band then reads the verified session and finds no usage (:196-205).
+    let (result, reads, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::Context,
+        &staged(raw),
+        &Map::new(),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+    assert_eq!(reads, vec![ReadCall::Session]);
+    assert_eq!(asked, vec![verified]);
+
+    // A delivery failure already held for the same attempt keeps it (:277-283); the failed
+    // gate then reads the session and finds no usage.
+    let (result, _, _) = observe_as(
+        ScriptedReads::default(),
+        Kind::Context,
+        &staged(verified),
+        &red9c_vars(json!({"context_compact_handoff_result": {
+            "delivery_failed": true,
+            "attempt_id": "fixture-attempt",
+        }})),
+        Some(verified),
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "context_compact_guidance_kind": "",
+            "context_compact_guidance_message": "",
+            "context_compact_mid_turn_pressure_band": "none",
+            "context_compact_block_message": "",
+        }))
+    );
+}

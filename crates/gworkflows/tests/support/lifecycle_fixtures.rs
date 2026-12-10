@@ -41,6 +41,7 @@ pub trait Observers: Send + Sync {
         kind: ObservationKind,
         event: &'a HookEvent,
         variables: &'a Map<String, Value>,
+        session_id: Option<Uuid>,
     ) -> BoxFut<'a, ObserverResult>;
 }
 
@@ -77,6 +78,7 @@ impl Observers for ScriptedObservers {
         kind: ObservationKind,
         event: &'a HookEvent,
         variables: &'a Map<String, Value>,
+        _session_id: Option<Uuid>,
     ) -> BoxFut<'a, ObserverResult> {
         Box::pin(async move {
             self.reads
