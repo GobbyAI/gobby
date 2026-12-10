@@ -9,9 +9,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
@@ -42,6 +43,11 @@ use tokio::sync::Notify;
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
 const PEER: &str = "127.0.0.1:4100";
+const BREAK_GLASS_HEADER: &str = "x-gobby-break-glass";
+/// The break-glass credential every test home holds, generated once per test process.
+/// Python recorded the rows with every request authenticated as break-glass and no identity
+/// (`tests/servers/conftest.py` `authenticate_test_server`), so an unkeyed post presents it.
+static BREAK_GLASS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 const HOST: &str = "127.0.0.1:60887";
 /// The backend the proxy would reach; nothing listens there.
 const BACKEND: &str = "127.0.0.1:9";
@@ -131,7 +137,8 @@ fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDo
         .expect("auth state"),
     );
     let backend: SocketAddr = BACKEND.parse().expect("the backend address");
-    let mut state = FrontDoorState::new(backend, BackendState::Down, auth);
+    let mut state = FrontDoorState::new(backend, BackendState::Down, auth)
+        .with_credential_home(home.to_path_buf());
     state.context = Arc::new(context(home, parts));
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);
@@ -152,6 +159,10 @@ impl Home {
         if let Some(machine) = hub_machine {
             std::fs::write(path.join("machine_id"), machine).expect("the hub machine id");
         }
+        let break_glass = path.join("break_glass");
+        std::fs::write(&break_glass, BREAK_GLASS.as_str()).expect("the break-glass credential");
+        std::fs::set_permissions(&break_glass, std::fs::Permissions::from_mode(0o600))
+            .expect("an owner-only break-glass file");
         Self { _dir: dir, path }
     }
 
@@ -191,11 +202,19 @@ fn hook_post(envelope_id: &str, body: &Value, bearer: Option<&str>) -> Request<B
         ENVELOPE_HEADER,
         HeaderValue::from_str(envelope_id).expect("an envelope header"),
     );
-    if let Some(key) = bearer {
-        headers.insert(
-            "authorization",
-            HeaderValue::from_str(&format!("Bearer {key}")).expect("a bearer header"),
-        );
+    match bearer {
+        Some(key) => {
+            headers.insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {key}")).expect("a bearer header"),
+            );
+        }
+        None => {
+            headers.insert(
+                BREAK_GLASS_HEADER,
+                HeaderValue::from_str(&BREAK_GLASS).expect("a break-glass header"),
+            );
+        }
     }
     request
 }
