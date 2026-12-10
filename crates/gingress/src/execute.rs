@@ -577,3 +577,7 @@ impl Drop for Slot {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "execute/tests.rs"]
+mod tests;
