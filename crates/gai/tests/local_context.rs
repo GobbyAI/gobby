@@ -76,7 +76,7 @@ async fn public_base_normalization_preserves_context_identity() {
         .remove("fixture")
         .expect("fixture endpoint");
     endpoint.api_base = format!("{ORIGIN}/v1/?view=summary#metadata");
-    let route = LocalContextRoute::from_endpoint(MACHINE, "fixture", &endpoint, MODEL, None);
+    let route = LocalContextRoute::from_endpoint(MACHINE, "fixture", &endpoint, MODEL, None, None);
     // Exercise only public metadata addressing, keeping generation transport unchanged.
     if let Some(route) = route.clone() {
         fixture

@@ -1,12 +1,37 @@
 use std::collections::BTreeMap;
 
+use axum::http::HeaderValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::config::GenerationEndpoint;
 
-/// Public endpoint settings for observing one model, without credential material.
+/// An endpoint key reduced to what observation needs: its digest for identity and a
+/// sensitive bearer header for collectors. It has no Debug and keeps no copy of the key.
+#[derive(Clone)]
+pub struct LocalContextCredential {
+    digest: String,
+    authorization: HeaderValue,
+}
+
+impl LocalContextCredential {
+    /// None for an empty key or one that is not a valid header value.
+    pub fn from_key(key: &str) -> Option<Self> {
+        if key.is_empty() {
+            return None;
+        }
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+        authorization.set_sensitive(true);
+        Some(Self {
+            digest: hash(key),
+            authorization,
+        })
+    }
+}
+
+/// Endpoint settings for observing one model. A key appears only as its digest in the
+/// fingerprint and inside a sensitive Authorization header.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LocalContextRoute {
     pub(crate) machine_id: String,
@@ -18,6 +43,7 @@ pub struct LocalContextRoute {
     pub(crate) api_base: String,
     pub(crate) identity_base: String,
     pub(crate) is_local: bool,
+    pub(crate) authorization: Option<HeaderValue>,
 }
 
 impl LocalContextRoute {
@@ -28,6 +54,7 @@ impl LocalContextRoute {
         endpoint: &GenerationEndpoint,
         model_id: &str,
         instance_id: Option<&str>,
+        credential: Option<&LocalContextCredential>,
     ) -> Option<Self> {
         if [machine_id, endpoint_name, model_id]
             .iter()
@@ -64,7 +91,10 @@ impl LocalContextRoute {
         let identity_base = identity.as_str().trim_end_matches('/').to_owned();
         let payload = BTreeMap::from([
             ("api_base", json!(identity_base)),
-            ("credential", Value::Null),
+            (
+                "credential",
+                credential.map_or(Value::Null, |c| json!(c.digest)),
+            ),
             ("protocol", json!(endpoint.protocol)),
             ("wire_api", json!(endpoint.wire_api)),
         ]);
@@ -79,6 +109,7 @@ impl LocalContextRoute {
             api_base,
             identity_base,
             is_local,
+            authorization: credential.map(|c| c.authorization.clone()),
         })
     }
 

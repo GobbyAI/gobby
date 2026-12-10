@@ -39,6 +39,7 @@ pub(super) async fn collect(
 
 async fn request(
     host: &dyn AiHost,
+    route: &LocalContextRoute,
     method: Method,
     url: String,
     payload: Option<Value>,
@@ -46,6 +47,9 @@ async fn request(
     observation: &mut LocalContextObservation,
 ) -> Option<Value> {
     let mut headers = HeaderMap::new();
+    if let Some(authorization) = &route.authorization {
+        headers.insert(header::AUTHORIZATION, authorization.clone());
+    }
     let body = if let Some(payload) = payload {
         headers.insert(
             header::CONTENT_TYPE,
@@ -111,6 +115,7 @@ async fn catalog(
     );
     let Some(payload) = request(
         host,
+        route,
         Method::GET,
         format!("{base}/models"),
         None,
@@ -200,6 +205,7 @@ async fn lmstudio(
         .insert("api_base".into(), base.clone());
     let Some(payload) = request(
         host,
+        route,
         Method::GET,
         format!("{base}{PATH}"),
         None,
@@ -378,6 +384,7 @@ async fn ollama(
         .insert("api_base".into(), base.clone());
     let show = request(
         host,
+        route,
         Method::POST,
         format!("{base}/api/show"),
         Some(json!({"model": route.model_id})),
@@ -395,6 +402,7 @@ async fn ollama(
     }
     let Some(payload) = request(
         host,
+        route,
         Method::GET,
         format!("{base}/api/ps"),
         None,

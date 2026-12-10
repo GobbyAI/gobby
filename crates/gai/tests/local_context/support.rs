@@ -198,7 +198,7 @@ impl Fixture {
             .generation_endpoints()
             .remove("fixture")
             .expect("fixture endpoint");
-        LocalContextRoute::from_endpoint(MACHINE, "fixture", &endpoint, model, None)
+        LocalContextRoute::from_endpoint(MACHINE, "fixture", &endpoint, model, None, None)
             .expect("fixture context route")
     }
 }

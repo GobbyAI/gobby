@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, watch};
 use crate::{LocalStore, host::AiHost};
 
 pub use observation::{LocalContextInstance, LocalContextObservation};
-pub use route::LocalContextRoute;
+pub use route::{LocalContextCredential, LocalContextRoute};
 
 struct EndpointState {
     route: LocalContextRoute,

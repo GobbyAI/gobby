@@ -87,12 +87,16 @@ pub(super) async fn generate(
     if endpoint.api_base.is_empty() || endpoint.model.is_empty() {
         return Err(init_failure());
     }
-    // The key is read here and only placed into an Authorization header below.
+    // The key is read here, placed only into sensitive Authorization headers and hashed
+    // for the local-context identity, then dropped.
     let key = config
         .generation_endpoint_key(name, state.secrets())
         .await
         .map_err(|_| failed("generation endpoint credential is unavailable"))?;
     let auth = bearer(key.as_deref())?;
+    let credential = key
+        .as_deref()
+        .and_then(crate::local_context::LocalContextCredential::from_key);
     drop(key);
 
     let requested = resolve_model(attempt.model.as_deref(), &endpoint.model);
@@ -108,6 +112,7 @@ pub(super) async fn generate(
             &endpoint,
             &model,
             None,
+            credential.as_ref(),
         )
         && route.is_local
     {
