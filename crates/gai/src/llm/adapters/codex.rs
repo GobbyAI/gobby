@@ -20,6 +20,7 @@ pub(super) fn prepare(
     Invocation {
         args,
         stdin: Some(compose_prompt(request, true).into_bytes()),
+        stage: None,
         output: Output::LastMessage(output),
     }
 }

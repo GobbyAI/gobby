@@ -20,6 +20,8 @@ const ONE_SHOT_DIRECTIVE: &str = "Non-interactive one-shot request: answer direc
 pub(super) struct Invocation {
     pub args: Vec<OsString>,
     pub stdin: Option<Vec<u8>>,
+    /// Input held back until a matching stdout line arrives; `stdin` is then the first chunk.
+    pub stage: Option<gobby_core::child::StagedInput>,
     pub output: Output,
 }
 
@@ -54,8 +56,7 @@ impl Output {
 }
 
 pub(super) fn supports(provider: &str) -> bool {
-    // Claude must remain unavailable until its transport performs session setup before user input.
-    matches!(provider, "codex" | "droid" | "grok" | "agy")
+    matches!(provider, "claude" | "codex" | "droid" | "grok" | "agy")
 }
 
 pub(super) fn prepare(

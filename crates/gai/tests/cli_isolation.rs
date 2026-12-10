@@ -321,7 +321,7 @@ async fn cli_argv_and_environment_match_python() {
 
     let fixture = Fixture::new(
         "claude",
-        "launch *\nstdout {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"The synthetic fixture is ready.\",\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}\nread-stdin\nexit 0\n",
+        "launch *\nreply-json {\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$request_id\",\"response\":{}}}\nstdout {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"The synthetic fixture is ready.\",\"usage\":{\"input_tokens\":3,\"output_tokens\":7}}\nread-stdin\nexit 0\n",
     );
     let result = generate_raw(&fixture, "claude", "claude-sonnet-4-6", None).await;
     assert!(result.is_ok(), "claude generation succeeds");

@@ -44,6 +44,7 @@ pub(super) async fn generate(
     let Invocation {
         args,
         stdin,
+        stage,
         output,
     } = adapters::prepare(provider, request, model, cwd.path(), timeout_seconds)?;
     let prepared =
@@ -59,7 +60,13 @@ pub(super) async fn generate(
         leader_exit: LeaderExit::AwaitEof,
     };
     let cancel = CancelSignal::new();
-    let call = child::run(spec, limit, cancel.clone());
+    let run_cancel = cancel.clone();
+    let call = async move {
+        match stage {
+            Some(stage) => child::run_staged(spec, stage, limit, run_cancel).await,
+            None => child::run(spec, limit, run_cancel).await,
+        }
+    };
     tokio::pin!(call);
     let outcome = tokio::select! {
         outcome = &mut call => outcome,

@@ -13,6 +13,7 @@ pub(super) fn prepare(request: &TextGenerationRequest, model: Option<&str>) -> I
     Invocation {
         args,
         stdin: None,
+        stage: None,
         output: Output::Stdout,
     }
 }

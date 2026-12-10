@@ -1,7 +1,12 @@
 //! Ordinary Claude text request and result wire. Session setup is a separate transport concern.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
 
+use gobby_core::child::{LinePredicate, StagedInput};
 use serde_json::{Map, Value, json};
 
 use super::{Invocation, Output, model_arg};
@@ -27,11 +32,49 @@ pub(super) fn prepare(
         OsString::from("--input-format"),
         OsString::from("stream-json"),
     ]);
+    let (initialize, stage) = initialize(user_line(&request.prompt)?)?;
     Ok(Invocation {
         args,
-        stdin: Some(user_line(&request.prompt)?),
+        stdin: Some(initialize),
+        stage: Some(stage),
         output: Output::ClaudeResult,
     })
+}
+
+/// The SDK's initialize exchange (pinned SDK _internal/query.py:124, 231-279, 320-328): the
+/// control request goes first, and the user line follows only after the CLI's successful
+/// control response with the same request ID, within the SDK's 60 s bound.
+fn initialize(user: Vec<u8>) -> Result<(Vec<u8>, StagedInput), GenerationError> {
+    // The SDK's IDs are `req_<counter>_<4 random bytes as hex>`; this is the first request.
+    let random = RandomState::new().build_hasher().finish() & 0xffff_ffff;
+    let id = format!("req_1_{random:08x}");
+    let mut request = serde_json::to_vec(&json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": {"subtype": "initialize", "hooks": null},
+    }))
+    .map_err(|_| GenerationError::Failed("Could not encode Claude initialize request".into()))?;
+    request.push(b'\n');
+    let matches: LinePredicate = Arc::new(move |line: &[u8]| {
+        serde_json::from_slice::<Value>(line).is_ok_and(|event| {
+            event.get("type").and_then(Value::as_str) == Some("control_response")
+                && event.pointer("/response/subtype").and_then(Value::as_str) == Some("success")
+                && event
+                    .pointer("/response/request_id")
+                    .and_then(Value::as_str)
+                    == Some(id.as_str())
+        })
+    });
+    Ok((
+        request,
+        StagedInput {
+            rest: user,
+            bound: Duration::from_secs(60),
+            // The SDK's default stdout buffer limit (subprocess_cli.py:35, 1 MiB).
+            line_limit: 1024 * 1024,
+            matches,
+        },
+    ))
 }
 
 /// The ordinary user line; the transport must complete session setup before writing it.

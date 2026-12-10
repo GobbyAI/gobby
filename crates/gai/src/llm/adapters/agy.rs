@@ -37,6 +37,7 @@ pub(super) fn prepare(
     Ok(Invocation {
         args,
         stdin: None,
+        stage: None,
         output: Output::NonemptyStdout,
     })
 }
