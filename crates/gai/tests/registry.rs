@@ -435,6 +435,33 @@ async fn llm_status_without_audio_matches_python() {
                 .remove(audio)
                 .expect("Python audio status is present");
         }
+        // AGY's model list is no longer bundled (docs/port/record.md, debt:AI-1B).
+        let mut agy_bindings = expected_caps
+            .get_mut("text_generate")
+            .and_then(|capability| capability.get_mut("bindings"))
+            .and_then(Value::as_array_mut)
+            .expect("recorded text generation bindings")
+            .iter_mut()
+            .filter(|binding| {
+                binding["provider"] == "agy" && binding["capability"] == "text_generate"
+            });
+        let agy = agy_bindings
+            .next()
+            .expect("recorded AGY text generation binding");
+        assert_eq!(agy["strict_models"], json!(true));
+        agy["models"] = json!([]);
+        agy["strict_models"] = json!(false);
+        assert_eq!(
+            agy["metadata"]
+                .as_object_mut()
+                .expect("recorded AGY binding metadata")
+                .remove("model_catalog_source"),
+            Some(json!("bundled"))
+        );
+        assert!(
+            agy_bindings.next().is_none(),
+            "unique AGY text generation binding"
+        );
         assert_eq!(actual, expected, "recorded Python LLM status for {group}");
     }
 }
