@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use axum::http::{Method, Request};
 use bytes::Bytes;
-use gobby_core::admission::AgentClaims;
+use gobby_core::admission::{
+    AgentClaims, DispatchAuthority, InProcessDispatch, InProcessDispatchError,
+};
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{
     ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
@@ -40,6 +42,7 @@ use gobby_daemon::mcp::dispatch::PreDispatch;
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
+use gobby_daemon::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
@@ -106,6 +109,12 @@ pub(crate) struct Log {
     /// Each server a native list observed, with the session it was observed for.
     listed: Mutex<Vec<(String, String)>>,
     pub(crate) leases: AtomicUsize,
+    /// The bag's slot, filled as serve fills it: the table a nested call goes through.
+    pub(crate) slot: NativeToolsSlot,
+    /// The dispatch carrier each Native handler was given.
+    carriers: Mutex<Vec<Option<DispatchAuthority>>>,
+    /// The answer of each nested call the relay tool made.
+    nested: Mutex<Vec<Result<Value, InProcessDispatchError>>>,
 }
 
 impl Log {
@@ -149,6 +158,15 @@ impl Log {
     /// The principal each Native dispatch's tool context carried.
     pub(crate) fn principals(&self) -> Vec<Option<String>> {
         self.principals.lock().expect("the principal log").clone()
+    }
+
+    /// The carrier the `index`th Native handler was given.
+    pub(crate) fn carrier(&self, index: usize) -> Option<DispatchAuthority> {
+        self.carriers.lock().expect("the carrier log")[index].clone()
+    }
+
+    pub(crate) fn nested(&self) -> Vec<Result<Value, InProcessDispatchError>> {
+        self.nested.lock().expect("the nested log").clone()
     }
 
     pub(crate) fn callers(&self) -> Vec<Option<ToolCaller>> {
@@ -412,11 +430,22 @@ async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
 // ---------------------------------------------------------------------------------------
 // The Native fixture tools.
 
-/// The Native fixture tools, with [`CONFIG_WRITE`] among them when the flag is set.
-struct Family(Arc<Log>, bool);
+/// The Native fixture tools, with the extra tool among them when one is named.
+struct Family(Arc<Log>, Extra);
+
+/// The tool a fixture adds to the Native server, if any.
+#[derive(Clone, Copy, PartialEq)]
+enum Extra {
+    None,
+    ConfigWrite,
+    Relay,
+}
 
 /// The synthetic configuration write a configuring fixture adds to the Native server.
 pub(crate) const CONFIG_WRITE: &str = "config_write";
+
+/// The relay tool a relaying fixture adds to the Native server.
+pub(crate) const RELAY: &str = "relay_tool";
 
 fixture_args!(FixtureArgs { "a", "class", "machine_id", "user_id" });
 
@@ -449,8 +478,59 @@ impl Family {
                     .lock()
                     .expect("the caller log")
                     .push(context.caller);
+                log.carriers
+                    .lock()
+                    .expect("the carrier log")
+                    .push(context.dispatch_authority);
                 let result = answer(&arguments, context.principal.as_deref());
                 async move { Ok(result) }
+            },
+        )
+    }
+
+    /// The relay tool: logged as every Native tool is, it then calls `native_tool` in process
+    /// under the carrier it was given.
+    fn relay(log: &Arc<Log>) -> ToolDefinition {
+        let log = Arc::clone(log);
+        ToolDefinition::new(
+            RELAY,
+            "A REST fixture tool",
+            move |context: ToolContext, FixtureArgs(arguments)| {
+                let log = Arc::clone(&log);
+                log.note(format!("native {RELAY}"));
+                log.handed.lock().expect("the handed log").push((
+                    context.session_id.clone(),
+                    context.project_id.clone(),
+                    arguments,
+                ));
+                log.principals
+                    .lock()
+                    .expect("the principal log")
+                    .push(context.principal.clone());
+                log.callers
+                    .lock()
+                    .expect("the caller log")
+                    .push(context.caller.clone());
+                log.carriers
+                    .lock()
+                    .expect("the carrier log")
+                    .push(context.dispatch_authority.clone());
+                async move {
+                    let nested = match &context.dispatch_authority {
+                        Some(carrier) => {
+                            let arguments = json!({"a": "nested"});
+                            let Value::Object(arguments) = arguments else {
+                                unreachable!("an object literal")
+                            };
+                            log.slot
+                                .call(NATIVE, "native_tool", arguments, carrier)
+                                .await
+                        }
+                        None => Err(InProcessDispatchError::Unauthorized),
+                    };
+                    log.nested.lock().expect("the nested log").push(nested);
+                    Ok(json!({"success": true, "relayed": true}))
+                }
             },
         )
     }
@@ -495,11 +575,13 @@ impl ToolFamily for Family {
                 ),
             ]
             .into_iter()
-            .chain(self.1.then(|| {
-                Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
+            .chain(match self.1 {
+                Extra::None => None,
+                Extra::ConfigWrite => Some(Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
                     config_write(principal)
-                })
-            }))
+                })),
+                Extra::Relay => Some(Family::relay(&self.0)),
+            })
             .collect(),
         )
     }
@@ -559,7 +641,7 @@ impl AgentAuthority for EveryAgentLive {
 // The run database.
 
 pub(crate) struct Hub {
-    pool: Arc<Pool>,
+    pub(crate) pool: Arc<Pool>,
     pub(crate) runtime: tokio::runtime::Runtime,
     run: RunDatabase,
 }
@@ -762,27 +844,33 @@ impl Fixture {
     }
 
     pub(crate) async fn mounted(hub: &Hub, mount: GatewayMount) -> Self {
-        Self::built(hub, mount, None, false).await
+        Self::built(hub, mount, None, Extra::None).await
     }
 
     /// The native mount with the endpoint client's `slack` over a call's tool timeout and
     /// `route` deadline scaled down from 5 s and 30 s.
     pub(crate) async fn scaled(hub: &Hub, slack: Duration, route: Duration) -> Self {
-        Self::built(hub, GatewayMount::Native, Some((slack, route)), false).await
+        Self::built(hub, GatewayMount::Native, Some((slack, route)), Extra::None).await
     }
 
     /// The native mount with [`CONFIG_WRITE`] compiled Native and class A cookies verified
     /// against the hub.
     pub(crate) async fn configuring(hub: &Hub) -> Self {
-        Self::built(hub, GatewayMount::Native, None, true).await
+        Self::built(hub, GatewayMount::Native, None, Extra::ConfigWrite).await
+    }
+
+    /// The native mount with [`RELAY`] compiled Native.
+    pub(crate) async fn relaying(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, Extra::Relay).await
     }
 
     async fn built(
         hub: &Hub,
         mount: GatewayMount,
         deadlines: Option<(Duration, Duration)>,
-        config_write: bool,
+        extra: Extra,
     ) -> Self {
+        let config_write = extra == Extra::ConfigWrite;
         let log = Arc::new(Log::default());
         let worker = Worker {
             log: Arc::clone(&log),
@@ -791,12 +879,22 @@ impl Fixture {
         };
         let (driver, client) = worker.generation(7);
         let (publish, current) = watch::channel(Some(client));
-        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log), config_write))])
+        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log), extra))])
             .expect("the fixture family composes");
-        let entries = ["native_tool", "large_tool", "failing_tool", CONFIG_WRITE]
-            .into_iter()
-            .filter(|tool| config_write || *tool != CONFIG_WRITE)
-            .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
+        let entries = [
+            "native_tool",
+            "large_tool",
+            "failing_tool",
+            CONFIG_WRITE,
+            RELAY,
+        ]
+        .into_iter()
+        .filter(|tool| match *tool {
+            CONFIG_WRITE => extra == Extra::ConfigWrite,
+            RELAY => extra == Extra::Relay,
+            _ => true,
+        })
+        .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound");
@@ -832,10 +930,12 @@ impl Fixture {
         .with_proxy(serve_proxy(WorkerHandle::new(current), client));
         let mut extensions = Extensions::new();
         extensions.insert(tools);
+        extensions.insert(log.slot.clone());
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
         let mut handles = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished());
         handles.serve_pool = Some(Arc::clone(&hub.pool));
         let context = handles.install(extensions, mount, no_node_name()).await;
+        fill_native_tools(&context);
         let home = credential_home();
         let state = state_over(
             address,

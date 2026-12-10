@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:reader",
   "tags": [
-    "head:5d1d8fd166dce6df75d6d8c84ac66bc26eef7ce2"
+    "head:78bb69bc4bc7c1bc7c238dd4f1bae82e63732297"
   ],
   "ledger_key": "MCP gobby-tasks:suggest_next_task",
   "invocation": {
@@ -88,11 +88,7 @@
           "score": 145
         }
       ],
-      "recommended_skills": [
-        "gobby:references/tasks/overview.md",
-        "gobby:references/plan/expansion.md",
-        "gobby:references/source-control/overview.md"
-      ]
+      "recommended_skills": []
     }
   },
   "mask": []

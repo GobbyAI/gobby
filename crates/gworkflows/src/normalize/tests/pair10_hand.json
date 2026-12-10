@@ -1,0 +1,10 @@
+[
+  [["git", "apply", "sample.patch"], {"kind": "write", "paths": [], "write_paths": [], "repo_mutation": true, "extra": null, "navigation_paths": []}],
+  [["git", "apply", "--check", "sample.patch"], {"kind": "execute", "paths": [], "write_paths": [], "repo_mutation": false, "extra": null, "navigation_paths": []}],
+  [["git", "apply", "--stat", "sample.patch"], {"kind": "execute", "paths": [], "write_paths": [], "repo_mutation": false, "extra": null, "navigation_paths": []}],
+  [["git", "apply", "--summary", "sample.patch"], {"kind": "execute", "paths": [], "write_paths": [], "repo_mutation": false, "extra": null, "navigation_paths": []}],
+  [["git", "apply", "--help", "sample.patch"], {"kind": "execute", "paths": [], "write_paths": [], "repo_mutation": false, "extra": null, "navigation_paths": []}],
+  [["git", "apply", "--cached", "sample.patch"], {"kind": "write", "paths": [], "write_paths": [], "repo_mutation": true, "extra": null, "navigation_paths": []}],
+  [["git", "apply", "--index", "sample.patch"], {"kind": "write", "paths": [], "write_paths": [], "repo_mutation": true, "extra": null, "navigation_paths": []}],
+  [["git", "apply", "--numstat", "sample.patch"], {"kind": "execute", "paths": [], "write_paths": [], "repo_mutation": false, "extra": null, "navigation_paths": []}]
+]

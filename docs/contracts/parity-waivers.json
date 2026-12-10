@@ -28,6 +28,20 @@
       "behaviour": "With the worker down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row checks the credential before it looks at the worker (D84, ruling 876de85c).",
       "decision": "#25955",
       "replacement": "A request with a valid key still gets the typed 503 with retry-after 1. Callers: none in the product."
+    },
+    {
+      "id": "admin-lifecycle.restart.signed-bad-mac-worker-key-order",
+      "surface": "HTTP POST /api/admin/restart",
+      "behaviour": "Worker mode only (the runtime-signed family not running Native). A signed restart with a bad MAC gets 401 with Python's code and error, written as {code, error} where Python writes {error, code}: the worker decides the refusal and its canonical encoder sorts keys (94d0f71783), and gdaemon forwards that body (DR6-20 in docs/port/record.md). Case admin_restart_signed_bad_mac.",
+      "decision": "#25955",
+      "replacement": "Status, code and error text are identical; only member order differs, which a JSON object does not carry. In Native mode gdaemon decides the refusal itself and writes Python's order."
+    },
+    {
+      "id": "admin-lifecycle.restart.signed-replayed-nonce-worker-key-order",
+      "surface": "HTTP POST /api/admin/restart",
+      "behaviour": "Worker mode only (the runtime-signed family not running Native). A signed restart replaying a spent nonce gets 401 with Python's code and error, written as {code, error} where Python writes {error, code}: the worker decides the refusal and its canonical encoder sorts keys (94d0f71783), and gdaemon forwards that body (DR6-20 in docs/port/record.md). Case admin_restart_signed_replayed_nonce.",
+      "decision": "#25955",
+      "replacement": "Status, code and error text are identical; only member order differs, which a JSON object does not carry. In Native mode gdaemon decides the refusal itself and writes Python's order."
     }
   ]
 }

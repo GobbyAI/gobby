@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::cli_observe::RunWitness;
 use super::cli_send_policy::UNINSTALLED_HOME_KEY;
 use super::db_delta::Row;
 use super::{DriverError, shape};
@@ -350,7 +351,8 @@ pub(super) fn host_roots() -> Result<[(&'static str, String); 3], HostRootError>
 /// One CLI run: its `{exit, stdout, stderr}` response, whether its timeout expired, and the
 /// `{"tool", "argv"}` calls its stubbed external tools captured, which the sealed run reads from
 /// its sandbox's capture file ([`captured_argv`]), and the before and after rows of each
-/// `db_delta` entry's table that the sealed run read from its run database.
+/// `db_delta` entry's table that the sealed run read from its run database. A sealed run also
+/// carries the witness of the child it launched; a bare [`run_with_timeout`] result carries none.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CliRun {
     pub response: Value,
@@ -358,6 +360,7 @@ pub(super) struct CliRun {
     pub external_argv: Vec<Value>,
     pub file_effects: Vec<(usize, Value)>,
     pub db_snapshots: Vec<(Vec<Row>, Vec<Row>)>,
+    pub witness: Option<RunWitness>,
 }
 
 /// The case's `timeout_s` (a positive number), or [`CLI_TIMEOUT_SECONDS`] when it gives none.
@@ -559,5 +562,6 @@ pub(super) fn run_with_timeout(
         external_argv: Vec::new(),
         file_effects: Vec::new(),
         db_snapshots: Vec::new(),
+        witness: None,
     })
 }

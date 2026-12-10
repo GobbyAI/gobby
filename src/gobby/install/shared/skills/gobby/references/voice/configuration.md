@@ -19,8 +19,8 @@ load `gobby:references/config/updates.md` for the configuration write contract.
 5. Query voice status for the intended STT/TTS targets and warm through the
    browser controls before treating the configuration as operational.
 
-Default TTS is `chatterbox`; `crane` uses a manually managed service. Both use
-`tts_reference_audio`; Crane also requires a nonempty `tts_reference_text`.
+TTS defaults to `crane`, which uses a manually managed service. Configure
+`tts_reference_audio` and a nonempty `tts_reference_text`.
 Use the TTS topic for provider-specific validation and recovery.
 
 `voice.openai_compatible_audio` configures HTTP transcription/translation
@@ -36,4 +36,4 @@ changed values, then refresh models and verify status again.
 
 See [configuration](../../../../../../../../docs/guides/voice.md#configuration).
 
-_Version: 1.0.0_
+_Version: 1.0.1_

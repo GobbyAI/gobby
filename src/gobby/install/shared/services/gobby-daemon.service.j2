@@ -10,6 +10,7 @@ WorkingDirectory={{ working_directory }}
 Environment={{ ("HOME=" + home_dir)|systemd_quote }}
 Environment={{ ("PATH=" + path_env)|systemd_quote }}
 Environment={{ ("GOBBY_BACKEND_COMMAND=" + backend_command)|systemd_quote }}
+Environment={{ ("GOBBY_PACKAGE_WEB_DIR=" + package_web_dir)|systemd_quote }}
 Environment=GOBBY_SERVICE_LAUNCH=1
 {% set nonce_home = gobby_home if gobby_home else home_dir + "/.gobby" %}
 Environment={{ ("GOBBY_SERVICE_NONCE=" + nonce_home + "/gobby.pid.service-nonce")|systemd_quote }}

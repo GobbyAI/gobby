@@ -157,7 +157,7 @@ pub fn resolve_dir(
 }
 
 /// `Path.expanduser`: a leading `~` becomes the user's home directory.
-fn expand_user(env: &dyn Fn(&str) -> Option<String>, path: &Path) -> PathBuf {
+pub(crate) fn expand_user(env: &dyn Fn(&str) -> Option<String>, path: &Path) -> PathBuf {
     let Ok(rest) = path.strip_prefix("~") else {
         return path.to_path_buf();
     };

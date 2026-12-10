@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::admission::{AgentClaims, Refusal};
+use gobby_core::bootstrap::is_loopback_host;
 use gobby_core::route_family::BoxFut;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -253,7 +254,7 @@ impl Default for BrowserTestingRegistry {
 }
 
 /// Byte equality whose time depends only on the lengths, as `hmac.compare_digest`.
-pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
@@ -363,10 +364,8 @@ pub async fn decide(
 
 /// `request.url.hostname` as Starlette builds the URL: from the `Host` header when it
 /// parses with a valid port, otherwise from the listener's address, otherwise none.
-fn hostname(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
-    if let Some(parsed) = host.and_then(parse_host_header)
-        && parsed.port.is_none_or(valid_port)
-    {
+pub(crate) fn hostname(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
+    if let Some(parsed) = host.and_then(usable_host) {
         // `urlsplit(...).hostname`: brackets dropped, lowercased, empty reads as none.
         let bare = parsed
             .host
@@ -376,6 +375,33 @@ fn hostname(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
         return (!bare.is_empty()).then(|| bare.to_ascii_lowercase());
     }
     local.map(|address| address.ip().to_string())
+}
+
+/// `request.url.netloc` as Starlette builds the URL: a usable `Host` header as it was sent,
+/// otherwise the listener's address without its scheme's `default_port`, otherwise none.
+pub(crate) fn netloc(
+    host: Option<&str>,
+    local: Option<SocketAddr>,
+    default_port: u16,
+) -> Option<String> {
+    if let Some(host) = host.filter(|host| usable_host(host).is_some()) {
+        return Some(host.to_owned());
+    }
+    let address = local?;
+    let ip = match address.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    Some(if address.port() == default_port {
+        ip
+    } else {
+        format!("{ip}:{}", address.port())
+    })
+}
+
+/// The `Host` header Starlette builds a URL from: one that parses, with a valid port.
+fn usable_host(header: &str) -> Option<ParsedHost<'_>> {
+    parse_host_header(header).filter(|parsed| parsed.port.is_none_or(valid_port))
 }
 
 /// A `Host` header split as Starlette's `parse_host_header` splits it.
@@ -453,19 +479,6 @@ fn future_literal(inner: &str) -> bool {
 fn valid_port(port: &str) -> bool {
     let digits = port.trim_start_matches('0');
     digits.len() <= 5 && digits.parse::<u32>().unwrap_or(0) <= 65535
-}
-
-/// Python's `is_loopback_host`: `localhost`, or a loopback IP literal. An IPv4-mapped
-/// loopback address counts, as it does in Python 3.13 and later.
-fn is_loopback_host(host: &str) -> bool {
-    let stripped = host.trim();
-    if stripped.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = stripped.strip_prefix('[').unwrap_or(stripped);
-    let bare = bare.strip_suffix(']').unwrap_or(bare);
-    bare.parse::<IpAddr>()
-        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// What the front door does with a class B decision on one route.

@@ -345,6 +345,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FrameClient<S> {
         Self { stream }
     }
 
+    pub(crate) fn into_inner(self) -> S {
+        self.stream
+    }
+
     /// Send `Hello` and require a `Welcome` from `expected_epoch`.
     pub async fn handshake(
         &mut self,
@@ -395,12 +399,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FrameClient<S> {
 
     /// Read one frame; an oversized prefix is refused before the payload is read.
     pub async fn recv(&mut self) -> Result<ServerMessage, FrameError> {
-        let mut prefix = [0; LENGTH_PREFIX];
-        read_exact(&mut self.stream, &mut prefix).await?;
-        let mut payload = vec![0; validate_len(prefix)?];
-        read_exact(&mut self.stream, &mut payload).await?;
-        decode_payload(&payload)
+        Ok(self.recv_raw().await?.0)
     }
+
+    /// Read one frame with its payload as the host sent it, without the prefix.
+    pub async fn recv_raw(&mut self) -> Result<(ServerMessage, Vec<u8>), FrameError> {
+        recv_raw(&mut self.stream).await
+    }
+}
+
+pub(crate) async fn recv_raw(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> Result<(ServerMessage, Vec<u8>), FrameError> {
+    let mut prefix = [0; LENGTH_PREFIX];
+    read_exact(stream, &mut prefix).await?;
+    let mut payload = vec![0; validate_len(prefix)?];
+    read_exact(stream, &mut payload).await?;
+    Ok((decode_payload(&payload)?, payload))
 }
 
 async fn read_exact<S: AsyncRead + Unpin>(

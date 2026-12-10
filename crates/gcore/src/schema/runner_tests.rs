@@ -350,6 +350,8 @@ const GCODE_RLS_TABLES: [&str; 14] = [
 
 pub(super) struct ScratchDatabase {
     admin: Client,
+    /// The hub's maintenance URL, for reaping the principal roles this database marked.
+    maintenance_url: String,
     config: Config,
     name: String,
     owned_roles: Vec<String>,
@@ -357,6 +359,7 @@ pub(super) struct ScratchDatabase {
 
 impl ScratchDatabase {
     fn create(database_url: &str) -> anyhow::Result<(Self, Client)> {
+        let maintenance_url = gobby_test_support::hub_guard::maintenance_url(database_url);
         let config: Config = database_url.parse()?;
         let mut admin = config.connect(NoTls)?;
         let name = format!("gcore_schema_unit_{}", Uuid::new_v4().simple());
@@ -368,6 +371,7 @@ impl ScratchDatabase {
         Ok((
             Self {
                 admin,
+                maintenance_url,
                 config: scratch_config,
                 name,
                 owned_roles: Vec::new(),
@@ -406,6 +410,14 @@ impl Drop for ScratchDatabase {
                 "failed to remove owned test role {role}: {result:?}"
             );
         }
+        // Principal roles the dropped database issued are marked with its name; reclaim them.
+        let reaped =
+            gobby_test_support::database::reap_orphaned_principal_roles(&self.maintenance_url);
+        assert!(
+            reaped.is_ok() || std::thread::panicking(),
+            "failed to reap the principal roles of {}: {reaped:?}",
+            self.name
+        );
     }
 }
 
@@ -444,6 +456,42 @@ pub(super) fn scratch_database() -> anyhow::Result<Option<(ScratchDatabase, Clie
         Err(error) => return Err(error.into()),
     };
     ScratchDatabase::create(&database_url).map(Some)
+}
+
+#[test]
+fn scratch_drop_reaps_the_principal_roles_its_database_marked() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((mut database, client)) = scratch_database()? else {
+        return Ok(());
+    };
+    // The auth schema marks each role it issues with `<database>:<schema>`; plant one so.
+    let role = format!("gobby_agent_{}_1", Uuid::new_v4().simple());
+    database.admin.batch_execute(&format!(
+        "CREATE ROLE {role} NOLOGIN; COMMENT ON ROLE {role} IS '{}:gobby_agent_auth'",
+        database.name
+    ))?;
+    let mut probe_config = database.config.clone();
+    probe_config.dbname("postgres");
+    drop(client);
+    drop(database);
+
+    let mut probe = probe_config.connect(NoTls)?;
+    let survived: bool = probe
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+            &[&role],
+        )?
+        .get(0);
+    if survived {
+        probe.batch_execute(&format!("DROP ROLE IF EXISTS {role}"))?;
+    }
+    assert!(
+        !survived,
+        "a principal role the scratch database marked outlived it"
+    );
+    Ok(())
 }
 
 fn install_baseline(client: &mut Client) -> anyhow::Result<()> {

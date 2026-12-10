@@ -458,10 +458,6 @@ class VoiceWarmupMixin:
         if not unloaded:
             return
 
-        # MPS cache release lives in the TTS provider's unload(): calling
-        # torch.mps.empty_cache() here initialized the MPS allocator from
-        # scratch in processes that never loaded a model — the native-crash
-        # surface from incident #18196.
         gc.collect()
         logger.info("Voice models unloaded (%s) — memory reclaimed", ", ".join(unloaded))
 

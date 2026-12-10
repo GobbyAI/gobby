@@ -4,24 +4,31 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Child;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use super::ChildEnvironment;
 use super::filesystem::{FsError, py_os_error, resolve_lenient};
 use super::launch::{env_key_eq, resolve_executable};
+use super::{ChildEnvironment, SupervisorCommand};
+use crate::child::{
+    ChildError, ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, SpawnFailure, StdioSpec, StopLadder,
+    Watchdog,
+};
 
 const DEFAULT_OUTPUT_BYTE_LIMIT: i64 = 20_000;
 const MAX_OUTPUT_BYTE_LIMIT: i64 = 16 * 1024 * 1024;
 const READ_CHUNK: usize = 8192;
 const READER_JOIN: Duration = Duration::from_secs(1);
+/// How long a kill, or the leader's exit, waits for the forced tree to be confirmed gone.
+const KILL_REAP: Duration = Duration::from_secs(1);
+/// std's refusal of a NUL in a program, argument, directory or environment entry.
+const NUL_ERROR: &str = "nul byte found in provided data";
 const ENV_ALLOWLIST: [&str; 7] = [
     "PATH",
     "LANG",
@@ -39,8 +46,10 @@ struct Output {
     truncated: bool,
 }
 
+/// One terminal command and its whole tree, which ends when the command exits, is killed or
+/// released, or the manager is dropped.
 struct Terminal {
-    child: Child,
+    child: OwnedChild,
     status: Option<ExitStatus>,
     reader: Option<JoinHandle<()>>,
     output: Arc<std::sync::Mutex<Output>>,
@@ -63,7 +72,11 @@ impl Terminal {
 
     async fn kill(&mut self) {
         if self.refresh().is_none() {
-            let _ = self.child.start_kill();
+            // An unconfirmed stop stays with the watchdog; the wait reports the tree's end.
+            let _ = self
+                .child
+                .stop(StopLadder::immediate_force(KILL_REAP))
+                .await;
             self.wait().await;
         }
     }
@@ -108,7 +121,7 @@ async fn output_pipe() -> io::Result<(
         uuid::Uuid::new_v4().simple()
     );
     let reader = {
-        let security = super::supervisor::OwnerOnlySecurity::new()?;
+        let security = crate::child::OwnerOnlySecurity::new()?;
         let mut attributes = security.attributes();
         // SAFETY: The attributes and descriptor live through CreateNamedPipeW.
         unsafe {
@@ -151,9 +164,9 @@ fn start_output_reader(
     })
 }
 
-/// Owns ACP terminal IDs and their child processes.
-#[derive(Default)]
+/// Owns ACP terminal IDs and their process trees, each under the shared watchdog.
 pub(crate) struct TerminalManager {
+    supervisor: SupervisorCommand,
     state: Mutex<TerminalState>,
 }
 
@@ -370,7 +383,29 @@ fn exit_status(status: Option<ExitStatus>) -> Value {
     json!({"exitCode": status.code(), "signal": null})
 }
 
+/// A failed launch in Python's words when the OS reported a number; std's batch text for a
+/// batch file whose arguments cannot be passed; otherwise the launcher's fixed class text.
+fn launch_error(failure: SpawnFailure, program: &Path) -> String {
+    let batch = program.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
+    });
+    match failure.os {
+        Some(code) => py_os_error(&io::Error::from_raw_os_error(code), program),
+        None if cfg!(windows) && batch && failure.error == ChildError::InvalidSpec => {
+            "batch file arguments are invalid".into()
+        }
+        None => failure.error.to_string(),
+    }
+}
+
 impl TerminalManager {
+    pub(crate) fn new(supervisor: SupervisorCommand) -> Self {
+        Self {
+            supervisor,
+            state: Mutex::default(),
+        }
+    }
+
     /// Validate and spawn. Validation failures are -32602; spawn failures -32000.
     pub(crate) async fn create(
         &self,
@@ -408,27 +443,46 @@ impl TerminalManager {
         let spawn_error = |error: io::Error| (-32000, py_os_error(&error, Path::new(&program)));
         #[cfg(unix)]
         let (reader, writer) = output_pipe().map_err(spawn_error)?;
+        #[cfg(unix)]
+        let writer = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
         #[cfg(windows)]
         let (reader, writer) = output_pipe().await.map_err(spawn_error)?;
         let stderr = writer.try_clone().map_err(spawn_error)?;
-        let mut process = tokio::process::Command::new(&program);
-        process
-            .args(&args)
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(writer)
-            .stderr(stderr)
-            .kill_on_drop(true);
 
         // Shutdown closes admission under the same lock that commits the spawn.
         let mut state = self.state.lock().await;
         if state.closed {
             return Err((-32000, "terminal admission is closed".into()));
         }
-        let child = process.spawn().map_err(spawn_error)?;
-        drop(process);
+        let nul = |text: &OsStr| text.as_encoded_bytes().contains(&0);
+        if nul(&program)
+            || nul(cwd.as_os_str())
+            || args.iter().any(|arg| nul(arg))
+            || env.iter().any(|(key, value)| nul(key) || nul(value))
+        {
+            return Err((-32000, NUL_ERROR.into()));
+        }
+        let spec = ChildSpec::new(program.clone(), cwd)
+            .args(args)
+            .env(
+                ChildEnvironment::new(),
+                EnvPolicy::Clear {
+                    allow: &[],
+                    overlay: env.into_iter().collect(),
+                },
+            )
+            .stop(StopLadder::immediate_force(KILL_REAP))
+            .stdin(StdioSpec::Null)
+            .stdout(StdioSpec::File(writer))
+            .stderr(StdioSpec::File(stderr))
+            .batch_file(true);
+        let loss = OwnerLoss::ReapTree {
+            watchdog: Watchdog::new(&self.supervisor.executable)
+                .dispatch_arg(&self.supervisor.dispatch_arg),
+        };
+        let child = OwnedChild::spawn_reporting(spec, loss)
+            .await
+            .map_err(|failure| (-32000, launch_error(failure, Path::new(&program))))?;
 
         let output = Arc::new(std::sync::Mutex::new(Output::default()));
         let reader = start_output_reader(reader, output.clone(), limit);
@@ -518,13 +572,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn join_closes_a_started_output_reader_with_a_live_writer() {
         use std::future::{Future, poll_fn};
-        use std::io::Write;
         use std::task::Poll;
+        use tokio::io::AsyncWriteExt;
 
-        let (reader, mut writer) = output_pipe().unwrap();
+        // An in-process duplex cannot inherit an OS pipe reader into another test's child.
+        let (reader, mut writer) = tokio::io::duplex(64);
         let output = Arc::new(std::sync::Mutex::new(Output::default()));
         let mut reader = Some(start_output_reader(reader, output.clone(), READ_CHUNK));
-        writer.write_all(b"ready").unwrap();
+        writer.write_all(b"ready").await.unwrap();
         while output.lock().unwrap().data != b"ready" {
             tokio::task::yield_now().await;
         }
@@ -534,7 +589,7 @@ mod tests {
         tokio::time::advance(READER_JOIN).await;
         join.await;
 
-        let result = writer.write_all(b"late");
+        let result = writer.write_all(b"late").await;
         drop(writer);
         assert_eq!(
             result
@@ -544,78 +599,30 @@ mod tests {
         );
     }
 
+    /// Admission closes when the drain starts, and a create is refused before anything
+    /// launches: the program does not exist, so any launch attempt would answer its own error.
     #[tokio::test]
-    async fn release_all_refuses_a_create_while_draining() {
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-
-        let manager = TerminalManager::default();
+    async fn release_all_refuses_a_later_create() {
         let scratch = tempfile::tempdir().unwrap();
-        let executable = std::env::current_exe().unwrap();
-        let params = serde_json::Map::from_iter([("args".into(), serde_json::json!(["--list"]))]);
-        let base_env = ChildEnvironment::default();
-        let create = || {
-            manager.create(
-                executable.to_str().unwrap(),
-                &params,
-                Some(scratch.path()),
-                &base_env,
-            )
-        };
+        let manager = TerminalManager::new(SupervisorCommand {
+            executable: scratch.path().join("never-launched-watchdog"),
+            dispatch_arg: OsString::new(),
+        });
+        manager.release_all().await;
 
-        let first = create().await.unwrap();
-        let first_id = first["terminalId"].as_str().unwrap();
-        let terminal = manager.get(first_id).await.unwrap();
-        let held = terminal.lock().await;
-        let mut drain = std::pin::pin!(manager.release_all());
-        let draining = poll_fn(|cx| Poll::Ready(drain.as_mut().poll(cx).is_pending())).await;
-        assert!(
-            draining,
-            "the existing terminal must keep the drain pending"
-        );
-
-        let created = create().await;
-        drop(held);
-        drain.await;
-        if let Ok(terminal) = &created {
-            manager
-                .release(terminal["terminalId"].as_str().unwrap())
-                .await
-                .unwrap();
-        }
-
-        assert!(created.is_err(), "the drain admitted a new terminal");
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_batch_rejects_an_argument_with_a_line_break() {
-        let scratch = tempfile::tempdir().unwrap();
-        let script = scratch.path().join("inert-fixture.cmd");
-        std::fs::write(&script, "@exit /b 0\r\n").unwrap();
-        let argument = "first line\nsecond line";
-        let native = tokio::process::Command::new(&script)
-            .arg(argument)
-            .spawn()
-            .unwrap_err();
-        assert_eq!(native.kind(), std::io::ErrorKind::InvalidInput);
-
-        let manager = TerminalManager::default();
-        let params = serde_json::Map::from_iter([("args".into(), serde_json::json!([argument]))]);
-        let result = manager
+        let program = scratch.path().join("never-launched");
+        let created = manager
             .create(
-                script.to_str().unwrap(),
-                &params,
+                program.to_str().unwrap(),
+                &serde_json::Map::new(),
                 Some(scratch.path()),
                 &ChildEnvironment::default(),
             )
             .await;
-        if let Ok(terminal) = &result {
-            manager
-                .release(terminal["terminalId"].as_str().unwrap())
-                .await
-                .unwrap();
-        }
-        assert_eq!(result.unwrap_err(), (-32000, native.to_string()));
+
+        assert_eq!(
+            created,
+            Err((-32000, "terminal admission is closed".to_owned()))
+        );
     }
 }

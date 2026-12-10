@@ -25,10 +25,10 @@ fn cargo_features_define_public_boundary() {
         r#"falkor = ["dep:redis"]"#,
         r#"qdrant = ["dep:reqwest", "dep:urlencoding"]"#,
         r#"indexing = ["dep:ignore"]"#,
-        "search = []",
+        r#"search = ["dep:icu_casemap"]"#,
         "graph-analytics = []",
         r#"ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]"#,
-        r#"full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]"#,
+        r#"full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]"#,
         r#"serde = { version = "1", features = ["derive"] }"#,
         r#"thiserror = "2""#,
         r#"postgres = { version = "0.19", optional = true, features = ["with-uuid-1"] }"#,
@@ -46,6 +46,7 @@ fn cargo_features_define_public_boundary() {
         r#"ignore = { version = "0.4", optional = true }"#,
         r#"sha2 = "0.11""#,
         r#"urlencoding = { version = "2", optional = true }"#,
+        r#"icu_casemap = { version = "~2.1", optional = true }"#,
     ] {
         assert!(
             manifest.contains(expected),
