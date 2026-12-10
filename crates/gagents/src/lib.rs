@@ -7,5 +7,6 @@ pub mod admission;
 pub mod effects;
 pub mod family;
 pub mod runs;
+pub mod workspaces;
 
 pub use family::{AGENTS, AgentsFamily, CHECKOUTS, CheckoutsFamily};

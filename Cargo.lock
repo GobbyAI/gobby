@@ -2496,6 +2496,7 @@ version = "0.5.0"
 dependencies = [
  "axum",
  "gobby-core",
+ "gobby-templates",
  "serde_json",
  "uuid",
 ]
