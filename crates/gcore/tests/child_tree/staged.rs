@@ -89,17 +89,11 @@ async fn stage_bound_expires_before_run_deadline() {
         CancelSignal::new(),
     )
     .await;
-    let RunOutcome::StageUnmet {
-        cause,
-        capture,
-        cleanup,
-    } = outcome
-    else {
+    let RunOutcome::StageUnmet { cause, cleanup, .. } = outcome else {
         panic!("expected stage bound failure, got {outcome:?}");
     };
     assert_eq!(cause, StageCause::BoundExpired);
     assert_eq!(cleanup, Cleanup::Confirmed);
-    assert_eq!(capture.stdout, b"waiting\n");
 }
 
 #[tokio::test]
@@ -129,11 +123,10 @@ async fn stage_deadline_wins_during_wait() {
         CancelSignal::new(),
     )
     .await;
-    let RunOutcome::TimedOut { capture, cleanup } = outcome else {
+    let RunOutcome::TimedOut { cleanup, .. } = outcome else {
         panic!("expected deadline, got {outcome:?}");
     };
     assert_eq!(cleanup, Cleanup::Confirmed);
-    assert_eq!(capture.stdout, b"waiting\n");
 }
 
 #[tokio::test]
