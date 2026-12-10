@@ -108,6 +108,7 @@ pub const NO_RECIPIENTS: &str = "no_recipients";
 
 const SYSTEM_SENDER_REFUSAL: &str = "Only daemon-owned execution can send as the system session.";
 const SPAWNED_SENDER_REFUSAL: &str = "Spawned agents can send messages only as their own session.";
+const SESSION_SENDER_REFUSAL: &str = "Sessions can send messages only as their own session.";
 const NO_RECIPIENTS_ERROR: &str = "No recipients matched the target selector.";
 
 /// Serializes the system session bootstrap (Python `SystemSessionBootstrap`), with the key
@@ -233,10 +234,17 @@ impl MessagingService {
         if from_session == system && !daemon_owned {
             return Ok(refused(SENDER_MISMATCH, SYSTEM_SENDER_REFUSAL));
         }
-        if let ToolCaller::Agent { session_id, .. } = &caller
+        // A bearer sends only as the session it names, and an unparsed one proves none.
+        // Python admits a session bearer's claim; native refuses it (#26208, D84).
+        let own_session = match &caller {
+            ToolCaller::Agent { session_id, .. } => Some((session_id, SPAWNED_SENDER_REFUSAL)),
+            ToolCaller::Session { session_id, .. } => Some((session_id, SESSION_SENDER_REFUSAL)),
+            _ => None,
+        };
+        if let Some((session_id, refusal)) = own_session
             && session_id.parse::<Uuid>().ok() != Some(from_session)
         {
-            return Ok(refused(SENDER_MISMATCH, SPAWNED_SENDER_REFUSAL));
+            return Ok(refused(SENDER_MISMATCH, refusal));
         }
 
         let Resolution {
