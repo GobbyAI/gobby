@@ -50,7 +50,7 @@ async def code_index_maintenance_loop(
     Args:
         context: CodeIndexContext (provides storage access).
         shutdown_flag: Event that signals shutdown.
-        interval: Seconds between maintenance runs.
+        interval: Seconds to wait before each maintenance run, the first included.
         summarizer: Optional SymbolSummarizer for generating summaries.
         symbol_summary_batch_size: Max symbols to summarize per pass.
         community_labeler: Optional CommunityLabeler for naming import communities.
@@ -64,12 +64,24 @@ async def code_index_maintenance_loop(
         if shutdown_flag is not None and shutdown_flag.is_set():
             break
 
+        # Wait for interval or shutdown before every pass, the first included, so a worker
+        # boot never starts a full reindex at once.
         active_interval = interval
+        if capture_config is not None:
+            active_interval = capture_config().maintenance_interval_seconds
+        if shutdown_flag is not None:
+            try:
+                await asyncio.wait_for(shutdown_flag.wait(), timeout=active_interval)
+                break  # Shutdown signaled
+            except TimeoutError:
+                pass  # Normal timeout, run the pass
+        else:
+            await asyncio.sleep(active_interval)
+
         summary_batch = symbol_summary_batch_size
         label_batch = community_label_batch_size
         if capture_config is not None:
             active = capture_config()
-            active_interval = active.maintenance_interval_seconds
             summary_batch = active.symbol_summary.batch_size
             label_batch = active.community_label.batch_size
 
@@ -84,16 +96,6 @@ async def code_index_maintenance_loop(
             )
         except Exception as e:
             logger.exception("Code index maintenance error: %s", e)
-
-        # Wait for interval or shutdown
-        if shutdown_flag is not None:
-            try:
-                await asyncio.wait_for(shutdown_flag.wait(), timeout=active_interval)
-                break  # Shutdown signaled
-            except TimeoutError:
-                pass  # Normal timeout, loop again
-        else:
-            await asyncio.sleep(active_interval)
 
     logger.info("Code index maintenance loop stopped")
 

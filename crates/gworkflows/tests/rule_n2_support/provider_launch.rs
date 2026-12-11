@@ -1,29 +1,39 @@
 use gobby_workflows::normalize::python_source::{
     DepthLimit, ModuleAst, PythonSourceError, parse_module, parse_module_with_parser,
 };
+use gobby_workflows::normalize::{
+    LaunchVerdict as Verdict, PythonParser as Parser, provider_launch_verdict,
+};
 use ruff_python_parser::{ParseOptions, parse_unchecked};
 use serde_json::Value;
 
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    Allow,
-    DirectLaunch,
-    OpaqueShell,
-    LaunchDepth,
-    InspectedLength,
-    Python(PythonSourceError),
-}
-
-type Parser = fn(&str) -> Result<ModuleAst, PythonSourceError>;
 type Launch = fn(tool: &str, command: &str, initial_depth: usize, parse: Parser) -> Verdict;
-const LAUNCH: Option<Launch> = None;
+const LAUNCH: Option<Launch> = Some(provider_launch_verdict);
 const LAUNCH_ENTRY: &str = "gobby.hooks.provider_launch_guard.blocks_direct_provider_launch";
 const DIRECT_ROW: &str = "entry-blocks_direct_provider_launch";
 const PYTHON_314: &str = include_str!("../fixtures/rule_n2/python_source_3_14.json");
 const PYTHON_313: &str = include_str!("../fixtures/rule_n2/python_source_3_13.json");
+/// Lane-local waivers for verdicts stricter than Python's guard.
+const PARSE_REFUSAL: &str = "provider-launch.inline-python-parse-refusal";
+const SHORT_LOOPS: &str = "provider-launch.zsh-short-loops";
 
 fn require_launch() -> Launch {
     LAUNCH.expect("missing RULE-N2 provider launch guard")
+}
+
+/// A row that departs from Python's verdict cites a waiver entry the lane holds.
+fn waived(id: &str) {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/rule_n2/waivers.json")).expect("waivers");
+    let entries = fixture["waivers"].as_array().expect("waiver entries");
+    assert!(
+        entries.iter().any(|entry| entry["id"] == id),
+        "missing lane waiver {id}"
+    );
+}
+
+fn nested_repeat(count: usize) -> String {
+    "repeat 1 ".repeat(count) + "echo sample"
 }
 
 fn oracle_case<'a>(rows: &'a Value, collection: &str, id: &str) -> &'a Value {
@@ -133,6 +143,69 @@ fn provider_launch_vectors_equal() {
             "{command}"
         );
     }
+
+    // Python's guard reads through one for/foreach loop at the head of a command.
+    for (command, expected) in [
+        (format!("for x (1) sh -c '{direct}'"), Verdict::DirectLaunch),
+        (
+            format!("foreach x (1) sh -c '{direct}'"),
+            Verdict::DirectLaunch,
+        ),
+        (
+            format!("echo '{direct}' | for x (1) sh"),
+            Verdict::DirectLaunch,
+        ),
+        ("for x (1) echo sample".to_owned(), Verdict::Allow),
+        ("foreach x (1) echo sample".to_owned(), Verdict::Allow),
+        ("echo sample | for x (1) sh".to_owned(), Verdict::Allow),
+    ] {
+        assert_eq!(
+            launch(tool, &command, 0, parse_module),
+            expected,
+            "{command}"
+        );
+    }
+
+    // Python's guard read no repeat loop or nested loop and allowed these.
+    waived(SHORT_LOOPS);
+    for command in [
+        format!("repeat 1 sh -c '{direct}'"),
+        format!("echo '{direct}' | repeat 1 sh"),
+        format!("for x (1) for x (1) sh -c '{direct}'"),
+    ] {
+        assert_eq!(
+            launch(tool, &command, 0, parse_module),
+            Verdict::DirectLaunch,
+            "{command}"
+        );
+    }
+
+    // A fed-stdin source Python's guard parses keeps its launch verdict.
+    let body = process_call(direct);
+    for command in [
+        format!("printf '%s\\n' '{body}' | python3"),
+        format!("python3 <<< '{body}'"),
+        format!("python3 <<'EOF'\n{body}\nEOF"),
+    ] {
+        assert_eq!(
+            launch(tool, &command, 0, parse_module),
+            Verdict::DirectLaunch,
+            "{command}"
+        );
+    }
+
+    // A fed-stdin source keeps Python's allow, even where Ruff cannot parse it.
+    for command in [
+        "printf '%s\\n' 'import os' | python3",
+        "python3 <<< 'def (:'",
+        "python3 <<'EOF'\ndef (:\nEOF",
+    ] {
+        assert_eq!(
+            launch(tool, command, 0, parse_module),
+            Verdict::Allow,
+            "{command}"
+        );
+    }
 }
 
 #[test]
@@ -182,6 +255,8 @@ fn launch_refuses_any_ruff_parse_error() {
     let Err(injected @ PythonSourceError::Syntax { .. }) = injected_ruff_rejection(accepted) else {
         panic!("injected Ruff error must have a syntax reason");
     };
+    // Python's guard allowed the CPython SyntaxError.
+    waived(PARSE_REFUSAL);
     let accepted_command = inline_python(accepted);
     assert_eq!(
         launch("Bash", &inline_python(invalid), 0, parse_module),
@@ -266,6 +341,27 @@ fn provider_launch_bounds_are_exact() {
             "{depth}"
         );
     }
+    // Each short-loop prefix is one launch level; Python's guard allowed both depths.
+    waived(SHORT_LOOPS);
+    for (count, expected) in [(24, Verdict::Allow), (25, Verdict::LaunchDepth)] {
+        assert_eq!(
+            launch("Bash", &nested_repeat(count), 0, parse_module),
+            expected,
+            "{count} nested repeat prefixes"
+        );
+    }
+    // A repeat first makes every later loop list a counted prefix: 24 here, then 25.
+    let mixed = "repeat 1 for x (1) ".repeat(12) + "echo sample";
+    for (command, expected) in [
+        (mixed.clone(), Verdict::Allow),
+        (format!("repeat 1 {mixed}"), Verdict::LaunchDepth),
+    ] {
+        assert_eq!(
+            launch("Bash", &command, 0, parse_module),
+            expected,
+            "mixed repeat and for prefixes"
+        );
+    }
     for (length, expected) in [
         (131_071, Verdict::Allow),
         (131_072, Verdict::Allow),
@@ -277,6 +373,29 @@ fn provider_launch_bounds_are_exact() {
             launch("Bash", &command, 0, parse_module),
             expected,
             "{length}"
+        );
+    }
+    // The bound counts the words a loop head leaves, as Python's guard read them: a repeat
+    // loop keeps its keyword and count, and a for list of two or more names keeps its keyword
+    // and names. A single-name head loop is unwrapped and its name is not counted.
+    let repeat = |count: usize| format!("repeat {} true", "A".repeat(count));
+    let two_names = |count: usize| format!("for a {} (x) true", "b".repeat(count - 1));
+    let one_name = format!("for {} (x) true", "x".repeat(131_073));
+    for (label, command, expected) in [
+        ("repeat 131072", repeat(131_062), Verdict::Allow),
+        ("repeat 131073", repeat(131_063), Verdict::InspectedLength),
+        ("two names 131072", two_names(131_048), Verdict::Allow),
+        (
+            "two names 131073",
+            two_names(131_049),
+            Verdict::InspectedLength,
+        ),
+        ("one name", one_name, Verdict::Allow),
+    ] {
+        assert_eq!(
+            launch("Bash", &command, 0, parse_module),
+            expected,
+            "{label} counted code points"
         );
     }
 }

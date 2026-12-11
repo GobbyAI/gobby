@@ -8,8 +8,6 @@
 use gobby_core::mcp_canonical::{WrapperRefusal, canonicalize, canonicalize_wrapper};
 use serde_json::{Map, Value};
 
-const MAX_UNWRAP_DEPTH: usize = 8;
-
 /// `_normalization_mcp._parse_json_object` (:9).
 pub(crate) fn parse_json_object(text: &Value) -> Option<Map<String, Value>> {
     parse_object_text(text.as_str()?)
@@ -33,53 +31,66 @@ pub(crate) fn extract_mcp_content_object(content: Option<&Value>) -> Option<Map<
     })
 }
 
-/// `_normalization_mcp._unwrap_mcp_tool_output` (:31), with Python's default depths.
-pub(crate) fn unwrap_mcp_tool_output(tool_output: Value) -> Value {
-    unwrap_at(tool_output, 0)
+/// `_normalization_mcp._unwrap_mcp_tool_output` (:31) until no step applies. Python stops
+/// after 8 steps and leaves the rest wrapped; this loop has no step cap. Each repeated step,
+/// a list block's text or an `output` string, parses JSON held inside the current value, so
+/// every step shrinks the value and the loop ends.
+pub(crate) fn unwrap_mcp_tool_output(mut tool_output: Value) -> Value {
+    loop {
+        match unwrap_step(tool_output) {
+            Step::Again(inner) => tool_output = inner,
+            Step::Done(value) => return value,
+        }
+    }
 }
 
 fn is_present(value: Option<&Value>) -> bool {
     value.is_some_and(|value| !value.is_null())
 }
 
-fn unwrap_at(tool_output: Value, depth: usize) -> Value {
-    if depth >= MAX_UNWRAP_DEPTH {
-        return tool_output;
-    }
+/// One unwrap step: a payload that may hold another envelope, or the final payload.
+enum Step {
+    Again(Value),
+    Done(Value),
+}
+
+fn unwrap_step(tool_output: Value) -> Step {
     let mut map = match tool_output {
         Value::Array(_) => {
             return match extract_mcp_content_object(Some(&tool_output)) {
-                Some(parsed) => unwrap_at(Value::Object(parsed), depth + 1),
-                None => tool_output,
+                Some(parsed) => Step::Again(Value::Object(parsed)),
+                None => Step::Done(tool_output),
             };
         }
         Value::Object(map) => map,
-        other => return other,
+        other => return Step::Done(other),
     };
 
     if is_present(map.get("structuredContent")) {
-        return map.remove("structuredContent").unwrap_or_default();
+        return Step::Done(map.remove("structuredContent").unwrap_or_default());
     }
     let result = map.get("result").and_then(Value::as_object);
     if let Some(result) = result
         && is_present(result.get("structuredContent"))
     {
-        return result
-            .get("structuredContent")
-            .cloned()
-            .unwrap_or_default();
+        return Step::Done(
+            result
+                .get("structuredContent")
+                .cloned()
+                .unwrap_or_default(),
+        );
     }
     if let Some(parsed) = extract_mcp_content_object(map.get("content")) {
-        return Value::Object(parsed);
+        return Step::Done(Value::Object(parsed));
     }
     if let Some(parsed) = result.and_then(|result| extract_mcp_content_object(result.get("content")))
     {
-        return Value::Object(parsed);
+        return Step::Done(Value::Object(parsed));
     }
     if let Some(parsed) = map.get("output").and_then(parse_json_object) {
-        return unwrap_at(Value::Object(parsed), depth + 1);
+        return Step::Again(Value::Object(parsed));
     }
-    Value::Object(map)
+    Step::Done(Value::Object(map))
 }
 
 /// Python `dict.pop(key, None)`: removes without reordering the remaining keys.

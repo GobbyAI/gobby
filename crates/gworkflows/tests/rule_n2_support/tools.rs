@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
 use gobby_test_support::http_sender::agent;
+use gobby_workflows::normalize::normalize_mcp_fields;
 use serde_json::{Value, json};
 
 use crate::rule_n2_support::Handler;
@@ -517,4 +518,208 @@ fn wrapper_stays_proxied_until_verified_caller_lands() {
             .expect("tear down the isolated daemon")
             .processes_alive_at_drop
     );
+}
+
+const PATH_DEPTH_WAIVER: &str = "normalize.structured-mutation-path-depth";
+const UNWRAP_DEPTH_WAIVER: &str = "normalize.mcp-unwrap-depth";
+
+/// A row where the native answer departs from CPython 3.14.3's (pinned from a read-only
+/// probe) cites its lane waiver; a row where they agree is a control.
+fn check_departure(id: &str, python: &Value, native: &Value, waiver: &str) {
+    if python != native {
+        assert!(
+            crate::matching::waiver_ids()
+                .iter()
+                .any(|known| known == waiver),
+            "{id}: missing lane waiver {waiver}"
+        );
+    }
+}
+
+/// `leaf` wrapped so that the payload walk reaches it at `depth`, the top-level field value
+/// being depth 0. Each array item, `changes` item and nested payload field adds one level;
+/// a `content` array adds one and its items one more.
+fn nest(route: &str, depth: usize, leaf: Value) -> Value {
+    let (wraps, odd_array) = match route {
+        "content" => (depth / 2, depth % 2 == 1),
+        "array" | "changes" | "nested" => (depth, false),
+        other => panic!("unknown nesting route {other}"),
+    };
+    let mut value = if odd_array { json!([leaf]) } else { leaf };
+    for _ in 0..wraps {
+        value = match route {
+            "array" => json!([value]),
+            "changes" => json!({"changes": [value]}),
+            "nested" => json!({"input": value}),
+            _ => json!({"content": [value]}),
+        };
+    }
+    value
+}
+
+fn mutation_paths(data: Value) -> Value {
+    require_tool_handler("routed_normalization_rows")(&json!({
+        "entry": "gobby.hooks._normalization_paths.extract_structured_mutation_paths",
+        "input": {"args": [data], "kwargs": {}},
+        "construct": null,
+        "setup": null,
+    }))
+}
+
+/// Structured-mutation path extraction has no depth cap: a path nested past Python's depth 6
+/// is reported on every nesting route, at the first depth Python dropped and far below it.
+/// Depth counts walk levels. An array or nested step adds one JSON level, so depth 126
+/// sits under the hook ingress's 128-level parse bound on those routes. A changes step adds
+/// two JSON levels, and content-126 passes 128 once the event wraps it, so those deep rows
+/// exist only on a Value built directly, as every row here is. The depth 1,000 row pins
+/// that 1,000 levels work and nothing panics.
+#[test]
+fn structured_mutation_paths_have_no_depth_cap() {
+    let cases = ["array", "changes", "content", "nested"]
+        .into_iter()
+        .flat_map(|route| [6, 7, 40, 126].map(|depth| (route, depth)))
+        .chain([("nested", 1000)]);
+    let mut mismatches = Vec::new();
+    for (route, depth) in cases {
+        let id = format!("{route}-{depth}");
+        let path = format!("{id}.txt");
+        let python = if depth <= 6 { json!([path]) } else { json!([]) };
+        let native = json!([path]);
+        check_departure(&id, &python, &native, PATH_DEPTH_WAIVER);
+        let data = json!({"tool_input": nest(route, depth, json!({"file_path": path}))});
+        if mutation_paths(data) != native {
+            mismatches.push(id);
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Shallow and deep paths come out in Python's recursive pre-order: an object's own path
+/// fields, then its changes, its content and its nested payload fields, field by field.
+#[test]
+fn structured_mutation_paths_keep_pre_order_past_the_old_cap() {
+    let data = json!({
+        "tool_input": {
+            "file_path": "shallow-1.txt",
+            "changes": [{
+                "file_path": "mid-1.txt",
+                "changes": [nest("changes", 7, json!({"file_path": "deep-changes.txt"}))],
+            }],
+            "content": [{"file_path": "shallow-2.txt"}],
+            "input": nest("nested", 8, json!({"file_path": "deep-input.txt"})),
+        },
+        "tool_response": nest("array", 7, json!({"file_path": "deep-response.txt"})),
+    });
+    let python = json!(["shallow-1.txt", "mid-1.txt", "shallow-2.txt"]);
+    let native = json!([
+        "shallow-1.txt",
+        "mid-1.txt",
+        "deep-changes.txt",
+        "shallow-2.txt",
+        "deep-input.txt",
+        "deep-response.txt",
+    ]);
+    check_departure("mixed", &python, &native, PATH_DEPTH_WAIVER);
+    assert_eq!(mutation_paths(data), native);
+}
+
+/// A structured-mutation event carries a path nested past the old cap in
+/// canonical_file_paths. CPython 3.14.3 gives `[]` and no canonical_file_path for the deep
+/// event, and the shallow control's path for the shallow one.
+#[test]
+fn structured_mutation_event_carries_a_deep_path() {
+    let run = require_tool_handler("tool_fields_and_outcomes");
+    let shallow = normalize(
+        run,
+        json!({
+            "tool_name": "write_file",
+            "tool_input": {"input": nest("nested", 5, json!({"file_path": "shallow-event.txt"}))},
+        }),
+    );
+    assert_eq!(shallow["canonical_structured_mutation"], true);
+    assert_eq!(
+        shallow["canonical_file_paths"],
+        json!(["shallow-event.txt"])
+    );
+    assert_eq!(shallow["canonical_file_path"], "shallow-event.txt");
+    let event = normalize(
+        run,
+        json!({
+            "tool_name": "write_file",
+            "tool_input": {"input": nest("nested", 9, json!({"file_path": "deep-event.txt"}))},
+        }),
+    );
+    check_departure(
+        "event",
+        &json!([]),
+        &json!(["deep-event.txt"]),
+        PATH_DEPTH_WAIVER,
+    );
+    assert_eq!(event["canonical_structured_mutation"], true);
+    assert_eq!(event["canonical_file_paths"], json!(["deep-event.txt"]));
+    assert_eq!(event["canonical_file_path"], "deep-event.txt");
+}
+
+/// `steps` output-string wrappers around a semantic payload.
+fn output_chain(steps: usize) -> Value {
+    let mut value = json!({"ok": true});
+    for _ in 0..steps {
+        value = json!({"output": value.to_string()});
+    }
+    value
+}
+
+/// MCP output unwrapping repeats until no step applies, past Python's 8 steps, on the
+/// output-string route and the bare content-block route. Each step parses a JSON object
+/// held in a string inside the current value, so a deep chain ends on its payload.
+#[test]
+fn mcp_output_unwraps_until_no_step_applies() {
+    let block = |steps: usize| json!([{"type": "text", "text": output_chain(steps).to_string()}]);
+    // (id, tool_output, CPython 3.14.3's result as remaining output wrappers)
+    let rows = [
+        ("output-1", output_chain(1), 0),
+        ("output-7", output_chain(7), 0),
+        ("output-8", output_chain(8), 0),
+        ("output-9", output_chain(9), 1),
+        ("output-20", output_chain(20), 12),
+        ("blocks-6", block(6), 0),
+        ("blocks-7", block(7), 0),
+        ("blocks-8", block(8), 1),
+        ("blocks-20", block(20), 13),
+    ];
+    let native = output_chain(0);
+    let mut mismatches = Vec::new();
+    for (id, tool_output, python_steps) in rows {
+        check_departure(
+            id,
+            &output_chain(python_steps),
+            &native,
+            UNWRAP_DEPTH_WAIVER,
+        );
+        let mut data = json!({"tool_output": tool_output});
+        normalize_mcp_fields(data.as_object_mut().expect("event object"));
+        if data["tool_output"] != native {
+            mismatches.push(id);
+        }
+    }
+    // Controls, as CPython 3.14.3 reads them: an output string that holds no JSON object is
+    // no unwrap step, and the content, structuredContent and result routes return their
+    // payload without unwrapping it again.
+    let wrapped = output_chain(1);
+    for tool_output in [
+        json!({"output": "[\"x\"]"}),
+        json!({"content": [{"type": "text", "text": wrapped.to_string()}]}),
+        json!({"structuredContent": wrapped}),
+        json!({"result": {"structuredContent": wrapped}}),
+    ] {
+        let mut data = json!({"tool_output": tool_output});
+        normalize_mcp_fields(data.as_object_mut().expect("event object"));
+        let expected = if tool_output["output"].is_string() {
+            tool_output.clone()
+        } else {
+            wrapped.clone()
+        };
+        assert_eq!(data["tool_output"], expected, "{tool_output}");
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

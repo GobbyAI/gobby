@@ -21,7 +21,7 @@ use crate::definitions::{
     DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
     RuleRepository, RuleTriggerEvent, StoredRule,
 };
-use crate::matching::patterns::{self, CompiledPattern};
+use crate::matching::patterns::{self, CompiledPattern, IncompatibleReason};
 use crate::templates::{TemplateMode, Templates};
 
 use super::PassError;
@@ -111,7 +111,7 @@ pub type CompiledCondition = Result<Condition, ConditionError>;
 #[derive(Debug)]
 pub enum PatternSlot {
     Absent,
-    Ready(CompiledPattern),
+    Ready(Box<CompiledPattern>),
     /// Refused at load: the selector cannot be resolved, so it fails closed and selects.
     Refused,
 }
@@ -260,7 +260,7 @@ impl CompiledRules {
                 }
                 Err(Refusal { detail, rule }) => {
                     refused.push((row.id, format!("rule {}: {detail}", row.name)));
-                    rules.extend(rule);
+                    rules.extend(rule.map(|rule| *rule));
                 }
             }
         }
@@ -366,7 +366,7 @@ impl CompiledRules {
             } else {
                 format!("{detail}; row skipped")
             },
-            rule: keeps_policy.then_some(rule),
+            rule: keeps_policy.then(|| Box::new(rule)),
         })
     }
 }
@@ -374,7 +374,7 @@ impl CompiledRules {
 /// A row load refused, and the fail-closed rule it leaves when it carries a block effect.
 struct Refusal {
     detail: String,
-    rule: Option<CompiledRule>,
+    rule: Option<Box<CompiledRule>>,
 }
 
 /// D33 compile through RULE-N2's engine, after the verbose-flag refusal (GO disposition,
@@ -385,12 +385,14 @@ fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, String> {
     };
     match patterns::compile(pattern) {
         Ok(compiled) if compiled.uses_verbose_flag() => Err(VERBOSE.into()),
-        Ok(compiled) => Ok(PatternSlot::Ready(compiled)),
+        Ok(compiled) => Ok(PatternSlot::Ready(Box::new(compiled))),
         Err(error) if error.verbose => Err(VERBOSE.into()),
-        Err(error) => Err(format!(
-            "pattern is refused by both pattern engines ({:?}, {:?})",
-            error.linear, error.fallback
-        )),
+        Err(error) => Err(match error.reason {
+            IncompatibleReason::Engines { linear, fallback } => {
+                format!("pattern is refused by both pattern engines ({linear:?}, {fallback:?})")
+            }
+            IncompatibleReason::CaseInsensitiveBackreference => error.to_string(),
+        }),
     }
 }
 

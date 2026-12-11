@@ -71,6 +71,159 @@
           2
         ]
       ]
+    },
+    {
+      "id": "anchor-named-final-newline",
+      "pattern": "(?P<word>\\w+)(?P<suffix>!)?(\\d)$",
+      "subject": "_ab7\n",
+      "start": 0,
+      "group_count": 3,
+      "group_index": {
+        "word": 1,
+        "suffix": 2
+      },
+      "group_spans": [
+        [
+          0,
+          4
+        ],
+        [
+          0,
+          3
+        ],
+        null,
+        [
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "id": "anchor-named-no-newline",
+      "pattern": "(?P<word>\\w+)(?P<suffix>!)?(\\d)$",
+      "subject": "_ab7",
+      "start": 0,
+      "group_count": 3,
+      "group_index": {
+        "word": 1,
+        "suffix": 2
+      },
+      "group_spans": [
+        [
+          0,
+          4
+        ],
+        [
+          0,
+          3
+        ],
+        null,
+        [
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "id": "inner-anchor-named",
+      "pattern": "(?P<word>a)$\\n(?P<tail>b)?",
+      "subject": "a\n",
+      "start": 0,
+      "group_count": 2,
+      "group_index": {
+        "word": 1,
+        "tail": 2
+      },
+      "group_spans": [
+        [
+          0,
+          2
+        ],
+        [
+          0,
+          1
+        ],
+        null
+      ]
+    },
+    {
+      "id": "anchor-branches-second-final-newline",
+      "pattern": "(a)$|(b)$",
+      "subject": "b\n",
+      "start": 0,
+      "group_count": 2,
+      "group_index": {},
+      "group_spans": [
+        [
+          0,
+          1
+        ],
+        null,
+        [
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "id": "anchor-branches-second-no-newline",
+      "pattern": "(a)$|(b)$",
+      "subject": "b",
+      "start": 0,
+      "group_count": 2,
+      "group_index": {},
+      "group_spans": [
+        [
+          0,
+          1
+        ],
+        null,
+        [
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "id": "anchor-branches-first-final-newline",
+      "pattern": "(a)$|(b)$",
+      "subject": "a\n",
+      "start": 0,
+      "group_count": 2,
+      "group_index": {},
+      "group_spans": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ],
+        null
+      ]
+    },
+    {
+      "id": "anchor-branches-named-final-newline",
+      "pattern": "(?P<x>a)$|(?P<y>b)$",
+      "subject": "b\n",
+      "start": 0,
+      "group_count": 2,
+      "group_index": {
+        "x": 1,
+        "y": 2
+      },
+      "group_spans": [
+        [
+          0,
+          1
+        ],
+        null,
+        [
+          0,
+          1
+        ]
+      ]
     }
   ],
   "invalid_offset": {

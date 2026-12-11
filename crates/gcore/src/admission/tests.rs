@@ -489,6 +489,18 @@ fn not_found<T>() -> Wire<T> {
     Err((NOT_FOUND.0, NOT_FOUND.1.to_owned()))
 }
 
+fn restricted_refusal(class: CallerClass) -> Option<(u16, String)> {
+    let code = match class {
+        CallerClass::AgentRenewal => "capability_expired",
+        CallerClass::RuntimeGrant => "route_not_permitted",
+        _ => return None,
+    };
+    Some((
+        401,
+        format!(r#"{{"error":"Request rejected","code":"{code}"}}"#),
+    ))
+}
+
 /// A guard answer as the wire sees it: the served value, or the refusal's status and body.
 async fn wire<T>(result: Result<T, Refusal>) -> Wire<T> {
     match result {
@@ -614,7 +626,7 @@ async fn a_confined_caller_is_served_only_an_object_of_its_own_project() {
 }
 
 #[tokio::test]
-async fn every_other_admitted_caller_is_served_the_object_as_the_lookup_resolved_it() {
+async fn a_get_obeys_each_unconfined_callers_admission_policy() {
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for (caller, class) in every_caller() {
@@ -631,13 +643,17 @@ async fn every_other_admitted_caller_is_served_the_object_as_the_lookup_resolved
             unresolved,
             calls.load(Ordering::SeqCst),
         ));
-        expected.push((class, Ok("b-1"), not_found(), 2));
+        if let Some(refusal) = restricted_refusal(class) {
+            expected.push((class, Err(refusal.clone()), Err(refusal), 0));
+        } else {
+            expected.push((class, Ok("b-1"), not_found(), 2));
+        }
     }
     assert_eq!(actual, expected);
 }
 
 #[tokio::test]
-async fn a_list_asks_for_the_confined_callers_project_and_drops_every_other_row() {
+async fn a_list_obeys_each_callers_admission_and_project_scope() {
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for (caller, class) in every_caller() {
@@ -646,15 +662,23 @@ async fn a_list_asks_for_the_confined_callers_project_and_drops_every_other_row(
         let asked = Mutex::new(Vec::new());
         let rows = list_answer(&parts, &calls, &asked).await;
         let asked = asked.into_inner().expect("asked scopes");
-        actual.push((class, rows, asked));
-        let row = if class == CallerClass::BrowserConfined {
+        actual.push((class, rows, asked, calls.load(Ordering::SeqCst)));
+        let row = if let Some(refusal) = restricted_refusal(class) {
+            (class, Err(refusal), vec![], 0)
+        } else if class == CallerClass::BrowserConfined {
             (
                 class,
                 Ok(vec!["a-1", "a-2"]),
                 vec![ListScope::Project("project-a".to_owned())],
+                1,
             )
         } else {
-            (class, Ok(vec!["a-1", "b-1", "a-2"]), vec![ListScope::All])
+            (
+                class,
+                Ok(vec!["a-1", "b-1", "a-2"]),
+                vec![ListScope::All],
+                1,
+            )
         };
         expected.push(row);
     }

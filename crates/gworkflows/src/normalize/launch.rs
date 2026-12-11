@@ -1,10 +1,13 @@
-//! The stdin and pipe readers of `src/gobby/hooks/provider_launch_guard.py` that command
-//! matching shares: whether a stage reads its stdin as a shell or Python program, and
-//! whether a pipe's downstream stages hand piped text to a shell.
+//! The stdin and pipe readers of `src/gobby/hooks/provider_launch_guard.py`, and the
+//! guard itself: whether a stage reads its stdin as a shell or Python program, whether a
+//! pipe's downstream stages hand piped text to one, and whether a command runs a provider.
 //!
 //! This is a bounded workflow reading, not a shell interpreter. [`Reading::Native`] widens
 //! what counts as a shell consumer for command matching: more shell names, case-folded,
 //! behind `busybox` or a compound-command keyword. The Python reading stays exact.
+
+mod admin;
+mod guard;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -12,13 +15,17 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+#[cfg(feature = "test-support")]
+pub(crate) use guard::{EXPANSION_REFERENCE, FD_ALIAS, INPUT_REDIRECT, OPAQUE_MARKER};
+pub use guard::{LaunchVerdict, PythonParser, provider_launch_verdict};
+
 use super::interpreters::inline_interpreter_parts;
 use super::sed::sed_executes_input;
 use super::shell::{
     ShellDialect, ShellParseError, ShellToken, is_fd_duplication_token,
     is_shell_input_redirection_token, is_shell_output_redirection_token, scan_shell_command,
 };
-use super::syntax::providers::prepare;
+use super::syntax::providers::{is_identifier, prepare};
 use super::words::{UnwrapOptions, unwrap};
 
 /// The shells whose stdin and `-c` operands this reader follows (`_SHELLS`).
@@ -88,6 +95,59 @@ impl Reading {
     }
 }
 
+/// How a stream's consumer is read: as a shell named by `reading` or as Python reading its
+/// program from stdin, with nested scripts scanned in `dialect`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reader {
+    pub(crate) reading: Reading,
+    pub(crate) python: bool,
+    pub(crate) dialect: ShellDialect,
+    /// Read zsh short loops through to the command they run, as the launch guard does.
+    pub(crate) short_loops: bool,
+}
+
+impl Reader {
+    /// A Bash shell consumer as `reading` names one, the reader command matching uses.
+    pub(crate) const fn shell(reading: Reading) -> Self {
+        Self {
+            reading,
+            python: false,
+            dialect: ShellDialect::Bash,
+            short_loops: false,
+        }
+    }
+
+    /// The words a segment runs, or `None` past the short-loop bound.
+    pub(crate) fn words(self, tokens: &[ShellToken]) -> Option<Vec<String>> {
+        let words = unwrapped_words(tokens);
+        if self.short_loops {
+            short_loop_command(words)
+        } else {
+            Some(words)
+        }
+    }
+}
+
+/// The shell functions one evaluated command has defined, with the memo of whether each
+/// definition consumes its stdin (`_function_consumer_memo`).
+#[derive(Default)]
+pub(crate) struct Functions {
+    definitions: HashMap<String, String>,
+    memo: HashMap<(String, bool, ShellDialect), Option<bool>>,
+}
+
+impl Functions {
+    /// Define `name`; a new definition can change what any other one consumes.
+    pub(crate) fn define(&mut self, name: &str, body: &str) {
+        self.definitions.insert(name.to_owned(), body.to_owned());
+        self.memo.clear();
+    }
+
+    pub(crate) fn definition(&self, name: &str) -> Option<&str> {
+        self.definitions.get(name).map(String::as_str)
+    }
+}
+
 pub(crate) fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
@@ -114,6 +174,42 @@ pub(crate) fn executable_words(tokens: &[ShellToken]) -> Vec<String> {
 
 pub(crate) fn unwrapped_words(tokens: &[ShellToken]) -> Vec<String> {
     unwrap(&executable_words(tokens), UnwrapOptions::default()).words
+}
+
+/// The command a zsh short loop runs: `repeat WORD command`, and `for NAME… (LIST)
+/// command` (also `foreach`), whose list is a group or loop-list marker once prepared.
+/// Each prefix is stripped and the rest unwrapped again; a prefix past the `MAX_DEPTH`th
+/// gives the reading up (`None`).
+pub(crate) fn short_loop_command(mut words: Vec<String>) -> Option<Vec<String>> {
+    let mut stripped = 0;
+    loop {
+        let body = match words.first().map(String::as_str) {
+            Some("repeat") => 2,
+            Some("for" | "foreach") => {
+                let marker = words
+                    .iter()
+                    .skip(1)
+                    .position(|word| GROUP_MARKER.is_match(word) || word == "__gobby_loop_list__");
+                match marker {
+                    Some(names)
+                        if names > 0 && words[1..=names].iter().all(|word| is_identifier(word)) =>
+                    {
+                        names + 2
+                    }
+                    _ => return Some(words),
+                }
+            }
+            _ => return Some(words),
+        };
+        if words.len() <= body {
+            return Some(words);
+        }
+        if stripped == MAX_DEPTH {
+            return None;
+        }
+        stripped += 1;
+        words = unwrap(&words[body..], UnwrapOptions::default()).words;
+    }
 }
 
 pub(crate) fn separator(token: &ShellToken) -> bool {
@@ -196,8 +292,9 @@ pub(crate) fn pipeline_definition_pipes(tokens: &[ShellToken]) -> HashSet<usize>
     result
 }
 
-/// Whether each pipe's downstream stages consume the piped text as a shell, cached by
-/// pipe token index across one command's stages.
+/// Whether each pipe's downstream stages consume the piped text, cached by pipe token
+/// index across one command's stages.
+#[derive(Clone)]
 pub(crate) struct PipeConsumers(HashMap<usize, bool>);
 
 impl PipeConsumers {
@@ -211,7 +308,29 @@ impl PipeConsumers {
 /// (`_piped_to_shell` with no expansions, Bash, at depth 0).
 pub(crate) fn piped_to_shell(
     tokens: &[ShellToken],
+    end: usize,
+    cache: &mut PipeConsumers,
+) -> Result<bool, ShellParseError> {
+    piped_to(
+        tokens,
+        end,
+        &[],
+        0,
+        Reader::shell(Reading::Python),
+        &mut Functions::default(),
+        cache,
+    )
+}
+
+/// Whether the pipe at `end`, if any, feeds a stage that consumes its stdin as `reader`
+/// reads one (`_piped_to_shell`).
+pub(crate) fn piped_to(
+    tokens: &[ShellToken],
     mut end: usize,
+    expansions: &[String],
+    depth: usize,
+    reader: Reader,
+    functions: &mut Functions,
     cache: &mut PipeConsumers,
 ) -> Result<bool, ShellParseError> {
     if let Some(&consumes) = cache.0.get(&end) {
@@ -236,7 +355,7 @@ pub(crate) fn piped_to_shell(
     }
     let mut downstream = false;
     for (pipe, stage) in stages.into_iter().rev() {
-        downstream = downstream || segment_consumes(stage, &[], 0, Reading::Python)?;
+        downstream = downstream || consumes(stage, expansions, depth, reader, functions)?;
         cache.0.insert(pipe, downstream);
     }
     Ok(cache.0.get(&query).copied().unwrap_or(false))
@@ -275,36 +394,78 @@ pub(crate) fn native_piped_to_shell(
 }
 
 /// Whether a segment runs the text it reads as shell code (`_segment_consumes` for a
-/// shell consumer with no function definitions).
+/// Bash shell consumer with no function definitions).
 pub(crate) fn segment_consumes(
     segment: &[ShellToken],
     expansions: &[String],
     depth: usize,
     reading: Reading,
 ) -> Result<bool, ShellParseError> {
-    let unwrapped = unwrapped_words(segment);
-    let words = reading.words(&unwrapped);
+    consumes(
+        segment,
+        expansions,
+        depth,
+        Reader::shell(reading),
+        &mut Functions::default(),
+    )
+}
+
+/// Whether a segment runs the text it reads as `reader` reads a program
+/// (`_segment_consumes`).
+pub(crate) fn consumes(
+    segment: &[ShellToken],
+    expansions: &[String],
+    depth: usize,
+    reader: Reader,
+    functions: &mut Functions,
+) -> Result<bool, ShellParseError> {
+    // Past the short-loop bound the stage may run anything: fail closed.
+    let Some(unwrapped) = reader.words(segment) else {
+        return Ok(true);
+    };
+    let words = reader.reading.words(&unwrapped);
     let name = words.first().map(|first| basename(first));
-    if matches!(name, Some("sed" | "gsed")) && sed_executes_input(&words) {
+    if !reader.python && matches!(name, Some("sed" | "gsed")) && sed_executes_input(&words) {
         return Ok(true);
     }
-    if reads_stdin(&words, reading) {
+    let definition = words
+        .first()
+        .and_then(|first| functions.definition(first))
+        .map(str::to_owned);
+    if let Some(definition) = definition {
+        let key = (definition, reader.python, reader.dialect);
+        if let Some(&known) = functions.memo.get(&key) {
+            return Ok(known == Some(true));
+        }
+        // A recursive reference in progress is non-consuming.
+        functions.memo.insert(key.clone(), None);
+        let consumes = stream_consumes_as(&key.0, depth + 1, reader, functions)?;
+        functions.memo.insert(key, Some(consumes));
+        return Ok(consumes);
+    }
+    let stdin = if reader.python {
+        python_program(&words).stdin
+    } else {
+        reads_stdin(&words, reader.reading)
+    };
+    if stdin {
         return Ok(true);
     }
-    if let Some(script) = shell_script(&words, reading)
+    if !reader.python
+        && let Some(script) = shell_script(&words, reader.reading)
         && depth < MAX_DEPTH
-        && stream_consumes(&script, depth + 1, reading)?
+        && stream_consumes_as(&script, depth + 1, reader, functions)?
     {
         return Ok(true);
     }
     for word in words.iter() {
         if let Some(body) = indexed(&GROUP_MARKER, word, expansions)
-            && stream_consumes(body, depth + 1, reading)?
+            && stream_consumes_as(body, depth + 1, reader, functions)?
         {
             return Ok(true);
         }
     }
-    process_output_to_shell(segment, &words, expansions, depth, reading)
+    process_output_consumed(segment, &words, expansions, depth, reader, functions)
 }
 
 /// The expansion a marker word names, when its index is in range.
@@ -313,21 +474,37 @@ pub(crate) fn indexed<'a>(marker: &Regex, word: &str, expansions: &'a [String]) 
     expansions.get(index).map(String::as_str)
 }
 
-/// Whether any statement of `command` consumes its stdin as a shell (`_stream_consumes`).
+/// Whether any statement of `command` consumes its stdin as a Bash shell
+/// (`_stream_consumes`).
 pub(crate) fn stream_consumes(
     command: &str,
     depth: usize,
     reading: Reading,
 ) -> Result<bool, ShellParseError> {
+    stream_consumes_as(
+        command,
+        depth,
+        Reader::shell(reading),
+        &mut Functions::default(),
+    )
+}
+
+/// Whether any statement of `command` consumes its stdin as `reader` reads one.
+pub(crate) fn stream_consumes_as(
+    command: &str,
+    depth: usize,
+    reader: Reader,
+    functions: &mut Functions,
+) -> Result<bool, ShellParseError> {
     if depth > MAX_DEPTH {
         return Ok(true);
     }
     let (prepared, expansions) = prepare(command, depth, false)?;
-    let tokens = scan_shell_command(&prepared, ShellDialect::Bash)?.tokens;
+    let tokens = scan_shell_command(&prepared, reader.dialect)?.tokens;
     let mut start = 0;
     for end in 0..=tokens.len() {
         if end == tokens.len() || separator(&tokens[end]) {
-            if segment_consumes(&tokens[start..end], &expansions, depth, reading)? {
+            if consumes(&tokens[start..end], &expansions, depth, reader, functions)? {
                 return Ok(true);
             }
             start = end + 1;
@@ -337,7 +514,7 @@ pub(crate) fn stream_consumes(
 }
 
 /// Whether a `>(…)` the segment writes to, through a redirect or as a tee operand,
-/// consumes that output as a shell (`_process_output_to_shell`).
+/// consumes that output as a Bash shell (`_process_output_to_shell`).
 pub(crate) fn process_output_to_shell(
     segment: &[ShellToken],
     words: &[String],
@@ -345,13 +522,32 @@ pub(crate) fn process_output_to_shell(
     depth: usize,
     reading: Reading,
 ) -> Result<bool, ShellParseError> {
+    process_output_consumed(
+        segment,
+        words,
+        expansions,
+        depth,
+        Reader::shell(reading),
+        &mut Functions::default(),
+    )
+}
+
+/// Whether a `>(…)` the segment writes to consumes that output as `reader` reads one.
+pub(crate) fn process_output_consumed(
+    segment: &[ShellToken],
+    words: &[String],
+    expansions: &[String],
+    depth: usize,
+    reader: Reader,
+    functions: &mut Functions,
+) -> Result<bool, ShellParseError> {
     let tee = words.first().is_some_and(|first| basename(first) == "tee");
     for pair in segment.windows(2) {
         if !(tee || is_shell_output_redirection_token(&pair[0])) {
             continue;
         }
         if let Some(body) = indexed(&PROCESS_OUTPUT_MARKER, &pair[1].value, expansions)
-            && stream_consumes(body, depth + 1, reading)?
+            && stream_consumes_as(body, depth + 1, reader, functions)?
         {
             return Ok(true);
         }

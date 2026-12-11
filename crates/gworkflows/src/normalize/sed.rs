@@ -13,9 +13,8 @@ use super::shell::{
     contains_unexpanded_shell_reference, looks_file_like, looks_path_target, shell_positional_args,
 };
 use crate::seams::{CheckoutReadError, NodeCheckoutBackend};
-use arguments::{SedOperands, sed_file_operands};
-pub(crate) use program::sed_write_paths;
-use program::sed_execution_reads_pattern;
+pub(crate) use arguments::{SedOperands, sed_file_operands};
+pub(crate) use program::{sed_execution, sed_write_paths};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -28,7 +27,7 @@ pub(crate) fn sed_executes_input(words: &[String]) -> bool {
     sed_file_operands(words, None, &BTreeMap::new(), false)
         .programs
         .iter()
-        .any(|program| sed_execution_reads_pattern(program))
+        .any(|program| sed_execution(program).reads_pattern)
 }
 
 fn scope_unknown(metadata: &ShellSegmentMetadata) -> bool {

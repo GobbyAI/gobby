@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{context_project, failed};
+use super::{failed, id};
 use crate::composer::{ComposerReleasePort, SELF_RELEASE, is_self_release};
 use crate::refs::resolve_session_ref;
 
@@ -40,7 +40,7 @@ async fn target(
     ctx: &ToolContext,
     reference: &str,
 ) -> Result<Result<Uuid, String>, ToolError> {
-    let project_id = context_project(ctx)?;
+    let project_id = id(ctx.project_id.as_deref())?;
     let reference = reference.trim();
     let resolved = pool
         .transaction(None, async |tx| {

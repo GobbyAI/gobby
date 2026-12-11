@@ -129,13 +129,20 @@ class TestTemplateRendering:
         )
         assert r"C:\Tools &amp; More\gobby-launcher.cmd" in content
 
-    def test_launcher_cmd_passes_service_launch_marker(self) -> None:
+    def test_launcher_cmd_passes_service_launch_marker(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import gobby
         from gobby.cli.installers.service import _render_template
+        from gobby.cli.installers.service_common import service_unit_has_launch_env
 
+        monkeypatch.setattr(gobby, "__file__", str(Path(r"C:\A&B (100%)!") / "__init__.py"))
         ctx = {**_INSTALL_CONTEXT, "gobby_home": r"D:\gobby"}
         content = _render_template("gobby-launcher.cmd.j2", **ctx)
         assert "GOBBY_SERVICE_LAUNCH=1" in content
         assert r"GOBBY_SERVICE_NONCE=D:\gobby\gobby.pid.service-nonce" in content
+        assert f"set GOBBY_PACKAGE_WEB_DIR={Path(r'C:\A^&B ^(100%%^)!') / 'ui' / 'web'}" in content
+        assert service_unit_has_launch_env(content)
 
 
 class TestWindowsNonceSecurity:

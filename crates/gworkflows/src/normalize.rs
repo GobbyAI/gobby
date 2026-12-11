@@ -91,6 +91,7 @@ pub use shell::{
 };
 
 pub use canonical::ShellError;
+pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
 pub use mcp::normalize_mcp_fields;
 pub use notifications::normalize_notification_input;
 pub use tools::{

@@ -277,7 +277,8 @@ fn create_database_from(
     })
 }
 
-/// DROP DATABASE IF EXISTS ... WITH (FORCE) on the maintenance connection.
+/// DROP DATABASE IF EXISTS ... WITH (FORCE) on the maintenance connection, then reap the
+/// principal roles that dropped test databases left behind.
 pub fn drop_database(admin_url: &str, name: &str) -> Result<(), DatabaseError> {
     hub_guard::check_maintenance_url(admin_url)?;
     require_harness_name(name)?;
@@ -286,8 +287,55 @@ pub fn drop_database(admin_url: &str, name: &str) -> Result<(), DatabaseError> {
         client
             .batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
             .await
-            .map_err(|error| postgres("DROP DATABASE", &error))
+            .map_err(|error| postgres("DROP DATABASE", &error))?;
+        reap_roles(&client).await?;
+        Ok(())
     })
+}
+
+/// The auth schema's managed principal role names (baseline.sql's managed-role pattern).
+const MANAGED_ROLE_PATTERN: &str = "^(gobby_agent_[0-9a-f]{32}|gobby_ix_([0-9a-f]{16}|[A-Za-z0-9]{1,8}_[0-9a-f]{8}_[0-9a-f]{8})|gobby_mnt_[0-9a-f]{32})_[1-9][0-9]*$";
+
+/// Databases the test harnesses create and drop on the test hub: this crate's run databases,
+/// the Python fixtures' test databases and gcore's schema scratch databases.
+const TEST_DATABASE_PATTERN: &str = "^(gobby_harness_|gobby_test_|gcore_schema_unit_)";
+
+/// Drop every managed principal role whose owner marker names a test database that no longer
+/// exists; return the names dropped.
+///
+/// The auth schema marks each role it issues with `COMMENT ON ROLE ... IS '<database>:<schema>'`
+/// and only that database's sweeps reclaim it, so a dropped test database strands its roles.
+/// Unmarked roles, roles of live databases and roles of non-test databases are kept.
+pub fn reap_orphaned_principal_roles(admin_url: &str) -> Result<Vec<String>, DatabaseError> {
+    hub_guard::check_maintenance_url(admin_url)?;
+    block_on(async {
+        let client = connect(admin_url, "connect for the role reap").await?;
+        reap_roles(&client).await
+    })
+}
+
+async fn reap_roles(client: &Client) -> Result<Vec<String>, DatabaseError> {
+    let rows = client
+        .query(
+            "SELECT r.rolname FROM pg_roles r \
+             CROSS JOIN LATERAL (SELECT substring(shobj_description(r.oid, 'pg_authid') \
+                 FROM '^([^:]+):') AS owner) marker \
+             WHERE r.rolname ~ $1 AND marker.owner ~ $2 \
+             AND NOT EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = marker.owner)",
+            &[&MANAGED_ROLE_PATTERN, &TEST_DATABASE_PATTERN],
+        )
+        .await
+        .map_err(|error| postgres("list orphaned principal roles", &error))?;
+    let mut dropped = Vec::new();
+    for row in rows {
+        let name: String = row.get(0);
+        client
+            .batch_execute(&format!("DROP ROLE IF EXISTS \"{name}\""))
+            .await
+            .map_err(|error| postgres("DROP ROLE of a dropped test database", &error))?;
+        dropped.push(name);
+    }
+    Ok(dropped)
 }
 
 /// Whether a database named `name` exists on the hub.
@@ -306,7 +354,8 @@ pub fn database_exists(admin_url: &str, name: &str) -> Result<bool, DatabaseErro
     })
 }
 
-/// Drop every harness database whose pid is dead; return the names dropped.
+/// Drop every harness database whose pid is dead, then reap the principal roles that dropped
+/// test databases left behind; return the database names dropped.
 ///
 /// A database of a live pid is kept, and so is one whose pid cannot be signalled for another
 /// reason than "no such process" (EPERM counts as alive).
@@ -333,6 +382,7 @@ pub fn sweep_dead_pid(admin_url: &str) -> Result<Vec<String>, DatabaseError> {
                 .map_err(|error| postgres("DROP DATABASE of a dead run", &error))?;
             dropped.push(name);
         }
+        reap_roles(&client).await?;
         Ok(dropped)
     })
 }

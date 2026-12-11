@@ -24,8 +24,9 @@ use gobby_daemon::front_door::waivers::{WaiverManifest, is_native_extension, sur
 use gobby_daemon::serve::{PublicListener, serve};
 use gobby_projects::PROJECTS;
 use gobby_test_support::corpus_v2::{
-    CORPUS_DIR, RESPONSE_HEADER_ALLOWLIST, apply_masks, is_json, load_all_cases, load_manifest,
-    normalized_response, read_json, redact_secrets, request_target,
+    CORPUS_DIR, RESPONSE_HEADER_ALLOWLIST, apply_masks, cite_http_fixtures, http_cited_citations,
+    is_json, load_all_cases, load_manifest, normalized_response, read_json, redact_secrets,
+    request_target, waivers_with_http_cited,
 };
 use gobby_test_support::listeners::{bind_loopback, local_addr};
 use http_body_util::{BodyExt, Full};
@@ -570,8 +571,11 @@ fn parity_violations(
 #[tokio::test]
 async fn cases_replay_in_declared_backend_state() {
     let manifest = load_manifest();
-    let waivers = WaiverManifest::embedded().expect("waiver manifest");
-    let cases = load_all_cases(&manifest);
+    // The committed manifest plus the D48 fixture copies of entries whose surface is not yet
+    // activated, each with its citation written into the recorded case.
+    let waivers = WaiverManifest::parse(&waivers_with_http_cited()).expect("waiver manifest");
+    let mut cases = load_all_cases(&manifest);
+    cite_http_fixtures(&mut cases);
     for state in ["up", "down"] {
         assert!(
             cases.iter().any(|case| case["backend"] == state),
@@ -593,6 +597,52 @@ async fn cases_replay_in_declared_backend_state() {
         }
     }
     assert_eq!(failed, Vec::<String>::new(), "the failing cases");
+}
+
+/// The fixture citations are exactly the ones this change set holds. A new fixture citation
+/// changes this list on purpose; its activation commit deletes the entry and empties the list.
+#[test]
+fn http_cited_citations_are_pinned() {
+    let names: Vec<String> = http_cited_citations().keys().cloned().collect();
+    assert_eq!(names, ["terminal_backend_down"]);
+}
+
+/// Each fixture citation names a corpus case that cites no committed waiver, cites a fixture
+/// entry absent from the committed manifest, and matches that entry's surface. Once the
+/// activation commit moves the entry into docs/contracts/parity-waivers.json, this fails and
+/// tells that commit to delete the fixture copy.
+#[test]
+fn http_cited_fixture_stays_outside_the_committed_manifest() {
+    let committed = WaiverManifest::embedded().expect("waiver manifest");
+    let merged = WaiverManifest::parse(&waivers_with_http_cited()).expect("merged manifest");
+    let cases = load_all_cases(&load_manifest());
+    for (name, citation) in http_cited_citations() {
+        let id = citation["waiver"].as_str().expect("citation waiver id");
+        assert!(
+            committed.get(id).is_none(),
+            "{name}: {id} is in the committed manifest; delete the fixture copy"
+        );
+        let entry = merged
+            .get(id)
+            .unwrap_or_else(|| panic!("{name}: fixture entry {id} missing"));
+        let case = cases
+            .iter()
+            .find(|case| case["name"] == name.as_str())
+            .unwrap_or_else(|| panic!("{name}: no corpus case"));
+        assert!(
+            case.get("waiver").is_none(),
+            "{name}: the case already cites a waiver"
+        );
+        assert!(
+            surface_matches(
+                &entry.surface,
+                case["request"]["method"].as_str().expect("request method"),
+                case["request"]["path"].as_str().expect("request path"),
+            ),
+            "{name}: request does not match fixture surface {}",
+            entry.surface
+        );
+    }
 }
 
 const SEARCH_PROJECT: &str = "1135b833-e617-5e4c-b41d-f1198e9046e9";

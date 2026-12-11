@@ -1,5 +1,8 @@
 //! Compiled user patterns use the linear regex engine first.
 
+mod python;
+mod word;
+
 use std::error::Error;
 use std::fmt;
 use std::ops::Range;
@@ -19,7 +22,12 @@ enum CompiledEngine {
 /// A reusable user pattern with its selected engine and flag metadata.
 pub struct CompiledPattern {
     engine: CompiledEngine,
+    /// The form that reads every word test as Python does, run on a subject whose word tests
+    /// the native form may misread (see `word`).
+    exact: Option<CompiledEngine>,
     verbose: bool,
+    /// The last native group is the hidden final newline of a trailing `$` (see `python`).
+    final_newline: bool,
 }
 
 impl fmt::Debug for CompiledPattern {
@@ -66,21 +74,37 @@ pub enum FallbackCompileErrorKind {
     Other,
 }
 
-/// Both engines rejected the pattern. The error retains only source-free details.
+/// Why a user pattern was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompatibleReason {
+    /// Both engines rejected the pattern.
+    Engines {
+        linear: LinearCompileErrorKind,
+        fallback: FallbackCompileErrorKind,
+    },
+    /// A backreference sits where IGNORECASE applies. Python compares the captured text
+    /// case-insensitively there, which neither native engine does.
+    CaseInsensitiveBackreference,
+}
+
+/// A refused user pattern. The error retains only source-free details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PatternIncompatible {
-    pub linear: LinearCompileErrorKind,
-    pub fallback: FallbackCompileErrorKind,
+    pub reason: IncompatibleReason,
     pub verbose: bool,
 }
 
 impl fmt::Display for PatternIncompatible {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "pattern rejected by both regex engines (linear {:?}, fallback {:?})",
-            self.linear, self.fallback
-        )
+        match self.reason {
+            IncompatibleReason::Engines { linear, fallback } => write!(
+                f,
+                "pattern rejected by both regex engines (linear {linear:?}, fallback {fallback:?})"
+            ),
+            IncompatibleReason::CaseInsensitiveBackreference => {
+                f.write_str("pattern refused: case-insensitive backreference")
+            }
+        }
     }
 }
 
@@ -108,30 +132,60 @@ impl fmt::Display for PatternRuntimeError {
 
 impl Error for PatternRuntimeError {}
 
-/// Compile the exact user pattern, trying the fallback only on a linear-engine error.
+/// Compile the user pattern as Python reads it (see `python`), trying the fallback only on a
+/// linear-engine error.
 pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
     let verbose = uses_verbose_flag(pattern);
-    let engine = match regex::Regex::new(pattern) {
+    let python::Translated {
+        pattern,
+        exact,
+        final_newline,
+        case_insensitive_backreference,
+    } = python::translate(pattern);
+    if case_insensitive_backreference {
+        return Err(PatternIncompatible {
+            reason: IncompatibleReason::CaseInsensitiveBackreference,
+            verbose,
+        });
+    }
+    Ok(CompiledPattern {
+        engine: compile_engine(&pattern, verbose)?,
+        exact: exact
+            .map(|exact| compile_engine(&exact, verbose))
+            .transpose()?,
+        verbose,
+        final_newline,
+    })
+}
+
+/// The linear engine for a translated pattern, or the fallback on a linear-engine error.
+fn compile_engine(pattern: &str, verbose: bool) -> Result<CompiledEngine, PatternIncompatible> {
+    Ok(match regex::Regex::new(pattern) {
         Ok(regex) => CompiledEngine::Linear(regex),
         Err(linear) => {
             let regex =
                 fancy_regex::Regex::new(pattern).map_err(|fallback| PatternIncompatible {
-                    linear: match linear {
-                        regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
-                        regex::Error::CompiledTooBig(_) => LinearCompileErrorKind::CompiledTooBig,
-                        _ => LinearCompileErrorKind::Other,
-                    },
-                    fallback: match fallback {
-                        fancy_regex::Error::ParseError(..) => FallbackCompileErrorKind::Parse,
-                        fancy_regex::Error::CompileError(_) => FallbackCompileErrorKind::Compile,
-                        _ => FallbackCompileErrorKind::Other,
+                    reason: IncompatibleReason::Engines {
+                        linear: match linear {
+                            regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
+                            regex::Error::CompiledTooBig(_) => {
+                                LinearCompileErrorKind::CompiledTooBig
+                            }
+                            _ => LinearCompileErrorKind::Other,
+                        },
+                        fallback: match fallback {
+                            fancy_regex::Error::ParseError(..) => FallbackCompileErrorKind::Parse,
+                            fancy_regex::Error::CompileError(_) => {
+                                FallbackCompileErrorKind::Compile
+                            }
+                            _ => FallbackCompileErrorKind::Other,
+                        },
                     },
                     verbose,
                 })?;
             CompiledEngine::Fancy(regex)
         }
-    };
-    Ok(CompiledPattern { engine, verbose })
+    })
 }
 
 impl CompiledPattern {
@@ -140,6 +194,21 @@ impl CompiledPattern {
         match self.engine {
             CompiledEngine::Linear(_) => PatternEngine::Linear,
             CompiledEngine::Fancy(_) => PatternEngine::Fancy,
+        }
+    }
+
+    /// Whether a search of `subject` runs the exact word form: the pattern has a word test the
+    /// native engines read differently from Python, and `subject` holds a code point the two
+    /// word sets disagree on.
+    pub fn uses_exact_word_form(&self, subject: &str) -> bool {
+        self.exact.is_some() && word::holds_difference(subject)
+    }
+
+    /// The form that reads `subject` as Python does.
+    fn form(&self, subject: &str) -> &CompiledEngine {
+        match &self.exact {
+            Some(exact) if word::holds_difference(subject) => exact,
+            _ => &self.engine,
         }
     }
 
@@ -154,7 +223,7 @@ impl CompiledPattern {
             CompiledEngine::Linear(regex) => regex.captures_len(),
             CompiledEngine::Fancy(regex) => regex.captures_len(),
         };
-        count - 1
+        count - 1 - usize::from(self.final_newline)
     }
 
     /// Return the index of a named capture group, if the pattern defines it.
@@ -179,7 +248,7 @@ impl CompiledPattern {
         subject: &str,
         fallback_search: impl FnOnce(&fancy_regex::Regex, &str) -> fancy_regex::Result<bool>,
     ) -> Result<bool, PatternRuntimeError> {
-        match &self.engine {
+        match self.form(subject) {
             CompiledEngine::Linear(regex) => Ok(regex.is_match(subject)),
             CompiledEngine::Fancy(regex) => {
                 fallback_search(regex, subject).map_err(fallback_runtime_error)
@@ -221,10 +290,10 @@ impl CompiledPattern {
         if !subject.is_char_boundary(start) {
             return Err(PatternRuntimeError::InvalidStart);
         }
-        match &self.engine {
+        match self.form(subject) {
             CompiledEngine::Linear(regex) => {
                 Ok(regex.captures_at(subject, start).map(|captures| {
-                    PatternCaptures::from_spans(captures.len(), |index| {
+                    self.visible_spans(captures.len(), |index| {
                         captures.get(index).map(|found| found.range())
                     })
                 }))
@@ -232,7 +301,7 @@ impl CompiledPattern {
             CompiledEngine::Fancy(regex) => Ok(fallback_captures(regex)
                 .map_err(fallback_runtime_error)?
                 .map(|captures| {
-                    PatternCaptures::from_spans(captures.len(), |index| {
+                    self.visible_spans(captures.len(), |index| {
                         captures.get(index).map(|found| found.start()..found.end())
                     })
                 })),
@@ -248,6 +317,24 @@ impl CompiledPattern {
         error: fancy_regex::Error,
     ) -> Result<Option<PatternCaptures>, PatternRuntimeError> {
         self.captures_at_with_fallback(subject, start, |_| Err(error))
+    }
+
+    /// The user's groups of a native match: a hidden final newline group is dropped, and the
+    /// whole match ends before the newline it matched.
+    fn visible_spans(
+        &self,
+        count: usize,
+        span: impl Fn(usize) -> Option<Range<usize>>,
+    ) -> PatternCaptures {
+        let visible = count - usize::from(self.final_newline);
+        let newline = self.final_newline.then(|| span(visible)).flatten();
+        PatternCaptures::from_spans(visible, |index| {
+            let found = span(index)?;
+            Some(match (index, &newline) {
+                (0, Some(newline)) => found.start..newline.start,
+                _ => found,
+            })
+        })
     }
 }
 

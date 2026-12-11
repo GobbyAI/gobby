@@ -397,43 +397,16 @@ class HookSkillManager:
         category: str | None = None,
         project_id: str | None = None,
     ) -> list[str]:
-        """Recommend relevant skills based on task category.
+        """Return the installed always-apply skills.
 
-        Maps task categories to relevant core skills that would be helpful
-        for that type of work.
+        Per-category references come from installed rules, never from a table
+        in code, so ``category`` does not change the result.
 
         Args:
-            category: Task category (e.g., 'code', 'docs', 'test', 'config')
+            category: Task category; accepted for callers and not used.
 
         Returns:
-            List of skill names that are relevant for the category
+            Names of the always-apply skills visible to the project.
         """
-        # Category to exact Gobby reference identities
-        tasks = "gobby:references/tasks/overview.md"
-        plan = "gobby:references/plan/overview.md"
-        expansion = "gobby:references/plan/expansion.md"
-        source_control = "gobby:references/source-control/overview.md"
-        category_skills: dict[str, list[str]] = {
-            "code": [tasks, expansion, source_control],
-            "test": [tasks, expansion],
-            "docs": [tasks, plan],
-            "config": [tasks, "gobby:references/mcp-servers/overview.md"],
-            "refactor": [tasks, expansion, source_control],
-            "planning": [tasks, plan, expansion],
-            "research": [tasks, "gobby:references/memory/overview.md"],
-        }
-
-        # Get skills for the category (or empty list if no match)
-        recommended = category_skills.get(category or "", [])
-
-        # Always include alwaysApply skills
         skills = self.discover_core_skills(project_id)
-        always_apply = [s.name for s in skills if s.is_always_apply()]
-
-        # Combine and dedupe while preserving order
-        result = list(always_apply)
-        for skill_name in recommended:
-            if skill_name not in result:
-                result.append(skill_name)
-
-        return result
+        return [s.name for s in skills if s.is_always_apply()]

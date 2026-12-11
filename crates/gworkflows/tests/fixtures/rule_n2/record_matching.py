@@ -3,6 +3,7 @@
 import json
 import platform
 import re
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,22 @@ from gobby.workflows.engine import command_matching_heredoc as heredoc
 from gobby.workflows.engine import command_matching_uv as uv
 from gobby.workflows.engine import command_matching_variables as variables
 
-
 STDIN_SHELL_WAIVER = "rule-engine.command-match.stdin-fed-shell"
+BACKREF_FOLD_WAIVER = "rule-engine.command-match.case-insensitive-backreference"
+# Rust refuses to compile these regex category patterns: each backreference sits under
+# case-insensitive matching. Each row keeps Python's reading beside the native refusal.
+BACKREF_FOLD_REFUSALS = (
+    "backref-fold",
+    "backref-fold-exemption",
+    "backref-named-fold",
+    "backref-named-fold-exemption",
+    "backref-fold-kelvin",
+    "backref-ascii-fold",
+    "backref-ascii-fold-kelvin",
+    "backref-ascii-fold-kelvin-exemption",
+    "backref-scoped-fold",
+    "backref-scoped-reference-fold",
+)
 
 
 def record(row_id: str, entry: Callable[..., Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -156,6 +171,10 @@ NATIVE_DIVERGENCES: dict[str, tuple[Any, str]] = {
     **{
         f"launch-divergent-{index}": (True, STDIN_SHELL_WAIVER)
         for index in range(1, len(LAUNCH_DIVERGENT) + 1)
+    },
+    **{
+        f"regex-category-{key}": ({"error": "case_insensitive_backreference"}, BACKREF_FOLD_WAIVER)
+        for key in BACKREF_FOLD_REFUSALS
     },
 }
 
@@ -445,6 +464,388 @@ def fixed_regex_rows() -> list[dict[str, Any]]:
     return result
 
 
+# A user pattern reads Unicode classes, case folding and verbose mode as stdlib re does on
+# the pinned CPython (Unicode 16.0.0), one or more rows per audited regex category. Rows
+# in the digit, digit-fold and fold-version categories pin where re and the lane already
+# agree. Each row states the reading it pins; the recorder refuses a recording that
+# disagrees.
+REGEX_CATEGORIES = (
+    # re digit shorthand: a Unicode-16 decimal digit, and a Unicode-17 one re lacks.
+    ("re-digit-arabic-indic", "printf ٣", r"^printf \d$", None, True),
+    ("re-digit-unicode-17", "printf \U00011de0", r"^printf \d$", None, False),
+    ("re-digit-unicode-17-exemption", "printf \U00011de0", r"^printf", r"^printf \d$", True),
+    # re word boundary: `²` is a word character, a combining mark is not.
+    ("re-word-boundary-superscript", "printf a²", r"^printf a\b", None, False),
+    ("re-word-boundary-superscript-exemption", "printf a²", r"^printf", r"a\b", True),
+    ("re-word-boundary-mark", "printf a\N{COMBINING ACUTE ACCENT}", r"^printf a\b", None, True),
+    ("re-word-boundary-mark-exemption", "printf á", r"^printf", r"a\b", False),
+    # re word shorthand: numeric `²` is a word character; a mark or a connector is not.
+    ("re-word-superscript", "printf X²", r"^printf \w+$", None, True),
+    ("re-word-mark-exemption", "printf X́", r"^printf", r"^printf \w+$", True),
+    ("re-word-connector-exemption", "printf a‿", r"^printf", r"^printf \w+$", True),
+    # regex digit shorthand under IGNORECASE: the third-party module's Unicode-17 sets.
+    ("regex-digit-fold-unicode-17", "printf \U00011de0", r"(?i)^printf \d$", None, False),
+    ("regex-word-fold-unicode-17", "printf ࢏", r"(?i)^printf \w$", None, False),
+    (
+        "regex-digit-fold-unicode-17-exemption",
+        "printf \U00011de0",
+        r"^printf",
+        r"(?i)^printf \d$",
+        True,
+    ),
+    ("regex-word-fold-unicode-17-exemption", "printf ࢏", r"^printf", r"(?i)^printf \w$", True),
+    # regex inline IGNORECASE: re folds dotted and dotless i onto [a-z]. Beyond ASCII, re's
+    # (?i)[a-z] accepts exactly U+0130, U+0131, U+017F and U+212A, and the regex crate's
+    # simple folding adds only U+017F and U+212A, so no row pins the lane matching more.
+    ("regex-fold-dotted-i", "printf İ", r"(?i)^printf [a-z]$", None, True),
+    ("regex-fold-dotless-i-exemption", "printf ı", r"^printf", r"(?i)^printf [a-z]$", False),
+    # ASCII with IGNORECASE folds ASCII letters only: a non-ASCII character matches only
+    # itself. Each form blocks its first subject and grants no exemption on its second.
+    *(
+        row
+        for key, pattern, blocked, kept in (
+            ("k", r"(?ai)^printf k$", "K", "\N{KELVIN SIGN}"),
+            ("s", r"(?ai)^printf s$", "S", "\N{LATIN SMALL LETTER LONG S}"),
+            ("class", r"(?ai)^printf [a-z]$", "K", "\N{KELVIN SIGN}"),
+            ("negated-class", r"(?ai)^printf [^a-z]$", "\N{KELVIN SIGN}", "K"),
+            ("latin-literal", "(?ai)^printf é$", "é", "É"),
+            ("kelvin-literal", "(?ai)^printf \N{KELVIN SIGN}$", "\N{KELVIN SIGN}", "k"),
+            ("scoped-ascii", r"(?i)^printf (?a:k)$", "K", "\N{KELVIN SIGN}"),
+            ("scoped-fold", r"(?a)^printf (?i:s)$", "S", "\N{LATIN SMALL LETTER LONG S}"),
+        )
+        for row in (
+            (f"ascii-fold-{key}", f"printf {blocked}", pattern, None, True),
+            (f"ascii-fold-{key}-exemption", f"printf {kept}", r"^printf", pattern, True),
+        )
+    ),
+    # ASCII scope on the negated shorthands: é and ٣ are non-word and non-digit, U+001C is
+    # non-space, and é borders a non-word character with no word boundary.
+    ("ascii-scope-nonword", "printf é", r"(?a)^printf \W$", None, True),
+    ("ascii-scope-nonword-exemption", "printf é", r"^printf", r"(?a)^printf \w$", True),
+    ("ascii-scope-scoped-nonword", "printf é", r"^printf (?a:\W)$", None, True),
+    ("ascii-scope-nondigit", "printf ٣", r"(?a)^printf \D$", None, True),
+    ("ascii-scope-nondigit-exemption", "printf ٣", r"^printf", r"(?a)^printf \d$", True),
+    ("ascii-scope-nonspace", "printf 'a\x1cb'", r"(?a)^printf 'a\Sb'", None, True),
+    ("ascii-scope-nonspace-exemption", "printf 'a\x1cb'", r"^printf", r"(?a)^printf 'a\sb'", True),
+    ("ascii-scope-nonboundary", "printf é.", r"(?a)^printf é\B", None, True),
+    ("ascii-scope-scoped-nonboundary", "printf é.", r"^printf (?a:é\B)", None, True),
+    ("ascii-scope-nonboundary-exemption", "printf é.", r"^printf", r"(?a)^printf é\b", True),
+    ("ascii-scope-boundary-exemption", "printf aé", r"^printf", r"(?a)^printf a\b", False),
+    # re class bodies: a POSIX class, `&&`, `~~` and `--` are literal characters and ranges,
+    # and an unescaped `[` is a member. Verbose mode keeps a class's spaces.
+    ("class-posix-digit", "printf d]", r"^printf [[:digit:]]$", None, True),
+    ("class-posix-digit-member", "printf 5", r"^printf [[:digit:]]$", None, False),
+    ("class-posix-digit-exemption", "printf 5", r"^printf", r"^printf [[:digit:]]$", True),
+    ("class-intersection", "printf a", r"^printf [a&&b]$", None, True),
+    ("class-intersection-exemption", "printf a", r"^printf", r"^printf [a&&b]$", False),
+    ("class-symmetric-difference", "printf ~", r"^printf [a~~b]$", None, True),
+    ("class-symmetric-difference-exemption", "printf ~", r"^printf", r"^printf [a~~b]$", False),
+    ("class-difference-range", "printf ,", r"^printf [+--]$", None, True),
+    ("class-difference-range-exemption", "printf ,", r"^printf", r"^printf [+--]$", False),
+    ("class-open-bracket", "printf [", r"^printf [[]$", None, True),
+    ("class-open-bracket-exemption", "printf [", r"^printf", r"^printf [[]$", False),
+    ("class-verbose-posix", "printf :]", r"(?x)^printf\ [ [:a:]]$", None, True),
+    ("class-verbose-posix-exemption", "printf :", r"^printf", r"(?x)^printf\ [ [:a:]]$", True),
+    ("class-verbose-posix-granted", "printf :]", r"^printf", r"(?x)^printf\ [ [:a:]]$", False),
+    # re backreferences under IGNORECASE compare case-insensitively, ASCII-only under (?a).
+    ("backref-fold", "printf kK", r"(?i)^printf (k)\1$", None, True),
+    ("backref-fold-exemption", "printf kK", r"^printf", r"(?i)^printf (k)\1$", False),
+    ("backref-named-fold", "printf sS", r"(?i)^printf (?P<x>s)(?P=x)$", None, True),
+    (
+        "backref-named-fold-exemption",
+        "printf sS",
+        r"^printf",
+        r"(?i)^printf (?P<x>s)(?P=x)$",
+        False,
+    ),
+    ("backref-fold-kelvin", "printf k\N{KELVIN SIGN}", r"(?i)^printf (k)\1$", None, True),
+    ("backref-ascii-fold", "printf kK", r"(?ai)^printf (k)\1$", None, True),
+    ("backref-ascii-fold-kelvin", "printf k\N{KELVIN SIGN}", r"(?ai)^printf (k)\1$", None, False),
+    (
+        "backref-ascii-fold-kelvin-exemption",
+        "printf k\N{KELVIN SIGN}",
+        r"^printf",
+        r"(?ai)^printf (k)\1$",
+        True,
+    ),
+    ("backref-case", "printf kK", r"^printf (k)\1$", None, False),
+    ("backref-case-exemption", "printf kK", r"^printf", r"^printf (k)\1$", True),
+    # A case-sensitive reference compiles and matches; a scoped i flag over the reference
+    # is refused like a global one. A group folded only inside its own scope leaves the
+    # reference outside it, comparing case-sensitively against the captured text.
+    ("backref-case-match", "printf kk", r"^printf (k)\1$", None, True),
+    ("backref-case-match-exemption", "printf kk", r"^printf", r"^printf (k)\1$", False),
+    ("backref-named-case", "printf ss", r"^printf (?P<x>s)(?P=x)$", None, True),
+    ("backref-named-case-exemption", "printf ss", r"^printf", r"^printf (?P<x>s)(?P=x)$", False),
+    ("backref-scoped-fold", "printf kK", r"^printf (?i:(k)\1)$", None, True),
+    ("backref-scoped-reference-fold", "printf kK", r"^printf (k)(?i:\1)$", None, True),
+    ("backref-scoped-group-fold", "printf Kk", r"^printf (?i:(k))\1$", None, False),
+    ("backref-scoped-group-fold-match", "printf KK", r"^printf (?i:(k))\1$", None, True),
+    # A scoped -i turns case-insensitive matching off over the reference, so it compiles.
+    ("backref-unfolded-reference", "printf kK", r"(?i)^printf (k)(?-i:\1)$", None, False),
+    (
+        "backref-unfolded-reference-exemption",
+        "printf kK",
+        r"^printf",
+        r"(?i)^printf (k)(?-i:\1)$",
+        True,
+    ),
+    ("backref-unfolded-reference-match", "printf kk", r"(?i)^printf (k)(?-i:\1)$", None, True),
+    (
+        "backref-unfolded-reference-match-exemption",
+        "printf kk",
+        r"^printf",
+        r"(?i)^printf (k)(?-i:\1)$",
+        False,
+    ),
+    # regex inline IGNORECASE on caseless symbols, as 3.14 reads them.
+    ("regex-fold-version-ellipsis-class", "printf …", r"(?i)^printf [.…]$", None, True),
+    ("regex-fold-version-box-class", "printf ━", r"(?i)^printf [─━]$", None, True),
+    ("regex-fold-version-ellipsis", "printf …", r"(?i)^printf …$", None, True),
+    # regex word boundary and word shorthand under IGNORECASE.
+    ("regex-word-boundary-fold-superscript", "printf a²", r"(?i)^printf A\b", None, False),
+    (
+        "regex-word-boundary-fold-superscript-exemption",
+        "printf a²",
+        r"^printf",
+        r"(?i)^printf A\b",
+        True,
+    ),
+    ("regex-word-fold-superscript", "printf X²", r"(?i)^printf \w+$", None, True),
+    # Word family: re reads `²` as a word character and a mark, a connector, a zero-width
+    # joiner and a circled letter as non-word, each through \w, \W, \b and \B, in both
+    # directions.
+    *(
+        row
+        for name, char, word in (
+            ("superscript", "²", True),
+            ("mark", "\N{COMBINING ACUTE ACCENT}", False),
+            ("connector", "\N{UNDERTIE}", False),
+            ("zwj", "\N{ZERO WIDTH JOINER}", False),
+            ("circled", "\N{CIRCLED LATIN CAPITAL LETTER A}", False),
+        )
+        for form, command, pattern, reading in (
+            ("word", f"printf X{char}", r"^printf X\w$", word),
+            ("nonword", f"printf X{char}", r"^printf X\W$", not word),
+            ("boundary", f"printf a{char}", r"^printf a\b", not word),
+            ("nonboundary", f"printf a{char}", r"^printf a\B", word),
+        )
+        for row in (
+            (f"word-family-{name}-{form}", command, pattern, None, reading),
+            (f"word-family-{name}-{form}-exemption", command, r"^printf", pattern, not reading),
+        )
+    ),
+    # A word class inside an IGNORECASE scope: re reads U+0345 as non-word.
+    ("word-family-fold-class-word", "printf ͅ", r"(?i)^printf [\w]$", None, False),
+    (
+        "word-family-fold-class-word-exemption",
+        "printf ͅ",
+        r"^printf",
+        r"(?i)^printf [\w]$",
+        True,
+    ),
+    ("word-family-fold-class-nonword", "printf ͅ", r"(?i)^printf [\W]$", None, True),
+    (
+        "word-family-fold-class-nonword-exemption",
+        "printf ͅ",
+        r"^printf",
+        r"(?i)^printf [\W]$",
+        False,
+    ),
+    # U+0345's fold partners are word characters to re, through a folded negated class too.
+    *(
+        row
+        for name, char in (
+            ("capital-iota", "\N{GREEK CAPITAL LETTER IOTA}"),
+            ("small-iota", "\N{GREEK SMALL LETTER IOTA}"),
+            ("prosgegrammeni", "\N{GREEK PROSGEGRAMMENI}"),
+        )
+        for form, pattern, reading in (
+            ("nonword", r"(?i)^printf [\W]$", False),
+            ("negated-nonword", r"(?i)^printf [^\W]$", True),
+        )
+        for row in (
+            (f"word-family-fold-{name}-{form}", f"printf {char}", pattern, None, reading),
+            (
+                f"word-family-fold-{name}-{form}-exemption",
+                f"printf {char}",
+                r"^printf",
+                pattern,
+                not reading,
+            ),
+        )
+    ),
+    # A divergent code point away from the boundary leaves the boundary's reading unchanged.
+    ("word-family-boundary-away", "printf a b²", r"^printf a\b", None, True),
+    ("word-family-boundary-away-exemption", "printf a b²", r"^printf", r"^printf a\b", False),
+    # An all-ASCII subject stays on the native form.
+    ("word-family-ascii", "printf ab", r"^printf a\b", None, False),
+    ("word-family-ascii-exemption", "printf ab", r"^printf", r"^printf a\b", True),
+    # Whitespace: re's `\s` includes the information separators \x1c-\x1f.
+    ("whitespace-separator", "printf a\x1cb", r"^printf a\sb", None, True),
+    ("whitespace-separator-exemption", "printf a\x1fb", r"^printf", r"a\sb", False),
+    # Each separator inside single quotes: the quoted pattern reads only the command as
+    # written, so the row turns on `\s` itself and never on how a subject is split.
+    *(
+        row
+        for code in (0x1C, 0x1D, 0x1E, 0x1F)
+        for row in (
+            (f"whitespace-quoted-{code:x}", f"printf 'a{code:c}b'", r"^printf 'a\sb'", None, True),
+            (
+                f"whitespace-quoted-{code:x}-exemption",
+                f"printf 'a{code:c}b'",
+                r"^printf",
+                r"'a\sb'",
+                False,
+            ),
+        )
+    ),
+    # Verbose mode keeps a space inside a character class.
+    ("verbose-class-space", "printf x", r"(?x)^printf[ a]x", None, True),
+    ("verbose-class-space-exemption", "printf x", r"^printf", r"(?x)printf[ a]x", False),
+)
+
+
+def regex_category_rows() -> list[dict[str, Any]]:
+    rows = []
+    disagreements = []
+    for key, command, pattern, not_pattern, reading in REGEX_CATEGORIES:
+        selectors = {"pattern": pattern}
+        if not_pattern is not None:
+            selectors["not_pattern"] = not_pattern
+        row = record(f"regex-category-{key}", matching.command_patterns_match, command, **selectors)
+        print(f"{row['id']}: {row['expect']}")
+        if row["expect"] is not reading:
+            disagreements.append(row["id"])
+        rows.append(row)
+    if disagreements:
+        raise ValueError(f"CPython disagrees with the stated reading: {disagreements}")
+    return rows
+
+
+# A user pattern's `$` matches before a final newline. An unclosed quote leaves the command
+# whole as its one subject, newline included. Each row states the reading it pins; the
+# recorder refuses a recording that disagrees.
+END_ANCHOR = (
+    ("block", "printf 'sample\n", r"^printf 'sample$", None, True),
+    ("block-no-newline", "printf 'sample", r"^printf 'sample$", None, True),
+    ("block-fallback-engine", "printf 'sample\n", r"^(?=printf)printf 'sample$", None, True),
+    ("block-mid-text", "printf 'sample\nx", r"^printf 'sample$", None, False),
+    ("exemption", "printf 'sample\n", r"^printf", r"'sample$", False),
+    ("exemption-no-newline", "printf 'sample", r"^printf", r"'sample$", False),
+    ("exemption-fallback-engine", "printf 'sample\n", r"^printf", r"(?='s)'sample$", False),
+    ("exemption-mid-text", "printf 'sample\nx", r"^printf", r"'sample$", True),
+    ("digit", "printf '١\n", r"^printf '\d+$", None, True),
+    # Controls: a `$` that is not an end anchor, `(?m)` mode, and the strict `\Z`.
+    ("escaped-dollar", "printf '$x", r"^printf '\$x", None, True),
+    ("escaped-dollar-exemption", "printf '$x", r"^printf", r"'\$x", False),
+    ("class-dollar-fallback-engine", "printf '$x", r"^(?=printf)printf '[$]x", None, True),
+    ("class-dollar-exemption", "printf '$x", r"^printf", r"'[$]x", False),
+    ("multiline", "printf 'a\nb", r"(?m)^printf 'a$", None, True),
+    ("multiline-exemption-fallback-engine", "printf 'a\nb", r"^printf", r"(?m)(?=')'a$", False),
+    ("strict-end", "printf 'a\n", r"^printf 'a\Z", None, False),
+    ("strict-end-exemption", "printf 'a\n", r"^printf", r"'a\Z", True),
+)
+
+
+def end_anchor_rows() -> list[dict[str, Any]]:
+    rows = []
+    disagreements = []
+    for key, command, pattern, not_pattern, reading in END_ANCHOR:
+        selectors = {"pattern": pattern}
+        if not_pattern is not None:
+            selectors["not_pattern"] = not_pattern
+        row = record(f"end-anchor-{key}", matching.command_patterns_match, command, **selectors)
+        print(f"{row['id']}: {row['expect']}")
+        if row["expect"] is not reading:
+            disagreements.append(row["id"])
+        rows.append(row)
+    if disagreements:
+        raise ValueError(f"CPython disagrees with the stated reading: {disagreements}")
+    return rows
+
+
+# Group spans in UTF-8 bytes; the match ends before a final newline and is unchanged without
+# one. The second form needs the fallback engine.
+END_ANCHOR_SPANS = (
+    ("plain", r"(printf) (sample)$", "printf sample"),
+    ("plain-newline", r"(printf) (sample)$", "printf sample\n"),
+    ("plain-mid-text", r"(printf) (sample)$", "printf sample\nx"),
+    ("fallback", r"(?=printf)(printf) (sample)$", "printf sample"),
+    ("fallback-newline", r"(?=printf)(printf) (sample)$", "printf sample\n"),
+    ("optional-group", r"(printf)( sample)?$", "printf\n"),
+    ("digit-newline", r"(\d+)$", "١\n"),
+    ("multiline", r"(?m)(printf) (a)$", "printf a\nb"),
+    ("strict-end-newline", r"(a)\Z", "a\n"),
+)
+
+
+def byte_span(subject: str, span: tuple[int, int]) -> list[int] | None:
+    start, end = span
+    if start < 0:
+        return None
+    return [len(subject[:start].encode()), len(subject[:end].encode())]
+
+
+def end_anchor_span_rows() -> list[dict[str, Any]]:
+    rows = []
+    for key, pattern, subject in END_ANCHOR_SPANS:
+        found = re.search(pattern, subject)
+        spans = (
+            None
+            if found is None
+            else [byte_span(subject, found.span(group)) for group in range(found.re.groups + 1)]
+        )
+        rows.append(
+            {"id": f"end-anchor-span-{key}", "pattern": pattern, "subject": subject, "spans": spans}
+        )
+    return rows
+
+
+def word_set_rows() -> list[dict[str, Any]]:
+    """Every code point re's `\\w` matches, as inclusive ranges, with the Unicode version.
+
+    The recorder refuses a recording where `(?i)[\\w]` or `(?i)[^\\W]` differs from `\\w`, or
+    `(?i)[\\W]` or `(?i)[^\\w]` from its complement, on any code point, so the one set covers
+    the folded classes too.
+    """
+    word = re.compile(r"\w")
+    folded = (
+        (re.compile(r"(?i)[\w]"), True),
+        (re.compile(r"(?i)[^\W]"), True),
+        (re.compile(r"(?i)[\W]"), False),
+        (re.compile(r"(?i)[^\w]"), False),
+    )
+    ranges: list[list[int]] = []
+    fold_mismatches = []
+    for code in range(0x110000):
+        if 0xD800 <= code <= 0xDFFF:
+            continue
+        char = chr(code)
+        is_word = word.fullmatch(char) is not None
+        if any(
+            (pattern.fullmatch(char) is not None) != (is_word == reads_word)
+            for pattern, reads_word in folded
+        ):
+            fold_mismatches.append(f"U+{code:04X}")
+        if not is_word:
+            continue
+        if ranges and ranges[-1][1] == code - 1:
+            ranges[-1][1] = code
+        else:
+            ranges.append([code, code])
+    if fold_mismatches:
+        raise ValueError(f"(?i) word classes differ from \\w: {fold_mismatches}")
+    return [
+        {
+            "id": "word-set",
+            "unidata_version": unicodedata.unidata_version,
+            "folded_classes_equal_word": True,
+            "ranges": ranges,
+        }
+    ]
+
+
 def main() -> None:
     python = platform.python_version()
     if platform.python_implementation() != "CPython" or python != "3.14.3":
@@ -454,6 +855,10 @@ def main() -> None:
         "environment": environment_rows(),
         "depth": depth_rows(),
         "fixed_regex": fixed_regex_rows(),
+        "end_anchor": end_anchor_rows(),
+        "end_anchor_spans": end_anchor_span_rows(),
+        "regex_categories": regex_category_rows(),
+        "word_set": word_set_rows(),
     }
     destination = Path(__file__).with_name("matching.json")
     sections = [f'  "python": {json.dumps(python)}']

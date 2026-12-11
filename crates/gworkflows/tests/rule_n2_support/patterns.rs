@@ -1,6 +1,9 @@
 use gobby_workflows::matching::patterns::{
     PatternEngine, PatternRuntimeError, compile as compile_pattern,
 };
+use std::collections::HashSet;
+
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 use serde_json::{Value, json};
 
 use super::rule_n2_support::{Handler, require_handler};
@@ -179,10 +182,16 @@ fn compiled_patterns_reuse_and_reject() {
         let id = &row["id"];
         let pattern = &row["pattern"];
         let verbose = &row["verbose"];
-        let expected_compile = if row["native_engine"] == "incompatible" {
+        // A difference row names the engine compile() chooses apart from the raw engine's.
+        let engine = if row["difference"].is_null() {
+            &row["native_engine"]
+        } else {
+            &row["compiled_engine"]
+        };
+        let expected_compile = if engine == "incompatible" {
             json!({"err": "incompatible", "verbose": verbose})
         } else {
-            json!({"engine": row["native_engine"], "verbose": verbose})
+            json!({"engine": engine, "verbose": verbose})
         };
         assert_eq!(
             compile(&json!({"pattern": pattern})),
@@ -190,7 +199,14 @@ fn compiled_patterns_reuse_and_reject() {
             "{id}: compile"
         );
 
-        if let Some(matches) = row["native_matches"].as_array() {
+        // compile() gives a user pattern Python's meaning, so the lane reads every difference
+        // row as Python does; the raw engine's own reading stays recorded.
+        let lane_matches = if row["difference"].is_null() {
+            &row["native_matches"]
+        } else {
+            &row["python_matches"]
+        };
+        if let Some(matches) = lane_matches.as_array() {
             assert!(
                 matches.contains(&Value::Bool(true)) && matches.contains(&Value::Bool(false)),
                 "{id}: every searchable pattern needs positive and negative cases"
@@ -239,6 +255,59 @@ fn recorded_pattern_differences_match_locked_engines() {
         }
     }
     assert!(measured > 0, "missing recorded engine differences");
+}
+
+#[test]
+fn case_insensitive_literals_fold_as_python() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/rule_n2/folds.json"))
+        .expect("valid recorded fold fixture");
+    assert_eq!(fixture["cpython_version"], "3.14.3");
+    let rows = fixture["rows"].as_array().expect("recorded fold rows");
+    let candidates: Vec<&str> = rows
+        .iter()
+        .map(|row| row["char"].as_str().expect("fold candidate"))
+        .collect();
+    // Each subject is one character and each pattern one literal, so a search is a fullmatch.
+    let mismatches: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            let pattern = row["pattern"].as_str().expect("fold pattern");
+            let folds = match compile_pattern(pattern) {
+                Ok(compiled) => json!(
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|subject| compiled.search(subject).expect("fold search"))
+                        .collect::<Vec<_>>()
+                ),
+                Err(_) => json!("refused"),
+            };
+            (folds != row["folds"])
+                .then(|| format!("{pattern:?}: lane {folds}, Python {}", row["folds"]))
+        })
+        .collect();
+    // The native tables may fold a code point Python reads as uncased, so every code point
+    // with a native simple-fold partner must be a recorded candidate.
+    let recorded: HashSet<&str> = candidates.iter().copied().collect();
+    let unrecorded: Vec<String> = (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter(|&code_point| {
+            let single = ClassUnicodeRange::new(code_point, code_point);
+            let mut class = ClassUnicode::new([single]);
+            class.case_fold_simple();
+            class.ranges() != [single] && !recorded.contains(code_point.to_string().as_str())
+        })
+        .map(|code_point| format!("U+{:04X}", u32::from(code_point)))
+        .collect();
+    assert!(
+        mismatches.is_empty() && unrecorded.is_empty(),
+        "{} of {} fold rows differ:\n{}\n{} natively cased code points are not candidates, first: {}",
+        mismatches.len(),
+        rows.len(),
+        mismatches.join("\n"),
+        unrecorded.len(),
+        unrecorded[..unrecorded.len().min(20)].join(" ")
+    );
 }
 
 fn capture_fixtures() -> Value {
@@ -318,6 +387,45 @@ fn captures_at_maps_injected_backtrack_limit() {
     let rows = capture_fixtures();
     let row = capture_case(&rows, "captures", "backreference");
     assert_eq!(capture_injected(row), json!({"err": "backtrack_limit"}));
+}
+
+/// Named and numbered groups read as Python's with the end-anchor rewrite present.
+#[test]
+fn captures_at_reads_rewritten_anchor_groups_as_python() {
+    let captures_at = require_handler("patterns.captures_at");
+    let rows = capture_fixtures();
+    for id in [
+        "anchor-named-final-newline",
+        "anchor-named-no-newline",
+        "inner-anchor-named",
+        "anchor-branches-second-final-newline",
+        "anchor-branches-second-no-newline",
+        "anchor-branches-first-final-newline",
+        "anchor-branches-named-final-newline",
+    ] {
+        assert_recorded_capture(captures_at, capture_case(&rows, "captures", id));
+    }
+}
+
+/// An injected fallback error on a rewritten pattern maps as it does on an unrewritten one,
+/// for the trailing-anchor wrap and the inner-anchor lookahead.
+#[test]
+fn rewritten_anchor_patterns_map_injected_backtrack_limit() {
+    let search_injected = require_handler("patterns.search_injected_fallback_error");
+    let capture_injected = require_handler("patterns.captures_injected_fallback_error");
+    for (pattern, subject) in [(r"(a)\1$", "aa\n"), ("a$\n", "a\n")] {
+        let input = json!({"pattern": pattern, "subject": subject, "start": 0});
+        assert_eq!(
+            search_injected(&input),
+            json!({"err": "backtrack_limit"}),
+            "{pattern}: search"
+        );
+        assert_eq!(
+            capture_injected(&input),
+            json!({"err": "backtrack_limit"}),
+            "{pattern}: captures"
+        );
+    }
 }
 
 #[test]

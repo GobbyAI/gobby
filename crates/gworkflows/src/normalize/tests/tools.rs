@@ -5,6 +5,7 @@
 use gobby_core::hook_ledger::EpochScope;
 use serde_json::{Map, Value, json};
 
+use crate::matching::navigation::metadata::sed_line_count;
 use crate::normalize::notifications::normalize_notification_input;
 use crate::normalize::tools::paths::extract_change_path;
 use crate::normalize::tools::{
@@ -144,4 +145,54 @@ fn non_tool_events_keep_their_payload() {
         Value::Object(data),
         json!({"type": "turn_end", "exit_code": 7, "canonical_code_navigation_segments": []})
     );
+}
+
+/// Normalizes one hub-local Bash command and returns its fields, or the panic it raised.
+fn bash_fields(command: &str) -> std::thread::Result<Map<String, Value>> {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    let mut data = object(&json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": command, "cwd": root_text},
+        "project_path": root_text,
+    }));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+        normalize_tool_fields(&mut reads, &mut data, false).expect("hub-local read");
+    }))
+    .map(|()| data)
+}
+
+/// Python counts a sed window in unbounded integers: a window reaching past `u64::MAX`
+/// stays broad, and neither bound may overflow.
+#[test]
+fn sed_windows_past_u64_stay_broad() {
+    for command in [
+        "sed -n -e 1p -e 0,18446744073709551615p src/x.py",
+        "sed -e 1!d -e 0,18446744073709551615!d src/x.py",
+        "sed -n -e 18446744073709551616,99999999999999999999999p src/x.py",
+    ] {
+        let fields = bash_fields(command);
+        assert!(fields.is_ok(), "{command} panicked");
+        let fields = fields.unwrap_or_default();
+        assert_eq!(
+            fields.get("canonical_code_navigation_broad"),
+            Some(&Value::Bool(true)),
+            "{command}"
+        );
+    }
+}
+
+/// Windows whose bounds both exceed `u64` keep Python's exact difference and its reversed
+/// window, which counts no lines.
+#[test]
+fn sed_windows_between_large_bounds_keep_their_size() {
+    let count = |window: &str| {
+        let parts: Vec<String> = ["sed", "-n", window, "src/x.py"].map(str::to_owned).into();
+        sed_line_count(&parts, &parts[2..])
+    };
+    assert_eq!(count("18446744073709551616,18446744073709551620p"), Some(5));
+    assert_eq!(count("99999999999999999999999,18446744073709551616p"), None);
 }
