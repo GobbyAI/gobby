@@ -3994,17 +3994,30 @@ async fn found_work_handoff_matches_python() {
 
 // Task-binding cleanup dispatch red. The cleanup runs on the six turn and session boundaries
 // only, after Interrupt and after Terminal where Terminal runs, before Plan
-// (workflows/observer_dispatch.py:91-107; task_tool_bindings.py:194-204).
+// (workflows/observer_dispatch.py:91-107; task_tool_bindings.py:194-204). Observer pair 4a:
+// the claimed-task reconcile (:127-136) runs on SessionStart and the two turn-end events,
+// AfterAgent and Stop (StopFailure is not one, :29-31), after Plan (:113-122) and before the
+// task-claim tracking (:139-149).
 #[tokio::test]
 async fn task_bindings_dispatch_on_boundary_events() {
     for (kind, expected) in [
         (
             HookEventType::Stop,
-            vec![Kind::Interrupt, Kind::TaskBindings, Kind::Plan],
+            vec![
+                Kind::Interrupt,
+                Kind::TaskBindings,
+                Kind::Plan,
+                Kind::ClaimedTasks,
+            ],
         ),
         (
             HookEventType::AfterAgent,
-            vec![Kind::Interrupt, Kind::TaskBindings, Kind::Plan],
+            vec![
+                Kind::Interrupt,
+                Kind::TaskBindings,
+                Kind::Plan,
+                Kind::ClaimedTasks,
+            ],
         ),
         (
             HookEventType::StopFailure,
@@ -4031,7 +4044,7 @@ async fn task_bindings_dispatch_on_boundary_events() {
         ),
         (
             HookEventType::SessionStart,
-            vec![Kind::Interrupt, Kind::Terminal],
+            vec![Kind::Interrupt, Kind::Terminal, Kind::ClaimedTasks],
         ),
         (HookEventType::BeforeTool, vec![Kind::Interrupt, Kind::Plan]),
     ] {
@@ -4434,5 +4447,381 @@ async fn task_bindings_cleanup_born_passing_controls() {
     )
     .await;
     assert_eq!(result, ObserverResult::Unchanged);
+    assert!(asked.is_empty());
+}
+
+// Observer pair 4a red: the claimed-task reconcile (workflows/observers.py:292-388) without its
+// lineage-preservation arm, which is pair 4b, and without the extra-skill refresh (:388), which
+// is its own pair. It rehydrates the found-work arm from the
+// session's task links, drops a held claim the store no longer gives this session, rebuilds
+// the claims from the store when none are held, and keeps `active_task_id` only for a held
+// claim. A key is Changed only when its new value differs from the held one
+// (workflows/hooks.py:842). Changed maps compare as maps: their key order is Python's dict
+// write order and is not pinned. The helpers run the one observer kind over scripted reads.
+
+fn claimed_owner() -> String {
+    observer_reads::FIXTURE_SESSION.to_string()
+}
+
+/// 2026-01-01T00:00:00Z plus `micros`.
+fn claimed_time(micros: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("fixture time")
+        + time::Duration::microseconds(micros)
+}
+
+fn claimed_task(id: &str, owner: Option<&str>, closed: bool) -> observer_reads::TaskRow {
+    observer_reads::TaskRow {
+        id: id.into(),
+        claimed_by_session_id: owner.map(String::from),
+        closed_at: closed.then(|| claimed_time(0)),
+        ..Default::default()
+    }
+}
+
+fn claimed_link(action: &str, at: Option<time::OffsetDateTime>) -> observer_reads::TaskLink {
+    observer_reads::TaskLink {
+        action: action.into(),
+        link_created_at: at,
+    }
+}
+
+/// The values the reconcile writes when no claim is held, overridden by `entries`; a row
+/// sees only the keys it changes.
+fn claimed_held(entries: serde_json::Value) -> Map<String, serde_json::Value> {
+    let mut held = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {},
+        "task_claimed": false,
+        "active_task_id": null,
+    }));
+    held.extend(red9c_vars(entries));
+    held
+}
+
+/// Scripted reads answering `tasks` by id, with no links and no stored claims.
+fn claimed_reads(tasks: Vec<observer_reads::TaskRow>) -> observer_reads::ScriptedReads {
+    observer_reads::ScriptedReads {
+        tasks: tasks
+            .into_iter()
+            .map(|task| (task.id.clone(), observer_reads::Read::Available(task)))
+            .collect(),
+        claimed_tasks: observer_reads::Read::Available(Vec::new()),
+        task_links: observer_reads::Read::Available(Vec::new()),
+        ..Default::default()
+    }
+}
+
+async fn claimed_reconcile(
+    reads: observer_reads::ScriptedReads,
+    held: &Map<String, serde_json::Value>,
+) -> (ObserverResult, Vec<observer_reads::ReadCall>) {
+    observer_reads::observe(
+        reads,
+        Kind::ClaimedTasks,
+        &task_binding_event(HookEventType::Stop),
+        held,
+    )
+    .await
+}
+
+fn claimed_task_call(id: &str) -> observer_reads::ReadCall {
+    observer_reads::ReadCall::Task { id: id.into() }
+}
+
+// A held claim stays only while its task is open and owned by this session; an escalated
+// task stays (state_semantics.py:175-177). A missing task, a closed one and an unowned one
+// are dropped whatever the lineage (observers.py:328-363). The refresh's second task read
+// belongs to the extra-skill pair, so each held claim is read once here.
+#[tokio::test]
+async fn claimed_tasks_prune_drops_unheld_claims() {
+    let owner = claimed_owner();
+    let mut escalated = claimed_task("fixture-task-escalated", Some(&owner), false);
+    escalated.is_escalated = true;
+    escalated.escalated_at = Some(claimed_time(0));
+    let held = claimed_held(json!({
+        "claimed_tasks": {
+            "fixture-task-own": "#1",
+            "fixture-task-missing": "#2",
+            "fixture-task-closed": "#3",
+            "fixture-task-unowned": "#4",
+            "fixture-task-escalated": "#5",
+        },
+        "task_claimed": true,
+    }));
+    let (result, calls) = claimed_reconcile(
+        claimed_reads(vec![
+            claimed_task("fixture-task-own", Some(&owner), false),
+            claimed_task("fixture-task-closed", Some(&owner), true),
+            claimed_task("fixture-task-unowned", None, false),
+            escalated,
+        ]),
+        &held,
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({
+            "claimed_tasks": {"fixture-task-own": "#1", "fixture-task-escalated": "#5"},
+        }))
+    );
+    assert_eq!(
+        calls,
+        vec![
+            observer_reads::ReadCall::TaskLinks,
+            claimed_task_call("fixture-task-own"),
+            claimed_task_call("fixture-task-missing"),
+            claimed_task_call("fixture-task-closed"),
+            claimed_task_call("fixture-task-unowned"),
+            claimed_task_call("fixture-task-escalated"),
+        ]
+    );
+}
+
+/// One table row's observation: its label, result and store calls.
+type ClaimedRow = (String, ObserverResult, Vec<observer_reads::ReadCall>);
+
+/// A row's expected result: `Unchanged` for an empty write-set, else `Changed`.
+fn claimed_result(entries: serde_json::Value) -> ObserverResult {
+    let entries = entries.as_object().cloned().expect("fixture object");
+    if entries.is_empty() {
+        ObserverResult::Unchanged
+    } else {
+        ObserverResult::Changed(entries)
+    }
+}
+
+/// The store calls of a reconcile with no held claim: the links, then the owned-task list.
+fn claimed_rebuild_calls() -> Vec<observer_reads::ReadCall> {
+    vec![
+        observer_reads::ReadCall::TaskLinks,
+        observer_reads::ReadCall::ClaimedTasks,
+    ]
+}
+
+// With no claim held, the claims are rebuilt from the tasks the store says this session
+// owns: `#seq` when the sequence number is truthy, else the first eight characters of the id;
+// a sole claim becomes the active task (observers.py:364-384). Every row's result and calls
+// are collected and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_rebuild_from_owned_tasks() {
+    let numbered = |id: &str, seq_num: Option<i64>| observer_reads::TaskRow {
+        seq_num,
+        ..claimed_task(id, Some(&claimed_owner()), false)
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, owned, written) in [
+        (
+            "three claims",
+            vec![
+                numbered("fixture-task-a", Some(7)),
+                numbered("fixture-task-b", None),
+                numbered("other-task-c", Some(0)),
+            ],
+            json!({
+                "claimed_tasks": {
+                    "fixture-task-a": "#7",
+                    "fixture-task-b": "fixture-",
+                    "other-task-c": "other-ta",
+                },
+                "task_claimed": true,
+            }),
+        ),
+        (
+            "sole claim",
+            vec![numbered("fixture-task-a", Some(7))],
+            json!({
+                "claimed_tasks": {"fixture-task-a": "#7"},
+                "task_claimed": true,
+                "active_task_id": "fixture-task-a",
+            }),
+        ),
+    ] {
+        let (result, calls) = claimed_reconcile(
+            observer_reads::ScriptedReads {
+                claimed_tasks: observer_reads::Read::Available(owned),
+                ..claimed_reads(Vec::new())
+            },
+            &claimed_held(json!({})),
+        )
+        .await;
+        observed.push((label.into(), result, calls));
+        expected.push((
+            label.into(),
+            claimed_result(written),
+            claimed_rebuild_calls(),
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// `active_task_id` stays only when it is a string naming a held claim, else it is cleared
+// (task_claim_state.py:299-308). Every row's result and calls are collected and asserted once
+// against the full table; the row whose result is Unchanged differs at red in its calls.
+#[tokio::test]
+async fn claimed_tasks_keep_active_only_when_claimed() {
+    let owner = claimed_owner();
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (active, written) in [
+        (json!("fixture-task-gone"), json!({"active_task_id": null})),
+        (json!(7), json!({"active_task_id": null})),
+        (json!("fixture-task-own"), json!({})),
+    ] {
+        let held = claimed_held(json!({
+            "claimed_tasks": {"fixture-task-own": "#1"},
+            "task_claimed": true,
+            "active_task_id": active,
+        }));
+        let (result, calls) = claimed_reconcile(
+            claimed_reads(vec![claimed_task("fixture-task-own", Some(&owner), false)]),
+            &held,
+        )
+        .await;
+        observed.push((active.to_string(), result, calls));
+        expected.push((
+            active.to_string(),
+            claimed_result(written),
+            vec![
+                observer_reads::ReadCall::TaskLinks,
+                claimed_task_call("fixture-task-own"),
+            ],
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// The found-work arm is rehydrated from the earliest claimed or closed link that carries a
+// time, written as Python's isoformat (+00:00, microseconds only when non-zero), and only when
+// the held arm does not parse (found_work_gate.py:55-93). Every row's result and calls are
+// collected and asserted once against the full table; the row whose result is Unchanged
+// differs at red in its calls.
+#[tokio::test]
+async fn claimed_tasks_arm_found_work_from_task_links() {
+    let links = |closed_micros: i64| {
+        vec![
+            claimed_link("worked_on", Some(claimed_time(0))),
+            claimed_link("claimed", Some(claimed_time(2_000_000))),
+            claimed_link("closed", Some(claimed_time(closed_micros))),
+            claimed_link("claimed", None),
+        ]
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (held_arm, closed_micros, written) in [
+        (
+            json!(null),
+            1_123_456,
+            json!({"_found_work_gate_armed_at": "2026-01-01T00:00:01.123456+00:00"}),
+        ),
+        (
+            json!("not a time"),
+            1_000_000,
+            json!({"_found_work_gate_armed_at": "2026-01-01T00:00:01+00:00"}),
+        ),
+        (
+            json!(5),
+            1_000_000,
+            json!({"_found_work_gate_armed_at": "2026-01-01T00:00:01+00:00"}),
+        ),
+        (json!("2025-06-01T00:00:00Z"), 1_000_000, json!({})),
+    ] {
+        let (result, calls) = claimed_reconcile(
+            observer_reads::ScriptedReads {
+                task_links: observer_reads::Read::Available(links(closed_micros)),
+                ..claimed_reads(Vec::new())
+            },
+            &claimed_held(json!({"_found_work_gate_armed_at": held_arm})),
+        )
+        .await;
+        observed.push((held_arm.to_string(), result, calls));
+        expected.push((
+            held_arm.to_string(),
+            claimed_result(written),
+            claimed_rebuild_calls(),
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// A link read that raised leaves the arm unset and the reconcile going (found_work_gate
+// rehydrate, observers.py:300-311). The result is Unchanged, so the calls are asserted first.
+#[tokio::test]
+async fn claimed_tasks_link_failure_skips_the_arm() {
+    let (result, calls) = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            task_links: observer_reads::Read::Unavailable,
+            ..claimed_reads(Vec::new())
+        },
+        &claimed_held(json!({"_found_work_gate_armed_at": null})),
+    )
+    .await;
+    assert_eq!(
+        calls,
+        vec![
+            observer_reads::ReadCall::TaskLinks,
+            observer_reads::ReadCall::ClaimedTasks,
+        ]
+    );
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// A held-claim task read or the owned-task list that raised fails the observer
+// (observers.py:331-341, :365-371). Every row's result and calls are collected and asserted
+// once against the full table.
+#[tokio::test]
+async fn claimed_tasks_store_failure_fails() {
+    let held_claim = claimed_held(json!({
+        "claimed_tasks": {"fixture-task-own": "#1"},
+        "task_claimed": true,
+    }));
+    let mut unreadable = claimed_reads(Vec::new());
+    unreadable
+        .tasks
+        .insert("fixture-task-own".into(), observer_reads::Read::Unavailable);
+    let unlisted = observer_reads::ScriptedReads {
+        claimed_tasks: observer_reads::Read::Unavailable,
+        ..claimed_reads(Vec::new())
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, reads, held, calls) in [
+        (
+            "task read",
+            unreadable,
+            held_claim,
+            vec![
+                observer_reads::ReadCall::TaskLinks,
+                claimed_task_call("fixture-task-own"),
+            ],
+        ),
+        (
+            "owned list",
+            unlisted,
+            claimed_held(json!({})),
+            claimed_rebuild_calls(),
+        ),
+    ] {
+        let (result, made) = claimed_reconcile(reads, &held).await;
+        observed.push((label.into(), result, made));
+        expected.push((label.into(), ObserverResult::Failed, calls));
+    }
+    assert_eq!(observed, expected);
+}
+
+// Born passing: with no verified session id (ruling S2) nothing is asked and the kind is
+// Unchanged, as it is at red.
+#[tokio::test]
+async fn claimed_tasks_born_passing_controls() {
+    let (result, calls, asked) = observer_reads::observe_as(
+        claimed_reads(Vec::new()),
+        Kind::ClaimedTasks,
+        &task_binding_event(HookEventType::Stop),
+        &claimed_held(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(calls.is_empty());
     assert!(asked.is_empty());
 }
