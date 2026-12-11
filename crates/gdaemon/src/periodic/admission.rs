@@ -86,8 +86,9 @@ pub(crate) async fn admit_generation(
         }
     }
 
-    // The same list goes in the request and into the agreement check below.
-    let bound = registry.bound_natives();
+    // The same list goes in the request and into the agreement check below. A worker row's
+    // cohort whose ready receipt refuses this generation is advertised unbound for it.
+    let bound = registry.advertised_natives(generation);
     let reply = schedule(generation, port, &bound).await?;
     let Some(built) = parse_schedule(&reply) else {
         tracing::warn!(

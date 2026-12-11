@@ -282,8 +282,12 @@ struct RegistryState {
     generation: Option<u64>,
     /// Groups whose interval and failure retry resolve from each attempt's captured epoch.
     cadences: BTreeMap<String, CapturedCadence>,
-    /// Generation-native groups whose owner must hold a ready receipt for the generation.
+    /// Groups whose owner must hold a ready receipt for the generation: a generation-native
+    /// group, or a worker row whose bound cohort the receipt gates.
     readiness: BTreeMap<String, ReadyReceipt>,
+    /// Each worker row's bound cohort members, advertised only to a generation that the row's
+    /// ready receipt accepts.
+    cohorts: BTreeMap<String, Vec<String>>,
 }
 
 /// Whether a native owner holds its ready receipt for an admitted generation.
@@ -314,6 +318,7 @@ impl Registry {
                 generation: None,
                 cadences: BTreeMap::new(),
                 readiness: BTreeMap::new(),
+                cohorts: BTreeMap::new(),
             }),
             capture: None,
         }
@@ -449,6 +454,12 @@ impl Registry {
                     let _ = row.split_python(step);
                 }
             }
+            if row.origin == GroupOrigin::WorkerRow {
+                state.cohorts.insert(
+                    group.to_owned(),
+                    members.iter().map(|(step, _)| (*step).to_owned()).collect(),
+                );
+            }
         }
         for (step, native) in members {
             state
@@ -503,6 +514,29 @@ impl Registry {
                 }
             }
         }
+        bound
+    }
+
+    /// The bound natives advertised to `generation`'s worker. A worker row's cohort whose ready
+    /// receipt refuses the generation stays with Python for that generation.
+    pub(crate) fn advertised_natives(&self, generation: u64) -> Vec<String> {
+        let gated: Vec<(ReadyReceipt, Vec<String>)> = {
+            let state = self.state();
+            state
+                .cohorts
+                .iter()
+                .filter_map(|(group, steps)| {
+                    state.readiness.get(group).map(|ready| (*ready, steps.clone()))
+                })
+                .collect()
+        };
+        let unready: Vec<String> = gated
+            .into_iter()
+            .filter(|(ready, _)| !ready(generation))
+            .flat_map(|(_, steps)| steps)
+            .collect();
+        let mut bound = self.bound_natives();
+        bound.retain(|step| !unready.contains(step));
         bound
     }
 
