@@ -907,3 +907,206 @@ async fn agy_capability_collector_unsupported_version_does_not_run() {
         )
     );
 }
+
+type ClaudeFixtureFetch = Arc<
+    dyn Fn(String) -> BoxFut<'static, Result<String, gobby_ai::host::TransportError>> + Send + Sync,
+>;
+
+fn claude_fixture_fetch(case: &Value, calls: Arc<Mutex<Vec<String>>>) -> ClaudeFixtureFetch {
+    let documents: BTreeMap<String, Value> = case["expect"]["result"]["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            let key = call["fetch"].as_str().unwrap();
+            (
+                call["url"].as_str().unwrap().to_owned(),
+                case["kwargs"]["documents"][key].clone(),
+            )
+        })
+        .collect();
+    Arc::new(move |url| {
+        calls.lock().unwrap().push(url.clone());
+        let document = documents.get(&url).expect("recorded public document URL");
+        let result = document["result"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                gobby_ai::host::TransportError::Other("fixture source unavailable".into())
+            });
+        Box::pin(async move { result })
+    })
+}
+
+fn claude_expected_calls(case: &Value) -> Vec<String> {
+    let mut urls: Vec<_> = case["expect"]["result"]["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["url"].as_str().unwrap().to_owned())
+        .collect();
+    urls.sort();
+    urls
+}
+
+// The existing coordinator has no Claude documentation collector. Keep the
+// recorded source declarations but represent that absence without doing I/O.
+struct ClaudeUnavailable;
+
+impl CapabilityCollector for ClaudeUnavailable {
+    fn sources(&self) -> Vec<SourceSpec> {
+        vector("collector_claude_ok")["expect"]["result"]["snapshot"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| SourceSpec {
+                key: source["source_key"].as_str().unwrap().into(),
+                url: source["source_url"].as_str().map(str::to_owned),
+                required: source["required"].as_bool().unwrap(),
+            })
+            .collect()
+    }
+
+    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
+        Box::pin(async { Err(CollectorFailure { source_key: None }) })
+    }
+}
+
+fn claude_fixture_collector(
+    _fetch: ClaudeFixtureFetch,
+    _clock: DateTime<Utc>,
+) -> Arc<dyn CapabilityCollector> {
+    Arc::new(ClaudeUnavailable)
+}
+
+fn claude_coordinator(
+    pool: Arc<Pool>,
+    collector: Arc<dyn CapabilityCollector>,
+    observed: DateTime<Utc>,
+) -> CapabilityCoordinator {
+    CapabilityCoordinator::new(
+        pool,
+        BTreeMap::from([("claude".into(), collector)]),
+        Arc::new(move || observed),
+        Arc::new(|| Duration::from_secs(100)),
+        None,
+    )
+}
+
+async fn published_claude_models(pool: &Pool) -> Vec<Value> {
+    pool.get().await.unwrap().query(
+        "SELECT (to_jsonb(m) - 'provider' - 'generation')::text FROM provider_model_capabilities m WHERE provider='claude' ORDER BY canonical_model",
+        &[],
+    ).await.unwrap().iter().map(|row| serde_json::from_str(&row.get::<_,String>(0)).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn claude_capability_collector_matches_python() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let case = vector("collector_claude_ok");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = claude_fixture_collector(claude_fixture_fetch(&case, calls.clone()), observed);
+    let service = claude_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("claude").await);
+    let mut actual_calls = calls.lock().unwrap().clone();
+    actual_calls.sort();
+    assert_eq!(
+        actual_calls,
+        claude_expected_calls(&case),
+        "exact public documentation fetches"
+    );
+    let snapshot = &case["expect"]["result"]["snapshot"];
+    let mut expected = snapshot["models"].as_array().unwrap().clone();
+    expected.sort_by_key(|model| model["canonical_model"].as_str().unwrap().to_owned());
+    assert_eq!(
+        published_claude_models(&pool).await,
+        expected,
+        "all documented model facts and their source precedence"
+    );
+    for declared in snapshot["sources"].as_array().unwrap() {
+        let key = declared["source_key"].as_str().unwrap();
+        assert_eq!(
+            source(&pool, "claude", key).await,
+            Some(json!({
+                "state": declared["state"], "attempts": declared["attempts"], "last_error": declared["last_error"]
+            }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_capability_collector_required_fetch_failure() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    insert_model(&pool, "claude", "synthetic-last-good").await;
+    let last_good = published_claude_models(&pool).await;
+    let case = vector("collector_claude_source_failure");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = claude_fixture_collector(claude_fixture_fetch(&case, calls.clone()), observed);
+    let service = claude_coordinator(pool.clone(), collector, observed);
+    assert!(service.refresh_provider("claude").await);
+    let source_key = case["expect"]["result"]["raised"]["source_key"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        source(&pool, "claude", source_key).await,
+        Some(
+            json!({"state":"stale","attempts":1,"last_error":"Provider capability refresh failed"})
+        )
+    );
+    for call in case["expect"]["result"]["calls"].as_array().unwrap() {
+        let key = call["fetch"].as_str().unwrap();
+        if key != source_key {
+            assert_eq!(
+                source(&pool, "claude", key).await,
+                None,
+                "failure attributed only to its required source"
+            );
+        }
+    }
+    let mut actual_calls = calls.lock().unwrap().clone();
+    actual_calls.sort();
+    assert_eq!(actual_calls, claude_expected_calls(&case));
+    assert_eq!(published_claude_models(&pool).await, last_good);
+}
+
+#[tokio::test]
+async fn claude_capability_collector_required_parse_failure() {
+    let mut case = vector("collector_claude_ok");
+    let document = &mut case["kwargs"]["documents"]["models-overview"]["result"];
+    assert!(document.as_str().unwrap().contains("## Compare models"));
+    *document = json!("# Models overview\nNo comparison table.");
+    let observed: DateTime<Utc> = case["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let collector = claude_fixture_collector(claude_fixture_fetch(&case, calls.clone()), observed);
+    let failure = collector.collect().await.unwrap_err();
+    assert_eq!(failure.source_key.as_deref(), Some("models-overview"));
+    let mut actual_calls = calls.lock().unwrap().clone();
+    actual_calls.sort();
+    assert_eq!(actual_calls, claude_expected_calls(&case));
+}
