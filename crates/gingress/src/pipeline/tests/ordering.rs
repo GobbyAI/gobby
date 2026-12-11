@@ -799,6 +799,110 @@ fn unavailable_handler_does_not_become_allow() {
     script.finished();
 }
 
+fn non_start_handler_failures(
+    error: HandlerError,
+) -> Vec<(
+    HookEventType,
+    SessionSource,
+    Result<HookResponse, DispatchError>,
+)> {
+    use Action::*;
+    let mut observations = Vec::new();
+    for (kind, source, suffix) in [
+        (
+            HookEventType::BeforeTool,
+            SessionSource::Claude,
+            vec![Reconcile, ToolClasses, Rule, BlockingWebhook, Handle],
+        ),
+        (
+            HookEventType::SessionEnd,
+            SessionSource::Claude,
+            vec![ToolClasses, Rule, BlockingWebhook, Handle],
+        ),
+        (
+            HookEventType::PostCompact,
+            SessionSource::Grok,
+            vec![Handle],
+        ),
+    ] {
+        let mut script = Script::new(
+            [
+                Health,
+                ProjectCached,
+                ProjectActive,
+                ProjectRecover,
+                ProjectLocal,
+                Prepare,
+                DeferredCheck,
+                PostActivation,
+                HandlerExists,
+                Briefing,
+            ]
+            .into_iter()
+            .chain(suffix),
+        );
+        script.handler_response = Err(error.clone());
+        let mut delivery = event(kind);
+        delivery.source = source;
+        let result = dispatch(&script, &mut delivery);
+        script.finished();
+        observations.push((kind, source, result));
+    }
+    observations
+}
+
+#[test]
+fn non_start_invoked_handler_ingress_error_retains_allow_diagnostic() {
+    let observed = non_start_handler_failures(HandlerError::Ingress {
+        reason: "fixture handler ingress error".into(),
+    });
+    let response = Ok(HookResponse {
+        reason: Some("Handler error: fixture handler ingress error".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        observed,
+        vec![
+            (
+                HookEventType::BeforeTool,
+                SessionSource::Claude,
+                response.clone()
+            ),
+            (
+                HookEventType::SessionEnd,
+                SessionSource::Claude,
+                response.clone()
+            ),
+            (HookEventType::PostCompact, SessionSource::Grok, response),
+        ],
+    );
+}
+
+#[test]
+fn non_start_unavailable_handler_stays_typed_born_passing() {
+    let error = HandlerError::SeamUnavailable {
+        message: "fixture unbound handler".into(),
+    };
+    let observed = non_start_handler_failures(error.clone());
+    let response = Err(DispatchError::Handler(error));
+    assert_eq!(
+        observed,
+        vec![
+            (
+                HookEventType::BeforeTool,
+                SessionSource::Claude,
+                response.clone()
+            ),
+            (
+                HookEventType::SessionEnd,
+                SessionSource::Claude,
+                response.clone()
+            ),
+            (HookEventType::PostCompact, SessionSource::Grok, response),
+        ],
+    );
+}
+
 #[test]
 fn webhook_dispatcher_closes_with_python_wait() {
     let script = Script::new([Action::Close]);
