@@ -996,3 +996,165 @@ async fn native_generation_drain_joins() {
         "detach joins generation-native work in order within its stop bound"
     );
 }
+
+/// A pair constructed as one cohort, with a receipt that is ready only for the middle
+/// generation. The independent native and remaining Python step, when present, do not
+/// belong to that cohort.
+fn ready_worker_cohort(mixed: bool) -> (Arc<Registry>, [ProbeNative; 2], ProbeNative) {
+    let pair = [
+        ProbeNative::new("cohort-a", Duration::ZERO),
+        ProbeNative::new("cohort-b", Duration::ZERO),
+    ];
+    let sibling = ProbeNative::new("independent", Duration::ZERO);
+    let mut steps = vec!["cohort-a".to_owned(), "cohort-b".to_owned()];
+    if mixed {
+        steps.extend(["python-sibling".to_owned(), "independent".to_owned()]);
+    }
+    let registry = Arc::new(Registry::new(vec![group(
+        "cohort-row",
+        vec![SegmentSpec::Python { steps }],
+    )]));
+    assert!(registry.bind_cohort(
+        "cohort-row",
+        vec![
+            ("cohort-a", Arc::new(pair[0].clone())),
+            ("cohort-b", Arc::new(pair[1].clone())),
+        ],
+    ));
+    registry.set_ready("cohort-row", |generation| generation == GENERATION + 1);
+    if mixed {
+        registry
+            .bind_native("independent", Arc::new(sibling.clone()))
+            .expect("bind independent sibling");
+    }
+    (registry, pair, sibling)
+}
+
+fn advertised(worker: &FakeWorker) -> Vec<String> {
+    worker
+        .frames()
+        .into_iter()
+        .find(|frame| frame.op == "periodic.schedule")
+        .expect("generation requested its schedule")
+        .bound_natives
+}
+
+#[tokio::test(start_paused = true)]
+async fn unready_mixed_worker_cohort_keeps_python_slots_and_rechecks_each_generation() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let (registry, pair, sibling) = ready_worker_cohort(true);
+    assert_eq!(
+        registry.bound_natives(),
+        ["cohort-a", "cohort-b", "independent"]
+    );
+    let handle = driver(&registry);
+    let mut observed = Vec::new();
+    for (generation, kinds) in [
+        (GENERATION, &["python", "native:independent"][..]),
+        (
+            GENERATION + 1,
+            &[
+                "native:cohort-a",
+                "native:cohort-b",
+                "python",
+                "native:independent",
+            ][..],
+        ),
+        (GENERATION + 2, &["python", "native:independent"][..]),
+    ] {
+        let worker = FakeWorker::scheduling(&[("cohort-row", 0, kinds)]);
+        attach(&handle, generation, &worker);
+        sleep(SECOND).await;
+        observed.push((
+            advertised(&worker),
+            worker
+                .starts("cohort-row")
+                .iter()
+                .map(|frame| frame.segment)
+                .collect::<Vec<_>>(),
+            [
+                pair[0].run_count(),
+                pair[1].run_count(),
+                sibling.run_count(),
+            ],
+            registry.statuses().group("cohort-row").unwrap().enabled,
+        ));
+    }
+    handle.drain().await;
+    // The worker agrees with the generation's advertised partition: the two cohort members
+    // return to the Python run when unready, while the independent native runs every time.
+    assert_eq!(
+        observed,
+        [
+            (
+                vec!["independent".to_owned()],
+                vec![Some(0)],
+                [0, 0, 1],
+                true
+            ),
+            (
+                vec![
+                    "cohort-a".to_owned(),
+                    "cohort-b".to_owned(),
+                    "independent".to_owned()
+                ],
+                vec![Some(2)],
+                [1, 1, 2],
+                true,
+            ),
+            (
+                vec!["independent".to_owned()],
+                vec![Some(0)],
+                [1, 1, 3],
+                true
+            ),
+        ],
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unready_all_native_worker_cohort_stays_python_then_is_admitted() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let (registry, pair, _) = ready_worker_cohort(false);
+    assert_eq!(registry.bound_natives(), ["cohort-a", "cohort-b"]);
+    let handle = driver(&registry);
+    let unready = FakeWorker::scheduling(&[("cohort-row", 0, &["python"])]);
+    attach(&handle, GENERATION, &unready);
+    sleep(SECOND).await;
+    let status = registry.statuses();
+    let row = status.group("cohort-row").unwrap();
+    let python = (
+        advertised(&unready),
+        unready.starts("cohort-row").len(),
+        [pair[0].run_count(), pair[1].run_count()],
+        row.enabled,
+        row.withheld.clone(),
+    );
+    let ready =
+        FakeWorker::scheduling(&[("cohort-row", 0, &["native:cohort-a", "native:cohort-b"])]);
+    attach(&handle, GENERATION + 1, &ready);
+    sleep(SECOND).await;
+    let status = registry.statuses();
+    let row = status.group("cohort-row").unwrap();
+    let admitted = (
+        advertised(&ready),
+        ready.starts("cohort-row").len(),
+        [pair[0].run_count(), pair[1].run_count()],
+        row.enabled,
+        row.withheld.clone(),
+    );
+    handle.drain().await;
+    assert_eq!(
+        (python, admitted),
+        (
+            (vec![], 1, [0, 0], true, None),
+            (
+                vec!["cohort-a".to_owned(), "cohort-b".to_owned()],
+                0,
+                [1, 1],
+                true,
+                None
+            ),
+        ),
+    );
+}
