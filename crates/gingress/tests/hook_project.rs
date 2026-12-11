@@ -471,7 +471,7 @@ fn pool(database: &RunDatabase) -> Result<Pool> {
         database.url(),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-ingress-hook-project-test".to_owned(),
+            application_name: "gobby-gdaemon-ingress-hook-project-test".to_owned(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?)
