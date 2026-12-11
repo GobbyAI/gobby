@@ -499,3 +499,37 @@ mod denial_reason_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod carried_context_tests {
+    use super::{EpochScope, GrokAdapter, HookResponse, Value, json};
+
+    #[test]
+    fn carried_context_has_event_framing() {
+        let adapter = GrokAdapter::new(EpochScope::Local);
+        let response = adapter
+            .render("pre_tool_use", &HookResponse::default(), &mut |parts| {
+                assert!(parts.is_empty());
+                Ok("carried context".into())
+            })
+            .expect("synthetic carried page renders");
+        assert_eq!(
+            Value::Object(response),
+            json!({"continue": true, "hookSpecificOutput": {
+                "hookEventName": "pre_tool_use", "additionalContext": "carried context"
+            }})
+        );
+    }
+
+    #[test]
+    fn empty_carried_context_keeps_neutral_response() {
+        let adapter = GrokAdapter::new(EpochScope::Local);
+        let response = adapter
+            .render("pre_tool_use", &HookResponse::default(), &mut |parts| {
+                assert!(parts.is_empty());
+                Ok(String::new())
+            })
+            .expect("empty synthetic page renders");
+        assert_eq!(Value::Object(response), json!({"continue": true}));
+    }
+}
