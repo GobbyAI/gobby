@@ -15,7 +15,10 @@ use serde_json::{Map, Value, json};
 use std::{
     future::{Future, ready},
     pin::pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -326,12 +329,13 @@ async fn named_agent_definition_is_refused_before_the_pass() {
     assert!(!probe.variables().contains_key("fixture_seen"));
 }
 
-/// A store whose every load fails with the given error; merges land in `probe.persisted`.
-struct FailedLoad(Arc<Probe>, DriverError);
+/// A store whose every load fails with the given error and counts in its own counter;
+/// merges land in `probe.persisted`.
+struct FailedLoad(Arc<Probe>, DriverError, Arc<AtomicUsize>);
 
 impl DriverStore for FailedLoad {
     fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
-        self.0.loads.fetch_add(1, Ordering::SeqCst);
+        self.2.fetch_add(1, Ordering::SeqCst);
         Box::pin(ready(Err(self.1)))
     }
     fn merge<'a>(
@@ -348,25 +352,30 @@ impl DriverStore for FailedLoad {
     }
 }
 
-fn failed_load_subject(probe: &Arc<Probe>, error: DriverError) -> impl RuleDriver {
+fn failed_load_subject(
+    probe: &Arc<Probe>,
+    error: DriverError,
+) -> (impl RuleDriver, Arc<AtomicUsize>) {
     probe
         .persisted
         .lock()
         .expect("fixture variables")
         .insert("fixture_prior".into(), json!("kept"));
-    subject_with_store(
+    let session_loads = Arc::new(AtomicUsize::new(0));
+    let driver = subject_with_store(
         vec![note_row()],
         probe.clone(),
         Arc::new(ObserveNote::standard(probe.clone())),
-        FailedLoad(probe.clone(), error),
-    )
+        FailedLoad(probe.clone(), error, session_loads.clone()),
+    );
+    (driver, session_loads)
 }
 
 // hooks.py:387-412,838: off stop, a failed load continues with empty variables and no merge.
 #[tokio::test]
 async fn failed_load_off_stop_runs_the_pass_without_merging() {
     let probe = Arc::new(Probe::default());
-    let driver = failed_load_subject(&probe, DriverError::SeamUnavailable);
+    let (driver, session_loads) = failed_load_subject(&probe, DriverError::SeamUnavailable);
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut hook = event(SessionSource::Codex);
     hook.event_type = HookEventType::AfterAgent;
@@ -381,7 +390,7 @@ async fn failed_load_off_stop_runs_the_pass_without_merging() {
         .await
         .expect("a failed load off stop still evaluates");
     assert_eq!(admission.0, 1);
-    assert_eq!(probe.loads.load(Ordering::SeqCst), 1);
+    assert_eq!(session_loads.load(Ordering::SeqCst), 1);
     assert_eq!(probe.trace().len(), 1);
     assert!(probe.trace()[0].variables.is_empty());
     assert!(result.eager_changes.is_empty());
@@ -401,7 +410,7 @@ async fn failed_load_off_stop_runs_the_pass_without_merging() {
 #[tokio::test]
 async fn load_deadline_off_stop_is_not_a_continue() {
     let probe = Arc::new(Probe::default());
-    let driver = failed_load_subject(&probe, DriverError::DeadlineExceeded);
+    let (driver, _) = failed_load_subject(&probe, DriverError::DeadlineExceeded);
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut hook = event(SessionSource::Codex);
     hook.event_type = HookEventType::AfterAgent;
@@ -424,7 +433,7 @@ async fn load_deadline_off_stop_is_not_a_continue() {
 #[tokio::test]
 async fn load_deadline_on_stop_is_not_a_stop_refusal() {
     let probe = Arc::new(Probe::default());
-    let driver = failed_load_subject(&probe, DriverError::DeadlineExceeded);
+    let (driver, _) = failed_load_subject(&probe, DriverError::DeadlineExceeded);
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut hook = event(SessionSource::Codex);
     hook.event_type = HookEventType::Stop;
