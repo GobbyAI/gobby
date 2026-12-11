@@ -11,9 +11,9 @@ use super::state::{State, truthy};
 /// event_utils.py:25 `_COMPACT_TURN_END_BYPASS_PENDING`.
 const COMPACT_BYPASS: &str = "_compact_turn_end_bypass_pending";
 
-/// The six ordinary observers and the turn-prompt capture in observer_dispatch.py's order
-/// (:89-191). Each observer gates on its own event types inside the observer, as Python's do;
-/// this is the dispatch gate.
+/// The six ordinary observers, the turn-prompt capture and the found-work capture in
+/// observer_dispatch.py's order (:89-191). Each observer gates on its own event types inside
+/// the observer, as Python's do; this is the dispatch gate.
 pub(super) fn observation_kinds(event: HookEventType) -> Vec<ObservationKind> {
     let mut kinds = vec![ObservationKind::Interrupt];
     if matches!(
@@ -36,6 +36,7 @@ pub(super) fn observation_kinds(event: HookEventType) -> Vec<ObservationKind> {
         kinds.extend([
             ObservationKind::Commit,
             ObservationKind::Mcp,
+            ObservationKind::FoundWork,
             ObservationKind::Context,
         ]);
     }

@@ -1,4 +1,4 @@
-//! The six ordinary lifecycle observers and the turn-prompt capture
+//! The six ordinary lifecycle observers, the turn-prompt capture and the found-work capture
 //! (workflows/observer_dispatch.py:34-191), ported as functions over the read seam, the event
 //! and the variable snapshot.
 //!
@@ -7,13 +7,13 @@
 //! diff against the snapshot. Each observer gates on its own event types, so dispatching a kind
 //! for an event its Python observer does not run on is `Unchanged`.
 //!
-//! The dispatcher's other four observers are seam growth: `TaskBindings`
-//! (task_tool_bindings.py:185-208), `ClaimedTasks` (observers.py:292-388), `TaskClaim`
-//! (observers.py:119-289) and `FoundWork` (found_work_gate.py:186-215). The lifecycle does not
-//! dispatch them, and they observe nothing yet.
+//! The dispatcher's other three observers are seam growth: `TaskBindings`
+//! (task_tool_bindings.py:185-208), `ClaimedTasks` (observers.py:292-388) and `TaskClaim`
+//! (observers.py:119-289). The lifecycle does not dispatch them, and they observe nothing yet.
 
 mod commit;
 mod context;
+mod found_work;
 mod handoff_epoch;
 mod interrupt;
 mod mcp;
@@ -112,11 +112,11 @@ impl Observers for NativeObservers {
                 ObservationKind::Commit => commit::observe(event, variables),
                 ObservationKind::Mcp => mcp::observe(event, variables),
                 ObservationKind::TurnPrompt => turn_prompt::observe(event),
+                ObservationKind::FoundWork => found_work::observe(event, variables),
                 // Seam growth: these write nothing until their greens.
                 ObservationKind::TaskBindings
                 | ObservationKind::ClaimedTasks
-                | ObservationKind::TaskClaim
-                | ObservationKind::FoundWork => ObserverResult::Unchanged,
+                | ObservationKind::TaskClaim => ObserverResult::Unchanged,
             }
         })
     }
