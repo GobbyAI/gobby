@@ -1,5 +1,6 @@
 //! The project reads: the two inventories, one project, and its checkout on this machine.
 
+pub mod cwd_marker_checkout;
 mod read;
 mod repository;
 
