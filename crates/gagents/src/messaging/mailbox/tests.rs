@@ -1,20 +1,17 @@
-#[path = "../../../tests/mailbox_support/mod.rs"]
-mod mailbox_support;
-
 use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{TimeDelta, Utc};
 use gobby_core::postgres_pool::TransactionError;
-use mailbox_support::{Fixture, RecordingWake};
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    Mailbox, Message, WakeDispatcher, WakeOutcome, delete_delivered_before_in, expire_zombies_in,
-    get_in, has_pending_in, insert_in, latest_from_sender_in, pending_count_in, pending_in,
-    pending_wakes_in, wake_recipients_in,
+    Mailbox, Message, delete_delivered_before_in, expire_zombies_in, get_in, has_pending_in,
+    insert_in, latest_from_sender_in, pending_count_in, pending_in, pending_wakes_in,
+    wake_recipients_in,
 };
+use crate::messaging::mailbox_support::{Fixture, RecordingWake};
 
 #[tokio::test]
 async fn committed_message_is_durable_before_any_wake() -> Result<()> {

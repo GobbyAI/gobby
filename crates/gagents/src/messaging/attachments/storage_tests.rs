@@ -1,18 +1,13 @@
-#[path = "../../../tests/mailbox_support/mod.rs"]
-mod mailbox_support;
-
 use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::TimeDelta;
 use gobby_core::postgres_pool::TransactionError;
-use mailbox_support::{Fixture, RecordingWake};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::messaging::mailbox::{
-    Mailbox, Message, WakeDispatcher, WakeOutcome, delete_delivered_before_in, get_in, insert_in,
-};
+use crate::messaging::mailbox::{Mailbox, Message, delete_delivered_before_in, get_in, insert_in};
+use crate::messaging::mailbox_support::{Fixture, RecordingWake};
 
 #[tokio::test]
 async fn attachment_insert_persists_draft_with_message() -> Result<()> {
