@@ -1,5 +1,6 @@
 pub mod adapter_execution;
 pub mod adapters;
+pub mod cwd_marker_checkout;
 pub mod envelope;
 mod execute;
 pub mod family;

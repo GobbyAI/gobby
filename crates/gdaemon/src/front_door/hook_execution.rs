@@ -21,6 +21,7 @@ use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
+use gobby_ingress::cwd_marker_checkout::CwdMarkerCheckoutPort;
 use gobby_ingress::envelope::AdapterDelivery;
 use gobby_ingress::project::{
     HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
@@ -56,6 +57,9 @@ pub type CodexObservationsFactory =
 
 /// The Codex observations factory, as a context extension.
 pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
+
+/// The projects domain's cwd-marker checkout writer, as a context extension.
+pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
 
 /// The node checkout transport, until the node hook transport binds it. Every node read
 /// fails closed as a closed channel.

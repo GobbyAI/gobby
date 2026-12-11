@@ -18,8 +18,8 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::{
-    CodexObservationsPort, HookExecution, HookStatusSink, RulePass, UnboundCheckoutBackend,
-    project_error,
+    CodexObservationsPort, CwdMarkerCheckouts, HookExecution, HookStatusSink, RulePass,
+    UnboundCheckoutBackend, project_error,
 };
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -28,6 +28,9 @@ use gobby_ingress::adapter_execution::{
 use gobby_ingress::adapters::Adapter;
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::{CodexObservations, CommandExecutionResult, PendingShell};
+use gobby_ingress::cwd_marker_checkout::{
+    CheckoutRegistrationError, CwdMarkerCheckout, CwdMarkerCheckoutPort,
+};
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::project::ProjectError;
 use gobby_test_support::database::RunDatabase;
@@ -282,6 +285,7 @@ struct Parts {
     pass: Option<Arc<Recorder>>,
     sink: bool,
     codex: Option<CodexObservationsPort>,
+    checkouts: Option<Arc<Checkouts>>,
 }
 
 impl Parts {
@@ -291,6 +295,7 @@ impl Parts {
             pass: Some(Arc::clone(pass)),
             sink: true,
             codex: None,
+            checkouts: Some(Checkouts::new(admitted)),
         }
     }
 }
@@ -308,6 +313,9 @@ fn binding(hub: &Hub, parts: Parts) -> HookExecution {
     }
     if let Some(port) = parts.codex {
         extensions.insert(port);
+    }
+    if let Some(checkouts) = parts.checkouts {
+        extensions.insert(CwdMarkerCheckouts(checkouts));
     }
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     HookExecution::new(FamilyContext::new(ContextParts {
@@ -852,6 +860,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         pass: None,
         sink: true,
         codex: None,
+        checkouts: Some(Checkouts::new(admitted)),
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
@@ -1030,6 +1039,483 @@ fn an_empty_project_id_is_an_invalid_request() -> Result<()> {
                  directory first."
             ),
         })
+    );
+    Ok(())
+}
+
+// --- The cwd-marker checkout registration (ruling 2f09cd06) ---------------------------
+
+type Registration = (Uuid, String, String, Option<String>);
+type Answer = fn() -> Result<bool, CheckoutRegistrationError>;
+
+/// A recording writer: every registration it is handed, and one fixed answer.
+struct Checkouts {
+    seen: Mutex<Vec<Registration>>,
+    answer: Answer,
+}
+
+impl Checkouts {
+    fn new(answer: Answer) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(Vec::new()),
+            answer,
+        })
+    }
+
+    fn seen(&self) -> Vec<Registration> {
+        self.seen
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl CwdMarkerCheckoutPort for Checkouts {
+    fn register<'a>(
+        &'a self,
+        checkout: CwdMarkerCheckout<'a>,
+    ) -> BoxFut<'a, Result<bool, CheckoutRegistrationError>> {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push((
+                checkout.machine_id,
+                checkout.project_id.to_owned(),
+                checkout.project_path.to_owned(),
+                checkout.name.map(str::to_owned),
+            ));
+        }
+        let answer = (self.answer)();
+        Box::pin(async move { answer })
+    }
+}
+
+fn admitted() -> Result<bool, CheckoutRegistrationError> {
+    Ok(true)
+}
+
+fn not_admitted() -> Result<bool, CheckoutRegistrationError> {
+    Ok(false)
+}
+
+fn store_down() -> Result<bool, CheckoutRegistrationError> {
+    Err(CheckoutRegistrationError::Store("pool closed".to_owned()))
+}
+
+fn with_checkouts(pass: &Arc<Recorder>, checkouts: &Arc<Checkouts>) -> Parts {
+    Parts {
+        checkouts: Some(Arc::clone(checkouts)),
+        ..Parts::with(pass)
+    }
+}
+
+fn canonical(path: &str) -> Result<String> {
+    Ok(std::fs::canonicalize(path)?.to_string_lossy().into_owned())
+}
+
+/// The hub's own registration for its fixture marker.
+fn hub_registration(hub: &Hub) -> Result<Registration> {
+    Ok((
+        uuid(HUB)?,
+        PROJECT.to_owned(),
+        canonical(&hub.project_dir)?,
+        Some("hook-execution-hub".to_owned()),
+    ))
+}
+
+#[test]
+fn a_hub_cwd_marker_registers_its_checkout_and_runs_the_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let checkouts = Checkouts::new(admitted);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, with_checkouts(&pass, &checkouts)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(checkouts.seen(), vec![hub_registration(&hub)?]);
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(PROJECT)?))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_nested_cwd_registers_the_marker_root() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let nested = format!("{}/src/deep", hub.project_dir);
+    std::fs::create_dir_all(&nested)?;
+    let pass = Recorder::new(allow);
+    let checkouts = Checkouts::new(admitted);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&nested));
+    let outcome = run(&binding(&hub, with_checkouts(&pass, &checkouts)), &delivery)?;
+    assert_eq!(checkouts.seen(), vec![hub_registration(&hub)?]);
+    assert!(outcome.is_ok(), "{outcome:?}");
+    Ok(())
+}
+
+#[test]
+fn a_nameless_marker_registers_without_a_name() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let nameless = tempfile::tempdir()?;
+    std::fs::create_dir_all(nameless.path().join(".gobby"))?;
+    std::fs::write(
+        nameless.path().join(".gobby/project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )?;
+    let cwd = nameless.path().to_string_lossy().into_owned();
+    let pass = Recorder::new(allow);
+    let checkouts = Checkouts::new(admitted);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&cwd));
+    let outcome = run(&binding(&hub, with_checkouts(&pass, &checkouts)), &delivery)?;
+    assert_eq!(
+        checkouts.seen(),
+        vec![(uuid(HUB)?, PROJECT.to_owned(), canonical(&cwd)?, None)]
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
+    Ok(())
+}
+
+/// Python ignores the writer's index admission on the hook route (project_context.py:65).
+#[test]
+fn an_unadmitted_checkout_still_runs_the_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(deny);
+    let checkouts = Checkouts::new(not_admitted);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, with_checkouts(&pass, &checkouts)), &delivery)?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(checkouts.seen().len(), 1);
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(PROJECT)?))
+    );
+    Ok(())
+}
+
+/// A captured log stream for one test thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut buffer) = self.0.lock() {
+            buffer.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|buffer| {
+                String::from_utf8_lossy(&buffer)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// A store failure is one warning and the hook continues (project_context.py:104-107).
+#[test]
+fn a_store_failure_warns_once_and_runs_the_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let checkouts = Checkouts::new(store_down);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || {
+        run(&binding(&hub, with_checkouts(&pass, &checkouts)), &delivery)
+    })?;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(PROJECT)?))
+    );
+    let warned: Vec<String> = logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("Failed to ensure project in database: pool closed"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned.iter().all(|line| line.contains("WARN")),
+        "{warned:?}"
+    );
+    Ok(())
+}
+
+/// One typed refusal: the writer's text answers the hook, and the pass never runs.
+fn refused(answer: Answer, expected: AdapterExecutionError) -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let checkouts = Checkouts::new(answer);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, with_checkouts(&pass, &checkouts)), &delivery)?;
+    assert_eq!(outcome, Err(expected));
+    assert_eq!(checkouts.seen(), vec![hub_registration(&hub)?]);
+    assert_eq!(pass.seen(), None);
+    Ok(())
+}
+
+/// Python's ValueError refusals answer at hooks.py:730.
+fn invalid(message: &str) -> AdapterExecutionError {
+    AdapterExecutionError::InvalidRequest {
+        message: message.to_owned(),
+    }
+}
+
+/// Python's RuntimeError refusals answer at hooks.py:863.
+fn failure(message: &str) -> AdapterExecutionError {
+    AdapterExecutionError::Failed {
+        message: message.to_owned(),
+    }
+}
+
+#[test]
+fn a_soft_deleted_project_is_an_invalid_request() -> Result<()> {
+    refused(
+        || Err(CheckoutRegistrationError::SoftDeleted("soft".to_owned())),
+        invalid("soft"),
+    )
+}
+
+#[test]
+fn a_missing_machine_context_is_an_invalid_request() -> Result<()> {
+    refused(
+        || {
+            Err(CheckoutRegistrationError::MissingMachineContext(
+                "none".to_owned(),
+            ))
+        },
+        invalid("none"),
+    )
+}
+
+#[test]
+fn an_invalid_checkout_root_is_an_invalid_request() -> Result<()> {
+    refused(
+        || {
+            Err(CheckoutRegistrationError::InvalidCheckoutRoot(
+                "root".to_owned(),
+            ))
+        },
+        invalid("root"),
+    )
+}
+
+#[test]
+fn a_marker_mismatch_is_an_invalid_request() -> Result<()> {
+    refused(
+        || {
+            Err(CheckoutRegistrationError::MarkerMismatch(
+                "marker".to_owned(),
+            ))
+        },
+        invalid("marker"),
+    )
+}
+
+#[test]
+fn an_isolated_agent_project_path_is_an_invalid_request() -> Result<()> {
+    refused(
+        || {
+            Err(CheckoutRegistrationError::IsolatedAgentProjectPath(
+                "iso".to_owned(),
+            ))
+        },
+        invalid("iso"),
+    )
+}
+
+#[test]
+fn a_rejected_overlay_is_an_invalid_request() -> Result<()> {
+    refused(
+        || {
+            Err(CheckoutRegistrationError::OverlayRejected(
+                "overlay".to_owned(),
+            ))
+        },
+        invalid("overlay"),
+    )
+}
+
+#[test]
+fn a_machine_ownership_mismatch_fails() -> Result<()> {
+    refused(
+        || {
+            Err(CheckoutRegistrationError::MachineOwnershipMismatch(
+                "owner".to_owned(),
+            ))
+        },
+        failure("owner"),
+    )
+}
+
+#[test]
+fn a_project_missing_after_its_upsert_fails() -> Result<()> {
+    refused(
+        || {
+            Err(CheckoutRegistrationError::ProjectMissingAfterUpsert(
+                "gone".to_owned(),
+            ))
+        },
+        failure("gone"),
+    )
+}
+
+#[test]
+fn a_cwd_marker_without_a_bound_writer_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let parts = Parts {
+        checkouts: None,
+        ..Parts::with(&pass)
+    };
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert_eq!(
+        outcome,
+        unavailable("no checkout registration port is bound")
+    );
+    assert_eq!(pass.seen(), None);
+    Ok(())
+}
+
+type Answered = Result<AdapterOutcome, AdapterExecutionError>;
+
+/// Only a hub cwd-marker resolution registers. Every other resolution leaves the writer
+/// alone; it answers the same with no writer bound, and both answers are returned.
+fn never_registers(
+    hub: &Hub,
+    scope: EpochScope,
+    input: Value,
+    session: Option<&str>,
+) -> Result<[Answered; 2]> {
+    let pass = Recorder::new(allow);
+    let checkouts = Checkouts::new(admitted);
+    let mut delivery = Delivery::claude("pre-tool-use", scope, input);
+    if let Some(session) = session {
+        hub.session(session, EXTERNAL, HUB, "claude", PROJECT)?;
+        delivery = delivery.header(session);
+    }
+    let bound = run(&binding(hub, with_checkouts(&pass, &checkouts)), &delivery)?;
+    assert_eq!(checkouts.seen(), Vec::<Registration>::new());
+    let parts = Parts {
+        checkouts: None,
+        ..Parts::with(&pass)
+    };
+    let unbound = run(&binding(hub, parts), &delivery)?;
+    assert_eq!(bound, unbound);
+    Ok([bound, unbound])
+}
+
+fn both_run(outcomes: [Answered; 2]) {
+    for outcome in outcomes {
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+}
+
+#[test]
+fn an_explicit_project_never_registers() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["project_id"] = json!(PROJECT);
+    both_run(never_registers(&hub, EpochScope::Local, input, None)?);
+    Ok(())
+}
+
+#[test]
+fn a_session_resolution_never_registers() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let input = hub_tool_call(&hub.project_dir);
+    both_run(never_registers(
+        &hub,
+        EpochScope::Local,
+        input,
+        Some(SESSION),
+    )?);
+    Ok(())
+}
+
+/// The probe directory sits inside the hub's own marker, so only the probe shortcut
+/// keeps the writer away.
+#[test]
+fn a_contract_probe_never_registers() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let probe = format!("{}/tmp/gobby-contract-probe-3b/work", hub.project_dir);
+    std::fs::create_dir_all(&probe)?;
+    both_run(never_registers(
+        &hub,
+        EpochScope::Local,
+        hub_tool_call(&probe),
+        None,
+    )?);
+    Ok(())
+}
+
+#[test]
+fn a_hub_hook_without_a_cwd_never_registers() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let mut input = hub_tool_call("");
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("cwd");
+    }
+    both_run(never_registers(&hub, EpochScope::Local, input, None)?);
+    Ok(())
+}
+
+/// A node delivery whose cwd is the hub's own marker directory: the node's checkout rows
+/// decide, and the hub marker is never read or registered (ruling 2f09cd06, term C).
+#[test]
+fn a_node_delivery_never_registers() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let input = json!({
+        "session_id": "node-external",
+        "cwd": hub.project_dir,
+        "machine_id": NODE,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"},
+    });
+    let no_row = project_error(&ProjectError::NoCheckoutRow {
+        machine: uuid(NODE)?,
+    });
+    assert_eq!(
+        never_registers(&hub, node()?, input, None)?,
+        [Err(no_row.clone()), Err(no_row)]
     );
     Ok(())
 }
