@@ -38,7 +38,7 @@ const MAX_READ_SIZE: u64 = 16 * DEFAULT_MAX_SIZE;
 const MAX_INT_LENGTH: usize = 4300;
 
 /// The projects that own no checkout: orphaned, migrated, global and personal.
-const CHECKOUT_FREE: [&str; 4] = [
+pub(crate) const CHECKOUT_FREE: [&str; 4] = [
     "00000000-0000-0000-0000-000000000000",
     "00000000-0000-0000-0000-000000000001",
     "00000000-0000-0000-0000-000000000002",
