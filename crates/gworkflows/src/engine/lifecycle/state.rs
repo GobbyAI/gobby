@@ -22,6 +22,8 @@ const AGENT_CONTEXT_KEYS: [&str; 2] = ["agent_id", "subagent_id"];
 pub(super) struct State {
     pub(super) vars: Map<String, Value>,
     pub(super) eager: Map<String, Value>,
+    /// The task id the claim observer saw (observers.py:256), for the persistence fence.
+    pub(super) observed_claim: Option<String>,
     context: String,
 }
 
@@ -30,6 +32,7 @@ impl State {
         Self {
             vars,
             eager: Map::new(),
+            observed_claim: None,
             context: agent_context_key(data),
         }
     }

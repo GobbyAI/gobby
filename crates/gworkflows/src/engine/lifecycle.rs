@@ -124,9 +124,12 @@ impl NativeLifecycle {
                 .await
             {
                 ObserverResult::Changed(delta) => state.absorb(delta),
-                // The observed claim id reaches no persistence fence yet: that fence is owed
-                // (hooks.py:849, task_claim_projection.py:33-47).
-                ObserverResult::ClaimObserved { delta, .. } => state.absorb(delta),
+                // The observed claim id rides to the persistence fence on every response path
+                // (observers.py:256 sets it in the event metadata; hooks.py:849 reads it).
+                ObserverResult::ClaimObserved { delta, task_id } => {
+                    state.observed_claim = Some(task_id);
+                    state.absorb(delta);
+                }
                 // Writes made in place before a raise are kept (observer_dispatch.py:71-89;
                 // hooks.py:687-700 persists the post-observer diff).
                 ObserverResult::FailedAfter(delta) => state.absorb(delta),
@@ -278,6 +281,6 @@ fn outcome(response: HookResponse, state: State, outcome: Outcome) -> DriverOutc
         staged_effects: Default::default(),
         outcome,
         audit_records: Vec::new(),
-        observed_claim_task_id: None,
+        observed_claim_task_id: state.observed_claim,
     }
 }
