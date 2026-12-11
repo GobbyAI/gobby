@@ -669,3 +669,6 @@ pub async fn close_delivery_in(tx: &Transaction<'_>, id: Uuid) -> Result<bool, T
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod attachment_send_tests;
