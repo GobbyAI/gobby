@@ -4,6 +4,8 @@ pub mod agent_descriptors;
 mod agent_identity;
 pub mod agent_model;
 mod agent_store;
+mod definition_reads;
+mod definition_store;
 pub mod http;
 pub mod prompt_loader;
 pub mod retention;
