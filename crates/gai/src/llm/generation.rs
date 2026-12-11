@@ -251,7 +251,12 @@ impl TextGenerationService {
             reasoning_effort: effort.clone(),
             ..attempt.clone()
         };
-        let adapter = native_adapter(&self.state, config, binding).await?;
+        // Endpoint initialization can wait on the secret store, so it observes the total
+        // deadline's cancellation as the launch path does. No child exists yet to clean up.
+        let adapter = tokio::select! {
+            adapter = native_adapter(&self.state, config, binding) => adapter?,
+            _ = cancellation_requested(signal.clone()) => return Err(cancellation_error()),
+        };
         let outcome = self
             .admitted(request, &attempt, binding, adapter, budgets, signal)
             .await;
