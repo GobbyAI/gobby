@@ -5313,14 +5313,16 @@ fn claim_owned(seq_num: Option<i64>) -> observer_reads::Read<observer_reads::Tas
     observer_reads::Read::Available(claim_row(seq_num, Some(&owner), false))
 }
 
-/// Scripted reads answering the ref `#7` with `by_ref` and the task id with `by_id`.
+/// Scripted reads answering the ref `#7` with `by_ref` and the task id with `by_id`. Both are
+/// `get_task(ref, project_id=project_id)` (observers.py:203, :264), so both are by-ref reads.
 fn claim_reads(
     by_ref: observer_reads::Read<observer_reads::TaskRow>,
     by_id: observer_reads::Read<observer_reads::TaskRow>,
 ) -> observer_reads::ScriptedReads {
     observer_reads::ScriptedReads {
-        task_refs: [("#7".to_string(), by_ref)].into_iter().collect(),
-        tasks: [(CLAIM_TASK.to_string(), by_id)].into_iter().collect(),
+        task_refs: [("#7".to_string(), by_ref), (CLAIM_TASK.to_string(), by_id)]
+            .into_iter()
+            .collect(),
         ..Default::default()
     }
 }
@@ -5337,6 +5339,15 @@ fn claim_by_ref_call() -> observer_reads::ReadCall {
     observer_reads::ReadCall::TaskByRef {
         project_id: Some(CLAIM_PROJECT.into()),
         task_ref: "#7".into(),
+    }
+}
+
+/// The re-read by id within the event's project (observers.py:264; storage/tasks/_read.py:
+/// 38-48 refuses a task outside it).
+fn claim_reread_call() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::TaskByRef {
+        project_id: Some(CLAIM_PROJECT.into()),
+        task_ref: CLAIM_TASK.into(),
     }
 }
 
@@ -5372,7 +5383,6 @@ async fn task_claim_resolves_claim_create_and_update() {
         "claimed_tasks": {CLAIM_HELD: "#3"},
     }));
     let by_ref = || claim_owned(Some(7));
-    let task_call = || claimed_task_call(CLAIM_TASK);
     let rows: Vec<ClaimCase<'_>> = vec![
         (
             "claim by ref",
@@ -5431,6 +5441,16 @@ async fn task_claim_resolves_claim_create_and_update() {
             &empty,
         ),
         (
+            // The created task sits outside the event's project, so the re-read within it
+            // finds none (storage/tasks/_read.py:38-48) and the claim is released (:263-271).
+            "create in another project",
+            "create_task",
+            json!({"claim": true}),
+            json!({"result": {"id": CLAIM_TASK}}),
+            claim_reads(by_ref(), observer_reads::Read::Missing),
+            &empty,
+        ),
+        (
             "create without claim",
             "create_task",
             json!({"claim": false}),
@@ -5481,7 +5501,7 @@ async fn task_claim_resolves_claim_create_and_update() {
         (
             "claim by ref",
             claim_added("#7"),
-            vec![claim_by_ref_call(), task_call(), claim_link_call()],
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
         ),
         (
             "claim beside a held claim",
@@ -5490,12 +5510,12 @@ async fn task_claim_resolves_claim_create_and_update() {
                 "claimed_tasks": {CLAIM_HELD: "#3", CLAIM_TASK: "#7"},
                 "active_task_id": CLAIM_TASK,
             })),
-            vec![claim_by_ref_call(), task_call(), claim_link_call()],
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
         ),
         (
             "claim with a zero seq",
             claim_added(CLAIM_TASK),
-            vec![claim_by_ref_call(), task_call(), claim_link_call()],
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()],
         ),
         (
             "claim ref not found",
@@ -5511,14 +5531,24 @@ async fn task_claim_resolves_claim_create_and_update() {
         (
             "create with claim",
             claim_added(CLAIM_TASK),
-            vec![task_call()],
+            vec![claim_reread_call()],
+        ),
+        (
+            "create in another project",
+            claim_observed(json!({
+                "task_claimed": false,
+                "claimed_tasks": {},
+                "active_task_id": null,
+                "task_has_commits": false,
+            })),
+            vec![claim_reread_call()],
         ),
         ("create without claim", ObserverResult::Unchanged, vec![]),
         ("create without an id", ObserverResult::Unchanged, vec![]),
         (
             "update to in progress",
             claim_added("#7"),
-            vec![claim_by_ref_call(), task_call()],
+            vec![claim_by_ref_call(), claim_reread_call()],
         ),
         (
             "update to another status",
@@ -5577,7 +5607,7 @@ async fn task_claim_releases_a_lost_claim() {
             claim_observe(claim_reads(claim_owned(Some(7)), by_id), &event, variables).await;
         observed.push((label, result, calls));
     }
-    let read = || vec![claim_by_ref_call(), claimed_task_call(CLAIM_TASK)];
+    let read = || vec![claim_by_ref_call(), claim_reread_call()];
     let expected: Vec<ClaimRow> = vec![
         (
             "another session's task",
@@ -5627,11 +5657,7 @@ async fn task_claim_link_failure_keeps_the_claim() {
         observed,
         (
             claim_added("#7"),
-            vec![
-                claim_by_ref_call(),
-                claimed_task_call(CLAIM_TASK),
-                claim_link_call(),
-            ]
+            vec![claim_by_ref_call(), claim_reread_call(), claim_link_call()]
         )
     );
 }
@@ -5744,6 +5770,12 @@ async fn task_claim_close_removes_the_closed_claim() {
         "task_claimed": true,
         "active_task_id": CLAIM_HELD,
     }));
+    let last = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_TASK: "#7"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }));
     let mut ledgers = close_held();
     ledgers.extend(red9c_vars(json!({
         "task_edited_files": {
@@ -5783,6 +5815,13 @@ async fn task_claim_close_removes_the_closed_claim() {
             closed(),
             Default::default(),
             &held,
+        ),
+        (
+            "close the last remaining claim",
+            json!({"task_id": "#7"}),
+            closed(),
+            Default::default(),
+            &last,
         ),
         (
             "close by bare seq",
@@ -5883,6 +5922,19 @@ async fn task_claim_close_removes_the_closed_claim() {
     armed_removed["_found_work_gate_armed_at"] = json!(CLAIM_ARMED);
     let expected: Vec<ClaimRow> = vec![
         ("close by held ref", close_changed(close_removed()), vec![]),
+        (
+            // No claim remains, so task_has_commits is written false (task_claim_state.py:
+            // 269-275).
+            "close the last remaining claim",
+            close_changed(json!({
+                "task_claimed": false,
+                "claimed_tasks": {},
+                "active_task_id": null,
+                "task_has_commits": false,
+                "task_edited_files": {},
+            })),
+            vec![],
+        ),
         ("close by bare seq", close_changed(close_removed()), vec![]),
         ("close by held id", close_changed(close_removed()), vec![]),
         (
