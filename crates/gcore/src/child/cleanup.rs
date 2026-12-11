@@ -78,29 +78,31 @@ impl Duty {
         receiver
     }
 
-    /// Reap the exited leader without signalling its tree. With `await_eof` the tree is
-    /// confirmed when nothing of it remains; otherwise only the leader is.
-    pub(super) fn release(&mut self, await_eof: bool) -> (Option<ExitStatus>, Cleanup) {
+    /// Settle the exited leader and report its status. A `leader_only` return reaps the leader
+    /// and leaves its tree unsignalled. Otherwise the ladder stops whatever of the tree outlived
+    /// the leader, before the reap, so the leader still holds its group.
+    pub(super) async fn settle(&mut self, leader_only: bool) -> (Option<ExitStatus>, Cleanup) {
+        if !leader_only {
+            return self.halt().await;
+        }
         let Some(mut tree) = self.tree.take() else {
             return (None, Cleanup::Unconfirmed);
         };
-        let status = tree.reap();
-        let cleanup = if await_eof && tree.tree_gone() {
-            Cleanup::Confirmed
-        } else {
-            Cleanup::LeaderOnly
-        };
-        (status, cleanup)
+        (tree.reap(), Cleanup::LeaderOnly)
     }
 
     /// Run the ladder on its own thread. A dropped caller leaves that thread running.
     pub(super) async fn stop(&mut self) -> Cleanup {
+        self.halt().await.1
+    }
+
+    async fn halt(&mut self) -> (Option<ExitStatus>, Cleanup) {
         let Some(tree) = self.tree.take() else {
-            return Cleanup::Unconfirmed;
+            return (None, Cleanup::Unconfirmed);
         };
         let (sender, receiver) = oneshot::channel();
         dispose(tree, self.ladder, Some(sender));
-        receiver.await.unwrap_or(Cleanup::Unconfirmed)
+        receiver.await.unwrap_or((None, Cleanup::Unconfirmed))
     }
 }
 
@@ -112,9 +114,13 @@ impl Drop for Duty {
     }
 }
 
-/// Stop `tree` on a detached thread, report whether the budget confirmed it, and keep reaping
-/// after an overrun. If no thread can start, the caller's thread does the work.
-fn dispose(tree: OneShot, ladder: StopLadder, report: Option<oneshot::Sender<Cleanup>>) {
+/// What a stop reports: the leader's status once reaped, and whether the budget confirmed it.
+type Stopped = (Option<ExitStatus>, Cleanup);
+
+/// Stop `tree` on a detached thread, report the leader's status and whether the budget confirmed
+/// the stop, and keep reaping after an overrun. If no thread can start, the caller's thread does
+/// the work.
+fn dispose(tree: OneShot, ladder: StopLadder, report: Option<oneshot::Sender<Stopped>>) {
     let slot = Arc::new(Mutex::new(Some((tree, report))));
     let worker = Arc::clone(&slot);
     let started = std::thread::Builder::new()
@@ -125,7 +131,7 @@ fn dispose(tree: OneShot, ladder: StopLadder, report: Option<oneshot::Sender<Cle
     }
 }
 
-type Pending = Mutex<Option<(OneShot, Option<oneshot::Sender<Cleanup>>)>>;
+type Pending = Mutex<Option<(OneShot, Option<oneshot::Sender<Stopped>>)>>;
 
 fn dispose_now(slot: &Pending, ladder: StopLadder) {
     let taken = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -139,7 +145,7 @@ fn dispose_now(slot: &Pending, ladder: StopLadder) {
         } else {
             Cleanup::Unconfirmed
         };
-        let _ = report.send(cleanup);
+        let _ = report.send((tree.reap(), cleanup));
     }
     if !confirmed {
         tree.finish();

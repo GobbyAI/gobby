@@ -317,7 +317,7 @@ pub async fn run(spec: RunSpec<'_>, deadline: Instant, cancel: CancelSignal) -> 
     };
     match ending {
         Ending::Finished => {
-            let (status, cleanup) = duty.release(!return_at_exit);
+            let (status, cleanup) = duty.settle(return_at_exit).await;
             let capture = finish_readers(&stdout, &stderr, Duration::ZERO).await;
             exited_outcome(status, capture, cleanup)
         }
