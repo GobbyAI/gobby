@@ -36,6 +36,11 @@ pub enum ReadCall {
     Task {
         id: String,
     },
+    /// A stored task read by ref within a project.
+    TaskByRef {
+        project_id: Option<String>,
+        task_ref: String,
+    },
     /// The session's claimed-task list.
     ClaimedTasks,
     /// The session's task links.
@@ -72,6 +77,9 @@ pub struct ScriptedReads {
     pub subset: Read<()>,
     /// Each task read's answer by id; an id not listed is `Missing`.
     pub tasks: HashMap<String, Read<TaskRow>>,
+    /// Each by-ref task read's answer by ref, whatever the project; a ref not listed is
+    /// `Missing`.
+    pub task_refs: HashMap<String, Read<TaskRow>>,
     pub claimed_tasks: Read<Vec<TaskRow>>,
     pub task_links: Read<Vec<TaskLink>>,
     /// Each lineage check's answer by (ancestor, descendant); a pair not listed is
@@ -96,6 +104,7 @@ impl Default for ScriptedReads {
             mutate: Read::Available(()),
             subset: Read::Available(()),
             tasks: HashMap::new(),
+            task_refs: HashMap::new(),
             claimed_tasks: Read::Missing,
             task_links: Read::Missing,
             ancestry: HashMap::new(),
@@ -239,6 +248,23 @@ impl ObserverReads for ScriptedReads {
         Box::pin(async move {
             self.record(ReadCall::Task { id: task_id.into() });
             self.tasks.get(task_id).cloned().unwrap_or(Read::Missing)
+        })
+    }
+
+    fn task_by_ref<'a>(
+        &'a self,
+        project_id: Option<&'a str>,
+        task_ref: &'a str,
+    ) -> BoxFut<'a, Read<TaskRow>> {
+        Box::pin(async move {
+            self.record(ReadCall::TaskByRef {
+                project_id: project_id.map(Into::into),
+                task_ref: task_ref.into(),
+            });
+            self.task_refs
+                .get(task_ref)
+                .cloned()
+                .unwrap_or(Read::Missing)
         })
     }
 

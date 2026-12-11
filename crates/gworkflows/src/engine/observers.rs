@@ -61,9 +61,18 @@ pub enum ObservationKind {
 /// and continues (observer_dispatch.py:78-89). `Deadline` is a database deadline or
 /// cancellation, which Python re-raises (:76-77); the read seam has no deadline outcome, so the
 /// native observers never return it.
+///
+/// `ClaimObserved` is the task-claim tracking's outcome once it resolves a claimed task: the
+/// variables it assigns, possibly none, and that task's id, which Python carries in
+/// `event.metadata["_observed_claim_task_id"]` (workflows/observers.py:254-256) to the
+/// persistence fence (workflows/hooks.py:849, state_manager.py:545-567).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObserverResult {
     Changed(Map<String, Value>),
+    ClaimObserved {
+        delta: Map<String, Value>,
+        task_id: String,
+    },
     Unchanged,
     Failed,
     Deadline,

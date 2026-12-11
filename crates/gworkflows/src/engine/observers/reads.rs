@@ -113,6 +113,11 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 /// - `task(task_id)` is `LocalTaskManager.get_task(task_id)`: `Missing` for the
 ///   `TaskNotFoundError`, `ValueError` and `KeyError` the reconcile reads as no task
 ///   (workflows/observers.py:331-342), `Unavailable` for a store that raised anything else.
+/// - `task_by_ref(project_id, task_ref)` is `LocalTaskManager.get_task(task_ref,
+///   project_id=project_id)` (storage/tasks/_read.py:19-51): a task UUID, or a `#N` or `N`
+///   sequence ref within `project_id`. `Missing` for the `TaskNotFoundError` and `ValueError`
+///   it raises for a ref it cannot resolve, `Unavailable` for a store that raised. Each caller
+///   maps the two as its own Python except clause does.
 /// - `claimed_tasks_of(session_id)` is `list_tasks(claimed_by_session_id=session_id)` with
 ///   its defaults (storage/tasks/_manager.py:380-431): at most 50 tasks, in its hierarchical
 ///   order. `Unavailable` is a store that raised.
@@ -152,6 +157,11 @@ pub trait ObserverReads: Send + Sync {
         keys: &'a [&'a str],
     ) -> BoxFut<'a, Read<Map<String, Value>>>;
     fn task<'a>(&'a self, task_id: &'a str) -> BoxFut<'a, Read<TaskRow>>;
+    fn task_by_ref<'a>(
+        &'a self,
+        project_id: Option<&'a str>,
+        task_ref: &'a str,
+    ) -> BoxFut<'a, Read<TaskRow>>;
     fn claimed_tasks_of<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskRow>>>;
     fn session_task_links<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskLink>>>;
     fn is_ancestor<'a>(&'a self, ancestor: Uuid, descendant: Uuid) -> BoxFut<'a, Read<bool>>;
