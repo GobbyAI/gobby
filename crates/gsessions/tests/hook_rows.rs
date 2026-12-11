@@ -43,6 +43,86 @@ fn assert_session_updated(effects: &Mutex<Vec<StatusEffects>>, session_id: Uuid)
     assert!(effect.transition.is_none());
 }
 
+#[test]
+fn active_hook_lookup_filters_before_newest_across_projects() -> Result<()> {
+    with_session("awaiting_handoff", async |pool| {
+        let other_project = Uuid::new_v4();
+        let newer = Uuid::new_v4();
+        let other_source = Uuid::new_v4();
+        let web_chat = Uuid::new_v4();
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'other-project')",
+                &[&other_project],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                       status, session_type, updated_at)
+                 VALUES ($1, 'fixture-session', $4, 'codex', $5, 10, 'closed', 'terminal',
+                         now() + interval '2 seconds'),
+                        ($2, 'fixture-session', $4, 'claude', $5, 11, 'active', 'terminal',
+                         now() + interval '3 seconds'),
+                        ($3, 'fixture-session', $4, 'codex', $5, 12, 'active', 'web_chat',
+                         now() + interval '4 seconds')",
+                &[&newer, &other_source, &web_chat, &MACHINE, &other_project],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        let (sink, effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        assert_eq!(
+            rows.find_active_by_external_id("fixture-session", "codex", "terminal")
+                .await?
+                .expect("older live terminal")
+                .id,
+            SESSION
+        );
+        assert_eq!(
+            rows.find_by_external_id_any_project("fixture-session", "codex", Some("terminal"))
+                .await?
+                .expect("newer closed terminal")
+                .id,
+            newer
+        );
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "UPDATE sessions SET status = 'idle', updated_at = now() + interval '2 seconds'
+                 WHERE id = $1",
+                &[&newer],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(
+            rows.find_active_by_external_id("fixture-session", "codex", "terminal")
+                .await?
+                .expect("newest live terminal")
+                .id,
+            newer
+        );
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "UPDATE sessions SET status = 'completed' WHERE id = ANY($1)",
+                &[&&[SESSION, newer][..]],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        assert!(
+            rows.find_active_by_external_id("fixture-session", "codex", "terminal")
+                .await?
+                .is_none()
+        );
+        assert!(effects.lock().expect("hook effects").is_empty());
+        Ok(())
+    })
+}
+
 async fn variables(pool: &Pool, id: Uuid) -> Result<Value> {
     Ok(pool
         .transaction(None, async |tx| -> Result<_, TransactionError> {

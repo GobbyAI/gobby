@@ -1,0 +1,1248 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_workflows::{
+    engine::{
+        driver::{
+            AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
+            PassProject, RuleDriver,
+        },
+        pass::Outcome,
+        tool_class::ToolClassPolicy,
+    },
+    event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource},
+};
+use serde_json::json;
+use time::OffsetDateTime;
+
+use super::ready;
+use crate::{
+    pipeline::{
+        DispatchError,
+        compaction::{BoundaryQuery, BoundaryScan, CompactionReader},
+        health::{HealthMonitor, HealthStatus},
+        ordering::{
+            AdmittedDelivery, DispatchPorts, HookManager, ResponseObservers, SessionPreparation,
+            Webhooks,
+        },
+        project::{ProjectCheckout, ProjectReads, ProjectSession},
+    },
+    seams::{GrokPendingContext, HandlerError, HookHandlers, PendingContextError},
+    sessions::activation::DeferredMaterialization,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    ProjectCached,
+    ProjectActive,
+    ProjectRecover,
+    ProjectLocal,
+    ScanNewest,
+    ScanAfter,
+    Health,
+    Prepare,
+    DeferredCheck,
+    Activate,
+    Flush,
+    PostActivation,
+    HandlerExists,
+    Briefing,
+    Handle,
+    Reconcile,
+    ToolClasses,
+    Rule,
+    BlockingWebhook,
+    Enrich,
+    Process,
+    Broadcast,
+    Webhook,
+    Close,
+}
+
+struct Script {
+    calls: Mutex<VecDeque<Action>>,
+    deadline: Instant,
+    handler_response: Result<HookResponse, HandlerError>,
+    rule_response: HookResponse,
+    rule_error: Option<DriverError>,
+    recorded_rule: Option<(String, String)>,
+    has_handler: bool,
+    bind_session: bool,
+    prepare_error: Option<DispatchError>,
+    project_error: Option<DispatchError>,
+    webhook_response: Option<HookResponse>,
+    deferred_response: Option<HookResponse>,
+    replay_fixture: bool,
+    routed: Mutex<Vec<HookEventType>>,
+
+    observer: Mutex<Option<HookResponse>>,
+    exported: Mutex<Vec<HookResponse>>,
+    lifecycle: Mutex<Option<gobby_workflows::event::HookLifecycle>>,
+}
+
+impl Script {
+    fn new(calls: impl IntoIterator<Item = Action>) -> Self {
+        Self {
+            calls: Mutex::new(calls.into_iter().collect()),
+            deadline: Instant::now() + Duration::from_secs(20),
+            handler_response: Ok(HookResponse::default()),
+            rule_response: HookResponse::default(),
+            rule_error: None,
+            recorded_rule: None,
+            has_handler: true,
+            bind_session: true,
+            prepare_error: None,
+            project_error: None,
+            webhook_response: None,
+            deferred_response: None,
+            replay_fixture: false,
+            routed: Mutex::new(vec![]),
+            observer: Mutex::new(None),
+            exported: Mutex::new(vec![]),
+            lifecycle: Mutex::new(None),
+        }
+    }
+
+    fn call(&self, action: Action) {
+        let mut calls = self.calls.lock().unwrap();
+        assert_eq!(
+            calls.front(),
+            Some(&action),
+            "unplanned or out-of-order phase"
+        );
+        calls.pop_front();
+    }
+
+    fn finished(&self) {
+        assert!(
+            self.calls.lock().unwrap().is_empty(),
+            "unconsumed dispatch calls"
+        );
+    }
+
+    fn ports(&self) -> DispatchPorts<'_> {
+        DispatchPorts {
+            project_reads: self,
+            hub_machine: "48340b8a-c3d3-4ede-9df0-024537a50cc6",
+            health: self,
+            transcript: self,
+            sessions: self,
+            deferred: self,
+            handlers: self,
+            grok: self,
+            rules: self,
+            observers: self,
+            webhooks: self,
+        }
+    }
+}
+
+impl HealthMonitor for Script {
+    fn cached_status(&self) -> Result<HealthStatus, DispatchError> {
+        self.call(Action::Health);
+        Ok(HealthStatus {
+            ready: true,
+            status: "healthy".into(),
+            reason: None,
+        })
+    }
+    fn check_now(&self) -> BoxFut<'_, Result<bool, DispatchError>> {
+        panic!("unexpected refresh")
+    }
+    fn sleep(&self, _duration: Duration) -> BoxFut<'_, ()> {
+        panic!("unexpected delay")
+    }
+    fn restart_source(&self, _max_age: Duration) -> Result<Option<String>, DispatchError> {
+        panic!("unexpected restart check")
+    }
+}
+
+impl CompactionReader for Script {
+    fn scan<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        query: BoundaryQuery,
+    ) -> BoxFut<'a, Result<Option<BoundaryScan>, DispatchError>> {
+        Box::pin(async move {
+            assert!(self.replay_fixture, "unexpected transcript read");
+            assert_eq!(event.session_id, "provider");
+            assert_eq!(
+                event.data["transcript_path"],
+                json!("/synthetic/main.jsonl")
+            );
+            match query {
+                BoundaryQuery::Newest => {
+                    self.call(Action::ScanNewest);
+                    Ok(Some(BoundaryScan {
+                        newest: Some("old".into()),
+                        fresh: false,
+                    }))
+                }
+                BoundaryQuery::After(Some(id)) => {
+                    assert_eq!(id, "old");
+                    self.call(Action::ScanAfter);
+                    Ok(Some(BoundaryScan {
+                        newest: Some("new".into()),
+                        fresh: true,
+                    }))
+                }
+                other => panic!("unexpected query {other:?}"),
+            }
+        })
+    }
+}
+
+impl SessionPreparation for Script {
+    fn prepare<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        Box::pin(async move {
+            self.call(Action::Prepare);
+            self.routed.lock().unwrap().push(event.event_type);
+            assert_eq!(scope, EpochScope::Local);
+            assert_eq!(deadline, self.deadline);
+            *self.lifecycle.lock().unwrap() = Some(event.lifecycle.clone());
+            if let Some(error) = &self.prepare_error {
+                return Err(error.clone());
+            }
+            if self.bind_session && event.event_type != HookEventType::SessionStart {
+                event.metadata.insert(
+                    "_platform_session_id".into(),
+                    json!("2851582c-2f9f-463c-852d-7f8bacb39aea"),
+                );
+            }
+            Ok(None)
+        })
+    }
+    fn post_activation<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        Box::pin(async {
+            self.call(Action::PostActivation);
+            Ok(None)
+        })
+    }
+    fn reconcile<'a>(&'a self, _event: &'a mut HookEvent) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async {
+            self.call(Action::Reconcile);
+            Ok(())
+        })
+    }
+    fn tool_classes<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<ToolClassPolicy, DispatchError>> {
+        Box::pin(async {
+            self.call(Action::ToolClasses);
+            Ok(ToolClassPolicy::new(["synthetic_operator_tool"]))
+        })
+    }
+}
+
+impl DeferredMaterialization for Script {
+    fn has_deferred_help_activation<'a>(&'a self, _event: &'a HookEvent) -> BoxFut<'a, bool> {
+        Box::pin(async {
+            self.call(Action::DeferredCheck);
+            self.deferred_response.is_some()
+        })
+    }
+    fn activate<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
+        Box::pin(async move {
+            self.call(Action::Activate);
+            assert_eq!(deadline, self.deadline);
+            Ok(self.deferred_response.clone())
+        })
+    }
+    fn report_activation_error(&self, _error: &HandlerError) {
+        panic!("unexpected activation error")
+    }
+    fn report_flush_error(&self, _error: &PendingContextError) {
+        panic!("unexpected flush error")
+    }
+}
+
+impl HookHandlers for Script {
+    fn has_handler(&self, _event_type: HookEventType) -> bool {
+        self.call(Action::HandlerExists);
+        self.has_handler
+    }
+    fn handle_session_start<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move {
+            assert_eq!(event.event_type, HookEventType::SessionStart);
+            self.call(Action::Handle);
+            if self.bind_session {
+                event.metadata.insert(
+                    "_platform_session_id".into(),
+                    json!("2851582c-2f9f-463c-852d-7f8bacb39aea"),
+                );
+            }
+            if self.replay_fixture {
+                Ok(HookResponse {
+                    context: Some("start replay".into()),
+                    ..Default::default()
+                })
+            } else {
+                self.handler_response.clone()
+            }
+        })
+    }
+    fn handle_session_end<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        assert_eq!(event.event_type, HookEventType::SessionEnd);
+        self.handle_event(event)
+    }
+    fn handle_event<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move {
+            self.call(Action::Handle);
+            if self.replay_fixture {
+                match event.event_type {
+                    HookEventType::PreCompact => Err(HandlerError::SeamUnavailable {
+                        message: "failed replay".into(),
+                    }),
+                    HookEventType::PostCompact => Ok(HookResponse {
+                        context: Some("post replay".into()),
+                        ..Default::default()
+                    }),
+                    HookEventType::BeforeAgent => Ok(HookResponse {
+                        context: Some("settling".into()),
+                        ..Default::default()
+                    }),
+                    other => panic!("unexpected replay handler {other:?}"),
+                }
+            } else {
+                self.handler_response.clone()
+            }
+        })
+    }
+}
+
+impl GrokPendingContext for Script {
+    fn mark_briefing_turn<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), PendingContextError>> {
+        Box::pin(async {
+            self.call(Action::Briefing);
+            Ok(())
+        })
+    }
+    fn process_response<'a>(
+        &'a self,
+        _event: &'a mut HookEvent,
+        _response: &'a mut HookResponse,
+    ) -> BoxFut<'a, Result<(), PendingContextError>> {
+        Box::pin(async {
+            self.call(Action::Process);
+            Ok(())
+        })
+    }
+    fn flush_response<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        response: &'a mut HookResponse,
+    ) -> BoxFut<'a, Result<(), PendingContextError>> {
+        Box::pin(async move {
+            self.call(Action::Flush);
+            assert_eq!(event.metadata["_session_just_materialized"], json!(true));
+            response.context = Some("flushed Grok context".into());
+            Ok(())
+        })
+    }
+}
+
+impl RuleDriver for Script {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            self.call(Action::Rule);
+            if let Some(error) = self.rule_error {
+                return Err(error);
+            }
+            assert_eq!(input.deadline, self.deadline);
+            if let Some((tool, pattern)) = &self.recorded_rule {
+                assert_eq!(input.event.event_type, HookEventType::BeforeTool);
+                assert_eq!(input.event.data["tool_name"].as_str(), Some(tool.as_str()));
+                let command = input.event.data["tool_input"]["command"]
+                    .as_str()
+                    .expect("normalized command");
+                assert!(regex::Regex::new(pattern).unwrap().is_match(command));
+            }
+            assert_eq!(input.project, PassProject::GlobalOnly);
+            assert_eq!(
+                input.session_id.map(|v| v.to_string()).as_deref(),
+                Some("2851582c-2f9f-463c-852d-7f8bacb39aea")
+            );
+            assert!(
+                input
+                    .tool_classes
+                    .is_operator_tool(Some("synthetic_operator_tool"))
+            );
+            assert!(
+                !input
+                    .tool_classes
+                    .is_operator_tool(Some("synthetic_other_tool"))
+            );
+            let outcome = if self.rule_response.decision == HookDecision::Block {
+                Outcome::Block
+            } else {
+                Outcome::ZeroMatch
+            };
+            Ok(DriverOutcome {
+                response: self.rule_response.clone(),
+                eager_changes: Default::default(),
+                staged_effects: Default::default(),
+                outcome,
+                audit_records: vec![],
+            })
+        })
+    }
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        panic!("unexpected outcome snapshot")
+    }
+}
+
+impl ResponseObservers for Script {
+    fn enrich<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        response: &'a mut HookResponse,
+        _workflow_context: &'a [ContextPart],
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            self.call(Action::Enrich);
+            for field in [
+                "_input_coerced",
+                "_raw_tool_input",
+                "_validated_apply_command",
+            ] {
+                assert!(!event.data.contains_key(field));
+            }
+            *self.observer.lock().unwrap() = Some(response.clone());
+            response.display_content = Some("observer enrichment".into());
+            Ok(())
+        })
+    }
+    fn broadcast<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            self.call(Action::Broadcast);
+            self.exported.lock().unwrap().push(response.clone());
+            Ok(())
+        })
+    }
+}
+
+impl Webhooks for Script {
+    fn blocking<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        Box::pin(async move {
+            self.call(Action::BlockingWebhook);
+            assert_eq!(deadline, self.deadline);
+            Ok(self.webhook_response.clone())
+        })
+    }
+    fn dispatch<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            self.call(Action::Webhook);
+            self.exported.lock().unwrap().push(response.clone());
+            Ok(())
+        })
+    }
+    fn close(&self, timeout: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
+        Box::pin(async move {
+            self.call(Action::Close);
+            assert_eq!(timeout, Duration::from_secs(5));
+            Ok(())
+        })
+    }
+}
+
+struct Release;
+impl AdmissionRelease for Release {
+    fn release(&mut self) {}
+}
+
+fn event(kind: HookEventType) -> HookEvent {
+    HookEvent {
+        event_type: kind,
+        session_id: "provider".into(),
+        source: SessionSource::Claude,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        data: Default::default(),
+        machine_id: None,
+        cwd: None,
+        user_id: None,
+        project_id: None,
+        task_id: None,
+        workflow_id: None,
+        metadata: Default::default(),
+        lifecycle: Default::default(),
+    }
+}
+
+fn dispatch(script: &Script, event: &mut HookEvent) -> Result<HookResponse, DispatchError> {
+    let mut manager = HookManager::default();
+    let mut release = Release;
+    ready(manager.dispatch(
+        &script.ports(),
+        AdmittedDelivery {
+            event,
+            scope: EpochScope::Local,
+            received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: script.deadline,
+            admission: &mut release,
+        },
+    ))
+}
+
+#[test]
+fn sessionless_start_skips_rules_and_webhooks() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        Prepare,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+    ]);
+    script.bind_session = false;
+    script.handler_response = Ok(HookResponse {
+        context: Some("registration failed".into()),
+        ..Default::default()
+    });
+    let response = dispatch(&script, &mut event(HookEventType::SessionStart)).unwrap();
+    assert_eq!(response.context.as_deref(), Some("registration failed"));
+    assert_eq!(response.display_content, None);
+    assert_eq!(
+        script.exported.lock().unwrap()[0]
+            .display_content
+            .as_deref(),
+        Some("observer enrichment")
+    );
+    script.finished();
+}
+
+#[test]
+fn startup_context_precedes_observer_copy() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        Prepare,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+    ]);
+    script.bind_session = false;
+    script.handler_response = Ok(HookResponse {
+        context: Some("handler".into()),
+        reason: Some("blocked".into()),
+        decision: HookDecision::Block,
+        ..Default::default()
+    });
+    let mut start = event(HookEventType::SessionStart);
+    start.metadata.insert(
+        "_startup_context".into(),
+        json!([["startup", "startup text"]]),
+    );
+    start
+        .metadata
+        .insert("_startup_system_message".into(), json!("startup message"));
+    let response = dispatch(&script, &mut start).unwrap();
+    assert_eq!(response.context.as_deref(), Some("startup text\n\nhandler"));
+    assert_eq!(response.system_message.as_deref(), Some("startup message"));
+    let observer = script.observer.lock().unwrap();
+    assert_eq!(observer.as_ref(), Some(&response));
+    assert!(!start.metadata.contains_key("_startup_context"));
+    assert!(!start.metadata.contains_key("_startup_system_message"));
+    script.finished();
+}
+
+#[test]
+fn rule_block_short_circuits() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    script.rule_response = HookResponse {
+        decision: HookDecision::Block,
+        reason: Some("fixture refusal".into()),
+        ..Default::default()
+    };
+    let response = dispatch(&script, &mut event(HookEventType::BeforeTool)).unwrap();
+    assert_eq!(response, script.rule_response);
+    assert_eq!(script.exported.lock().unwrap().len(), 2);
+    script.finished();
+}
+
+#[test]
+fn apply_rewrite_patch_is_cli_only() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    let patch = json!({"command":"synthetic rewritten input"});
+    script.handler_response = Ok(HookResponse {
+        modified_input: patch.as_object().cloned(),
+        ..Default::default()
+    });
+    let mut delivery = event(HookEventType::BeforeTool);
+    delivery.data = json!({"_validated_apply_command":"synthetic rewrite marker", "_input_coerced":true, "_raw_tool_input":{}}).as_object().unwrap().clone();
+    let response = dispatch(&script, &mut delivery).unwrap();
+    assert_eq!(response.modified_input.as_ref(), patch.as_object());
+    let exports = script.exported.lock().unwrap();
+    assert_eq!(exports.len(), 2);
+    assert!(exports.iter().all(|export| export.modified_input.is_none()));
+    script.finished();
+}
+
+#[test]
+fn session_start_and_grok_postcompact_run_handler_before_rules() {
+    use Action::*;
+    for (kind, source, calls) in [
+        (
+            HookEventType::SessionStart,
+            SessionSource::Claude,
+            vec![
+                Health,
+                Prepare,
+                ProjectCached,
+                ProjectActive,
+                ProjectRecover,
+                ProjectLocal,
+                PostActivation,
+                HandlerExists,
+                Briefing,
+                Handle,
+                Reconcile,
+                ToolClasses,
+                Rule,
+                BlockingWebhook,
+                Enrich,
+                Process,
+                Broadcast,
+                Webhook,
+            ],
+        ),
+        (
+            HookEventType::PostCompact,
+            SessionSource::Grok,
+            vec![
+                Health,
+                ProjectCached,
+                ProjectActive,
+                ProjectRecover,
+                ProjectLocal,
+                Prepare,
+                DeferredCheck,
+                PostActivation,
+                HandlerExists,
+                Briefing,
+                Handle,
+                ToolClasses,
+                Rule,
+                BlockingWebhook,
+                Enrich,
+                Process,
+                Broadcast,
+                Webhook,
+            ],
+        ),
+    ] {
+        let script = Script::new(calls);
+        let mut delivery = event(kind);
+        delivery.source = source;
+        let response = dispatch(&script, &mut delivery).unwrap();
+        assert_eq!(response.decision, HookDecision::Allow);
+        script.finished();
+    }
+}
+
+fn start_failure(error: HandlerError) -> Script {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        Prepare,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Handle,
+    ]);
+    script.handler_response = Err(error);
+    script
+}
+
+#[test]
+fn outer_ingress_error_mapping_preserves_other_failures() {
+    let script = start_failure(HandlerError::Ingress {
+        reason: "fixture refusal".into(),
+    });
+    assert_eq!(
+        dispatch(&script, &mut event(HookEventType::SessionStart)),
+        Ok(HookResponse {
+            decision: HookDecision::Block,
+            reason: Some("fixture refusal".into()),
+            ..Default::default()
+        }),
+    );
+    script.finished();
+}
+
+#[test]
+fn ordinary_handler_error_retains_allow_diagnostic() {
+    let script = start_failure(HandlerError::Handler {
+        message: "fixture handler error".into(),
+    });
+    assert_eq!(
+        dispatch(&script, &mut event(HookEventType::SessionStart)),
+        Ok(HookResponse {
+            reason: Some("Handler error: fixture handler error".into()),
+            ..Default::default()
+        }),
+    );
+    script.finished();
+}
+
+#[test]
+fn unavailable_handler_does_not_become_allow() {
+    let error = HandlerError::SeamUnavailable {
+        message: "fixture seam".into(),
+    };
+    let script = start_failure(error.clone());
+    assert_eq!(
+        dispatch(&script, &mut event(HookEventType::SessionStart)),
+        Err(DispatchError::Handler(error))
+    );
+    script.finished();
+}
+
+#[test]
+fn webhook_dispatcher_closes_with_python_wait() {
+    let script = Script::new([Action::Close]);
+    assert_eq!(ready(HookManager::default().close(&script)), Ok(()));
+    script.finished();
+}
+
+#[test]
+fn admitted_dispatch_correlates_all_seven_m7_fields_before_preparation() {
+    use Action::*;
+    use gobby_core::json::Json;
+    use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
+    for (data_cursor, expected_cursor) in [
+        (json!(null), Json::Null),
+        (json!(true), Json::Bool(true)),
+        (json!(false), Json::Bool(false)),
+        (json!("opaque"), Json::Str("opaque".into())),
+        (json!(u64::MAX), Json::Int(u64::MAX.to_string())),
+    ] {
+        let mut script = Script::new([
+            Health,
+            ProjectCached,
+            ProjectActive,
+            ProjectRecover,
+            ProjectLocal,
+            Prepare,
+            DeferredCheck,
+            PostActivation,
+            HandlerExists,
+        ]);
+        script.has_handler = false;
+        let mut delivery = event(HookEventType::BeforeTool);
+        delivery.lifecycle.turn_disposition = TurnDisposition::Completed;
+        delivery.lifecycle.wait_kind = Some(WaitKind::Input);
+        delivery.lifecycle.wait_resolution = Some(WaitResolution::Resumed);
+        delivery.data = json!({"turn_id":"", "turnId":"provider-turn", "prompt_id":"other", "requestId":"provider-request", "transcript_cursor":data_cursor, "protocol_cursor":"masked"}).as_object().unwrap().clone();
+        assert_eq!(
+            dispatch(&script, &mut delivery),
+            Ok(HookResponse::default())
+        );
+        let expected: Vec<(String, Json)> = vec![
+            ("turn_disposition".into(), Json::Str("completed".into())),
+            ("wait_kind".into(), Json::Str("input".into())),
+            ("wait_token".into(), Json::Str("provider-request".into())),
+            ("wait_resolution".into(), Json::Str("resumed".into())),
+            (
+                "provider_turn_key".into(),
+                Json::Str("provider-turn".into()),
+            ),
+            ("request_id".into(), Json::Str("provider-request".into())),
+            ("protocol_cursor".into(), expected_cursor),
+        ];
+        assert_eq!(
+            script
+                .lifecycle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .wire_fields(),
+            expected
+        );
+        assert_eq!(delivery.lifecycle.wire_fields(), expected);
+        script.finished();
+    }
+}
+
+impl ProjectReads for Script {
+    fn by_session_id<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        panic!("unexpected project session-id hint")
+    }
+    fn cached_session<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async {
+            self.call(Action::ProjectCached);
+            Ok(None)
+        })
+    }
+    fn active_session<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async {
+            self.call(Action::ProjectActive);
+            Ok(None)
+        })
+    }
+    fn recover_session<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async {
+            self.call(Action::ProjectRecover);
+            Ok(None)
+        })
+    }
+    fn checkouts<'a>(
+        &'a self,
+        _machine_id: &'a str,
+    ) -> BoxFut<'a, Result<Vec<ProjectCheckout>, DispatchError>> {
+        panic!("unexpected node checkout read")
+    }
+    fn current_context(&self) -> BoxFut<'_, Result<Option<String>, DispatchError>> {
+        panic!("unexpected current context")
+    }
+    fn local_project<'a>(
+        &'a self,
+        _cwd: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<String>, DispatchError>> {
+        Box::pin(async {
+            self.call(Action::ProjectLocal);
+            if let Some(error) = &self.project_error {
+                Err(error.clone())
+            } else {
+                Ok(None)
+            }
+        })
+    }
+}
+
+mod corpus;
+mod replay;
+
+#[test]
+fn unavailable_driver_does_not_continue_to_webhook_or_handler() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+    ]);
+    script.rule_error = Some(DriverError::SeamUnavailable);
+    assert_eq!(
+        dispatch(&script, &mut event(HookEventType::BeforeTool)),
+        Err(DispatchError::Rule(DriverError::SeamUnavailable))
+    );
+    script.finished();
+}
+
+#[test]
+fn project_resolver_refusal_stops_before_rule_pass() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+    ]);
+    let failure = DispatchError::ProjectUnavailable {
+        reason: "resolver unavailable".into(),
+    };
+    script.project_error = Some(failure.clone());
+    assert_eq!(
+        dispatch(&script, &mut event(HookEventType::BeforeTool)),
+        Err(failure)
+    );
+    script.finished();
+}
+
+#[test]
+fn retryable_managed_run_failure_propagates_before_mutations() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+    ]);
+    let failure = DispatchError::ManagedRunRetryable {
+        reason: "provisional finalize incomplete".into(),
+    };
+    script.prepare_error = Some(failure.clone());
+    assert_eq!(
+        dispatch(&script, &mut event(HookEventType::Stop)),
+        Err(failure)
+    );
+    script.finished();
+}
+
+#[test]
+fn admitted_m7_retains_exact_prepopulated_full_width_cursor_and_values() {
+    use Action::*;
+    use gobby_core::json::Json;
+    use gobby_workflows::event::HookLifecycle;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+    ]);
+    script.has_handler = false;
+    let fields: Vec<(String, Json)> = vec![
+        (
+            "turn_disposition".into(),
+            Json::Str("ended_non_user".into()),
+        ),
+        ("wait_kind".into(), Json::Null),
+        ("wait_token".into(), Json::Str("existing-token".into())),
+        ("wait_resolution".into(), Json::Null),
+        (
+            "provider_turn_key".into(),
+            Json::Str("existing-turn".into()),
+        ),
+        ("request_id".into(), Json::Str("existing-request".into())),
+        (
+            "protocol_cursor".into(),
+            Json::Int("18446744073709551616012345".into()),
+        ),
+    ];
+    let mut delivery = event(HookEventType::BeforeTool);
+    delivery.lifecycle = HookLifecycle::from_wire(&fields).unwrap();
+    delivery.data = json!({"turnId":"ignore", "requestId":"ignore", "transcript_cursor":false})
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        dispatch(&script, &mut delivery),
+        Ok(HookResponse::default())
+    );
+    assert_eq!(
+        script
+            .lifecycle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .wire_fields(),
+        fields
+    );
+    assert_eq!(delivery.lifecycle.wire_fields(), fields);
+    script.finished();
+}
+
+#[test]
+fn grok_deferral_flush_and_briefing_keep_order() {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        Activate,
+        Flush,
+    ]);
+    script.deferred_response = Some(HookResponse::default());
+    let mut delivery = event(HookEventType::BeforeAgent);
+    delivery.source = SessionSource::Grok;
+    let response = dispatch(&script, &mut delivery).unwrap();
+    assert_eq!(response.context.as_deref(), Some("flushed Grok context"));
+    assert!(!delivery.metadata.contains_key("_session_just_materialized"));
+    script.finished();
+}
+
+#[test]
+fn admitted_m7_default_fields_reach_preparation() {
+    use Action::*;
+    use gobby_core::json::Json;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+    ]);
+    script.has_handler = false;
+    let mut delivery = event(HookEventType::BeforeTool);
+    assert_eq!(
+        dispatch(&script, &mut delivery),
+        Ok(HookResponse::default())
+    );
+    let expected = vec![
+        ("turn_disposition".into(), Json::Str("unknown".into())),
+        ("wait_kind".into(), Json::Null),
+        ("wait_token".into(), Json::Null),
+        ("wait_resolution".into(), Json::Null),
+        ("provider_turn_key".into(), Json::Null),
+        ("request_id".into(), Json::Null),
+        ("protocol_cursor".into(), Json::Null),
+    ];
+    assert_eq!(
+        script
+            .lifecycle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .wire_fields(),
+        expected
+    );
+    script.finished();
+}
+
+#[test]
+fn unbound_rule_driver_refuses_at_real_dispatch_boundary() {
+    use Action::*;
+    let script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+    ]);
+    let ports = DispatchPorts {
+        rules: &crate::pipeline::rules::UnboundRuleDriver,
+        ..script.ports()
+    };
+    let mut manager = HookManager::default();
+    let mut delivery = event(HookEventType::BeforeTool);
+    let mut release = Release;
+    assert_eq!(
+        ready(manager.dispatch(
+            &ports,
+            AdmittedDelivery {
+                event: &mut delivery,
+                scope: EpochScope::Local,
+                received_at: OffsetDateTime::UNIX_EPOCH,
+                deadline: script.deadline,
+                admission: &mut release,
+            }
+        )),
+        Err(DispatchError::Rule(DriverError::SeamUnavailable))
+    );
+    script.finished();
+}
+
+fn m7_alias_script() -> Script {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+    ]);
+    script.has_handler = false;
+    script
+}
+
+#[test]
+fn admitted_m7_float_alias_is_absent_not_rounded() {
+    // A raw integer wider than u64 currently reaches this boundary as a float.
+    // Both that input and a fractional value must disappear, never round to an integer.
+    for alias in [
+        json!(1.25),
+        serde_json::from_str("18446744073709551616012345").unwrap(),
+    ] {
+        assert!(alias.as_number().unwrap().is_f64());
+        let script = m7_alias_script();
+        let mut delivery = event(HookEventType::BeforeTool);
+        delivery.data.insert("transcript_cursor".into(), alias);
+        delivery
+            .data
+            .insert("protocol_cursor".into(), json!("masked"));
+        assert_eq!(
+            dispatch(&script, &mut delivery),
+            Ok(HookResponse::default())
+        );
+        assert_eq!(
+            script
+                .lifecycle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .protocol_cursor,
+            None
+        );
+        assert_eq!(delivery.lifecycle.protocol_cursor, None);
+        script.finished();
+    }
+}
+
+#[test]
+fn admitted_m7_negative_integer_alias_is_preserved() {
+    use gobby_core::json::Json;
+    let script = m7_alias_script();
+    let mut delivery = event(HookEventType::BeforeTool);
+    delivery.data.insert("transcript_cursor".into(), json!(-42));
+    assert_eq!(
+        dispatch(&script, &mut delivery),
+        Ok(HookResponse::default())
+    );
+    assert_eq!(
+        script
+            .lifecycle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .protocol_cursor
+            .as_ref()
+            .unwrap()
+            .as_ref(),
+        &Json::Int("-42".into())
+    );
+    assert_eq!(
+        delivery
+            .lifecycle
+            .protocol_cursor
+            .as_ref()
+            .unwrap()
+            .as_ref(),
+        &Json::Int("-42".into())
+    );
+    script.finished();
+}
