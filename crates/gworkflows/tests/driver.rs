@@ -213,14 +213,14 @@ async fn completed_pass_persists_note_and_counts_once() {
     );
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let session = Uuid::from_u128(108);
-    for _ in 0..2 {
+    for expected in [Some(json!(true)), None] {
         let mut hook = event(SessionSource::Codex);
         let mut admission = Admission(0);
         let result = driver
             .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
             .await
             .expect("fixture pass");
-        assert_eq!(result.eager_changes.get("fixture_seen"), Some(&json!(true)));
+        assert_eq!(result.eager_changes.get("fixture_seen"), expected.as_ref());
         assert_eq!(admission.0, 1);
     }
     assert_eq!(probe.variables().get("fixture_seen"), Some(&json!(true)));
@@ -261,4 +261,66 @@ async fn unavailable_source_is_a_typed_nonverdict() {
     ));
     assert!(probe.variables().is_empty());
     assert!(driver.outcome_snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn spawned_agent_fact_comes_from_the_session_snapshot() {
+    let probe = Arc::new(Probe::default());
+    probe
+        .persisted
+        .lock()
+        .expect("fixture variables")
+        .insert("is_spawned_agent".into(), json!(true));
+    let driver = subject(
+        vec![],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    assert!(
+        driver
+            .evaluate(input(
+                &mut hook,
+                Some(Uuid::from_u128(110)),
+                &classes,
+                &mut admission
+            ))
+            .await
+            .is_ok()
+    );
+    assert!(probe.trace()[0].is_spawned_agent);
+}
+
+#[tokio::test]
+async fn named_agent_definition_is_refused_before_the_pass() {
+    let probe = Arc::new(Probe::default());
+    probe
+        .persisted
+        .lock()
+        .expect("fixture variables")
+        .insert("_agent_type".into(), json!("fixture-definition"));
+    let driver = subject(
+        vec![note_row()],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe.clone())),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    let mut admission = Admission(0);
+    assert!(matches!(
+        driver
+            .evaluate(input(
+                &mut hook,
+                Some(Uuid::from_u128(111)),
+                &classes,
+                &mut admission
+            ))
+            .await,
+        Err(DriverError::SeamUnavailable)
+    ));
+    assert!(probe.trace().is_empty());
+    assert_eq!(probe.loads.load(Ordering::SeqCst), 0);
+    assert!(!probe.variables().contains_key("fixture_seen"));
 }

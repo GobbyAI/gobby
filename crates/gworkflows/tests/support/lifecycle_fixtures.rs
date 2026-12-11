@@ -7,14 +7,12 @@ use std::time::{Duration, Instant};
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::{Delivery, RuleTriggerEvent};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
-use gobby_workflows::engine::pass::{Outcome, PassOutcome};
+use gobby_workflows::engine::pass::{BlockGate, Outcome, PassOutcome};
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::driver_cases::{
-    BlockGate, DriverLifecycle, LifecycleContext, PassMode, PassRunner, event,
-};
+use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunner, event};
 
 pub use gobby_workflows::engine::observers::{ObservationKind, ObserverResult, Observers};
 
@@ -157,6 +155,7 @@ impl PassRunner for ScriptedPass {
                         recovery_when: None,
                     })
                     .collect(),
+                gated: Vec::new(),
             })
         })
     }

@@ -9,14 +9,12 @@ use std::time::{Duration, Instant};
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::definitions::{Delivery, RuleDefinitionBody};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
-use gobby_workflows::engine::pass::{Outcome, PassOutcome};
+use gobby_workflows::engine::pass::{BlockGate, DeferredProxyHook, Outcome, PassOutcome};
 use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::driver_cases::{
-    BlockGate, DeferredProxyHook, DriverLifecycle, LifecycleContext, PassMode, PassRunner,
-};
+use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
 use crate::lifecycle_fixtures::{self, Observers, ScriptedObservers, hook};
 
 /// Agent and step tool enforcement on the current input (core.py:552-558, :746-752).
@@ -275,6 +273,7 @@ pub fn pass(
         eager_changes: Map::new(),
         proxy_hooks,
         gates,
+        gated: Vec::new(),
     }
 }
 
@@ -288,6 +287,7 @@ pub fn replay(gates: Vec<BlockGate>) -> PassOutcome {
         eager_changes: Map::new(),
         proxy_hooks: Vec::new(),
         gates,
+        gated: Vec::new(),
     }
 }
 

@@ -99,6 +99,8 @@ pub struct PassOutcome {
     pub proxy_hooks: Vec<DeferredProxyHook>,
     /// The rendered denials with their delivery metadata, in gate order.
     pub gates: Vec<BlockGate>,
+    /// Rules whose block gate this pass set, in evaluation order.
+    pub gated: Vec<Uuid>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -144,6 +146,7 @@ impl PassDriver {
             eager_changes: Map::new(),
             response: HookResponse::default(),
             context: Vec::new(),
+            gated: Vec::new(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -163,6 +166,7 @@ pub(super) struct Run<'p, 'i> {
     pub(super) eager_changes: Map<String, Json>,
     pub(super) response: HookResponse,
     pub(super) context: Vec<ContextPart>,
+    gated: Vec<Uuid>,
 }
 
 impl Run<'_, '_> {
@@ -197,6 +201,7 @@ impl Run<'_, '_> {
                     && self.condition(effect.when.as_ref(), true).await?
                 {
                     gates.push(self.gate_text(rule, effect)?);
+                    self.gated.push(rule.id);
                     return Ok(true);
                 }
             }
@@ -222,6 +227,7 @@ impl Run<'_, '_> {
         }
         if let Some(effect) = deferred {
             gates.push(self.gate_text(rule, effect)?);
+            self.gated.push(rule.id);
             applied = true;
         }
         Ok(applied)
@@ -250,6 +256,7 @@ impl Run<'_, '_> {
             eager_changes: self.eager_changes,
             proxy_hooks: Vec::new(),
             gates: Vec::new(),
+            gated: self.gated,
         }
     }
 

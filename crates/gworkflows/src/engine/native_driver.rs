@@ -1,0 +1,443 @@
+//! The native rule driver: one pass per hook event, serialized per session, bounded by the
+//! caller's deadline, with session variables loaded and merged through a store.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::PassError;
+use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
+use super::driver::{
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
+    RuleAuditRecord, RuleDriver, RuleResult,
+};
+use super::pass::{HelperHost, Outcome, PassDriver, PassInput, PassOutcome};
+use super::tool_class::ToolClassPolicy;
+use crate::condition::{Args, HelperError, HelperFuture};
+use crate::definitions::RuleTriggerEvent;
+use crate::event::{HookEvent, HookEventType, SessionSource};
+use crate::seams::{
+    CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
+};
+use crate::templates::Templates;
+
+/// What a lifecycle sees of one admitted event.
+pub struct LifecycleContext<'a> {
+    pub event: &'a HookEvent,
+    pub session_id: Option<Uuid>,
+    pub project: PassProject,
+    pub variables: &'a Map<String, Value>,
+    pub can_rewrite_input: bool,
+    pub is_spawned_agent: bool,
+    pub deadline: Instant,
+}
+
+/// One rule pass for exactly one trigger.
+pub trait PassRunner: Send {
+    fn evaluate<'a>(
+        &'a mut self,
+        triggers: &'a [RuleTriggerEvent],
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+        facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<PassOutcome, DriverError>>;
+}
+
+/// The event lifecycle around the pass; every constructor names one, with no default.
+pub trait DriverLifecycle: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        context: LifecycleContext<'a>,
+        pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
+}
+
+/// Session variables and audit rows for the driver.
+pub trait DriverStore: Send + Sync {
+    fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
+    fn merge<'a>(
+        &'a self,
+        session_id: Uuid,
+        changes: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), DriverError>>;
+    /// Never fails the pass: a failed write is the store's to report.
+    fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()>;
+}
+
+pub struct NativeRuleDriver<S, T> {
+    pass: PassDriver,
+    source: S,
+    store: T,
+    lifecycle: Arc<dyn DriverLifecycle>,
+    sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    counts: Mutex<OutcomeSnapshot>,
+}
+
+impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
+    pub fn new(source: S, store: T, lifecycle: Arc<dyn DriverLifecycle>) -> Self {
+        Self {
+            pass: PassDriver::new(CompiledRules::new(
+                Arc::new(rule_functions),
+                Arc::new(Templates::new()),
+            )),
+            source,
+            store,
+            lifecycle,
+            sessions: Mutex::default(),
+            counts: Mutex::default(),
+        }
+    }
+
+    /// The session's FIFO slot. Slots nobody holds or awaits are dropped here.
+    fn slot(&self, session_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|_, slot| Arc::strong_count(slot) > 1);
+        sessions.entry(session_id).or_default().clone()
+    }
+
+    async fn admitted(
+        &self,
+        event: &HookEvent,
+        session_id: Option<Uuid>,
+        project: PassProject,
+        tool_classes: &ToolClassPolicy,
+        deadline: Instant,
+    ) -> Result<DriverOutcome, DriverError> {
+        let started = Instant::now();
+        // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
+        let slot = session_id.map(|id| self.slot(id));
+        let _held = match &slot {
+            Some(slot) => Some(slot.lock().await),
+            None => None,
+        };
+        let snapshot = match session_id {
+            // hooks.py:376-412: a stop event's failed load is its own refusal; the per-event
+            // block-or-continue split is owed by the load-failure pair.
+            Some(id) => self.store.load(id).await.map_err(|_| {
+                if matches!(event.event_type, HookEventType::Stop) {
+                    DriverError::StopLoadFailure
+                } else {
+                    DriverError::SeamUnavailable
+                }
+            })?,
+            None => Map::new(),
+        };
+        // rule_selection.py:98-100 and _load_active_agent_definition: a non-empty string names
+        // a definition, whose reader the agent selection pair owes.
+        if snapshot
+            .get("_agent_type")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty())
+        {
+            return Err(DriverError::SeamUnavailable);
+        }
+        let can_rewrite_input = event.source == SessionSource::Claude;
+        let is_spawned_agent = python_truthy(snapshot.get("is_spawned_agent"));
+        let context = LifecycleContext {
+            event,
+            session_id,
+            project,
+            variables: &snapshot,
+            can_rewrite_input,
+            is_spawned_agent,
+            deadline,
+        };
+        let mut runner = Runner {
+            driver: self,
+            metadata: &event.metadata,
+            classes: tool_classes,
+            project,
+            is_spawned_agent,
+            can_rewrite_input,
+            gated: Vec::new(),
+        };
+        let mut outcome = self.lifecycle.run(context, &mut runner).await?;
+        // hooks.py:827-843: persist keys new or changed against the snapshot, never staged ones.
+        let staged: Vec<String> = match &outcome.staged_effects.session_variables {
+            Some(Value::Object(updates)) => updates.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        outcome
+            .eager_changes
+            .retain(|key, value| !staged.contains(key) && snapshot.get(key) != Some(value));
+        let wire = event.event_type.as_str();
+        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // Minimal block row; condition, reason, tool name and step are owed by the audit
+        // completion pair (evaluation.py:363-383, block_audit.py:34-62).
+        outcome
+            .audit_records
+            .extend(runner.gated.iter().map(|name| RuleAuditRecord {
+                rule_name: name.clone(),
+                result: RuleResult::Block,
+                event: wire.to_owned(),
+                session_id: session_id.map(|id| id.to_string()).unwrap_or_default(),
+                latency_ms,
+            }));
+        if let Some(id) = session_id {
+            self.store.audit(id, &outcome.audit_records).await;
+            if !outcome.eager_changes.is_empty() {
+                self.store.merge(id, &outcome.eager_changes).await?;
+            }
+        }
+        let mut counts = lock(&self.counts);
+        let entry = counts.entry(wire.to_owned()).or_default();
+        match outcome.outcome {
+            Outcome::ZeroMatch => entry.zero_match += 1,
+            Outcome::MatchedAllow => entry.matched_allow += 1,
+            Outcome::Mutating => entry.mutating += 1,
+            Outcome::Block => entry.block += 1,
+        }
+        drop(counts);
+        Ok(outcome)
+    }
+}
+
+/// Releases admission once, on completion, error, deadline or drop.
+struct Release<'a>(&'a mut dyn AdmissionRelease);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T> {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let DriverInput {
+                event,
+                session_id,
+                project,
+                tool_classes,
+                deadline,
+                admission,
+            } = input;
+            let _release = Release(admission);
+            let event: &HookEvent = event;
+            let bounded = self.admitted(event, session_id, project, tool_classes, deadline);
+            tokio::time::timeout_at(deadline.into(), bounded)
+                .await
+                .unwrap_or(Err(DriverError::DeadlineExceeded))
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        lock(&self.counts).clone()
+    }
+}
+
+struct Runner<'d, S, T> {
+    driver: &'d NativeRuleDriver<S, T>,
+    metadata: &'d Map<String, Value>,
+    classes: &'d ToolClassPolicy,
+    project: PassProject,
+    is_spawned_agent: bool,
+    can_rewrite_input: bool,
+    gated: Vec<String>,
+}
+
+impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn evaluate<'a>(
+        &'a mut self,
+        triggers: &'a [RuleTriggerEvent],
+        data: &'a Map<String, Value>,
+        variables: &'a Map<String, Value>,
+        facts: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
+        Box::pin(async move {
+            let [trigger] = triggers else {
+                return Err(DriverError::InputUnavailable);
+            };
+            let project_id = match self.project {
+                PassProject::GlobalOnly => None,
+                PassProject::Project(id) => Some(id),
+            };
+            // Facts reach conditions only; the pass reports only its own writes.
+            let mut scope = variables.clone();
+            scope.extend(
+                facts
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            // Local checkout only: a remote-origin event fails closed until the node reader.
+            let local = LocalCheckout::default();
+            let mut node = NoNode;
+            let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
+            let input = PassInput {
+                event: *trigger,
+                project_id,
+                data,
+                metadata: self.metadata,
+                variables: &scope,
+                is_spawned_agent: self.is_spawned_agent,
+                agent: None,
+                tool_classes: self.classes,
+                host: &NoHelpers,
+                can_rewrite_input: self.can_rewrite_input,
+            };
+            let driver = self.driver;
+            let outcome = driver
+                .pass
+                .evaluate(&driver.source, &input, &mut reads)
+                .await
+                .map_err(pass_error)?;
+            if !outcome.gated.is_empty() {
+                // A cache hit at this revision: no row is read again.
+                let load = driver
+                    .pass
+                    .load(&driver.source, *trigger, project_id)
+                    .await
+                    .map_err(pass_error)?;
+                self.gated.extend(outcome.gated.iter().map(|id| {
+                    load.rules
+                        .iter()
+                        .find(|rule| rule.id == *id)
+                        .map_or_else(|| id.to_string(), |rule| rule.name.clone())
+                }));
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+/// Answers no node read: the driver reads only the local checkout.
+struct NoNode;
+
+impl NodeCheckoutBackend for NoNode {
+    fn read(
+        &mut self,
+        _machine_id: Uuid,
+        _request: NodeRequest,
+    ) -> Result<NodeReply, NodeReadError> {
+        Err(NodeReadError::TransportClosed)
+    }
+}
+
+/// Binds no helper: a condition that needs one fails closed until the helper host is bound.
+struct NoHelpers;
+
+impl HelperHost for NoHelpers {
+    fn has_function(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn call<'a>(&'a self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
+        Box::pin(async { Err(HelperError::Exception) })
+    }
+}
+
+fn pass_error(error: PassError) -> DriverError {
+    match error {
+        PassError::DefinitionsUnavailable => DriverError::DefinitionsUnavailable,
+        PassError::DeadlineExceeded => DriverError::DeadlineExceeded,
+        PassError::InputUnavailable => DriverError::InputUnavailable,
+    }
+}
+
+/// Python `bool()` over a decoded JSON value; absent is false.
+fn python_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+fn lock<V>(mutex: &Mutex<V>) -> MutexGuard<'_, V> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The hub store: `session_variables` and block rows in `workflow_audit_log`.
+pub struct HubDriverStore<'p> {
+    pool: &'p Pool,
+}
+
+impl<'p> HubDriverStore<'p> {
+    pub fn new(pool: &'p Pool) -> Self {
+        Self { pool }
+    }
+}
+
+const LOAD_VARIABLES: &str =
+    "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid";
+const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
+     result) VALUES ($1::text::uuid, '-', 'rule_eval', $2, 'block')";
+
+impl DriverStore for HubDriverStore<'_> {
+    fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(async move {
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let row = client
+                .query_opt(LOAD_VARIABLES, &[&session_id.to_string()])
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)?;
+            let Some(row) = row else {
+                return Ok(Map::new());
+            };
+            match serde_json::from_str(&row.get::<_, String>(0)) {
+                Ok(Value::Object(variables)) => Ok(variables),
+                Ok(_) => Ok(Map::new()),
+                Err(_) => Err(DriverError::SeamUnavailable),
+            }
+        })
+    }
+
+    /// state_manager.py:570-574 `merge_variables`: the scoped update under the session's lock.
+    fn merge<'a>(
+        &'a self,
+        session_id: Uuid,
+        changes: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let keys: Vec<&str> = changes.keys().map(String::as_str).collect();
+            let lock = SessionVariableMutation { session_id };
+            self.pool
+                .transaction(Some(&lock), async |txn| {
+                    mutate_in(txn, session_id, &keys, false, |variables| {
+                        variables.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+                        ((), true)
+                    })
+                    .await
+                })
+                .await
+                .map_err(|_| DriverError::SeamUnavailable)
+        })
+    }
+
+    fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let id = session_id.to_string();
+            for record in records.iter().filter(|r| r.result == RuleResult::Block) {
+                let written = match self.pool.get().await {
+                    Ok(client) => client
+                        .execute(INSERT_BLOCK, &[&id, &record.rule_name])
+                        .await
+                        .map(drop)
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                if let Err(error) = written {
+                    // block_audit.py:62-63.
+                    tracing::warn!("Workflow block audit failed: {error}");
+                }
+            }
+        })
+    }
+}
