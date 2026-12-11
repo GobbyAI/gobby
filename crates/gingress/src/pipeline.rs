@@ -4,6 +4,7 @@ pub mod compaction;
 pub mod health;
 pub mod ordering;
 pub mod project;
+pub mod receipt;
 pub mod response;
 pub mod rules;
 

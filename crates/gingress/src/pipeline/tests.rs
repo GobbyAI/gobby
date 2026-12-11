@@ -6,6 +6,7 @@ mod compaction;
 mod health;
 mod ordering;
 mod project;
+mod receipt;
 mod rules;
 
 fn ready<T>(mut future: BoxFut<'_, T>) -> T {

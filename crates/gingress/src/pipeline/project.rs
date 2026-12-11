@@ -21,6 +21,9 @@ pub struct ProjectCheckout {
 }
 
 /// The owner supplies rows or a typed failure; these reads do not grant authority.
+/// Bindings must map every genuine row-read failure to `DispatchError::ProjectUnavailable`.
+/// An absent binding remains `DispatchError::SeamUnavailable`; only candidate
+/// lookup failures fall through, while final resolver failures propagate.
 pub trait ProjectReads: Send + Sync {
     fn by_session_id<'a>(
         &'a self,
