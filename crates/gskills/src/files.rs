@@ -1,6 +1,7 @@
-//! Scoped skill companion projections and writes, ported from Python's
+//! Skill companion projections and writes, ported from Python's
 //! `storage/skills/_files.py` with the `get_skill` manifest and `get_skill_files`
-//! page projections. A skill outside the caller's scope reads as absent.
+//! page projections. A skill is selected by id alone, as Python does; a
+//! cross-project restriction is a Gobby rule over the tool call.
 
 use std::fmt::Write as _;
 
@@ -24,10 +25,9 @@ const MAX_REFERENCE_BYTES: usize = 4_000;
 const SCRIPTS_NOTE: &str =
     "Use materialize_skill_scripts for execution and get_skill_file for individual reads.";
 
-/// The live skill `$2` as scope `$1` sees it: its own project's rows and global rows
-/// for a project, global rows only without one.
-const VISIBLE_SKILL: &str = "s.id = $2 AND s.deleted_at IS NULL
-    AND (s.project_id IS NULL OR ($1::uuid IS NOT NULL AND s.project_id = $1::uuid))";
+/// The live skill `$1`, selected by id alone as Python does. A cross-project
+/// restriction is a Gobby rule over the tool call, never a clause here.
+const LIVE_SKILL: &str = "s.id = $1 AND s.deleted_at IS NULL";
 
 /// One listed file as Python projects it. The SQL below writes Python's
 /// `MAX_SKILL_FILE_PATH_BYTES` (1024) inline.
@@ -51,13 +51,14 @@ pub struct FileSnapshot {
 
 impl Registry {
     /// The skill's content with its manifest and references, all from one statement.
+    /// The skill is selected by id; the caller's project does not narrow it.
     pub async fn file_snapshot(
         &self,
-        project: Option<Uuid>,
+        _project: Option<Uuid>,
         skill_id: Uuid,
     ) -> Result<Option<FileSnapshot>, DomainError> {
         let sql = format!(
-            "WITH skill AS (SELECT s.id, s.content FROM skills s WHERE {VISIBLE_SKILL}),
+            "WITH skill AS (SELECT s.id, s.content FROM skills s WHERE {LIVE_SKILL}),
              live AS (
                  SELECT sf.path, sf.file_type, sf.size_bytes
                    FROM skill_files sf JOIN skill ON sf.skill_id = skill.id
@@ -71,12 +72,12 @@ impl Registry {
              SELECT skill.content,
                     (SELECT count(*) FROM listed),
                     (SELECT COALESCE(json_agg({ENTRY} ORDER BY path), '[]'::json)::text
-                       FROM (SELECT * FROM listed ORDER BY path LIMIT $3) page),
+                       FROM (SELECT * FROM listed ORDER BY path LIMIT $2) page),
                     (SELECT count(*) FROM scripts),
                     (SELECT COALESCE(sum(size_bytes), 0)::bigint FROM scripts),
                     (SELECT count(*) FROM dirs),
                     (SELECT COALESCE(json_agg(json_build_array(name, file_count) ORDER BY name), '[]'::json)::text
-                       FROM (SELECT * FROM dirs ORDER BY name LIMIT $4) page),
+                       FROM (SELECT * FROM dirs ORDER BY name LIMIT $3) page),
                     (SELECT count(*) FROM live WHERE octet_length(path) > 1024)
                FROM skill"
         );
@@ -86,7 +87,7 @@ impl Registry {
                 Ok(tx
                     .query(
                         &sql,
-                        &[&project, &skill_id, &MAX_FILE_ENTRIES, &MAX_DIRECTORY_ENTRIES],
+                        &[&skill_id, &MAX_FILE_ENTRIES, &MAX_DIRECTORY_ENTRIES],
                     )
                     .await?)
             })
@@ -126,27 +127,27 @@ impl Registry {
     /// after a path, of one type, within the response byte budget.
     pub async fn file_page(
         &self,
-        project: Option<Uuid>,
+        _project: Option<Uuid>,
         skill_id: Uuid,
         query: FileQuery<'_>,
     ) -> Result<Option<Value>, DomainError> {
         let pattern = format!("{}%", like_escape(query.path_prefix.unwrap_or("")));
         let sql = format!(
-            r"WITH skill AS (SELECT s.id, s.name FROM skills s WHERE {VISIBLE_SKILL}),
+            r"WITH skill AS (SELECT s.id, s.name FROM skills s WHERE {LIVE_SKILL}),
              filtered AS (
                  SELECT sf.path, sf.file_type, sf.size_bytes
                    FROM skill_files sf JOIN skill ON sf.skill_id = skill.id
                   WHERE sf.deleted_at IS NULL AND sf.file_type <> 'license'
-                    AND sf.path LIKE $3 ESCAPE '\'
-                    AND ($4::text IS NULL OR sf.file_type = $4::text)),
+                    AND sf.path LIKE $2 ESCAPE '\'
+                    AND ($3::text IS NULL OR sf.file_type = $3::text)),
              eligible AS (
                  SELECT * FROM filtered
-                  WHERE octet_length(path) <= 1024 AND ($5::text IS NULL OR path > $5::text))
+                  WHERE octet_length(path) <= 1024 AND ($4::text IS NULL OR path > $4::text))
              SELECT skill.name,
                     (SELECT count(*) FROM eligible),
                     (SELECT count(*) FROM filtered WHERE octet_length(path) > 1024),
                     (SELECT COALESCE(json_agg({ENTRY} ORDER BY path), '[]'::json)::text
-                       FROM (SELECT * FROM eligible ORDER BY path LIMIT $6) page)
+                       FROM (SELECT * FROM eligible ORDER BY path LIMIT $5) page)
                FROM skill"
         );
         let rows = self
@@ -156,7 +157,6 @@ impl Registry {
                     .query(
                         &sql,
                         &[
-                            &project,
                             &skill_id,
                             &pattern,
                             &query.file_type,
@@ -187,11 +187,12 @@ impl Registry {
         fit_page(page).map(Some)
     }
 
-    /// Python `update_skill_file`: replace a live companion file's content in a skill
-    /// the caller can see. A missing file or a skill outside the scope reads as absent.
+    /// Python `update_skill_file`: replace a live companion file's content in the live
+    /// skill selected by id. A missing skill or file reads as absent. The caller's
+    /// project is accepted for the call's context and does not narrow the selection.
     pub async fn write_file(
         &self,
-        project: Option<Uuid>,
+        _project: Option<Uuid>,
         skill_id: Uuid,
         path: &str,
         content: &str,
@@ -206,17 +207,17 @@ impl Registry {
         let hash = sha256_hex(content);
         let sql = format!(
             "UPDATE skill_files sf
-                SET content = $3, content_hash = $4, size_bytes = $5, updated_at = now()
+                SET content = $2, content_hash = $3, size_bytes = $4, updated_at = now()
                FROM skills s
-              WHERE sf.skill_id = s.id AND {VISIBLE_SKILL}
-                AND sf.path = $6 AND sf.deleted_at IS NULL
+              WHERE sf.skill_id = s.id AND {LIVE_SKILL}
+                AND sf.path = $5 AND sf.deleted_at IS NULL
           RETURNING sf.path, sf.file_type, sf.size_bytes, sf.content_hash, sf.content"
         );
         let rows = self
             .pool()
             .transaction(None, async |tx| -> Result<_, Failure> {
                 Ok(tx
-                    .query(&sql, &[&project, &skill_id, &content, &hash, &size, &path])
+                    .query(&sql, &[&skill_id, &content, &hash, &size, &path])
                     .await?)
             })
             .await?;
