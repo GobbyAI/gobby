@@ -1,0 +1,210 @@
+//! Stored autonomous loop progress.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::Pool;
+use serde::Deserialize;
+use serde::de::value::{Error as DecodeError, StrDeserializer};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[path = "progress_classify.rs"]
+mod classify;
+pub use classify::{classify_tool_call, classify_tool_start};
+
+// As in the Python tracker, an event and its in-process streak transition are
+// serialized together. Persisted history is not a streak after a restart.
+static PASSIVE_WAITS: Mutex<BTreeMap<Uuid, u64>> = Mutex::const_new(BTreeMap::new());
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressKind {
+    ToolCall,
+    ToolStarted,
+    FileModified,
+    FileRead,
+    TaskStarted,
+    TaskCompleted,
+    TestPassed,
+    TestFailed,
+    BuildSucceeded,
+    BuildFailed,
+    CommitCreated,
+    McpMutation,
+    ErrorOccurred,
+}
+
+impl ProgressKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolCall => "tool_call",
+            Self::ToolStarted => "tool_started",
+            Self::FileModified => "file_modified",
+            Self::FileRead => "file_read",
+            Self::TaskStarted => "task_started",
+            Self::TaskCompleted => "task_completed",
+            Self::TestPassed => "test_passed",
+            Self::TestFailed => "test_failed",
+            Self::BuildSucceeded => "build_succeeded",
+            Self::BuildFailed => "build_failed",
+            Self::CommitCreated => "commit_created",
+            Self::McpMutation => "mcp_mutation",
+            Self::ErrorOccurred => "error_occurred",
+        }
+    }
+
+    fn is_high_value(self) -> bool {
+        matches!(
+            self,
+            Self::FileModified
+                | Self::TaskCompleted
+                | Self::CommitCreated
+                | Self::McpMutation
+                | Self::TestPassed
+                | Self::BuildSucceeded
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProgressEvent {
+    pub kind: ProgressKind,
+    pub tool_name: Option<String>,
+    pub details: Value,
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl ProgressEvent {
+    fn is_passive_wait(&self) -> bool {
+        self.details["is_passive_wait"].as_bool() == Some(true)
+    }
+}
+
+pub async fn record_event(
+    pool: &Pool,
+    session_id: Uuid,
+    mut event: ProgressEvent,
+) -> Result<ProgressEvent, DomainError> {
+    let mut streaks = PASSIVE_WAITS.lock().await;
+    let passive = event.is_passive_wait();
+    let completed = event.kind != ProgressKind::ToolStarted;
+    let streak = if passive {
+        let count = streaks.get(&session_id).copied().unwrap_or_default() + u64::from(completed);
+        event.details["consecutive_passive_waits"] = json!(count);
+        Some(count)
+    } else {
+        None
+    };
+
+    let details = match event.details.as_object() {
+        Some(fields) if fields.is_empty() => None,
+        _ => Some(event.details.to_string()),
+    };
+    let row = pool
+        .transaction(None, async |txn| {
+            txn.query_one(
+                "INSERT INTO loop_progress
+                 (session_id, progress_type, tool_name, details, recorded_at, is_high_value)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING recorded_at",
+                &[
+                    &session_id,
+                    &event.kind.as_str(),
+                    &event.tool_name,
+                    &details,
+                    &event.recorded_at,
+                    &event.kind.is_high_value(),
+                ],
+            )
+            .await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    event.recorded_at = row.try_get("recorded_at").map_err(DomainError::internal)?;
+
+    match streak {
+        Some(count) if completed => {
+            streaks.insert(session_id, count);
+        }
+        None => {
+            streaks.remove(&session_id);
+        }
+        Some(_) => {}
+    }
+    Ok(event)
+}
+
+pub async fn recent_events(
+    pool: &Pool,
+    session_id: Uuid,
+    limit: u32,
+) -> Result<Vec<ProgressEvent>, DomainError> {
+    let client = pool.get().await.map_err(DomainError::internal)?;
+    let rows = client
+        .query(
+            "SELECT progress_type, tool_name, details, recorded_at FROM loop_progress
+             WHERE session_id = $1 ORDER BY recorded_at DESC, id DESC LIMIT $2",
+            &[&session_id, &i64::from(limit)],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    rows.iter()
+        .map(|row| {
+            let kind: &str = row
+                .try_get("progress_type")
+                .map_err(DomainError::internal)?;
+            let details: Option<&str> = row.try_get("details").map_err(DomainError::internal)?;
+            let details = details
+                .filter(|value| !value.is_empty())
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(DomainError::internal)?
+                .unwrap_or_else(|| json!({}));
+            Ok(ProgressEvent {
+                kind: ProgressKind::deserialize(StrDeserializer::<DecodeError>::new(kind))
+                    .map_err(DomainError::internal)?,
+                tool_name: row.try_get("tool_name").map_err(DomainError::internal)?,
+                details,
+                recorded_at: row.try_get("recorded_at").map_err(DomainError::internal)?,
+            })
+        })
+        .collect()
+}
+
+pub fn is_stagnant(
+    last_event: Option<&ProgressEvent>,
+    progress_since: Option<DateTime<Utc>>,
+    threshold_seconds: f64,
+    awake_seconds_since: impl FnOnce(DateTime<Utc>) -> f64,
+) -> bool {
+    let baseline = last_event
+        .map(|event| event.recorded_at)
+        .into_iter()
+        .chain(progress_since)
+        .max();
+    let Some(baseline) = baseline else {
+        return false;
+    };
+    if last_event.is_some_and(|event| {
+        event.recorded_at == baseline
+            && event.kind == ProgressKind::ToolStarted
+            && !event.is_passive_wait()
+    }) {
+        return false;
+    }
+    awake_seconds_since(baseline) > threshold_seconds
+}
+
+pub async fn prune_older_than(pool: &Pool, cutoff: DateTime<Utc>) -> Result<u64, DomainError> {
+    pool.transaction(None, async |txn| {
+        txn.execute(
+            "DELETE FROM loop_progress WHERE recorded_at < $1",
+            &[&cutoff],
+        )
+        .await
+    })
+    .await
+    .map_err(DomainError::internal)
+}

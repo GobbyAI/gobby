@@ -554,6 +554,7 @@ fn unconnected_registry() -> ToolRegistry {
     let pool = Pool::build("postgresql://test@127.0.0.1:1/test", settings).expect("a lazy pool");
     let mut services = Extensions::new();
     production_registry(&mut ServeDeps {
+        composer_release: None,
         pool: Arc::new(pool),
         services: &mut services,
         #[cfg(unix)]
