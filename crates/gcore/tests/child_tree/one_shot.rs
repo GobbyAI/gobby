@@ -688,6 +688,45 @@ async fn await_eof_times_out_on_held_pipe() {
     );
 }
 
+/// A descendant that holds no pipe outlives the leader's exit and both EOFs. AwaitEof owns the
+/// whole tree, so the run stops it with the preset ladder, TERM first, and keeps the exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn await_eof_exit_stops_a_pipeless_survivor() {
+    let reports = Reports::new();
+    let ladder = StopLadder::graceful(Duration::from_secs(1), REAP_BUDGET);
+    let child = child(&reports, ["--exit-pipeless".into(), reports.arg()]).stop(ladder);
+    let outcome = run(
+        spec(
+            child,
+            Capture::Uncapped,
+            Capture::Uncapped,
+            LeaderExit::AwaitEof,
+        ),
+        Instant::now() + FAR,
+        CancelSignal::new(),
+    )
+    .await;
+    let summary = describe(&outcome);
+    let RunOutcome::Exited { code, cleanup, .. } = outcome else {
+        panic!("expected Exited from the leader's own exit, got {summary}");
+    };
+    assert_eq!(code, 0, "the leader's exit code was not kept: {summary}");
+    assert_eq!(
+        cleanup,
+        Cleanup::Confirmed,
+        "the run returned with its pipeless survivor still owned by nobody"
+    );
+    let grandchild = reports.pid("grandchild.pid");
+    assert!(
+        within(GONE_LIMIT, || !alive(grandchild)),
+        "the pipeless survivor outlived the run"
+    );
+    assert!(
+        !reports.stamps("term.log").is_empty(),
+        "the survivor was forced without the ladder's TERM grace"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signal_death_reports_signaled() {
     let reports = Reports::new();
