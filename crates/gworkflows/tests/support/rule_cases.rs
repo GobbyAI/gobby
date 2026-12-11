@@ -13,6 +13,7 @@ use gobby_workflows::engine::PassError as EnginePassError;
 use gobby_workflows::engine::compiled::{
     CompiledRuleSource, CompiledRules, FunctionNames, RevisionVector, rule_functions,
 };
+pub use gobby_workflows::engine::pass::BlockGate;
 use gobby_workflows::engine::pass::{
     HelperHost, Outcome as EngineOutcome, PassDriver, PassInput as EnginePassInput,
 };
@@ -131,6 +132,7 @@ pub struct PassResult {
     pub matched: Vec<Uuid>,
     pub eager_changes: Map<String, Value>,
     pub audit_order: Vec<Uuid>,
+    pub gates: Vec<BlockGate>,
 }
 
 pub trait RulePass {
@@ -317,6 +319,7 @@ impl RulePass for EngineRulePass {
             matched: result.matched,
             eager_changes: result.eager_changes,
             audit_order: result.audit_order,
+            gates: result.gates,
         })
     }
 }

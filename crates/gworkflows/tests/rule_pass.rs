@@ -1,5 +1,7 @@
 use gobby_workflows::condition::HelperError;
-use gobby_workflows::definitions::{DefinitionsUnavailable, RuleDefinitionBody, RuleTriggerEvent};
+use gobby_workflows::definitions::{
+    DefinitionsUnavailable, Delivery, RuleDefinitionBody, RuleTriggerEvent,
+};
 use gobby_workflows::event::HookDecision;
 use serde_json::{Map, Value, json};
 
@@ -614,4 +616,80 @@ async fn declared_match_field_roundtrips_without_selection_semantics() {
     };
     let result = subject().evaluate(&mut repo, &input).await.unwrap();
     assert_eq!(result.eager_changes.get("sample_seen"), Some(&json!(true)));
+}
+
+// Fill red (ruling 4fd24de1): a blocking pass reports its gates. The deferred gate carries
+// its effect's delivery metadata and the combined condition (evaluation.py:799-807;
+// block_audit.py:25-31).
+#[tokio::test]
+async fn deferred_block_gate_carries_its_effect_metadata() {
+    let definition = json!({"event": "before_tool", "when": "True", "effects": [{
+        "type": "block",
+        "reason": "Deferred sample",
+        "when": "tool_input.label != 'sample'",
+        "acknowledge_variable": "sample_ack",
+        "delivery": "on_receipt",
+        "recovery_when": "True"
+    }]});
+    let mut repo = Repository::new(vec![row(1, "fixture-deferred", 10, None, definition)]);
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, Outcome::Block);
+    assert_eq!(
+        result.gates,
+        vec![BlockGate {
+            rule_name: "fixture-deferred".to_owned(),
+            reason: "Deferred sample".to_owned(),
+            condition: Some(json!({"rule": "True", "effect": "tool_input.label != 'sample'"})),
+            acknowledge_variable: Some("sample_ack".to_owned()),
+            delivery: Delivery::OnReceipt,
+            recovery_when: Some("True".to_owned()),
+        }]
+    );
+}
+
+// Fill red (ruling 4fd24de1): once a gate is set, a later rule's inline gate carries no
+// delivery metadata (evaluation.py:778-783).
+#[tokio::test]
+async fn later_inline_gate_carries_no_delivery_metadata() {
+    let inline = json!({"event": "before_tool", "effects": [{
+        "type": "block",
+        "reason": "Inline sample",
+        "when": "True",
+        "acknowledge_variable": "inline_ack",
+        "delivery": "on_receipt",
+        "recovery_when": "True"
+    }]});
+    let mut repo = Repository::new(vec![
+        row(1, "fixture-first", 10, None, block("First sample")),
+        row(2, "fixture-inline", 20, None, inline),
+    ]);
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, Outcome::Block);
+    assert_eq!(
+        result.gates,
+        vec![
+            BlockGate {
+                rule_name: "fixture-first".to_owned(),
+                reason: "First sample".to_owned(),
+                condition: None,
+                acknowledge_variable: None,
+                delivery: Delivery::Eager,
+                recovery_when: None,
+            },
+            BlockGate {
+                rule_name: "fixture-inline".to_owned(),
+                reason: "Inline sample".to_owned(),
+                condition: Some(json!("True")),
+                acknowledge_variable: None,
+                delivery: Delivery::Eager,
+                recovery_when: None,
+            },
+        ]
+    );
 }
