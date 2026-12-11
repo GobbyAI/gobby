@@ -5566,8 +5566,9 @@ async fn task_claim_resolves_claim_create_and_update() {
 }
 
 // A lost claim: the task the tool named is gone or another session's when re-read by id
-// (observers.py:263-271). The claim is released and the id still observed; a store raise on
-// that read fails the observer (:264, a psycopg error is not caught).
+// (observers.py:263-271). The claim is released and the id still observed. A store raise on
+// that read (:264, a psycopg error is not caught) writes nothing, and the id it already
+// observed (:256) still reaches the persistence fence, so it reads as an empty observed claim.
 #[tokio::test]
 async fn task_claim_releases_a_lost_claim() {
     let held = red9c_vars(json!({
@@ -5638,7 +5639,7 @@ async fn task_claim_releases_a_lost_claim() {
             })),
             [read(), vec![claim_link_call()]].concat(),
         ),
-        ("the task read raised", ObserverResult::Failed, read()),
+        ("the task read raised", claim_observed(json!({})), read()),
     ];
     assert_eq!(observed, expected);
 }
