@@ -312,3 +312,149 @@ async fn start_teardown_and_drop_work_inside_a_tokio_runtime() {
         "a run dropped inside a runtime is removed"
     );
 }
+
+/// A fresh managed principal role name, in the auth schema's execution-principal form.
+fn managed_role_name() -> String {
+    format!(
+        "gobby_agent_{:016x}{:016x}_1",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    )
+}
+
+/// Roles a test plants on the hub; dropped when the test ends, whatever its outcome.
+struct PlantedRoles {
+    admin: String,
+    names: Vec<String>,
+}
+
+impl PlantedRoles {
+    fn new(admin: &str) -> Self {
+        Self {
+            admin: admin.to_owned(),
+            names: Vec::new(),
+        }
+    }
+
+    /// Plant a NOLOGIN role, marked as the auth schema marks the roles it issues when
+    /// `owner` names a `<database>:<schema>` marker, and unmarked otherwise.
+    fn plant(&mut self, owner: Option<&str>) -> String {
+        let name = managed_role_name();
+        let mut statement = format!("CREATE ROLE \"{name}\" NOLOGIN;");
+        if let Some(owner) = owner {
+            statement.push_str(&format!("COMMENT ON ROLE \"{name}\" IS '{owner}';"));
+        }
+        execute(&self.admin, &statement);
+        self.names.push(name.clone());
+        name
+    }
+}
+
+impl Drop for PlantedRoles {
+    fn drop(&mut self) {
+        let statement: String = self
+            .names
+            .iter()
+            .map(|name| format!("DROP ROLE IF EXISTS \"{name}\";"))
+            .collect();
+        if !statement.is_empty() {
+            execute(&self.admin, &statement);
+        }
+    }
+}
+
+fn execute(url: &str, statement: &str) {
+    block_on(async {
+        let (client, connection) = tokio_postgres::connect(url, NoTls)
+            .await
+            .expect("connect to the test hub");
+        tokio::spawn(connection);
+        client
+            .batch_execute(statement)
+            .await
+            .expect("execute on the test hub");
+    });
+}
+
+fn role_exists(admin: &str, name: &str) -> bool {
+    scalar_bool(
+        admin,
+        &format!("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{name}')"),
+    )
+}
+
+#[test]
+fn teardown_drops_the_principal_roles_its_database_marked() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let run = start_run_database(&guard).expect("start a run");
+    let other = start_run_database(&guard).expect("start a second, live run");
+    let name = run.name().expect("an owned run has a name").to_owned();
+    let other_name = other.name().expect("an owned run has a name").to_owned();
+    let mut roles = PlantedRoles::new(&admin);
+    let issued = roles.plant(Some(&format!("{name}:gobby_agent_auth")));
+    let live = roles.plant(Some(&format!("{other_name}:gobby_agent_auth")));
+    let unmarked = roles.plant(None);
+
+    run.teardown().expect("teardown drops the run database");
+
+    assert!(
+        !role_exists(&admin, &issued),
+        "a principal role the dropped database issued outlived it"
+    );
+    assert!(
+        role_exists(&admin, &live),
+        "a live database's role was dropped"
+    );
+    assert!(
+        role_exists(&admin, &unmarked),
+        "an unmarked role was dropped"
+    );
+    other.teardown().expect("teardown the second run");
+    assert!(
+        !role_exists(&admin, &live),
+        "the second run's teardown left its role behind"
+    );
+}
+
+#[test]
+fn sweep_reaps_principal_roles_of_a_harness_database_that_is_gone() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let gone = harness_database_name(dead_pid(), &new_run_suffix()).expect("dead name");
+    let live_name =
+        harness_database_name(std::process::id(), &new_run_suffix()).expect("live name");
+    create_database(&admin, &live_name).expect("plant the live-pid database");
+    let mut roles = PlantedRoles::new(&admin);
+    let orphan = roles.plant(Some(&format!("{gone}:gobby_agent_auth")));
+    let live = roles.plant(Some(&format!("{live_name}:gobby_agent_auth")));
+    let foreign = roles.plant(Some("gobby_elsewhere_db:gobby_agent_auth"));
+    let unmarked = roles.plant(None);
+
+    sweep_dead_pid(&admin).expect("sweep the hub");
+
+    // Other test processes sweep the same hub, so the orphan may already be gone; the
+    // postconditions hold either way.
+    assert!(
+        !role_exists(&admin, &orphan),
+        "a role marked by a dropped harness database survived the sweep"
+    );
+    assert!(
+        role_exists(&admin, &live),
+        "a live database's role was dropped"
+    );
+    assert!(
+        role_exists(&admin, &foreign),
+        "a role marked by a database outside the harness was dropped"
+    );
+    assert!(
+        role_exists(&admin, &unmarked),
+        "an unmarked role was dropped"
+    );
+    drop_database(&admin, &live_name).expect("clean up the live-pid database");
+}

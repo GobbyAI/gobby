@@ -13,28 +13,36 @@ use super::{
 };
 use crate::control::ControlClient;
 
-/// Opens an authenticated control connection of its own beside the
-/// supervisor's. The existing token is read, never created or rotated, and
-/// the host pid is verified as adoption verifies it.
+/// The pause between tries at a host that is not ready yet.
+pub(crate) const CONNECT_RETRY: Duration = Duration::from_millis(25);
+
+/// [`dial_control`] within `READY_DEADLINE`.
 pub(crate) async fn open_control(
     options: &HostOptions,
 ) -> Result<(ControlClient<UnixStream>, HostInfo), HostFailure> {
-    let opened = timeout(READY_DEADLINE, async {
-        let stream = connect(options)
-            .await?
-            .ok_or_else(|| HostFailure::PreAdoptionIo("gterm host is not running".into()))?;
-        // The handshake always returns the client it authenticated.
-        let (Some(client), info) = handshake(options, stream, true, None).await? else {
-            return Err(HostFailure::Authentication);
-        };
-        Ok((client, info))
-    })
-    .await;
-    opened.unwrap_or_else(|_| {
-        Err(HostFailure::PreAdoptionIo(
-            "host handshake timed out".into(),
-        ))
-    })
+    timeout(READY_DEADLINE, dial_control(options))
+        .await
+        .unwrap_or_else(|_| {
+            Err(HostFailure::PreAdoptionIo(
+                "host handshake timed out".into(),
+            ))
+        })
+}
+
+/// Opens an authenticated control connection of its own beside the
+/// supervisor's. The existing token is read, never created or rotated, and
+/// the host pid is verified as adoption verifies it. The caller bounds it.
+pub(crate) async fn dial_control(
+    options: &HostOptions,
+) -> Result<(ControlClient<UnixStream>, HostInfo), HostFailure> {
+    let stream = connect(options)
+        .await?
+        .ok_or_else(|| HostFailure::PreAdoptionIo("gterm host is not running".into()))?;
+    // The handshake always returns the client it authenticated.
+    let (Some(client), info) = handshake(options, stream, true, None).await? else {
+        return Err(HostFailure::Authentication);
+    };
+    Ok((client, info))
 }
 
 pub(super) async fn adopt_or_spawn(
@@ -67,7 +75,7 @@ pub(super) async fn adopt_or_spawn(
                         ) => {}
                     Err(error) => return Err(pre_io(error)),
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(CONNECT_RETRY).await;
             }
         }
     }

@@ -3,7 +3,8 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use super::filesystem::lexical_normalize;
+use crate::child::LookupMode;
+
 use super::{AcpCallbacks, AcpLaunchOptions, ChildEnvironment, ClientError, SandboxRequest};
 
 pub(crate) const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
@@ -20,30 +21,7 @@ pub(crate) const IDENTITY_KEYS: [&str; 7] = [
 const SANDBOX_DAEMON_PORT: u16 = 60887;
 const SANDBOX_WEBSOCKET_PORT: u16 = 60888;
 
-/// Environment keys compare case-insensitively on Windows and exactly elsewhere.
-pub(crate) fn env_key_eq(left: &OsStr, right: &OsStr) -> bool {
-    if cfg!(windows) {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-    } else {
-        left == right
-    }
-}
-
-pub(crate) fn remove_key(env: &mut ChildEnvironment, key: &str) {
-    env.retain(|name, _| !env_key_eq(name, OsStr::new(key)));
-}
-
-pub(crate) fn set_key(env: &mut ChildEnvironment, key: OsString, value: OsString) {
-    env.retain(|name, _| !env_key_eq(name, &key));
-    env.insert(key, value);
-}
-
-pub(crate) fn env_get<'a>(env: &'a ChildEnvironment, key: &str) -> Option<&'a OsStr> {
-    env.iter()
-        .find(|(name, _)| env_key_eq(name, OsStr::new(key)))
-        .map(|(_, value)| value.as_os_str())
-}
+pub(crate) use crate::child::env::{env_get, env_key_eq, remove_key, set_key};
 
 /// Base minus the daemon token and pane identity, then overrides, then required
 /// entries, then the forced child markers.
@@ -68,30 +46,8 @@ fn force_child_markers(env: &mut ChildEnvironment) {
 /// Absolute stays; a relative name with a separator joins `cwd` lexically; a bare
 /// name takes the first executable file on `path`. Unresolved names stay bare.
 pub(crate) fn resolve_executable(program: &OsStr, cwd: &Path, path: Option<&OsStr>) -> OsString {
-    let candidate = Path::new(program);
-    if candidate.is_absolute() {
-        return program.to_owned();
-    }
-    if candidate.components().count() > 1 {
-        return lexical_normalize(&cwd.join(candidate)).into_os_string();
-    }
-    let extensions: Vec<String> = if cfg!(windows) {
-        vec![String::new(), ".exe".into(), ".cmd".into(), ".bat".into()]
-    } else {
-        vec![String::new()]
-    };
-    for directory in path.map(std::env::split_paths).into_iter().flatten() {
-        for extension in &extensions {
-            let mut name = program.to_owned();
-            name.push(extension);
-            if let Ok(file) = std::path::absolute(directory.join(&name))
-                && is_executable(&file)
-            {
-                return file.into_os_string();
-            }
-        }
-    }
-    program.to_owned()
+    crate::child::resolve_executable(program, cwd, path, LookupMode::Compatible)
+        .unwrap_or_else(|| program.to_owned())
 }
 
 #[cfg(all(test, unix))]
@@ -134,21 +90,6 @@ mod path_tests {
             ),
             executable.path().as_os_str(),
         );
-    }
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
     }
 }
 
@@ -286,4 +227,57 @@ pub(crate) fn provider_cwd(options: &AcpLaunchOptions) -> PathBuf {
     } else {
         options.cwd.clone()
     }
+}
+
+/// The landed provider ladder: TERM, two seconds, KILL, two seconds.
+pub(crate) const PROVIDER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Starts the provider under the shared watchdog with exactly `env`, every stream piped and the
+/// landed ladder, and keeps ACP's launch error wording.
+#[cfg(any(unix, windows))]
+pub(crate) async fn launch_supervised(
+    command: &super::SupervisorCommand,
+    argv: &[OsString],
+    env: &ChildEnvironment,
+    cwd: &Path,
+) -> Result<crate::child::OwnedChild, ClientError> {
+    use crate::child::{
+        ChildError, ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog,
+    };
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ClientError::Launch("empty provider argv".into()));
+    };
+    let spec = ChildSpec::new(program, cwd)
+        .args(args)
+        .env(
+            ChildEnvironment::new(),
+            EnvPolicy::Clear {
+                allow: &[],
+                overlay: env.clone(),
+            },
+        )
+        .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
+        .stdin(StdioSpec::Piped)
+        .stdout(StdioSpec::Piped)
+        .stderr(StdioSpec::Piped);
+    let loss = OwnerLoss::ReapTree {
+        watchdog: Watchdog::new(&command.executable).dispatch_arg(&command.dispatch_arg),
+    };
+    OwnedChild::spawn(spec, loss)
+        .await
+        .map_err(|error| match error {
+            ChildError::AdmissionRefused => {
+                ClientError::Refused("ACP supervisor channel was opened by another process".into())
+            }
+            error => ClientError::Launch(format!("failed to start the ACP provider: {error}")),
+        })
+}
+
+/// Private host dispatch for the independent watchdog; see [`crate::child::watchdog_main`].
+///
+/// # Errors
+///
+/// Never; the watchdog reports every outcome, refusals included, as its exit status.
+pub fn supervisor_main(endpoint: &OsStr) -> Result<i32, ClientError> {
+    Ok(crate::child::watchdog_main(endpoint))
 }

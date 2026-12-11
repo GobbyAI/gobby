@@ -486,10 +486,12 @@ impl Fixture {
     }
 }
 
-/// The result each fixture backend answers for `tool`.
+/// The result each fixture backend answers for `tool`. A Native result loses its top-level
+/// `success: true`, as Python's call path drops it from every internal tool result; an
+/// upstream result is Python's own answer and passes through as sent.
 fn success(tool: &str) -> Value {
     match backend_of(tool) {
-        Backend::Native => json!({"success": true, "via": "native"}),
+        Backend::Native => json!({"via": "native"}),
         _ => json!({"success": true, "via": "upstream", "tool": tool}),
     }
 }
@@ -1074,7 +1076,7 @@ async fn a_call_entry_tool_requiring_session_and_project_arguments_receives_the_
         observed.push((label, result));
         expected.push((
             label,
-            Some(json!({"success": true, "session_id": session, "project_id": project})),
+            Some(json!({"session_id": session, "project_id": project})),
         ));
     }
     assert_eq!(

@@ -23,8 +23,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use gobby_core::admission::{Admission, Caller, Refusal};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_daemon::admin_lifecycle::bindings::SessionCookies;
-use gobby_daemon::admin_lifecycle::ports::{CookiePort, PortUnavailable};
 use gobby_daemon::front_door::admission::cookie::{
     BROWSER_COOKIE_PREFIX, SessionCookieVerifier, class_a_candidate, session_cookie, token_hash,
 };
@@ -639,71 +637,4 @@ fn a_session_is_live_until_the_host_clock_passes_its_expiry() {
         [admitted.clone(), admitted]
     );
     assert_eq!(session_rows(&mut client, EXPIRED_TOKEN), 1);
-}
-
-/// The admin lifecycle cookie port reads the front door's own verifier: a live row is
-/// admitted, and an unknown, expired or malformed one is not.
-#[test]
-fn admin_cookie_binding_answers_the_front_door_verifier() {
-    let Some((run, mut client)) = run_database() else {
-        return;
-    };
-    insert_session(&mut client, LIVE_TOKEN, "1 hour");
-    insert_session(&mut client, EXPIRED_TOKEN, "-1 hour");
-    let answers = runtime().block_on(async {
-        let port = SessionCookies::new(Some(Arc::new(run_verifier(&run))));
-        let mut answers = Vec::new();
-        for cookie in [LIVE_TOKEN, "wrong-session", EXPIRED_TOKEN, ""] {
-            answers.push(port.session_live(cookie).await);
-        }
-        answers
-    });
-    assert_eq!(answers, [Ok(true), Ok(false), Ok(false), Ok(false)]);
-    assert_eq!(session_rows(&mut client, LIVE_TOKEN), 1);
-}
-
-/// The lookup fails once its table is gone, although the same verifier admitted the cookie.
-#[test]
-fn admin_cookie_binding_is_unavailable_after_a_failed_lookup() {
-    let Some((run, mut client)) = run_database() else {
-        return;
-    };
-    insert_session(&mut client, LIVE_TOKEN, "1 hour");
-    let runtime = runtime();
-    let port = runtime.block_on(async { SessionCookies::new(Some(Arc::new(run_verifier(&run)))) });
-    let live = runtime.block_on(port.session_live(LIVE_TOKEN));
-    client
-        .execute(
-            "ALTER TABLE auth_sessions RENAME TO auth_sessions_gone",
-            &[],
-        )
-        .expect("hide the sessions table");
-    let failed = runtime.block_on(port.session_live(LIVE_TOKEN));
-    assert_eq!((live, failed), (Ok(true), Err(PortUnavailable)));
-}
-
-/// With no verifier, or a hub that cannot be reached, the port is unavailable for a cookie a
-/// verifier admits.
-#[test]
-fn admin_cookie_binding_is_unavailable_without_a_verifier_or_a_hub() {
-    let Some((run, mut client)) = run_database() else {
-        return;
-    };
-    insert_session(&mut client, LIVE_TOKEN, "1 hour");
-    let answers = runtime().block_on(async {
-        let unreachable = SessionCookieVerifier::new(lazy_unreachable_pool());
-        [
-            SessionCookies::new(Some(Arc::new(run_verifier(&run))))
-                .session_live(LIVE_TOKEN)
-                .await,
-            SessionCookies::new(None).session_live(LIVE_TOKEN).await,
-            SessionCookies::new(Some(Arc::new(unreachable)))
-                .session_live(LIVE_TOKEN)
-                .await,
-        ]
-    });
-    assert_eq!(
-        answers,
-        [Ok(true), Err(PortUnavailable), Err(PortUnavailable)]
-    );
 }

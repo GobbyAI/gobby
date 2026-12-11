@@ -151,3 +151,60 @@ async fn supervisor_does_not_spawn_after_owner_disappears() {
         "provider started after its owner had exited"
     );
 }
+
+async fn run_fixture(args: &[&str]) -> std::process::Output {
+    Command::new(supervisor().executable)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run the supervisor fixture")
+}
+
+#[tokio::test]
+async fn fixture_lists_no_tests_for_forwarded_test_runner_arguments() {
+    // `cargo test -p gobby-core -- <args>` forwards libtest arguments to this
+    // harness-free target too; it owns no tests, so it must answer like an empty
+    // harness instead of failing the whole run.
+    for args in [
+        &["--skip", "x"][..],
+        &["--quiet"],
+        &["--skip", "x", "--quiet"],
+        &["--list", "--format", "terse"],
+        &["--list", "--format", "terse", "--ignored"],
+    ] {
+        let output = run_fixture(args).await;
+        assert!(
+            output.status.success(),
+            "fixture failed for forwarded {args:?}: {:?}",
+            output.status
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "fixture printed for forwarded {args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fixture_modes_still_require_their_arguments() {
+    for mode in [
+        "--acp-supervisor",
+        "--fixture-delayed-supervisor",
+        "--fixture-owner",
+        "--fixture-owner-before-start",
+        "--fixture-provider",
+        "--fixture-descendant",
+    ] {
+        let output = run_fixture(&[mode]).await;
+        assert!(
+            !output.status.success(),
+            "fixture mode {mode} ran without its argument"
+        );
+    }
+    let output = run_fixture(&["--acp-supervisor", "endpoint", "extra"]).await;
+    assert!(
+        !output.status.success(),
+        "the supervisor mode accepted an extra argument"
+    );
+}

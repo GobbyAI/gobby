@@ -2,7 +2,7 @@
 //! listener on loopback.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
@@ -82,7 +82,7 @@ async fn admit_restart(
     ports: &AdminLifecyclePorts,
     caller: Admitted,
     headers: &[(&'static str, &str)],
-) -> Result<Caller, Response<Body>> {
+) -> Result<Caller, Box<Response<Body>>> {
     let state = state(peer(), context(Path::new(""), RunnerMode::Rust, None));
     let mut request = request(&format!("{RESTART_PATH}?reason=a%20b&x=%FF"));
     for (name, value) in headers {

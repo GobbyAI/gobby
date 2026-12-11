@@ -84,7 +84,11 @@ def _start_code_index_tasks(runner: GobbyRunner, tracker: StartupTracker | None)
 
     config = runner.config_runtime.capture().snapshot.active
     runner._code_index_task = None
-    if runner.code_indexer:
+    # A marked worker runs maintenance as its periodic group, and the two schedulers never
+    # both fire, so this start leaves the loop out there and still starts the sync worker.
+    from gobby.worker.gate import in_worker
+
+    if runner.code_indexer and not in_worker():
         from gobby.code_index.maintenance import code_index_maintenance_loop
 
         summarizer = None
