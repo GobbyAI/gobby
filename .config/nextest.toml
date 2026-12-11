@@ -61,7 +61,7 @@ test-group = 'ghook-process'
 # the serial database group. A test takes the group of the first override that
 # names one, so this precedes the lease override, whose slow-timeout still applies;
 # the lifecycle fixture lock still orders them against the lease cases.
-filter = 'package(gobby-daemon) & binary(suite) & test(/^lifecycle::supervisor_without_child_/)'
+filter = 'package(gobby-daemon) & binary(suite_lifecycle) & test(/^lifecycle::supervisor_without_child_/)'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -70,14 +70,14 @@ test-group = 'serial-db'
 # Every worktree's runs share that key on the one test hub, and a hung case holds
 # it until its process dies, so terminate at 180 s: past the 60 s lifecycle key
 # wait plus the slowest case (about 11 s alone).
-filter = 'package(gobby-daemon) & binary(suite) & (test(/^lease::/) | test(/^lifecycle::/))'
+filter = 'package(gobby-daemon) & binary(suite_lifecycle) & (test(/^lease::/) | test(/^lifecycle::/))'
 test-group = 'gdaemon-lease'
 slow-timeout = { period = "60s", terminate-after = 3 }
 
 [[profile.default.overrides]]
 # Serial, so no sibling of this binary spawns during a test's spawn window
 # (see the leak-timeout note above). The publish test runs long enough to matter.
-filter = 'package(gobby-daemon) & binary(suite) & test(/^native_ws_transport::/)'
+filter = 'package(gobby-daemon) & binary(suite_lifecycle) & test(/^native_ws_transport::/)'
 test-group = 'gdaemon-native-ws'
 
 [[profile.default.overrides]]
@@ -260,7 +260,7 @@ command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", 
 command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "python_runner_serve_fixture", "--example", "rust_runner_serve_fixture"]
 
 [[profile.default.scripts]]
-filter = '''package(gobby-daemon) & binary(suite) & (
+filter = '''package(gobby-daemon) & (binary(suite) | binary(suite_lifecycle)) & (
     test(/^full_daemon::/) |
     test(/^loopback_network::/) |
     test(/^startup_no_worker::/) |

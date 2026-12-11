@@ -7,11 +7,14 @@
 //! credential is involved.
 
 use super::common;
+use crate::native_ws_fixture::{KEY, header_value};
+pub(super) use crate::native_ws_fixture::{
+    body_after, handshake, serve_front_door_on, status, upgrade_request, within,
+};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,15 +55,12 @@ const TOKEN_A: &str = "token-a";
 const TOKEN_B: &str = "token-b";
 const TOKEN_C: &str = "token-c";
 const TOKEN_D: &str = "token-d";
-/// Bound on every awaited step, so a stall fails inside the test body.
-const STEP: Duration = Duration::from_secs(5);
 const LOOPBACK: &str = "127.0.0.1:40000";
 const DIRECT: &str = "/direct";
 const BROWSER: &str = "/ws";
 const BIND: &str = "/_gobby/ws/bind";
 const PUBLISH: &str = "/_gobby/ws/publish";
 /// RFC 6455 section 1.3's sample key and its accept value.
-const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 const MAX_MESSAGE: u64 = 64 * 1024;
 const PUBLISH_BOUND: u64 = 16 * 1024 * 1024;
@@ -68,13 +68,6 @@ const PUBLISH_BOUND: u64 = 16 * 1024 * 1024;
 const UNREGISTERED_LEG: u64 = 4_000_000_000;
 const SUBSCRIBE_SESSION: &str = r#"{"type": "subscribe", "events": ["session_event"]}"#;
 const UNSUBSCRIBE_SESSION: &str = r#"{"type": "unsubscribe", "events": ["session_event"]}"#;
-
-pub(super) async fn within<T>(context: &str, future: impl Future<Output = T>) -> T {
-    match timeout(STEP, future).await {
-        Ok(value) => value,
-        Err(_) => panic!("{context}: no progress within {STEP:?}"),
-    }
-}
 
 /// One private leg as the stub bridge accepted it.
 pub(super) struct Leg {
@@ -315,58 +308,6 @@ async fn serve_public(native: NativeWs) -> SocketAddr {
         }
     });
     addr
-}
-
-pub(super) fn upgrade_request(path: &str, extra: &[(&str, &str)]) -> String {
-    let mut request = format!(
-        "GET {path} HTTP/1.1\r\nhost: gobby.test\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\
-         sec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\n"
-    );
-    for (name, value) in extra {
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
-    request
-}
-
-pub(super) async fn handshake(addr: SocketAddr, request: String) -> (TcpStream, String, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.expect("connect public");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write handshake");
-    let (head, rest) = common::read_head(&mut stream).await;
-    (stream, head, rest)
-}
-
-pub(super) fn status(head: &str) -> u16 {
-    head.split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("no status in {head}"))
-}
-
-fn header_value(head: &str, name: &str) -> Option<String> {
-    head.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| value.trim().to_owned())
-    })
-}
-
-pub(super) async fn body_after(stream: &mut TcpStream, head: &str, mut rest: Vec<u8>) -> Vec<u8> {
-    let length: usize = header_value(head, "content-length")
-        .expect("refusal carries a content-length")
-        .parse()
-        .expect("numeric content-length");
-    within(
-        "refusal body",
-        common::read_exact_into(stream, &mut rest, length),
-    )
-    .await;
-    rest.truncate(length);
-    rest
 }
 
 fn ready_frame(generation: &str) -> String {
@@ -1866,31 +1807,6 @@ async fn serve_front_doors(native: NativeWs, backend: SocketAddr) -> [SocketAddr
 
 async fn serve_front_door(door: FrontDoor) -> SocketAddr {
     serve_front_door_on(door, ([127, 0, 0, 1], 0).into()).await
-}
-
-pub(super) async fn serve_front_door_on(door: FrontDoor, bind: SocketAddr) -> SocketAddr {
-    let door = Arc::new(door);
-    let listener = TcpListener::bind(bind).await.expect("front door listener");
-    let address = listener.local_addr().expect("front door address");
-    tokio::spawn(async move {
-        while let Ok((stream, peer)) = listener.accept().await {
-            let door = door.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-                    let door = door.clone();
-                    async move {
-                        let request = request.map(Body::new);
-                        Ok::<_, std::convert::Infallible>(door.handle(request, peer, false).await)
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .with_upgrades()
-                    .await;
-            });
-        }
-    });
-    address
 }
 
 /// Admits one upgrade on a front-door listener and returns its public socket

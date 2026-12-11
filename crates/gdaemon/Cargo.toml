@@ -101,5 +101,9 @@ gobby-test-support = { path = "../gtest-support" }
 name = "suite"
 path = "tests/suite.rs"
 
+[[test]]
+name = "suite_lifecycle"
+path = "tests/suite_lifecycle.rs"
+
 # Native platform integrations keep their unsafe boundaries local.
 [lints]
