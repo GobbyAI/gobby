@@ -245,11 +245,10 @@ async fn generate_once(
     .await;
     // Removing the workspace tree is file work too. TempDir's drop already ignores removal
     // errors, and a join error (a panic or runtime shutdown) leaves only the tree behind, so the
-    // generation result stands either way. After a cancel the removal is detached, not awaited.
+    // generation result stands either way. A cancel, set before or during the removal, detaches
+    // it rather than awaiting it; the detached task keeps owning the tree.
     let removal = tokio::task::spawn_blocking(move || drop(cwd));
-    if !*signal.borrow() {
-        let _ = removal.await;
-    }
+    let _ = unless_cancelled(removal, signal).await;
     result
 }
 
