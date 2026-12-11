@@ -5,8 +5,8 @@
 //!
 //! Every case runs through `FrontDoor::handle` with the backend down and a recording stub at
 //! the proxy target, so a native answer is proven by an empty forward record. The test
-//! claimant binds a synthetic copy of three `_GRANT_ROUTES` rows; no production family binds
-//! the class.
+//! claimant binds a synthetic copy of three `_GRANT_ROUTES` rows. In production only the
+//! code-index family binds the class.
 
 #[path = "support/grant_claimant.rs"]
 pub(crate) mod grant_claimant;
@@ -56,12 +56,14 @@ use gobby_daemon::front_door::admission::grant::{
     GrantContext, GrantService, GrantTable, GrantTableError, bearer_matches_grant,
     identity_headers_match,
 };
+use gobby_daemon::front_door::admission::grant_route::GRANT_ROUTES;
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::front_door::registry::{FAMILIES, selectable, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::ui_serving::UI;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -1714,6 +1716,14 @@ static EMBED_CLAIM: [RouteClaim; 1] = [RouteClaim {
     peer: PeerRule::Any,
     kind: Kind::Any,
 }];
+static ANY_CLAIM: [RouteClaim; 1] = [RouteClaim {
+    method: None,
+    path: PathMatch::Any,
+    gate: Gate::AfterRefusal,
+    credential: Credential::AfterAuthenticate,
+    peer: PeerRule::Any,
+    kind: Kind::Any,
+}];
 
 #[test]
 fn grant_table_build_refuses_duplicate() {
@@ -1911,6 +1921,29 @@ fn grant_table_build_refuses_surface_overlap() {
     ));
 }
 
+/// A claim that yields to the route table never answers a bound row's path, because that path
+/// always has the declaring family's route table entry. A catch-all claim that does not yield
+/// still shadows the row.
+#[test]
+fn grant_table_build_ignores_only_claims_that_yield_to_the_route_table() {
+    let declaring = family("declaring", &["/api/embeddings"], &EMBED_ROW, &[]);
+    assert!(UI.claims_yield_to_route_table());
+    let table = GrantTable::build(&[declaring, &UI], &[]).expect("the row binds beside the ui");
+    assert_eq!(
+        table.bound(&Method::POST, EMBED).map(|(name, _)| name),
+        Some("declaring")
+    );
+    let catch_all = family("catch_all", &[], &[], &ANY_CLAIM);
+    assert!(!catch_all.claims_yield_to_route_table());
+    assert!(matches!(
+        GrantTable::build(&[declaring, catch_all], &[]),
+        Err(GrantTableError::SurfaceOverlap {
+            claimant: "catch_all",
+            ..
+        })
+    ));
+}
+
 #[test]
 fn grant_table_build_binds_rows_for_their_family_only() {
     let claimant = GrantClaimant::leak("table_claimant");
@@ -1938,19 +1971,62 @@ fn grant_table_build_binds_rows_for_their_family_only() {
     );
 }
 
+/// The code-index family binds its three mutations, each to its own brokered operation, and no
+/// other production family or surface binds a grant route.
 #[test]
-fn no_production_family_binds_grant_class() {
+fn only_the_code_index_family_binds_the_grant_class() {
     let pool = unreachable_pool();
     let families = selectable(Some(&pool), std::path::Path::new("/nonexistent/gobby-home"));
     assert!(families.iter().any(|family| family.name() == "runtime"));
+    let row = |path, name, kind| GrantRequirement {
+        method: Method::POST,
+        path,
+        effectful: true,
+        required: RequiredCapability {
+            name,
+            mode: None,
+            operation: Some(BrokerOperation {
+                kind,
+                method: "POST",
+                path,
+            }),
+        },
+    };
+    let rows = [
+        row(
+            "/api/code-index/graph/clear",
+            "falkordb",
+            "clear_projection",
+        ),
+        row(
+            "/api/code-index/graph/rebuild",
+            "falkordb",
+            "rebuild_projection",
+        ),
+        row(
+            "/api/code-index/invalidate",
+            "qdrant",
+            "invalidate_projection",
+        ),
+    ];
     for family in families.iter().chain(&surfaces()).chain(FAMILIES) {
-        assert!(
-            family.grant_requirements().is_empty(),
-            "{} binds the runtime-grant class",
-            family.name()
-        );
+        let expected: &[GrantRequirement] = if family.name() == "code_index" {
+            &rows
+        } else {
+            &[]
+        };
+        assert_eq!(family.grant_requirements(), expected, "{}", family.name());
     }
-    assert!(GrantTable::production().is_empty());
+    let table = GrantTable::production();
+    let bound: Vec<_> = GRANT_ROUTES
+        .iter()
+        .filter_map(|route| {
+            let method = Method::from_bytes(route.method.as_bytes()).expect("a grant method");
+            table.bound(&method, route.route)
+        })
+        .collect();
+    let expected: Vec<_> = rows.iter().map(|row| ("code_index", row)).collect();
+    assert_eq!(bound, expected);
 }
 
 // ---------------------------------------------------------------------------------------------

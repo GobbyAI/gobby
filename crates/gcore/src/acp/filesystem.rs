@@ -18,6 +18,8 @@ use std::os::unix::ffi::OsStrExt;
 
 use serde_json::Value;
 
+use crate::child::env::lexical_normalize;
+
 use super::content::py_splitlines_keepends;
 #[cfg(unix)]
 use crate::files_home::sys;
@@ -75,21 +77,6 @@ pub(crate) fn resolve_lenient(path: &Path) -> PathBuf {
             _ => return lexical_normalize(&absolute),
         }
     }
-}
-
-/// Drop `.` components and apply `..` without touching the filesystem.
-pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other),
-        }
-    }
-    normalized
 }
 
 fn percent_decode(text: &str) -> String {
@@ -355,7 +342,7 @@ impl Directory {
         use windows_sys::Win32::Foundation::GENERIC_WRITE;
         use windows_sys::Win32::Storage::FileSystem::{DELETE, WRITE_DAC};
 
-        let security = super::supervisor::OwnerOnlySecurity::new()?;
+        let security = crate::child::OwnerOnlySecurity::new()?;
         self.nt_create(
             name,
             GENERIC_WRITE | DELETE | WRITE_DAC,
@@ -435,7 +422,7 @@ impl Directory {
         share: u32,
         disposition: u32,
         options: u32,
-        security: Option<&super::supervisor::OwnerOnlySecurity>,
+        security: Option<&crate::child::OwnerOnlySecurity>,
     ) -> io::Result<File> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle};
         use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;

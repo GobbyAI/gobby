@@ -10,8 +10,8 @@ mod vector_text;
 pub use embedding::{EmbeddingSource, embedding_source_from_context, probe_embedding_dim};
 pub use lifecycle::{CodeSymbolVectorLifecycle, RebuiltSymbol};
 pub use prune::prune_stale_file_points;
-pub(crate) use qdrant::count_symbol_vectors;
 pub use qdrant::{PointIdentity, collection_name, delete_symbol_vectors, scroll_point_identities};
+pub(crate) use qdrant::{clear_project_points, count_symbol_vectors};
 #[cfg(test)]
 pub use qdrant::{
     delete_code_symbol_collections_with_prefix, delete_project_collection,

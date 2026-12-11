@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_log::capture;
+use std::fs::File;
 
 const LOCAL_MACHINE: &str = "local-machine";
 const REMOTE_MACHINE: &str = "c628bfe8-3ed0-4c7b-9ba9-99ca221dbdc9";
@@ -475,4 +476,25 @@ async fn python_marker_codec_and_grace_are_preserved() {
             "{raw} at {now}"
         );
     }
+}
+
+/// Dropping a marker lock frees it even while a child still holds a copy of its description,
+/// so a later claim is never kept out because this process was starting a child.
+#[cfg(unix)]
+#[test]
+fn dropping_a_marker_lock_frees_it_while_a_child_holds_a_copy() -> anyhow::Result<()> {
+    use crate::mid_spawn::{MidSpawnChild, lock_is_free};
+
+    let directory = tempfile::tempdir()?;
+    let marker = directory.path().join("x.json");
+    let lock = marker_lock(&marker)?;
+    let child = MidSpawnChild::start()?;
+    drop(lock);
+    let free = lock_is_free(&lock_path(&marker))?;
+    child.finish()?;
+    assert!(
+        free,
+        "the dropped marker lock stayed held through the child's copy"
+    );
+    Ok(())
 }

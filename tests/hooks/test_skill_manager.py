@@ -104,43 +104,18 @@ class TestHookSkillManager:
 
         assert isinstance(result, list)
 
-    def test_recommend_skills_for_code_category(self) -> None:
-        """Test that recommend_skills returns code-related skills."""
-        from gobby.hooks.skill_manager import HookSkillManager
-
-        manager = HookSkillManager()
-        result = manager.recommend_skills(category="code")
-
-        assert "gobby:references/tasks/overview.md" in result
-        assert "gobby:references/source-control/overview.md" in result
-
-    def test_recommend_skills_for_docs_category(self) -> None:
-        """Test that recommend_skills returns docs-related skills."""
-        from gobby.hooks.skill_manager import HookSkillManager
-
-        manager = HookSkillManager()
-        result = manager.recommend_skills(category="docs")
-
-        assert "gobby:references/tasks/overview.md" in result
-        assert "gobby:references/plan/overview.md" in result
-
     @pytest.mark.parametrize(
         "category", ["code", "test", "docs", "config", "refactor", "planning", "research"]
     )
-    def test_recommendations_resolve_to_bundled_skills(self, category: str) -> None:
+    def test_category_adds_nothing_beyond_always_apply(self, category: str) -> None:
+        """Per-category hints come from installed rules, never from a table in code."""
         from gobby.hooks.skill_manager import HookSkillManager
-        from gobby.skills.capability_catalog import load_capability_catalog
 
         manager = HookSkillManager()
-        available = {skill.name for skill in manager.discover_core_skills()}
-        available.update(
-            f"gobby:{path}"
-            for capability in load_capability_catalog().capabilities
-            for path in (capability.overview, *(topic.path for topic in capability.topics))
+
+        assert manager.recommend_skills(category=category) == manager.recommend_skills(
+            category="unknown-category"
         )
-        recommended = manager.recommend_skills(category=category)
-        assert any(name.startswith("gobby:references/") for name in recommended)
-        assert set(recommended) <= available
 
     def test_recommend_skills_unknown_category_returns_always_apply(self) -> None:
         """Test that recommend_skills returns alwaysApply skills for unknown category."""

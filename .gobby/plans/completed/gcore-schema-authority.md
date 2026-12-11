@@ -47,7 +47,7 @@ other authorized deletion.
    daemon behavior yet) exposes `schema apply|verify|version`; Python daemon +
    pytest shell out; Python `MigrationRunner` + baseline file deleted in P4.
 3. TTS: reuse existing `voice.enabled`/`voice.tts_enabled`; no new flag; remove
-   `voice = []` extra; chatterbox-tts stays required with its 9 uv pins.
+   `voice = []` extra. At this stage, the embedded TTS dependency and its nine uv pins stay required.
 4. Decompose all 3 oversized gcode Rust files in this plan; adopt out-of-line
    `#[path] mod tests;` convention in crates guidance.
 5. Legacy paths: remove 20, keep 3 (tmux.conf preference, placeholder
@@ -1181,17 +1181,17 @@ Targets:
 - `uv.lock`
 - `tests/voice/test_lazy_import.py::*` — scope-reason: no-torch-at-import regression coverage spans the focused test module
 
-Josh's decision, not relitigated: chatterbox-tts STAYS required (agents
+Josh's decision for this rollout: the embedded TTS package stays required (agents
 reinstall without extras); the 9 `[tool.uv]` pins stay. Remove the no-op
 `voice = []` extra (`pyproject.toml:80`). Gating already exists and is reused:
 `voice.enabled` default False + `voice.tts_enabled` (`config/voice.py:67-76`),
 lazy `importlib` provider load (`providers.py:19-50`), function-local torch
 imports, warmup gated (`warmup.py:110,135-137`). Add a regression test pinning
-that importing gobby server/voice modules never imports `torch`/`chatterbox`
+that importing Gobby server and voice modules never imports Torch or the embedded TTS runtime
 while disabled.
 
 **Acceptance:**
-- 2.13.1 - `voice = []` extra gone; chatterbox-tts + pins present. file:
+- 2.13.1 - `voice = []` extra gone. Embedded TTS dependency and pins present. File:
   `pyproject.toml`.
 - 2.13.2 - No-torch-at-import regression test. test:
   `tests/voice/test_lazy_import.py`.
@@ -3371,7 +3371,7 @@ entry below.
   category: code
   task_type: feature
   depends_on: []
-  validation_criteria: '2.13.1: `voice = []` extra gone; chatterbox-tts + pins present.
+  validation_criteria: '2.13.1: `voice = []` extra gone. Embedded TTS dependency and pins present.
     file: `pyproject.toml`.
 
     2.13.2: No-torch-at-import regression test. test: `tests/voice/test_lazy_import.py`.'

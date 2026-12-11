@@ -81,8 +81,8 @@ The following prefix rules have already been approved: - ["ps", "-p"]
 - ["/bin/zsh", "-lc", "PLAYWRIGHT_BASE_URL='https://example.local' GOBBY_LIVE_PROVIDER_E2E=1 GOBBY_LIVE_PROVIDER_E2E_URL='https://example.local/#chat' npx playwright test tests/provider-picker-live.spec.ts --workers 1"]
 - ["/bin/zsh", "-lc", "for model in qwen3-coder qwen3-coder-plus; do echo \"MODEL=$model\"; GOBBY_HOOKS_DISABLED=1 qwen --model \"$model\" --prompt 'Reply with exactly ok and nothing else.' || true; echo; done"]
 - ["/bin/zsh", "-lc", "UV_CACHE_DIR=/tmp/uv-cache git add -A && git restore --staged docs/plans/web-chat-fixes.md src/gobby/cli/_install_prompts.py src/gobby/cli/installers/mcp_config.py && UV_CACHE_DIR=/tmp/uv-cache git commit -m \"[gobby-#11543] fix: harden memory sync and chat provider flows\""]
-- ["git", "commit", "-m", "[gobby-#11568] fix: preserve chatterbox mps conditioning audio dtype"]
-- ["git", "commit", "-m", "[gobby-#11568] fix: coerce chatterbox mps conditioning audio to float32"]
+- ["git", "commit", "-m", "[gobby-#11568] fix: preserve MPS conditioning audio dtype"]
+- ["git", "commit", "-m", "[gobby-#11568] fix: coerce MPS conditioning audio to float32"]
  The writable roots are `<USER_HOME>/.codex/memories`, `<REPO_ROOT>`, `/tmp`, `/tmp/<TMPDIR>`.
 </permissions instructions>
 <collaboration_mode># Collaboration Mode: Default

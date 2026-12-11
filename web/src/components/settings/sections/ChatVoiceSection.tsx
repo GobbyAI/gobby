@@ -41,7 +41,7 @@ const CHAT_DEFAULT_MODE_OPTIONS = [
 
 // Voice provider/device/whisper fields are likewise bounded-by-docstring plain
 // strings in the schema; their allowed values come from VoiceConfig.
-const TTS_PROVIDER_OPTIONS = [{ value: "chatterbox", label: "Chatterbox" }];
+const TTS_PROVIDER_OPTIONS = [{ value: "crane", label: "Crane" }];
 const TTS_DEVICE_OPTIONS = [
   { value: "auto", label: "Auto" },
   { value: "cuda", label: "CUDA" },
@@ -82,8 +82,6 @@ const VOICE_PATHS = [
   "voice.tts_provider",
   "voice.tts_reference_audio",
   "voice.tts_reference_text",
-  "voice.tts_temperature",
-  "voice.tts_chatterbox_max_generation_tokens",
   "voice.tts_clause_max_chars",
   "voice.tts_device",
   "voice.stt_enabled",
@@ -342,21 +340,8 @@ function TextToSpeechGroup({ fields }: { fields: SettingsSectionFields }) {
         path="voice.tts_reference_text"
         label="Reference transcript"
         ariaLabel="TTS reference transcript"
-        placeholder="optional transcript of the reference audio"
+        placeholder="exact transcript of the reference audio"
         nullable
-      />
-      <NumberConfigField
-        fields={fields}
-        path="voice.tts_temperature"
-        label="TTS temperature"
-        ariaLabel="TTS temperature"
-        step={0.05}
-      />
-      <NumberConfigField
-        fields={fields}
-        path="voice.tts_chatterbox_max_generation_tokens"
-        label="Max generation tokens"
-        ariaLabel="TTS max generation tokens"
       />
       <NumberConfigField
         fields={fields}

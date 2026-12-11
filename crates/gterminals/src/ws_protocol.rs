@@ -500,7 +500,7 @@ pub fn parse_list_cursor(
     Ok(Some((created_at, terminal_id)))
 }
 
-fn is_falsy(value: &Value) -> bool {
+pub(crate) fn is_falsy(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::Bool(flag) => !flag,

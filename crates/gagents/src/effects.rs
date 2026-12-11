@@ -1,0 +1,277 @@
+//! The machine effects seam: what this crate asks of the machine that owns a checkout.
+//!
+//! Nothing implements [`MachineEffects`] yet. The remote checkout rows add its one
+//! implementation, in gdaemon, which sends the node commands of
+//! `docs/contracts/node-commands.md` (`workspace.merge`, `workspace.remove`,
+//! `checkout.status`, `checkout.read`) through the node registry's command sender, with
+//! each command's existing deadline. The types here carry those
+//! payloads and results field for field, as the hub routes them in
+//! `src/gobby/hub/remote_workspaces.py`. Expected refusals are outcomes; a node error reply
+//! or an undeliverable command is an [`EffectFailure`]. Spawn, cancel, pane read and
+//! terminal write join the trait with the agents rows.
+
+use gobby_core::route_family::BoxFut;
+use uuid::Uuid;
+
+/// The kind of workspace a merge or removal addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    /// A git worktree.
+    Worktree,
+    /// A full clone.
+    Clone,
+}
+
+/// A `workspace.merge` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceMerge {
+    /// The project the workspace belongs to.
+    pub project_id: String,
+    /// The kind of workspace.
+    pub mode: WorkspaceMode,
+    /// The workspace on the owning machine.
+    pub path: String,
+    /// The workspace's branch.
+    pub branch_name: String,
+    /// The branch the merge lands on in `source_root`.
+    pub target_branch: String,
+    /// The owning machine's checkout the workspace branched from.
+    pub source_root: String,
+}
+
+/// A `workspace.merge` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The branch was merged.
+    Merged {
+        /// The merge commit.
+        merge_sha: String,
+        /// The target branch's head after the merge.
+        target_head_sha: String,
+    },
+    /// The target already contained the branch.
+    AlreadyMerged {
+        /// The target branch's head.
+        target_head_sha: String,
+    },
+    /// The merge conflicted.
+    Conflict {
+        /// The conflicted files.
+        conflicted_files: Vec<String>,
+    },
+    /// The target checkout had uncommitted changes.
+    TargetDirty {
+        /// The dirty paths.
+        dirty_paths: Vec<String>,
+    },
+    /// The workspace is held by another operation.
+    Busy,
+}
+
+/// A `workspace.remove` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceRemove {
+    /// The project the workspace belongs to.
+    pub project_id: String,
+    /// The kind of workspace.
+    pub mode: WorkspaceMode,
+    /// The workspace on the owning machine.
+    pub path: String,
+    /// The workspace's branch.
+    pub branch_name: String,
+    /// The owning machine's checkout the workspace branched from.
+    pub source_root: String,
+    /// Remove a dirty workspace.
+    pub force: bool,
+    /// Delete the branch even when unmerged.
+    pub force_delete_branch: bool,
+    /// The branch the workspace's branch must already be merged into, or `None` for any
+    /// other local branch in `source_root`.
+    pub merged_into: Option<String>,
+}
+
+/// A `workspace.remove` result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    /// The workspace was removed.
+    Removed,
+    /// The workspace had uncommitted changes.
+    Dirty,
+    /// The branch was not merged.
+    Unmerged,
+    /// The workspace is held by another operation.
+    Busy,
+}
+
+/// A `checkout.status` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutStatusRequest {
+    /// The project the checkout belongs to.
+    pub project_id: String,
+    /// The owning machine's registered checkout.
+    pub root_path: String,
+}
+
+/// A `checkout.status` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutStatus {
+    /// The current branch, or `None` on a detached HEAD.
+    pub current_branch: Option<String>,
+    /// The number of local branches.
+    pub branch_count: u64,
+    /// Commits ahead of the upstream, or `None` with no upstream.
+    pub ahead: Option<u64>,
+    /// Commits behind the upstream, or `None` with no upstream.
+    pub behind: Option<u64>,
+}
+
+/// A `checkout.read` payload: one query run in `cwd`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutRead {
+    /// The directory on the owning machine the query runs in.
+    pub cwd: String,
+    /// The query.
+    pub query: CheckoutQuery,
+}
+
+/// The one query a `checkout.read` carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckoutQuery {
+    /// Read up to `read_limit` bytes of each path.
+    Files {
+        /// The paths, at most 1,000.
+        paths: Vec<String>,
+        /// The byte limit per file, or `None` for no data.
+        read_limit: Option<u64>,
+    },
+    /// Run git with these arguments.
+    Git {
+        /// The git arguments.
+        args: Vec<String>,
+        /// Standard input, base64, or `None`.
+        stdin: Option<String>,
+        /// The deadline, from 1 to 600,000 milliseconds.
+        timeout_ms: u64,
+    },
+}
+
+/// A `checkout.read` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutReadReply {
+    /// The checkout root.
+    pub root: String,
+    /// The root's project marker id.
+    pub project_id: String,
+    /// The owning machine's canonical home directory.
+    pub home: String,
+    /// The owning machine's canonical temporary directory.
+    pub temp_dir: String,
+    /// The file entries of a files query.
+    pub files: Option<Vec<FileEntry>>,
+    /// The result of a git query.
+    pub git: Option<GitResult>,
+}
+
+/// What a `checkout.read` path resolved to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// Any other file type.
+    Other,
+    /// No such path.
+    Missing,
+    /// A path outside the checkout.
+    Outside,
+}
+
+/// One `checkout.read` file entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    /// The path as requested.
+    pub path: String,
+    /// The resolved path.
+    pub resolved: String,
+    /// What the path resolved to.
+    pub kind: EntryKind,
+    /// The containing checkout root, for an admitted path.
+    pub checkout_root: Option<String>,
+    /// The git common directory, for an admitted path.
+    pub git_common_dir: Option<String>,
+    /// The project root, for an admitted path.
+    pub project_root: Option<String>,
+    /// The project id, for an admitted path.
+    pub project_id: Option<String>,
+    /// Base64 of the first bytes of a file, or `None`.
+    pub data: Option<String>,
+    /// Whether `data` stops short of the file's end.
+    pub truncated: bool,
+}
+
+/// The result of a `checkout.read` git query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitResult {
+    /// The exit code, or `None` when git did not exit normally.
+    pub exit_code: Option<i64>,
+    /// Whether the deadline stopped git.
+    pub timed_out: bool,
+    /// Standard output, base64.
+    pub stdout: String,
+    /// Standard error, UTF-8 with replacement, at most 64 KiB.
+    pub stderr: String,
+    /// Whether an output was cut at its budget.
+    pub truncated: bool,
+}
+
+/// How far a failed command got before it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryStage {
+    /// No effect happened.
+    None,
+    /// Some effect may have happened.
+    Partial,
+}
+
+/// A command that failed: a node error reply, or a command the hub could not deliver.
+/// It carries the code and stage only; no diagnostic text crosses the seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectFailure {
+    /// The machine-readable code, as Python's `NodeCommandError.code` names it.
+    pub code: String,
+    /// The stage, when the failure names one.
+    pub stage: Option<DeliveryStage>,
+}
+
+/// The checkout effects on the machine that owns a checkout. Each call addresses that
+/// machine by id; the implementation refuses a machine with no live node.
+pub trait MachineEffects: Send + Sync {
+    /// Sends `workspace.merge` to `machine_id`.
+    fn workspace_merge(
+        &self,
+        machine_id: Uuid,
+        request: WorkspaceMerge,
+    ) -> BoxFut<'_, Result<MergeOutcome, EffectFailure>>;
+
+    /// Sends `workspace.remove` to `machine_id`.
+    fn workspace_remove(
+        &self,
+        machine_id: Uuid,
+        request: WorkspaceRemove,
+    ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>>;
+
+    /// Sends `checkout.status` to `machine_id`.
+    fn checkout_status(
+        &self,
+        machine_id: Uuid,
+        request: CheckoutStatusRequest,
+    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>>;
+
+    /// Sends `checkout.read` to `machine_id`.
+    fn checkout_read(
+        &self,
+        machine_id: Uuid,
+        request: CheckoutRead,
+    ) -> BoxFut<'_, Result<CheckoutReadReply, EffectFailure>>;
+}

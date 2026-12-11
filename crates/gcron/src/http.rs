@@ -122,7 +122,18 @@ async fn protected_runs(family: &CronFamily, request: Request) -> Response<Body>
         Admission::Admitted(
             Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. },
         ) => {}
-        Admission::Admitted(_) => return Refusal::new(Status::FORBIDDEN, None).into_response(),
+        Admission::Admitted(Caller::AgentRenewal(_)) => {
+            return Refusal::new(Status::UNAUTHORIZED, Some("capability_expired")).into_response();
+        }
+        Admission::Admitted(Caller::RuntimeGrant(_)) => {
+            return Refusal::new(Status::UNAUTHORIZED, Some("route_not_permitted")).into_response();
+        }
+        Admission::Admitted(
+            Caller::BrowserConfined(_)
+            | Caller::Agent(_)
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. },
+        ) => return Refusal::new(Status::FORBIDDEN, None).into_response(),
     }
     let Some(service) = family.protected() else {
         return json_response(
@@ -209,11 +220,25 @@ fn caller_scope(caller: &Caller, write: bool) -> Result<Option<Uuid>, Refusal> {
             .map(Some)
             .map_err(|_| Refusal::not_found()),
         Caller::Agent(_) => Err(Refusal::new(Status::FORBIDDEN, None)),
+        Caller::AgentRenewal(_) => Err(Refusal::new(
+            Status::UNAUTHORIZED,
+            Some("capability_expired"),
+        )),
+        Caller::RuntimeGrant(_) => Err(Refusal::new(
+            Status::UNAUTHORIZED,
+            Some("route_not_permitted"),
+        )),
         Caller::Internal {
             on_behalf: Some(caller),
             ..
         } => caller_scope(caller, write),
-        _ => Ok(None),
+        Caller::ApiKey { .. }
+        | Caller::BreakGlass
+        | Caller::Browser { .. }
+        | Caller::Internal {
+            on_behalf: None, ..
+        }
+        | Caller::DaemonOwned { .. } => Ok(None),
     }
 }
 

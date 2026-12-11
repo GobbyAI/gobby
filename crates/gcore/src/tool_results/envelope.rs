@@ -11,7 +11,7 @@
 //! Envelopes are built as [`Json::Object`] entry lists with Python's dict semantics: setting
 //! a key that is present replaces its value in place, and a new key is appended.
 
-mod fnmatch;
+pub mod fnmatch;
 
 use thiserror::Error;
 

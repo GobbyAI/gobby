@@ -1,0 +1,100 @@
+{
+  "chunk": "B0-READ",
+  "rows": [
+    {
+      "row": "HTTP GET /api/tasks",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "HTTP GET /api/tasks/{task_id}",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "HTTP GET /api/tasks/{task_id}/comments",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "HTTP GET /api/tasks/{task_id}/dependencies",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-hub:list_cross_project_tasks",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks-ops:find_file_overlaps",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks-ops:get_affected_files",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks-ops:get_artifacts",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:check_dependency_cycles",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:get_dependency_tree",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:get_session_tasks",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:get_task",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:get_task_diff",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:get_task_sessions",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:list_blocked_tasks",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:list_ready_tasks",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:list_tasks",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:search_tasks",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    },
+    {
+      "row": "MCP gobby-tasks:suggest_next_task",
+      "status": "done",
+      "evidence": "red 323c0d03e68fca658f029200a0f8ea461c82da0f green ae39954d8b163e5d35770e8c77a265ef3ba3a528 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 env -u CARGO_BUILD_JOBS -u MAKEFLAGS uv run --no-sync pytest tests/contracts/test_b0_read_differential.py -q"
+    }
+  ]
+}
