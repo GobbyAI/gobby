@@ -278,5 +278,6 @@ fn outcome(response: HookResponse, state: State, outcome: Outcome) -> DriverOutc
         staged_effects: Default::default(),
         outcome,
         audit_records: Vec::new(),
+        observed_claim_task_id: None,
     }
 }

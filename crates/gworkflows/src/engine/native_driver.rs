@@ -69,6 +69,14 @@ pub trait DriverLifecycle: Send + Sync {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
 }
 
+/// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
+/// whether the event reconciles claims through the projection (state_manager.py:562-567).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimMerge {
+    pub reconcile: bool,
+    pub observed_claim_task_id: Option<String>,
+}
+
 /// Session variables and audit rows for the driver.
 pub trait DriverStore: Send + Sync {
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
@@ -76,6 +84,7 @@ pub trait DriverStore: Send + Sync {
         &'a self,
         session_id: Uuid,
         changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>>;
     /// Never fails the pass: a failed write is the store's to report.
     fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()>;
@@ -127,17 +136,18 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             Some(slot) => Some(slot.lock().await),
             None => None,
         };
-        let snapshot = match session_id {
-            // hooks.py:376-412: a stop event's failed load is its own refusal; the per-event
-            // block-or-continue split is owed by the load-failure pair.
-            Some(id) => self.store.load(id).await.map_err(|_| {
-                if matches!(event.event_type, HookEventType::Stop) {
-                    DriverError::StopLoadFailure
-                } else {
-                    DriverError::SeamUnavailable
+        // hooks.py:385-412: a timeout re-raises on every event; otherwise stop refuses, and any
+        // other event continues on empty variables with no merge (:838).
+        let (snapshot, loaded) = match session_id {
+            Some(id) => match self.store.load(id).await {
+                Ok(variables) => (variables, true),
+                Err(DriverError::DeadlineExceeded) => return Err(DriverError::DeadlineExceeded),
+                Err(_) if matches!(event.event_type, HookEventType::Stop) => {
+                    return Err(DriverError::StopLoadFailure);
                 }
-            })?,
-            None => Map::new(),
+                Err(_) => (Map::new(), false),
+            },
+            None => (Map::new(), true),
         };
         // rule_selection.py:98-100 and _load_active_agent_definition: a non-empty string names
         // a definition, whose reader the agent selection pair owes.
@@ -176,9 +186,10 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             Some(Value::Object(updates)) => updates.keys().cloned().collect(),
             _ => Vec::new(),
         };
-        outcome
-            .eager_changes
-            .retain(|key, value| !staged.contains(key) && snapshot.get(key) != Some(value));
+        // A failed load persists nothing (hooks.py:838), so nothing is reported or merged.
+        outcome.eager_changes.retain(|key, value| {
+            loaded && !staged.contains(key) && snapshot.get(key) != Some(value)
+        });
         let wire = event.event_type.as_str();
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
         // Minimal block row; condition, reason, tool name and step are owed by the audit
@@ -195,7 +206,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         if let Some(id) = session_id {
             self.store.audit(id, &outcome.audit_records).await;
             if !outcome.eager_changes.is_empty() {
-                self.store.merge(id, &outcome.eager_changes).await?;
+                // Pass-through until the claim projection pair routes the claim inputs.
+                let claims = ClaimMerge::default();
+                self.store
+                    .merge(id, &outcome.eager_changes, &claims)
+                    .await?;
             }
         }
         let mut counts = lock(&self.counts);
@@ -398,10 +413,18 @@ impl DriverStore for HubDriverStore<'_> {
                 .get()
                 .await
                 .map_err(|_| DriverError::SeamUnavailable)?;
+            // hooks.py:62,385-386: a canceled statement (SQLSTATE 57014, psycopg
+            // `QueryCanceled`) is a database timeout, which re-raises.
             let row = client
                 .query_opt(LOAD_VARIABLES, &[&session_id.to_string()])
                 .await
-                .map_err(|_| DriverError::SeamUnavailable)?;
+                .map_err(|error| {
+                    if error.code().map(|code| code.code()) == Some("57014") {
+                        DriverError::DeadlineExceeded
+                    } else {
+                        DriverError::SeamUnavailable
+                    }
+                })?;
             let Some(row) = row else {
                 return Ok(Map::new());
             };
@@ -418,6 +441,7 @@ impl DriverStore for HubDriverStore<'_> {
         &'a self,
         session_id: Uuid,
         changes: &'a Map<String, Value>,
+        _claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let keys: Vec<&str> = changes.keys().map(String::as_str).collect();
