@@ -7730,6 +7730,7 @@ Native errors keep the top-level `detail` key. The web create and update handler
 
 <!-- gport:kept found:RULE-1B -->
 - **Engine requirement** (coordinator ruling c37d73c0, from RULE-1H): `ConditionError::Deterministic(Cause::Helper)` must resolve fail-closed for a rule with a block effect and fail-open otherwise, as Python's `_evaluate_condition` does (`src/gobby/workflows/engine/templating.py:359`, with `fail_closed` set by `src/gobby/workflows/engine/evaluation.py:621`).
+- **Lifecycle ACTIVATION-REFUSAL** (coordinator ruling 64a76785, observer pair 4b): the claimed-task reconcile's lineage preservation (`observers/claimed_tasks.rs`) forces another session's claim to this session from a snapshot, and `ObserverReads::claim_task` takes no expected owner. The production `claim_task` binding owes a compare-and-set on that snapshot (`claimed_by_session_id` unchanged, task open and not escalated) inside its transaction, and the trait gains an expected-owner argument in that binding pair; the coordinator names its owner at that pair. Python has the same window (`src/gobby/workflows/observers.py:406-410`). The native lifecycle is not activated while this is owed.
 <!-- gport:end found:RULE-1B -->
 
 ### RULE-2
