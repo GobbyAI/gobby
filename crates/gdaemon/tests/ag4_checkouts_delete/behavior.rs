@@ -979,3 +979,6 @@ mod cargo_target;
 
 #[path = "clone_failures.rs"]
 mod clone_failures;
+
+#[path = "adoption.rs"]
+mod adoption;

@@ -6,8 +6,9 @@ use crate::{
 };
 use gobby_agents::effects::{
     CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest, DeliveryStage,
-    EffectFailure, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
-    MergeOutcome, RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
+    EffectFailure, InspectedCheckout, LocalCheckoutInspection, LocalRemovalSurface,
+    LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome,
+    WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use serde_json::json;
@@ -19,6 +20,9 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+
+#[path = "agent_effects/adoption.rs"]
+mod adoption;
 
 #[path = "agent_effects/cargo_target.rs"]
 mod cargo_target;
@@ -78,6 +82,17 @@ impl MachineEffects for AgentEffects {
                 Ok(None) => Err(failure("channel_closed", None)),
                 Err(_) => Err(failure("node_timeout", None)),
             }
+        })
+    }
+    fn local_checkout_inspect(
+        &self,
+        request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        let home = self.home.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || adoption::inspect(&home, &request))
+                .await
+                .map_err(|_| "checkout inspection worker failed".to_owned())?
         })
     }
     fn local_workspace_remove(

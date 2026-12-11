@@ -310,6 +310,34 @@ pub struct EffectFailure {
     pub stage: Option<DeliveryStage>,
 }
 
+/// A local inspection before registering an unregistered checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCheckoutInspection {
+    /// The validated project.
+    pub project_id: Uuid,
+    /// The project name used by the managed clone directory.
+    pub project_name: String,
+    /// Worktree or clone.
+    pub mode: WorkspaceMode,
+    /// The requested path.
+    pub path: PathBuf,
+    /// The registered project checkout on this machine.
+    pub source_root: PathBuf,
+}
+
+/// Git metadata obtained from local read-only inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedCheckout {
+    /// The canonical path.
+    pub path: PathBuf,
+    /// The branch, when attached.
+    pub branch_name: Option<String>,
+    /// The source repository default branch.
+    pub base_branch: String,
+    /// The clone origin, if present.
+    pub remote_url: Option<String>,
+}
+
 /// The checkout effects on the machine that owns a checkout. Each call addresses that
 /// machine by id; the implementation refuses a machine with no live node.
 pub trait MachineEffects: Send + Sync {
@@ -340,6 +368,14 @@ pub trait MachineEffects: Send + Sync {
         machine_id: Uuid,
         request: CheckoutRead,
     ) -> BoxFut<'_, Result<CheckoutReadReply, EffectFailure>>;
+
+    /// Inspects a checkout on this machine without registering or removing it.
+    fn local_checkout_inspect(
+        &self,
+        _request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        Box::pin(async { Err("checkout_adoption_not_bound".into()) })
+    }
 
     /// Removes a checkout this machine owns under the shared per-tree removal lock.
     fn local_workspace_remove(
