@@ -63,7 +63,9 @@ pub enum ObservationKind {
 /// One observer's outcome. `Failed` is an ordinary observer failure: the dispatch records it
 /// and continues (observer_dispatch.py:78-89). `Deadline` is a database deadline or
 /// cancellation, which Python re-raises (:76-77); the read seam has no deadline outcome, so the
-/// native observers never return it.
+/// native observers never return it. `FailedAfter` is an ordinary failure raised after the
+/// observer had already written these variables in place, which the dispatch keeps
+/// (observer_dispatch.py:71-89).
 ///
 /// `ClaimObserved` is the task-claim tracking's outcome once it resolves a claimed task: the
 /// variables it assigns, possibly none, and that task's id, which Python carries in
@@ -78,6 +80,7 @@ pub enum ObserverResult {
     },
     Unchanged,
     Failed,
+    FailedAfter(Map<String, Value>),
     Deadline,
 }
 

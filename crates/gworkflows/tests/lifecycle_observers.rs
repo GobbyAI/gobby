@@ -6001,3 +6001,140 @@ async fn task_claim_close_removes_the_closed_claim() {
     ];
     assert_eq!(observed, expected);
 }
+
+/// The arm a close writes from an unarmed start (observers.py:145), carried by a raise after it.
+fn failed_after_arm() -> ObserverResult {
+    ObserverResult::FailedAfter(red9c_vars(
+        json!({"_found_work_gate_armed_at": CLAIM_ARMED}),
+    ))
+}
+
+// A close that raises after arming the gate (observers.py:145) keeps the arm: the dispatch keeps
+// in-place writes (observer_dispatch.py:71-89) and hooks.py:687-700 persists them. The raise
+// sites are :148, `arguments.get` on a truthy non-mapping `arguments`, and :168,
+// `remove_claimed_task` when a checkout root raises; `variables.update` at :169 never runs, so
+// none of the remove merge is kept.
+#[tokio::test]
+async fn task_claim_failed_close_keeps_the_arm() {
+    let mut unarmed = close_held();
+    unarmed.remove("_found_work_gate_armed_at");
+    let mut unarmed_ledgers = unarmed.clone();
+    unarmed_ledgers.extend(red9c_vars(json!({
+        "task_edited_files": {CLAIM_TASK: ["x.rs"]},
+        "task_edited_file_checkouts": {CLAIM_TASK: {"/fixture/repo": ["x.rs"]}},
+    })));
+    let rows: Vec<CloseCase<'_>> = vec![
+        (
+            "arguments not a mapping",
+            json!("fixture-not-a-mapping"),
+            json!({"closed": true}),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "checkout root raised",
+            json!({"task_id": "#7"}),
+            json!({"closed": true}),
+            observer_reads::ScriptedReads {
+                roots: [(
+                    "/fixture/repo".to_string(),
+                    observer_reads::Read::Unavailable,
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            &unarmed_ledgers,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, arguments, output, reads, variables) in rows {
+        let (result, calls) =
+            claim_observe(reads, &close_event(arguments, output), variables).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        ("arguments not a mapping", failed_after_arm(), vec![]),
+        (
+            "checkout root raised",
+            failed_after_arm(),
+            vec![close_root_call("/fixture/repo")],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// Born passing: a raise before the arm (:141, `tool_input.get` on a truthy non-mapping), a close
+// that is not confirmed, and a raise with the arm already held write nothing, so they stay plain
+// `Failed` or `Unchanged`.
+#[tokio::test]
+async fn task_claim_failed_close_born_passing_controls() {
+    let mut unarmed = close_held();
+    unarmed.remove("_found_work_gate_armed_at");
+    let held = close_held();
+    let mut tool_input_not_a_mapping = close_event(json!({}), json!({"closed": true}));
+    tool_input_not_a_mapping
+        .data
+        .insert("tool_input".into(), json!("fixture-not-a-mapping"));
+    let cases = [
+        (
+            "tool_input not a mapping",
+            tool_input_not_a_mapping,
+            &unarmed,
+        ),
+        (
+            "close not confirmed",
+            close_event(json!("fixture-not-a-mapping"), json!({"closed": false})),
+            &unarmed,
+        ),
+        (
+            "arm already held",
+            close_event(json!("fixture-not-a-mapping"), json!({"closed": true})),
+            &held,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, event, variables) in cases {
+        let (result, calls) = claim_observe(Default::default(), &event, variables).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        ("tool_input not a mapping", ObserverResult::Failed, vec![]),
+        ("close not confirmed", ObserverResult::Unchanged, vec![]),
+        ("arm already held", ObserverResult::Failed, vec![]),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// An observer that raises after writing in place keeps those writes: the dispatch keeps them
+// (observer_dispatch.py:71-89) and hooks.py:687-700 persists the post-observer diff. A later
+// observer sees the write and it is among the eager changes.
+#[tokio::test]
+async fn lifecycle_keeps_a_failed_observer_delta() {
+    let observers = Arc::new(ScriptedObservers::new([(
+        Kind::Plan,
+        ObserverResult::FailedAfter(red9c_vars(json!({"fixture_failed": "kept"}))),
+    )]));
+    let lifecycle = subject(observers.clone());
+    let mut pass = ScriptedPass::default();
+    let outcome = run_case(
+        &lifecycle,
+        &hook(HookEventType::AfterTool),
+        &Map::new(),
+        &mut pass,
+    )
+    .await
+    .expect("ordinary failure continues");
+    let seen_later = observers
+        .reads()
+        .iter()
+        .find(|read| read.kind == Kind::TaskClaim)
+        .and_then(|read| read.variables.get("fixture_failed").cloned());
+    assert_eq!(
+        (seen_later, outcome.eager_changes),
+        (
+            Some(json!("kept")),
+            red9d_after_tool_reset(json!({"fixture_failed": "kept"}))
+        )
+    );
+}

@@ -127,7 +127,9 @@ impl NativeLifecycle {
                 // The observed claim id reaches no persistence fence yet: that fence is owed
                 // (hooks.py:849, task_claim_projection.py:33-47).
                 ObserverResult::ClaimObserved { delta, .. } => state.absorb(delta),
-                ObserverResult::Unchanged | ObserverResult::Failed => {}
+                ObserverResult::Unchanged
+                | ObserverResult::Failed
+                | ObserverResult::FailedAfter(_) => {}
                 ObserverResult::Deadline => return Err(DriverError::DeadlineExceeded),
             }
         }
