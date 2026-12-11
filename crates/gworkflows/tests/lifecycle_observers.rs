@@ -151,6 +151,7 @@ async fn after_tool_observation_keeps_event_kind_distinct() {
             (HookEventType::AfterTool, Kind::Plan),
             (HookEventType::AfterTool, Kind::Commit),
             (HookEventType::AfterTool, Kind::Mcp),
+            (HookEventType::AfterTool, Kind::FoundWork),
             (HookEventType::AfterTool, Kind::Context),
         ]
     );
@@ -167,6 +168,10 @@ async fn observers_keep_declared_order_and_deltas() {
         (Kind::Plan, ObserverResult::Failed),
         (Kind::Commit, note("fixture_commit", json!("commit note"))),
         (Kind::Mcp, note("fixture_mcp", json!("ordinary metadata"))),
+        (
+            Kind::FoundWork,
+            note("fixture_found_work", json!("activity")),
+        ),
         (Kind::Context, note("fixture_context", json!("last"))),
     ]));
     let lifecycle = subject(observers.clone());
@@ -202,6 +207,7 @@ async fn observers_keep_declared_order_and_deltas() {
             Kind::Plan,
             Kind::Commit,
             Kind::Mcp,
+            Kind::FoundWork,
             Kind::Context
         ]
     );
@@ -220,6 +226,10 @@ async fn observers_keep_declared_order_and_deltas() {
     assert_eq!(
         reads[8].variables.get("fixture_commit"),
         Some(&json!("commit note"))
+    );
+    assert_eq!(
+        reads[10].variables.get("fixture_found_work"),
+        Some(&json!("activity"))
     );
     assert_eq!(
         pass.reads[0].variables.get("fixture_plan"),
@@ -246,6 +256,7 @@ async fn observers_keep_declared_order_and_deltas() {
             "fixture_interrupt": "first",
             "fixture_commit": "commit note",
             "fixture_mcp": "ordinary metadata",
+            "fixture_found_work": "activity",
             "fixture_context": "last",
         }))
     );
@@ -3823,6 +3834,146 @@ async fn turn_prompt_capture_matches_python() {
         Kind::TurnPrompt,
         &start(json!({"prompt": "fixture ask"})),
         &held,
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(asked.is_empty());
+}
+
+// Found-work red. After a tool, an MCP or shell call bumps the activity revision, and a
+// successful gobby-agents send_message marks the turn's owner handoff
+// (workflows/found_work_gate.py:186-215); the capture runs after a tool only
+// (workflows/observer_dispatch.py:138-158).
+#[tokio::test]
+async fn found_work_handoff_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe, observe_as};
+
+    let after = |data: serde_json::Value, is_failure: Option<bool>| {
+        let mut hook = event(HookEventType::AfterTool, SessionSource::Claude, data);
+        if let Some(is_failure) = is_failure {
+            hook.metadata.insert("is_failure".into(), json!(is_failure));
+        }
+        hook
+    };
+    let none = Map::new();
+    let shell = json!({"tool_name": "Bash", "tool_input": {"command": "true"}});
+
+    // The revision counts from the held integer; Python's bool is an int, and any other
+    // held value restarts at 1 (:198-201).
+    for (held, next) in [
+        (json!(null), 1),
+        (json!(4), 5),
+        (json!(true), 2),
+        (json!(false), 1),
+        (json!("4"), 1),
+        (json!(2.0), 1),
+    ] {
+        let variables = if held.is_null() {
+            none.clone()
+        } else {
+            red9c_vars(json!({"_found_work_activity_revision": held}))
+        };
+        let (result, reads) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &after(shell.clone(), None),
+            &variables,
+        )
+        .await;
+        assert_eq!(
+            result,
+            changed(json!({"_found_work_activity_revision": next})),
+            "{held}"
+        );
+        assert!(reads.is_empty());
+    }
+
+    // Any truthy mcp_server counts, and so does a shell alias; only a gobby-agents
+    // send_message that succeeds marks the handoff (:202-215).
+    let revision_only = changed(json!({"_found_work_activity_revision": 1}));
+    for (data, is_failure) in [
+        (json!({"tool_name": "exec_command"}), None),
+        (
+            json!({"mcp_server": "gobby-tasks", "mcp_tool": "send_message"}),
+            Some(false),
+        ),
+        (json!({"mcp_server": 7, "tool_name": "Read"}), None),
+        (
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "list_agents"}),
+            Some(false),
+        ),
+        (
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "send_message"}),
+            Some(true),
+        ),
+        (
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "send_message"}),
+            None,
+        ),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &after(data.clone(), is_failure),
+            &none,
+        )
+        .await;
+        assert_eq!(result, revision_only, "{data} {is_failure:?}");
+    }
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::FoundWork,
+        &after(
+            json!({"mcp_server": "gobby-agents", "mcp_tool": "send_message"}),
+            Some(false),
+        ),
+        &none,
+    )
+    .await;
+    assert_eq!(
+        result,
+        changed(json!({
+            "_found_work_activity_revision": 1,
+            "_found_work_owner_handoff_turn": true,
+        }))
+    );
+
+    // Born-passing: a call that is neither MCP nor shell, any other event, and no verified
+    // session id (ruling S2) write nothing (:195-197).
+    for data in [
+        json!({"tool_name": "Read"}),
+        json!({"mcp_server": "", "tool_name": "Edit"}),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &after(data.clone(), None),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{data}");
+    }
+    for kind in [
+        HookEventType::BeforeTool,
+        HookEventType::BeforeAgent,
+        HookEventType::Stop,
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::FoundWork,
+            &event(kind, SessionSource::Claude, shell.clone()),
+            &none,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+    }
+    let (result, _, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::FoundWork,
+        &after(shell.clone(), None),
+        &none,
         None,
     )
     .await;
