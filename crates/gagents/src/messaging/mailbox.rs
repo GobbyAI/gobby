@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::attachments::AttachmentDraft;
+use super::attachments::{self, AttachmentDraft};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -388,12 +388,15 @@ impl Mailbox {
     pub(crate) async fn persist_and_dispatch_with_attachment(
         &self,
         messages: &[Message],
-        _attachment: Option<&AttachmentDraft<'_>>,
+        attachment: Option<&AttachmentDraft<'_>>,
     ) -> Result<Vec<WakeOutcome>, DomainError> {
         self.pool
             .transaction(None, async |tx| {
                 for message in messages {
                     insert_in(tx, message).await?;
+                    if let Some(draft) = attachment {
+                        attachments::insert_in(tx, message.id, draft).await?;
+                    }
                 }
                 Ok::<_, TransactionError>(())
             })
