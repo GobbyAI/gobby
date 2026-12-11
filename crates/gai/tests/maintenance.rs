@@ -627,3 +627,296 @@ async fn capability_coverage_audit_matches_python() {
         "audit failure cannot undo publication"
     );
 }
+
+// A scripted host never invokes a provider or network. Record the exact catalog
+// command, then return only the retained synthetic Python fixtures.
+struct AgyFixtureHost {
+    outcomes: Mutex<
+        std::collections::VecDeque<
+            Result<gobby_ai::host::CommandOutput, gobby_ai::host::CommandError>,
+        >,
+    >,
+    calls: Mutex<Vec<(Vec<String>, Duration)>>,
+}
+
+impl gobby_ai::host::AiHost for AgyFixtureHost {
+    fn send(
+        &self,
+        _: gobby_ai::host::HostRequest,
+    ) -> BoxFut<'_, Result<gobby_ai::host::HostResponse, gobby_ai::host::TransportError>> {
+        panic!("catalog replay has no HTTP requests")
+    }
+
+    fn run(
+        &self,
+        argv: &[&str],
+        timeout: Duration,
+    ) -> BoxFut<'_, Result<gobby_ai::host::CommandOutput, gobby_ai::host::CommandError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((argv.iter().map(|arg| (*arg).to_owned()).collect(), timeout));
+        let outcome = self
+            .outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted catalog command");
+        Box::pin(async move { outcome })
+    }
+
+    fn which(&self, _: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+// Pair 9 has a registry but no AGY collector. Represent the current absent
+// source with its ordinary typed failure; the green wires the real collector.
+struct AgyUnavailable;
+
+impl CapabilityCollector for AgyUnavailable {
+    fn sources(&self) -> Vec<SourceSpec> {
+        vec![SourceSpec {
+            key: "agy_models_cli".into(),
+            url: None,
+            required: true,
+        }]
+    }
+
+    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
+        Box::pin(async {
+            Err(CollectorFailure {
+                source_key: Some("agy_models_cli".into()),
+            })
+        })
+    }
+}
+
+fn agy_fixture_collector(
+    _host: Arc<dyn gobby_ai::host::AiHost>,
+    _support: gobby_ai::providers::version_gate::VersionEvidence,
+    _clock: DateTime<Utc>,
+) -> Arc<dyn CapabilityCollector> {
+    Arc::new(AgyUnavailable)
+}
+
+fn command_result(value: &Value) -> gobby_ai::host::CommandOutput {
+    gobby_ai::host::CommandOutput {
+        code: Some(i32::try_from(value["exit_code"].as_i64().unwrap()).unwrap()),
+        stdout: value["stdout"].as_str().unwrap().into(),
+        stderr: value["stderr"].as_str().unwrap().into(),
+    }
+}
+
+async fn published_agy_models(pool: &Pool) -> Vec<Value> {
+    pool.get().await.unwrap().query(
+        "SELECT (to_jsonb(m) - 'provider' - 'generation')::text FROM provider_model_capabilities m WHERE provider='agy' ORDER BY canonical_model",
+        &[],
+    ).await.unwrap().iter().map(|row| serde_json::from_str(&row.get::<_,String>(0)).unwrap()).collect()
+}
+
+fn agy_coordinator(
+    pool: Arc<Pool>,
+    collector: Arc<dyn CapabilityCollector>,
+    clock: DateTime<Utc>,
+    at: Arc<Mutex<Duration>>,
+) -> CapabilityCoordinator {
+    CapabilityCoordinator::new(
+        pool,
+        BTreeMap::from([("agy".into(), collector)]),
+        Arc::new(move || clock),
+        Arc::new(move || *at.lock().unwrap()),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn agy_capability_collector_matches_python() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let failure = vector("collector_agy_source_failure");
+    let vector = vector("collector_agy_ok");
+    let support = &vector["kwargs"]["support"];
+    let support = gobby_ai::providers::version_gate::VersionEvidence {
+        installed_version: Some(support["installed_version"].as_str().unwrap().into()),
+        required_version: support["required_version"].as_str().unwrap().into(),
+        supported: support["supported"].as_bool().unwrap(),
+        reason: support["reason"].as_str().unwrap().into(),
+        identity: None,
+    };
+    let observed: DateTime<Utc> = vector["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let good = command_result(&vector["kwargs"]["command"]["result"]);
+    let live: Value = serde_json::from_str(&good.stdout).unwrap();
+    let mut expected = vector["expect"]["result"]["snapshot"]["models"]
+        .as_array()
+        .unwrap()
+        .clone();
+    // Operator ruling removes the bundled model table, not the IDs and labels
+    // seen in the command itself. Retain every other recorded field verbatim.
+    let mut removed_context = 0;
+    let mut removed_alias = 0;
+    for model in &mut expected {
+        if model["provenance"]["context_length"]["source_key"] == "bundled" {
+            assert!(model["context_length"].as_i64().unwrap() > 0);
+            model["context_length"] = Value::Null;
+            model["provenance"]
+                .as_object_mut()
+                .unwrap()
+                .remove("context_length")
+                .unwrap();
+            removed_context += 1;
+        }
+        if model["provenance"]["aliases"]["source_key"] == "bundled" {
+            assert_eq!(model["aliases"], json!([]));
+            model["provenance"]
+                .as_object_mut()
+                .unwrap()
+                .remove("aliases")
+                .unwrap();
+            removed_alias += 1;
+        }
+    }
+    assert_eq!(
+        (removed_context, removed_alias),
+        (3, 2),
+        "exact ruled bundled-fact keys in recording"
+    );
+    let live_pairs: Vec<_> = live["command"]["data"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| json!([model["id"], model["label"]]))
+        .collect();
+    let expected_pairs: Vec<_> = expected
+        .iter()
+        .map(|model| json!([model["canonical_model"], model["display_name"]]))
+        .collect();
+    assert_eq!(
+        expected_pairs, live_pairs,
+        "no added or rewritten catalog IDs or labels"
+    );
+    expected.sort_by_key(|model| model["canonical_model"].as_str().unwrap().to_owned());
+    let error = failure["kwargs"]["command"]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let host = Arc::new(AgyFixtureHost {
+        outcomes: Mutex::new(
+            [
+                Ok(good),
+                Err(gobby_ai::host::CommandError::Other(error)),
+                Ok(gobby_ai::host::CommandOutput {
+                    code: Some(0),
+                    stdout:
+                        json!({"status":"SUCCESS","command":{"name":"models","data":{"models":[]}}})
+                            .to_string(),
+                    stderr: String::new(),
+                }),
+            ]
+            .into(),
+        ),
+        calls: Mutex::new(Vec::new()),
+    });
+    let at = Arc::new(Mutex::new(Duration::from_secs(100)));
+    let service = agy_coordinator(
+        pool.clone(),
+        agy_fixture_collector(host.clone(), support, observed),
+        observed,
+        at.clone(),
+    );
+    assert!(service.refresh_provider("agy").await);
+    let expected_argv: Vec<String> =
+        serde_json::from_value(vector["expect"]["result"]["calls"][0]["run"].clone()).unwrap();
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        [(expected_argv.clone(), Duration::from_secs(30))],
+        "catalog only, exact synthetic argv"
+    );
+    assert_eq!(published_agy_models(&pool).await, expected);
+    assert_eq!(
+        source(&pool, "agy", "agy_models_cli").await,
+        Some(json!({"state":"ok","attempts":1,"last_error":null}))
+    );
+    for (time, attempts) in [(160, 2), (220, 3)] {
+        *at.lock().unwrap() = Duration::from_secs(time);
+        assert!(service.refresh_provider("agy").await);
+        assert_eq!(
+            published_agy_models(&pool).await,
+            expected,
+            "failed collection keeps last-good"
+        );
+        assert_eq!(
+            source(&pool, "agy", "agy_models_cli").await,
+            Some(
+                json!({"state":"stale","attempts":attempts,"last_error":"Provider capability refresh failed"})
+            )
+        );
+    }
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        vec![(expected_argv, Duration::from_secs(30)); 3]
+    );
+}
+
+#[tokio::test]
+async fn agy_capability_collector_unsupported_version_does_not_run() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let host = Arc::new(AgyFixtureHost {
+        outcomes: Mutex::new(std::collections::VecDeque::new()),
+        calls: Mutex::new(Vec::new()),
+    });
+    let vector = vector("collector_agy_ok");
+    let unsupported = gobby_ai::providers::version_gate::VersionEvidence {
+        installed_version: Some("0.0.0".into()),
+        required_version: vector["kwargs"]["support"]["required_version"]
+            .as_str()
+            .unwrap()
+            .into(),
+        supported: false,
+        reason: "fixture version unsupported".into(),
+        identity: None,
+    };
+    let observed: DateTime<Utc> = vector["kwargs"]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let service = agy_coordinator(
+        pool.clone(),
+        agy_fixture_collector(host.clone(), unsupported, observed),
+        observed,
+        Arc::new(Mutex::new(Duration::from_secs(280))),
+    );
+    assert!(service.refresh_provider("agy").await);
+    assert_eq!(
+        host.calls.lock().unwrap().len(),
+        0,
+        "unsupported version must not run the catalog command"
+    );
+    assert!(published_agy_models(&pool).await.is_empty());
+    assert_eq!(
+        source(&pool, "agy", "agy_models_cli").await,
+        Some(
+            json!({"state":"error","attempts":1,"last_error":"Provider capability refresh failed"})
+        )
+    );
+}
