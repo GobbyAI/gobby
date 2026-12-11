@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
-    admit, admitted_body, control, detail, internal_error, json_response, project_from_cwd,
-    session_reply, truthy,
+    Stopped, admit, admitted_body, control, detail, internal_error, json_response,
+    project_from_cwd, session_reply, truthy,
 };
 use crate::events::StatusEffects;
 use crate::family::{SessionServices, SessionsHost};
@@ -300,7 +300,7 @@ async fn register_body(
         Some(project) => project.to_owned(),
         None => match project_of_directory(text(body, "cwd")).await {
             Ok(project) => project,
-            Err(response) => return response,
+            Err(response) => return *response,
         },
     };
     // A value the hub cannot store as a uuid fails the statement in Python.
@@ -420,7 +420,7 @@ fn text<'a>(body: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
 }
 
 /// The project whose `.gobby/project.json` covers `cwd`, or the daemon's own directory.
-async fn project_of_directory(cwd: Option<&str>) -> Result<String, Response<Body>> {
+async fn project_of_directory(cwd: Option<&str>) -> Result<String, Stopped> {
     let directory = match cwd {
         Some(cwd) => PathBuf::from(cwd),
         None => std::env::current_dir().map_err(|_| internal_error())?,
@@ -428,15 +428,15 @@ async fn project_of_directory(cwd: Option<&str>) -> Result<String, Response<Body
     let lookup = directory.clone();
     match tokio::task::spawn_blocking(move || project_from_cwd(&lookup)).await {
         Ok(Some(project)) => Ok(project),
-        Ok(None) => Err(detail(
+        Ok(None) => Err(Box::new(detail(
             StatusCode::BAD_REQUEST,
             &format!(
                 "No .gobby/project.json found in {} or parents. \
                  Run 'gobby init' to initialize a project.",
                 directory.display()
             ),
-        )),
-        Err(_) => Err(internal_error()),
+        ))),
+        Err(_) => Err(Box::new(internal_error())),
     }
 }
 
