@@ -110,7 +110,11 @@ pub fn resolve_project<'a>(
         let mut resolved = None;
         for (source, hint) in candidates {
             if let Some(hint) = hint
-                && let Some(project) = bound_project(reads.by_session_id(hint).await?, &machine)
+                && let Some(project) = bound_project(
+                    reads.by_session_id(hint).await,
+                    &machine,
+                    "Failed to resolve hook session",
+                )?
             {
                 resolved = Some((project, source));
                 break;
@@ -120,13 +124,25 @@ pub fn resolve_project<'a>(
             return apply(event, Some(project), source);
         }
         if !event.session_id.is_empty() {
-            if let Some(project) = bound_project(reads.cached_session(event).await?, &machine) {
+            if let Some(project) = bound_project(
+                reads.cached_session(event).await,
+                &machine,
+                "Failed to read hook session cache",
+            )? {
                 return apply(event, Some(project), ProjectSource::ExistingSession);
             }
-            if let Some(project) = bound_project(reads.active_session(event).await?, &machine) {
+            if let Some(project) = bound_project(
+                reads.active_session(event).await,
+                &machine,
+                "Failed active hook session lookup",
+            )? {
                 return apply(event, Some(project), ProjectSource::ExistingSession);
             }
-            if let Some(project) = bound_project(reads.recover_session(event).await?, &machine) {
+            if let Some(project) = bound_project(
+                reads.recover_session(event).await,
+                &machine,
+                "Failed hook session recovery",
+            )? {
                 return apply(event, Some(project), ProjectSource::ExistingSession);
             }
         }
@@ -183,12 +199,24 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn bound_project(row: Option<ProjectSession>, machine: &str) -> Option<String> {
-    let row = row?;
+fn bound_project(
+    read: Result<Option<ProjectSession>, DispatchError>,
+    machine: &str,
+    failure_message: &str,
+) -> Result<Option<String>, DispatchError> {
+    let row = match read {
+        Ok(Some(row)) => row,
+        Ok(None) => return Ok(None),
+        Err(DispatchError::ProjectUnavailable { .. }) => {
+            tracing::debug!("{failure_message}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     if machine.is_empty() || row.machine_id.as_deref() != Some(machine) {
-        return None;
+        return Ok(None);
     }
-    nonempty(row.project_id.as_deref()).map(str::to_owned)
+    Ok(nonempty(row.project_id.as_deref()).map(str::to_owned))
 }
 
 fn apply(
