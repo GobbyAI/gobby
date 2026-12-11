@@ -1,3 +1,57 @@
-//! Hook response orchestration.
+//! Hook dispatch orchestration for admitted deliveries.
 
+pub mod compaction;
+pub mod health;
+pub mod ordering;
+pub mod project;
 pub mod response;
+pub mod rules;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DispatchError {
+    SeamUnavailable,
+    Handler(crate::seams::HandlerError),
+    Rule(gobby_workflows::engine::driver::DriverError),
+    ProjectUnavailable {
+        reason: String,
+    },
+    NodeCheckoutUnavailable {
+        machine_id: String,
+    },
+    ManagedRunRetryable {
+        reason: String,
+    },
+    DaemonNotReady {
+        status: String,
+        reason: Option<String>,
+    },
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SeamUnavailable => f.write_str("hook dispatch seam unavailable"),
+            Self::Handler(error) => std::fmt::Display::fmt(error, f),
+            Self::Rule(error) => write!(f, "rule driver: {error:?}"),
+            Self::ProjectUnavailable { reason } | Self::ManagedRunRetryable { reason } => {
+                f.write_str(reason)
+            }
+            Self::NodeCheckoutUnavailable { machine_id } => write!(
+                f,
+                "checkout_read_unavailable: no_checkout_row (machine {machine_id})"
+            ),
+            Self::DaemonNotReady { status, reason } => {
+                write!(
+                    f,
+                    "Daemon {status}: {}",
+                    reason.as_deref().unwrap_or("Unknown")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}

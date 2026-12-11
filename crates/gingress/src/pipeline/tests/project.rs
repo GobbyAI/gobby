@@ -1,0 +1,375 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_workflows::{
+    engine::driver::PassProject,
+    event::{HookEvent, HookEventType, SessionSource},
+};
+use serde_json::json;
+use time::OffsetDateTime;
+
+use super::ready;
+use crate::pipeline::{
+    DispatchError,
+    project::{
+        ProjectCheckout, ProjectReads, ProjectResolution, ProjectSession, ProjectSource,
+        resolve_project,
+    },
+};
+
+const HUB: &str = "48340b8a-c3d3-4ede-9df0-024537a50cc6";
+const NODE: &str = "b1a8642a-f9d6-4152-9b8e-a1dd37133cdc";
+const A: &str = "e864723b-1bdb-4820-af54-e1df020381e0";
+const B: &str = "85be0fbf-bf64-49fe-bf52-95ca7e79bfa1";
+
+#[derive(Debug)]
+enum Step {
+    Session(String, Option<ProjectSession>),
+    Cached(Option<ProjectSession>),
+    Active(Option<ProjectSession>),
+    Recover(Option<ProjectSession>),
+    Checkout(String, Vec<ProjectCheckout>),
+    Context(Option<String>),
+    Local(Option<String>, Result<Option<String>, DispatchError>),
+}
+
+struct Reads(Mutex<VecDeque<Step>>);
+
+impl Reads {
+    fn new(steps: impl IntoIterator<Item = Step>) -> Self {
+        Self(Mutex::new(steps.into_iter().collect()))
+    }
+    fn consume<T>(&self, check: impl FnOnce(&Step) -> T) -> T {
+        let mut queue = self.0.lock().unwrap();
+        let result = check(queue.front().expect("unexpected project lookup"));
+        queue.pop_front();
+        result
+    }
+    fn finished(&self) {
+        assert!(
+            self.0.lock().unwrap().is_empty(),
+            "unconsumed project reads"
+        );
+    }
+}
+
+impl ProjectReads for Reads {
+    fn by_session_id<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async move {
+            Ok(self.consume(|step| match step {
+                Step::Session(expected, row) => {
+                    assert_eq!(session_id, expected);
+                    row.clone()
+                }
+                other => panic!("unexpected session read {other:?}"),
+            }))
+        })
+    }
+    fn cached_session<'a>(
+        &'a self,
+        event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async move {
+            assert_eq!(event.session_id, "provider");
+            assert_eq!(event.project_id, None);
+            Ok(self.consume(|step| match step {
+                Step::Cached(row) => row.clone(),
+                other => panic!("unexpected cache read {other:?}"),
+            }))
+        })
+    }
+    fn active_session<'a>(
+        &'a self,
+        event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async move {
+            assert_eq!(event.session_id, "provider");
+            Ok(self.consume(|step| match step {
+                Step::Active(row) => row.clone(),
+                other => panic!("unexpected active read {other:?}"),
+            }))
+        })
+    }
+    fn recover_session<'a>(
+        &'a self,
+        event: &'a HookEvent,
+    ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
+        Box::pin(async move {
+            assert_eq!(event.session_id, "provider");
+            Ok(self.consume(|step| match step {
+                Step::Recover(row) => row.clone(),
+                other => panic!("unexpected recovery {other:?}"),
+            }))
+        })
+    }
+    fn checkouts<'a>(
+        &'a self,
+        machine_id: &'a str,
+    ) -> BoxFut<'a, Result<Vec<ProjectCheckout>, DispatchError>> {
+        Box::pin(async move {
+            Ok(self.consume(|step| match step {
+                Step::Checkout(expected, rows) => {
+                    assert_eq!(machine_id, expected);
+                    rows.clone()
+                }
+                other => panic!("unexpected checkout read {other:?}"),
+            }))
+        })
+    }
+    fn current_context(&self) -> BoxFut<'_, Result<Option<String>, DispatchError>> {
+        Box::pin(async {
+            Ok(self.consume(|step| match step {
+                Step::Context(project) => project.clone(),
+                other => panic!("unexpected current-context read {other:?}"),
+            }))
+        })
+    }
+    fn local_project<'a>(
+        &'a self,
+        cwd: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<String>, DispatchError>> {
+        Box::pin(async move {
+            self.consume(|step| match step {
+                Step::Local(expected, result) => {
+                    assert_eq!(cwd, expected.as_deref());
+                    result.clone()
+                }
+                other => panic!("unexpected local project read {other:?}"),
+            })
+        })
+    }
+}
+
+fn event(cwd: Option<&str>, machine: &str) -> HookEvent {
+    HookEvent {
+        event_type: HookEventType::BeforeTool,
+        session_id: "provider".into(),
+        source: SessionSource::Claude,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        cwd: cwd.map(str::to_owned),
+        machine_id: Some(machine.into()),
+        data: Default::default(),
+        metadata: Default::default(),
+        project_id: None,
+        user_id: None,
+        task_id: None,
+        workflow_id: None,
+        lifecycle: Default::default(),
+    }
+}
+
+fn row(machine: &str, project: &str) -> ProjectSession {
+    ProjectSession {
+        machine_id: Some(machine.into()),
+        project_id: Some(project.into()),
+    }
+}
+
+fn checkout(root: &str, project: &str) -> ProjectCheckout {
+    ProjectCheckout {
+        root_path: root.into(),
+        project_id: project.into(),
+    }
+}
+
+fn found(project: &str, source: ProjectSource) -> ProjectResolution {
+    ProjectResolution {
+        project: PassProject::Project(project.parse().unwrap()),
+        source,
+    }
+}
+
+fn empty_lookups() -> [Step; 3] {
+    [Step::Cached(None), Step::Active(None), Step::Recover(None)]
+}
+
+#[test]
+fn site_row_6_project_from_node_checkout_rows() {
+    let reads = Reads::new(empty_lookups().into_iter().chain([Step::Checkout(
+        NODE.into(),
+        vec![
+            checkout("/work/repo", A),
+            checkout("/work/repo/nested", B),
+            checkout("/work/repo/nested-other", A),
+        ],
+    )]));
+    let mut delivery = event(Some("/work/repo/nested/src"), NODE);
+    delivery.project_id = Some(A.into());
+    delivery.data.insert("project_id".into(), json!(A));
+    let scope = EpochScope::Remote(NODE.parse().unwrap());
+    assert_eq!(
+        ready(resolve_project(&mut delivery, scope, HUB, &reads)),
+        Ok(found(B, ProjectSource::Cwd))
+    );
+    assert_eq!(delivery.project_id.as_deref(), Some(B));
+    assert_eq!(delivery.data["project_id"], json!(B));
+    reads.finished();
+}
+
+#[test]
+fn project_resolver_rejects_foreign_hints_and_accepts_owned_terminal_hint() {
+    let reads = Reads::new([
+        Step::Session("platform".into(), Some(row(HUB, A))),
+        Step::Session("terminal".into(), Some(row(NODE, B))),
+    ]);
+    let mut delivery = event(Some("/unmatched"), NODE);
+    delivery
+        .metadata
+        .insert("_platform_session_id".into(), json!("platform"));
+    delivery.data.insert(
+        "terminal_context".into(),
+        json!({"gobby_session_id":"terminal"}),
+    );
+    assert_eq!(
+        ready(resolve_project(
+            &mut delivery,
+            EpochScope::Remote(NODE.parse().unwrap()),
+            HUB,
+            &reads
+        )),
+        Ok(found(B, ProjectSource::TerminalContext))
+    );
+    reads.finished();
+}
+
+#[test]
+fn project_remote_root_skips_without_local_fallback() {
+    let reads = Reads::new(empty_lookups());
+    let mut root = event(Some("/"), NODE);
+    assert_eq!(
+        ready(resolve_project(
+            &mut root,
+            EpochScope::Remote(NODE.parse().unwrap()),
+            HUB,
+            &reads
+        )),
+        Ok(ProjectResolution {
+            project: PassProject::GlobalOnly,
+            source: ProjectSource::Skipped
+        })
+    );
+    reads.finished();
+}
+
+fn missing_checkout_reads() -> Reads {
+    Reads::new(empty_lookups().into_iter().chain([Step::Checkout(
+        NODE.into(),
+        vec![checkout("/work/repository", A)],
+    )]))
+}
+
+#[test]
+fn project_missing_cwd_fails_without_local_fallback() {
+    let reads = missing_checkout_reads();
+    let mut delivery = event(None, NODE);
+    assert_eq!(
+        ready(resolve_project(
+            &mut delivery,
+            EpochScope::Remote(NODE.parse().unwrap()),
+            HUB,
+            &reads
+        )),
+        Err(DispatchError::NodeCheckoutUnavailable {
+            machine_id: NODE.into()
+        })
+    );
+    reads.finished();
+}
+
+#[test]
+fn project_unmatched_checkout_fails_without_local_fallback() {
+    let reads = missing_checkout_reads();
+    let mut delivery = event(Some("/work/repository-other"), NODE);
+    assert_eq!(
+        ready(resolve_project(
+            &mut delivery,
+            EpochScope::Remote(NODE.parse().unwrap()),
+            HUB,
+            &reads
+        )),
+        Err(DispatchError::NodeCheckoutUnavailable {
+            machine_id: NODE.into()
+        })
+    );
+    reads.finished();
+}
+
+#[test]
+fn project_local_explicit_precedence_and_global_only_use_real_scope() {
+    let reads = Reads::new([]);
+    let mut explicit = event(Some("/"), HUB);
+    explicit.project_id = Some(A.into());
+    explicit.data.insert("project_id".into(), json!(B));
+    assert_eq!(
+        ready(resolve_project(
+            &mut explicit,
+            EpochScope::Local,
+            HUB,
+            &reads
+        )),
+        Ok(found(A, ProjectSource::Explicit))
+    );
+    assert_eq!(explicit.data["project_id"], json!(A));
+    reads.finished();
+    let reads = Reads::new(
+        empty_lookups()
+            .into_iter()
+            .chain([Step::Local(None, Ok(None))]),
+    );
+    let mut absent = event(None, HUB);
+    assert_eq!(
+        ready(resolve_project(&mut absent, EpochScope::Local, HUB, &reads)),
+        Ok(ProjectResolution {
+            project: PassProject::GlobalOnly,
+            source: ProjectSource::Cwd
+        })
+    );
+    reads.finished();
+}
+
+#[test]
+fn project_local_root_uses_current_context() {
+    let reads = Reads::new(
+        empty_lookups()
+            .into_iter()
+            .chain([Step::Context(Some(B.into()))]),
+    );
+    let mut delivery = event(Some("/"), HUB);
+    assert_eq!(
+        ready(resolve_project(
+            &mut delivery,
+            EpochScope::Local,
+            HUB,
+            &reads
+        )),
+        Ok(found(B, ProjectSource::CurrentContext))
+    );
+    reads.finished();
+}
+
+#[test]
+fn project_local_resolver_error_propagates() {
+    let refusal = DispatchError::ProjectUnavailable {
+        reason: "synthetic resolver refusal".into(),
+    };
+    let reads = Reads::new(
+        empty_lookups()
+            .into_iter()
+            .chain([Step::Local(Some("/work".into()), Err(refusal.clone()))]),
+    );
+    let mut delivery = event(Some("/work"), HUB);
+    assert_eq!(
+        ready(resolve_project(
+            &mut delivery,
+            EpochScope::Local,
+            HUB,
+            &reads
+        )),
+        Err(refusal)
+    );
+    reads.finished();
+}
