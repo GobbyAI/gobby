@@ -417,6 +417,13 @@ pub fn render_response(
         let context = page(&parts)?;
         if !context.is_empty() {
             hook_specific.insert("additionalContext".into(), Value::String(context));
+            // A carried page may have no fresh contributors. Preserve prior framing order.
+            if metadata_hook
+                && !hook_specific.contains_key("hookEventName")
+                && let Some(name) = hook_event_name
+            {
+                hook_specific.insert("hookEventName".into(), Value::from(name));
+            }
         }
     }
     if !hook_specific.is_empty() {
