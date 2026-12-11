@@ -14,7 +14,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::native_driver::NativeRuleDriver;
 pub use gobby_workflows::engine::native_driver::{
-    DriverLifecycle, DriverStore, LifecycleContext, PassRunner,
+    DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
@@ -92,6 +92,7 @@ impl DriverLifecycle for ObserveNote {
                     &context.event.data,
                     context.variables,
                     &self.facts,
+                    PassMode::Full,
                 )
                 .await?;
             Ok(DriverOutcome {

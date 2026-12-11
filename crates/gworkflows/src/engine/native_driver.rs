@@ -37,6 +37,15 @@ pub struct LifecycleContext<'a> {
     pub can_rewrite_input: bool,
     pub is_spawned_agent: bool,
     pub deadline: Instant,
+    /// Driver-set from the original input; the post-rewrite recheck never carries it.
+    pub base_merge_write: bool,
+}
+
+/// Which effects one rule loop runs; the post-rewrite replay runs block effects only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassMode {
+    Full,
+    BlockEffectsOnly,
 }
 
 /// One rule pass for exactly one trigger.
@@ -47,6 +56,7 @@ pub trait PassRunner: Send {
         data: &'a Map<String, Value>,
         variables: &'a Map<String, Value>,
         facts: &'a Map<String, Value>,
+        mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>>;
 }
 
@@ -148,6 +158,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             can_rewrite_input,
             is_spawned_agent,
             deadline,
+            // Pass-through until the driver owns a base-merge read (plan-drift).
+            base_merge_write: false,
         };
         let mut runner = Runner {
             driver: self,
@@ -253,6 +265,8 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
         data: &'a Map<String, Value>,
         variables: &'a Map<String, Value>,
         facts: &'a Map<String, Value>,
+        // The pure pass has no block-effects-only loop yet (plan-drift); every mode runs in full.
+        _mode: PassMode,
     ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
         Box::pin(async move {
             let [trigger] = triggers else {
