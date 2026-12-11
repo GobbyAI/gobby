@@ -166,6 +166,7 @@ impl PassRunner for ScriptedPass {
                 eager_changes: Map::new(),
                 audit_order: matched.clone(),
                 matched,
+                gated: Vec::new(),
             })
         })
     }

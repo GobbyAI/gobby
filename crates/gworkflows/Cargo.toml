@@ -41,6 +41,8 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["hook-ledger",
 # Transcript evidence reuses SES-3A/3B readers and the validation classifier (RULE-1H pair 6-7).
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+# The native driver's per-session FIFO slot and deadline (coordinator ruling ea7c8e37).
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"

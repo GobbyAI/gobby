@@ -1,59 +1,25 @@
-//! Test-owned driver contract. The red subject evaluates the available pure pass directly.
+//! Test-owned driver contract over the native driver.
 
 use std::future::{Future, pending, ready};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
-use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::definitions::{DefinitionsUnavailable, RuleTriggerEvent, StoredRule};
-use gobby_workflows::engine::PassError;
-use gobby_workflows::engine::compiled::{
-    CompiledRuleSource, CompiledRules, RevisionVector, rule_functions,
-};
+use gobby_workflows::engine::compiled::{CompiledRuleSource, RevisionVector};
 use gobby_workflows::engine::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, PassProject, RuleAuditRecord,
     RuleDriver,
 };
-use gobby_workflows::engine::pass::{HelperHost, PassDriver, PassInput, PassOutcome};
+use gobby_workflows::engine::native_driver::NativeRuleDriver;
+pub use gobby_workflows::engine::native_driver::{
+    DriverLifecycle, DriverStore, LifecycleContext, PassRunner,
+};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
-use gobby_workflows::seams::memory::ScriptedCheckout;
-use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
-use gobby_workflows::templates::Templates;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-
-/// Red-only mirror of the approved production lifecycle seam (6c4a88b5).
-pub struct LifecycleContext<'a> {
-    pub event: &'a HookEvent,
-    pub session_id: Option<Uuid>,
-    pub project: PassProject,
-    pub variables: &'a Map<String, Value>,
-    pub can_rewrite_input: bool,
-    pub is_spawned_agent: bool,
-    pub deadline: Instant,
-}
-
-pub trait PassRunner: Send {
-    fn evaluate<'a>(
-        &'a mut self,
-        triggers: &'a [RuleTriggerEvent],
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
-        facts: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<PassOutcome, DriverError>>;
-}
-
-pub trait DriverLifecycle: Send + Sync {
-    fn run<'a>(
-        &'a self,
-        context: LifecycleContext<'a>,
-        pass: &'a mut dyn PassRunner,
-    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
@@ -243,121 +209,45 @@ impl CompiledRuleSource for Source {
     }
 }
 
-struct NoHelpers;
-impl HelperHost for NoHelpers {
-    fn has_function(&self, _name: &str) -> bool {
-        false
+/// The one in-memory store: session variables are `probe.persisted`; audit keeps nothing.
+pub struct ProbeStore(pub Arc<Probe>);
+
+impl DriverStore for ProbeStore {
+    fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(ready(Ok(self.0.variables())))
     }
-    fn call<'a>(&'a self, _name: &'a str, _args: Args) -> HelperFuture<'a> {
-        Box::pin(async { Err(HelperError::Exception) })
-    }
-}
-
-fn pass_error(error: PassError) -> DriverError {
-    match error {
-        PassError::DefinitionsUnavailable => DriverError::DefinitionsUnavailable,
-        PassError::DeadlineExceeded => DriverError::DeadlineExceeded,
-        PassError::InputUnavailable => DriverError::InputUnavailable,
-    }
-}
-
-struct DirectPass<'a> {
-    driver: &'a PassDriver,
-    source: &'a Source,
-    metadata: &'a Map<String, Value>,
-    classes: &'a ToolClassPolicy,
-    project: PassProject,
-}
-
-impl PassRunner for DirectPass<'_> {
-    fn evaluate<'a>(
-        &'a mut self,
-        triggers: &'a [RuleTriggerEvent],
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
-        _facts: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<PassOutcome, DriverError>> {
-        // Red deliberately ignores trigger cardinality and separate facts.
-        Box::pin(async move {
-            let local = LocalCheckout::default();
-            let mut node = ScriptedCheckout::new(std::iter::empty());
-            let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut node);
-            let pass = PassInput {
-                event: triggers
-                    .first()
-                    .copied()
-                    .unwrap_or(RuleTriggerEvent::TurnEnd),
-                project_id: match self.project {
-                    PassProject::GlobalOnly => None,
-                    PassProject::Project(id) => Some(id),
-                },
-                data,
-                metadata: self.metadata,
-                variables,
-                is_spawned_agent: false,
-                agent: None,
-                tool_classes: self.classes,
-                host: &NoHelpers,
-                can_rewrite_input: false,
-            };
-            self.driver
-                .evaluate(self.source, &pass, &mut reads)
-                .await
-                .map_err(pass_error)
-        })
-    }
-}
-
-struct UnserializedDriver {
-    pass: PassDriver,
-    source: Source,
-    lifecycle: Arc<dyn DriverLifecycle>,
-}
-
-impl RuleDriver for UnserializedDriver {
-    fn evaluate<'a>(
+    fn merge<'a>(
         &'a self,
-        input: DriverInput<'a>,
-    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async move {
-            // Red baseline: available pure pass, no FIFO, state or deadline.
-            let variables = Map::new();
-            let mut pass = DirectPass {
-                driver: &self.pass,
-                source: &self.source,
-                metadata: &input.event.metadata,
-                classes: input.tool_classes,
-                project: input.project,
-            };
-            let context = LifecycleContext {
-                event: input.event,
-                session_id: input.session_id,
-                project: input.project,
-                variables: &variables,
-                can_rewrite_input: false,
-                is_spawned_agent: false,
-                deadline: input.deadline,
-            };
-            self.lifecycle.run(context, &mut pass).await
-        })
+        _session_id: Uuid,
+        changes: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        let mut persisted = self.0.persisted.lock().expect("fixture variables");
+        persisted.extend(
+            changes
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        Box::pin(ready(Ok(())))
     }
-    fn outcome_snapshot(&self) -> OutcomeSnapshot {
-        OutcomeSnapshot::new()
+    fn audit<'a>(&'a self, _session_id: Uuid, _records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+        Box::pin(ready(()))
     }
 }
 
-/// Green changes this adapter to the native driver and implements the required seam there.
 pub fn subject(
     rows: Vec<StoredRule>,
     probe: Arc<Probe>,
     lifecycle: Arc<dyn DriverLifecycle>,
 ) -> impl RuleDriver {
-    UnserializedDriver {
-        pass: PassDriver::new(CompiledRules::new(
-            Arc::new(rule_functions),
-            Arc::new(Templates::new()),
-        )),
-        source: Source { rows, probe },
-        lifecycle,
-    }
+    subject_with_store(rows, probe.clone(), lifecycle, ProbeStore(probe))
+}
+
+/// The native driver over the fixture rows with the given store.
+pub fn subject_with_store<T: DriverStore>(
+    rows: Vec<StoredRule>,
+    probe: Arc<Probe>,
+    lifecycle: Arc<dyn DriverLifecycle>,
+    store: T,
+) -> impl RuleDriver {
+    NativeRuleDriver::new(Source { rows, probe }, store, lifecycle)
 }

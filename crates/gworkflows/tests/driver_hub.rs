@@ -7,20 +7,26 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use driver_cases::{Admission, ObserveNote, Probe, event, input, note_row, subject};
+use driver_cases::{Admission, ObserveNote, Probe, event, input, note_row, subject_with_store};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_workflows::definitions::StoredRule;
-use gobby_workflows::engine::{driver::RuleDriver, tool_class::ToolClassPolicy};
+use gobby_workflows::engine::{
+    driver::RuleDriver, native_driver::HubDriverStore, tool_class::ToolClassPolicy,
+};
 use gobby_workflows::event::{HookDecision, SessionSource};
 use serde_json::{Value, json};
 use step_state_fixtures::seed_step_fixture;
 use support::{fixture_pool, fixture_runtime, migrated_database};
 use uuid::Uuid;
 
-// The red subject has the pure pass but no connection to session storage.
-fn hub_subject(_pool: &Pool, probe: Arc<Probe>, rows: Vec<StoredRule>) -> impl RuleDriver {
-    subject(rows, probe.clone(), Arc::new(ObserveNote::standard(probe)))
+fn hub_subject(pool: &Pool, probe: Arc<Probe>, rows: Vec<StoredRule>) -> impl RuleDriver {
+    subject_with_store(
+        rows,
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+        HubDriverStore::new(pool),
+    )
 }
 
 #[test]

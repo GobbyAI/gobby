@@ -11,6 +11,7 @@ mod effects;
 pub mod enforcement;
 pub mod enforcement_completion;
 pub mod external_commands;
+pub mod native_driver;
 pub mod pass;
 pub mod receipt_effects;
 mod selection;
