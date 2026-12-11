@@ -1,5 +1,6 @@
-//! The six ordinary lifecycle observers (workflows/observer_dispatch.py:34-191), ported as
-//! functions over the read seam, the event and the variable snapshot.
+//! The six ordinary lifecycle observers and the turn-prompt capture
+//! (workflows/observer_dispatch.py:34-191), ported as functions over the read seam, the event
+//! and the variable snapshot.
 //!
 //! Each observer returns the variables it assigns. `Changed` is a write-set: it holds every
 //! key the Python observer assigns, including an assignment of the value already held, not a
@@ -7,9 +8,7 @@
 //! for an event its Python observer does not run on is `Unchanged`.
 //!
 //! The dispatcher's other observers (task claim and claimed-task reconciliation, task tool
-//! binding cleanup, found work and turn-prompt capture) are not among the six kinds.
-//! `TurnPrompt`, the turn-prompt capture (workflows/found_work_gate.py:172-183), is seam
-//! growth: the lifecycle does not dispatch it, and it observes nothing yet.
+//! binding cleanup and found work) have no kind yet.
 
 mod commit;
 mod context;
@@ -21,6 +20,7 @@ mod plan;
 mod plan_markers;
 mod reads;
 mod terminal;
+mod turn_prompt;
 mod values;
 
 use std::sync::Arc;
@@ -105,8 +105,7 @@ impl Observers for NativeObservers {
                 }
                 ObservationKind::Commit => commit::observe(event, variables),
                 ObservationKind::Mcp => mcp::observe(event, variables),
-                // Seam growth: the turn-prompt capture writes nothing until its green.
-                ObservationKind::TurnPrompt => ObserverResult::Unchanged,
+                ObservationKind::TurnPrompt => turn_prompt::observe(event),
             }
         })
     }
