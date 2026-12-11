@@ -4825,3 +4825,417 @@ async fn claimed_tasks_born_passing_controls() {
     assert!(calls.is_empty());
     assert!(asked.is_empty());
 }
+
+// Observer pair 4b: a held claim whose task another session owns survives when that owner
+// shares this session's lineage and terminal (workflows/observers.py:391-493). The fixture
+// owner is a second session; both sessions share one terminal unless a row says otherwise.
+
+const LINEAGE_OWNER: uuid::Uuid = uuid::Uuid::from_u128(503);
+const LINEAGE_TASK: &str = "fixture-task-lineage";
+
+/// Lineage-check answers by (ancestor, descendant).
+type LineageAncestry = Vec<((uuid::Uuid, uuid::Uuid), observer_reads::Read<bool>)>;
+
+fn lineage_terminal() -> serde_json::Value {
+    json!({"gobby_terminal_id": "fixture-terminal"})
+}
+
+fn lineage_session(
+    parent: Option<uuid::Uuid>,
+    terminal_context: serde_json::Value,
+) -> observer_reads::Read<observer_reads::SessionRow> {
+    observer_reads::Read::Available(observer_reads::SessionRow {
+        session_type: "terminal".into(),
+        parent_session_id: parent.map(|parent| parent.to_string()),
+        terminal_context: (!terminal_context.is_null()).then_some(terminal_context),
+        ..Default::default()
+    })
+}
+
+/// The held claim on the owner's open task, active in this session.
+fn lineage_held() -> Map<String, serde_json::Value> {
+    claimed_held(json!({
+        "claimed_tasks": {LINEAGE_TASK: "#9"},
+        "task_claimed": true,
+        "active_task_id": LINEAGE_TASK,
+    }))
+}
+
+/// Scripted reads for the owner's open task, with each session's row and the lineage
+/// checks that answer true.
+fn lineage_reads(
+    current: observer_reads::Read<observer_reads::SessionRow>,
+    owner: observer_reads::Read<observer_reads::SessionRow>,
+    ancestry: LineageAncestry,
+) -> observer_reads::ScriptedReads {
+    let owner_id = LINEAGE_OWNER.to_string();
+    observer_reads::ScriptedReads {
+        sessions: [
+            (observer_reads::FIXTURE_SESSION, current),
+            (LINEAGE_OWNER, owner),
+        ]
+        .into_iter()
+        .collect(),
+        ancestry: ancestry.into_iter().collect(),
+        ..claimed_reads(vec![claimed_task(LINEAGE_TASK, Some(&owner_id), false)])
+    }
+}
+
+/// Both sessions on one terminal, with no parent link between them.
+fn lineage_sessions(ancestry: LineageAncestry) -> observer_reads::ScriptedReads {
+    lineage_reads(
+        lineage_session(None, lineage_terminal()),
+        lineage_session(None, lineage_terminal()),
+        ancestry,
+    )
+}
+
+fn owner_is_ancestor() -> LineageAncestry {
+    vec![(
+        (LINEAGE_OWNER, observer_reads::FIXTURE_SESSION),
+        observer_reads::Read::Available(true),
+    )]
+}
+
+fn lineage_ancestry_call(ancestor: uuid::Uuid, descendant: uuid::Uuid) -> observer_reads::ReadCall {
+    observer_reads::ReadCall::IsAncestor {
+        ancestor,
+        descendant,
+    }
+}
+
+/// The store calls of a lineage check that compares both ways and loads both sessions,
+/// followed by `tail`.
+fn lineage_calls(tail: Vec<observer_reads::ReadCall>) -> Vec<observer_reads::ReadCall> {
+    let mut calls = vec![
+        observer_reads::ReadCall::TaskLinks,
+        claimed_task_call(LINEAGE_TASK),
+        lineage_ancestry_call(LINEAGE_OWNER, observer_reads::FIXTURE_SESSION),
+        lineage_ancestry_call(observer_reads::FIXTURE_SESSION, LINEAGE_OWNER),
+        observer_reads::ReadCall::Session,
+        observer_reads::ReadCall::Session,
+    ];
+    calls.extend(tail);
+    calls
+}
+
+/// The forced claim repair and the claimed link of a preserved claim.
+fn lineage_repair() -> Vec<observer_reads::ReadCall> {
+    vec![
+        observer_reads::ReadCall::ClaimTask {
+            id: LINEAGE_TASK.into(),
+            force: true,
+        },
+        observer_reads::ReadCall::LinkTask {
+            id: LINEAGE_TASK.into(),
+            action: "claimed".into(),
+        },
+    ]
+}
+
+/// The write-set of a dropped lineage claim: no claim is left, so none is active.
+fn lineage_dropped() -> ObserverResult {
+    observer_reads::changed(json!({
+        "claimed_tasks": {},
+        "task_claimed": false,
+        "active_task_id": null,
+    }))
+}
+
+// A claim held from an ancestor on the same terminal is kept and repaired: the task is
+// claimed for this session with force, since another session owns it, and linked as claimed
+// (observers.py:406-444). Python compares the lineage both ways, then loads this session and
+// the owner (:456-484). Nothing differs from the held values, so nothing is assigned.
+#[tokio::test]
+async fn claimed_tasks_lineage_forces_the_owners_claim() {
+    let (result, calls, asked) = observer_reads::observe_as(
+        lineage_sessions(owner_is_ancestor()),
+        Kind::ClaimedTasks,
+        &task_binding_event(HookEventType::Stop),
+        &lineage_held(),
+        Some(observer_reads::FIXTURE_SESSION),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert_eq!(calls, lineage_calls(lineage_repair()));
+    let session = observer_reads::FIXTURE_SESSION;
+    assert_eq!(
+        asked,
+        vec![
+            session,
+            LINEAGE_OWNER,
+            session,
+            session,
+            LINEAGE_OWNER,
+            session,
+            LINEAGE_OWNER,
+            session,
+            session,
+        ]
+    );
+}
+
+// The owner shares the lineage when either session is the other's ancestor or parent. A
+// lineage check that raises counts as no ancestry and skips the reverse check; a session
+// load that raises, or an owner with no row, keeps nothing (observers.py:447-493). Every
+// row's result and calls are collected and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_lineage_requires_a_related_owner() {
+    let session = observer_reads::FIXTURE_SESSION;
+    let raised = || vec![((LINEAGE_OWNER, session), observer_reads::Read::Unavailable)];
+    let one_check = |tail: Vec<observer_reads::ReadCall>| {
+        let mut calls = vec![
+            observer_reads::ReadCall::TaskLinks,
+            claimed_task_call(LINEAGE_TASK),
+            lineage_ancestry_call(LINEAGE_OWNER, session),
+            observer_reads::ReadCall::Session,
+            observer_reads::ReadCall::Session,
+        ];
+        calls.extend(tail);
+        calls
+    };
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, reads, result, calls) in [
+        (
+            "owner is a descendant",
+            lineage_sessions(vec![(
+                (session, LINEAGE_OWNER),
+                observer_reads::Read::Available(true),
+            )]),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ),
+        (
+            "this session's parent is the owner",
+            lineage_reads(
+                lineage_session(Some(LINEAGE_OWNER), lineage_terminal()),
+                lineage_session(None, lineage_terminal()),
+                Vec::new(),
+            ),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ),
+        (
+            "the owner's parent is this session",
+            lineage_reads(
+                lineage_session(None, lineage_terminal()),
+                lineage_session(Some(session), lineage_terminal()),
+                Vec::new(),
+            ),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ),
+        (
+            "unrelated",
+            lineage_sessions(Vec::new()),
+            lineage_dropped(),
+            lineage_calls(Vec::new()),
+        ),
+        (
+            "lineage check raised, parent link holds",
+            lineage_reads(
+                lineage_session(Some(LINEAGE_OWNER), lineage_terminal()),
+                lineage_session(None, lineage_terminal()),
+                raised(),
+            ),
+            ObserverResult::Unchanged,
+            one_check(lineage_repair()),
+        ),
+        (
+            "lineage check raised, no parent link",
+            lineage_sessions(raised()),
+            lineage_dropped(),
+            one_check(Vec::new()),
+        ),
+        (
+            "this session's row raised",
+            lineage_reads(
+                observer_reads::Read::Unavailable,
+                lineage_session(None, lineage_terminal()),
+                owner_is_ancestor(),
+            ),
+            lineage_dropped(),
+            {
+                let mut calls = lineage_calls(Vec::new());
+                calls.pop();
+                calls
+            },
+        ),
+        (
+            "owner has no row",
+            lineage_reads(
+                lineage_session(None, lineage_terminal()),
+                observer_reads::Read::Missing,
+                owner_is_ancestor(),
+            ),
+            lineage_dropped(),
+            lineage_calls(Vec::new()),
+        ),
+    ] {
+        let (made, calls_made) = claimed_reconcile(reads, &lineage_held()).await;
+        observed.push((label.into(), made, calls_made));
+        expected.push((label.into(), result, calls));
+    }
+    assert_eq!(observed, expected);
+}
+
+// A related owner keeps the claim only when the two stored sessions continue one terminal:
+// either context names the other session, or both carry the same terminal id, or the same
+// non-empty tty or parent pid. A context is a JSON object or its text; anything else, or an
+// empty one, is none (sessions/handoff_identity.py:28-66, terminal_context.py:17-31). Every
+// row's result and calls are collected and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_lineage_requires_terminal_continuity() {
+    let session = observer_reads::FIXTURE_SESSION.to_string();
+    let owner = LINEAGE_OWNER.to_string();
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, current, owned, kept) in [
+        (
+            "other terminal",
+            json!({"gobby_terminal_id": "fixture-terminal"}),
+            json!({"gobby_terminal_id": "fixture-other-terminal"}),
+            false,
+        ),
+        (
+            "owner's context names this session",
+            json!({"tty": "fixture-tty-a"}),
+            json!({"gobby_session_id": session, "tty": "fixture-tty-b"}),
+            true,
+        ),
+        (
+            "this context names the owner",
+            json!({"gobby_session_id": owner, "tty": "fixture-tty-a"}),
+            json!({"tty": "fixture-tty-b"}),
+            true,
+        ),
+        (
+            "same tty",
+            json!({"tty": "fixture-tty"}),
+            json!({"tty": "fixture-tty"}),
+            true,
+        ),
+        (
+            "same parent pid",
+            json!({"parent_pid": 41}),
+            json!({"parent_pid": 41}),
+            true,
+        ),
+        (
+            "zero parent pids",
+            json!({"parent_pid": 0}),
+            json!({"parent_pid": 0}),
+            false,
+        ),
+        (
+            "contexts as text",
+            json!("{\"gobby_terminal_id\": \"fixture-terminal\"}"),
+            json!("{\"gobby_terminal_id\": \"fixture-terminal\"}"),
+            true,
+        ),
+        (
+            "text that is not an object",
+            json!("[1]"),
+            json!("[1]"),
+            false,
+        ),
+        ("empty context", json!({}), lineage_terminal(), false),
+        (
+            "owner has no context",
+            lineage_terminal(),
+            json!(null),
+            false,
+        ),
+    ] {
+        let (made, calls_made) = claimed_reconcile(
+            lineage_reads(
+                lineage_session(None, current),
+                lineage_session(None, owned),
+                owner_is_ancestor(),
+            ),
+            &lineage_held(),
+        )
+        .await;
+        observed.push((label.into(), made, calls_made));
+        expected.push(if kept {
+            (
+                label.into(),
+                ObserverResult::Unchanged,
+                lineage_calls(lineage_repair()),
+            )
+        } else {
+            (label.into(), lineage_dropped(), lineage_calls(Vec::new()))
+        });
+    }
+    assert_eq!(observed, expected);
+}
+
+// A preserved claim stays even when its repair fails: Python warns on any raise from the claim
+// or the link and goes on (observers.py:406-443). Every row's result and calls are collected
+// and asserted once against the full table.
+#[tokio::test]
+async fn claimed_tasks_lineage_keeps_the_claim_when_repair_fails() {
+    let mut observed: Vec<ClaimedRow> = Vec::new();
+    let mut expected: Vec<ClaimedRow> = Vec::new();
+    for (label, claim, link) in [
+        (
+            "claim raised",
+            observer_reads::Read::Unavailable,
+            observer_reads::Read::Available(()),
+        ),
+        (
+            "link raised",
+            observer_reads::Read::Available(()),
+            observer_reads::Read::Unavailable,
+        ),
+    ] {
+        let (made, calls_made) = claimed_reconcile(
+            observer_reads::ScriptedReads {
+                claim,
+                link,
+                ..lineage_sessions(owner_is_ancestor())
+            },
+            &lineage_held(),
+        )
+        .await;
+        observed.push((label.into(), made, calls_made));
+        expected.push((
+            label.into(),
+            ObserverResult::Unchanged,
+            lineage_calls(lineage_repair()),
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+// Born passing: an owner whose task is escalated is not actively claiming it, so the claim
+// drops with no lineage check, however related the owner is (observers.py:400-402,
+// state_semantics.py:166-172). Pair 4a already drops it the same way.
+#[tokio::test]
+async fn claimed_tasks_lineage_born_passing_controls() {
+    let owner_id = LINEAGE_OWNER.to_string();
+    let mut escalated = claimed_task(LINEAGE_TASK, Some(&owner_id), false);
+    escalated.is_escalated = true;
+    let (result, calls) = claimed_reconcile(
+        observer_reads::ScriptedReads {
+            tasks: [(
+                LINEAGE_TASK.to_string(),
+                observer_reads::Read::Available(escalated),
+            )]
+            .into_iter()
+            .collect(),
+            ..lineage_sessions(owner_is_ancestor())
+        },
+        &lineage_held(),
+    )
+    .await;
+    assert_eq!(result, lineage_dropped());
+    assert_eq!(
+        calls,
+        vec![
+            observer_reads::ReadCall::TaskLinks,
+            claimed_task_call(LINEAGE_TASK),
+        ]
+    );
+}
