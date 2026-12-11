@@ -280,3 +280,148 @@ async fn update_rolls_back_when_legacy_metadata_cannot_be_decoded() -> Result<()
     assert_eq!(stored.get::<_, String>(0), "Original");
     Ok(())
 }
+
+// Red 8b: `delivery_lookup` answers as Python `get_by_name`
+// (`src/gobby/storage/skills/_metadata.py:293-362`). Source paths are data
+// naming a synthetic skill directory, never a file on disk.
+
+const BUNDLED_SOURCE: &str = "/synthetic/gobby/install/shared/skills/synthetic-skill/SKILL.md";
+
+impl Fixture {
+    async fn project(&self, name: &str) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        self.client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, $2)",
+                &[&id, &name],
+            )
+            .await?;
+        Ok(id)
+    }
+
+    async fn sourced(&self, id: Uuid, source_path: &str) -> Result<()> {
+        self.client
+            .execute(
+                "UPDATE skills SET source_path = $2 WHERE id = $1",
+                &[&id, &source_path],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn retire(&self, id: Uuid) -> Result<()> {
+        self.client
+            .execute("UPDATE skills SET deleted_at = now() WHERE id = $1", &[&id])
+            .await?;
+        Ok(())
+    }
+}
+
+type Lookup = (Option<Uuid>, String, Option<Uuid>);
+
+async fn lookups(registry: &Registry, cases: &[(Option<Uuid>, &str)]) -> Result<Vec<Lookup>> {
+    let mut found = Vec::new();
+    for (scope, name) in cases {
+        let row = registry.delivery_lookup(*scope, name).await?;
+        found.push((*scope, (*name).to_owned(), row.map(|row| row.id)));
+    }
+    Ok(found)
+}
+
+#[tokio::test]
+async fn delivery_lookup_matches_get_by_name() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = fixture.project("skills-lookup").await?;
+    let mut expected: Vec<Lookup> = Vec::new();
+
+    // Python: _metadata.py:336-356 with _bundled.py:25-38 (a project row from
+    // the bundled template tree is a stale shadow; the global row answers)
+    let global = fixture.skill("shadowed", None).await?;
+    let own = fixture.skill("shadowed", Some(project)).await?;
+    fixture.sourced(own, BUNDLED_SOURCE).await?;
+    expected.push((Some(project), "shadowed".to_owned(), Some(global)));
+    // `PurePath(...).parts` drops `.` and empty components.
+    let global = fixture.skill("relative-shadow", None).await?;
+    let own = fixture.skill("relative-shadow", Some(project)).await?;
+    fixture
+        .sourced(own, "./gobby//install/shared/skills/synthetic-skill")
+        .await?;
+    expected.push((Some(project), "relative-shadow".to_owned(), Some(global)));
+    // Whole components only, and `\` is not a POSIX separator.
+    fixture.skill("near-miss", None).await?;
+    let own = fixture.skill("near-miss", Some(project)).await?;
+    fixture
+        .sourced(
+            own,
+            "/synthetic/gobby/install/shared/skillsx/synthetic-skill/SKILL.md",
+        )
+        .await?;
+    expected.push((Some(project), "near-miss".to_owned(), Some(own)));
+    fixture.skill("backslash", None).await?;
+    let own = fixture.skill("backslash", Some(project)).await?;
+    fixture
+        .sourced(
+            own,
+            "C:\\synthetic\\gobby\\install\\shared\\skills\\synthetic-skill",
+        )
+        .await?;
+    expected.push((Some(project), "backslash".to_owned(), Some(own)));
+
+    // Python: _metadata.py:330-335, :352-356 (a project miss reads the global row)
+    let global = fixture.skill("global-only", None).await?;
+    expected.push((Some(project), "global-only".to_owned(), Some(global)));
+    // Python: _metadata.py:321-322 (deleted rows are not live)
+    let global = fixture.skill("retired-own", None).await?;
+    let own = fixture.skill("retired-own", Some(project)).await?;
+    fixture.retire(own).await?;
+    expected.push((Some(project), "retired-own".to_owned(), Some(global)));
+    // Python: _metadata.py:330-335 (a live, unshadowed project row first)
+    fixture.skill("own-first", None).await?;
+    let own = fixture.skill("own-first", Some(project)).await?;
+    expected.push((Some(project), "own-first".to_owned(), Some(own)));
+
+    let registry = fixture.registry(|_| {})?;
+    let cases: Vec<(Option<Uuid>, &str)> = expected
+        .iter()
+        .map(|(scope, name, _)| (*scope, name.as_str()))
+        .collect();
+    assert_eq!(lookups(&registry, &cases).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delivery_lookup_misses_answer_none_born_passing() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let project = fixture.project("skills-lookup-misses").await?;
+    // Python: _metadata.py:336-356 (a shadowed project row with no global row)
+    let own = fixture.skill("shadow-alone", Some(project)).await?;
+    fixture.sourced(own, BUNDLED_SOURCE).await?;
+    // Python: _metadata.py:321-322 (deleted rows in either scope)
+    let global = fixture.skill("retired-global", None).await?;
+    fixture.retire(global).await?;
+    let own = fixture.skill("retired-alone", Some(project)).await?;
+    fixture.retire(own).await?;
+    // Python: _metadata.py:357-361 (no project: the global row only)
+    fixture.skill("project-only", Some(project)).await?;
+
+    let registry = fixture.registry(|_| {})?;
+    let cases = [
+        (Some(project), "shadow-alone"),
+        (Some(project), "retired-global"),
+        (None, "retired-global"),
+        (Some(project), "retired-alone"),
+        (None, "project-only"),
+        (Some(project), "nowhere"),
+        (None, "nowhere"),
+    ];
+    let expected: Vec<Lookup> = cases
+        .iter()
+        .map(|(scope, name)| (*scope, (*name).to_owned(), None))
+        .collect();
+    assert_eq!(lookups(&registry, &cases).await?, expected);
+    Ok(())
+}
