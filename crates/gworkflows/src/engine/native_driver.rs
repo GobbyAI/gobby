@@ -206,8 +206,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         if let Some(id) = session_id {
             self.store.audit(id, &outcome.audit_records).await;
             if !outcome.eager_changes.is_empty() {
-                // Pass-through until the claim projection pair routes the claim inputs.
-                let claims = ClaimMerge::default();
+                let claims = ClaimMerge {
+                    reconcile: matches!(
+                        event.event_type,
+                        HookEventType::SessionStart
+                            | HookEventType::AfterAgent
+                            | HookEventType::Stop
+                    ),
+                    observed_claim_task_id: outcome.observed_claim_task_id.clone(),
+                };
                 self.store
                     .merge(id, &outcome.eager_changes, &claims)
                     .await?;
