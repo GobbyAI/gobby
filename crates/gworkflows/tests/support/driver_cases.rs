@@ -14,7 +14,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::native_driver::NativeRuleDriver;
 pub use gobby_workflows::engine::native_driver::{
-    DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
+    ClaimMerge, DriverLifecycle, DriverStore, LifecycleContext, PassMode, PassRunner,
 };
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
@@ -101,6 +101,7 @@ impl DriverLifecycle for ObserveNote {
                 staged_effects: Default::default(),
                 outcome: result.outcome,
                 audit_records: Vec::new(),
+                observed_claim_task_id: None,
             })
         })
     }
@@ -221,6 +222,7 @@ impl DriverStore for ProbeStore {
         &'a self,
         _session_id: Uuid,
         changes: &'a Map<String, Value>,
+        _claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         let mut persisted = self.0.persisted.lock().expect("fixture variables");
         persisted.extend(

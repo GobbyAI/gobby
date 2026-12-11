@@ -342,6 +342,7 @@ impl DriverStore for FailedLoad {
         &'a self,
         _session_id: Uuid,
         changes: &'a Map<String, Value>,
+        _claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         let mut persisted = self.0.persisted.lock().expect("fixture variables");
         persisted.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));

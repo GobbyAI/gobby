@@ -69,6 +69,14 @@ pub trait DriverLifecycle: Send + Sync {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
 }
 
+/// The claim inputs of one merge (hooks.py:849-851): the task id a claim observer saw, and
+/// whether the event reconciles claims through the projection (state_manager.py:562-567).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimMerge {
+    pub reconcile: bool,
+    pub observed_claim_task_id: Option<String>,
+}
+
 /// Session variables and audit rows for the driver.
 pub trait DriverStore: Send + Sync {
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>>;
@@ -76,6 +84,7 @@ pub trait DriverStore: Send + Sync {
         &'a self,
         session_id: Uuid,
         changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>>;
     /// Never fails the pass: a failed write is the store's to report.
     fn audit<'a>(&'a self, session_id: Uuid, records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()>;
@@ -197,7 +206,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         if let Some(id) = session_id {
             self.store.audit(id, &outcome.audit_records).await;
             if !outcome.eager_changes.is_empty() {
-                self.store.merge(id, &outcome.eager_changes).await?;
+                // Pass-through until the claim projection pair routes the claim inputs.
+                let claims = ClaimMerge::default();
+                self.store
+                    .merge(id, &outcome.eager_changes, &claims)
+                    .await?;
             }
         }
         let mut counts = lock(&self.counts);
@@ -428,6 +441,7 @@ impl DriverStore for HubDriverStore<'_> {
         &'a self,
         session_id: Uuid,
         changes: &'a Map<String, Value>,
+        _claims: &'a ClaimMerge,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let keys: Vec<&str> = changes.keys().map(String::as_str).collect();

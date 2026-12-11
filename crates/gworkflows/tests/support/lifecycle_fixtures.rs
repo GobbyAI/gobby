@@ -189,6 +189,7 @@ impl DriverLifecycle for PassThroughLifecycle {
                 outcome: result.outcome,
                 staged_effects: Default::default(),
                 audit_records: Vec::new(),
+                observed_claim_task_id: None,
             })
         })
     }
