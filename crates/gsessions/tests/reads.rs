@@ -612,6 +612,65 @@ FROM (VALUES
     })
 }
 
+const HOP_CHILD: Uuid = Uuid::from_u128(0xc2000000_0000_0000_0000_000000000001);
+const FOREIGN_HOP: Uuid = Uuid::from_u128(0xc2000000_0000_0000_0000_000000000002);
+const OWN_LIVE: Uuid = Uuid::from_u128(0xc2000000_0000_0000_0000_000000000003);
+
+/// The listed parents of `PROJECT`'s active sessions under `scope`, over a chain whose
+/// child and live ancestor are in `PROJECT` and whose terminal middle hop is in
+/// `OTHER_PROJECT`.
+fn parents_through_a_foreign_hop(scope: ProjectScope) -> Result<BTreeMap<Uuid, Option<Uuid>>> {
+    let base = base_seed();
+    let seed = format!(
+        r"{base}
+INSERT INTO sessions (id, external_id, source, project_id, machine_id, status)
+VALUES ('{HOP_CHILD}', 'hop-child', 'codex', '{PROJECT}', '{MACHINE}', 'active'),
+       ('{FOREIGN_HOP}', 'hop-foreign', 'codex', '{OTHER_PROJECT}', '{MACHINE}', 'expired'),
+       ('{OWN_LIVE}', 'hop-live', 'codex', '{PROJECT}', '{MACHINE}', 'active');
+UPDATE sessions SET parent_session_id = '{FOREIGN_HOP}' WHERE id = '{HOP_CHILD}';
+UPDATE sessions SET parent_session_id = '{OWN_LIVE}' WHERE id = '{FOREIGN_HOP}';
+"
+    );
+    let mut parents = BTreeMap::new();
+    with_fixture(&seed, async |pool| {
+        let filters = HttpListFilters {
+            project_id: Some(PROJECT),
+            status: Some("active".into()),
+            ..HttpListFilters::default()
+        };
+        let fixture = ListFixture::no_blockers();
+        let page =
+            list_http_sessions(pool, &filters, 10, scope, MACHINE, &fixture.owners()).await?;
+        parents.extend(
+            page.sessions
+                .into_iter()
+                .map(|s| (s.session.id, s.session.parent_session_id)),
+        );
+        Ok(())
+    })?;
+    Ok(parents)
+}
+
+#[test]
+fn a_confined_walk_ends_at_a_terminal_hop_in_another_project() -> Result<()> {
+    assert_eq!(
+        parents_through_a_foreign_hop(ProjectScope::Confined(PROJECT))?,
+        BTreeMap::from([(HOP_CHILD, None), (OWN_LIVE, None)]),
+        "a confined walk reads no link past another project's terminal session"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unconfined_walk_passes_a_terminal_hop_in_another_project() -> Result<()> {
+    assert_eq!(
+        parents_through_a_foreign_hop(ProjectScope::Unconfined)?,
+        BTreeMap::from([(HOP_CHILD, Some(OWN_LIVE)), (OWN_LIVE, None)]),
+        "an unconfined walk passes terminal sessions in any project"
+    );
+    Ok(())
+}
+
 const PIPELINE: Uuid = Uuid::from_u128(0xa2000000_0000_0000_0000_000000000003);
 const ACTIVE_CHAT: Uuid = Uuid::from_u128(0xa2000000_0000_0000_0000_000000000004);
 const POLICY_MISMATCH: Uuid = Uuid::from_u128(0xa2000000_0000_0000_0000_000000000005);
