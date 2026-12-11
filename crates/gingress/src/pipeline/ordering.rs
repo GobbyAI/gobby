@@ -213,7 +213,7 @@ async fn dispatch_routed(
     let handled = if handler_first {
         let response = match invoke_handler(ports.handlers, event).await {
             Ok(response) => response,
-            Err(error) => return handler_failure(error),
+            Err(error) => return handler_failure(error, start),
         };
         if start
             && (matches!(response.decision, HookDecision::Block | HookDecision::Deny)
@@ -244,7 +244,7 @@ async fn dispatch_routed(
         Some(response) => response,
         None => match invoke_handler(ports.handlers, event).await {
             Ok(response) => response,
-            Err(error) => return handler_failure(error),
+            Err(error) => return handler_failure(error, start),
         },
     };
     complete_response(ports, event, response, Some(rule), false, false).await
@@ -302,14 +302,16 @@ async fn invoke_handler(
     }
 }
 
-fn handler_failure(error: HandlerError) -> Result<HookResponse, DispatchError> {
-    match error {
-        HandlerError::Handler { message } => Ok(HookResponse {
-            reason: Some(format!("Handler error: {message}")),
-            ..Default::default()
-        }),
+fn handler_failure(error: HandlerError, start: bool) -> Result<HookResponse, DispatchError> {
+    let message = match error {
+        HandlerError::Handler { message } => message,
+        HandlerError::Ingress { reason } if !start => reason,
         HandlerError::Ingress { .. } | HandlerError::SeamUnavailable { .. } => {
-            Err(DispatchError::Handler(error))
+            return Err(DispatchError::Handler(error));
         }
-    }
+    };
+    Ok(HookResponse {
+        reason: Some(format!("Handler error: {message}")),
+        ..Default::default()
+    })
 }
