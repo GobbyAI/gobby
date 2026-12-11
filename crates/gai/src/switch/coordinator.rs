@@ -84,8 +84,15 @@ impl SwitchControl {
 
 pub type SwitchRun<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
+/// Immutable capture of the inputs that belong to one runner invocation.
+pub struct SwitchRunInput {
+    pub journal: SwitchJournal,
+    pub binding: Option<EmbeddingBinding>,
+    pub control: SwitchControl,
+}
+
 pub trait SwitchRunner: Send + Sync {
-    fn run(&self, journal: SwitchJournal, control: SwitchControl) -> SwitchRun<'_>;
+    fn run(&self, input: SwitchRunInput) -> SwitchRun<'_>;
 }
 
 struct ActiveSwitch {
@@ -120,6 +127,7 @@ impl EmbeddingSwitchCoordinator {
     pub async fn start(
         &self,
         journal: SwitchJournal,
+        binding: EmbeddingBinding,
     ) -> Result<SwitchOperationStatus, CoordinatorError> {
         let mut active = self.active.lock().await;
         reject_running(active.as_ref())?;
@@ -144,7 +152,7 @@ impl EmbeddingSwitchCoordinator {
             return Err(CoordinatorError::Unavailable);
         }
         let reply = reply(Some(&journal.run_id), "started", "Embedding switch started");
-        *active = Some(self.launch(journal));
+        *active = Some(self.launch(journal, Some(binding)));
         Ok(reply)
     }
 
@@ -154,29 +162,35 @@ impl EmbeddingSwitchCoordinator {
     pub async fn start_request(
         &self,
         request: StageRequest<'_>,
-        binding: &EmbeddingBinding,
+        binding: EmbeddingBinding,
         host: &dyn AiHost,
     ) -> Result<SwitchOperationStatus, CoordinatorError> {
         reject_running(self.active.lock().await.as_ref())?;
         let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let journal = resolve_target(request, binding, host, Utc::now(), &suffix[..8])
+        let journal = resolve_target(request, &binding, host, Utc::now(), &suffix[..8])
             .await
             .map_err(CoordinatorError::Stage)?;
-        self.start(journal).await
+        self.start(journal, binding).await
     }
 
-    pub async fn resume(&self) -> Result<SwitchOperationStatus, CoordinatorError> {
+    pub async fn resume(
+        &self,
+        binding: Option<EmbeddingBinding>,
+    ) -> Result<SwitchOperationStatus, CoordinatorError> {
         let mut active = self.active.lock().await;
         reject_running(active.as_ref())?;
         let (_, Some(journal)) = self.read_journal().await? else {
             return Ok(reply(None, "not_found", "No embedding switch to resume"));
         };
         let reply = reply(Some(&journal.run_id), "resumed", "Embedding switch resumed");
-        *active = Some(self.launch(journal));
+        *active = Some(self.launch(journal, binding));
         Ok(reply)
     }
 
-    pub async fn abort(&self) -> Result<SwitchOperationStatus, CoordinatorError> {
+    pub async fn abort(
+        &self,
+        binding: Option<EmbeddingBinding>,
+    ) -> Result<SwitchOperationStatus, CoordinatorError> {
         let (run_id, mut outcome) = {
             let mut active = self.active.lock().await;
             if !active.as_ref().is_some_and(ActiveSwitch::is_running) {
@@ -200,7 +214,7 @@ impl EmbeddingSwitchCoordinator {
                     SwitchPhase::Aborted => {}
                     _ => return Ok(reply(None, "not_found", "No active embedding switch")),
                 }
-                *active = Some(self.launch(journal));
+                *active = Some(self.launch(journal, binding));
             }
             let task = active.as_ref().expect("abort selected an active task");
             if !task.control.request_abort() {
@@ -287,7 +301,7 @@ impl EmbeddingSwitchCoordinator {
         Ok((snapshot.revision, journal))
     }
 
-    fn launch(&self, journal: SwitchJournal) -> ActiveSwitch {
+    fn launch(&self, journal: SwitchJournal, binding: Option<EmbeddingBinding>) -> ActiveSwitch {
         let control = SwitchControl::new(matches!(
             journal.phase,
             SwitchPhase::Flipping | SwitchPhase::Active | SwitchPhase::Gc
@@ -299,7 +313,13 @@ impl EmbeddingSwitchCoordinator {
         // The coordinator observes the outcome independently of any individual abort waiter.
         tokio::spawn(async move {
             let run_id = journal.run_id.clone();
-            let outcome = runner.run(journal, runner_control).await;
+            let outcome = runner
+                .run(SwitchRunInput {
+                    journal,
+                    binding,
+                    control: runner_control,
+                })
+                .await;
             if outcome.is_err() {
                 tracing::error!(%run_id, "embedding switch runner stopped with an error");
             }

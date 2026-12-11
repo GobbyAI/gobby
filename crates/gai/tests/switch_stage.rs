@@ -244,7 +244,7 @@ async fn start_resolves_provider_and_live_model_like_python() {
 }
 
 use gobby_ai::switch::coordinator::{
-    EmbeddingSwitchCoordinator, SwitchControl, SwitchRun, SwitchRunner,
+    EmbeddingSwitchCoordinator, SwitchControl, SwitchRun, SwitchRunInput, SwitchRunner,
 };
 use gobby_ai::switch::{StageOutcome, stage};
 use gobby_core::embedding_generation::{EmbeddingGenerationSnapshot, SwitchJournal};
@@ -338,7 +338,7 @@ impl StageDb {
 struct ControlRunner(mpsc::UnboundedSender<(SwitchControl, oneshot::Sender<Result<(), String>>)>);
 
 impl SwitchRunner for ControlRunner {
-    fn run(&self, _journal: SwitchJournal, control: SwitchControl) -> SwitchRun<'_> {
+    fn run(&self, SwitchRunInput { control, .. }: SwitchRunInput) -> SwitchRun<'_> {
         Box::pin(async move {
             let (finish, finished) = oneshot::channel();
             self.0
@@ -364,7 +364,7 @@ impl Harness {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let coordinator = db.coordinator(Arc::new(ControlRunner(tx)));
         coordinator
-            .start(journal("vllm", 3))
+            .start(journal("vllm", 3), binding())
             .await
             .expect("launch live staging journal");
         let (control, finish) = tokio::time::timeout(WATCHDOG, rx.recv())
@@ -387,7 +387,7 @@ impl Harness {
 
     async fn assert_redacted_failure(self, error: StageError) {
         let coordinator = self.coordinator.clone();
-        let abort = tokio::spawn(async move { coordinator.abort().await });
+        let abort = tokio::spawn(async move { coordinator.abort(None).await });
         tokio::time::timeout(WATCHDOG, self.control.abort_requested())
             .await
             .expect("coordinator forwards abort");
@@ -843,18 +843,25 @@ impl AiHost for BlockingHost {
 
 struct BlockingRunner {
     host: Arc<BlockingHost>,
-    binding: EmbeddingBinding,
     control: mpsc::UnboundedSender<SwitchControl>,
     outcome: mpsc::UnboundedSender<Result<StageOutcome, StageError>>,
 }
 
 impl SwitchRunner for BlockingRunner {
-    fn run(&self, journal: SwitchJournal, control: SwitchControl) -> SwitchRun<'_> {
+    fn run(
+        &self,
+        SwitchRunInput {
+            journal,
+            binding,
+            control,
+        }: SwitchRunInput,
+    ) -> SwitchRun<'_> {
         Box::pin(async move {
             self.control
                 .send(control.clone())
                 .map_err(|_| "control receiver closed".to_owned())?;
-            let outcome = stage(journal, &self.binding, self.host.as_ref(), &control).await;
+            let binding = binding.ok_or_else(|| "staging binding missing".to_owned())?;
+            let outcome = stage(journal, &binding, self.host.as_ref(), &control).await;
             let result = outcome.as_ref().map(|_| ()).map_err(ToString::to_string);
             self.outcome
                 .send(outcome)
@@ -878,11 +885,10 @@ async fn abort_during_staging_matches_python() {
     let (outcome_tx, mut outcomes) = mpsc::unbounded_channel();
     let coordinator = db.coordinator(Arc::new(BlockingRunner {
         host: host.clone(),
-        binding: binding(),
         control: control_tx,
         outcome: outcome_tx,
     }));
-    let started = tokio::time::timeout(WATCHDOG, coordinator.start(journal("vllm", 3)))
+    let started = tokio::time::timeout(WATCHDOG, coordinator.start(journal("vllm", 3), binding()))
         .await
         .expect("start returns without waiting for provider")
         .expect("start the staging task");
@@ -900,7 +906,7 @@ async fn abort_during_staging_matches_python() {
     }).await.expect("staging reaches provider before the watchdog");
     let abort = {
         let coordinator = coordinator.clone();
-        tokio::spawn(async move { coordinator.abort().await })
+        tokio::spawn(async move { coordinator.abort(None).await })
     };
     tokio::time::timeout(WATCHDOG, control.abort_requested())
         .await
@@ -932,18 +938,25 @@ async fn abort_during_staging_matches_python() {
 
 struct RecordingRunner {
     host: Arc<FixtureHost>,
-    binding: EmbeddingBinding,
     pool: Arc<Pool>,
     secrets: Arc<SecretStore>,
     outcome: mpsc::UnboundedSender<Result<StageOutcome, StageError>>,
 }
 
 impl SwitchRunner for RecordingRunner {
-    fn run(&self, journal: SwitchJournal, control: SwitchControl) -> SwitchRun<'_> {
+    fn run(
+        &self,
+        SwitchRunInput {
+            journal,
+            binding,
+            control,
+        }: SwitchRunInput,
+    ) -> SwitchRun<'_> {
         Box::pin(async move {
+            let binding = binding.ok_or_else(|| "staging binding missing".to_owned())?;
             let outcome = gobby_ai::switch::stage_and_record(
                 journal,
-                &self.binding,
+                &binding,
                 self.host.as_ref(),
                 &control,
                 &self.pool,
@@ -973,7 +986,6 @@ async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
     let (outcome_tx, mut outcomes) = mpsc::unbounded_channel();
     let coordinator = db.coordinator(Arc::new(RecordingRunner {
         host: stage_host.clone(),
-        binding: captured.clone(),
         pool: db.pool.clone(),
         secrets: db.secrets.clone(),
         outcome: outcome_tx,
@@ -981,7 +993,7 @@ async fn coordinator_start_captures_once_and_records_sanitized_stage_error() {
     let resolve_host = FixtureHost::new([ok(json!({"data":[{"id":MODEL}]})), embedding(DIM, 0)]);
     let started = tokio::time::timeout(
         WATCHDOG,
-        coordinator.start_request(request(Some("vllm"), Some(MODEL)), &captured, &resolve_host),
+        coordinator.start_request(request(Some("vllm"), Some(MODEL)), captured, &resolve_host),
     )
     .await
     .expect("start resolves within the watchdog")

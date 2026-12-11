@@ -1,8 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
+use gobby_ai::config::EmbeddingBinding;
 use gobby_ai::switch::coordinator::{
     CoordinatorError, EmbeddingSwitchCoordinator, SwitchControl, SwitchOperationStatus, SwitchRun,
-    SwitchRunner,
+    SwitchRunInput, SwitchRunner,
 };
 use gobby_core::{
     embedding_generation::{EmbeddingGenerationSnapshot, SwitchJournal, SwitchPhase},
@@ -22,6 +23,16 @@ const JOURNAL_KEY: &str = "ai.embeddings.switch_run";
 const PROMPT: &str =
     "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: ";
 const WATCHDOG: Duration = Duration::from_secs(10);
+
+fn binding() -> EmbeddingBinding {
+    EmbeddingBinding {
+        model: "fixture-active".into(),
+        api_base: Some("http://127.0.0.1:9/v1".into()),
+        api_key: None,
+        dim: 768,
+        query_prefix: None,
+    }
+}
 
 struct TestDb {
     pool: Arc<Pool>,
@@ -126,6 +137,7 @@ fn journal(phase: SwitchPhase) -> SwitchJournal {
 
 struct Launch {
     journal: SwitchJournal,
+    binding: Option<EmbeddingBinding>,
     control: SwitchControl,
     finish: oneshot::Sender<Result<(), String>>,
 }
@@ -135,12 +147,20 @@ struct ScriptedRunner {
 }
 
 impl SwitchRunner for ScriptedRunner {
-    fn run(&self, journal: SwitchJournal, control: SwitchControl) -> SwitchRun<'_> {
+    fn run(
+        &self,
+        SwitchRunInput {
+            journal,
+            binding,
+            control,
+        }: SwitchRunInput,
+    ) -> SwitchRun<'_> {
         Box::pin(async move {
             let (finish, result) = oneshot::channel();
             self.launched
                 .send(Launch {
                     journal,
+                    binding,
                     control,
                     finish,
                 })
@@ -191,7 +211,7 @@ fn spawn_abort(
     coordinator: &Arc<EmbeddingSwitchCoordinator>,
 ) -> tokio::task::JoinHandle<Result<SwitchOperationStatus, CoordinatorError>> {
     let coordinator = Arc::clone(coordinator);
-    tokio::spawn(async move { coordinator.abort().await })
+    tokio::spawn(async move { coordinator.abort(None).await })
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -213,7 +233,7 @@ fn pending_gc_blocks_start_until_cleanup_removes_journal() {
         replacement.run_id = "1024-cafe4081".into();
 
         assert_eq!(
-            coordinator.start(replacement.clone()).await,
+            coordinator.start(replacement.clone(), binding()).await,
             Err(CoordinatorError::Active(gc.run_id.clone()))
         );
         assert_eq!(db.journal().await, Some(gc.clone()));
@@ -231,7 +251,10 @@ fn pending_gc_blocks_start_until_cleanup_removes_journal() {
 
         db.persist(Some(&gc.run_id), None).await;
         assert_status(
-            coordinator.start(replacement.clone()).await.unwrap(),
+            coordinator
+                .start(replacement.clone(), binding())
+                .await
+                .unwrap(),
             Some(&replacement.run_id),
             "started",
             "Embedding switch started",
@@ -258,7 +281,7 @@ fn leftover_aborted_journal_blocks_start_until_cleanup_removes_it() {
         replacement.run_id = "1024-cafe4081".into();
 
         assert_eq!(
-            coordinator.start(replacement.clone()).await,
+            coordinator.start(replacement.clone(), binding()).await,
             Err(CoordinatorError::Active(aborted.run_id.clone()))
         );
         assert_eq!(db.journal().await, Some(aborted.clone()));
@@ -276,7 +299,10 @@ fn leftover_aborted_journal_blocks_start_until_cleanup_removes_it() {
 
         db.persist(Some(&aborted.run_id), None).await;
         assert_status(
-            coordinator.start(replacement.clone()).await.unwrap(),
+            coordinator
+                .start(replacement.clone(), binding())
+                .await
+                .unwrap(),
             Some(&replacement.run_id),
             "started",
             "Embedding switch started",
@@ -296,7 +322,7 @@ fn coordinator_matches_python() {
         let staging = journal(SwitchPhase::Staging);
         assert_status(
             coordinator
-                .start(staging.clone())
+                .start(staging.clone(), binding())
                 .await
                 .expect("fresh start must launch a runner"),
             Some(RUN_ID),
@@ -305,6 +331,7 @@ fn coordinator_matches_python() {
         );
         let launch = launched(&mut launches).await;
         assert_eq!(launch.journal, staging);
+        assert_eq!(launch.binding, Some(binding()));
         assert_eq!(db.journal().await, Some(staging.clone()));
         assert_status(
             coordinator.status().await.unwrap(),
@@ -313,11 +340,11 @@ fn coordinator_matches_python() {
             "Embedding switch is running",
         );
         assert_eq!(
-            coordinator.start(staging).await,
+            coordinator.start(staging, binding()).await,
             Err(CoordinatorError::Active(RUN_ID.into()))
         );
         assert_eq!(
-            coordinator.resume().await,
+            coordinator.resume(Some(binding())).await,
             Err(CoordinatorError::Active(RUN_ID.into()))
         );
 
@@ -347,6 +374,7 @@ fn coordinator_matches_python() {
 
         let retry = spawn_abort(&coordinator);
         let cleanup = launched(&mut launches).await;
+        assert_eq!(cleanup.binding, None);
         assert_eq!(cleanup.journal, aborted);
         db.persist(Some(RUN_ID), None).await;
         cleanup.finish.send(Ok(())).unwrap();
@@ -367,6 +395,7 @@ fn coordinator_matches_python() {
             db.persist(None, Some(&journal(phase))).await;
             let abort = spawn_abort(&coordinator);
             let cleanup = launched(&mut launches).await;
+            assert_eq!(cleanup.binding, None);
             assert_eq!(cleanup.journal.phase, SwitchPhase::Aborted);
             assert_eq!(db.journal().await.unwrap().phase, SwitchPhase::Aborted);
             db.persist(Some(RUN_ID), None).await;
@@ -386,7 +415,7 @@ fn coordinator_matches_python() {
         }
 
         assert_status(
-            coordinator.resume().await.unwrap(),
+            coordinator.resume(Some(binding())).await.unwrap(),
             None,
             "not_found",
             "No embedding switch to resume",
@@ -394,15 +423,16 @@ fn coordinator_matches_python() {
         db.persist(None, Some(&journal(SwitchPhase::Building)))
             .await;
         assert_status(
-            coordinator.resume().await.unwrap(),
+            coordinator.resume(Some(binding())).await.unwrap(),
             Some(RUN_ID),
             "resumed",
             "Embedding switch resumed",
         );
         let flipping = launched(&mut launches).await;
+        assert_eq!(flipping.binding, Some(binding()));
         flipping.control.mark_flipping_started();
         assert_status(
-            coordinator.abort().await.unwrap(),
+            coordinator.abort(None).await.unwrap(),
             Some(RUN_ID),
             "too_late",
             "Embedding switch is already flipping and will complete forward",
@@ -418,7 +448,7 @@ fn coordinator_matches_python() {
 
         let staging = journal(SwitchPhase::Staging);
         assert_status(
-            coordinator.start(staging).await.unwrap(),
+            coordinator.start(staging, binding()).await.unwrap(),
             Some(RUN_ID),
             "started",
             "Embedding switch started",
@@ -476,7 +506,7 @@ fn restart_does_not_resume_without_request() {
         ));
         assert_status(
             coordinator
-                .resume()
+                .resume(Some(binding()))
                 .await
                 .expect("explicit resume must launch the persisted run"),
             Some(RUN_ID),
@@ -485,6 +515,7 @@ fn restart_does_not_resume_without_request() {
         );
         let resumed = launched(&mut launches).await;
         assert_eq!(resumed.journal, staging);
+        assert_eq!(resumed.binding, Some(binding()));
         let building = journal(SwitchPhase::Building);
         db.persist(Some(RUN_ID), Some(&building)).await;
         resumed.finish.send(Ok(())).unwrap();
