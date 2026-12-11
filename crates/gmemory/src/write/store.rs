@@ -221,6 +221,16 @@ impl MemoryStore {
 
     /// Restore validated backup records, newest write winning, and return Python's count.
     pub(crate) async fn restore_records(&self, records: &[Value]) -> Result<usize> {
+        let (count, _) = self.restore_records_with_outcomes(records).await?;
+        Ok(count)
+    }
+
+    /// Return the pre-read count and only the IDs whose upsert actually won.
+    /// Both are returned after the transaction commits; no projection runs inside it.
+    pub(crate) async fn restore_records_with_outcomes(
+        &self,
+        records: &[Value],
+    ) -> Result<(usize, Vec<Uuid>)> {
         let state = EmbeddingGenerationState::new(self.shared_pool());
         self.pool()
             .transaction(None, async |tx| restore_in(tx, &state, records).await)
@@ -522,7 +532,7 @@ async fn restore_in(
     tx: &Transaction<'_>,
     state: &EmbeddingGenerationState,
     records: &[Value],
-) -> Result<usize> {
+) -> Result<(usize, Vec<Uuid>)> {
     let incoming = records
         .iter()
         .map(Incoming::new)
@@ -553,7 +563,7 @@ async fn restore_in(
         }
     }
     if counted.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let ids: Vec<Uuid> = counted.iter().map(|memory| memory.id).collect();
@@ -570,10 +580,13 @@ async fn restore_in(
         let tags: Vec<String> = serde_json::from_str(row.try_get("tags")?)?;
         existing_tags.insert(row.try_get::<_, Uuid>("id")?, tags);
     }
+    let mut winners = Vec::with_capacity(counted.len());
     for memory in &counted {
-        restore_one(tx, state, memory, existing_tags.get(&memory.id)).await?;
+        if restore_one(tx, state, memory, existing_tags.get(&memory.id)).await? {
+            winners.push(memory.id);
+        }
     }
-    Ok(counted.len())
+    Ok((counted.len(), winners))
 }
 
 async fn restore_one(
@@ -581,7 +594,7 @@ async fn restore_one(
     state: &EmbeddingGenerationState,
     memory: &Incoming<'_>,
     existing_tags: Option<&Vec<String>>,
-) -> Result<()> {
+) -> Result<bool> {
     let content = py_strip(memory.text("content").unwrap_or_default());
     if content.is_empty() {
         return Err(StoreError::Rejected(EMPTY_CONTENT.into()));
@@ -637,7 +650,7 @@ async fn restore_one(
     if written.is_some() || current_tags != tags {
         append(tx, state, memory.id, false).await?;
     }
-    Ok(())
+    Ok(written.is_some())
 }
 
 /// Take the shared fence, then each memory's key in ascending order, as Python does.
