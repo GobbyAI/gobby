@@ -51,8 +51,24 @@ impl ReceiptPreparation for UnboundReceiptPreparation {
 /// Prepare receipt identity and count for the caller's adapter filtering.
 /// Absent admission or preparation failure yields no receipt and no count.
 pub fn prepare_delivery_receipt<'a>(
-    _port: &'a dyn ReceiptPreparation,
-    _request: Option<ReceiptRequest<'a>>,
+    port: &'a dyn ReceiptPreparation,
+    request: Option<ReceiptRequest<'a>>,
 ) -> BoxFut<'a, Option<PreparedReceipt>> {
-    Box::pin(async { None })
+    Box::pin(async move {
+        let request = request?;
+        if request.session_id.is_empty() || request.envelope_id.is_empty() {
+            return None;
+        }
+        match port.prepare(request).await {
+            Ok(receipt) => receipt,
+            Err(DispatchError::SeamUnavailable) => None,
+            Err(_) => {
+                tracing::warn!(
+                    envelope_id = request.envelope_id,
+                    "Failed to prepare hook delivery receipt"
+                );
+                None
+            }
+        }
+    })
 }
