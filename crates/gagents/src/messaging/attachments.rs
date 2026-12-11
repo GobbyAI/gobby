@@ -1,9 +1,14 @@
 //! UTF-8 document drafts attached to one mailbox message.
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub const MAX_ATTACHMENT_BYTES: usize = 256 * 1024;
 pub const MAX_FILENAME_LENGTH: usize = 255;
+
+fn is_python_space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
 
 /// Typed refusal returned before a mailbox message is persisted.
 #[derive(Debug, PartialEq, Eq)]
@@ -27,12 +32,51 @@ impl<'a> AttachmentDraft<'a> {
         media_type: &'a str,
         content: &'a str,
     ) -> Result<Self, AttachmentError> {
+        if filename.trim_matches(is_python_space).is_empty()
+            || matches!(filename, "." | "..")
+            || filename.chars().count() > MAX_FILENAME_LENGTH
+            || filename
+                .chars()
+                .any(|ch| matches!(ch, '/' | '\\' | '\u{0}'..='\u{1f}' | '\u{7f}'))
+        {
+            return Err(AttachmentError {
+                code: "attachment_invalid_filename",
+                message: format!(
+                    "filename must be a plain name of at most {MAX_FILENAME_LENGTH} characters with no path separators or control characters."
+                ),
+            });
+        }
+        if !matches!(media_type, "text/plain" | "text/markdown") {
+            return Err(AttachmentError {
+                code: "attachment_invalid_media_type",
+                message: "media_type must be one of: text/plain, text/markdown.".into(),
+            });
+        }
+        if content.trim_matches(is_python_space).is_empty() {
+            return Err(AttachmentError {
+                code: "attachment_empty",
+                message: "document is required.".into(),
+            });
+        }
+        let size_bytes = content.len();
+        if size_bytes > MAX_ATTACHMENT_BYTES {
+            return Err(AttachmentError {
+                code: "attachment_too_large",
+                message: format!(
+                    "document is {size_bytes} bytes; the limit is {MAX_ATTACHMENT_BYTES} bytes."
+                ),
+            });
+        }
+        let sha256 = Sha256::digest(content.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         Ok(Self {
             filename,
             media_type,
             content,
-            size_bytes: 0,
-            sha256: String::new(),
+            size_bytes,
+            sha256,
         })
     }
 

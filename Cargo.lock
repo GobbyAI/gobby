@@ -2501,6 +2501,7 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
  "tokio-postgres",
  "uuid",
