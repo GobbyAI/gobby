@@ -1,9 +1,11 @@
 //! The node-aware read seam the native observers read through. Every external fact an
 //! observer consults (the stored session row, the live terminal registry, a provider
 //! transcript, the handoff configuration) arrives here, so the observers themselves
-//! open no file, socket, subprocess or database.
+//! open no file, socket, subprocess or database. The one locked session-variable mutation an
+//! observer makes goes through here as well.
 
 use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// A read's outcome: the value, an absent row or file, or a read that failed.
@@ -39,7 +41,8 @@ pub struct ContextConfig {
     pub warn_every_tool_calls: Option<i64>,
 }
 
-/// The reads the six native observers make.
+/// The reads the native observers make. The seam also carries the one locked variable
+/// mutation they make.
 ///
 /// Implementation contract, carried from the Python readers so every implementation draws
 /// the same lines:
@@ -63,9 +66,30 @@ pub struct ContextConfig {
 /// - Invalid UTF-8: Python decodes each JSONL line separately and skips a line that does
 ///   not decode. A reader must keep that property, for example by replacing each
 ///   undecodable line with an empty line, so one bad line does not hide the others.
+/// - `mutate_variables` is `SessionVariableManager._mutate_variables` with
+///   `apply_defaults=False` (workflows/state_manager.py:340-352), as gcore's `mutate_in` runs
+///   it: under the session's variable lock, read the stored `keys`, hand them to the mutator,
+///   and write them back only when it answers `true`. As in `mutate_in`, the scope also holds
+///   the two task-selection keys; the mutator leaves them as found. A key the mutator leaves
+///   outside that scope is refused. `Unavailable` is a store that raised.
+/// - `variable_subset` is `get_variable_subset(session_id, keys)`
+///   (workflows/state_manager.py:520-525): the stored values of `keys` layered over the
+///   project's variable defaults (:527-534), absent keys left out. `Unavailable` is a store
+///   that raised.
 pub trait ObserverReads: Send + Sync {
     fn session<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<SessionRow>>;
     fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<bool>>;
     fn transcript<'a>(&'a self, path: &'a str, tail: Option<u64>) -> BoxFut<'a, Read<String>>;
     fn context_config(&self) -> Option<ContextConfig>;
+    fn mutate_variables<'a>(
+        &'a self,
+        session_id: Uuid,
+        keys: &'a [&'a str],
+        mutator: Box<dyn FnOnce(&mut Map<String, Value>) -> bool + Send + 'a>,
+    ) -> BoxFut<'a, Read<()>>;
+    fn variable_subset<'a>(
+        &'a self,
+        session_id: Uuid,
+        keys: &'a [&'a str],
+    ) -> BoxFut<'a, Read<Map<String, Value>>>;
 }

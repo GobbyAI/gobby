@@ -21,6 +21,14 @@ pub enum ReadCall {
         path: String,
         tail: Option<u64>,
     },
+    /// A locked variable mutation over the declared keys.
+    Mutate {
+        keys: Vec<String>,
+    },
+    /// A stored variable subset read of the declared keys.
+    Subset {
+        keys: Vec<String>,
+    },
 }
 
 pub struct ScriptedReads {
@@ -28,6 +36,12 @@ pub struct ScriptedReads {
     pub terminal_live: Read<bool>,
     pub transcript: Read<String>,
     pub config: Option<ContextConfig>,
+    /// The stored session variables `mutate_variables` edits and `variable_subset` reads.
+    pub stored: Mutex<Map<String, Value>>,
+    /// `Available` lets a mutation through; anything else is answered without touching `stored`.
+    pub mutate: Read<()>,
+    /// `Available` answers a subset from `stored`; anything else is answered as scripted.
+    pub subset: Read<()>,
     pub calls: Mutex<Vec<ReadCall>>,
     /// Every session id a read was asked for, in order.
     pub asked: Mutex<Vec<Uuid>>,
@@ -40,10 +54,26 @@ impl Default for ScriptedReads {
             terminal_live: Read::Missing,
             transcript: Read::Missing,
             config: None,
+            stored: Mutex::new(Map::new()),
+            mutate: Read::Available(()),
+            subset: Read::Available(()),
             calls: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
         }
     }
+}
+
+/// The scripted outcome of a store call that did not go through.
+fn refused<T>(outcome: &Read<()>) -> Option<Read<T>> {
+    match outcome {
+        Read::Available(()) => None,
+        Read::Missing => Some(Read::Missing),
+        Read::Unavailable => Some(Read::Unavailable),
+    }
+}
+
+fn owned(keys: &[&str]) -> Vec<String> {
+    keys.iter().map(|key| (*key).to_owned()).collect()
 }
 
 impl ScriptedReads {
@@ -96,6 +126,66 @@ impl ObserverReads for ScriptedReads {
 
     fn context_config(&self) -> Option<ContextConfig> {
         self.config.clone()
+    }
+
+    /// The mutator sees the declared keys `stored` holds and nothing else; a `true` answer
+    /// writes the declared keys back, removing those it dropped. A key outside the declared
+    /// set fails the test, as `mutate_in` refuses the write.
+    fn mutate_variables<'a>(
+        &'a self,
+        session_id: Uuid,
+        keys: &'a [&'a str],
+        mutator: Box<dyn FnOnce(&mut Map<String, Value>) -> bool + Send + 'a>,
+    ) -> BoxFut<'a, Read<()>> {
+        Box::pin(async move {
+            self.ask(session_id);
+            self.record(ReadCall::Mutate { keys: owned(keys) });
+            if let Some(outcome) = refused(&self.mutate) {
+                return outcome;
+            }
+            let mut stored = self.stored.lock().expect("fixture stored variables");
+            let mut scope: Map<String, Value> = keys
+                .iter()
+                .filter_map(|key| Some(((*key).to_owned(), stored.get(*key)?.clone())))
+                .collect();
+            if mutator(&mut scope) {
+                let undeclared: Vec<&String> = scope
+                    .keys()
+                    .filter(|key| !keys.contains(&key.as_str()))
+                    .collect();
+                assert!(
+                    undeclared.is_empty(),
+                    "undeclared mutation keys {undeclared:?}"
+                );
+                for key in keys {
+                    match scope.remove(*key) {
+                        Some(value) => stored.insert((*key).to_owned(), value),
+                        None => stored.remove(*key),
+                    };
+                }
+            }
+            Read::Available(())
+        })
+    }
+
+    fn variable_subset<'a>(
+        &'a self,
+        session_id: Uuid,
+        keys: &'a [&'a str],
+    ) -> BoxFut<'a, Read<Map<String, Value>>> {
+        Box::pin(async move {
+            self.ask(session_id);
+            self.record(ReadCall::Subset { keys: owned(keys) });
+            if let Some(outcome) = refused(&self.subset) {
+                return outcome;
+            }
+            let stored = self.stored.lock().expect("fixture stored variables");
+            Read::Available(
+                keys.iter()
+                    .filter_map(|key| Some(((*key).to_owned(), stored.get(*key)?.clone())))
+                    .collect(),
+            )
+        })
     }
 }
 
