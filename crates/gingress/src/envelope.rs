@@ -85,19 +85,28 @@ impl Envelope {
         })
     }
 
+    /// The adapter's view. Only the envelope header keys envelope operations. The
+    /// payload's `source_event_id` is the delivery id: `live-<id>` for a live decision,
+    /// else the envelope id (src/gobby/servers/routes/mcp/hooks.py:263, :387-390), else
+    /// removed. The door refuses a live decision that also carries an envelope header.
     pub fn delivery(
         &self,
         admitted_header: Option<&str>,
+        live_decision_id: Option<&str>,
         platform_session_id: Option<&str>,
     ) -> AdapterDelivery<'_> {
         let key = admitted_header
             .map(python_strip)
             .filter(|id| !id.is_empty())
             .map(|id| EnvelopeKey(id.to_owned()));
+        let delivery_id = live_decision_id
+            .filter(|live| !live.is_empty())
+            .map(|live| format!("live-{live}"))
+            .or_else(|| key.as_ref().map(|key| key.0.clone()));
         let mut input_data = self.input_data.clone();
         if let Some(data) = input_data.as_object_mut() {
-            if let Some(key) = &key {
-                data.insert("source_event_id".to_owned(), Value::String(key.0.clone()));
+            if let Some(id) = delivery_id {
+                data.insert("source_event_id".to_owned(), Value::String(id));
             } else {
                 data.remove("source_event_id");
             }

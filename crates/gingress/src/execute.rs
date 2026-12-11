@@ -153,6 +153,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     let delivery = AdmittedDelivery {
         envelope,
         admitted_header: envelope_header.map(str::to_owned),
+        live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
         scope,
         deadline: deadline.into_std(),

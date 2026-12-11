@@ -4632,6 +4632,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Documented difference (coordinator ruling cce8026a, gobby#23291): a leading `//`, which POSIX `normpath` keeps as a distinct root, compares as `/` in hook project resolution's checkout-root match.
 - Parity rule (coordinator ruling cce8026a, gobby#23291): when node checkout roots of equal length enclose the cwd, resolution keeps the first row in `root_path` order, as Python's `max()` over `ORDER BY root_path` does.
 - Documented difference (coordinator ruling f8eb27ad, gobby#23291): the adapter execution binding builds its HookRows per delivery, so resolver step 3's cached read answers nothing. Python's process-wide registration cache (`get_cached_session`, src/gobby/storage/sessions/_registration_cache.py:216) has no binding, and the active and recovered hub reads decide instead.
+- Native-only hardening (coordinator ruling 69d0b956, gobby#23291): with no delivery id (no envelope header and no live decision), `Envelope::delivery` (crates/gingress/src/envelope.rs) removes a client-supplied `source_event_id` from the adapter payload. Python writes `source_event_id` only when it has a delivery id and otherwise leaves the client's value in place (src/gobby/servers/routes/mcp/hooks.py:387-390). gingress tests/hook_envelope.rs `keyed_operations_use_only_admitted_header` pins the removal.
 <!-- gport:end debt:HOOK-3 -->
 
 ### PIPE-1: PIPE-1: pipeline definitions and the engine dry-run

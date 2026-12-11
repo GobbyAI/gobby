@@ -373,6 +373,7 @@ impl Delivery {
                 response_capability: json!(1),
             },
             admitted_header: None,
+            live_decision_id: None,
             platform_session_id: self.header.clone(),
             scope: self.scope,
             deadline: self.deadline,

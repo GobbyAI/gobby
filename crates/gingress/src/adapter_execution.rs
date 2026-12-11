@@ -20,6 +20,8 @@ pub struct AdmittedDelivery {
     pub envelope: Envelope,
     /// The envelope id header admission accepted, before stripping.
     pub admitted_header: Option<String>,
+    /// The validated live decision id; a live decision has no envelope header.
+    pub live_decision_id: Option<String>,
     pub platform_session_id: Option<String>,
     /// The origin admission accepted. Every read the binding makes binds this machine,
     /// never a machine the payload names.
@@ -38,6 +40,7 @@ impl fmt::Debug for AdmittedDelivery {
             .debug_struct("AdmittedDelivery")
             .field("envelope", &self.envelope)
             .field("admitted_header", &self.admitted_header)
+            .field("live_decision_id", &self.live_decision_id)
             .field("platform_session_id", &self.platform_session_id)
             .field("scope", &self.scope)
             .field("deadline", &self.deadline)
@@ -50,6 +53,7 @@ impl AdmittedDelivery {
     pub fn adapter_delivery(&self) -> AdapterDelivery<'_> {
         self.envelope.delivery(
             self.admitted_header.as_deref(),
+            self.live_decision_id.as_deref(),
             self.platform_session_id.as_deref(),
         )
     }
