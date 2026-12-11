@@ -83,7 +83,7 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 ///   observers never read by `HookEvent.metadata._platform_session_id`, which is unverified
 ///   event input, though Python reads by it (workflows/hooks.py:302). The one other id
 ///   `session` and `is_ancestor` take is a claim's owner as the stored task names it, for the
-///   claimed-task reconcile's lineage check (workflows/observers.py:443-492). A database
+///   claimed-task reconcile's lineage check (workflows/observers.py:391-493). A database
 ///   deadline or cancellation is not representable here; Python re-raises it out of the
 ///   dispatcher (observer_dispatch.py:76-77).
 /// - `terminal_live` answers `resolve_live_for_session(session) is not None`

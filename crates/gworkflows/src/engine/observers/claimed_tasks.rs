@@ -1,4 +1,5 @@
-//! Claimed-task reconcile at a session start or turn end (workflows/observers.py:292-388).
+//! Claimed-task reconcile at a session start or turn end (workflows/observers.py:292-388),
+//! with its lineage preservation (:391-493).
 //!
 //! The dispatch gates the events (observer_dispatch.py:124-135); the reconcile itself has no
 //! event gate. Like the task-binding cleanup, it assigns only the keys whose value differs from
@@ -8,7 +9,7 @@ use serde_json::{Map, Value};
 use time::{Date, Month, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
-use super::{ObserverReads, ObserverResult, Read, TaskRow};
+use super::{ObserverReads, ObserverResult, Read, SessionRow, TaskRow};
 use crate::normalize::segments::truthy;
 
 /// found_work_gate.py:50 `FOUND_WORK_GATE_ARMED_AT_VARIABLE`.
@@ -64,15 +65,19 @@ pub(super) async fn observe(
         rebuilt
     } else {
         // The prune (:328-363): a store error raises; a task that is gone, closed or another
-        // session's drops out.
+        // session's drops out, unless the lineage preservation keeps another session's claim.
         let mut kept = Map::new();
         for (task_id, held_ref) in held {
-            match reads.task(&task_id).await {
-                Read::Available(task) if claimed_by(&task, &owner) => {
-                    kept.insert(task_id, held_ref);
+            let keep = match reads.task(&task_id).await {
+                Read::Available(task) => {
+                    claimed_by(&task, &owner)
+                        || preserve_lineage_claim(reads, &task, session_id).await
                 }
+                Read::Missing => false,
                 Read::Unavailable => return ObserverResult::Failed,
-                Read::Available(_) | Read::Missing => {}
+            };
+            if keep {
+                kept.insert(task_id, held_ref);
             }
         }
         kept
@@ -106,6 +111,131 @@ pub(super) async fn observe(
 /// session.
 fn claimed_by(task: &TaskRow, owner: &str) -> bool {
     task.closed_at.is_none() && task.claimed_by_session_id.as_deref() == Some(owner)
+}
+
+/// `_preserve_lineage_claim` (:391-444): another session's live claim stays when that owner
+/// shares this session's lineage and terminal, and this session takes it by force and links
+/// it. Python logs a failed claim or link and keeps the claim (:406-443); both fail as one
+/// `Unavailable` (ruling 296421b5).
+async fn preserve_lineage_claim(
+    reads: &dyn ObserverReads,
+    task: &TaskRow,
+    session_id: Uuid,
+) -> bool {
+    // `is_task_actively_claimed(task, owner)` (tasks/state_semantics.py:166-172): a named
+    // owner, and the task open and not escalated.
+    let Some(owner) = task
+        .claimed_by_session_id
+        .as_deref()
+        .filter(|owner| !owner.is_empty())
+    else {
+        return false;
+    };
+    if task.closed_at.is_some() || task.is_escalated || task.escalated_at.is_some() {
+        return false;
+    }
+    // An owner that is not a session id shares no lineage (ruling S2).
+    let Ok(owner_id) = Uuid::parse_str(owner) else {
+        return false;
+    };
+    if !sessions_share_lineage(reads, owner, owner_id, session_id).await {
+        return false;
+    }
+    let force = owner != session_id.to_string();
+    let _ = reads.claim_task(&task.id, session_id, force).await;
+    let _ = reads.link_task(session_id, &task.id, "claimed").await;
+    true
+}
+
+/// `_sessions_share_lineage` (:447-493): related by the parent chain or a parent link, and on
+/// one terminal.
+async fn sessions_share_lineage(
+    reads: &dyn ObserverReads,
+    owner: &str,
+    owner_id: Uuid,
+    session_id: Uuid,
+) -> bool {
+    // Python asks both directions and counts them only when neither raised; a raise from the
+    // first skips the second (:456-471).
+    let by_ancestry = match reads.is_ancestor(owner_id, session_id).await {
+        Read::Unavailable => false,
+        owner_first => {
+            let session_first = reads.is_ancestor(session_id, owner_id).await;
+            !matches!(session_first, Read::Unavailable)
+                && (matches!(owner_first, Read::Available(true))
+                    || matches!(session_first, Read::Available(true)))
+        }
+    };
+    // A raise from either session read is unrelated (:473-484); a missing row reads as None.
+    let current = match reads.session(session_id).await {
+        Read::Available(row) => Some(row),
+        Read::Missing => None,
+        Read::Unavailable => return false,
+    };
+    let owner_row = match reads.session(owner_id).await {
+        Read::Available(row) => Some(row),
+        Read::Missing => None,
+        Read::Unavailable => return false,
+    };
+    let session = session_id.to_string();
+    let parent = |row: Option<&SessionRow>| row?.parent_session_id.clone();
+    let related = by_ancestry
+        || parent(current.as_ref()).as_deref() == Some(owner)
+        || parent(owner_row.as_ref()).as_deref() == Some(session.as_str());
+    related
+        && continuous_terminal(
+            terminal_context(current.as_ref()),
+            &session,
+            terminal_context(owner_row.as_ref()),
+            owner,
+        )
+}
+
+/// `sessions_have_continuous_terminal_context` (sessions/handoff_identity.py:28-41) with
+/// `terminal_contexts_match` (:44-66): either context names the other session, or both name
+/// one non-empty terminal id, or one truthy `tty` or `parent_pid`. Values compare as JSON;
+/// Python's `1 == 1.0` and `1 == True` are unpinned.
+fn continuous_terminal(
+    first: Option<Map<String, Value>>,
+    first_id: &str,
+    second: Option<Map<String, Value>>,
+    second_id: &str,
+) -> bool {
+    let (Some(first), Some(second)) = (first, second) else {
+        return false;
+    };
+    let names = |context: &Map<String, Value>, id: &str| {
+        context.get("gobby_session_id").and_then(Value::as_str) == Some(id)
+    };
+    if names(&second, first_id) || names(&first, second_id) {
+        return true;
+    }
+    let terminal = first
+        .get("gobby_terminal_id")
+        .and_then(Value::as_str)
+        .filter(|terminal| !terminal.is_empty());
+    if terminal.is_some() && terminal == second.get("gobby_terminal_id").and_then(Value::as_str) {
+        return true;
+    }
+    ["tty", "parent_pid"].into_iter().any(|field| {
+        first
+            .get(field)
+            .is_some_and(|value| truthy(value) && second.get(field) == Some(value))
+    })
+}
+
+/// `parse_terminal_context_value` (terminal_context.py:17-31): a non-empty object, stored as
+/// one or as its JSON text.
+fn terminal_context(row: Option<&SessionRow>) -> Option<Map<String, Value>> {
+    let context = match row?.terminal_context.as_ref()? {
+        Value::Object(context) => context.clone(),
+        Value::String(text) => match serde_json::from_str(text) {
+            Ok(Value::Object(context)) => context,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (!context.is_empty()).then_some(context)
 }
 
 /// `f"#{task.seq_num}" if task.seq_num else task.id[:8]` (:375).
