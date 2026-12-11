@@ -1,7 +1,10 @@
 //! Project resolution from admitted machine and owning row reads.
 
+use std::path::{Component, Path, PathBuf};
+
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::{engine::driver::PassProject, event::HookEvent};
+use serde_json::Value;
 
 use super::DispatchError;
 
@@ -64,10 +67,177 @@ pub struct ProjectResolution {
 }
 
 pub fn resolve_project<'a>(
-    _event: &'a mut HookEvent,
-    _scope: EpochScope,
-    _hub_machine: &'a str,
-    _reads: &'a dyn ProjectReads,
+    event: &'a mut HookEvent,
+    scope: EpochScope,
+    hub_machine: &'a str,
+    reads: &'a dyn ProjectReads,
 ) -> BoxFut<'a, Result<ProjectResolution, DispatchError>> {
-    Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    Box::pin(async move {
+        let machine = match scope {
+            EpochScope::Local => hub_machine.to_owned(),
+            EpochScope::Remote(machine) => machine.to_string(),
+        };
+        if matches!(scope, EpochScope::Remote(_)) {
+            event.project_id = None;
+            event.data.remove("project_id");
+        } else if let Some(project) = nonempty(event.project_id.as_deref())
+            .or_else(|| nonempty(event.data.get("project_id").and_then(Value::as_str)))
+        {
+            let project = project.to_owned();
+            return apply(event, Some(project), ProjectSource::Explicit);
+        }
+        let candidates = [
+            (
+                ProjectSource::PlatformSession,
+                nonempty(
+                    event
+                        .metadata
+                        .get("_platform_session_id")
+                        .and_then(Value::as_str),
+                ),
+            ),
+            (
+                ProjectSource::TerminalContext,
+                nonempty(
+                    event
+                        .data
+                        .get("terminal_context")
+                        .and_then(|context| context.get("gobby_session_id"))
+                        .and_then(Value::as_str),
+                ),
+            ),
+        ];
+        let mut resolved = None;
+        for (source, hint) in candidates {
+            if let Some(hint) = hint
+                && let Some(project) = bound_project(reads.by_session_id(hint).await?, &machine)
+            {
+                resolved = Some((project, source));
+                break;
+            }
+        }
+        if let Some((project, source)) = resolved {
+            return apply(event, Some(project), source);
+        }
+        if !event.session_id.is_empty() {
+            if let Some(project) = bound_project(reads.cached_session(event).await?, &machine) {
+                return apply(event, Some(project), ProjectSource::ExistingSession);
+            }
+            if let Some(project) = bound_project(reads.active_session(event).await?, &machine) {
+                return apply(event, Some(project), ProjectSource::ExistingSession);
+            }
+            if let Some(project) = bound_project(reads.recover_session(event).await?, &machine) {
+                return apply(event, Some(project), ProjectSource::ExistingSession);
+            }
+        }
+        let cwd = nonempty(event.cwd.as_deref())
+            .or_else(|| nonempty(event.data.get("cwd").and_then(Value::as_str)));
+        let root = cwd.is_some_and(|cwd| {
+            let path = Path::new(cwd);
+            path.is_absolute() && path.parent().is_none()
+        });
+        if matches!(scope, EpochScope::Remote(_)) {
+            if root {
+                return apply(event, None, ProjectSource::Skipped);
+            }
+            let rows = reads.checkouts(&machine).await?;
+            let matched = cwd.and_then(|cwd| {
+                let target = lexical_path(cwd);
+                rows.into_iter()
+                    .filter_map(|row| {
+                        let root = lexical_path(&row.root_path);
+                        let depth = root.components().count();
+                        (depth > 0 && target.starts_with(&root)).then_some((depth, row.project_id))
+                    })
+                    .reduce(|best, candidate| {
+                        if candidate.0 > best.0 {
+                            candidate
+                        } else {
+                            best
+                        }
+                    })
+                    .map(|(_, project)| project)
+            });
+            return match matched {
+                Some(project) => apply(event, Some(project), ProjectSource::Cwd),
+                None => Err(DispatchError::NodeCheckoutUnavailable {
+                    machine_id: machine,
+                }),
+            };
+        }
+        if root {
+            let project = reads.current_context().await?;
+            let source = if project.is_some() {
+                ProjectSource::CurrentContext
+            } else {
+                ProjectSource::Skipped
+            };
+            return apply(event, project, source);
+        }
+        let project = reads.local_project(cwd).await?;
+        apply(event, project, ProjectSource::Cwd)
+    })
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn bound_project(row: Option<ProjectSession>, machine: &str) -> Option<String> {
+    let row = row?;
+    if machine.is_empty() || row.machine_id.as_deref() != Some(machine) {
+        return None;
+    }
+    nonempty(row.project_id.as_deref()).map(str::to_owned)
+}
+
+fn apply(
+    event: &mut HookEvent,
+    project: Option<String>,
+    source: ProjectSource,
+) -> Result<ProjectResolution, DispatchError> {
+    let project = project
+        .map(|project| {
+            project
+                .parse()
+                .map(|id| (id, project))
+                .map_err(|_| DispatchError::ProjectUnavailable {
+                    reason: "invalid resolved project id".into(),
+                })
+        })
+        .transpose()?;
+    let project = match project {
+        Some((id, project)) => {
+            event
+                .data
+                .insert("project_id".into(), Value::String(project.clone()));
+            event.project_id = Some(project);
+            PassProject::Project(id)
+        }
+        None => {
+            event.project_id = None;
+            event.data.remove("project_id");
+            PassProject::GlobalOnly
+        }
+    };
+    Ok(ProjectResolution { project, source })
+}
+
+/// Lexical path normalization only; remote paths never touch the hub filesystem.
+fn lexical_path(value: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for component in Path::new(value).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(path.components().next_back(), Some(Component::Normal(_))) {
+                    path.pop();
+                } else if !path.has_root() {
+                    path.push(component);
+                }
+            }
+            component => path.push(component),
+        }
+    }
+    path
 }

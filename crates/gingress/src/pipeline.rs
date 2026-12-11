@@ -47,7 +47,10 @@ impl std::fmt::Display for DispatchError {
                 write!(
                     f,
                     "Daemon {status}: {}",
-                    reason.as_deref().unwrap_or("Unknown")
+                    reason
+                        .as_deref()
+                        .filter(|reason| !reason.is_empty())
+                        .unwrap_or("Unknown")
                 )
             }
         }
@@ -55,3 +58,15 @@ impl std::fmt::Display for DispatchError {
 }
 
 impl std::error::Error for DispatchError {}
+
+fn json_truthy(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}

@@ -1,10 +1,13 @@
 //! Per-manager state for deferred Claude compaction deliveries.
 
-use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
-use gobby_workflows::event::HookEvent;
-use time::OffsetDateTime;
+use std::collections::HashMap;
 
-use super::DispatchError;
+use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
+use serde_json::Value;
+use time::{Duration, OffsetDateTime};
+
+use super::{DispatchError, json_truthy};
 
 /// A guarded transcript scan always visits records in reverse write order.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,18 +41,178 @@ pub struct CompactionRoute {
 
 #[derive(Default)]
 pub struct CompactionOwnership {
-    _reserved: (),
+    sessions: HashMap<(Option<String>, String), SessionState>,
+}
+
+#[derive(Default)]
+struct SessionState {
+    pre: Option<HookEvent>,
+    start: Option<HookEvent>,
+    post: Option<HookEvent>,
+    held_since: Option<OffsetDateTime>,
+    verified: Option<String>,
+    unknown_since: Option<OffsetDateTime>,
+    manual_pre_ran: bool,
+}
+
+const GRACE: Duration = Duration::seconds(120);
+
+fn main_claude(event: &HookEvent) -> bool {
+    event.source == SessionSource::Claude
+        && !event
+            .metadata
+            .get("_compaction_settled")
+            .is_some_and(json_truthy)
+        && !claude_subagent(event)
+}
+
+pub(super) fn claude_subagent(event: &HookEvent) -> bool {
+    event.source == SessionSource::Claude
+        && (event.data.get("agent_id").is_some_and(json_truthy)
+            || event
+                .data
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| {
+                    std::path::Path::new(path)
+                        .components()
+                        .any(|part| part.as_os_str() == "subagents")
+                }))
+}
+
+fn has_transcript(event: &HookEvent) -> bool {
+    event
+        .data
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .is_some_and(|path| !path.is_empty())
 }
 
 impl CompactionOwnership {
     pub fn route<'a>(
         &'a mut self,
-        _event: &'a mut HookEvent,
-        _scope: EpochScope,
-        _received_at: OffsetDateTime,
-        _reader: &'a dyn CompactionReader,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+        received_at: OffsetDateTime,
+        reader: &'a dyn CompactionReader,
     ) -> BoxFut<'a, Result<CompactionRoute, DispatchError>> {
-        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+        Box::pin(async move {
+            if !main_claude(event) {
+                return Ok(CompactionRoute::default());
+            }
+            let remote = match scope {
+                EpochScope::Local => None,
+                EpochScope::Remote(machine) => Some(machine.to_string()),
+            };
+            let key = (remote, event.session_id.clone());
+            let compaction = matches!(
+                event.event_type,
+                HookEventType::PreCompact | HookEventType::PostCompact
+            ) || (event.event_type == HookEventType::SessionStart
+                && event.data.get("source").and_then(Value::as_str) == Some("compact"));
+            if compaction {
+                let state = match self.sessions.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let baseline = if matches!(scope, EpochScope::Remote(_)) {
+                            None
+                        } else if has_transcript(event) {
+                            reader.scan(event, BoundaryQuery::Newest).await?
+                        } else {
+                            Some(BoundaryScan {
+                                newest: None,
+                                fresh: false,
+                            })
+                        };
+                        let state = match baseline {
+                            Some(scan) => SessionState {
+                                verified: scan.newest,
+                                ..Default::default()
+                            },
+                            None => SessionState {
+                                unknown_since: Some(received_at.saturating_sub(
+                                    Duration::nanoseconds(i64::from(
+                                        received_at.nanosecond() % 1_000_000,
+                                    )),
+                                )),
+                                ..Default::default()
+                            },
+                        };
+                        entry.insert(state)
+                    }
+                };
+                if event.event_type == HookEventType::PreCompact
+                    && event
+                        .data
+                        .get("trigger")
+                        .is_some_and(|trigger| trigger.as_str() != Some("auto"))
+                {
+                    state.manual_pre_ran = true;
+                    return Ok(CompactionRoute::default());
+                }
+                match event.event_type {
+                    HookEventType::PreCompact => state.pre = Some(event.clone()),
+                    HookEventType::SessionStart => state.start = Some(event.clone()),
+                    HookEventType::PostCompact => state.post = Some(event.clone()),
+                    _ => return Ok(CompactionRoute::default()),
+                }
+                state.held_since = Some(received_at);
+                return Ok(CompactionRoute {
+                    held: true,
+                    replays: vec![],
+                });
+            }
+            let Some(state) = self.sessions.get_mut(&key) else {
+                return Ok(CompactionRoute::default());
+            };
+            let Some(held_since) = state.held_since else {
+                return Ok(CompactionRoute::default());
+            };
+            let waiting = received_at - held_since < GRACE;
+            // A remote path can coincide with a readable hub path. Do not pass
+            // it to the local guarded reader under any circumstances.
+            let scan = if matches!(scope, EpochScope::Local) && has_transcript(event) {
+                let query = state.unknown_since.map_or_else(
+                    || BoundaryQuery::After(state.verified.clone()),
+                    BoundaryQuery::Since,
+                );
+                reader.scan(event, query).await?
+            } else {
+                None
+            };
+            let Some(scan) = scan.filter(|scan| scan.fresh || !waiting) else {
+                if waiting {
+                    event
+                        .metadata
+                        .insert("_compaction_hold_open".into(), Value::Bool(true));
+                }
+                return Ok(CompactionRoute::default());
+            };
+            let pre = state.pre.take().filter(|_| !state.manual_pre_ran);
+            let lifecycle = [pre, state.start.take(), state.post.take()];
+            state.held_since = None;
+            state.manual_pre_ran = false;
+            state.unknown_since = None;
+            state.verified = scan.newest.or_else(|| state.verified.take());
+            let replays = if scan.fresh {
+                lifecycle
+                    .into_iter()
+                    .flatten()
+                    .map(|mut event| {
+                        event
+                            .metadata
+                            .insert("_compaction_settled".into(), Value::Bool(true));
+                        event
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            Ok(CompactionRoute {
+                held: false,
+                replays,
+            })
+        })
     }
 }
 
@@ -69,8 +232,49 @@ impl CompactionReader for UnboundCompactionReader {
 /// Scan reverse-ordered lines from the owner-provided guarded handle. This is
 /// path-free, stops at the known baseline or older timestamp, and adds no scan cap.
 pub fn scan_boundary_records(
-    _lines: impl IntoIterator<Item = std::io::Result<Vec<u8>>>,
-    _query: BoundaryQuery,
+    lines: impl IntoIterator<Item = std::io::Result<Vec<u8>>>,
+    query: BoundaryQuery,
 ) -> Result<Option<BoundaryScan>, DispatchError> {
-    Err(DispatchError::SeamUnavailable)
+    let mut scan = BoundaryScan {
+        newest: None,
+        fresh: false,
+    };
+    for line in lines {
+        let Ok(line) = line else { return Ok(None) };
+        const MARKER: &[u8] = b"\"compact_boundary\"";
+        if !line.windows(MARKER.len()).any(|window| window == MARKER) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if record.get("subtype").and_then(Value::as_str) != Some("compact_boundary") {
+            continue;
+        }
+        let Some(id) = record.get("uuid").and_then(Value::as_str) else {
+            continue;
+        };
+        if scan.newest.is_none() {
+            scan.newest = Some(id.to_owned());
+        }
+        match &query {
+            BoundaryQuery::Newest => break,
+            BoundaryQuery::After(baseline) if baseline.as_deref() == Some(id) => break,
+            BoundaryQuery::Since(since)
+                if record
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+                    .is_some_and(|stamp| {
+                        i128::from(stamp.timestamp()) * 1_000_000_000
+                            + i128::from(stamp.timestamp_subsec_nanos())
+                            < since.unix_timestamp_nanos()
+                    }) =>
+            {
+                break;
+            }
+            _ => scan.fresh = true,
+        }
+    }
+    Ok(Some(scan))
 }
