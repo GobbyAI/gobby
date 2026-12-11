@@ -2516,6 +2516,7 @@ dependencies = [
  "time",
  "tokio",
  "tower-service",
+ "tracing",
  "url",
  "winapi-util",
 ]

@@ -1,8 +1,17 @@
 //! Dormant model-capability maintenance, exercised only with synthetic catalog data.
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use gobby_ai::providers::capabilities::{
+    CapabilityCoordinator,
+    collectors::{
+        CapabilityCollector, CapabilityModel, CollectorFailure, CollectorRegistry, SourceSpec,
+    },
+    coverage::{AuditFailure, Candidate, CoverageAudit, CoverageAuditor, CoverageInput},
+};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
@@ -78,35 +87,216 @@ async fn insert_model(pool: &Pool, provider: &str, name: &str) {
     ).await.unwrap();
 }
 
-// The branch has no dormant coordinator yet. This test-local adapter expresses
-// its current unavailable behavior; green replaces these bodies with calls to
-// the real coordinator and collector/audit injection, retaining assertions.
-struct Maintenance<'a> {
-    _pool: &'a Arc<Pool>,
+struct ScriptedCollector {
+    sources: Mutex<Vec<SourceSpec>>,
+    next: Mutex<Option<BoxFut<'static, Value>>>,
 }
 
-impl<'a> Maintenance<'a> {
-    fn new(pool: &'a Arc<Pool>) -> Self {
-        Self { _pool: pool }
+impl ScriptedCollector {
+    fn new() -> Self {
+        Self {
+            sources: Mutex::new(vec![SourceSpec {
+                key: "provider-api".into(),
+                url: None,
+                required: true,
+            }]),
+            next: Mutex::new(None),
+        }
+    }
+}
+
+impl CapabilityCollector for ScriptedCollector {
+    fn sources(&self) -> Vec<SourceSpec> {
+        self.sources.lock().unwrap().clone()
     }
 
-    async fn prepare(&self, _clock: &str, _before_publish: BoxFut<'_, ()>) -> bool {
-        false
+    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
+        let next = self
+            .next
+            .lock()
+            .unwrap()
+            .take()
+            .expect("scripted collector outcome");
+        Box::pin(async move {
+            let outcome = next.await;
+            if let Some(error) = outcome.get("error") {
+                return Err(CollectorFailure {
+                    source_key: error["source_key"].as_str().map(str::to_owned),
+                });
+            }
+            Ok(outcome["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|model| {
+                    let id = model.as_str().unwrap();
+                    CapabilityModel::new(id.into(), id.into())
+                })
+                .collect())
+        })
+    }
+}
+
+#[derive(Default)]
+struct AuditProbe {
+    calls: AtomicUsize,
+    fail: AtomicBool,
+}
+
+impl CoverageAudit for AuditProbe {
+    fn audit(&self) -> BoxFut<'_, Result<(), AuditFailure>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                Err(AuditFailure)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+struct Maintenance {
+    coordinator: CapabilityCoordinator,
+    seed_clock: Arc<Mutex<DateTime<Utc>>>,
+    recollect_clock: Arc<Mutex<Duration>>,
+    collectors: BTreeMap<&'static str, Arc<ScriptedCollector>>,
+    auditor: CoverageAuditor,
+    audit_probe: Arc<AuditProbe>,
+}
+
+impl Maintenance {
+    fn new(pool: &Arc<Pool>) -> Self {
+        let seed_clock = Arc::new(Mutex::new(SEED_CLOCK.parse().unwrap()));
+        let recollect_clock = Arc::new(Mutex::new(Duration::ZERO));
+        let collectors: BTreeMap<_, _> = ["codex", "droid"]
+            .into_iter()
+            .map(|provider| (provider, Arc::new(ScriptedCollector::new())))
+            .collect();
+        let registry: CollectorRegistry = collectors
+            .iter()
+            .map(|(provider, collector)| {
+                (
+                    provider.to_string(),
+                    collector.clone() as Arc<dyn CapabilityCollector>,
+                )
+            })
+            .collect();
+        let audit_probe = Arc::new(AuditProbe::default());
+        let coordinator = CapabilityCoordinator::new(
+            pool.clone(),
+            registry,
+            {
+                let clock = seed_clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            },
+            {
+                let clock = recollect_clock.clone();
+                Arc::new(move || *clock.lock().unwrap())
+            },
+            Some(audit_probe.clone()),
+        );
+        Self {
+            coordinator,
+            seed_clock,
+            recollect_clock,
+            collectors,
+            auditor: CoverageAuditor::default(),
+            audit_probe,
+        }
     }
 
-    async fn refresh(&self, _provider: &str, _at: f64, _collector: BoxFut<'_, Value>) -> bool {
-        false
+    fn add_source(&self, provider: &str, key: &str, required: bool) {
+        self.collectors[provider]
+            .sources
+            .lock()
+            .unwrap()
+            .push(SourceSpec {
+                key: key.into(),
+                url: None,
+                required,
+            });
     }
 
-    async fn audit(&self, _input: Value) -> Vec<Value> {
-        Vec::new()
+    async fn prepare(&self, clock: &str, before_publish: BoxFut<'_, ()>) -> bool {
+        *self.seed_clock.lock().unwrap() = clock.parse().unwrap();
+        self.coordinator
+            .prepare_with_seed_hook(before_publish)
+            .await
+    }
+
+    async fn refresh(&self, provider: &str, at: f64, collector: BoxFut<'static, Value>) -> bool {
+        *self.recollect_clock.lock().unwrap() = Duration::from_secs_f64(at);
+        if let Some(script) = self.collectors.get(provider) {
+            *script.next.lock().unwrap() = Some(collector);
+        }
+        self.coordinator.refresh_provider(provider).await
+    }
+
+    async fn audit(&self, input: Value) -> Vec<Value> {
+        let provider = input["provider"].as_str().unwrap();
+        let matrix = input["matrix_resolved"].as_array();
+        let mut models: Vec<_> = input["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| Candidate {
+                provider: provider.into(),
+                model: model.as_str().unwrap().into(),
+                context_length: matrix
+                    .is_some_and(|items| items.contains(model))
+                    .then_some(1),
+            })
+            .collect();
+        if let Some(namespace) = input["local_namespace"].as_str() {
+            models.push(Candidate {
+                provider: namespace.into(),
+                model: "synthetic-local".into(),
+                context_length: None,
+            });
+        }
+        let registry_context = input["registry_resolved"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|model| (model.as_str().unwrap().into(), 1))
+            .collect();
+        let aliases = input["aliases"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(model, target)| {
+                (
+                    (provider.into(), model.clone()),
+                    target.as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        let excluded = input["excluded"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|model| (provider.into(), model.as_str().unwrap().into()))
+            .collect();
+        self.auditor
+            .audit(&CoverageInput {
+                models,
+                registry_context,
+                aliases,
+                excluded,
+            })
+            .iter()
+            .map(|notice| serde_json::to_value(notice).unwrap())
+            .collect()
     }
 
     fn audit_calls(&self) -> usize {
-        0
+        self.audit_probe.calls.load(Ordering::SeqCst)
     }
 
-    fn fail_audit(&self) {}
+    fn fail_audit(&self) {
+        self.audit_probe.fail.store(true, Ordering::SeqCst);
+    }
 }
 
 fn success(model: &str) -> Value {
@@ -179,17 +369,18 @@ async fn capability_seed_and_cooldown_match_python() {
     }
     assert_eq!(model_names(&pool, "claude").await, ["claude-live-model"]);
     let expected = vector("refresh_provider_cooldown");
-    let collections = AtomicUsize::new(0);
+    let collections = Arc::new(AtomicUsize::new(0));
     for request in expected["expect"]["result"]["requests"].as_array().unwrap() {
         let provider = request["provider"].as_str().unwrap();
         let at = request["at"].as_f64().unwrap();
+        let counter = collections.clone();
         assert_eq!(
             service
                 .refresh(
                     provider,
                     at,
-                    Box::pin(async {
-                        collections.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
                         success("model-a")
                     })
                 )
@@ -302,13 +493,14 @@ async fn capability_parallel_publications_count_attempts_under_one_lock() {
     let pool = pool(database.url());
     let first = Maintenance::new(&pool);
     let second = Maintenance::new(&pool);
-    let held = Barrier::new(2);
+    let held = Arc::new(Barrier::new(2));
+    let second_held = held.clone();
     let both = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             first.refresh(
                 "codex",
                 100.0,
-                Box::pin(async {
+                Box::pin(async move {
                     held.wait().await;
                     success("model-a")
                 })
@@ -316,8 +508,8 @@ async fn capability_parallel_publications_count_attempts_under_one_lock() {
             second.refresh(
                 "codex",
                 100.0,
-                Box::pin(async {
-                    held.wait().await;
+                Box::pin(async move {
+                    second_held.wait().await;
                     success("model-b")
                 })
             ),
@@ -348,6 +540,7 @@ async fn capability_failures_keep_last_good_and_store_fixed_reason() {
     let pool = pool(database.url());
     let service = Maintenance::new(&pool);
     insert_model(&pool, "codex", "model-kept").await;
+    service.add_source("codex", "local-cache", false);
     pool.get().await.unwrap().execute(
         "INSERT INTO provider_capability_refresh_state (provider, source_key, state, attempts, generation) VALUES ('codex', 'provider-api', 'ok', 1, 1), ('codex', 'local-cache', 'ok', 1, 1)", &[],
     ).await.unwrap();
