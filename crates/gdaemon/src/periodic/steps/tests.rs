@@ -1,10 +1,12 @@
 //! The static table against the loop list it is written from.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::{groups, python_rule};
+use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{GroupSpec, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
@@ -141,4 +143,62 @@ fn table_equals_the_loop_list() {
     for (actual, expected) in actual.iter().zip(&expected) {
         assert_eq!(actual, expected, "the table row equals its loop-list group");
     }
+}
+
+#[test]
+fn native_cuts_match_the_loop_list() {
+    let list: Value = serde_json::from_str(LOOP_LIST).expect("the loop list parses");
+    let groups = list["groups"].as_array().expect("the loop list has groups");
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: None,
+        clock: None,
+    };
+    let mut failures = Vec::new();
+    for entry in NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.family.is_some() || entry.cut.is_some())
+    {
+        let key = format!("{}/{}", entry.group, entry.step);
+        let matching: Vec<_> = groups
+            .iter()
+            .filter(|group| group["group"] == entry.group)
+            .flat_map(|group| group["segments"].as_array().into_iter().flatten())
+            .flat_map(|segment| segment["steps"].as_array().into_iter().flatten())
+            .filter(|step| step["step"] == entry.step)
+            .collect();
+        let [listed] = matching.as_slice() else {
+            failures.push(format!(
+                "{key}: expected one loop-list entry, found {}",
+                matching.len()
+            ));
+            continue;
+        };
+        if listed["owner"].as_str().is_none_or(str::is_empty) {
+            failures.push(format!("{key}: loop-list owner is missing"));
+        }
+        let ledger_cut = listed["cut"].as_str().filter(|id| !id.is_empty());
+        if ledger_cut.is_none() {
+            failures.push(format!("{key}: loop-list cut is missing"));
+        }
+        let Some(cut) = &entry.cut else {
+            failures.push(format!("{key}: native entry has no cut"));
+            continue;
+        };
+        if ledger_cut.is_some_and(|id| id != cut.id) {
+            failures.push(format!(
+                "{key}: native cut {:?} differs from loop-list cut {ledger_cut:?}",
+                cut.id
+            ));
+        }
+        if !(cut.active)(cut.id, &context) {
+            failures.push(format!(
+                "{key}: predicate rejects its declared cut {:?}",
+                cut.id
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
