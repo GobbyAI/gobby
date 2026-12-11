@@ -241,3 +241,16 @@ fn inspect_nested_clone_path_refuses() {
         ))
     );
 }
+
+#[test]
+fn inspect_case_variant_worktree_path_keeps_caller_spelling() {
+    let f = Fixture::new();
+    let linked = f.linked();
+    let variant = linked.with_file_name("LINKED");
+    let expected = if variant.exists() {
+        format!("Path is not a linked worktree: {}", variant.display())
+    } else {
+        format!("Worktree path does not exist: {}", variant.display())
+    };
+    assert_eq!(f.inspect(WorkspaceMode::Worktree, &variant), Err(expected));
+}
