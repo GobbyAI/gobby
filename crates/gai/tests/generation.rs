@@ -829,3 +829,90 @@ async fn generation_image_bounds_precede_provider_io() {
     );
     replay(&recording, &generation_values(&[]), json!({})).await;
 }
+
+/// Holds every sealed-key open far past the test's total budget: a synthetic stand-in for a
+/// slow adapter initialization, with no credential behind it.
+struct HeldSecrets;
+
+impl SecretSource for HeldSecrets {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(SecretError::InvalidToken)
+        })
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn total_timeout_bounds_adapter_initialization() {
+    const ENDPOINT: &str = "synthetic-held-init";
+    const MODEL: &str = "synthetic-held-init-model";
+    const REFERENCE: &str = "$secret:synthetic-held-init";
+    let prefix = format!("ai.generation.endpoints.{ENDPOINT}");
+    let key = format!("{prefix}.api_key");
+    let document = serde_json::from_value(json!({
+        "desired_values": {},
+        "active_values": {
+            (format!("{prefix}.api_base")): "https://synthetic-held-init.example.test/v1",
+            (format!("{prefix}.wire_api")): "responses",
+            (format!("{prefix}.model")): MODEL,
+            (key.clone()): REFERENCE,
+        },
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {
+            (key): {"reference": REFERENCE, "fingerprint": "fp-held", "sealed": "seal-held"},
+        },
+    }))
+    .expect("active state document");
+    let snapshot = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: 41,
+            document,
+        },
+        "generation-fixture",
+    )
+    .expect("held endpoint config snapshot");
+    let (_, config) = watch::channel(Some(Arc::new(snapshot)));
+    let state = AiState::new(
+        config,
+        Arc::new(HeldSecrets),
+        Arc::new(RecordingHost::default()),
+    );
+    let service = gobby_ai::llm::TextGenerationService::new(state);
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        service.generate_result(gobby_ai::llm::TextGenerationRequest {
+            provider: Some(format!("endpoint:{ENDPOINT}")),
+            model: Some(MODEL.into()),
+            prompt: PROMPT.into(),
+            total_timeout_seconds: Some(1.0),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            &result,
+            Ok(Err(gobby_ai::llm::GenerationError::Failed(message)))
+                if message == "Text generation exceeded total timeout (1s)"
+        ),
+        "a held adapter initialization ends at the total timeout: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the total timeout bounds adapter initialization: {elapsed:?}"
+    );
+}
