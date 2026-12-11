@@ -1,6 +1,7 @@
 //! Red 9b: test-owned mirror of the node-aware observer read seam. Every read is scripted and
 //! recorded; nothing opens a file, a socket, a subprocess or a database.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gobby_core::route_family::BoxFut;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::lifecycle_fixtures::{ObservationKind, ObserverResult, Observers, hook};
 
 pub use gobby_workflows::engine::observers::{
-    ContextConfig, ObserverReads, Read, SessionRow, VariableMutator,
+    ContextConfig, ObserverReads, Read, SessionRow, TaskLink, TaskRow, VariableMutator,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +32,14 @@ pub enum ReadCall {
     Subset {
         keys: Vec<String>,
     },
+    /// A stored task read by id.
+    Task {
+        id: String,
+    },
+    /// The session's claimed-task list.
+    ClaimedTasks,
+    /// The session's task links.
+    TaskLinks,
 }
 
 pub struct ScriptedReads {
@@ -44,6 +53,10 @@ pub struct ScriptedReads {
     pub mutate: Read<()>,
     /// `Available` answers a subset from `stored`; anything else is answered as scripted.
     pub subset: Read<()>,
+    /// Each task read's answer by id; an id not listed is `Missing`.
+    pub tasks: HashMap<String, Read<TaskRow>>,
+    pub claimed_tasks: Read<Vec<TaskRow>>,
+    pub task_links: Read<Vec<TaskLink>>,
     pub calls: Mutex<Vec<ReadCall>>,
     /// Every session id a read was asked for, in order.
     pub asked: Mutex<Vec<Uuid>>,
@@ -59,6 +72,9 @@ impl Default for ScriptedReads {
             stored: Mutex::new(Map::new()),
             mutate: Read::Available(()),
             subset: Read::Available(()),
+            tasks: HashMap::new(),
+            claimed_tasks: Read::Missing,
+            task_links: Read::Missing,
             calls: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
         }
@@ -187,6 +203,29 @@ impl ObserverReads for ScriptedReads {
                     .filter_map(|key| Some(((*key).to_owned(), stored.get(*key)?.clone())))
                     .collect(),
             )
+        })
+    }
+
+    fn task<'a>(&'a self, task_id: &'a str) -> BoxFut<'a, Read<TaskRow>> {
+        Box::pin(async move {
+            self.record(ReadCall::Task { id: task_id.into() });
+            self.tasks.get(task_id).cloned().unwrap_or(Read::Missing)
+        })
+    }
+
+    fn claimed_tasks_of<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskRow>>> {
+        Box::pin(async move {
+            self.ask(session_id);
+            self.record(ReadCall::ClaimedTasks);
+            self.claimed_tasks.clone()
+        })
+    }
+
+    fn session_task_links<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskLink>>> {
+        Box::pin(async move {
+            self.ask(session_id);
+            self.record(ReadCall::TaskLinks);
+            self.task_links.clone()
         })
     }
 }

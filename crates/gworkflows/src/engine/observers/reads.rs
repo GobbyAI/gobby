@@ -1,11 +1,12 @@
 //! The node-aware read seam the native observers read through. Every external fact an
 //! observer consults (the stored session row, the live terminal registry, a provider
-//! transcript, the handoff configuration) arrives here, so the observers themselves
-//! open no file, socket, subprocess or database. The one locked session-variable mutation an
-//! observer makes goes through here as well.
+//! transcript, the handoff configuration, the stored tasks and their session links) arrives
+//! here, so the observers themselves open no file, socket, subprocess or database. The one
+//! locked session-variable mutation an observer makes goes through here as well.
 
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// A read's outcome: the value, an absent row or file, or a read that failed.
@@ -39,6 +40,30 @@ pub struct ContextConfig {
     pub extended_warn_tokens: Option<i64>,
     pub extended_block_tokens: Option<i64>,
     pub warn_every_tool_calls: Option<i64>,
+}
+
+/// The stored task fields the observers read (storage/tasks/_models.py:218-352). `labels`
+/// and `additional_skills` are the decoded JSON as stored; a stored `Task` carries no
+/// `state` payload, so the claim predicates read these columns alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TaskRow {
+    pub id: String,
+    pub seq_num: Option<i64>,
+    pub claimed_by_session_id: Option<String>,
+    pub closed_at: Option<OffsetDateTime>,
+    pub is_escalated: bool,
+    pub escalated_at: Option<OffsetDateTime>,
+    pub labels: Option<Value>,
+    pub additional_skills: Option<Value>,
+    pub validation_criteria: Option<String>,
+    pub category: Option<String>,
+}
+
+/// One session-task link (storage/session_tasks.py:193-217).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskLink {
+    pub action: String,
+    pub link_created_at: Option<OffsetDateTime>,
 }
 
 /// The locked mutation `mutate_variables` runs over the stored keys; `true` writes them back.
@@ -79,6 +104,15 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 ///   (workflows/state_manager.py:520-525): the stored values of `keys` layered over the
 ///   project's variable defaults (:527-534), absent keys left out. `Unavailable` is a store
 ///   that raised.
+/// - `task(task_id)` is `LocalTaskManager.get_task(task_id)`: `Missing` for the
+///   `TaskNotFoundError`, `ValueError` and `KeyError` the reconcile reads as no task
+///   (workflows/observers.py:331-342), `Unavailable` for a store that raised anything else.
+/// - `claimed_tasks_of(session_id)` is `list_tasks(claimed_by_session_id=session_id)` with
+///   its defaults (storage/tasks/_manager.py:380-431): at most 50 tasks, in its hierarchical
+///   order. `Unavailable` is a store that raised.
+/// - `session_task_links(session_id)` is `SessionTaskManager.get_session_tasks(session_id)`
+///   (storage/session_tasks.py:193-217): each link's action and its `created_at`, newest
+///   first. `Unavailable` is a store that raised.
 pub trait ObserverReads: Send + Sync {
     fn session<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<SessionRow>>;
     fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<bool>>;
@@ -95,4 +129,7 @@ pub trait ObserverReads: Send + Sync {
         session_id: Uuid,
         keys: &'a [&'a str],
     ) -> BoxFut<'a, Read<Map<String, Value>>>;
+    fn task<'a>(&'a self, task_id: &'a str) -> BoxFut<'a, Read<TaskRow>>;
+    fn claimed_tasks_of<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskRow>>>;
+    fn session_task_links<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskLink>>>;
 }
