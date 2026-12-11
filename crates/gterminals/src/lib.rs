@@ -18,13 +18,16 @@ pub mod family;
 pub mod frames;
 pub mod hold;
 pub mod host;
+pub mod inventory;
 pub mod leases;
 pub mod native_write;
 pub mod reconcile;
 pub mod repository;
+pub mod turn_observer;
 mod workspace;
 pub mod write;
 pub mod write_api;
+pub mod ws;
 pub mod ws_protocol;
 
 pub use workspace::occupancy::{OWNER_PROBE_BOUND, SpawnOwners, Uncertain};

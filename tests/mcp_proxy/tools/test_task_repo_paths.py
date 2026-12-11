@@ -386,6 +386,44 @@ def test_resolve_task_repo_path_rejects_unregistered_external_path(
     assert clone_manager.calls == [{"status": "active", "limit": 1000}]
 
 
+def test_resolve_task_repo_path_confines_parent_components_to_the_real_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `..` inside the root keeps its spelling; one that leaves the root is refused.
+
+    The Rust port pins the same vectors in crates/gtasks/tests/detail.rs.
+    """
+    task_repo = tmp_path / "task-repo"
+    (task_repo / "inner" / "deeper").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (task_repo / "escape").symlink_to(outside, target_is_directory=True)
+    task = SimpleNamespace(id="task-1", project_id="task-project", parent_task_id=None)
+    monkeypatch.setattr(task_repo_paths, "LocalWorktreeManager", lambda _db: _IsolationManager([]))
+    monkeypatch.setattr(task_repo_paths, "LocalCloneManager", lambda _db: _IsolationManager([]))
+    project_manager = cast("LocalProjectManager", _project_manager(task_repo, monkeypatch))
+
+    def resolve(project_path: Path) -> str | None:
+        return resolve_task_repo_path(
+            task_manager=cast("LocalTaskManager", _task_manager()),
+            project_manager=project_manager,
+            task=cast("Task", task),
+            project_path=str(project_path),
+        )
+
+    in_root = task_repo / "inner/../inner/deeper"
+    assert resolve(in_root) == str(in_root)
+    with pytest.raises(RepoPathValidationError) as escaped:
+        resolve(task_repo / "../outside")
+    assert str(escaped.value) == (
+        "project_path is outside the task project repo and registered "
+        "task/ancestor worktree or clone paths"
+    )
+    with pytest.raises(RepoPathValidationError) as linked:
+        resolve(task_repo / "escape/..")
+    assert str(linked.value) == (f"project_path contains symlink component: {task_repo / 'escape'}")
+
+
 def _checkout_task(
     temp_db: HubDatabase, project_id: str
 ) -> tuple[LocalTaskManager, LocalProjectManager, SimpleNamespace]:

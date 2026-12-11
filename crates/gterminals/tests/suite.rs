@@ -35,5 +35,8 @@ mod write_route;
 #[path = "write_runtimes.rs"]
 mod write_runtimes;
 
+#[path = "ws_effects.rs"]
+mod ws_effects;
+
 #[path = "ws_golden.rs"]
 mod ws_golden;

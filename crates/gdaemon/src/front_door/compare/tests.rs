@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use futures_util::FutureExt as _;
-
 use super::*;
 use crate::front_door::tests::{hold_blocking_thread, one_blocking_thread};
 

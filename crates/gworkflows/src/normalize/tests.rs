@@ -13,6 +13,8 @@ mod normalize_support;
 
 // The pair 6 entries are crate-private, so only the unit tests replay them. Declaring
 // the pair 6 support here keeps it out of the integration target, which cannot use it.
+#[path = "tests/mcp_wrapper.rs"]
+mod mcp_wrapper;
 #[path = "../../tests/normalize_support/pair6.rs"]
 mod normalize_pair6;
 #[path = "tests/pair10.rs"]
@@ -23,6 +25,8 @@ mod pair6;
 mod pair6_hand;
 #[path = "tests/pair8_hand.rs"]
 mod pair8_hand;
+#[path = "tests/tools.rs"]
+mod tools;
 
 use normalize_support::fixture::{self, Call, Route};
 

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "terminal-ws.inventory.backend-down-keyless",
+      "surface": "HTTP GET /api/terminals",
+      "behaviour": "With the terminal_ws row Native and the Python backend down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row claims GET /api/terminals and admission refuses the request before any handler, so the backend state is never consulted (TERM-1, ruled by gobby#23088 in message 441180c7). Case terminal_backend_down. Fixture copy (D48): the entry moves into docs/contracts/parity-waivers.json with the activation commit that flips terminal_ws.",
+      "decision": "#25978",
+      "replacement": "A request with a valid credential gets the native inventory page, which reads no Python backend. While the row stays at its Proxy default, Python answers as before, including the typed 503 with retry-after 1 when the backend is down. Residual: a keyless caller probing backend liveness through this route sees 401 under Native; GET /api/health stays the liveness route."
+    }
+  ]
+}

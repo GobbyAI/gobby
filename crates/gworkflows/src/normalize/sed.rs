@@ -13,12 +13,22 @@ use super::shell::{
     contains_unexpanded_shell_reference, looks_file_like, looks_path_target, shell_positional_args,
 };
 use crate::seams::{CheckoutReadError, NodeCheckoutBackend};
-use arguments::{SedOperands, sed_file_operands};
-pub(crate) use program::sed_write_paths;
+pub(crate) use arguments::{SedOperands, sed_file_operands};
+pub(crate) use program::{sed_execution, sed_write_paths};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const SCOPE_UNKNOWN: &str = "_canonical_repo_mutation_scope_unknown";
+
+/// Whether a sed invocation executes its input lines as shell commands, so it consumes
+/// piped text as a shell does.
+pub(crate) fn sed_executes_input(words: &[String]) -> bool {
+    sed_file_operands(words, None, &BTreeMap::new(), false)
+        .programs
+        .iter()
+        .any(|program| sed_execution(program).reads_pattern)
+}
 
 fn scope_unknown(metadata: &ShellSegmentMetadata) -> bool {
     metadata.extra_flag(SCOPE_UNKNOWN)
