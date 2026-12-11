@@ -15,6 +15,20 @@ pub struct CheckoutRow {
 
 /// Every checkout `machine` registered, ordered by `root_path`.
 pub async fn checkouts_for_machine(pool: &Pool, machine: Uuid) -> anyhow::Result<Vec<CheckoutRow>> {
-    let _ = (pool, machine);
-    anyhow::bail!("project_checkouts reader not ported")
+    let client = pool.get().await?;
+    let rows = client
+        .query(
+            "SELECT project_id::text, root_path FROM project_checkouts
+             WHERE machine_id = $1 ORDER BY root_path",
+            &[&machine],
+        )
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(CheckoutRow {
+                project_id: row.try_get(0)?,
+                root_path: row.try_get(1)?,
+            })
+        })
+        .collect()
 }
