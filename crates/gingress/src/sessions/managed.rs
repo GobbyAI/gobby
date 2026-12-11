@@ -1,7 +1,8 @@
 //! Exact managed-run identity gate, before deferred session mutations.
 
 use gobby_core::route_family::BoxFut;
-use gobby_workflows::event::HookEvent;
+use gobby_workflows::event::{HookEvent, HookEventType};
+use serde_json::Value;
 
 use crate::{pipeline::DispatchError, sessions::lookup::BoundSession};
 
@@ -53,9 +54,77 @@ pub enum ManagedDisposition {
 /// Unknown or stale terminal deliveries acknowledge without lifecycle writes.
 /// A matching provisional run must be finalized by its owner before continuing.
 pub fn managed_run_gate<'a>(
-    _event: &'a HookEvent,
-    _identity: Option<ManagedIdentity<'a>>,
-    _owner: &'a dyn ManagedRunOwner,
+    event: &'a HookEvent,
+    identity: Option<ManagedIdentity<'a>>,
+    owner: &'a dyn ManagedRunOwner,
 ) -> BoxFut<'a, Result<ManagedDisposition, DispatchError>> {
-    Box::pin(async { Ok(ManagedDisposition::ContinueUnmanaged) })
+    Box::pin(async move {
+        if !matches!(
+            event.event_type,
+            HookEventType::SessionEnd | HookEventType::Stop | HookEventType::AfterAgent
+        ) {
+            return Ok(ManagedDisposition::ContinueUnmanaged);
+        }
+        let Some(identity) = identity.filter(|identity| !identity.expected_run_id.is_empty())
+        else {
+            return Ok(ManagedDisposition::ContinueUnmanaged);
+        };
+        let Some(supplied) = event
+            .data
+            .get("terminal_context")
+            .and_then(|context| context.get("gobby_agent_run_id"))
+            .and_then(Value::as_str)
+            .filter(|id| canonical_uuid(id))
+        else {
+            return Ok(ManagedDisposition::SkipAmbiguous);
+        };
+        if supplied != identity.expected_run_id {
+            return Ok(ManagedDisposition::SkipStale);
+        }
+        let run = owner
+            .read_run(identity.expected_run_id)
+            .await?
+            .ok_or_else(|| retryable("managed hook run is not durable yet"))?;
+        if let ManagedRunState::Provisional { original_run_id } = run {
+            let original = original_run_id
+                .as_deref()
+                .filter(|id| canonical_uuid(id))
+                .ok_or_else(|| {
+                    retryable("provisional resume is missing its original run identity")
+                })?;
+            owner
+                .finalize_resume(
+                    original,
+                    identity.expected_run_id,
+                    &identity.session.row().id,
+                )
+                .await
+                .map_err(|error| {
+                    retryable(format!(
+                        "provisional resume finalization failed: {}",
+                        error.error_class
+                    ))
+                })?;
+        }
+        Ok(ManagedDisposition::ContinueManaged)
+    })
+}
+
+fn retryable(reason: impl Into<String>) -> DispatchError {
+    DispatchError::ManagedRunRetryable {
+        reason: reason.into(),
+    }
+}
+
+// Python compares the canonical UUID spelling with the input lowercased;
+// identity equality itself remains case-sensitive.
+fn canonical_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
 }
