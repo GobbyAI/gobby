@@ -26,9 +26,13 @@ const B: &str = "85be0fbf-bf64-49fe-bf52-95ca7e79bfa1";
 #[derive(Debug)]
 enum Step {
     Session(String, Option<ProjectSession>),
+    SessionFailure(String, DispatchError),
     Cached(Option<ProjectSession>),
+    CachedFailure(DispatchError),
     Active(Option<ProjectSession>),
+    ActiveFailure(DispatchError),
     Recover(Option<ProjectSession>),
+    RecoverFailure(DispatchError),
     Checkout(String, Vec<ProjectCheckout>),
     Context(Option<String>),
     Local(Option<String>, Result<Option<String>, DispatchError>),
@@ -60,13 +64,17 @@ impl ProjectReads for Reads {
         session_id: &'a str,
     ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
         Box::pin(async move {
-            Ok(self.consume(|step| match step {
+            self.consume(|step| match step {
                 Step::Session(expected, row) => {
                     assert_eq!(session_id, expected);
-                    row.clone()
+                    Ok(row.clone())
+                }
+                Step::SessionFailure(expected, error) => {
+                    assert_eq!(session_id, expected);
+                    Err(error.clone())
                 }
                 other => panic!("unexpected session read {other:?}"),
-            }))
+            })
         })
     }
     fn cached_session<'a>(
@@ -76,10 +84,11 @@ impl ProjectReads for Reads {
         Box::pin(async move {
             assert_eq!(event.session_id, "provider");
             assert_eq!(event.project_id, None);
-            Ok(self.consume(|step| match step {
-                Step::Cached(row) => row.clone(),
+            self.consume(|step| match step {
+                Step::Cached(row) => Ok(row.clone()),
+                Step::CachedFailure(error) => Err(error.clone()),
                 other => panic!("unexpected cache read {other:?}"),
-            }))
+            })
         })
     }
     fn active_session<'a>(
@@ -88,10 +97,11 @@ impl ProjectReads for Reads {
     ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
         Box::pin(async move {
             assert_eq!(event.session_id, "provider");
-            Ok(self.consume(|step| match step {
-                Step::Active(row) => row.clone(),
+            self.consume(|step| match step {
+                Step::Active(row) => Ok(row.clone()),
+                Step::ActiveFailure(error) => Err(error.clone()),
                 other => panic!("unexpected active read {other:?}"),
-            }))
+            })
         })
     }
     fn recover_session<'a>(
@@ -100,10 +110,11 @@ impl ProjectReads for Reads {
     ) -> BoxFut<'a, Result<Option<ProjectSession>, DispatchError>> {
         Box::pin(async move {
             assert_eq!(event.session_id, "provider");
-            Ok(self.consume(|step| match step {
-                Step::Recover(row) => row.clone(),
+            self.consume(|step| match step {
+                Step::Recover(row) => Ok(row.clone()),
+                Step::RecoverFailure(error) => Err(error.clone()),
                 other => panic!("unexpected recovery {other:?}"),
-            }))
+            })
         })
     }
     fn checkouts<'a>(
@@ -352,7 +363,7 @@ fn project_local_root_uses_current_context() {
 }
 
 #[test]
-fn project_local_resolver_error_propagates() {
+fn project_read_terminal_failures_born_passing() {
     let refusal = DispatchError::ProjectUnavailable {
         reason: "synthetic resolver refusal".into(),
     };
@@ -372,4 +383,128 @@ fn project_local_resolver_error_propagates() {
         Err(refusal)
     );
     reads.finished();
+
+    // A missing dormant binding is distinct from a failed candidate read.
+    let reads = Reads::new([Step::SessionFailure(
+        "platform".into(),
+        DispatchError::SeamUnavailable,
+    )]);
+    let mut delivery = hinted_event(HUB);
+    assert_eq!(
+        ready(resolve_project(
+            &mut delivery,
+            EpochScope::Local,
+            HUB,
+            &reads
+        )),
+        Err(DispatchError::SeamUnavailable)
+    );
+    reads.finished();
+    assert_eq!(delivery.project_id, None);
+}
+
+fn failed_candidate_steps() -> [Step; 5] {
+    let failure = DispatchError::ProjectUnavailable {
+        reason: "synthetic session lookup failure".into(),
+    };
+    [
+        Step::SessionFailure("platform".into(), failure.clone()),
+        Step::SessionFailure("terminal".into(), failure.clone()),
+        Step::CachedFailure(failure.clone()),
+        Step::ActiveFailure(failure.clone()),
+        Step::RecoverFailure(failure),
+    ]
+}
+
+fn hinted_event(machine: &str) -> HookEvent {
+    let mut delivery = event(Some("/work"), machine);
+    delivery
+        .metadata
+        .insert("_platform_session_id".into(), json!("platform"));
+    delivery.data.insert(
+        "terminal_context".into(),
+        json!({"gobby_session_id":"terminal"}),
+    );
+    delivery
+}
+
+#[test]
+fn project_candidate_read_failures_continue_to_next_owned_candidate() {
+    // Each suffix is strict: a successful next candidate suppresses every
+    // later read. Capture the complete table even when a row fails.
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (failed, next, expected_source) in [
+        (
+            1,
+            Step::Session("terminal".into(), Some(row(HUB, B))),
+            ProjectSource::TerminalContext,
+        ),
+        (
+            2,
+            Step::Cached(Some(row(HUB, B))),
+            ProjectSource::ExistingSession,
+        ),
+        (
+            3,
+            Step::Active(Some(row(HUB, B))),
+            ProjectSource::ExistingSession,
+        ),
+        (
+            4,
+            Step::Recover(Some(row(HUB, B))),
+            ProjectSource::ExistingSession,
+        ),
+        (
+            5,
+            Step::Local(Some("/work".into()), Ok(Some(B.into()))),
+            ProjectSource::Cwd,
+        ),
+    ] {
+        let reads = Reads::new(
+            failed_candidate_steps()
+                .into_iter()
+                .take(failed)
+                .chain([next]),
+        );
+        let mut event = hinted_event(HUB);
+        let resolution = ready(resolve_project(&mut event, EpochScope::Local, HUB, &reads));
+        observed.push((
+            failed,
+            resolution,
+            event.project_id,
+            event.data.get("project_id").cloned(),
+            reads.0.lock().unwrap().len(),
+        ));
+        expected.push((
+            failed,
+            Ok(found(B, expected_source)),
+            Some(B.into()),
+            Some(json!(B)),
+            0,
+        ));
+    }
+    assert_eq!(observed, expected);
+}
+
+#[test]
+fn project_candidate_read_failures_reach_only_remote_owned_checkout() {
+    let reads = Reads::new(
+        failed_candidate_steps()
+            .into_iter()
+            .chain([Step::Checkout(NODE.into(), vec![checkout("/work", B)])]),
+    );
+    let mut event = hinted_event(NODE);
+    assert_eq!(
+        ready(resolve_project(
+            &mut event,
+            EpochScope::Remote(NODE.parse().unwrap()),
+            HUB,
+            &reads
+        )),
+        Ok(found(B, ProjectSource::Cwd))
+    );
+    reads.finished();
+    assert_eq!(event.project_id.as_deref(), Some(B));
+    assert_eq!(event.data.get("project_id"), Some(&json!(B)));
 }
