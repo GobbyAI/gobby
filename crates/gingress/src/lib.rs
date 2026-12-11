@@ -10,5 +10,6 @@ pub mod maintenance;
 pub mod pipeline;
 pub mod project;
 pub mod project_checkouts;
+pub mod receipt_store;
 pub mod seams;
 pub mod sessions;
