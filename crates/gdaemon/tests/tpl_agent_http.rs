@@ -46,6 +46,8 @@ use crate::common;
 
 #[path = "tpl_agent_http/reads.rs"]
 mod reads;
+#[path = "tpl_agent_http/writes.rs"]
+mod writes;
 
 const HOST: &str = "127.0.0.1:60887";
 const PEER: &str = "127.0.0.1:4100";
