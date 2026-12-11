@@ -3,6 +3,7 @@
 pub mod definitions;
 pub mod event;
 pub mod family;
+pub mod matching;
 pub mod normalize;
 pub mod seams;
 

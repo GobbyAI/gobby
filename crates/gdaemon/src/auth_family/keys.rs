@@ -30,8 +30,8 @@ use super::body::{MintKeyRequest, read_request_body};
 use super::sessions::AuthSessions;
 use super::status::global_handler_answer;
 use crate::front_door::admission::cookie::session_cookie;
-use crate::front_door::admission::session_ref::python_uuid;
 use crate::front_door::auth::KeyIdentity;
+use gobby_core::session_ref::python_uuid;
 
 /// `require_hub_database`'s 503 (`src/gobby/servers/routes/_database.py:22-25`).
 const NO_DATABASE_BODY: &str = r#"{"detail":"Database not available"}"#;

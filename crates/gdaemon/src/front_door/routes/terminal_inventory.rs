@@ -4,7 +4,7 @@ use axum::{
     Extension, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use gobby_core::admission::Admission;
@@ -41,11 +41,24 @@ struct ListQuery {
     limit: Option<i64>,
 }
 
-fn error(status: StatusCode, detail: &str) -> Response {
-    json_response(status, json!({"detail": detail}), false)
+/// An error answer, boxed so each handler's `Result` stays small.
+struct Refusal(Box<Response>);
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        *self.0
+    }
 }
 
-fn unavailable() -> Response {
+fn error(status: StatusCode, detail: &str) -> Refusal {
+    Refusal(Box::new(json_response(
+        status,
+        json!({"detail": detail}),
+        false,
+    )))
+}
+
+fn unavailable() -> Refusal {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "terminal manager unavailable",
@@ -55,7 +68,7 @@ fn unavailable() -> Response {
 async fn access(
     state: &FrontDoorState,
     admission: &Admission,
-) -> Result<(Arc<TerminalLease>, Uuid), Response> {
+) -> Result<(Arc<TerminalLease>, Uuid), Refusal> {
     let Admission::Admitted(caller) = admission else {
         return Err(error(StatusCode::UNAUTHORIZED, "Authentication required"));
     };
@@ -86,7 +99,7 @@ async fn list(
     State(state): State<FrontDoorState>,
     Extension(admission): Extension<Admission>,
     Query(query): Query<ListQuery>,
-) -> Result<Response, Response> {
+) -> Result<Response, Refusal> {
     let project = query
         .project_id
         .ok_or_else(|| error(StatusCode::UNPROCESSABLE_ENTITY, "project_id is required"))?;
@@ -135,7 +148,7 @@ async fn detail(
     State(state): State<FrontDoorState>,
     Extension(admission): Extension<Admission>,
     Path(raw_id): Path<String>,
-) -> Result<Response, Response> {
+) -> Result<Response, Refusal> {
     let id = Uuid::parse_str(&raw_id)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid terminal id"))?;
     let (lease, machine) = access(&state, &admission).await?;

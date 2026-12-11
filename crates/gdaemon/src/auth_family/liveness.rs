@@ -22,7 +22,7 @@ use crate::front_door::admission::agent::{
     login_capable, status_in,
 };
 use crate::front_door::admission::browser::CapabilityLiveness;
-use crate::front_door::admission::session_ref;
+use gobby_core::session_ref;
 
 /// Capability liveness read from the hub through its pool.
 pub struct HubCapabilityLiveness {

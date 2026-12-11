@@ -1,0 +1,192 @@
+{
+  "cpython_version": "3.14.3",
+  "rows": [
+    {
+      "id": "python-read-only",
+      "entry": "python_pipeline_evidence",
+      "input": {
+        "argv": [
+          "python3",
+          "-c",
+          "print(1)"
+        ]
+      },
+      "expected": {
+        "classification": "read_only",
+        "mutation": null
+      }
+    },
+    {
+      "id": "python-ordered-targets",
+      "entry": "python_pipeline_evidence",
+      "input": {
+        "argv": [
+          "python3",
+          "-c",
+          "from pathlib import Path as P\nP('z.txt').touch()\nP('a.txt').touch()"
+        ]
+      },
+      "expected": {
+        "classification": "mutation",
+        "mutation": {
+          "targets": [
+            "z.txt",
+            "a.txt"
+          ],
+          "unverified": false
+        }
+      }
+    },
+    {
+      "id": "python-unknown-target",
+      "entry": "python_pipeline_evidence",
+      "input": {
+        "argv": [
+          "python3",
+          "-c",
+          "open(name, 'w')"
+        ]
+      },
+      "expected": {
+        "classification": "mutation",
+        "mutation": {
+          "targets": null,
+          "unverified": false
+        }
+      }
+    },
+    {
+      "id": "python-invalid-syntax",
+      "entry": "python_syntax_policy",
+      "input": {
+        "argv": [
+          "python3",
+          "-c",
+          "print(1"
+        ]
+      },
+      "expected": {
+        "classification": "indeterminate",
+        "mutation": null
+      }
+    },
+    {
+      "id": "python-valid-control",
+      "entry": "python_syntax_policy",
+      "input": {
+        "argv": [
+          "python3",
+          "-c",
+          "print(1)"
+        ]
+      },
+      "expected": {
+        "classification": "read_only",
+        "mutation": null
+      }
+    },
+    {
+      "id": "node-read-only",
+      "entry": "inline_node",
+      "input": {
+        "interpreter": "node",
+        "arguments": [
+          "--eval=console.log('example')"
+        ]
+      },
+      "expected": {
+        "classification": "read_only"
+      }
+    },
+    {
+      "id": "node-mutation",
+      "entry": "inline_node",
+      "input": {
+        "interpreter": "node",
+        "arguments": [
+          "-e",
+          "require('fs').writeFileSync('sample.txt', 'x')"
+        ]
+      },
+      "expected": {
+        "classification": "mutation"
+      }
+    },
+    {
+      "id": "node-opaque",
+      "entry": "inline_node",
+      "input": {
+        "interpreter": "node",
+        "arguments": [
+          "--eval"
+        ]
+      },
+      "expected": {
+        "classification": "indeterminate"
+      }
+    },
+    {
+      "id": "shell-literal-body",
+      "entry": "inline_shell_dispatch",
+      "input": {
+        "argv": [
+          "sh",
+          "-c",
+          "printf example",
+          "ignored-arg"
+        ]
+      },
+      "expected": {
+        "command": "printf example",
+        "script_file": false,
+        "script_word": null
+      }
+    },
+    {
+      "id": "shell-missing-body",
+      "entry": "inline_shell_dispatch",
+      "input": {
+        "argv": [
+          "sh",
+          "-c"
+        ]
+      },
+      "expected": {
+        "command": null,
+        "script_file": false,
+        "script_word": null
+      }
+    },
+    {
+      "id": "shell-stdin",
+      "entry": "inline_shell_dispatch",
+      "input": {
+        "argv": [
+          "sh",
+          "-s",
+          "ignored-arg"
+        ]
+      },
+      "expected": {
+        "command": null,
+        "script_file": true,
+        "script_word": null
+      }
+    },
+    {
+      "id": "shell-script-operand",
+      "entry": "inline_shell_dispatch",
+      "input": {
+        "argv": [
+          "sh",
+          "sample.sh"
+        ]
+      },
+      "expected": {
+        "command": null,
+        "script_file": true,
+        "script_word": "sample.sh"
+      }
+    }
+  ]
+}

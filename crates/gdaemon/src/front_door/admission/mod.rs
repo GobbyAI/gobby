@@ -24,7 +24,6 @@ pub mod grant;
 pub mod grant_route;
 pub mod local;
 pub mod matrix;
-pub mod session_ref;
 pub(crate) mod signed_body;
 
 use std::sync::Arc;

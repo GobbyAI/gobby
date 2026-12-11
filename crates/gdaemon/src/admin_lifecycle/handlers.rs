@@ -48,7 +48,7 @@ pub(super) async fn restart(
     parts: &Parts,
     caller: &Caller,
     admitted: AdmittedUnder,
-) -> Result<Value, Response<Body>> {
+) -> Result<Value, Box<Response<Body>>> {
     let entered = Instant::now();
     let [force, terminals] = query_flags(parts, RESTART_FLAGS)
         .map_err(|detail| bodies::response(StatusCode::UNPROCESSABLE_ENTITY, detail))?;
@@ -73,13 +73,13 @@ pub(super) async fn restart(
         .await
         .map_err(|_| bodies::unavailable(state))?
     {
-        return Err(bodies::response(
+        return Err(Box::new(bodies::response(
             StatusCode::CONFLICT,
             json!({
                 "status": "start_refused",
                 "message": message
             }),
-        ));
+        )));
     }
     let guard = handoff_guard(state, ports, force).await?;
     let mut reservation = ports
@@ -124,7 +124,7 @@ pub(super) async fn shutdown(
     parts: &Parts,
     caller: &Caller,
     admitted: AdmittedUnder,
-) -> Result<Value, Response<Body>> {
+) -> Result<Value, Box<Response<Body>>> {
     let entered = Instant::now();
     let [terminals, force, restart_supervisor] =
         query_flags(parts, ["terminals", "force", "restart_supervisor"])
@@ -173,7 +173,7 @@ pub(super) async fn lease_handoff(
     state: &FrontDoorState,
     ports: &AdminLifecyclePorts,
     admitted: AdmittedUnder,
-) -> Result<Value, Response<Body>> {
+) -> Result<Value, Box<Response<Body>>> {
     let counts = ports
         .blockers
         .counts(&ports.machine_id)
@@ -188,7 +188,7 @@ pub(super) async fn lease_handoff(
     .map(|(name, count)| (name.into(), Value::from(count)))
     .collect();
     if !blockers.is_empty() {
-        return Err(bodies::response(
+        return Err(Box::new(bodies::response(
             StatusCode::CONFLICT,
             json!({
                 "detail": {
@@ -196,7 +196,7 @@ pub(super) async fn lease_handoff(
                     "blockers": blockers
                 }
             }),
-        ));
+        )));
     }
     commit_stop(
         ports,
@@ -218,7 +218,7 @@ async fn check_protected_runs(
     ports: &AdminLifecyclePorts,
     caller: &Caller,
     message: &str,
-) -> Result<(), Response<Body>> {
+) -> Result<(), Box<Response<Body>>> {
     let active = ports
         .protected_runs
         .protected_runs(caller)
@@ -227,21 +227,21 @@ async fn check_protected_runs(
     if active.is_empty() {
         return Ok(());
     }
-    Err(bodies::response(
+    Err(Box::new(bodies::response(
         StatusCode::CONFLICT,
         json!({
             "status": "restart_protected",
             "message": message,
             "protected_runs": active
         }),
-    ))
+    )))
 }
 
 async fn handoff_guard(
     state: &FrontDoorState,
     ports: &AdminLifecyclePorts,
     force: bool,
-) -> Result<Option<HandoffGuard>, Response<Body>> {
+) -> Result<Option<HandoffGuard>, Box<Response<Body>>> {
     if force {
         return Ok(None);
     }
@@ -250,12 +250,14 @@ async fn handoff_guard(
         .try_guard(&ports.machine_id)
         .await
         .map(Some)
-        .map_err(|error| match error {
-            GuardRefusal::Blocked(message) => bodies::response(
-                StatusCode::CONFLICT,
-                json!({"status": "handoff_pending", "message": message}),
-            ),
-            GuardRefusal::Unavailable => bodies::unavailable(state),
+        .map_err(|error| {
+            Box::new(match error {
+                GuardRefusal::Blocked(message) => bodies::response(
+                    StatusCode::CONFLICT,
+                    json!({"status": "handoff_pending", "message": message}),
+                ),
+                GuardRefusal::Unavailable => bodies::unavailable(state),
+            })
         })
 }
 

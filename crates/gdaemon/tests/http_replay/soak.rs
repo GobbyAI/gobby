@@ -13,8 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
+use gobby_cron::family::CRON;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::compare::{Outcome, Record, log_path};
+use gobby_daemon::front_door::health::HealthFamily;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_test_support::corpus_v2::{
     cite_http_fixtures, load_all_cases, load_manifest, request_target,
@@ -32,6 +34,11 @@ use super::backend::{Backends, Leg, native_family, read_records, start_listener_
 use super::body_placeholders::holds_body_placeholders;
 use super::corpus::{Case, Kind, parse_case};
 use super::differential::recorded_target_task;
+
+/// The front-door families whose corpus cases this fixture serves without a database: cron
+/// (`cron_list_missing_auth` refuses before any read) and health.
+pub(super) const SOAK_FIXTURE_FAMILIES: &[&dyn RouteFamily<FrontDoorState>] =
+    &[&CRON, &HealthFamily];
 
 /// The sidecar the run writes into its home: one JSON line per iteration.
 pub const SIDECAR_FILE: &str = "soak.jsonl";
@@ -517,7 +524,7 @@ fn order_depends_on_the_seed_and_the_iteration() {
 #[test]
 fn expected_counts_are_the_case_list_minus_the_excluded_set() {
     let cases = corpus();
-    let (scored, excluded) = partition(&cases, FAMILIES);
+    let (scored, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     let mut names: Vec<&str> = scored.iter().map(|case| case.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(
@@ -531,17 +538,36 @@ fn expected_counts_are_the_case_list_minus_the_excluded_set() {
 #[test]
 fn excluded_cases_are_listed_with_their_reason() {
     let cases = corpus();
-    let (_, excluded) = partition(&cases, FAMILIES);
+    let (_, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     assert_eq!(
         excluded.len(),
         20,
         "23 v2 cases minus the two health cases and cron_list_missing_auth"
     );
-    let by_name: BTreeMap<&str, &Excluded> = excluded
+    let expected: BTreeMap<_, _> = cases
         .iter()
-        .map(|entry| (entry.case.as_str(), entry))
+        .filter(|case| {
+            !matches!(
+                case.name.as_str(),
+                "cron_list_missing_auth" | "health_backend_down" | "health_ok"
+            )
+        })
+        .map(|case| {
+            let reason = match method(case).as_str() {
+                "GET" | "HEAD" if case.waiver.is_some() => REASON_WAIVED,
+                "GET" | "HEAD" => REASON_NO_NATIVE,
+                _ => REASON_NON_GET,
+            };
+            (case.name.as_str(), reason)
+        })
         .collect();
-    assert_eq!(by_name["tasks_list"].reason, REASON_NO_NATIVE);
+    let by_name: BTreeMap<_, _> = excluded
+        .iter()
+        .map(|entry| (entry.case.as_str(), entry.reason))
+        .collect();
+    assert_eq!(by_name.len(), excluded.len());
+    assert_eq!(by_name, expected);
+    assert_eq!(by_name["tasks_list"], REASON_NO_NATIVE);
     // A new waiver on a scored case changes this list on purpose.
     let waived: Vec<&str> = excluded
         .iter()
@@ -549,11 +575,8 @@ fn excluded_cases_are_listed_with_their_reason() {
         .map(|entry| entry.case.as_str())
         .collect();
     assert_eq!(waived, ["terminal_backend_down"]);
-    assert_eq!(by_name["hooks_execute_ok"].reason, REASON_NON_GET);
-    assert_eq!(
-        by_name["startup_progress_backend_down"].reason,
-        REASON_NON_GET
-    );
+    assert_eq!(by_name["hooks_execute_ok"], REASON_NON_GET);
+    assert_eq!(by_name["startup_progress_backend_down"], REASON_NON_GET);
 }
 
 #[test]
@@ -669,7 +692,7 @@ async fn a_run_scores_every_scored_case_as_match() {
     let cases = corpus();
     let run = Soak {
         cases: &cases,
-        families: FAMILIES,
+        families: SOAK_FIXTURE_FAMILIES,
         seed: SEED,
         hours: 1.0,
         iterations: Some(2),
@@ -731,7 +754,7 @@ async fn runs_until_budget() {
     let budget = 0.001 * 3600.0;
     let run = Soak {
         cases: &cases,
-        families: FAMILIES,
+        families: SOAK_FIXTURE_FAMILIES,
         seed: SEED,
         hours: 0.001,
         iterations: None,

@@ -36,8 +36,9 @@ impl InheritedClaimInput {
     ///
     /// # Safety
     ///
-    /// No other thread may read or write the environment during this call: call it first in
-    /// `main`, before logging, any runtime or any subprocess.
+    /// No other thread may read or write the environment during this call: call it in `main`
+    /// before logging, any runtime or any subprocess; only the child watchdog dispatch, which
+    /// starts no thread when it returns, may run before it.
     pub unsafe fn capture() -> Option<Self> {
         let take = |name: &str| {
             let value = std::env::var_os(name);

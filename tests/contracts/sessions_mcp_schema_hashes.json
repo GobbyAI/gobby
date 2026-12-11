@@ -93,7 +93,7 @@
   },
   {
     "tool": "gobby-sessions:set_status_line",
-    "sha256": "1aa445d2d993d48ed727ac085b652f06280666bfada94ba085a208e5a8a0410f"
+    "sha256": "e33d5633271c7d1a4f1afb75603a7023de68775eb967ae9bc3e29d1afc345479"
   },
   {
     "tool": "gobby-sessions:terminate_terminal",

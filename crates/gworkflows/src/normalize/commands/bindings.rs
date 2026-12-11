@@ -100,6 +100,23 @@ fn command_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
+/// Whether a binding fixed pattern accepts `subject`; `None` for another id.
+#[cfg(feature = "test-support")]
+pub(super) fn binding_fixed_regex(id: &str, subject: &str) -> Option<bool> {
+    match id {
+        "cwd_binding_identifier" => Some(SHELL_IDENTIFIER.is_match(subject)),
+        // `(?P<q>"?)…(?P=q)`: the quotes surround the value or are absent.
+        "cwd_bound_assignment" => {
+            let unquoted = subject
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+                .unwrap_or(subject);
+            Some(BOUND_ASSIGNMENT_VALUE.is_match(unquoted))
+        }
+        _ => None,
+    }
+}
+
 /// Whether Bash gives `variable` ordinary scalar expansion semantics.
 pub(crate) fn loop_binding_variable_is_stable(variable: &str) -> bool {
     SHELL_IDENTIFIER.is_match(variable)

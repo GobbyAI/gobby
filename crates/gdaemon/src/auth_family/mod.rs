@@ -179,7 +179,7 @@ where
         state: &FrontDoorState,
         peer: SocketAddr,
         request: Request<Body>,
-    ) -> Result<Request<Body>, Response<Body>> {
+    ) -> Result<Request<Body>, Box<Response<Body>>> {
         let path = request_path::of(&request).into_owned();
         let (parts, body) = request.into_parts();
         let registry = match &state.browser_testing {
@@ -229,7 +229,7 @@ where
             }
             _ => return Ok(Request::from_parts(parts, body)),
         };
-        Err(answer)
+        Err(Box::new(answer))
     }
 }
 
@@ -321,9 +321,10 @@ where
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
             match self.routes.get() {
-                Some(routes) if !ws::is_upgrade(request.headers()) => {
-                    routes.serve(state, peer, request).await
-                }
+                Some(routes) if !ws::is_upgrade(request.headers()) => routes
+                    .serve(state, peer, request)
+                    .await
+                    .map_err(|answer| *answer),
                 _ => Ok(request),
             }
         })

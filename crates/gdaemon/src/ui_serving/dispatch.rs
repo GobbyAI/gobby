@@ -90,7 +90,7 @@ impl Mount {
     pub(super) async fn serve(
         &self,
         request: Request<Body>,
-    ) -> Result<Request<Body>, Response<Body>> {
+    ) -> Result<Request<Body>, Box<Response<Body>>> {
         let path = request_path::of(&request);
         let method = request.method();
         let upgrade = ws::is_upgrade(request.headers());
@@ -99,7 +99,7 @@ impl Mount {
                 || path
                     .strip_prefix(HMR)
                     .is_some_and(|rest| rest.starts_with('/')));
-        Err(match &self.mode {
+        Err(Box::new(match &self.mode {
             Mode::Dev(port) if hmr => hmr::proxy(request, *port).await,
             Mode::Dev(port) if dev_method(method) && !upgrade => {
                 dev_proxy::proxy(request, *port).await
@@ -129,7 +129,7 @@ impl Mount {
                 .await
             }
             Mode::Production { .. } => method_not_allowed(method, "GET"),
-        })
+        }))
     }
 }
 

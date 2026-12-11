@@ -20,6 +20,10 @@ pub enum CheckoutReadCode {
     NodeTimeout,
     NodeReplyLost,
     ChannelClosed,
+    /// A hub-local link met again before its target resolved.
+    LinkLoop,
+    /// A hub-local path component that could not be inspected, or a link that could not be read.
+    LinkUnreadable,
     /// A node error code passed through verbatim.
     Other(String),
 }

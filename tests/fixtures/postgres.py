@@ -40,6 +40,7 @@ from gobby.storage.managed_credential_types import auth_schema_for
 from gobby.storage.schema_contract import apply_schema, gdaemon_available
 from gobby.utils.env import is_test_protect_enabled
 from gobby.utils.machine_id import get_machine_id
+from tests.fixtures.hub_guard import reap_orphaned_principal_roles
 from tests.fixtures.shared_hub import shared_hub_lock_waits
 
 _POSTGRES_IDENTIFIER_MAX_BYTES = 63
@@ -359,6 +360,7 @@ def isolated_test_database(url: str, *, _template: str | None = None) -> Iterato
                     sql.Identifier(database_name)
                 )
             )
+            reap_orphaned_principal_roles(connection)
 
 
 def isolated_migrated_database(url: str) -> contextlib.AbstractContextManager[str]:
@@ -435,6 +437,7 @@ def _reap_dead_process_databases(connection: psycopg.Connection[Any], url: str) 
             connection.execute(
                 sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
             )
+    reap_orphaned_principal_roles(connection)
 
 
 def _cleanup_orphaned_schemas(url: str, age_hours: int = 1) -> None:

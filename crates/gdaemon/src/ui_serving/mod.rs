@@ -124,7 +124,7 @@ impl RouteFamily<FrontDoorState> for UiFamily {
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
             match self.mount.get().and_then(Option::as_ref) {
-                Some(mount) => mount.serve(request).await,
+                Some(mount) => mount.serve(request).await.map_err(|answer| *answer),
                 None => Ok(request),
             }
         })

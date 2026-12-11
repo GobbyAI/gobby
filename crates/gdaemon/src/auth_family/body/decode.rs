@@ -93,9 +93,10 @@ fn utf16(bytes: &[u8], big_endian: bool) -> Option<Vec<u32>> {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| {
-            let pair = [pair[0], pair[1]];
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| {
             if big_endian {
                 u16::from_be_bytes(pair)
             } else {
@@ -120,9 +121,10 @@ fn utf32(bytes: &[u8], big_endian: bool) -> Option<Vec<u32>> {
         return None;
     }
     bytes
-        .chunks_exact(4)
-        .map(|unit| {
-            let unit = [unit[0], unit[1], unit[2], unit[3]];
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&unit| {
             let code = if big_endian {
                 u32::from_be_bytes(unit)
             } else {
