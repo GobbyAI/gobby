@@ -958,3 +958,78 @@ fn an_untranslated_codex_hook_answers_empty_after_building_its_observations() ->
     );
     Ok(())
 }
+
+/// Python's find_project_root accepts only .gobby/project.json (project_context.py:67-86):
+/// a gcode.json marker alone names no project.
+#[test]
+fn a_gcode_json_marker_alone_is_an_invalid_request() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let marked = tempfile::tempdir()?;
+    std::fs::create_dir_all(marked.path().join(".gobby"))?;
+    std::fs::write(
+        marked.path().join(".gobby/gcode.json"),
+        json!({"id": PROJECT}).to_string(),
+    )?;
+    let cwd = marked.path().to_string_lossy().into_owned();
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&cwd));
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::InvalidRequest {
+            message: format!(
+                "No .gobby/project.json found in {cwd}. Run 'gobby init' in your project \
+                 directory first."
+            ),
+        })
+    );
+    Ok(())
+}
+
+/// Python resolves the cwd before it walks up: a link to a project's subdirectory finds
+/// the project the link's target belongs to.
+#[test]
+fn a_symlinked_cwd_resolves_through_its_target() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let source = PathBuf::from(&hub.project_dir).join("src");
+    std::fs::create_dir_all(&source)?;
+    let links = tempfile::tempdir()?;
+    let link = links.path().join("app");
+    std::os::unix::fs::symlink(&source, &link)?;
+    let cwd = link.to_string_lossy().into_owned();
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&cwd));
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(PROJECT)?))
+    );
+    Ok(())
+}
+
+/// A project.json whose id is empty names no project (project_context.py:61-73).
+#[test]
+fn an_empty_project_id_is_an_invalid_request() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let empty = tempfile::tempdir()?;
+    std::fs::create_dir_all(empty.path().join(".gobby"))?;
+    std::fs::write(
+        empty.path().join(".gobby/project.json"),
+        json!({"id": ""}).to_string(),
+    )?;
+    let cwd = empty.path().to_string_lossy().into_owned();
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&cwd));
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::InvalidRequest {
+            message: format!(
+                "No .gobby/project.json found in {cwd}. Run 'gobby init' in your project \
+                 directory first."
+            ),
+        })
+    );
+    Ok(())
+}
