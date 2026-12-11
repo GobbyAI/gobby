@@ -2866,3 +2866,144 @@ fn table_row_outranks_an_entrys_own_spec_row() {
         "a table row for the group keeps its refusal whatever the entry's own spec declares"
     );
 }
+
+/// A simulated worker with a one-step row. The schedule reply is the partition the
+/// worker would build from the generation's expected advertised ownership.
+struct SingletonReadinessWorker {
+    native: bool,
+    starts: AtomicUsize,
+}
+
+impl crate::periodic::WorkerPort for SingletonReadinessWorker {
+    fn request(&self, request: crate::periodic::PeriodicRequest) -> crate::periodic::PortFuture {
+        use crate::periodic::{Delivered, PeriodicRequest};
+        let reply = match request {
+            PeriodicRequest::Schedule { .. } => {
+                let segment = if self.native {
+                    json!({"segment": 0, "kind": "native", "step": STAGED_SINGLE})
+                } else {
+                    json!({"segment": 0, "kind": "python"})
+                };
+                json!({"groups": [{
+                    "group": STAGED_GROUP, "first_run_ms": 0, "segments": [segment]
+                }]})
+            }
+            PeriodicRequest::Start { .. } => {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                json!({"status": "started", "start_wait_ms": 0})
+            }
+            PeriodicRequest::Poll { segment, .. } => json!({
+                "status": "finished", "segment": segment, "ok": true, "error": null,
+                "elapsed_ms": 0, "next_delay_ms": 3_600_000, "skip_rest": false,
+                "timed_out": false
+            }),
+        };
+        Box::pin(async move {
+            Ok(Delivered {
+                reply,
+                dispatched_at: Instant::now(),
+                received_at: Instant::now(),
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn singleton_ready_receipt_gates_its_own_step_per_generation() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let mut row = python_group(STAGED_GROUP, Vec::new());
+    row.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_SINGLE.to_owned()],
+    }];
+    let registry = Arc::new(Registry::new(vec![row]));
+    let entry = NativeEntry::existing(STAGED_GROUP, STAGED_SINGLE, None, false, probe_native)
+        .ready(|generation| generation == 2);
+    super::bind_natives(&registry, &[entry], &unused(), &BTreeSet::new(), true);
+    assert_eq!(registry.bound_natives(), [STAGED_SINGLE]);
+    assert!(registry.statuses().refused_bindings.is_empty());
+    let handle = crate::periodic::start(RunnerMode::Rust, Arc::clone(&registry), HUB)
+        .expect("start the driver");
+    let mut observed = Vec::new();
+    for (generation, native) in [(1, false), (2, true)] {
+        let worker = Arc::new(SingletonReadinessWorker {
+            native,
+            starts: AtomicUsize::new(0),
+        });
+        handle.attach(crate::periodic::Attachment {
+            generation,
+            port: worker.clone(),
+            succeeded: BTreeSet::new(),
+            held: BTreeMap::new(),
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let statuses = registry.statuses();
+        let row = statuses.group(STAGED_GROUP).expect("fixture row");
+        observed.push((
+            registry.advertised_natives(generation),
+            worker.starts.load(Ordering::SeqCst),
+            row.enabled,
+            row.last_result.as_ref().map(|result| result.ok),
+        ));
+    }
+    handle.drain().await;
+    assert_eq!(
+        observed,
+        [
+            (vec![], 1, true, Some(true)),
+            (vec![STAGED_SINGLE.to_owned()], 0, true, Some(true)),
+        ],
+    );
+}
+
+#[test]
+fn ready_receipt_gates_only_its_members_cohort_not_a_second_cohort() {
+    const OTHER_KEYS: &[(&str, &str)] = &[
+        (STAGED_GROUP, STAGED_SINGLE),
+        (STAGED_GROUP, STAGED_INDEPENDENT),
+    ];
+    for reverse in [false, true] {
+        let (registry, mut entries) = row_setting_fixture(true, false);
+        entries[0].ready = Some(|generation| generation == 2);
+        entries[2].cohort = Some(crate::periodic::natives::CohortPolicy::Members(OTHER_KEYS));
+        entries[3].cohort = Some(crate::periodic::natives::CohortPolicy::Members(OTHER_KEYS));
+        if reverse {
+            entries.reverse();
+        }
+        super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+        let all = [STAGED_A, STAGED_B, STAGED_SINGLE, STAGED_INDEPENDENT];
+        assert_eq!(registry.bound_natives(), all);
+        assert!(registry.statuses().refused_bindings.is_empty());
+        assert_eq!(
+            [1, 2, 3].map(|generation| registry.advertised_natives(generation)),
+            [
+                [STAGED_SINGLE, STAGED_INDEPENDENT]
+                    .map(str::to_owned)
+                    .to_vec(),
+                all.map(str::to_owned).to_vec(),
+                [STAGED_SINGLE, STAGED_INDEPENDENT]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ],
+            "the readiness owner is the first cohort in either registration order"
+        );
+    }
+}
+
+#[test]
+fn ready_cohort_keeps_independent_singleton_advertised() {
+    // CONTROL: a non-cohort sibling in the same row remains eligible in every generation.
+    let (registry, mut entries) = staged_fixture(false, Some(probe_native));
+    entries[0].ready = Some(|generation| generation == 2);
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    let all = [STAGED_A, STAGED_B, STAGED_SINGLE];
+    assert_eq!(registry.bound_natives(), all);
+    assert!(registry.statuses().refused_bindings.is_empty());
+    assert_eq!(
+        [1, 2, 3].map(|generation| registry.advertised_natives(generation)),
+        [
+            vec![STAGED_SINGLE.to_owned()],
+            all.map(str::to_owned).to_vec(),
+            vec![STAGED_SINGLE.to_owned()],
+        ],
+    );
+}
