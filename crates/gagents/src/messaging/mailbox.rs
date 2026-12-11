@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use super::attachments::AttachmentDraft;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: Uuid,
@@ -377,6 +379,16 @@ impl Mailbox {
     pub(crate) async fn persist_and_dispatch(
         &self,
         messages: &[Message],
+    ) -> Result<Vec<WakeOutcome>, DomainError> {
+        self.persist_and_dispatch_with_attachment(messages, None)
+            .await
+    }
+
+    /// Persist already admitted messages and their optional document before wake dispatch.
+    pub(crate) async fn persist_and_dispatch_with_attachment(
+        &self,
+        messages: &[Message],
+        _attachment: Option<&AttachmentDraft<'_>>,
     ) -> Result<Vec<WakeOutcome>, DomainError> {
         self.pool
             .transaction(None, async |tx| {
