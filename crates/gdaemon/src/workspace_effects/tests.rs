@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use futures_util::FutureExt;
+use gobby_terminals::SpawnOwners;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -30,9 +31,12 @@ enum Set {
 }
 
 /// Asks one owner set through the worker; `None` is the uncertain answer.
-async fn probe(_ops: &WorkerOps<FakeWorker>, _set: Set, _ids: &[Uuid]) -> Option<Vec<Uuid>> {
-    // Unbound until green 5a adds the worker adapter for the two owner sets.
-    Some(Vec::new())
+async fn probe(ops: &WorkerOps<FakeWorker>, set: Set, ids: &[Uuid]) -> Option<Vec<Uuid>> {
+    match set {
+        Set::Panes => ops.workspace_spawns_in_flight(ids).await,
+        Set::Terminals => ops.terminal_spawns_in_doubt(ids).await,
+    }
+    .ok()
 }
 
 fn uuid(id: &str) -> Uuid {
