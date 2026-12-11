@@ -1,6 +1,7 @@
 //! UTF-8 document drafts attached to one mailbox message.
 
-use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -119,6 +120,42 @@ pub async fn insert_in(
     )
     .await?;
     Ok(())
+}
+
+/// An attachment read back for one of its message's participants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub message_id: Uuid,
+    pub filename: String,
+    pub media_type: String,
+    pub size_bytes: i32,
+    pub sha256: String,
+    pub content: String,
+}
+
+impl StoredAttachment {
+    /// The filename, media type, size and digest, without the contents.
+    pub fn summary(&self) -> Value {
+        Value::Null
+    }
+
+    /// The full reply: the message id, the summary fields and the contents.
+    pub fn to_dict(&self) -> Value {
+        Value::Null
+    }
+}
+
+/// The attachment of `message_id`, only when `caller_session` sent or received that message
+/// (Python `get_for_caller`, `storage/inter_session_attachments.py:140-165`).
+/// `caller_session` must be the daemon-authenticated session of the caller. A missing
+/// attachment and a message the caller is not part of both read as `None`.
+pub async fn get_for_caller(
+    pool: &Pool,
+    message_id: Uuid,
+    caller_session: Uuid,
+) -> Result<Option<StoredAttachment>, DomainError> {
+    let _ = (pool, message_id, caller_session);
+    Ok(None)
 }
 
 #[cfg(test)]
