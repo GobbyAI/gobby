@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 use crate::lifecycle_fixtures::{ObservationKind, ObserverResult, Observers, hook};
 
-pub use gobby_workflows::engine::observers::{ContextConfig, ObserverReads, Read, SessionRow};
+pub use gobby_workflows::engine::observers::{
+    ContextConfig, ObserverReads, Read, SessionRow, VariableMutator,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReadCall {
@@ -135,7 +137,7 @@ impl ObserverReads for ScriptedReads {
         &'a self,
         session_id: Uuid,
         keys: &'a [&'a str],
-        mutator: Box<dyn FnOnce(&mut Map<String, Value>) -> bool + Send + 'a>,
+        mutator: VariableMutator<'a>,
     ) -> BoxFut<'a, Read<()>> {
         Box::pin(async move {
             self.ask(session_id);

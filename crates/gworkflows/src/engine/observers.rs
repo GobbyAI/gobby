@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::event::HookEvent;
 
-pub use reads::{ContextConfig, ObserverReads, Read, SessionRow};
+pub use reads::{ContextConfig, ObserverReads, Read, SessionRow, VariableMutator};
 
 /// The observer dispatch kinds: the six ordinary observers and the dispatcher's other five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

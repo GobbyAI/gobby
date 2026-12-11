@@ -41,6 +41,9 @@ pub struct ContextConfig {
     pub warn_every_tool_calls: Option<i64>,
 }
 
+/// The locked mutation `mutate_variables` runs over the stored keys; `true` writes them back.
+pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool + Send + 'a>;
+
 /// The reads the native observers make. The seam also carries the one locked variable
 /// mutation they make.
 ///
@@ -85,7 +88,7 @@ pub trait ObserverReads: Send + Sync {
         &'a self,
         session_id: Uuid,
         keys: &'a [&'a str],
-        mutator: Box<dyn FnOnce(&mut Map<String, Value>) -> bool + Send + 'a>,
+        mutator: VariableMutator<'a>,
     ) -> BoxFut<'a, Read<()>>;
     fn variable_subset<'a>(
         &'a self,
