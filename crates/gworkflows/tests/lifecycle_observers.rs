@@ -277,6 +277,7 @@ async fn observers_keep_declared_order_and_deltas() {
         second.eager_changes,
         red9d_after_tool_reset(json!({
             "fixture_interrupt": "first",
+            "fixture_claim": "observed",
             "fixture_commit": "commit note",
             "fixture_mcp": "ordinary metadata",
             "fixture_found_work": "activity",
