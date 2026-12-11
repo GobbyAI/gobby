@@ -59,6 +59,7 @@ pub enum ProjectSource {
     TerminalContext,
     ExistingSession,
     CurrentContext,
+    ContractProbe,
     Cwd,
     Skipped,
 }
