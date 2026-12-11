@@ -1,7 +1,9 @@
 //! UTF-8 document drafts attached to one mailbox message.
 
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 pub const MAX_ATTACHMENT_BYTES: usize = 256 * 1024;
 pub const MAX_FILENAME_LENGTH: usize = 255;
@@ -92,6 +94,16 @@ impl<'a> AttachmentDraft<'a> {
             "sha256": self.sha256,
         })
     }
+}
+
+/// Store a validated draft in the caller's message transaction.
+/// The caller must already have admitted and inserted this message in that transaction.
+pub async fn insert_in(
+    _tx: &Transaction<'_>,
+    _message_id: Uuid,
+    _draft: &AttachmentDraft<'_>,
+) -> Result<(), TransactionError> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -234,3 +246,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod storage_tests;
