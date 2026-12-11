@@ -1,4 +1,4 @@
-//! Red 9b: test-owned mirrors of the pair-5 injected seams and scripted, inert fixtures.
+//! The native lifecycle's pair-5 injected seams with scripted, inert fixtures.
 //! Nothing here executes a handler, a command or a read; every seam records and returns a
 //! scripted value.
 
@@ -15,38 +15,11 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::driver_cases::{DriverLifecycle, LifecycleContext, PassMode, PassRunner};
-use crate::lifecycle_fixtures::{self, Observers, ScriptedObservers, hook};
+use crate::lifecycle_fixtures::{Observers, ScriptedObservers, hook};
 
-/// Agent and step tool enforcement on the current input (core.py:552-558, :746-752).
-pub trait ToolEnforcement: Send + Sync {
-    fn agent<'a>(
-        &'a self,
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
-        base_merge_write: bool,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>>;
-    fn step<'a>(
-        &'a self,
-        data: &'a Map<String, Value>,
-        variables: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DriverError>>;
-}
-
-/// The deferred proxy-hook outcome: unchanged, the changed tool input, or a denial.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ProxyResult {
-    Unchanged,
-    Changed(Map<String, Value>),
-    Block(Box<HookResponse>),
-}
-
-pub trait ProxyHooks: Send + Sync {
-    fn run<'a>(
-        &'a self,
-        hooks: &'a [DeferredProxyHook],
-        data: &'a Map<String, Value>,
-    ) -> BoxFut<'a, Result<ProxyResult, DriverError>>;
-}
+pub use gobby_workflows::engine::lifecycle::{
+    NativeLifecycle, ProcessIdentity, ProxyHooks, ProxyResult, ToolEnforcement,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnforcementCall {
@@ -295,11 +268,6 @@ pub fn object(value: Value) -> Map<String, Value> {
     value.as_object().cloned().expect("fixture object")
 }
 
-/// The engine process that owns a pending edit/write mark (event_utils.py:159-190).
-pub trait ProcessIdentity: Send + Sync {
-    fn token(&self) -> String;
-}
-
 pub struct FixedProcess(pub &'static str);
 
 impl ProcessIdentity for FixedProcess {
@@ -350,9 +318,14 @@ impl Default for Seams {
     }
 }
 
-/// Green binds the native lifecycle with these constructor-injected seams.
+/// The native lifecycle over these constructor-injected seams.
 pub fn subject(seams: Seams) -> impl DriverLifecycle {
-    lifecycle_fixtures::subject(seams.observers)
+    NativeLifecycle::new(
+        seams.observers,
+        seams.enforcement,
+        seams.proxies,
+        seams.process,
+    )
 }
 
 /// One event from a rewrite-capable provider over the given variable snapshot.

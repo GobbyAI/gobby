@@ -1,4 +1,4 @@
-//! Red-only lifecycle adapter and scripted, passive observer and pass inputs.
+//! The native lifecycle binding and scripted, passive observer and pass inputs.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -161,42 +161,12 @@ impl PassRunner for ScriptedPass {
     }
 }
 
-/// Red baseline: invoke the available pass once, with its response unchanged.
-/// It has neither lifecycle aggregation nor observer dispatch.
-struct PassThroughLifecycle;
-
-impl DriverLifecycle for PassThroughLifecycle {
-    fn run<'a>(
-        &'a self,
-        context: LifecycleContext<'a>,
-        pass: &'a mut dyn PassRunner,
-    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(async move {
-            let trigger = RuleTriggerEvent::from_wire(context.event.event_type.as_str())
-                .ok_or(DriverError::InputUnavailable)?;
-            let result = pass
-                .evaluate(
-                    &[trigger],
-                    &context.event.data,
-                    context.variables,
-                    &Map::new(),
-                    PassMode::Full,
-                )
-                .await?;
-            Ok(DriverOutcome {
-                response: result.response,
-                eager_changes: result.eager_changes,
-                outcome: result.outcome,
-                staged_effects: Default::default(),
-                audit_records: Vec::new(),
-            })
-        })
-    }
-}
-
-/// Green changes this binding to the native lifecycle with the given observers.
-pub fn subject(_observers: Arc<dyn Observers>) -> impl DriverLifecycle {
-    PassThroughLifecycle
+/// The native lifecycle with the given observers and the default fixture seams.
+pub fn subject(observers: Arc<dyn Observers>) -> impl DriverLifecycle {
+    crate::lifecycle_rewrite::subject(crate::lifecycle_rewrite::Seams {
+        observers,
+        ..Default::default()
+    })
 }
 
 pub fn hook(kind: HookEventType) -> HookEvent {
