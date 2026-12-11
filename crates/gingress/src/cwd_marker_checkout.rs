@@ -50,10 +50,56 @@ impl std::fmt::Display for CheckoutRegistrationError {
     }
 }
 
+impl CheckoutRegistrationError {
+    /// Whether Python raises this refusal as a `RuntimeError` (hooks.py:863) rather than
+    /// a `ValueError` (hooks.py:730).
+    pub fn is_runtime(&self) -> bool {
+        matches!(
+            self,
+            Self::MachineOwnershipMismatch(_) | Self::ProjectMissingAfterUpsert(_)
+        )
+    }
+}
+
 /// The writer. `Ok(bool)` is its index admission, which the hook route ignores.
 pub trait CwdMarkerCheckoutPort: Sync {
     fn register<'a>(
         &'a self,
         checkout: CwdMarkerCheckout<'a>,
     ) -> BoxFut<'a, Result<bool, CheckoutRegistrationError>>;
+}
+
+/// A hub cwd's `.gobby/project.json`, as Python's `get_project_context` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CwdMarker {
+    /// The marker's id, stripped and non-empty.
+    pub id: String,
+    /// The resolved directory holding the marker (utils/project_context.py:80, :130).
+    pub root: String,
+    /// The marker's `name`, when it is a string.
+    pub name: Option<String>,
+}
+
+/// Python's `ProjectIdResolver._ensure_project` and `ensure_project_in_db` on the hook
+/// route (src/gobby/hooks/project_context.py:65, :75-79, :93-110): the admission is
+/// ignored, a store failure is one warning, and every typed refusal propagates.
+pub async fn register_marker(
+    writer: &dyn CwdMarkerCheckoutPort,
+    machine_id: Uuid,
+    marker: &CwdMarker,
+) -> Result<(), CheckoutRegistrationError> {
+    let checkout = CwdMarkerCheckout {
+        machine_id,
+        project_id: &marker.id,
+        project_path: &marker.root,
+        name: marker.name.as_deref(),
+    };
+    match writer.register(checkout).await {
+        Ok(_) => Ok(()),
+        Err(CheckoutRegistrationError::Store(cause)) => {
+            tracing::warn!(target: "gobby.hooks", "Failed to ensure project in database: {cause}");
+            Ok(())
+        }
+        Err(refusal) => Err(refusal),
+    }
 }

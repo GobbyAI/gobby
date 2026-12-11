@@ -11,6 +11,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::{GLOBAL_PROJECT_ID, PERSONAL_PROJECT_ID};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_ingress::cwd_marker_checkout::CwdMarker;
 use gobby_ingress::project::{
     HookProjectReads, OwnedRow, ProjectError, ProjectSource, Resolution, resolve_hook_project,
 };
@@ -64,10 +65,10 @@ impl HookProjectReads for Reads {
     fn current_context(&self) -> Option<String> {
         self.context.clone()
     }
-    fn cwd_project(&self, cwd: &str) -> Result<String, ProjectError> {
+    fn cwd_project(&self, cwd: &str) -> Result<CwdMarker, ProjectError> {
         self.cwd_projects
             .get(cwd)
-            .cloned()
+            .map(|id| marker(id, cwd))
             .ok_or_else(|| ProjectError::NoProjectJson(cwd.to_owned()))
     }
 }
@@ -108,10 +109,19 @@ fn event(cwd: Option<&str>, data: Value) -> HookEvent {
     }
 }
 
+fn marker(id: &str, root: &str) -> CwdMarker {
+    CwdMarker {
+        id: id.to_owned(),
+        root: root.to_owned(),
+        name: None,
+    }
+}
+
 fn found(id: &str, source: ProjectSource) -> Result<Resolution, ProjectError> {
     Ok(Resolution::Project {
         id: id.to_owned(),
         source,
+        marker: None,
     })
 }
 
@@ -420,7 +430,19 @@ fn step7_hub_cwd_resolves_through_project_metadata() -> Result<()> {
         ..Reads::default()
     };
     let seen = resolve(&mut event, EpochScope::Local, &reads)?;
-    assert_eq!(seen, applied("p-json", ProjectSource::Cwd));
+    let with_marker = Ok(Resolution::Project {
+        id: "p-json".to_owned(),
+        source: ProjectSource::Cwd,
+        marker: Some(marker("p-json", "/srv/app")),
+    });
+    assert_eq!(
+        seen,
+        (
+            with_marker,
+            Some("p-json".to_owned()),
+            Some(json!("p-json"))
+        )
+    );
     Ok(())
 }
 

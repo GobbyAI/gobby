@@ -12,6 +12,7 @@ use gobby_workflows::event::HookEvent;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::cwd_marker_checkout::CwdMarker;
 use crate::project_checkouts::CheckoutRow;
 
 /// The parts of a session row resolution reads.
@@ -35,8 +36,16 @@ pub enum ProjectSource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolution {
-    Project { id: String, source: ProjectSource },
-    Skipped { reason: String },
+    Project {
+        id: String,
+        source: ProjectSource,
+        /// The hub cwd marker that named the project; only a hub `Cwd` resolution has
+        /// one, and only it registers a checkout.
+        marker: Option<CwdMarker>,
+    },
+    Skipped {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,7 +102,7 @@ pub trait HookProjectReads: Sync {
     /// The daemon's own current project, for an unusable hub cwd.
     fn current_context(&self) -> Option<String>;
     /// The project a hub cwd's metadata names.
-    fn cwd_project(&self, cwd: &str) -> Result<String, ProjectError>;
+    fn cwd_project(&self, cwd: &str) -> Result<CwdMarker, ProjectError>;
 }
 
 /// Resolve the project of an admitted hook event and write it onto the event.
@@ -162,11 +171,20 @@ pub async fn resolve_hook_project(
             None => skipped(unusable),
         });
     }
-    let id = match cwd {
-        None => PERSONAL_PROJECT_ID.to_owned(),
-        Some(cwd) => reads.cwd_project(cwd)?,
+    let Some(cwd) = cwd else {
+        return Ok(apply(
+            event,
+            PERSONAL_PROJECT_ID.to_owned(),
+            ProjectSource::Cwd,
+        ));
     };
-    Ok(apply(event, id, ProjectSource::Cwd))
+    let marker = reads.cwd_project(cwd)?;
+    bind(event, &marker.id);
+    Ok(Resolution::Project {
+        id: marker.id.clone(),
+        source: ProjectSource::Cwd,
+        marker: Some(marker),
+    })
 }
 
 /// Map a node cwd to the innermost checkout row of the node that encloses it.
@@ -225,11 +243,20 @@ fn bound_project(row: Option<OwnedRow>, machine: &str) -> Option<String> {
 }
 
 fn apply(event: &mut HookEvent, id: String, source: ProjectSource) -> Resolution {
-    event.project_id = Some(id.clone());
+    bind(event, &id);
+    Resolution::Project {
+        id,
+        source,
+        marker: None,
+    }
+}
+
+/// Python's `apply_project_id_to_event`.
+fn bind(event: &mut HookEvent, id: &str) {
+    event.project_id = Some(id.to_owned());
     event
         .data
-        .insert("project_id".to_owned(), Value::String(id.clone()));
-    Resolution::Project { id, source }
+        .insert("project_id".to_owned(), Value::String(id.to_owned()));
 }
 
 fn skipped(cwd: &str) -> Resolution {

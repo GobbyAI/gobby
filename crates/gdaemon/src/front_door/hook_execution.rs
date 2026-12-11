@@ -21,7 +21,9 @@ use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
 use gobby_ingress::adapters::{Adapter, AdapterKind, select};
-use gobby_ingress::cwd_marker_checkout::CwdMarkerCheckoutPort;
+use gobby_ingress::cwd_marker_checkout::{
+    CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
+};
 use gobby_ingress::envelope::AdapterDelivery;
 use gobby_ingress::project::{
     HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
@@ -157,8 +159,21 @@ impl HookExecution {
                     evaluated: false,
                 });
             }
-            Resolution::Project { id, .. } => Uuid::parse_str(&id)
-                .map_err(|_| failed(format!("invalid hook project id: {id}")))?,
+            Resolution::Project { id, marker, .. } => {
+                // Only a hub cwd marker carries one: Python registers its checkout inside
+                // resolution (project_context.py:65), on the hub's own machine id.
+                if let Some(marker) = marker {
+                    let writer = self
+                        .context
+                        .extension::<CwdMarkerCheckouts>()
+                        .ok_or_else(|| unavailable("no checkout registration port is bound"))?;
+                    register_marker(writer.0.as_ref(), hub, &marker)
+                        .await
+                        .map_err(|refusal| registration_error(&refusal))?;
+                }
+                Uuid::parse_str(&id)
+                    .map_err(|_| failed(format!("invalid hook project id: {id}")))?
+            }
         };
 
         let admitted_machine = match delivery.scope {
@@ -370,8 +385,9 @@ impl HookProjectReads for BindingReads<'_> {
         None
     }
 
-    fn cwd_project(&self, cwd: &str) -> Result<String, ProjectError> {
-        project_json_id(Path::new(cwd)).ok_or_else(|| ProjectError::NoProjectJson(cwd.to_owned()))
+    fn cwd_project(&self, cwd: &str) -> Result<CwdMarker, ProjectError> {
+        project_json_marker(Path::new(cwd))
+            .ok_or_else(|| ProjectError::NoProjectJson(cwd.to_owned()))
     }
 }
 
@@ -384,9 +400,9 @@ fn owned(row: Option<SessionRow>) -> Option<OwnedRow> {
 
 /// Python's `find_project_root` and `get_project_context` for a hook cwd
 /// (src/gobby/utils/project_context.py:67-146): resolve the cwd, walk up to the first
-/// `.gobby/project.json`, and read its `id`, stripped and non-empty (`_as_nonempty_str`).
-/// Only `project.json` counts.
-fn project_json_id(cwd: &Path) -> Option<String> {
+/// `.gobby/project.json`, and read its `id`, stripped and non-empty (`_as_nonempty_str`),
+/// its root (`project_path`) and its string `name`. Only `project.json` counts.
+fn project_json_marker(cwd: &Path) -> Option<CwdMarker> {
     let resolved = std::fs::canonicalize(cwd)
         .or_else(|_| std::path::absolute(cwd))
         .ok()?;
@@ -395,12 +411,27 @@ fn project_json_id(cwd: &Path) -> Option<String> {
         .find(|dir| dir.join(".gobby").join("project.json").exists())?;
     let text = std::fs::read_to_string(root.join(".gobby").join("project.json")).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
-    value
+    let id = value
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+        .filter(|id| !id.is_empty())?;
+    Some(CwdMarker {
+        id: id.to_owned(),
+        root: root.to_string_lossy().into_owned(),
+        name: value.get("name").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+/// The door's answer for a writer's typed refusal (hooks.py:730 and :863).
+fn registration_error(refusal: &CheckoutRegistrationError) -> AdapterExecutionError {
+    if refusal.is_runtime() {
+        failed(refusal.to_string())
+    } else {
+        AdapterExecutionError::InvalidRequest {
+            message: refusal.to_string(),
+        }
+    }
 }
 
 fn unavailable(message: impl Into<String>) -> AdapterExecutionError {
