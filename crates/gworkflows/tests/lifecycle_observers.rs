@@ -163,6 +163,7 @@ async fn observers_keep_declared_order_and_deltas() {
     let observers = Arc::new(ScriptedObservers::new([
         (Kind::Interrupt, note("fixture_interrupt", json!("first"))),
         (Kind::Terminal, note("fixture_terminal", json!("terminal"))),
+        (Kind::TurnPrompt, note("fixture_prompt", json!("prompt"))),
         (Kind::Plan, ObserverResult::Failed),
         (Kind::Commit, note("fixture_commit", json!("commit note"))),
         (Kind::Mcp, note("fixture_mcp", json!("ordinary metadata"))),
@@ -194,6 +195,7 @@ async fn observers_keep_declared_order_and_deltas() {
         vec![
             Kind::Interrupt,
             Kind::Terminal,
+            Kind::TurnPrompt,
             Kind::Plan,
             Kind::Context,
             Kind::Interrupt,
@@ -208,11 +210,15 @@ async fn observers_keep_declared_order_and_deltas() {
         Some(&json!("first"))
     );
     assert_eq!(
-        reads[3].variables.get("fixture_terminal"),
+        reads[3].variables.get("fixture_prompt"),
+        Some(&json!("prompt"))
+    );
+    assert_eq!(
+        reads[4].variables.get("fixture_terminal"),
         Some(&json!("terminal"))
     );
     assert_eq!(
-        reads[7].variables.get("fixture_commit"),
+        reads[8].variables.get("fixture_commit"),
         Some(&json!("commit note"))
     );
     assert_eq!(
@@ -230,6 +236,7 @@ async fn observers_keep_declared_order_and_deltas() {
         red9d_turn_start(json!({
             "fixture_interrupt": "first",
             "fixture_terminal": "terminal",
+            "fixture_prompt": "prompt",
             "fixture_context": "last",
         }))
     );
@@ -267,7 +274,12 @@ async fn observer_deadline_aborts_before_pass() {
             .iter()
             .map(|read| read.kind)
             .collect::<Vec<_>>(),
-        vec![Kind::Interrupt, Kind::Terminal, Kind::Plan]
+        vec![
+            Kind::Interrupt,
+            Kind::Terminal,
+            Kind::TurnPrompt,
+            Kind::Plan
+        ]
     );
 }
 
@@ -3721,4 +3733,99 @@ async fn observer_value_parsing_matches_python() {
     )
     .await;
     assert_eq!(result, changed(json!({"turn_interrupt_initiated": true})));
+}
+
+// Turn-prompt red. The turn start resets the found-work turn flags and keeps the first
+// non-blank prompt string, stripped (workflows/found_work_gate.py:172-183); the capture runs
+// on the turn start only (workflows/observer_dispatch.py:24-26, :168-169).
+#[tokio::test]
+async fn turn_prompt_capture_matches_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{ScriptedReads, changed, event, observe, observe_as};
+
+    let start =
+        |data: serde_json::Value| event(HookEventType::BeforeAgent, SessionSource::Claude, data);
+    let captured = |prompt: &str| {
+        changed(json!({
+            "_current_user_prompt": prompt,
+            "_found_work_owner_handoff_turn": false,
+            "_found_work_fix_commit_turn": false,
+        }))
+    };
+    let held = red9c_vars(json!({
+        "_current_user_prompt": "fixture earlier ask",
+        "_found_work_owner_handoff_turn": true,
+        "_found_work_fix_commit_turn": true,
+    }));
+
+    // Keys are tried in order; a blank or non-string value falls through to the next (:177-182).
+    let cases = [
+        (json!({"prompt_text": "  fixture ask\n"}), "fixture ask"),
+        (
+            json!({"prompt_text": "fixture first", "prompt": "fixture second"}),
+            "fixture first",
+        ),
+        (
+            json!({"prompt_text": " \t", "prompt": 7, "user_prompt": " fixture third "}),
+            "fixture third",
+        ),
+        (json!({"prompt": "fixture second"}), "fixture second"),
+        // `str.strip` takes the separators U+001C to U+001F, which `char::is_whitespace`
+        // does not; a separator-only prompt is blank.
+        (
+            json!({"prompt_text": "\u{1c}\u{1f}", "prompt": "\u{1d}fixture ask\u{1e}"}),
+            "fixture ask",
+        ),
+    ];
+    for (data, prompt) in cases {
+        let (result, reads) = observe(
+            ScriptedReads::default(),
+            Kind::TurnPrompt,
+            &start(data.clone()),
+            &held,
+        )
+        .await;
+        assert_eq!(result, captured(prompt), "{data}");
+        assert!(reads.is_empty());
+    }
+
+    // No prompt still resets all three keys (:174-176).
+    let (result, _) = observe(
+        ScriptedReads::default(),
+        Kind::TurnPrompt,
+        &start(json!({})),
+        &held,
+    )
+    .await;
+    assert_eq!(result, captured(""));
+
+    // Born-passing: any other event, and no verified session id (ruling S2), write nothing.
+    for kind in [
+        HookEventType::SessionStart,
+        HookEventType::AfterTool,
+        HookEventType::Stop,
+    ] {
+        let (result, _) = observe(
+            ScriptedReads::default(),
+            Kind::TurnPrompt,
+            &event(
+                kind,
+                SessionSource::Claude,
+                json!({"prompt": "fixture ask"}),
+            ),
+            &held,
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+    }
+    let (result, _, asked) = observe_as(
+        ScriptedReads::default(),
+        Kind::TurnPrompt,
+        &start(json!({"prompt": "fixture ask"})),
+        &held,
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(asked.is_empty());
 }
