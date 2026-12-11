@@ -225,7 +225,7 @@ pub struct SessionActivity {
 }
 
 /// Python's `LIVE_SESSION_STATUS_ORDER`, which `TERMINAL_OWNER_STATUSES` names.
-const TERMINAL_OWNER_STATUSES: [&str; 8] = [
+pub(crate) const TERMINAL_OWNER_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",
@@ -356,7 +356,7 @@ impl McpSession {
 }
 
 /// Python's `Session.ref`: `<project name or ID>#<seq>`, or the ID without a sequence.
-fn session_ref(row: &SessionRow) -> String {
+pub(crate) fn session_ref(row: &SessionRow) -> String {
     let Some(seq) = row.seq_num else {
         return row.id.to_string();
     };

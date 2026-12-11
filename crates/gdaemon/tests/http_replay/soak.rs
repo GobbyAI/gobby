@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::http::Request;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CRON;
@@ -307,8 +308,8 @@ fn exclusion(
         return Some(REASON_WAIVED);
     }
     let target = target(case);
-    let claimed =
-        native_family(families, &case.family).is_ok_and(|family| claims_path(family, &target));
+    let claimed = native_family(families, &case.family)
+        .is_ok_and(|family| claims_request(family, &method(case), &target));
     if !claimed {
         return Some(REASON_NO_NATIVE);
     }
@@ -321,15 +322,29 @@ fn exclusion(
     None
 }
 
-/// Whether the family's prefixes claim the path, matching whole segments as the front door does.
-fn claims_path(family: &dyn RouteFamily<FrontDoorState>, target: &str) -> bool {
+/// Whether the family claims the anonymous request sent by the soak's `send` helper.
+fn claims_request(family: &dyn RouteFamily<FrontDoorState>, method: &str, target: &str) -> bool {
     let path = target.split('?').next().unwrap_or_default();
-    family.prefixes().iter().any(|prefix| {
+    let in_prefix = family.prefixes().iter().any(|prefix| {
         path == *prefix
             || path
                 .strip_prefix(*prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
-    })
+    });
+    if !in_prefix {
+        return false;
+    }
+    let Ok(request) = Request::builder()
+        .method(method)
+        .uri(target)
+        .header("host", "localhost")
+        .header("connection", "close")
+        .body(())
+    else {
+        return false;
+    };
+    let (parts, _) = request.into_parts();
+    family.claims(&parts)
 }
 
 fn method(case: &Case) -> String {
@@ -533,6 +548,16 @@ fn expected_counts_are_the_case_list_minus_the_excluded_set() {
     );
     assert_eq!(scored.len() + excluded.len(), cases.len());
     assert_eq!(expected_counts(&scored, 5), scored_counts(5));
+
+    let (scored, excluded) = partition(&cases, FAMILIES);
+    assert!(excluded.iter().any(
+        |entry| entry.case == "sessions_list_missing_auth" && entry.reason == REASON_NO_NATIVE
+    ));
+    assert!(
+        scored
+            .iter()
+            .any(|case| case.name == "sessions_stop_status_missing_auth")
+    );
 }
 
 #[test]
@@ -541,8 +566,8 @@ fn excluded_cases_are_listed_with_their_reason() {
     let (_, excluded) = partition(&cases, SOAK_FIXTURE_FAMILIES);
     assert_eq!(
         excluded.len(),
-        20,
-        "23 v2 cases minus the two health cases and cron_list_missing_auth"
+        22,
+        "25 v2 cases minus the two health cases and cron_list_missing_auth"
     );
     let expected: BTreeMap<_, _> = cases
         .iter()
@@ -720,12 +745,21 @@ async fn a_run_scores_every_scored_case_as_match() {
 async fn a_dropped_record_fails_the_run() {
     let home = tempfile::tempdir().expect("home");
     let cases = corpus();
-    let mut drop_last = |iteration: u64, iteration_home: &Path| {
+    let mut drop_health = |iteration: u64, iteration_home: &Path| {
         if iteration == 0 {
             let path = gobby_daemon::front_door::compare::log_path(iteration_home);
             let text = std::fs::read_to_string(&path).expect("iteration log");
             let mut lines: Vec<&str> = text.lines().collect();
-            lines.pop();
+            let index = lines
+                .iter()
+                .position(|line| {
+                    serde_json::from_str::<Record>(line)
+                        .expect("compare record")
+                        .family
+                        == "health"
+                })
+                .expect("a health record");
+            lines.remove(index);
             let kept = lines.join("\n") + "\n";
             std::fs::write(&path, kept).expect("drop a record");
         }
@@ -738,11 +772,11 @@ async fn a_dropped_record_fails_the_run() {
         iterations: Some(2),
         home: home.path(),
     }
-    .run_with_hook(&mut drop_last)
+    .run_with_hook(&mut drop_health)
     .await
     .expect_err("a dropped record must fail the run");
     assert!(
-        matches!(error, SoakError::Count { iteration: 0, .. }),
+        matches!(error, SoakError::Count { iteration: 0, ref family, expected: 2, recorded: 1 } if family == "health"),
         "got {error}"
     );
 }

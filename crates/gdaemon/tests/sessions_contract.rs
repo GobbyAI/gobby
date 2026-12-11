@@ -239,7 +239,7 @@ async fn sessions_defaults_preserve_proxy() {
         .find(|family| family.name() == "sessions")
         .expect("Sessions is registered");
     assert_eq!(family.default_backend(), RouteBackend::Proxy);
-    assert!(!family.router().has_routes());
+    assert!(family.router().has_routes());
     assert!(family.route_claims().is_empty());
 
     let no_pool = FamilyContext::unconfigured();

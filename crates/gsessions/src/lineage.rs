@@ -55,8 +55,9 @@ struct Link {
 
 /// Python's `nearest_live_parent_ids`: each parent's nearest ancestor that is not
 /// terminal. A missing row counts as live and keeps its ID. A chain that ends or
-/// repeats on terminal rows resolves to none, and so does an ancestor outside a
-/// confined caller's project. Stored lineage is left unchanged.
+/// repeats on terminal rows resolves to none. A confined walk resolves to none at the
+/// first link another project holds and reads nothing past it. Stored lineage is left
+/// unchanged.
 pub(crate) async fn nearest_live_parents(
     tx: &Transaction<'_>,
     parents: Vec<Uuid>,
@@ -80,6 +81,14 @@ pub(crate) async fn nearest_live_parents(
         }
         walks.retain(|start, (passed, current)| {
             let link = links.get(current).copied().unwrap_or_default();
+            let visible = match (scope, link.project) {
+                (ProjectScope::Confined(project), Some(held)) => project == held,
+                _ => true,
+            };
+            if !visible {
+                resolved.insert(*start, None);
+                return false;
+            }
             if link.terminal {
                 if let Some(parent) = link.parent.filter(|_| passed.insert(*current)) {
                     *current = parent;
@@ -88,11 +97,7 @@ pub(crate) async fn nearest_live_parents(
                 resolved.insert(*start, None);
                 return false;
             }
-            let visible = match (scope, link.project) {
-                (ProjectScope::Confined(project), Some(held)) => project == held,
-                _ => true,
-            };
-            resolved.insert(*start, visible.then_some(*current));
+            resolved.insert(*start, Some(*current));
             false
         });
     }

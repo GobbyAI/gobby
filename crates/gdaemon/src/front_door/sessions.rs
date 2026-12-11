@@ -4,23 +4,143 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::http::request::Parts;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::SessionVariableError;
+use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
-use gobby_sessions::ports::{ProjectScope, TaskRead, Worktree};
-use gobby_sessions::{SESSIONS, SessionServices};
+use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
+use gobby_sessions::variables::stored_or_default;
+use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
+
+use super::admission::local::{BreakGlassRequest, break_glass_admits};
+use super::browser_testing::ObservedPeer;
+use super::{FrontDoorState, ws};
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
+use crate::lifecycle::worker_ops::WorkerOps;
+use crate::periodic::driver::Backoff;
 
 pub fn services() -> Option<&'static SessionServices> {
     SESSIONS.services()
 }
 
-/// The Sessions MCP read tools over the serve pool.
+impl SessionsHost for FrontDoorState {
+    fn session_services(&self) -> Option<SessionServices> {
+        SessionServices::from_context(&self.context)
+    }
+
+    fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>> {
+        let pool = self.context.serve_pool()?;
+        Some(Arc::new(InstalledDefinitions { pool }))
+    }
+
+    /// Admission names an API key before a recovery key, so the caller class cannot answer.
+    fn presents_recovery_key(&self, parts: &Parts) -> bool {
+        self.credential_home.as_deref().is_some_and(|home| {
+            break_glass_admits(
+                home,
+                &BreakGlassRequest {
+                    peer: parts
+                        .extensions
+                        .get::<ObservedPeer>()
+                        .map(|ObservedPeer(peer)| peer.ip()),
+                    websocket: ws::is_upgrade(&parts.headers),
+                    headers: &parts.headers,
+                },
+            )
+        })
+    }
+}
+
+/// The agent definitions installed in the hub.
+struct InstalledDefinitions {
+    pool: Arc<Pool>,
+}
+
+impl DefinitionCapabilities for InstalledDefinitions {
+    /// A project's definition replaces the global one of its name, even when it is disabled.
+    /// Capabilities that are not a list of texts grant nothing.
+    fn holds<'a>(
+        &'a self,
+        session_id: Uuid,
+        capability: &'a str,
+    ) -> BoxFut<'a, Result<bool, DomainError>> {
+        Box::pin(async move {
+            let granted = self
+                .pool
+                .transaction(None, async |tx| -> Result<_, SessionVariableError> {
+                    let role = match stored_or_default(tx, session_id, "_agent_type").await? {
+                        Some(Value::String(role)) if !role.is_empty() => role,
+                        _ => return Ok(None),
+                    };
+                    let row = tx
+                        .query_opt(
+                            "SELECT d.enabled, d.definition_json -> 'capabilities'
+                             FROM agent_definitions d JOIN sessions s ON s.id = $1
+                             WHERE d.name = $2 AND d.deleted_at IS NULL
+                               AND (d.project_id = s.project_id OR d.project_id IS NULL)
+                             ORDER BY d.project_id IS NULL LIMIT 1",
+                            &[&session_id, &role],
+                        )
+                        .await?;
+                    Ok(row.filter(|row| row.get(0)).and_then(|row| row.get(1)))
+                })
+                .await
+                .map_err(DomainError::internal)?;
+            let Some(Value::Array(granted)) = granted else {
+                return Ok(false);
+            };
+            Ok(granted.iter().all(Value::is_string)
+                && granted.iter().any(|name| name == "*" || name == capability))
+        })
+    }
+}
+
+/// Delivers committed status transitions to the worker published at that moment. A full
+/// queue is retried while that worker serves. A failed delivery changes no session row.
+pub fn status_worker(current: watch::Receiver<Option<ExchangeClient>>) -> StatusWorker {
+    StatusWorker(Arc::new(move |op, params| {
+        let Some(client) = current.borrow().clone() else {
+            tracing::warn!(op, "no Python worker is published for a session transition");
+            return;
+        };
+        tokio::spawn(async move {
+            let mut backoff = Backoff::new();
+            loop {
+                let queued = client.try_request(Request::Invoke {
+                    op: op.to_owned(),
+                    params: params.clone(),
+                    not_after: None,
+                });
+                let outcome = match queued {
+                    Ok(reply) => reply.await.map(|_| ()),
+                    Err(ExchangeError::Busy) => {
+                        tokio::time::sleep(backoff.next_wait()).await;
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = outcome {
+                    tracing::warn!(op, ?error, "a session transition was not delivered");
+                }
+                return;
+            }
+        });
+    }))
+}
+
+/// The Sessions MCP tools over the serve pool.
 pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
     let tasks = Arc::new(PoolTaskRead {
         pool: Arc::clone(pool),
@@ -185,4 +305,52 @@ impl TaskRead for PoolTaskRead {
     ) -> BoxFut<'_, Result<Option<Worktree>, DomainError>> {
         unbound()
     }
+}
+
+struct WorkerComposer(WorkerOps);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerComposerResult {
+    Released(String),
+    Refused { error_code: String, error: String },
+}
+
+impl ComposerRelease for WorkerComposer {
+    fn release<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller_session_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, DomainError>> {
+        Box::pin(async move {
+            let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
+            let reply = self
+                .0
+                .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        DomainErrorClass::Unavailable,
+                        "Terminal manager not available",
+                    )
+                })?;
+            match serde_json::from_value(reply).map_err(DomainError::internal)? {
+                WorkerComposerResult::Released(terminal) => Ok(terminal),
+                WorkerComposerResult::Refused { error_code, error } => {
+                    let class = match error_code.as_str() {
+                        "self_release" => DomainErrorClass::Forbidden,
+                        "no_live_terminal" => DomainErrorClass::Missing,
+                        "ledger_unavailable" => DomainErrorClass::Unavailable,
+                        _ => DomainErrorClass::Internal,
+                    };
+                    Err(DomainError::new(class, error)
+                        .with_detail(json!({"error_code": error_code})))
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn composer_worker(worker: WorkerOps) -> ComposerReleasePort {
+    ComposerReleasePort(Arc::new(WorkerComposer(worker)))
 }

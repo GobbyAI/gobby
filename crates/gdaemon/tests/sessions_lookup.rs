@@ -37,6 +37,7 @@ const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contr
 
 fn test_registry(pool: Arc<Pool>) -> ToolRegistry {
     production_registry(&mut ServeDeps {
+        composer_release: None,
         pool,
         services: &mut Extensions::new(),
         #[cfg(unix)]
@@ -232,6 +233,16 @@ fn sessions_admission_matches_matrix() {
         let home = current(Some(PROJECT), "lookup-twin");
         let missing = post(&router, CURRENT, Admission::Unauthenticated, &home).await;
         let agent_refusal = post(&router, CURRENT, Admission::Admitted(agent()), &home).await;
+        let Caller::Agent(claims) = agent() else {
+            unreachable!("agent() builds an agent caller")
+        };
+        let renewal = post(
+            &router,
+            CURRENT,
+            Admission::Admitted(Caller::AgentRenewal(claims)),
+            &home,
+        )
+        .await;
         let foreign = post(
             &router,
             CURRENT,
@@ -252,6 +263,12 @@ fn sessions_admission_matches_matrix() {
         );
         assert_recorded_refusal(
             agent_refusal,
+            "sessions_http_admission_post_sessions_find_current_agent_token",
+        );
+        // A renewal bearer authenticates only the runtime handshake; Sessions refuses it as it
+        // refuses the agent token it renews.
+        assert_recorded_refusal(
+            renewal,
             "sessions_http_admission_post_sessions_find_current_agent_token",
         );
         assert_recorded_refusal(
@@ -546,7 +563,7 @@ async fn native_schemas_match_the_recorded_hashes() {
             .expect("recorded schema hashes"),
     )
     .expect("valid schema hashes");
-    // Python marks every one of these read-only except the SQL query.
+    // Python marks the reads read-only, and the SQL query and the writes not.
     for (server, name, read_only) in [
         (MCP_SERVER, "get_session", true),
         (MCP_SERVER, "get_current_session", true),
@@ -556,6 +573,12 @@ async fn native_schemas_match_the_recorded_hashes() {
         (MCP_SERVER, "get_session_commits", true),
         (MCP_SERVER, "query_readonly", false),
         ("gobby-hub", "list_cross_project_sessions", true),
+        (MCP_SERVER, "register_session", false),
+        (MCP_SERVER, "hold_session_claims", false),
+        (MCP_SERVER, "release_session_claims_hold", false),
+        (MCP_SERVER, "feedback", false),
+        (MCP_SERVER, "get_handoff", false),
+        (MCP_SERVER, "set_handoff", false),
     ] {
         let tool = registry.tool(server, name).expect("registered tool");
         let definition = json!({
@@ -575,6 +598,23 @@ async fn native_schemas_match_the_recorded_hashes() {
         assert_eq!(expected["sha256"], hash, "{name}");
         assert_eq!(tool.read_only(), read_only, "{name}");
     }
+    // Python's description gained a sentence after this recording, so only the schema is
+    // compared.
+    let status_line = registry
+        .tool(MCP_SERVER, "set_status_line")
+        .expect("registered tool");
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(format!(
+            "{RECORDINGS}sessions_mcp_schema_set_status_line.json"
+        ))
+        .expect("recorded schema"),
+    )
+    .expect("valid recording");
+    assert_eq!(
+        status_line.input_schema(),
+        &recorded["response"]["result"]["structuredContent"]["tool"]["inputSchema"]
+    );
+    assert!(!status_line.read_only());
 }
 
 #[cfg(unix)]
