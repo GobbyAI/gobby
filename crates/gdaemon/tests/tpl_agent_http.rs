@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::common;
 
+#[path = "tpl_agent_http/reads.rs"]
 mod reads;
 
 const HOST: &str = "127.0.0.1:60887";
