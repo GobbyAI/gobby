@@ -1,18 +1,19 @@
-//! The six ordinary lifecycle observers, the turn-prompt capture, the task-binding cleanup and
-//! the found-work capture (workflows/observer_dispatch.py:34-191), ported as functions over the
-//! read seam, the event and the variable snapshot.
+//! The six ordinary lifecycle observers, the turn-prompt capture, the task-binding cleanup, the
+//! claimed-task reconcile and the found-work capture (workflows/observer_dispatch.py:34-191),
+//! ported as functions over the read seam, the event and the variable snapshot.
 //!
 //! Each observer returns the variables it assigns. `Changed` is a write-set: it holds every
 //! key the Python observer assigns, including an assignment of the value already held, not a
-//! diff against the snapshot. The task-binding cleanup is the exception: it writes the store
-//! through the seam, and assigns its re-read only when that differs from the held value. Each
-//! observer gates on its own event types, so dispatching a kind for an event its Python
-//! observer does not run on is `Unchanged`.
+//! diff against the snapshot. The task-binding cleanup and the claimed-task reconcile are the
+//! exceptions: the cleanup writes the store through the seam and assigns its re-read, and both
+//! assign only what differs from the held value. Each observer gates on its
+//! own event types, so dispatching a kind for an event its Python observer does not run on is
+//! `Unchanged`; the claimed-task reconcile has no gate of its own and relies on the dispatch's.
 //!
-//! The dispatcher's other two observers are seam growth: `ClaimedTasks` (observers.py:292-388)
-//! and `TaskClaim` (observers.py:119-289). The lifecycle does not dispatch them, and they
-//! observe nothing yet.
+//! The dispatcher's remaining observer, `TaskClaim` (observers.py:119-289), is seam growth: the
+//! lifecycle does not dispatch it, and it observes nothing yet.
 
+mod claimed_tasks;
 mod commit;
 mod context;
 mod found_work;
@@ -120,11 +121,12 @@ impl Observers for NativeObservers {
                 ObservationKind::TaskBindings => {
                     task_bindings::observe(reads, event, variables, session_id).await
                 }
-                ObservationKind::FoundWork => found_work::observe(event, variables),
-                // Seam growth: these write nothing until their greens.
-                ObservationKind::ClaimedTasks | ObservationKind::TaskClaim => {
-                    ObserverResult::Unchanged
+                ObservationKind::ClaimedTasks => {
+                    claimed_tasks::observe(reads, variables, session_id).await
                 }
+                ObservationKind::FoundWork => found_work::observe(event, variables),
+                // Seam growth: this writes nothing until its green.
+                ObservationKind::TaskClaim => ObserverResult::Unchanged,
             }
         })
     }
