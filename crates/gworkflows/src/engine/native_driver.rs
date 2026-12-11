@@ -400,10 +400,18 @@ impl DriverStore for HubDriverStore<'_> {
                 .get()
                 .await
                 .map_err(|_| DriverError::SeamUnavailable)?;
+            // hooks.py:62,385-386: a canceled statement (SQLSTATE 57014, psycopg
+            // `QueryCanceled`) is a database timeout, which re-raises.
             let row = client
                 .query_opt(LOAD_VARIABLES, &[&session_id.to_string()])
                 .await
-                .map_err(|_| DriverError::SeamUnavailable)?;
+                .map_err(|error| {
+                    if error.code().map(|code| code.code()) == Some("57014") {
+                        DriverError::DeadlineExceeded
+                    } else {
+                        DriverError::SeamUnavailable
+                    }
+                })?;
             let Some(row) = row else {
                 return Ok(Map::new());
             };
