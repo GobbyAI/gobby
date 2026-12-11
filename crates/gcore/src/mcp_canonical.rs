@@ -1,15 +1,46 @@
 //! Canonicalization of the public call_tool wrapper input.
 
+use std::fmt;
+
 use serde_json::{Value, json};
+
+/// Why a wrapper input does not canonicalize: `CallToolWrapperAmbiguityError` and
+/// `CallToolWrapperInputError` of `_call_tool_wrapper.py`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapperRefusal {
+    /// Both `arguments` and `args` were given at `field`.
+    Ambiguous { field: String },
+    /// `field` held `raw`, which does not decode to a JSON object.
+    Input { field: String, raw: Value },
+}
+
+impl fmt::Display for WrapperRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ambiguous { field } => write!(
+                formatter,
+                "Ambiguous call_tool input in '{field}': both 'arguments' and 'args' were provided; pass exactly one."
+            ),
+            Self::Input { field, raw } => {
+                let raw = raw.as_str().map_or_else(|| raw.to_string(), str::to_owned);
+                write!(
+                    formatter,
+                    "Invalid JSON in '{field}' parameter: {}",
+                    raw.chars().take(200).collect::<String>()
+                )
+            }
+        }
+    }
+}
 
 fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|value| !value.is_empty())
 }
 
-fn ambiguity(field: &str) -> String {
-    format!(
-        "Ambiguous call_tool input in '{field}': both 'arguments' and 'args' were provided; pass exactly one."
-    )
+fn ambiguity(field: &str) -> WrapperRefusal {
+    WrapperRefusal::Ambiguous {
+        field: field.to_owned(),
+    }
 }
 
 fn named_character(name: &str) -> Option<char> {
@@ -106,7 +137,7 @@ fn legacy_decode(raw: &str) -> Option<String> {
     Some(decoded)
 }
 
-fn coerce(value: &Value, field: &str) -> Result<Value, String> {
+fn coerce(value: &Value, field: &str) -> Result<Value, WrapperRefusal> {
     if value.is_null() || value.is_object() {
         return Ok(value.clone());
     }
@@ -126,18 +157,19 @@ fn coerce(value: &Value, field: &str) -> Result<Value, String> {
             return Ok(parsed);
         }
     }
-    let raw = value
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| value.to_string());
-    Err(format!(
-        "Invalid JSON in '{field}' parameter: {}",
-        raw.chars().take(200).collect::<String>()
-    ))
+    Err(WrapperRefusal::Input {
+        field: field.to_owned(),
+        raw: value.clone(),
+    })
 }
 
 /// Return the canonical routing context and target arguments.
 pub fn canonicalize(input: &Value) -> Result<Value, String> {
+    canonicalize_wrapper(input).map_err(|refusal| refusal.to_string())
+}
+
+/// [`canonicalize`], refusing with the field and the value that failed.
+pub fn canonicalize_wrapper(input: &Value) -> Result<Value, WrapperRefusal> {
     if !input["arguments"].is_null() && !input["args"].is_null() {
         return Err(ambiguity("arguments,args"));
     }

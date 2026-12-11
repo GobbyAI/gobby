@@ -1,0 +1,681 @@
+{
+  "cpython_version": "3.14.3",
+  "unicode_version": "16.0.0",
+  "rows": [
+    {
+      "id": "linear",
+      "pattern": "[a-z]+[0-9]",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "prefix tag4 suffix",
+        "tag",
+        "4TAG"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        false,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "id": "lookahead",
+      "pattern": "foo(?=bar)",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "prefix foobar",
+        "foobaz",
+        "barfoo"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        false,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "id": "backreference",
+      "pattern": "(a)\\1",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "baab",
+        "aba",
+        "bb"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        false,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "id": "unclosed-group",
+      "pattern": "(",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "reversed-repeat-range",
+      "pattern": "a{2,1}",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "dollar-before-final-newline",
+      "pattern": "foo$",
+      "difference": "final-newline-anchor",
+      "verbose": false,
+      "subjects": [
+        "foo\n",
+        "foo",
+        "fooz"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        false,
+        true,
+        false
+      ],
+      "compiled_engine": "linear"
+    },
+    {
+      "id": "unicode-decimal",
+      "pattern": "\\d",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "\u0663",
+        "3",
+        "\u2162",
+        "x"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "id": "python-ascii-decimal-scope",
+      "pattern": "(?a:\\d)",
+      "difference": "unicode-decimal-ascii-scope",
+      "verbose": false,
+      "subjects": [
+        "\u0663",
+        "3"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        false,
+        true
+      ],
+      "native_engine": "incompatible",
+      "native_matches": null,
+      "compiled_engine": "linear"
+    },
+    {
+      "id": "information-separators",
+      "pattern": "\\s",
+      "difference": "unicode-whitespace-information-separators",
+      "verbose": false,
+      "subjects": [
+        "\u001c",
+        "\u001d",
+        "\u001e",
+        "\u001f",
+        " ",
+        "x"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        false,
+        false,
+        false,
+        false,
+        true,
+        false
+      ],
+      "compiled_engine": "linear"
+    },
+    {
+      "id": "verbose-comment",
+      "pattern": "(?x) f o o # a comment\n b a r",
+      "difference": null,
+      "verbose": true,
+      "subjects": [
+        "foobar",
+        "foo bar"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        false
+      ]
+    },
+    {
+      "id": "verbose-literal-class-space",
+      "pattern": "(?x)[ a]",
+      "difference": "verbose-character-class-space",
+      "verbose": true,
+      "subjects": [
+        " ",
+        "a",
+        "x"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        false,
+        true,
+        false
+      ],
+      "compiled_engine": "linear"
+    },
+    {
+      "id": "verbose-python-ascii-decimal-scope",
+      "pattern": "(?x) [ ] (?a:\\d)",
+      "difference": "verbose-with-python-ascii-scope",
+      "verbose": true,
+      "subjects": [
+        " 3",
+        " \u0663",
+        "x3"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        false,
+        false
+      ],
+      "native_engine": "incompatible",
+      "native_matches": null,
+      "compiled_engine": "linear"
+    },
+    {
+      "id": "anchor-unclosed-group",
+      "pattern": "(a$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-unopened-group",
+      "pattern": "a)$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-inside-unopened-group",
+      "pattern": "a$)",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-unclosed-class",
+      "pattern": "[a$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-verbose-unclosed-group",
+      "pattern": "(?x)(a $",
+      "difference": null,
+      "verbose": true,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "inner-anchor-unclosed-group",
+      "pattern": "a$b(",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-alternation-unbalanced",
+      "pattern": "a)|(b$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "strict-end-unclosed-group",
+      "pattern": "(a\\Z",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "strict-end-unopened-group",
+      "pattern": "a)\\Z",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "strict-end-inside-unopened-group",
+      "pattern": "a\\Z)",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "strict-end-unclosed-class",
+      "pattern": "[a\\Z",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "strict-end-verbose-unclosed-group",
+      "pattern": "(?x)(a \\Z",
+      "difference": null,
+      "verbose": true,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "inner-strict-end-unclosed-group",
+      "pattern": "a\\Zb(",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "strict-end-alternation-unbalanced",
+      "pattern": "a)|(b\\Z",
+      "difference": null,
+      "verbose": false,
+      "subjects": [],
+      "python_compile": "PatternError",
+      "python_matches": null,
+      "native_engine": "incompatible",
+      "native_matches": null
+    },
+    {
+      "id": "anchor-branches-first-only",
+      "pattern": "a$|b",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "a\n",
+        "a",
+        "b",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        true,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-last-only",
+      "pattern": "a|b$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "b\n",
+        "b",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-inner-anchor",
+      "pattern": "a$|b$c$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "a\n",
+        "a",
+        "b",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-grouped-anchor",
+      "pattern": "(a$)|b$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "a\n",
+        "b\n",
+        "b",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        true,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-verbose-space",
+      "pattern": "(?x)a$ |b$",
+      "difference": null,
+      "verbose": true,
+      "subjects": [
+        "a\n",
+        "b",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-strict-end",
+      "pattern": "a\\Z|b$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "a\n",
+        "a",
+        "b\n",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        false,
+        true,
+        true,
+        false
+      ],
+      "native_engine": "fancy",
+      "native_matches": [
+        false,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-line",
+      "pattern": "^a$|^b$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "a\n",
+        "b",
+        "ab"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-three",
+      "pattern": "a$|b$|c$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "c\n",
+        "a",
+        "d"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-groups",
+      "pattern": "(a)$|(b)$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "b\n",
+        "a",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-named-groups",
+      "pattern": "(?P<x>a)$|(?P<y>b)$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "b\n",
+        "a",
+        "c"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "id": "anchor-branches-empty-line",
+      "pattern": "^$|a$",
+      "difference": null,
+      "verbose": false,
+      "subjects": [
+        "\n",
+        "a\n",
+        "b"
+      ],
+      "python_compile": "accepted",
+      "python_matches": [
+        true,
+        true,
+        false
+      ],
+      "native_engine": "linear",
+      "native_matches": [
+        true,
+        true,
+        false
+      ]
+    }
+  ]
+}

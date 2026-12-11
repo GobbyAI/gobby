@@ -73,7 +73,8 @@ fn utf16(bytes: &[u8], read: fn([u8; 2]) -> u16) -> Option<String> {
     if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let units = bytes.chunks_exact(2).map(|pair| read([pair[0], pair[1]]));
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let units = pairs.iter().map(|&pair| read(pair));
     char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .ok()
@@ -83,9 +84,10 @@ fn utf32(bytes: &[u8], read: fn([u8; 4]) -> u32) -> Option<String> {
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    bytes
-        .chunks_exact(4)
-        .map(|quad| char::from_u32(read([quad[0], quad[1], quad[2], quad[3]])))
+    let (quads, _) = bytes.as_chunks::<4>();
+    quads
+        .iter()
+        .map(|&quad| char::from_u32(read(quad)))
         .collect()
 }
 

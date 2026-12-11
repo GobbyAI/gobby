@@ -1,0 +1,220 @@
+{
+  "cpython_version": "3.14.3",
+  "proved": [
+    {
+      "id": "relative-cd-and-subshell-isolation",
+      "input": {
+        "command": "cd nested && touch first.txt && (cd child && touch second.txt) && touch third.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_paths": [
+          "/rule-n2-demo/repo/nested/first.txt",
+          "/rule-n2-demo/repo/nested/child/second.txt",
+          "/rule-n2-demo/repo/nested/third.txt"
+        ],
+        "scope_unknown": false,
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo/nested",
+            "invocation_cwd": "/rule-n2-demo/repo/nested"
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo/nested/child",
+            "invocation_cwd": "/rule-n2-demo/repo/nested/child"
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo/nested",
+            "invocation_cwd": "/rule-n2-demo/repo/nested"
+          }
+        ]
+      }
+    },
+    {
+      "id": "branches-preserve-directory",
+      "input": {
+        "command": "if true; then printf left; else printf right; fi; touch branch.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_paths": [
+          "/rule-n2-demo/repo/branch.txt"
+        ],
+        "scope_unknown": false,
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invocation-dir-does-not-move-parent-redirect",
+      "input": {
+        "command": "env -C nearby touch file.txt > log.txt; touch after.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_paths": [
+          "/rule-n2-demo/repo/nearby/file.txt",
+          "/rule-n2-demo/repo/log.txt",
+          "/rule-n2-demo/repo/after.txt"
+        ],
+        "scope_unknown": false,
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo/nearby"
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    }
+  ],
+  "unknown_then_reset": [
+    {
+      "id": "divergent-branches-then-literal-reset",
+      "input": {
+        "command": "if true; then cd /rule-n2-demo/left; else cd /rule-n2-demo/right; fi; touch pending.txt; cd /rule-n2-demo/repo && touch proved.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_paths": [
+          "/rule-n2-demo/repo/proved.txt"
+        ],
+        "scope_unknown": true,
+        "write_segments": [
+          {
+            "redirect_cwd": null,
+            "invocation_cwd": null
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "unresolved-invocation-dir-then-literal-reset",
+      "input": {
+        "command": "env -C \"$PLACE\" touch pending.txt > log.txt; cd /rule-n2-demo/repo && touch proved.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_paths": [
+          "/rule-n2-demo/repo/log.txt",
+          "/rule-n2-demo/repo/proved.txt"
+        ],
+        "scope_unknown": true,
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": null
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    }
+  ],
+  "top_level": [
+    {
+      "id": "relative-cd-and-subshell-isolation",
+      "input": {
+        "command": "cd nested && touch first.txt && (cd child && touch second.txt) && touch third.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo/nested",
+            "invocation_cwd": "/rule-n2-demo/repo/nested"
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo/nested",
+            "invocation_cwd": "/rule-n2-demo/repo/nested"
+          }
+        ]
+      }
+    },
+    {
+      "id": "branches-preserve-directory",
+      "input": {
+        "command": "if true; then printf left; else printf right; fi; touch branch.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "invocation-dir-does-not-move-parent-redirect",
+      "input": {
+        "command": "env -C nearby touch file.txt > log.txt; touch after.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo/nearby"
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "divergent-branches-then-literal-reset",
+      "input": {
+        "command": "if true; then cd /rule-n2-demo/left; else cd /rule-n2-demo/right; fi; touch pending.txt; cd /rule-n2-demo/repo && touch proved.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_segments": [
+          {
+            "redirect_cwd": null,
+            "invocation_cwd": null
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "unresolved-invocation-dir-then-literal-reset",
+      "input": {
+        "command": "env -C \"$PLACE\" touch pending.txt > log.txt; cd /rule-n2-demo/repo && touch proved.txt",
+        "cwd": "/rule-n2-demo/repo"
+      },
+      "expected": {
+        "write_segments": [
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": null
+          },
+          {
+            "redirect_cwd": "/rule-n2-demo/repo",
+            "invocation_cwd": "/rule-n2-demo/repo"
+          }
+        ]
+      }
+    }
+  ]
+}

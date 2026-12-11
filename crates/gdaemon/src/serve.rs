@@ -18,6 +18,8 @@ use gobby_core::bootstrap::{
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
 use gobby_core::family::FamilyContext;
 #[cfg(unix)]
+use gobby_core::mcp::ToolRegistry;
+#[cfg(unix)]
 use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry};
 use gobby_core::route_family::RouteFamily;
 use tokio::net::TcpListener;
@@ -51,8 +53,13 @@ use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(unix)]
 use crate::mcp::{
-    self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
-    routing::BackendTable, surface::GatewayMount,
+    self,
+    caller_sessions::HubCallerSessions,
+    dispatch::PreDispatch,
+    intercept::NativeTools,
+    preflight::WorkerHandle,
+    routing::{Backend, BackendTable, ToolKey},
+    surface::GatewayMount,
 };
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
@@ -157,16 +164,53 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
-    run_adopting(form, runner, mount, probes, None)
+    run_adopting(form, runner, mount, &[], probes, None)
+}
+
+/// Serve's backend table over `registry`: every tool on Proxy except the `native` ones. A
+/// `native` key `registry` does not compose is refused.
+#[cfg(unix)]
+pub fn backend_table(
+    registry: &ToolRegistry,
+    native: &[ToolKey],
+    policy: Option<Arc<dyn PreDispatch>>,
+) -> Result<BackendTable> {
+    let compiled = BackendTable::compiled_default(registry);
+    let mut entries: BTreeMap<_, _> = compiled.entries().map(|(k, b)| (k.clone(), b)).collect();
+    for key in native {
+        *entries.get_mut(key).with_context(|| {
+            format!("{}:{} is not in the gateway registry", key.server, key.tool)
+        })? = Backend::Native;
+    }
+    Ok(BackendTable::new(entries, policy)?)
+}
+
+/// `gdaemon serve` as [`run_form_with_runner_and_mount`], with `native_tools` compiled
+/// Native. Only isolated harnesses name any: no command, setting or variable reaches this list.
+#[cfg(unix)]
+pub fn run_form_with_native_tools<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    mount: GatewayMount,
+    native_tools: &[ToolKey],
+    probes: F,
+) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(form, runner, mount, native_tools, probes, None)
 }
 
 /// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
-/// startup effect, and a refusal ends the start before anything is written.
+/// startup effect, and a refusal ends the start before anything is written. `native_tools`
+/// are compiled Native ([`run_form_with_native_tools`]).
 #[cfg(unix)]
 fn run_adopting<P, F>(
     form: StartForm,
     runner: RunnerMode,
     mount: GatewayMount,
+    native_tools: &[ToolKey],
     probes: F,
     inherited: Option<InheritedClaimInput>,
 ) -> Result<ServeExit>
@@ -381,11 +425,8 @@ where
             composer_release,
             worker_ops: supervisor.worker_ops(),
         })?;
-        let compiled = BackendTable::compiled_default(&registry);
-        let table = BackendTable::new(
-            compiled.entries().map(|(key, backend)| (key.clone(), backend)),
-            mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch())),
-        )?;
+        let policy = mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch()));
+        let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,
             table,

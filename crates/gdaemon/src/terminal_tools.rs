@@ -10,10 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::front_door::admission::session_ref;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
+use gobby_core::session_ref;
 
 mod transcript;
 

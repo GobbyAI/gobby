@@ -122,7 +122,7 @@ fn domain_response(error: &DomainError) -> Response<Body> {
 async fn update_status<S: SessionsHost>(State(host): State<S>, request: Request) -> Response<Body> {
     let body = match admitted_body(request).await {
         Ok((body, _)) => body,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Some(services) = host.session_services() else {
         return unavailable();
@@ -172,7 +172,7 @@ impl From<TransactionError> for WriteError {
 async fn bulk_move<S: SessionsHost>(State(host): State<S>, request: Request) -> Response<Body> {
     let body = match admitted_body(request).await {
         Ok((body, _)) => body,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Some(services) = host.session_services() else {
         return unavailable();

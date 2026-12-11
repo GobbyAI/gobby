@@ -19,6 +19,7 @@ pub mod probe;
 mod prompt_variables;
 pub mod prompts;
 pub mod pystr;
+pub mod pyyaml;
 mod secret_routes;
 pub mod secret_write;
 pub mod secrets;

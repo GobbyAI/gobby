@@ -24,6 +24,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         crate::startup::START_FORM,
         RUNNER_DEFAULT,
         GatewayMount::default(),
+        &[],
         crate::startup::readiness::ProductionProbes::new,
         inherited,
     )
