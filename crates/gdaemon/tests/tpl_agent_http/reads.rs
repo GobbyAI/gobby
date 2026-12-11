@@ -69,7 +69,7 @@ pub(super) const QUIET: Duration = Duration::from_millis(200);
 /// - a file under another stem declares the elsewhere row's name and differs from it;
 /// - gone's template fails validation, so the gone row has none;
 /// - a nested file and a `.yml` file name beta, which therefore has no template;
-/// - the widened and scalar files name no stored row; the write routes import them.
+/// - the widened, scalar and stepped files name no stored row; the write routes import them.
 static TEMPLATES: AssetTree = AssetTree::new(&[
     (
         "workflows/agents/synthetic-alpha.yaml",
@@ -101,6 +101,13 @@ static TEMPLATES: AssetTree = AssetTree::new(&[
           prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n",
     ),
     ("workflows/agents/synthetic-scalar.yaml", b"a scalar\n"),
+    (
+        "workflows/agents/synthetic-stepped.yaml",
+        b"name: synthetic-stepped\ndescription: stepped\n\
+          prompts:\n  agent: Synthetic agent prompt.\nworkflows:\n  rule_selectors: {}\n\
+          step_workflow: {exit_condition: \"current_step == 'finish'\", steps: [{name: begin, \
+          transitions: [{to: finish, when: \"variables.get('ready')\"}]}, {name: finish}]}\n",
+    ),
 ]);
 
 /// A stored body: a valid minimal definition named `name`, with `extra` over it. The
@@ -174,6 +181,17 @@ fn elsewhere() -> Value {
     body("synthetic-elsewhere", json!({}))
 }
 
+/// A seeded definition row: id, project, name, body, source, tags and deletion time.
+type SeedRow<'a> = (
+    &'a str,
+    Option<&'a str>,
+    &'a str,
+    String,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
 /// Seeds the two projects and the definition rows every case reads.
 async fn seed(client: &Client) {
     client
@@ -184,15 +202,7 @@ async fn seed(client: &Client) {
         )
         .await
         .expect("seed the projects");
-    let rows: [(
-        &str,
-        Option<&str>,
-        &str,
-        String,
-        &str,
-        Option<&str>,
-        Option<&str>,
-    ); 7] = [
+    let rows: [SeedRow<'_>; 7] = [
         (
             GLOBAL_ALPHA,
             None,

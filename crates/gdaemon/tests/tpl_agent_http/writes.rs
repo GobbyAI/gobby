@@ -31,6 +31,9 @@ use super::{DETAIL, HOST, PROJECT, UNWIRED, agent, peer, refused};
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::{common, fixture_database};
 
+#[path = "writes/steps.rs"]
+mod steps;
+
 const DEFINITIONS: &str = "/api/agents/definitions";
 
 /// The recorded `create_ok` body text (`catalog_tpl_http_agents_create_ok.json`): Python's
