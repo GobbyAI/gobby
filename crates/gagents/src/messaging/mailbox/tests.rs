@@ -692,7 +692,9 @@ async fn capability_expiry_notice_matches_existing_recovery_row() -> Result<()> 
     assert_eq!(row.to_session, base.to_session);
     assert_eq!(
         row.content,
-        format!("Managed capability for run {run_id} expired at 1800000000 and could not be renewed; this seat cannot refresh its Gobby access.")
+        format!(
+            "Managed capability for run {run_id} expired at 1800000000 and could not be renewed; this seat cannot refresh its Gobby access."
+        )
     );
     assert_eq!(row.priority, "normal");
     assert_eq!(row.message_type, "agent_recovery");
@@ -719,11 +721,8 @@ async fn delivery_batch_reads_known_rows_in_caller_transaction() -> Result<()> {
             insert_in(tx, &first).await?;
             insert_in(tx, &second).await?;
             assert!(super::deliveries_in(tx, &[]).await?.is_empty());
-            let mut rows = super::deliveries_in(
-                tx,
-                &[second.id, Uuid::new_v4(), first.id, second.id],
-            )
-            .await?;
+            let mut rows =
+                super::deliveries_in(tx, &[second.id, Uuid::new_v4(), first.id, second.id]).await?;
             rows.sort_by_key(|message| message.id);
             let mut expected = vec![first.clone(), second.clone()];
             expected.sort_by_key(|message| message.id);
@@ -766,7 +765,13 @@ async fn close_delivery_rolls_back_with_caller_transaction() -> Result<()> {
         .pool
         .transaction(None, async |tx| {
             assert!(super::close_delivery_in(tx, message.id).await?);
-            assert!(get_in(tx, message.id).await?.unwrap().delivered_at.is_some());
+            assert!(
+                get_in(tx, message.id)
+                    .await?
+                    .unwrap()
+                    .delivered_at
+                    .is_some()
+            );
             Err(TransactionError::Aborted)
         })
         .await;
@@ -783,7 +788,10 @@ async fn close_delivery_rolls_back_with_caller_transaction() -> Result<()> {
 fn history_direction_parses_python_aliases() -> Result<()> {
     use super::HistoryDirection;
 
-    assert_eq!(HistoryDirection::parse("received")?, HistoryDirection::Inbox);
+    assert_eq!(
+        HistoryDirection::parse("received")?,
+        HistoryDirection::Inbox
+    );
     assert_eq!(HistoryDirection::parse(" INBOX ")?, HistoryDirection::Inbox);
     assert_eq!(HistoryDirection::parse("SeNt")?, HistoryDirection::Sent);
     assert_eq!(HistoryDirection::parse("all")?, HistoryDirection::All);

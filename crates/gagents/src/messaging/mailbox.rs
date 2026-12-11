@@ -39,7 +39,9 @@ impl HistoryDirection {
             "sent" => Ok(Self::Sent),
             _ => Err(DomainError::new(
                 DomainErrorClass::Validation,
-                format!("Invalid direction '{direction}'. Expected one of: all, inbox, received, sent"),
+                format!(
+                    "Invalid direction '{direction}'. Expected one of: all, inbox, received, sent"
+                ),
             )),
         }
     }
@@ -642,10 +644,7 @@ pub async fn deliveries_in(
 
 /// Close a delivery selected from the daemon caller's authorized communication rows.
 /// The caller owns authorization and the surrounding transaction.
-pub async fn close_delivery_in(
-    tx: &Transaction<'_>,
-    id: Uuid,
-) -> Result<bool, TransactionError> {
+pub async fn close_delivery_in(tx: &Transaction<'_>, id: Uuid) -> Result<bool, TransactionError> {
     let changed = tx
         .execute(
             "UPDATE inter_session_messages SET delivered_at = now()
