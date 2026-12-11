@@ -3,8 +3,9 @@
 //! The dispatch runs it on AfterTool only (observer_dispatch.py:138-148); it has no event gate
 //! of its own. Like the other observers it returns a write-set: every key Python assigns.
 //! Once a claim, create or update resolves its task, the outcome is `ClaimObserved` with that
-//! id, which Python carries in `event.metadata` (:254-256) to the persistence fence. A close
-//! observes no claim id.
+//! id, which Python carries in `event.metadata` (:254-256) to the persistence fence; it is
+//! also the outcome, with nothing assigned, when the by-id re-read raised after the id was
+//! observed. A close observes no claim id.
 //!
 //! Not ported: the extra-skill refresh after each claim change (:170, :234, :269, :277; ruling
 //! b37e100c), and `_record_unresolved_close_ref` (:82-99), a process-global counter that only
@@ -112,12 +113,18 @@ pub(super) async fn observe(
         return ObserverResult::Unchanged;
     };
     // :263-266: `get_task(task_id, project_id=project_id)`. A task gone or outside the project
-    // (TaskNotFoundError, ValueError, KeyError; storage/tasks/_read.py:38-48) reads as None; a
-    // store raise propagates.
+    // (TaskNotFoundError, ValueError, KeyError; storage/tasks/_read.py:38-48) reads as None. A
+    // store raise propagates after :256 observed the id and before anything was written, so the
+    // id still reaches the fence with nothing assigned.
     let task = match reads.task_by_ref(project_id, &task_id).await {
         Read::Available(task) => Some(task),
         Read::Missing => None,
-        Read::Unavailable => return ObserverResult::Failed,
+        Read::Unavailable => {
+            return ObserverResult::ClaimObserved {
+                delta: Map::new(),
+                task_id,
+            };
+        }
     };
     let owner = session_id.to_string();
     let Some(task) =

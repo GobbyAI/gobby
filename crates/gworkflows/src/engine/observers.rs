@@ -70,7 +70,11 @@ pub enum ObservationKind {
 /// `ClaimObserved` is the task-claim tracking's outcome once it resolves a claimed task: the
 /// variables it assigns, possibly none, and that task's id, which Python carries in
 /// `event.metadata["_observed_claim_task_id"]` (workflows/observers.py:254-256) to the
-/// persistence fence (workflows/hooks.py:849, state_manager.py:545-567).
+/// persistence fence (workflows/hooks.py:849, state_manager.py:545-567). It is also returned,
+/// with no variables, when the by-id re-read of that task raised after the id was observed
+/// (observers.py:256, then :263): the raise wrote nothing, and Python's dispatch keeps the id
+/// (observer_dispatch.py:71-89). Python also records a failure name there, which only the
+/// Stop-time reconcile reads (hooks.py:696-699), and never for this observer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObserverResult {
     Changed(Map<String, Value>),
