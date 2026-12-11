@@ -101,17 +101,19 @@ async fn generate_once(
     let prepared_images = if provider == "codex"
         && let Some(images) = request.images.as_deref()
     {
-        super::images::prepare_image_inputs(images).await?
+        unless_cancelled(super::images::prepare_image_inputs(images), signal.clone()).await??
     } else {
         Vec::new()
     };
-    let (cwd, image_paths) = tokio::task::spawn_blocking(move || {
+    // On a cancel the detached task keeps the workspace it made and removes it as it ends.
+    let making = tokio::task::spawn_blocking(move || {
         let cwd = workspace()?;
         let paths = adapters::codex_images::materialize(&prepared_images, cwd.path())?;
         Ok::<_, GenerationError>((cwd, paths))
-    })
-    .await
-    .map_err(|_| GenerationError::Failed("Could not create generation workspace".into()))??;
+    });
+    let (cwd, image_paths) = unless_cancelled(making, signal.clone())
+        .await?
+        .map_err(|_| GenerationError::Failed("Could not create generation workspace".into()))??;
     let result: Result<TextResult, AttemptFailure> = async {
         let Invocation {
             args,
@@ -136,12 +138,15 @@ async fn generate_once(
                 ProviderEnvironment::from([(KEY_VARIABLE.into(), endpoint.key.clone().into())])
             })
             .unwrap_or_default();
-        let prepared = prepare_child(state, provider, cwd.path(), args, extra)
-            .await?
-            .stop(child::StopLadder::graceful(
-                std::time::Duration::from_secs(2),
-                std::time::Duration::from_secs(2),
-            ));
+        let prepared = unless_cancelled(
+            prepare_child(state, provider, cwd.path(), args, extra),
+            signal.clone(),
+        )
+        .await??
+        .stop(child::StopLadder::graceful(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        ));
         let spec = RunSpec {
             child: prepared,
             stdin,
@@ -149,6 +154,10 @@ async fn generate_once(
             stderr: Capture::Uncapped,
             leader_exit: LeaderExit::AwaitEof,
         };
+        // A cancel that arrived during preparation launches no child.
+        if *signal.borrow() {
+            return Err(cancellation_error().into());
+        }
         let cancel = CancelSignal::new();
         let run_cancel = cancel.clone();
         let call = async move {
@@ -160,7 +169,7 @@ async fn generate_once(
         tokio::pin!(call);
         let outcome = tokio::select! {
             outcome = &mut call => outcome,
-            _ = cancellation_requested(signal) => {
+            _ = cancellation_requested(signal.clone()) => {
                 cancel.cancel();
                 let _ = call.await;
                 return Err(cancellation_error().into());
@@ -176,8 +185,9 @@ async fn generate_once(
                     )
                     .into());
                 }
-                tokio::task::spawn_blocking(move || output.finish(&capture.stdout))
-                    .await
+                let finish = tokio::task::spawn_blocking(move || output.finish(&capture.stdout));
+                unless_cancelled(finish, signal.clone())
+                    .await?
                     .map_err(|_| {
                         GenerationError::Failed("Could not read generation result".into())
                     })?
@@ -235,22 +245,27 @@ async fn generate_once(
     .await;
     // Removing the workspace tree is file work too. TempDir's drop already ignores removal
     // errors, and a join error (a panic or runtime shutdown) leaves only the tree behind, so the
-    // generation result stands either way.
-    let _ = tokio::task::spawn_blocking(move || drop(cwd)).await;
+    // generation result stands either way. After a cancel the removal is detached, not awaited.
+    let removal = tokio::task::spawn_blocking(move || drop(cwd));
+    if !*signal.borrow() {
+        let _ = removal.await;
+    }
     result
 }
 
 /// Awaits pre-launch or result work unless the total deadline's cancellation comes first. On
 /// cancel the work's future is dropped: a blocking task is detached and keeps owning what it
-/// moved in, such as the workspace `TempDir`, so it removes that itself when it finishes.
-#[cfg(test)]
+/// moved in, such as the workspace `TempDir`, so it removes that itself when it finishes. A
+/// cancel wins when both are ready, as a set cancel launches nothing.
 async fn unless_cancelled<F: Future>(
     work: F,
     signal: watch::Receiver<bool>,
 ) -> Result<F::Output, GenerationError> {
-    // Red stub: the cancellation is not observed yet.
-    let _ = signal;
-    Ok(work.await)
+    tokio::select! {
+        biased;
+        _ = cancellation_requested(signal) => Err(cancellation_error()),
+        output = work => Ok(output),
+    }
 }
 
 /// The owner-only generation workspace. It runs on the blocking pool.
