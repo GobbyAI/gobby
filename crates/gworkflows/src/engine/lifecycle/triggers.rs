@@ -11,9 +11,9 @@ use super::state::{State, truthy};
 /// event_utils.py:25 `_COMPACT_TURN_END_BYPASS_PENDING`.
 const COMPACT_BYPASS: &str = "_compact_turn_end_bypass_pending";
 
-/// The six ordinary observers, the turn-prompt capture and the found-work capture in
-/// observer_dispatch.py's order (:89-191). Each observer gates on its own event types inside
-/// the observer, as Python's do; this is the dispatch gate.
+/// The six ordinary observers, the turn-prompt capture, the task-binding cleanup and the
+/// found-work capture in observer_dispatch.py's order (:89-191). Each observer gates on its own
+/// event types inside the observer, as Python's do; this is the dispatch gate.
 pub(super) fn observation_kinds(event: HookEventType) -> Vec<ObservationKind> {
     let mut kinds = vec![ObservationKind::Interrupt];
     if matches!(
@@ -21,6 +21,19 @@ pub(super) fn observation_kinds(event: HookEventType) -> Vec<ObservationKind> {
         HookEventType::SessionStart | HookEventType::BeforeAgent
     ) {
         kinds.push(ObservationKind::Terminal);
+    }
+    // Python runs the cleanup on every event (:100-107); it acts only on these six boundaries
+    // (task_tool_bindings.py:194-204).
+    if matches!(
+        event,
+        HookEventType::Stop
+            | HookEventType::AfterAgent
+            | HookEventType::StopFailure
+            | HookEventType::BeforeAgent
+            | HookEventType::Interrupt
+            | HookEventType::SessionEnd
+    ) {
+        kinds.push(ObservationKind::TaskBindings);
     }
     // observer_dispatch.py `_is_turn_end_event` is AfterAgent and Stop only (:29-31).
     if matches!(
