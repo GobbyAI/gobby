@@ -70,7 +70,7 @@ impl Route {
 pub async fn serve(
     services: Option<&ProjectServices>,
     request: Request<Body>,
-) -> Result<Request<Body>, Response<Body>> {
+) -> Result<Request<Body>, Box<Response<Body>>> {
     let Some(route) = Route::of(request.uri().path()) else {
         return Ok(request);
     };
@@ -92,14 +92,14 @@ pub async fn serve(
         Route::Project(id) => match one(services, pool, &parts, id).await {
             Ok(row) => blocking(move || Ok(payload(&row, Times::Z, true)))
                 .await
-                .map_err(Refused::into_response),
+                .map_err(|refused| Box::new(refused.into_response())),
             Err(refused) => Err(refused),
         },
         Route::Checkout(id) => one(services, pool, &parts, id)
             .await
             .map(|row| json!({ "checkout": checkout(&row) })),
     }?;
-    Err(reply(StatusCode::OK, &body))
+    Err(Box::new(reply(StatusCode::OK, &body)))
 }
 
 /// This daemon's checkouts, for every project.
@@ -118,7 +118,7 @@ async fn list(
     services: &ProjectServices,
     pool: &Pool,
     parts: &Parts,
-) -> Result<Value, Response<Body>> {
+) -> Result<Value, Box<Response<Body>>> {
     let requested = query_pairs(parts.uri.query().unwrap_or_default())
         .into_iter()
         .rfind(|(name, _)| name == "machine_id")
@@ -143,7 +143,7 @@ async fn inventory(
     selection: Selection,
     machine: CheckoutMachine,
     times: Times,
-) -> Result<Value, Response<Body>> {
+) -> Result<Value, Box<Response<Body>>> {
     let rows = projects(pool, selection, machine)
         .await
         .map_err(|error| database(error).into_response())?;
@@ -161,7 +161,7 @@ async fn inventory(
             .collect())
     })
     .await
-    .map_err(Refused::into_response)
+    .map_err(|refused| Box::new(refused.into_response()))
 }
 
 /// The project `id` names, with its checkout on this machine. A project the caller may not read
@@ -171,7 +171,7 @@ async fn one(
     pool: &Pool,
     parts: &Parts,
     id: Option<Uuid>,
-) -> Result<ProjectRow, Response<Body>> {
+) -> Result<ProjectRow, Box<Response<Body>>> {
     let row = match id {
         Some(id) => projects(pool, Selection::One(id), this_machine(services))
             .await
@@ -185,10 +185,10 @@ async fn one(
     });
     match scoped_get(parts, || ready(Ok::<_, Infallible>(found))).await {
         Ok(row) => Ok(row.into_inner()),
-        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => {
-            Err(Refused::detail(StatusCode::NOT_FOUND, "Project not found").into_response())
-        }
-        Err(refusal) => Err(refusal.into_response()),
+        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => Err(Box::new(
+            Refused::detail(StatusCode::NOT_FOUND, "Project not found").into_response(),
+        )),
+        Err(refusal) => Err(Box::new(refusal.into_response())),
     }
 }
 
@@ -199,7 +199,7 @@ async fn require_owned(
     parts: &Parts,
     requested: Option<&str>,
     local: Option<&str>,
-) -> Result<(), Response<Body>> {
+) -> Result<(), Box<Response<Body>>> {
     let Admission::Admitted(caller) = of(parts) else {
         return Err(machine_refused("machine_not_owned"));
     };
@@ -231,7 +231,7 @@ async fn require_owned(
         Ok(Some(owner)) if owner == user_id => Ok(()),
         Ok(Some(_)) => Err(machine_refused("machine_not_owned")),
         Ok(None) => Err(machine_refused("machine_not_found")),
-        Err(error) => Err(database(error).into_response()),
+        Err(error) => Err(Box::new(database(error).into_response())),
     }
 }
 
@@ -240,11 +240,11 @@ fn machine_uuid(id: &str) -> Result<Uuid, Refused> {
     Uuid::parse_str(id).map_err(|_| Refused::Internal("the machine id is not a UUID".into()))
 }
 
-fn machine_refused(code: &str) -> Response<Body> {
-    reply(
+fn machine_refused(code: &str) -> Box<Response<Body>> {
+    Box::new(reply(
         StatusCode::FORBIDDEN,
         &json!({"success": false, "error": code, "error_code": code, "stage": "none"}),
-    )
+    ))
 }
 
 #[cfg(test)]
