@@ -4,6 +4,8 @@ use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use gobby_core::route_family::BoxFut;
 
+use crate::crane::CraneSettings;
+
 /// Mono signed 16-bit little-endian PCM and the sample rate it plays at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechChunk {
@@ -22,6 +24,9 @@ pub enum EngineError {
     /// No engine is bound, or the configured engine cannot serve.
     #[error("speech engine unavailable")]
     Unavailable,
+    /// The configured speech provider is unknown.
+    #[error("unknown speech provider")]
+    UnknownProvider,
     /// The reference audio is not a readable, nonempty, complete WAV, or the reference text is empty.
     #[error("speech engine reference is invalid")]
     InvalidReference,
@@ -41,4 +46,12 @@ pub trait SpeechEngine: Send + Sync {
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>>;
     /// Releases the engine's connections and cancels its live replies.
     fn unload(&self) -> BoxFut<'_, ()>;
+}
+
+/// Selects the engine from operator configuration. Until provider binding lands, it answers unavailable.
+pub fn select_speech_engine(
+    _provider: &str,
+    _crane: CraneSettings,
+) -> Result<Box<dyn SpeechEngine>, EngineError> {
+    Err(EngineError::Unavailable)
 }
