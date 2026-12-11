@@ -2830,3 +2830,39 @@ fn spec_declared_row_admits_only_its_declaring_entry() {
          table-only refusal before construction"
     );
 }
+#[test]
+fn table_row_outranks_an_entrys_own_spec_row() {
+    const UNDECLARED_STEP: &str = "probe-undeclared-step";
+    static BUILT: AtomicBool = AtomicBool::new(false);
+    fn contradicting_group() -> GroupSpec {
+        let mut declared = native_group();
+        declared.segments.push(SegmentSpec::Native {
+            step: UNDECLARED_STEP.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        });
+        declared
+    }
+    fn recording(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        BUILT.store(true, Ordering::SeqCst);
+        probe_native(context)
+    }
+    let registry = Registry::new(vec![native_group()]);
+    let entries = [NativeEntry::generation(
+        NATIVE_GROUP,
+        UNDECLARED_STEP,
+        None,
+        false,
+        contradicting_group,
+        recording,
+    )];
+    super::bind_natives(&registry, &entries, &unused(), &BTreeSet::new(), true);
+    assert_eq!(
+        (
+            registry.statuses().refused_bindings,
+            BUILT.load(Ordering::SeqCst)
+        ),
+        (vec![UNDECLARED_STEP.to_owned()], false),
+        "a table row for the group keeps its refusal whatever the entry's own spec declares"
+    );
+}

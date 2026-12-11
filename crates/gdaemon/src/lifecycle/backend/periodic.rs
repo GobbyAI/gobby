@@ -195,15 +195,8 @@ fn bind_natives(
     native_families: &BTreeSet<&'static str>,
     hub: bool,
 ) {
-    // Nothing binds before this pass, so the table is still the declared inventory; a
-    // generation-native entry declares its own group through `spec`.
-    let mut inventory = registry.groups();
-    for spec in entries.iter().filter_map(|entry| entry.spec) {
-        let declared = spec();
-        if !inventory.iter().any(|row| row.group == declared.group) {
-            inventory.push(declared);
-        }
-    }
+    // Nothing binds before this pass, so the table is still the declared inventory.
+    let inventory = registry.groups();
     let mut cohorts = plan_cohorts(entries, &inventory);
     let contested = contested_settings(entries);
     for entry in entries {
@@ -220,7 +213,17 @@ fn bind_natives(
             }
             continue;
         }
-        if !row_steps(&inventory, entry.group).contains(&entry.step) {
+        // A generation-native entry's own `spec` row counts for that entry alone, and only
+        // when the table lacks its group.
+        let own_row: Vec<GroupSpec> = entry
+            .spec
+            .filter(|_| !inventory.iter().any(|row| row.group == entry.group))
+            .map(|spec| spec())
+            .into_iter()
+            .collect();
+        if !row_steps(&inventory, entry.group).contains(&entry.step)
+            && !row_steps(&own_row, entry.group).contains(&entry.step)
+        {
             tracing::warn!(
                 target: "gobby.lifecycle",
                 "periodic native {} unbound: its row does not declare the step",
