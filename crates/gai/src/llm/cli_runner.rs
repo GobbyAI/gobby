@@ -240,6 +240,19 @@ async fn generate_once(
     result
 }
 
+/// Awaits pre-launch or result work unless the total deadline's cancellation comes first. On
+/// cancel the work's future is dropped: a blocking task is detached and keeps owning what it
+/// moved in, such as the workspace `TempDir`, so it removes that itself when it finishes.
+#[cfg(test)]
+async fn unless_cancelled<F: Future>(
+    work: F,
+    signal: watch::Receiver<bool>,
+) -> Result<F::Output, GenerationError> {
+    // Red stub: the cancellation is not observed yet.
+    let _ = signal;
+    Ok(work.await)
+}
+
 /// The owner-only generation workspace. It runs on the blocking pool.
 fn workspace() -> Result<tempfile::TempDir, GenerationError> {
     let mut builder = tempfile::Builder::new();
