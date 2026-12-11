@@ -43,16 +43,6 @@ impl<'a> EmbeddingSwitchJournal<'a> {
         Self { pool, secrets }
     }
 
-    /// Refuse replacement until the existing run's cleanup removes its journal.
-    pub async fn replace_terminal_switch_journal(
-        &self,
-        _expected_revision: i64,
-        _expected_run_id: &str,
-        _journal: &SwitchJournal,
-    ) -> Result<i64, EmbeddingSwitchError> {
-        Err(EmbeddingSwitchError::SwitchJournalConflict)
-    }
-
     /// Replace or remove a journal when both the configuration revision and owner match.
     pub async fn compare_and_set_switch_journal(
         &self,
