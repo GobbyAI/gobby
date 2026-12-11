@@ -689,6 +689,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "source_control",
             "startup_progress",
             "terminal_ws",
+            "voice",
             "ui",
         ]
     );
@@ -833,6 +834,7 @@ fn families_list_holds_no_surface() {
             "startup_progress",
             "terminal_ws",
             "ui",
+            "voice",
         ]
     );
 }
@@ -1337,6 +1339,7 @@ fn activation_plan_excludes_surfaces() {
             "source_control",
             "startup_progress",
             "terminal_ws",
+            "voice",
             "ui",
         ],
         "no surface is activated"
@@ -1390,6 +1393,7 @@ async fn composition_preserves_startup() {
             "source_control",
             "startup_progress",
             "terminal_ws",
+            "voice",
             "ui",
         ],
         "projects sits at its sorted place without a pool"
@@ -1428,6 +1432,7 @@ async fn composition_preserves_startup() {
                 "source_control",
                 "startup_progress",
                 "terminal_ws",
+                "voice",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
                 "ui",

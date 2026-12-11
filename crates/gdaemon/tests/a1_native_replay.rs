@@ -1383,8 +1383,8 @@ fn door(
     }
     let mut families = selectable(Some(pool), home);
     if grants.is_some() {
-        // The claimant fixture owns the same root as the dormant AI family.
-        families.retain(|family| family.name() != "ai");
+        // The claimant fixture owns the same roots as the dormant AI and voice families.
+        families.retain(|family| !matches!(family.name(), "ai" | "voice"));
     }
     families.extend_from_slice(extra);
     let mut routes = BTreeMap::from([("runtime".to_owned(), runtime)]);

@@ -47,6 +47,7 @@ gobby-sessions = { path = "../gsessions" }
 gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
 gobby-terminals = { path = "../gterminals" }
+gobby-voice = { path = "../gvoice" }
 gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"
 hmac = "0.12"
