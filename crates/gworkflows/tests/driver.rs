@@ -453,3 +453,189 @@ async fn load_deadline_on_stop_is_not_a_stop_refusal() {
     assert!(!probe.variables().contains_key("fixture_seen"));
     assert!(driver.outcome_snapshot().is_empty());
 }
+
+/// A store that records the claim inputs of every merge; its loads return `load`.
+struct ClaimRecorder {
+    load: Result<(), DriverError>,
+    merges: Arc<std::sync::Mutex<Vec<ClaimMerge>>>,
+}
+
+impl DriverStore for ClaimRecorder {
+    fn load(&self, _session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
+        Box::pin(ready(self.load.map(|()| Map::new())))
+    }
+    fn merge<'a>(
+        &'a self,
+        _session_id: Uuid,
+        _changes: &'a Map<String, Value>,
+        claims: &'a ClaimMerge,
+    ) -> BoxFut<'a, Result<(), DriverError>> {
+        self.merges
+            .lock()
+            .expect("fixture merges")
+            .push(claims.clone());
+        Box::pin(ready(Ok(())))
+    }
+    fn audit<'a>(&'a self, _session_id: Uuid, _records: &'a [RuleAuditRecord]) -> BoxFut<'a, ()> {
+        Box::pin(ready(()))
+    }
+}
+
+/// A scripted lifecycle that reports the given changes and observed claim id, with no pass.
+struct ClaimOutcome {
+    changes: Map<String, Value>,
+    observed: Option<String>,
+}
+
+impl DriverLifecycle for ClaimOutcome {
+    fn run<'a>(
+        &'a self,
+        _context: LifecycleContext<'a>,
+        _pass: &'a mut dyn PassRunner,
+    ) -> BoxFut<'a, Result<gobby_workflows::engine::driver::DriverOutcome, DriverError>> {
+        Box::pin(ready(Ok(gobby_workflows::engine::driver::DriverOutcome {
+            response: Default::default(),
+            eager_changes: self.changes.clone(),
+            staged_effects: Default::default(),
+            outcome: gobby_workflows::engine::pass::Outcome::ZeroMatch,
+            audit_records: Vec::new(),
+            observed_claim_task_id: self.observed.clone(),
+        })))
+    }
+}
+
+/// The claim inputs of each merge one event makes, in order.
+async fn claim_merges(
+    kind: HookEventType,
+    load: Result<(), DriverError>,
+    changes: Map<String, Value>,
+    observed: Option<&str>,
+) -> Vec<ClaimMerge> {
+    let merges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let driver = subject_with_store(
+        Vec::new(),
+        Arc::new(Probe::default()),
+        Arc::new(ClaimOutcome {
+            changes,
+            observed: observed.map(str::to_owned),
+        }),
+        ClaimRecorder {
+            load,
+            merges: merges.clone(),
+        },
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = kind;
+    let mut admission = Admission(0);
+    driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(120)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture claim event evaluates");
+    merges.lock().expect("fixture merges").clone()
+}
+
+fn claim_note() -> Map<String, Value> {
+    Map::from_iter([("fixture_claim_note".to_owned(), json!("set"))])
+}
+
+// hooks.py:849-851: the merge reconciles claims on session start and on a turn end
+// (`_is_turn_end_event`, :75-77: AfterAgent and Stop), and on no other event.
+#[tokio::test]
+async fn merge_reconciles_claims_on_session_start_and_turn_end() {
+    let kinds = [
+        HookEventType::SessionStart,
+        HookEventType::AfterAgent,
+        HookEventType::Stop,
+        HookEventType::SessionEnd,
+        HookEventType::BeforeAgent,
+        HookEventType::BeforeTool,
+        HookEventType::AfterTool,
+        HookEventType::SubagentStop,
+        HookEventType::StopFailure,
+        HookEventType::PreCompact,
+    ];
+    let mut observed = Vec::new();
+    for kind in kinds {
+        observed.push((kind, claim_merges(kind, Ok(()), claim_note(), None).await));
+    }
+    let expected: Vec<_> = kinds
+        .into_iter()
+        .map(|kind| {
+            let reconcile = matches!(
+                kind,
+                HookEventType::SessionStart | HookEventType::AfterAgent | HookEventType::Stop
+            );
+            (
+                kind,
+                vec![ClaimMerge {
+                    reconcile,
+                    observed_claim_task_id: None,
+                }],
+            )
+        })
+        .collect();
+    assert_eq!(observed, expected);
+}
+
+// hooks.py:849: the merge carries the claim id the observer saw (observers.py:256).
+#[tokio::test]
+async fn merge_carries_the_observed_claim_task_id() {
+    let merges = claim_merges(
+        HookEventType::AfterTool,
+        Ok(()),
+        claim_note(),
+        Some("fixture-claim-task"),
+    )
+    .await;
+    assert_eq!(
+        merges,
+        vec![ClaimMerge {
+            reconcile: false,
+            observed_claim_task_id: Some("fixture-claim-task".into()),
+        }]
+    );
+}
+
+// Born passing. hooks.py:844 merges only a non-empty change set, so an observed id or a turn
+// end alone makes no merge call (state_manager.py:560-561); a failed load merges nothing
+// (hooks.py:838).
+#[tokio::test]
+async fn born_passing_no_claim_merge_without_changes_or_after_a_failed_load() {
+    let cases = [
+        (
+            "no changes, observed id",
+            HookEventType::AfterTool,
+            Ok(()),
+            Map::new(),
+        ),
+        (
+            "no changes, turn end",
+            HookEventType::Stop,
+            Ok(()),
+            Map::new(),
+        ),
+        (
+            "failed load",
+            HookEventType::AfterAgent,
+            Err(DriverError::SeamUnavailable),
+            claim_note(),
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, kind, load, changes) in cases {
+        let merges = claim_merges(kind, load, changes, Some("fixture-claim-task")).await;
+        observed.push((label, merges));
+    }
+    let expected: Vec<(&str, Vec<ClaimMerge>)> = vec![
+        ("no changes, observed id", vec![]),
+        ("no changes, turn end", vec![]),
+        ("failed load", vec![]),
+    ];
+    assert_eq!(observed, expected);
+}
