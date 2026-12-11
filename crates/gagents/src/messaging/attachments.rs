@@ -99,10 +99,25 @@ impl<'a> AttachmentDraft<'a> {
 /// Store a validated draft in the caller's message transaction.
 /// The caller must already have admitted and inserted this message in that transaction.
 pub async fn insert_in(
-    _tx: &Transaction<'_>,
-    _message_id: Uuid,
-    _draft: &AttachmentDraft<'_>,
+    tx: &Transaction<'_>,
+    message_id: Uuid,
+    draft: &AttachmentDraft<'_>,
 ) -> Result<(), TransactionError> {
+    let size_bytes = i32::try_from(draft.size_bytes).map_err(|_| TransactionError::Aborted)?;
+    tx.execute(
+        "INSERT INTO inter_session_attachments
+         (message_id, filename, media_type, content, size_bytes, sha256)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        &[
+            &message_id,
+            &draft.filename,
+            &draft.media_type,
+            &draft.content,
+            &size_bytes,
+            &draft.sha256,
+        ],
+    )
+    .await?;
     Ok(())
 }
 
