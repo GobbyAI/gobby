@@ -1,10 +1,12 @@
 use gobby_assets::BUNDLED;
 use gobby_templates::agent_model::check_yaml;
 use gobby_workflows::condition::Condition;
-use gobby_workflows::engine::compiled::rule_functions;
+use gobby_workflows::definitions::RuleTriggerEvent;
+use gobby_workflows::engine::compiled::{condition_functions, rule_functions};
 
 pub trait ConditionCompiler {
     fn compile(&mut self, source: &str) -> Result<(), String>;
+    fn compile_rule(&mut self, event: RuleTriggerEvent, source: &str) -> Result<(), String>;
     fn count(&self) -> usize;
 }
 
@@ -21,6 +23,13 @@ impl ConditionCompiler for EngineConditions {
     fn compile(&mut self, source: &str) -> Result<(), String> {
         self.count += 1;
         Condition::prepare(source, &rule_functions)
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn compile_rule(&mut self, event: RuleTriggerEvent, source: &str) -> Result<(), String> {
+        self.count += 1;
+        Condition::prepare(source, &condition_functions(event))
             .map(drop)
             .map_err(|error| format!("{error:?}"))
     }

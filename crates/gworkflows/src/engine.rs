@@ -5,8 +5,10 @@
 //! loaded and compiled here but not executed.
 
 pub mod compiled;
+pub mod denial;
 pub mod driver;
 mod effects;
+pub mod enforcement;
 pub mod external_commands;
 pub mod pass;
 pub mod receipt_effects;

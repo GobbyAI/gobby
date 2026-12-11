@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::condition::{Condition, ConditionError, helpers};
+use crate::condition::{Condition, ConditionError, FunctionSet, helpers};
 use crate::definitions::{
     DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
     RuleRepository, RuleTriggerEvent, StoredRule,
@@ -101,6 +101,37 @@ impl CompiledRuleSource for HubRuleSource {
 /// `is_operator_tool` and `assistant_response_matches_any`.
 pub fn rule_functions(name: &str) -> bool {
     helpers::is_helper(name)
+}
+
+/// The functions a closure-event rule may call: exactly the keys of Python's closure-policy
+/// helper contract (`build_closure_condition_helpers` in `src/gobby/tasks/closure_policy.py`),
+/// builtins included. Declared for validation only; closure evaluation stays fail-closed until a
+/// native implementation exists.
+pub fn closure_functions(name: &str) -> bool {
+    matches!(
+        name,
+        "latest_attestation"
+            | "any"
+            | "all"
+            | "len"
+            | "str"
+            | "int"
+            | "bool"
+            | "paths_match"
+            | "holds_capability"
+            | "timestamp"
+    )
+}
+
+/// The vocabulary for a rule's conditions, chosen by its trigger event as Python's
+/// `_condition_functions` routes it: closure events admit exactly the closure-policy contract,
+/// every other event the rule helpers beside the core builtins.
+pub fn condition_functions(event: RuleTriggerEvent) -> FunctionSet {
+    if event.is_closure() {
+        FunctionSet::exact(closure_functions)
+    } else {
+        FunctionSet::with_builtins(rule_functions)
+    }
 }
 
 /// A condition as compiled at load. A source the compiler refuses stays on the rule and
