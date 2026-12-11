@@ -8,6 +8,8 @@
 //!
 //! The dispatcher's other observers (task claim and claimed-task reconciliation, task tool
 //! binding cleanup, found work and turn-prompt capture) are not among the six kinds.
+//! `TurnPrompt`, the turn-prompt capture (workflows/found_work_gate.py:172-183), is seam
+//! growth: the lifecycle does not dispatch it, and it observes nothing yet.
 
 mod commit;
 mod context;
@@ -31,7 +33,7 @@ use crate::event::HookEvent;
 
 pub use reads::{ContextConfig, ObserverReads, Read, SessionRow};
 
-/// The six ordinary observer dispatch kinds.
+/// The observer dispatch kinds: the six ordinary observers and the turn-prompt capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObservationKind {
     Interrupt,
@@ -40,6 +42,7 @@ pub enum ObservationKind {
     Context,
     Commit,
     Mcp,
+    TurnPrompt,
 }
 
 /// One observer's outcome. `Failed` is an ordinary observer failure: the dispatch records it
@@ -102,6 +105,8 @@ impl Observers for NativeObservers {
                 }
                 ObservationKind::Commit => commit::observe(event, variables),
                 ObservationKind::Mcp => mcp::observe(event, variables),
+                // Seam growth: the turn-prompt capture writes nothing until its green.
+                ObservationKind::TurnPrompt => ObserverResult::Unchanged,
             }
         })
     }
