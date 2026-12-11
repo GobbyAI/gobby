@@ -1,17 +1,84 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{store::MemoryStore, write::policy::py_strip};
+use crate::{
+    store::{MemoryStore, StoreError},
+    write::{policy::py_strip, projection, store::Scope},
+};
 
 use super::{Error, Result};
 
-pub(crate) async fn restore(store: &MemoryStore, path: &Path) -> Result<usize> {
+pub(crate) async fn restore(state: Arc<OnceLock<MemoryStore>>, path: &Path) -> Result<usize> {
     let path = path.to_owned();
+    // A dropped caller must not abandon reconciliation after the SQL commit.
+    tokio::spawn(async move {
+        let result = restore_owned(state, path).await;
+        if let Err(error) = &result {
+            log::warn!("Memory backup restore failed: {error}");
+        }
+        result
+    })
+    .await?
+}
+
+async fn restore_owned(state: Arc<OnceLock<MemoryStore>>, path: PathBuf) -> Result<usize> {
+    let store = state
+        .get()
+        .ok_or(StoreError::Projection("restore store unavailable"))?;
     let records = tokio::task::spawn_blocking(move || load(&path)).await??;
-    Ok(store.restore_records(&records).await?)
+    let (count, winners) = store.restore_records_with_outcomes(&records).await?;
+
+    // Each projector can hold a memory lock session and a second pool connection.
+    let concurrency = (store.pool().status().max_size / 2).clamp(1, 8);
+    let mut winners = winners.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut first_error = None;
+    loop {
+        while tasks.len() < concurrency {
+            let Some(id) = winners.next() else { break };
+            let state = Arc::clone(&state);
+            tasks.spawn(async move {
+                let store = state
+                    .get()
+                    .ok_or(StoreError::Projection("restore store unavailable"))?;
+                reconcile(store, id).await
+            });
+        }
+        let Some(result) = tasks.join_next().await else {
+            break;
+        };
+        if let Err(error) = result.map_err(Error::from).and_then(|outcome| outcome) {
+            first_error.get_or_insert(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(count),
+    }
+}
+
+async fn reconcile(store: &MemoryStore, id: Uuid) -> Result<()> {
+    let Some(mut record) = store.get(&id.to_string(), None).await? else {
+        return Ok(());
+    };
+    let scope = Scope {
+        project_id: record["project_id"]
+            .as_str()
+            .ok_or(StoreError::Projection("restore record missing project"))?
+            .to_owned(),
+        is_global: record["is_global"]
+            .as_bool()
+            .ok_or(StoreError::Projection("restore record missing global flag"))?,
+    };
+    projection::reconcile(store, &mut record, Some(&scope), false).await;
+    Ok(())
 }
 
 fn load(path: &Path) -> Result<Vec<Value>> {

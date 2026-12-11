@@ -97,12 +97,11 @@ impl MemoryFamily {
         &self,
         path: &std::path::Path,
     ) -> Result<usize, BackupFixtureError> {
-        let store = self
-            .state()
-            .get()
-            .filter(|_| self.records_bound)
-            .ok_or(BackupFixtureError::Unavailable)?;
-        backup::restore(store, path)
+        let state = self.state();
+        if !self.records_bound || state.get().is_none() {
+            return Err(BackupFixtureError::Unavailable);
+        }
+        backup::restore(Arc::clone(state), path)
             .await
             .map_err(|_| BackupFixtureError::Failed)
     }
