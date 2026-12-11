@@ -40,10 +40,27 @@ pub enum ReadCall {
     ClaimedTasks,
     /// The session's task links.
     TaskLinks,
+    /// A session lineage check.
+    IsAncestor {
+        ancestor: Uuid,
+        descendant: Uuid,
+    },
+    /// A claim repair of a task for the session.
+    ClaimTask {
+        id: String,
+        force: bool,
+    },
+    /// A session-task link write.
+    LinkTask {
+        id: String,
+        action: String,
+    },
 }
 
 pub struct ScriptedReads {
     pub session: Read<SessionRow>,
+    /// Each session read's answer by id; an id not listed answers `session`.
+    pub sessions: HashMap<Uuid, Read<SessionRow>>,
     pub terminal_live: Read<bool>,
     pub transcript: Read<String>,
     pub config: Option<ContextConfig>,
@@ -57,6 +74,11 @@ pub struct ScriptedReads {
     pub tasks: HashMap<String, Read<TaskRow>>,
     pub claimed_tasks: Read<Vec<TaskRow>>,
     pub task_links: Read<Vec<TaskLink>>,
+    /// Each lineage check's answer by (ancestor, descendant); a pair not listed is
+    /// `Available(false)`.
+    pub ancestry: HashMap<(Uuid, Uuid), Read<bool>>,
+    pub claim: Read<()>,
+    pub link: Read<()>,
     pub calls: Mutex<Vec<ReadCall>>,
     /// Every session id a read was asked for, in order.
     pub asked: Mutex<Vec<Uuid>>,
@@ -66,6 +88,7 @@ impl Default for ScriptedReads {
     fn default() -> Self {
         Self {
             session: Read::Missing,
+            sessions: HashMap::new(),
             terminal_live: Read::Missing,
             transcript: Read::Missing,
             config: None,
@@ -75,6 +98,9 @@ impl Default for ScriptedReads {
             tasks: HashMap::new(),
             claimed_tasks: Read::Missing,
             task_links: Read::Missing,
+            ancestry: HashMap::new(),
+            claim: Read::Available(()),
+            link: Read::Available(()),
             calls: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
         }
@@ -120,7 +146,10 @@ impl ObserverReads for ScriptedReads {
         Box::pin(async move {
             self.ask(session_id);
             self.record(ReadCall::Session);
-            self.session.clone()
+            self.sessions
+                .get(&session_id)
+                .unwrap_or(&self.session)
+                .clone()
         })
     }
 
@@ -226,6 +255,53 @@ impl ObserverReads for ScriptedReads {
             self.ask(session_id);
             self.record(ReadCall::TaskLinks);
             self.task_links.clone()
+        })
+    }
+
+    fn is_ancestor<'a>(&'a self, ancestor: Uuid, descendant: Uuid) -> BoxFut<'a, Read<bool>> {
+        Box::pin(async move {
+            self.ask(ancestor);
+            self.ask(descendant);
+            self.record(ReadCall::IsAncestor {
+                ancestor,
+                descendant,
+            });
+            self.ancestry
+                .get(&(ancestor, descendant))
+                .cloned()
+                .unwrap_or(Read::Available(false))
+        })
+    }
+
+    fn claim_task<'a>(
+        &'a self,
+        task_id: &'a str,
+        session_id: Uuid,
+        force: bool,
+    ) -> BoxFut<'a, Read<()>> {
+        Box::pin(async move {
+            self.ask(session_id);
+            self.record(ReadCall::ClaimTask {
+                id: task_id.into(),
+                force,
+            });
+            self.claim.clone()
+        })
+    }
+
+    fn link_task<'a>(
+        &'a self,
+        session_id: Uuid,
+        task_id: &'a str,
+        action: &'a str,
+    ) -> BoxFut<'a, Read<()>> {
+        Box::pin(async move {
+            self.ask(session_id);
+            self.record(ReadCall::LinkTask {
+                id: task_id.into(),
+                action: action.into(),
+            });
+            self.link.clone()
         })
     }
 }

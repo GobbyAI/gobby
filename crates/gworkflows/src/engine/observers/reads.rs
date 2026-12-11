@@ -2,7 +2,8 @@
 //! observer consults (the stored session row, the live terminal registry, a provider
 //! transcript, the handoff configuration, the stored tasks and their session links) arrives
 //! here, so the observers themselves open no file, socket, subprocess or database. The one
-//! locked session-variable mutation an observer makes goes through here as well.
+//! locked session-variable mutation an observer makes, and the claim repair the claimed-task
+//! reconcile writes, go through here as well.
 
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -25,6 +26,9 @@ pub struct SessionRow {
     pub transcript_path: Option<String>,
     pub context_used_tokens: Option<i64>,
     pub context_window: Option<i64>,
+    pub parent_session_id: Option<String>,
+    /// The stored terminal context as stored: a JSON object, or its text.
+    pub terminal_context: Option<Value>,
 }
 
 /// The context handoff configuration section; `None` fields take Python's defaults
@@ -77,9 +81,11 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 ///
 /// - `session` and `terminal_live` take the verified driver session id (ruling S2). The
 ///   observers never read by `HookEvent.metadata._platform_session_id`, which is unverified
-///   event input, though Python reads by it (workflows/hooks.py:302). A database deadline or
-///   cancellation is not representable here; Python re-raises it out of the dispatcher
-///   (observer_dispatch.py:76-77).
+///   event input, though Python reads by it (workflows/hooks.py:302). The one other id
+///   `session` and `is_ancestor` take is a claim's owner as the stored task names it, for the
+///   claimed-task reconcile's lineage check (workflows/observers.py:443-492). A database
+///   deadline or cancellation is not representable here; Python re-raises it out of the
+///   dispatcher (observer_dispatch.py:76-77).
 /// - `terminal_live` answers `resolve_live_for_session(session) is not None`
 ///   (observer_terminal_hosting.py:18-20): `Available(true)` for a live managed target,
 ///   `Available(false)` or `Missing` for none, `Unavailable` when the registry raised.
@@ -113,6 +119,22 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 /// - `session_task_links(session_id)` is `SessionTaskManager.get_session_tasks(session_id)`
 ///   (storage/session_tasks.py:193-217): each link's action and its `created_at`, newest
 ///   first. `Unavailable` is a store that raised.
+/// - `session` carries the row's `parent_session_id` and its `terminal_context` as stored,
+///   for `sessions_have_continuous_terminal_context` (sessions/handoff_identity.py:28-41).
+/// - `is_ancestor(ancestor, descendant)` is `SessionManager.is_ancestor`
+///   (storage/sessions/_lineage_discovery.py:107-135): whether `ancestor` is on
+///   `descendant`'s parent chain, a session not being its own ancestor. `Unavailable` is a
+///   store that raised.
+/// - `claim_task(task_id, session_id, force)` is `LocalTaskManager.claim_task` with its default
+///   `select_claim=True` (storage/tasks/_transitions.py:142-234). In one transaction it moves
+///   the task's owner to `session_id` (from any open owner when `force`, else only from none
+///   or this session), records the claim, releases the prior owner's claim from that
+///   session's stored variables, and selects the claim in this session's stored
+///   `claimed_tasks` and `active_task_id`. `Unavailable` is any raise: a closed task, another
+///   owner, or a store error.
+/// - `link_task(session_id, task_id, action)` is `SessionTaskManager.link_task`
+///   (storage/session_tasks.py:140-171): the session-task link, kept once per action.
+///   `Unavailable` is a raise.
 pub trait ObserverReads: Send + Sync {
     fn session<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<SessionRow>>;
     fn terminal_live<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<bool>>;
@@ -132,4 +154,17 @@ pub trait ObserverReads: Send + Sync {
     fn task<'a>(&'a self, task_id: &'a str) -> BoxFut<'a, Read<TaskRow>>;
     fn claimed_tasks_of<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskRow>>>;
     fn session_task_links<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskLink>>>;
+    fn is_ancestor<'a>(&'a self, ancestor: Uuid, descendant: Uuid) -> BoxFut<'a, Read<bool>>;
+    fn claim_task<'a>(
+        &'a self,
+        task_id: &'a str,
+        session_id: Uuid,
+        force: bool,
+    ) -> BoxFut<'a, Read<()>>;
+    fn link_task<'a>(
+        &'a self,
+        session_id: Uuid,
+        task_id: &'a str,
+        action: &'a str,
+    ) -> BoxFut<'a, Read<()>>;
 }
