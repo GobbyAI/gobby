@@ -674,34 +674,21 @@ impl gobby_ai::host::AiHost for AgyFixtureHost {
     }
 }
 
-// Pair 9 has a registry but no AGY collector. Represent the current absent
-// source with its ordinary typed failure; the green wires the real collector.
-struct AgyUnavailable;
-
-impl CapabilityCollector for AgyUnavailable {
-    fn sources(&self) -> Vec<SourceSpec> {
-        vec![SourceSpec {
-            key: "agy_models_cli".into(),
-            url: None,
-            required: true,
-        }]
-    }
-
-    fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
-        Box::pin(async {
-            Err(CollectorFailure {
-                source_key: Some("agy_models_cli".into()),
-            })
-        })
-    }
-}
-
 fn agy_fixture_collector(
-    _host: Arc<dyn gobby_ai::host::AiHost>,
-    _support: gobby_ai::providers::version_gate::VersionEvidence,
-    _clock: DateTime<Utc>,
+    host: Arc<dyn gobby_ai::host::AiHost>,
+    support: gobby_ai::providers::version_gate::VersionEvidence,
+    clock: DateTime<Utc>,
 ) -> Arc<dyn CapabilityCollector> {
-    Arc::new(AgyUnavailable)
+    Arc::new(
+        gobby_ai::providers::capabilities::collectors::agy::AgyCollector::new(
+            host,
+            Arc::new(move || {
+                let support = support.clone();
+                Box::pin(async move { support })
+            }),
+            Arc::new(move || clock),
+        ),
+    )
 }
 
 fn command_result(value: &Value) -> gobby_ai::host::CommandOutput {

@@ -93,6 +93,13 @@ pub(super) async fn publish(
     };
     let facts = provenance(fact_source, fact_url, observed_at);
     for model in models {
+        let observed_facts = model
+            .provenance
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .ok()?;
+        let model_facts = observed_facts.as_deref().unwrap_or(&facts);
         let aliases = serde_json::to_string(&model.aliases).ok()?;
         let efforts = model
             .efforts
@@ -108,7 +115,7 @@ pub(super) async fn publish(
         tx.execute("INSERT INTO provider_model_capabilities \
             (provider, canonical_model, display_name, aliases, context_length, reasoning, supported_efforts, default_effort, generation, provenance) \
             VALUES ($1,$2,$3,$4::text::jsonb,$5,$6,$7::text::jsonb,$8,$9,$10::text::jsonb)",
-            &[&provider,&model.id,&model.display_name,&aliases,&model.context_length,&reasoning,&efforts,&model.default_effort,&generation,&facts]).await.ok()?;
+            &[&provider,&model.id,&model.display_name,&aliases,&model.context_length,&reasoning,&efforts,&model.default_effort,&generation,&model_facts]).await.ok()?;
     }
     let state = if seed { "stale" } else { "ok" };
     let attempts: i32 = if seed { 0 } else { 1 };

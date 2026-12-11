@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use gobby_core::route_family::BoxFut;
+use serde::Serialize;
+
+pub mod agy;
 
 /// A declared source of model facts.
 #[derive(Clone, Debug)]
@@ -22,6 +25,15 @@ pub struct CapabilityModel {
     pub context_length: Option<i32>,
     pub efforts: Option<Vec<String>>,
     pub default_effort: Option<String>,
+    pub provenance: Option<BTreeMap<String, FactProvenance>>,
+}
+
+/// The source of one observed model fact.
+#[derive(Clone, Debug, Serialize)]
+pub struct FactProvenance {
+    pub source_key: String,
+    pub source_url: Option<String>,
+    pub observed_at: String,
 }
 
 impl CapabilityModel {
@@ -33,6 +45,7 @@ impl CapabilityModel {
             context_length: None,
             efforts: None,
             default_effort: None,
+            provenance: None,
         }
     }
 }
