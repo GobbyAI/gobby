@@ -22,24 +22,7 @@ use crate::native_ws_transport::{
     body_after, handshake, serve_front_door_on, status, upgrade_request,
 };
 
-use crate::seam_ws_fixture::*;
-use gobby_core::admission::{AgentClaims, Caller};
-use gobby_core::family::websocket::WsDisconnectReason;
-use gobby_core::route_family::{BoxFut, RouteFamily};
-use gobby_core::{api_key_format, bootstrap::RouteBackend};
-use gobby_daemon::front_door::admission::browser::{
-    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
-};
-use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
-use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::routes::RouteTable;
-use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use gobby_daemon::websocket::broker::BroadcastBroker;
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
+use super::*;
 
 const TRANSPORT: &str = include_str!("../../../../tests/fixtures/seam_ws/transport.json");
 const LIVE_COOKIE: &str = "fixture-live-session";
@@ -664,4 +647,12 @@ async fn disabled_native_ws_uses_legacy_unavailable_outcomes() {
         "version refused before disabled admission: {head}"
     );
     fixture.assert_no_leg();
+}
+
+#[tokio::test]
+async fn daemon_defaults_keep_old_bridge_corpora() {
+    let (terminal_frames, envelope_cases) =
+        crate::native_ws_transport::replay_default_bridge_corpora().await;
+    assert!(terminal_frames > 0, "terminal manifest lists no fixtures");
+    assert!(envelope_cases > 0, "envelope corpus lists no cases");
 }

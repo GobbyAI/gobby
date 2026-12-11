@@ -522,12 +522,7 @@ pub mod channel;
 
 pub(crate) mod fixture_args;
 pub mod fixture_isolation;
+pub mod gw2_harness;
 
 #[cfg(unix)]
-pub(crate) mod admission_local;
-pub(crate) mod fixture_database;
-pub(crate) mod front_door;
-pub(crate) mod mcp_runtime;
-pub(crate) mod native_ws_transport;
-#[path = "../seam_ws_fixture.rs"]
-pub(crate) mod seam_ws;
+pub(crate) mod rest_fixture;

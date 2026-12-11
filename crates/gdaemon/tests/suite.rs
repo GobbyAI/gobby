@@ -1,37 +1,12 @@
 //! Integration suite for `gobby-daemon`.
 //!
 //! Each top-level test file is one module of this program, so the crate builds a
-//! main integration test binary. A module that needs a feature carries its `cfg`
+//! single integration test binary. A module that needs a feature carries its `cfg`
 //! here, where its former `required-features` gated a separate binary.
 
 // Shared helpers load once here; every test module reaches them through `super`.
 #[path = "common/mod.rs"]
-mod common_shared;
-
-#[allow(dead_code)] // Preserve the shared fixture module's existing lint scope.
-mod common {
-    pub(crate) use crate::common_shared::*;
-    pub mod gw2_harness;
-    #[cfg(unix)]
-    pub(crate) mod rest_fixture;
-}
-
-use common::front_door as front_door_fixture;
-
-mod front_door {
-    #[cfg(unix)]
-    use crate::front_door_fixture::{TEST_API_KEY, forwarding_state};
-    pub(super) use crate::front_door_fixture::{
-        door_answer, forwarding_door_with_context, forwarding_request,
-    };
-    #[cfg(unix)]
-    pub(super) mod code_index;
-}
-
-use common::mcp_runtime as mcp_runtime_fixture;
-
-#[cfg(unix)]
-use common::admission_local as admission_local_fixture;
+mod common;
 
 #[cfg(unix)]
 mod admin_lifecycle;
@@ -131,8 +106,17 @@ mod cron_system_jobs;
 #[path = "decoded_path.rs"]
 mod decoded_path;
 
+#[path = "family_lifecycle.rs"]
+mod family_lifecycle;
+
+#[path = "family_seam.rs"]
+mod family_seam;
+
 #[path = "family_template.rs"]
 mod family_template;
+
+#[path = "front_door.rs"]
+mod front_door;
 
 #[path = "full_daemon.rs"]
 mod full_daemon;
@@ -153,6 +137,12 @@ mod sessions_reads;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;
+
+#[path = "lease.rs"]
+mod lease;
+
+#[path = "lifecycle.rs"]
+mod lifecycle;
 
 #[path = "logging.rs"]
 mod logging;
@@ -250,6 +240,9 @@ mod mcp_runtime;
 #[path = "mcp_session.rs"]
 #[cfg(unix)]
 mod mcp_session;
+
+#[path = "native_ws_transport.rs"]
+mod native_ws_transport;
 
 #[path = "node_agents.rs"]
 mod node_agents;
@@ -350,16 +343,11 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+mod terminal_family_inventory;
 #[cfg(unix)]
 mod terminal_family_tools;
-
-mod seam_ws {
-    mod public_entry;
-}
-
-use common::seam_ws as seam_ws_fixture;
-
-use common::native_ws_transport;
+mod terminal_family_writes;
+mod terminal_family_ws;
 
 #[path = "ui_dispatch.rs"]
 mod ui_dispatch;
@@ -373,6 +361,12 @@ mod webui_replay;
 
 #[path = "waivers.rs"]
 mod waivers;
+
+#[path = "ws_broker.rs"]
+mod ws_broker;
+
+#[path = "seam_ws.rs"]
+mod seam_ws;
 
 #[path = "ws_envelope_golden.rs"]
 mod ws_envelope_golden;
