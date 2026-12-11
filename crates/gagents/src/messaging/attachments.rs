@@ -136,12 +136,24 @@ pub struct StoredAttachment {
 impl StoredAttachment {
     /// The filename, media type, size and digest, without the contents.
     pub fn summary(&self) -> Value {
-        Value::Null
+        json!({
+            "filename": self.filename,
+            "media_type": self.media_type,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+        })
     }
 
     /// The full reply: the message id, the summary fields and the contents.
     pub fn to_dict(&self) -> Value {
-        Value::Null
+        json!({
+            "message_id": self.message_id.to_string(),
+            "filename": self.filename,
+            "media_type": self.media_type,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "content": self.content,
+        })
     }
 }
 
@@ -154,8 +166,30 @@ pub async fn get_for_caller(
     message_id: Uuid,
     caller_session: Uuid,
 ) -> Result<Option<StoredAttachment>, DomainError> {
-    let _ = (pool, message_id, caller_session);
-    Ok(None)
+    pool.transaction(None, async |tx| {
+        let row = tx
+            .query_opt(
+                "SELECT a.filename, a.media_type, a.size_bytes, a.sha256, a.content
+                 FROM inter_session_attachments a
+                 JOIN inter_session_messages m ON m.id = a.message_id
+                 WHERE a.message_id = $1 AND $2 IN (m.from_session, m.to_session)",
+                &[&message_id, &caller_session],
+            )
+            .await?;
+        row.map(|row| {
+            Ok::<_, TransactionError>(StoredAttachment {
+                message_id,
+                filename: row.try_get(0)?,
+                media_type: row.try_get(1)?,
+                size_bytes: row.try_get(2)?,
+                sha256: row.try_get(3)?,
+                content: row.try_get(4)?,
+            })
+        })
+        .transpose()
+    })
+    .await
+    .map_err(DomainError::internal)
 }
 
 #[cfg(test)]
