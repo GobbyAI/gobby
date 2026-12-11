@@ -43,7 +43,9 @@ gobby-codeindex = { path = "../gcodeindex" }
 gobby-obs = { path = "../gobs" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
+gobby-sessions = { path = "../gsessions" }
 gobby-source = { path = "../gsource" }
+gobby-tasks = { path = "../gtasks" }
 gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"

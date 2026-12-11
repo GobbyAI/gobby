@@ -2782,6 +2782,7 @@ dependencies = [
  "gobby-test-support",
  "hmac 0.13.0",
  "httpdate",
+ "icu_casemap",
  "ignore",
  "jsonschema",
  "libc",
@@ -2864,7 +2865,9 @@ dependencies = [
  "gobby-obs",
  "gobby-projects",
  "gobby-runtime",
+ "gobby-sessions",
  "gobby-source",
+ "gobby-tasks",
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
@@ -3032,11 +3035,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-sessions"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "gobby-core",
+ "gobby-tasks",
+ "gobby-test-support",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "gobby-source"
 version = "0.5.0"
 dependencies = [
  "axum",
  "gobby-core",
+]
+
+[[package]]
+name = "gobby-tasks"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "deadpool-postgres",
+ "gobby-core",
+ "gobby-test-support",
+ "rustix",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

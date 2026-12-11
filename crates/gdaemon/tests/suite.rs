@@ -130,6 +130,11 @@ mod heartbeat;
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
+#[path = "sessions_lookup.rs"]
+mod sessions_lookup;
+mod sessions_readonly;
+mod sessions_reads;
+
 #[path = "http_replay/mod.rs"]
 mod http_replay;
 
@@ -183,6 +188,9 @@ mod mcp_gw2_agent;
 
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_native.rs"]
+mod mcp_gw2_native;
 
 #[path = "mcp_gw2_replay.rs"]
 mod mcp_gw2_replay;
@@ -331,6 +339,9 @@ mod startup_readiness_config;
 #[path = "startup_sequence.rs"]
 #[cfg(unix)]
 mod startup_sequence;
+
+#[path = "tasks_read.rs"]
+mod tasks_read;
 
 mod terminal_family_inventory;
 #[cfg(unix)]

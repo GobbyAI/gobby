@@ -1,0 +1,21 @@
+{
+  "HTTP GET /api/tasks": "tasks_http_list_default",
+  "HTTP GET /api/tasks/{task_id}": "tasks_http_get_uuid",
+  "HTTP GET /api/tasks/{task_id}/comments": "tasks_http_comments_list_paged_thread",
+  "HTTP GET /api/tasks/{task_id}/dependencies": "tasks_http_dependencies_list_both",
+  "MCP gobby-hub:list_cross_project_tasks": "tasks_mcp_list_cross_project_tasks_ok",
+  "MCP gobby-tasks-ops:find_file_overlaps": "tasks_ops_find_file_overlaps_ok",
+  "MCP gobby-tasks-ops:get_affected_files": "tasks_ops_get_affected_files_ok",
+  "MCP gobby-tasks-ops:get_artifacts": "tasks_ops_get_artifacts_ok",
+  "MCP gobby-tasks:check_dependency_cycles": "tasks_mcp_check_dependency_cycles_ok",
+  "MCP gobby-tasks:get_dependency_tree": "tasks_mcp_get_dependency_tree_ok",
+  "MCP gobby-tasks:get_session_tasks": "tasks_mcp_get_session_tasks_ok",
+  "MCP gobby-tasks:get_task": "tasks_mcp_get_task_ok",
+  "MCP gobby-tasks:get_task_diff": "tasks_mcp_get_task_diff_ok",
+  "MCP gobby-tasks:get_task_sessions": "tasks_mcp_get_task_sessions_ok",
+  "MCP gobby-tasks:list_blocked_tasks": "tasks_mcp_list_blocked_tasks_ok",
+  "MCP gobby-tasks:list_ready_tasks": "tasks_mcp_list_ready_tasks_ok",
+  "MCP gobby-tasks:list_tasks": "tasks_mcp_list_tasks_ok",
+  "MCP gobby-tasks:search_tasks": "tasks_mcp_search_tasks_ok",
+  "MCP gobby-tasks:suggest_next_task": "tasks_mcp_suggest_next_task_ok"
+}

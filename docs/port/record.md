@@ -3078,6 +3078,20 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:B0-READ -->
+
+- D84 and B0-READ H1 approve four confined HTTP differences. Native detail,
+  comments, and dependencies return the shared 404 for a foreign task. Native
+  dependencies rooted in the caller's project omit foreign branches. The
+  [isolated cases](../../tests/contracts/fixtures/b0_read/confinement.json) cite
+  the [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json).
+  The activation commit adds the live citations and entries when it flips the
+  corresponding routes.
+- An attestation record answers its stored `created_at` text, where Python parses
+  the body and writes UTC as `Z`. Only a hand-written body that stores `+00:00`
+  differs: every writer stores `TaskAttestation.model_dump_json()`, which writes
+  `Z` (`src/gobby/tasks/attestations.py:129` and `:322`,
+  `src/gobby/tasks/attestation_conversion.py:102`), and no Rust code writes one.
+
 <!-- gport:end debt:B0-READ -->
 
 ### B0-WRITE: Tasks pilot 2: writes, claims, dependencies and lifecycle
@@ -5778,6 +5792,7 @@ The exception covers the deletions and the rewrites they required, with no other
   - `refused_database_url_fails_before_any_override_is_set` in `crates/gdaemon/tests/full_daemon.rs` fails when the shell exports `GOBBY_ALLOW_WORKTREE_DAEMON`, and the test reads that variable from the ambient environment. Owner: unassigned.
   - `tests/fixtures/hub_guard.py` does not run `refuse_symlink_traversal` (`src/gobby/cli/hub_backup/_integrity.py`) on the rehearsal profile path, as `src/gobby/cli/hub_backup/rehearsal.py` (line 248) does. Owner: unassigned.
   - Neither guard (`tests/fixtures/hub_guard.py`, `crates/gtest-support/src/hub_guard.rs`) compares a rehearsal profile's `postgres_system_identifier` with the live cluster, as `src/gobby/cli/hub_backup/rehearsal.py` (lines 229-232) does. Owner: unassigned.
+- #26200: the full-daemon harness (`crates/gtest-support/src/full_daemon/srt.rs`) no longer runs the SRT installer, which downloads. It seeds `<target>/gobby-test-srt-home` by a real copy of the machine's installed runtime (`GOBBY_HOME`, else `~/.gobby`, then `tools/srt/<pinned version>`, read only as the copy source) and verifies the copy with the checkout's verifier. On a host with node on PATH, full-daemon tests therefore need `gobby install srt` run first from a checkout with the same SRT pins; CI and fresh machines need it before those tests at final validation. A missing or mismatched installed runtime fails setup with that instruction.
 <!-- gport:end found:P0-HARNESS -->
 
 ### P0-DECISIONS
@@ -7385,6 +7400,12 @@ The exception covers the deletions and the rewrites they required, with no other
 ### B0-READ
 
 <!-- gport:kept found:B0-READ -->
+- `suggest_next_task` `recommended_skills` (#26146, ruling 39): Python's per-category table of bundled references in `HookSkillManager.recommend_skills` is deleted, so Python and Rust both return only the installed always-apply skills. The per-category references move to the default rule `skill-discovery/recommend-category-references.yaml`. Josh, 2026-12-02: "If the behavior was default in gobby parity means a default rule yaml giving the same effect when we port to rust." Two visible differences from before: the agent gets a load directive in hook context after the call instead of a list in the response body, and references the context already loaded are left out. Python's rule engine evaluates the rule until the rules family cuts over; the rule and the Python deletion go live together at the first restart after the B0-READ merge.
+- `src/gobby/mcp_proxy/tools/task_repo_paths.py` and `crates/gtasks/src/git.rs` checkout containment (#26146, coordinator ruling 2026-12-02, a ruling 6 bug fix in both languages). Both checked a task checkout path against the registered root by walking the lexical parents of a spelling that could keep `..`, so `root/../outside` passed as a descendant of the root. Both now walk the normalized path. Every component has already been checked to be a real directory, so the normalized parents are the real ones. In-root `..` keeps its spelling and answer, `..` after a symlink component is still refused, and an escape gets the outside-root refusal.
+- `crates/gcore/src/admission.rs` `guarded()` (#26146, ruling ce08e6e7, red 2fae6350b8d76409d7c299dd04879f62be5b0a85, green 7d467e16ce15a37c2adfe14d30e7761f4db30fa0): the shared object guard behind `scoped_get` and `scoped_list` ended in an `Admission::Admitted(_)` catch-all, so an expired agent bearer (`AgentRenewal`) and a runtime grant (`RuntimeGrant`) were served as unconfined callers. Every `Caller` variant now has its own arm with no wildcard: `AgentRenewal` is refused 401 `capability_expired` and `RuntimeGrant` 401 `route_not_permitted` before the lookup runs, matching the gtasks `confined()` arms. Production-caller survey at 0.9.0 7485680d295e and 61758079555577ee: no caller admits either kind on purpose (`crates/gdaemon/src/mcp/confined_lists.rs:74` reaches it only for `BrowserConfined`); the landing merge base is surveyed again in the landing evidence.
+- Plan commits 9 and 10 (isolated task-read activation and backend-loss proof, dormant activation profile) split out (coordinator gobby#23088 ruling d4d462af, 2026-12-07): A1-SECRETS' activation runbook and dormant carrier are not landed (gobby#23069, 382779e2: no default_backend override on RuntimeFamily, no `tests/e2e/test_runtime_family.py`, empty found:A1-SECRETS block on 0.9.0 30ccd0568ad7). B0-READ lands at 5db91fde0d45d43a23db8eb4b9e4813aed8b5536 with commits 1-8 and the Native cases; 9 and 10 follow as their own car once A1-SECRETS P6 lands and names its runbook SHA and path. Task #26146 stays open until that car lands. All 19 owned rows stay `done`: their red and green commits are 1-8, and 9-10 own no ledger row.
+- `crates/gdaemon/src/front_door/registry.rs` (B0-READ commit `172497327e6b8c1b7073ff8ed5a5afb3f96fa895`): registers the Tasks route family in the front-door family table so the Native read implementation is available while the compiled default remains Proxy.
+- `src/gobby/hooks/skill_manager.py` (B0-READ commit `84ed4a1f615aae36313e533a198bfa7e6eb9cafa`, ruling 39): removes the hardcoded per-category reference table from `recommend_skills`; the installed rule supplies the category hints and the Python helper returns only installed always-apply skills, as described above.
 <!-- gport:end found:B0-READ -->
 
 ### B0-WRITE
@@ -7545,6 +7566,18 @@ Native errors keep the top-level `detail` key. The web create and update handler
 ### SES-1
 
 <!-- gport:kept found:SES-1 -->
+
+- **Found Work** `crates/gdaemon/src/front_door/mod.rs` and `crates/gdaemon/src/front_door/registry.rs` compose and register the dormant Sessions family, as required by the SES-1 map and implemented in `21c2e8ac14`.
+- **Found Work** `src/gobby/mcp_proxy/tools/sessions/_readonly_query.py` applies the approved second name check to bound SQL. The paired regression is in `tests/mcp_proxy/tools/sessions/test_readonly_query_privilege.py` (`ee59a3cb`).
+- Sessions reads and lookup register with Python Proxy defaults. Activation owns the shared ledger and waiver citations. `GET /api/sessions` first claims at CP-WAVE3-CUT with CHAT-2's live resumability inputs. The GW-2 authority relay sends MCP calls without a native outbound form to Python before native dispatch. HTTP applies the verified caller scope.
+- B3, B5 and B10 fixture copies live in `crates/gsessions/tests/fixtures/read_waivers.json`. B3 supplies an exact resumability page and cursor (`sessions.http-list.resumability-exact-page`). B5 shares the offset-aware commit timeframe between detail and `get_session_commits` (`sessions.http-get.unified-time-bounds`, `sessions.mcp-get-session-commits.unified-time-bounds`). B10 returns the shared internal error when either resumability lookup fails (`sessions.http-list.resumability-storage-errors`). Individual detail-count failures still produce zero for that field (W3). Nearest-live-parent lookup retains a missing parent ID and clears terminal chain ends and cycles.
+- D84 and rulings `d16d04bb-9085-43c0-a71e-1a521e37ba8a` and `16eb24f5-ef11-47c3-9023-ccd942b716e0` bind the confined list's verified project in SQL before pagination. Python can include other projects when `project_id` is omitted. `confined_list_preserves_local_rows_only` covers a newer foreign row, the local first page and cursor, and a refused foreign selector. Red `9296d3e29524e53c0c97492d669ee13adbfa431b` (run `0457ad8b-59ff-4387-9ec3-28e1e0684c63`) lacked the native route. Green `d1817e461c7bef1141322dc985757eb4e2d104a4` passed it (run `930f9775-94eb-45d9-a9af-883a7fc8941c`). The cited predicate is `crates/gsessions/src/list.rs:184–199`, excerpt SHA-256 `8847decb4b3eed3bdb3139824cc38e365a06fd6020049ce9670b34d742fdf483`. The route fixtures also cover project-only usage and withheld foreign detail, enrichment, and checkout data. Until CP-NODE-CUT, a foreign-machine session counts zero commits in detail, `get_session_commits` refuses it, and the checkout views use their recorded remote-owner refusals.
+- R10 and ruling `52649607` leave `crates/gprojects/src/names.rs` to its first caller. HTTP list rows omit `project_name` as Python does. Lookup obtains the project name in SQL. Detail activation awaits a Rust owner or an operator decision for the provider-matrix and model-registry fallback (`74ce0125`).
+- R9 Unicode reference parity uses the shared digit helpers for bare and hash-prefixed `get_session` sequences. Project-qualified references retain their ASCII form (`bb7cfdca-db0d-40fd-a2ba-9ccecefa8513`). Red `7a9fa2404e3de337ffa40932597dee4d2fd7fd2c` failed the lookup assertion. Green `b3e86c432b93f03c1c734a97dd0c62dbcd454f3f` passed 10/10 lookup cases in `ae5ca137-0f66-4a2d-be6d-ddebe937c018`.
+- R11 permits the read-only transaction seam. The SQL vectors cover the recorded row and timeout bounds, read-only enforcement, cleanup after cancellation and type conversion. The second name check also runs on bound SQL (`ee59a3cb`). Python received the same check in `05c40ac78d5ad5e935f12b02cfd7079c36a0f15d`, with 112 focused tests passing on catch-up `1f0a17645c9a53525c7c2ae1ece6c3ad35a9d2fb`.
+- R11 display prerequisite `acb4ba35-c6e9-49ce-8b7a-fe67159f2abc` is met at `1e803fcf91d082cb321310a8df9fabd314d4676e`. Native sets transaction-local ISO `DateStyle` and hex `bytea_output`. The isolated hub verified three inherited non-ISO styles with escape bytea. Under those settings native returns a typed `timestamptz` where Python returns an internal error, and native text casts use ISO or hex where Python uses the inherited style (`6aa5411e-c234-4f52-b6b6-b4206225efe4`). Native applies the tighter inherited PostgreSQL timeout and tool ceiling. The ambient workflow deadline remains with the native workflow-deadline port, per `acb4ba35-c6e9-49ce-8b7a-fe67159f2abc`.
+- Host macOS tests covered the POSIX diff path and checkout cases. Linux target smoke and Windows x64/arm64 builds and runtime remain unverified.
+
 <!-- gport:end found:SES-1 -->
 
 ### SES-2

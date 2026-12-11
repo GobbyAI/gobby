@@ -25,7 +25,9 @@ postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep
 falkor = ["dep:redis"]
 qdrant = ["dep:reqwest", "dep:urlencoding"]
 indexing = ["dep:ignore"]
-search = []
+search = ["dep:icu_casemap"]
+# The shared daemon Git runner (`daemon_git`).
+daemon-git = ["dep:tokio", "dep:tempfile"]
 # Enables the in-memory graph analytics module; no optional dependency is needed.
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
@@ -42,6 +44,7 @@ mcp-canonical = ["dep:unicode_names2"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
+icu_casemap = { version = "~2.1", optional = true }
 anyhow = "1"
 crc32fast = "1"
 dirs = "6"
@@ -64,7 +67,8 @@ tokio-postgres = { version = "0.7.18", optional = true, features = ["with-uuid-1
 deadpool-postgres = { version = "0.14.2", optional = true, features = ["rt_tokio_1"] }
 # `macros` pipelines the write fence's two prelude commands with `tokio::join!`.
 tokio = { version = "1", optional = true, features = ["macros", "rt", "sync", "time"] }
-# A one-shot child that returns at leader exit writes its output to unlinked spool files.
+# Spools `daemon_git` stream output to anonymous files, as Python's TemporaryFile does,
+# and a one-shot child that returns at leader exit writes its output to unlinked spool files.
 tempfile = { version = "3", optional = true }
 time = { version = "0.3", optional = true, features = ["formatting", "parsing"] }
 # Non-optional + vendored on purpose: `fernet` (always-compiled, used by
@@ -139,6 +143,16 @@ windows-sys = { version = "0.61.2", features = [
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "keyword_backend"
+path = "tests/keyword_backend.rs"
+required-features = ["search"]
+
+[[test]]
+name = "daemon_git"
+path = "tests/daemon_git.rs"
+required-features = ["daemon-git"]
 
 [[test]]
 name = "catalog_manifest_freshness"

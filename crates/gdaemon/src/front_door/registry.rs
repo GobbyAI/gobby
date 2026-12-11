@@ -19,6 +19,7 @@ use gobby_cron::family::CRON;
 use gobby_obs::OBS;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
+use gobby_sessions::SESSIONS;
 use gobby_source::SOURCE_CONTROL;
 use gobby_workflows::RULES;
 
@@ -54,6 +55,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &PROVIDERS,
     &RULES,
     &RUNTIME_SIGNED,
+    &SESSIONS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
     &TerminalFamily,
