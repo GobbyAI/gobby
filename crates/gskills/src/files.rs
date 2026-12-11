@@ -3,6 +3,7 @@
 //! page projections. A skill is selected by id alone, as Python does; a
 //! cross-project restriction is a Gobby rule over the tool call.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -31,7 +32,8 @@ const LIVE_SKILL: &str = "s.id = $1 AND s.deleted_at IS NULL";
 
 /// One listed file as Python projects it. The SQL below writes Python's
 /// `MAX_SKILL_FILE_PATH_BYTES` (1024) inline.
-const ENTRY: &str = "json_build_object('path', path, 'file_type', file_type, 'size_bytes', size_bytes)";
+const ENTRY: &str =
+    "json_build_object('path', path, 'file_type', file_type, 'size_bytes', size_bytes)";
 
 #[derive(Debug, Default)]
 pub struct FileQuery<'a> {
@@ -233,6 +235,82 @@ impl Registry {
     }
 }
 
+/// The `file_snapshot` manifest and brief references over companion files
+/// already in hand as `(path, size in bytes)`, selected as its query selects.
+pub(crate) fn document_projection(
+    skill_id: Uuid,
+    files: &[(&str, usize)],
+) -> Result<(Value, Value), DomainError> {
+    let within = |path: &str| path.len() <= 1024;
+    let live: Vec<(&str, &'static str, usize)> = files
+        .iter()
+        .map(|&(path, size)| (path, file_type(path), size))
+        .filter(|&(_, kind, _)| kind != "license")
+        .collect();
+    let mut listed: Vec<(&str, &'static str, usize)> = live
+        .iter()
+        .copied()
+        .filter(|&(path, kind, _)| kind != "script" && within(path))
+        .collect();
+    listed.sort_by_key(|&(path, _, _)| path);
+    let limit = usize::try_from(MAX_FILE_ENTRIES).map_err(DomainError::internal)?;
+    let entries: Vec<Value> = listed
+        .iter()
+        .take(limit)
+        .map(|&(path, kind, size)| json!({"path": path, "file_type": kind, "size_bytes": size}))
+        .collect();
+    let scripts: Vec<(&str, &'static str, usize)> = live
+        .iter()
+        .copied()
+        .filter(|&(path, kind, _)| kind == "script" && within(path))
+        .collect();
+    let mut directories = BTreeMap::<String, i64>::new();
+    for &(path, _, _) in &scripts {
+        // `split_part(substr(path, length('scripts/') + 1), '/', 1)`.
+        let rest: String = path.chars().skip("scripts/".len()).collect();
+        let name = rest.split('/').next().unwrap_or_default().to_owned();
+        *directories.entry(name).or_default() += 1;
+    }
+    let directory_limit = usize::try_from(MAX_DIRECTORY_ENTRIES).map_err(DomainError::internal)?;
+    let script_bytes: usize = scripts.iter().map(|&(_, _, size)| size).sum();
+    let summary = Scripts {
+        total: count(scripts.len())?,
+        bytes: i64::try_from(script_bytes).map_err(DomainError::internal)?,
+        directory_total: count(directories.len())?,
+        directories: directories.into_iter().take(directory_limit).collect(),
+    };
+    let oversized = count(live.iter().filter(|&&(path, _, _)| !within(path)).count())?;
+    let total = count(listed.len())?;
+    let references = brief_references(&entries, total)?;
+    let manifest = manifest(skill_id, entries, total, summary, oversized)?;
+    Ok((manifest, references))
+}
+
+/// Python `_classify_file` (`src/gobby/skills/_loader_files.py:81-96`).
+pub(crate) fn file_type(path: &str) -> &'static str {
+    const LICENSE_FILES: [&str; 6] = [
+        "LICENSE",
+        "LICENSE.txt",
+        "LICENSE.md",
+        "LICENCE",
+        "LICENCE.txt",
+        "LICENCE.md",
+    ];
+    let filename = path.rsplit('/').next().unwrap_or_default();
+    if LICENSE_FILES.contains(&filename) {
+        return "license";
+    }
+    match path.split_once('/') {
+        Some((top, _)) => match top.to_lowercase().as_str() {
+            "scripts" => "script",
+            "references" | "reference" => "reference",
+            "assets" => "asset",
+            _ => "resource",
+        },
+        None => "resource",
+    }
+}
+
 struct Scripts {
     total: i64,
     bytes: i64,
@@ -286,7 +364,9 @@ fn manifest(
             .as_object_mut()
             .ok_or_else(malformed)?;
         let Some(greatest) = directories.keys().max().cloned() else {
-            return Err(budget("Skill manifest metadata exceeds the response byte budget"));
+            return Err(budget(
+                "Skill manifest metadata exceeds the response byte budget",
+            ));
         };
         let files = directories
             .remove(&greatest)
@@ -316,8 +396,8 @@ fn brief_references(entries: &[Value], total: i64) -> Result<Value, DomainError>
         size += added;
         chosen.push(candidate.clone());
     }
-    let remaining = count(candidates.len())? - count(chosen.len())?
-        + (total - count(entries.len())?).max(0);
+    let remaining =
+        count(candidates.len())? - count(chosen.len())? + (total - count(entries.len())?).max(0);
     let next = match chosen.last() {
         Some(last) if remaining > 0 => last["path"].clone(),
         _ => Value::Null,
@@ -368,7 +448,7 @@ fn like_escape(prefix: &str) -> String {
         .replace('_', "\\_")
 }
 
-fn sha256_hex(content: &str) -> String {
+pub(crate) fn sha256_hex(content: &str) -> String {
     let digest = Sha256::digest(content.as_bytes());
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest.iter() {

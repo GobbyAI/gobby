@@ -204,3 +204,57 @@ pub async fn details(
         .await?;
     Ok(row.map(|row| (row.get(0), row.get(1))))
 }
+
+/// Python `get_by_name` (`storage/skills/_metadata.py:293-362`): with a project,
+/// its live row precedes the live global row of the same name, unless that
+/// project row was registered from a bundled template tree; without one, only
+/// the global row.
+pub async fn by_name(
+    tx: &Transaction<'_>,
+    project: Option<Uuid>,
+    name: &str,
+) -> Result<Option<SkillSummary>, TransactionError> {
+    if let Some(project) = project {
+        let row = tx
+            .query_opt(
+                "SELECT id, name, source_path FROM skills
+                  WHERE name = $1 AND deleted_at IS NULL AND project_id = $2 LIMIT 1",
+                &[&name, &project],
+            )
+            .await?;
+        if let Some(row) = row {
+            let source: Option<String> = row.get(2);
+            if !bundled_template_path(source.as_deref()) {
+                return Ok(Some(SkillSummary {
+                    id: row.get(0),
+                    name: row.get(1),
+                }));
+            }
+        }
+    }
+    let row = tx
+        .query_opt(
+            "SELECT id, name FROM skills
+              WHERE name = $1 AND deleted_at IS NULL AND project_id IS NULL LIMIT 1",
+            &[&name],
+        )
+        .await?;
+    Ok(row.map(|row| SkillSummary {
+        id: row.get(0),
+        name: row.get(1),
+    }))
+}
+
+/// Python `is_bundled_template_path` (`storage/skills/_bundled.py:25-38`): the
+/// path's components hold the template tree's four components in sequence.
+fn bundled_template_path(source: Option<&str>) -> bool {
+    const TREE: [&str; 4] = ["gobby", "install", "shared", "skills"];
+    let Some(source) = source.filter(|source| !source.is_empty()) else {
+        return false;
+    };
+    let parts: Vec<&str> = source
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    parts.windows(TREE.len()).any(|window| window == TREE)
+}

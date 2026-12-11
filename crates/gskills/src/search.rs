@@ -89,7 +89,12 @@ impl Registry {
                     .transpose()
                     .map_err(DomainError::internal)?
                     .unwrap_or(Value::Null);
-                Ok(candidate(row.get(0), row.get(1), &row.get::<_, String>(2), &metadata))
+                Ok(candidate(
+                    row.get(0),
+                    row.get(1),
+                    &row.get::<_, String>(2),
+                    &metadata,
+                ))
             })
             .collect::<Result<Vec<_>, DomainError>>()?;
         Ok(rank(candidates, &query))
