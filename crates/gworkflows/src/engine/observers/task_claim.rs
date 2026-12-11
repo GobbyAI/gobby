@@ -1,0 +1,414 @@
+//! Task-claim tracking after a successful task tool call (workflows/observers.py:119-289).
+//!
+//! The dispatch runs it on AfterTool only (observer_dispatch.py:138-148); it has no event gate
+//! of its own. Like the other observers it returns a write-set: every key Python assigns.
+//! Once a claim, create or update resolves its task, the outcome is `ClaimObserved` with that
+//! id, which Python carries in `event.metadata` (:254-256) to the persistence fence. A close
+//! observes no claim id.
+//!
+//! Not ported: the extra-skill refresh after each claim change (:170, :234, :269, :277; ruling
+//! b37e100c), and `_record_unresolved_close_ref` (:82-99), a process-global counter that only
+//! throttles a debug log. Python logs here; the native observers log nothing.
+
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::claimed_tasks::{ARMED_AT, is_arm_time, isoformat_utc};
+use super::commit::{envelope_failed, successful_close_result};
+use super::task_bindings::py_str;
+use super::{ObserverReads, ObserverResult, Read};
+use crate::event::HookEvent;
+use crate::normalize::pyre::py_str_isdigit;
+use crate::normalize::segments::truthy;
+
+const CLAIMED: &str = "claimed_tasks";
+const TASK_CLAIMED: &str = "task_claimed";
+const ACTIVE: &str = "active_task_id";
+const EDITED_FILES: &str = "task_edited_files";
+const EDITED_CHECKOUTS: &str = "task_edited_file_checkouts";
+/// The per-task ledgers `remove_claimed_task` copies and drops the task from
+/// (task_claim_state.py:291-296).
+const TIMED_LEDGERS: [&str; 2] = ["task_edited_file_times", "task_live_edit_starts"];
+
+/// A Python raise inside the tracking: an observer failure (observers.py:167).
+struct Raised;
+
+pub(super) async fn observe(
+    reads: &dyn ObserverReads,
+    event: &HookEvent,
+    variables: &Map<String, Value>,
+    session_id: Uuid,
+) -> ObserverResult {
+    let data = &event.data;
+    if data.is_empty() || data.get("mcp_server").and_then(Value::as_str) != Some("gobby-tasks") {
+        return ObserverResult::Unchanged;
+    }
+    let empty = Value::Object(Map::new());
+    let tool_input = data
+        .get("tool_input")
+        .filter(|v| truthy(v))
+        .unwrap_or(&empty);
+    let tool_output = data
+        .get("tool_output")
+        .filter(|v| truthy(v))
+        .unwrap_or(&empty);
+    let project_id = event.project_id.as_deref();
+    let tool = data.get("mcp_tool").and_then(Value::as_str);
+    if tool == Some("close_task") {
+        return match close(reads, event, variables, tool_input, tool_output, project_id).await {
+            Ok(delta) if delta.is_empty() => ObserverResult::Unchanged,
+            Ok(delta) => ObserverResult::Changed(delta),
+            Err(Raised) => ObserverResult::Failed,
+        };
+    }
+    let Some(tool @ ("create_task" | "claim_task" | "update_task")) = tool else {
+        return ObserverResult::Unchanged;
+    };
+    // :189-194.
+    if let Some(output) = tool_output.as_object()
+        && envelope_failed(output)
+    {
+        return ObserverResult::Unchanged;
+    }
+    // `tool_input.get("arguments", {}) or {}` (:196); `.get` on a truthy non-mapping raises.
+    let Ok(arguments) = arguments_of(tool_input) else {
+        return ObserverResult::Failed;
+    };
+    // Each branch's first `arguments.get` (:200, :223, :230) raises on a truthy non-mapping.
+    let first_key = match tool {
+        "claim_task" => "task_id",
+        "create_task" => "claim",
+        _ => "status",
+    };
+    let Ok(first) = get(arguments, first_key) else {
+        return ObserverResult::Failed;
+    };
+    let task_id = match tool {
+        // :199-220: a ref the store cannot resolve or a store raise is logged and skipped.
+        "claim_task" => resolve_ref(reads, project_id, first).await,
+        // :221-227.
+        "create_task" => {
+            if !first.is_some_and(truthy) {
+                return ObserverResult::Unchanged;
+            }
+            tool_output
+                .get("result")
+                .and_then(Value::as_object)
+                .and_then(|result| result.get("id"))
+                .filter(|id| truthy(id))
+                .map(py_str)
+        }
+        // :228-248. Any other status returns before a read.
+        _ => {
+            if first.and_then(Value::as_str) != Some("in_progress") {
+                return ObserverResult::Unchanged;
+            }
+            resolve_ref(reads, project_id, arguments.get("task_id")).await
+        }
+    };
+    // :250-252.
+    let Some(task_id) = task_id.filter(|id| !id.is_empty()) else {
+        return ObserverResult::Unchanged;
+    };
+    // :263-266: `get_task(task_id, project_id=project_id)`. A task gone or outside the project
+    // (TaskNotFoundError, ValueError, KeyError; storage/tasks/_read.py:38-48) reads as None; a
+    // store raise propagates.
+    let task = match reads.task_by_ref(project_id, &task_id).await {
+        Read::Available(task) => Some(task),
+        Read::Missing => None,
+        Read::Unavailable => return ObserverResult::Failed,
+    };
+    let owner = session_id.to_string();
+    let Some(task) =
+        task.filter(|task| task.claimed_by_session_id.as_deref() == Some(owner.as_str()))
+    else {
+        // :267-271: a lost claim result releases the claim.
+        return ObserverResult::ClaimObserved {
+            delta: release_claimed_task(variables, &task_id),
+            task_id,
+        };
+    };
+    // :273-276.
+    let mut delta = arm_found_work_gate(event, variables);
+    let task_ref = match task.seq_num {
+        Some(seq_num) if seq_num != 0 => format!("#{seq_num}"),
+        _ => task_id.clone(),
+    };
+    delta.extend(add_claimed_task(variables, &task_id, task_ref));
+    // :282-289: a raised link is logged and the claim stands. The ValueError re-raise is for
+    // an invalid action, and "worked_on" is valid.
+    if tool == "claim_task" {
+        let _ = reads.link_task(session_id, &task_id, "worked_on").await;
+    }
+    ObserverResult::ClaimObserved { delta, task_id }
+}
+
+/// The close arm (observers.py:140-184).
+async fn close(
+    reads: &dyn ObserverReads,
+    event: &HookEvent,
+    variables: &Map<String, Value>,
+    tool_input: &Value,
+    tool_output: &Value,
+    project_id: Option<&str>,
+) -> Result<Map<String, Value>, Raised> {
+    let arguments = arguments_of(tool_input)?;
+    if !successful_close_result(tool_output) {
+        return Ok(Map::new());
+    }
+    let mut delta = arm_found_work_gate(event, variables);
+    // `arguments.get("task_id")` (:148) raises on a truthy non-mapping, after the arm.
+    let raw_close_id = get(arguments, "task_id")?.filter(|id| truthy(id));
+    let Some(raw_close_id) = raw_close_id else {
+        return Ok(delta);
+    };
+    let closed_task_id = match claimed_task_id_for_ref(variables, raw_close_id) {
+        Some(task_id) => Some(task_id),
+        // :151-163: a ref not found and a store raise are both logged and skipped.
+        None => resolve_ref(reads, project_id, Some(raw_close_id)).await,
+    };
+    if let Some(task_id) = closed_task_id {
+        delta.extend(remove_claimed_task(reads, variables, &task_id).await?);
+    }
+    Ok(delta)
+}
+
+/// `tool_input.get("arguments", {}) or {}`: a truthy non-mapping input raises.
+fn arguments_of(tool_input: &Value) -> Result<&Value, Raised> {
+    static NULL: Value = Value::Null;
+    match tool_input {
+        Value::Object(input) => Ok(input.get("arguments").unwrap_or(&NULL)),
+        _ if truthy(tool_input) => Err(Raised),
+        _ => Ok(&NULL),
+    }
+}
+
+/// `value.get(key)` where a falsy value reads as `{}`: `.get` on a truthy non-mapping raises.
+fn get<'v>(value: &'v Value, key: &str) -> Result<Option<&'v Value>, Raised> {
+    match value {
+        Value::Object(map) => Ok(map.get(key)),
+        _ if truthy(value) => Err(Raised),
+        _ => Ok(None),
+    }
+}
+
+/// `task_manager.get_task(raw_ref, project_id=project_id).id` for a truthy ref; `None` for a
+/// ref the store cannot resolve or a store raise, which Python logs (:201-220, :236-248).
+async fn resolve_ref(
+    reads: &dyn ObserverReads,
+    project_id: Option<&str>,
+    raw_ref: Option<&Value>,
+) -> Option<String> {
+    let raw_ref = py_str(raw_ref.filter(|raw| truthy(raw))?);
+    match reads.task_by_ref(project_id, &raw_ref).await {
+        Read::Available(task) => Some(task.id),
+        Read::Missing | Read::Unavailable => None,
+    }
+}
+
+/// `arm_found_work_gate(variables, occurred_at=event.timestamp)` (found_work_gate.py:71-81):
+/// the event time, unless a valid arm is held.
+fn arm_found_work_gate(event: &HookEvent, variables: &Map<String, Value>) -> Map<String, Value> {
+    let mut delta = Map::new();
+    if !variables.get(ARMED_AT).is_some_and(is_arm_time) {
+        delta.insert(
+            ARMED_AT.into(),
+            Value::String(isoformat_utc(event.timestamp)),
+        );
+    }
+    delta
+}
+
+/// `_claimed_task_id_for_ref` (observers.py:100-116).
+fn claimed_task_id_for_ref(variables: &Map<String, Value>, task_ref: &Value) -> Option<String> {
+    let raw_ref = py_str(task_ref);
+    let digit_alias = py_str_isdigit(&raw_ref).then(|| format!("#{raw_ref}"));
+    // `variables.get("claimed_tasks") or {}`; a non-mapping holds none.
+    let claimed = variables.get(CLAIMED).and_then(Value::as_object)?;
+    if claimed.contains_key(&raw_ref) {
+        return Some(raw_ref);
+    }
+    claimed.iter().find_map(|(task_id, display_ref)| {
+        let display_ref = py_str(display_ref);
+        (display_ref == raw_ref || digit_alias.as_deref() == Some(&*display_ref))
+            .then(|| task_id.clone())
+    })
+}
+
+/// `_claimed_tasks` (task_claim_state.py:158-162): a non-mapping holds none.
+fn claimed_tasks(variables: &Map<String, Value>) -> Map<String, Value> {
+    match variables.get(CLAIMED) {
+        Some(Value::Object(claimed)) => claimed
+            .iter()
+            .map(|(task_id, task_ref)| (task_id.clone(), Value::String(py_str(task_ref))))
+            .collect(),
+        _ => Map::new(),
+    }
+}
+
+/// `add_claimed_task` (task_claim_state.py:203-207).
+fn add_claimed_task(
+    variables: &Map<String, Value>,
+    task_id: &str,
+    task_ref: String,
+) -> Map<String, Value> {
+    let mut claimed = claimed_tasks(variables);
+    claimed.insert(task_id.into(), Value::String(task_ref));
+    let mut merge = Map::new();
+    merge.insert(TASK_CLAIMED.into(), Value::Bool(true));
+    merge.insert(CLAIMED.into(), Value::Object(claimed));
+    merge.insert(ACTIVE.into(), Value::String(task_id.into()));
+    merge
+}
+
+/// `release_claimed_task` (task_claim_state.py:252-276): the active task stays only while it
+/// is still claimed.
+fn release_claimed_task(variables: &Map<String, Value>, task_id: &str) -> Map<String, Value> {
+    let mut claimed = claimed_tasks(variables);
+    claimed.shift_remove(task_id);
+    let active = match variables.get(ACTIVE) {
+        Some(Value::String(active)) if claimed.contains_key(active) => {
+            Value::String(active.clone())
+        }
+        _ => Value::Null,
+    };
+    let mut merge = Map::new();
+    merge.insert(TASK_CLAIMED.into(), Value::Bool(!claimed.is_empty()));
+    let none_left = claimed.is_empty();
+    merge.insert(CLAIMED.into(), Value::Object(claimed));
+    merge.insert(ACTIVE.into(), active);
+    if none_left {
+        merge.insert("task_has_commits".into(), Value::Bool(false));
+    }
+    merge
+}
+
+/// `remove_claimed_task` (task_claim_state.py:279-296): the release, plus the task dropped
+/// from each edit ledger. `task_edited_files` is always written; the other three only when
+/// held.
+async fn remove_claimed_task(
+    reads: &dyn ObserverReads,
+    variables: &Map<String, Value>,
+    task_id: &str,
+) -> Result<Map<String, Value>, Raised> {
+    let mut task_files = task_edited_files(variables);
+    task_files.shift_remove(task_id);
+    let mut task_checkouts = task_edited_file_checkouts(reads, variables).await?;
+    task_checkouts.shift_remove(task_id);
+    let mut merge = release_claimed_task(variables, task_id);
+    merge.insert(EDITED_FILES.into(), Value::Object(task_files));
+    if variables.contains_key(EDITED_CHECKOUTS) {
+        merge.insert(EDITED_CHECKOUTS.into(), Value::Object(task_checkouts));
+    }
+    for key in TIMED_LEDGERS {
+        if let Some(held) = variables.get(key) {
+            let mut times = held.as_object().cloned().unwrap_or_default();
+            times.shift_remove(task_id);
+            merge.insert(key.into(), Value::Object(times));
+        }
+    }
+    Ok(merge)
+}
+
+/// `_task_edited_files` (task_claim_state.py:165-173): each listed task's truthy entries as
+/// sorted unique text.
+fn task_edited_files(variables: &Map<String, Value>) -> Map<String, Value> {
+    let Some(Value::Object(raw)) = variables.get(EDITED_FILES) else {
+        return Map::new();
+    };
+    raw.iter()
+        .filter_map(|(task_id, files)| {
+            let files = files.as_array()?;
+            let mut files: Vec<String> = files
+                .iter()
+                .filter(|file| truthy(file))
+                .map(py_str)
+                .collect();
+            files.sort_unstable();
+            files.dedup();
+            Some((task_id.clone(), Value::from(files)))
+        })
+        .collect()
+}
+
+/// `_task_edited_file_checkouts` (task_claim_state.py:176-200). Every root of every task is
+/// resolved in order before its file list is checked, the closed task's included; a raised
+/// resolution propagates.
+async fn task_edited_file_checkouts(
+    reads: &dyn ObserverReads,
+    variables: &Map<String, Value>,
+) -> Result<Map<String, Value>, Raised> {
+    let mut result = Map::new();
+    let Some(Value::Object(raw)) = variables.get(EDITED_CHECKOUTS) else {
+        return Ok(result);
+    };
+    for (task_id, raw_checkouts) in raw {
+        let Value::Object(raw_checkouts) = raw_checkouts else {
+            continue;
+        };
+        let mut checkouts = Map::new();
+        for (raw_root, raw_files) in raw_checkouts {
+            // `normalize_task_checkout_root` (:148-155).
+            let root = match reads.checkout_root(raw_root).await {
+                Read::Available(root) => root,
+                Read::Missing => continue,
+                Read::Unavailable => return Err(Raised),
+            };
+            let Value::Array(raw_files) = raw_files else {
+                continue;
+            };
+            let mut files: Vec<String> = raw_files
+                .iter()
+                .filter_map(normalize_task_edited_path)
+                .collect();
+            files.sort_unstable();
+            files.dedup();
+            checkouts.insert(root, Value::from(files));
+        }
+        result.insert(task_id.clone(), Value::Object(checkouts));
+    }
+    Ok(result)
+}
+
+/// `normalize_task_edited_path` (task_claim_state.py:138-145): a non-empty string, its
+/// backslashes as slashes, `posixpath.normpath`ed, and neither absolute nor leaving the root.
+fn normalize_task_edited_path(value: &Value) -> Option<String> {
+    let value = value.as_str().filter(|value| !value.is_empty())?;
+    let path = posix_normpath(&value.replace('\\', "/"));
+    if path == ".." || path.starts_with("../") || path.starts_with('/') {
+        return None;
+    }
+    Some(path)
+}
+
+/// `posixpath.normpath`: `.` and empty segments dropped, `..` folded into its parent where one
+/// exists, one leading slash kept (two kept as two), and `.` for an empty result.
+fn posix_normpath(path: &str) -> String {
+    if path.is_empty() {
+        return ".".into();
+    }
+    let leading = if path.starts_with("//") && !path.starts_with("///") {
+        2
+    } else {
+        usize::from(path.starts_with('/'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if leading == 0 && parts.last().is_none_or(|last| *last == "..") => {
+                parts.push("..");
+            }
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let joined = format!("{}{}", "/".repeat(leading), parts.join("/"));
+    if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
+}

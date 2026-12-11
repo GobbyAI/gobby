@@ -12,7 +12,8 @@ use super::state::{State, truthy};
 const COMPACT_BYPASS: &str = "_compact_turn_end_bypass_pending";
 
 /// The six ordinary observers, the turn-prompt capture, the task-binding cleanup, the
-/// claimed-task reconcile and the found-work capture in observer_dispatch.py's order
+/// claimed-task reconcile, the task-claim tracking and the found-work capture in
+/// observer_dispatch.py's order
 /// (:89-191). Each observer gates on its own event types inside the observer, as Python's do;
 /// this is the dispatch gate, and the reconcile's only one.
 pub(super) fn observation_kinds(event: HookEventType) -> Vec<ObservationKind> {
@@ -53,8 +54,10 @@ pub(super) fn observation_kinds(event: HookEventType) -> Vec<ObservationKind> {
     ) {
         kinds.push(ObservationKind::ClaimedTasks);
     }
+    // The task-claim tracking runs before the commit detection (:138-159).
     if event == HookEventType::AfterTool {
         kinds.extend([
+            ObservationKind::TaskClaim,
             ObservationKind::Commit,
             ObservationKind::Mcp,
             ObservationKind::FoundWork,

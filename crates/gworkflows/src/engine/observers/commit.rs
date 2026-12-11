@@ -91,7 +91,7 @@ fn commit_link_succeeded(event: &HookEvent) -> Result<bool, LinkInputError> {
 
 /// `tool_output.get("error") or tool_output.get("status") == "error"`, or a result mapping whose
 /// `error` is truthy.
-fn envelope_failed(output: &Map<String, Value>) -> bool {
+pub(super) fn envelope_failed(output: &Map<String, Value>) -> bool {
     output.get("error").is_some_and(truthy)
         || output.get("status").and_then(Value::as_str) == Some("error")
         || output
@@ -101,7 +101,7 @@ fn envelope_failed(output: &Map<String, Value>) -> bool {
 }
 
 /// `_successful_close_result(tool_output) is not None` (observer_utils.py:15-28).
-fn successful_close_result(output: &Value) -> bool {
+pub(super) fn successful_close_result(output: &Value) -> bool {
     let Some(output) = output.as_object() else {
         return false;
     };

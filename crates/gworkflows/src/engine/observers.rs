@@ -1,5 +1,6 @@
 //! The six ordinary lifecycle observers, the turn-prompt capture, the task-binding cleanup, the
-//! claimed-task reconcile and the found-work capture (workflows/observer_dispatch.py:34-191),
+//! claimed-task reconcile, the task-claim tracking and the found-work capture
+//! (workflows/observer_dispatch.py:34-191),
 //! ported as functions over the read seam, the event and the variable snapshot.
 //!
 //! Each observer returns the variables it assigns. `Changed` is a write-set: it holds every
@@ -8,10 +9,11 @@
 //! exceptions: the cleanup writes the store through the seam and assigns its re-read, and both
 //! assign only what differs from the held value. Each observer gates on its
 //! own event types, so dispatching a kind for an event its Python observer does not run on is
-//! `Unchanged`; the claimed-task reconcile has no gate of its own and relies on the dispatch's.
+//! `Unchanged`; the claimed-task reconcile and the task-claim tracking have no gate of their own
+//! and rely on the dispatch's.
 //!
-//! The dispatcher's remaining observer, `TaskClaim` (observers.py:119-289), is seam growth: the
-//! lifecycle does not dispatch it, and it observes nothing yet.
+//! The task-claim tracking (observers.py:119-289) returns `ClaimObserved` once it resolves a
+//! claimed task, carrying that task's id with its write-set.
 
 mod claimed_tasks;
 mod commit;
@@ -25,6 +27,7 @@ mod plan;
 mod plan_markers;
 mod reads;
 mod task_bindings;
+mod task_claim;
 mod terminal;
 mod turn_prompt;
 mod values;
@@ -134,8 +137,9 @@ impl Observers for NativeObservers {
                     claimed_tasks::observe(reads, variables, session_id).await
                 }
                 ObservationKind::FoundWork => found_work::observe(event, variables),
-                // Seam growth: this writes nothing until its green.
-                ObservationKind::TaskClaim => ObserverResult::Unchanged,
+                ObservationKind::TaskClaim => {
+                    task_claim::observe(reads, event, variables, session_id).await
+                }
             }
         })
     }

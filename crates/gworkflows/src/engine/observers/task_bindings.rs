@@ -196,7 +196,7 @@ fn retire_operation_calls(
 
 /// Python's `str()` of a hashable JSON scalar. A float takes serde's text, which differs from
 /// Python's repr in exponent form.
-fn py_str(value: &Value) -> String {
+pub(super) fn py_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Null => "None".into(),

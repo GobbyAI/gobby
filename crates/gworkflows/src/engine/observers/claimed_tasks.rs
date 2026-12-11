@@ -13,7 +13,7 @@ use super::{ObserverReads, ObserverResult, Read, SessionRow, TaskRow};
 use crate::normalize::segments::truthy;
 
 /// found_work_gate.py:50 `FOUND_WORK_GATE_ARMED_AT_VARIABLE`.
-const ARMED_AT: &str = "_found_work_gate_armed_at";
+pub(super) const ARMED_AT: &str = "_found_work_gate_armed_at";
 const CLAIMED: &str = "claimed_tasks";
 const TASK_CLAIMED: &str = "task_claimed";
 const ACTIVE: &str = "active_task_id";
@@ -247,7 +247,7 @@ fn task_ref(task: &TaskRow) -> String {
 }
 
 /// Python's `datetime.isoformat()` of a UTC time: microseconds only when non-zero.
-fn isoformat_utc(at: OffsetDateTime) -> String {
+pub(super) fn isoformat_utc(at: OffsetDateTime) -> String {
     let at = at.to_offset(UtcOffset::UTC);
     let fraction = match at.microsecond() {
         0 => String::new(),
@@ -267,7 +267,7 @@ fn isoformat_utc(at: OffsetDateTime) -> String {
 /// Whether a held arm is a valid time (found_work_gate.py:55-68): a string that, with `Z` read
 /// as `+00:00`, is `YYYY-MM-DD`, then `T` or a space and `HH:MM:SS`, an optional fraction and an
 /// optional `±HH:MM` offset. `datetime.fromisoformat` reads more shapes than this. Unpinned.
-fn is_arm_time(value: &Value) -> bool {
+pub(super) fn is_arm_time(value: &Value) -> bool {
     let Some(text) = value.as_str() else {
         return false;
     };
