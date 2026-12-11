@@ -818,3 +818,42 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     The grouping in map-v2 is runner, gateway, template, waves 1–3, waves 4–5,
     pre-delete with final, and node with post-clean. Each checkpoint retains its review,
     evidence and approval.
+
+47. Speech output engines (Josh, 2026-12-05, over Telegram to the port coordinator
+    gobby#23088). Item 8, about 11:06 AM Central (888ce482): "It needs to work as part of the
+    port". About 11:25 AM (4df3d119): "I was thinking we build our own version of Crane into
+    gobby-voice". At 12:10 PM (c16a6e55) he answered "Agreed." to the recommendation that
+    gobby-voice be its own supervised binary. At 12:54 PM (4f6c618d): "Push it", for the Crane fork branch. About 1:57 PM
+    (3625c8fb): "1. Yes" to the automatic weight download on first local speech, "2. Chatterbox
+    should be removed entirely" and "3. Yes" to `tts_device: cuda` running on the CPU. About
+    3:28 PM (a754c2ca): "We’re not using the python code for chatterbox so whenever is fine.
+    Probably before we build gobby-voice".
+    The coordinator's reading, which Josh corrects where it is wrong.
+    - Two engines sit behind VOICE's one text-to-speech trait. `tts_provider: local` runs Crane's
+      Qwen3-TTS in `gobby-voice`, its own binary, which the voice family installs, starts lazily
+      through S13's shared child port and supervises. The binary is built from crates/gvoice-engine
+      (package gobby-voice-engine) on GobbyAI/Crane at rev
+      412014a6d5019dada49b733fb7ab62bba0164d58, a Cargo git dependency. `crane` keeps the port of
+      tts_crane.py over HTTP at `voice.tts_crane_url`.
+    - gdaemon's dependency closure contains no Crane code and no candle. The family crate talks to
+      the binary only through crates/gvoice-wire, length-prefixed frames on the child's stdin and
+      stdout.
+    - The voice family downloads the Qwen3-TTS weights (about 2.52 GB) on first local speech. It
+      verifies each file against a pinned SHA-256 before publishing it and again before every
+      spawn. The engine makes no network request. The approval covers the download, not a new
+      host: the weight byte host is verified before the download commit.
+    - Chatterbox is removed entirely: no alias, no native mention, no migration (AGENTS.md rule
+      10). A stored `chatterbox` value gets the unknown-provider status like any other unknown
+      value. Task 26186 removed the Python engine, its load guard, the chatterbox-tts dependency,
+      the UI option and the three Chatterbox-only keys (72319b6b1f, 2026-12-06), and it made
+      `crane` the default. VOICE's activation commit at CP-WAVE3-CUT makes `local` the default and
+      offers both values in Settings.
+    - `tts_device: cuda` runs on the CPU, a recorded limitation. VOICE builds no CUDA feature. macOS
+      arm64 runs on Metal. macOS x64, Linux and Windows run on the CPU, with one record line each.
+      Windows is compile-checked only (ruling 31, task 26184).
+    - D107's speech-to-text half stands: whisper-rs 0.16.0 in gvoice inside gdaemon, ffmpeg through
+      S13, and OpenAI-compatible endpoints. Nothing of speech-to-text moves into `gobby-voice`.
+    - This supersedes D107's text-to-speech half and its CP-FINAL-CUT default, option and key
+      items. CP-FINAL-CUT keeps `voice.tts_device`, which the local engine reads. Sources:
+      session-23088/josh-decisions-dec5.md and session-22918/VOICE/amendment-dec5-own-binary.md,
+      amendment-dec5-remove-chatterbox.md.
