@@ -5,21 +5,38 @@
 //! Every read binds the admitted machine. A missing piece answers `Unavailable`, so the
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
+use std::error::Error;
+use std::path::Path;
 use std::sync::Arc;
 
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
 };
-use gobby_ingress::adapters::codex::CodexObservations;
+use gobby_ingress::adapters::capabilities::is_tool_decision;
+use gobby_ingress::adapters::claude::ClaudeAdapter;
+use gobby_ingress::adapters::codex::{CodexAdapter, CodexObservations};
+use gobby_ingress::adapters::{Adapter, AdapterKind, select};
 use gobby_ingress::envelope::AdapterDelivery;
-use gobby_ingress::project::ProjectError;
+use gobby_ingress::project::{
+    HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
+};
+use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
+use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
-use gobby_workflows::engine::driver::RuleDriver;
+use gobby_workflows::engine::driver::{DriverInput, PassProject, RuleDriver};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+use gobby_workflows::event::{HookEvent, HookResponse};
+use gobby_workflows::seams::{
+    CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
+};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// The rule pass a delivery runs through. The driver owns audit records and session
@@ -54,10 +71,17 @@ impl NodeCheckoutBackend for UnboundCheckoutBackend {
     }
 }
 
-/// The door's answer for a project the hook could not resolve.
+/// The door's answer for a project the hook could not resolve: a refused request for a
+/// project nothing names (hooks.py:730), a failed hook for a failed read (hooks.py:863).
 pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
-    let _ = error;
-    not_ported()
+    match error {
+        ProjectError::NoCheckoutRow { .. } | ProjectError::NoProjectJson(_) => {
+            AdapterExecutionError::InvalidRequest {
+                message: error.to_string(),
+            }
+        }
+        ProjectError::ReadUnavailable(_) => failed(error.to_string()),
+    }
 }
 
 /// The adapter execution binding over the daemon's handles.
@@ -69,6 +93,101 @@ impl HookExecution {
     pub fn new(context: FamilyContext) -> Self {
         Self { context }
     }
+
+    async fn run(
+        &self,
+        mut delivery: AdmittedDelivery,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let source = delivery.envelope.source.clone();
+        let kind = match select(&source) {
+            Some(kind @ (AdapterKind::ClaudeCode | AdapterKind::CodexHooks)) => kind,
+            _ => return Err(unavailable(format!("no adapter execution for {source}"))),
+        };
+        let pass = self
+            .context
+            .extension::<RulePass>()
+            .ok_or_else(|| unavailable("no rule pass is bound"))?;
+        let sink = self
+            .context
+            .extension::<HookStatusSink>()
+            .ok_or_else(|| unavailable("no session status sink is bound"))?;
+        let pool = self
+            .context
+            .serve_pool()
+            .ok_or_else(|| unavailable("no hub database pool is bound"))?;
+        let hub = read_machine_id_from_home(self.context.home())
+            .ok()
+            .and_then(|id| Uuid::parse_str(&id).ok())
+            .ok_or_else(|| unavailable("hub machine id unavailable"))?;
+        let codex = match kind {
+            AdapterKind::CodexHooks => Some(
+                self.context
+                    .extension::<CodexObservationsPort>()
+                    .ok_or_else(|| unavailable("no Codex observations are bound"))?,
+            ),
+            _ => None,
+        };
+        let adapter = Translator {
+            codex: codex.as_deref(),
+        };
+        let Some(mut event) = adapter.translate(&delivery)? else {
+            return Ok(AdapterOutcome {
+                response: Map::new(),
+                evaluated: false,
+            });
+        };
+
+        let rows = HookRows::new(&pool, &sink.0, None, hub);
+        let reads = BindingReads {
+            rows: &rows,
+            pool: &pool,
+        };
+        let hub_machine = hub.to_string();
+        let resolution = resolve_hook_project(&mut event, delivery.scope, &hub_machine, &reads)
+            .await
+            .map_err(|error| project_error(&error))?;
+        let project = match resolution {
+            Resolution::Skipped { .. } => {
+                return Ok(AdapterOutcome {
+                    response: adapter.render(&delivery, HookResponse::default())?,
+                    evaluated: false,
+                });
+            }
+            Resolution::Project { id, .. } => Uuid::parse_str(&id)
+                .map_err(|_| failed(format!("invalid hook project id: {id}")))?,
+        };
+
+        let admitted_machine = match delivery.scope {
+            EpochScope::Local => hub,
+            EpochScope::Remote(machine) => machine,
+        };
+        let header = delivery.platform_session_id.clone();
+        let session_id = bound_session(&rows, header.as_deref(), admitted_machine, &event).await;
+        let outcome = pass
+            .driver
+            .evaluate(DriverInput {
+                event: &mut event,
+                session_id,
+                project: PassProject::Project(project),
+                tool_classes: &pass.tool_classes,
+                deadline: delivery.deadline,
+                admission: &mut *delivery.admission,
+            })
+            .await
+            .map_err(|error| failed(format!("rule pass failed: {error:?}")))?;
+        if outcome.staged_effects != StagedEffects::default() {
+            return Err(failed(
+                "rule pass staged receipt effects with no receipt store bound",
+            ));
+        }
+        // hook_manager.py:759-760: a tool decision with a bound session is a verdict.
+        let evaluated =
+            is_tool_decision(&source, &delivery.envelope.hook_type) && session_id.is_some();
+        Ok(AdapterOutcome {
+            response: adapter.render(&delivery, outcome.response)?,
+            evaluated,
+        })
+    }
 }
 
 impl AdapterExecution for HookExecution {
@@ -76,13 +195,218 @@ impl AdapterExecution for HookExecution {
         &self,
         delivery: AdmittedDelivery,
     ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
-        let _ = (&self.context, delivery);
-        Box::pin(async { Err(not_ported()) })
+        Box::pin(self.run(delivery))
     }
 }
 
-fn not_ported() -> AdapterExecutionError {
-    AdapterExecutionError::DaemonNotReady {
-        reason: "hook execution not ported".to_owned(),
+type NativeError = Box<dyn Error + Send + Sync>;
+
+/// Builds each adapter inside one synchronous call, so no adapter, checkout read or
+/// Codex observation is held across an await.
+struct Translator<'a> {
+    /// Present for a Codex delivery, absent for a Claude one.
+    codex: Option<&'a CodexObservationsPort>,
+}
+
+impl Translator<'_> {
+    fn translate(
+        &self,
+        delivery: &AdmittedDelivery,
+    ) -> Result<Option<HookEvent>, AdapterExecutionError> {
+        self.with_adapter(delivery, |native| {
+            native.to_event(&delivery.adapter_delivery())
+        })
+    }
+
+    /// Renders through a fresh adapter; a Codex render builds its observations again.
+    fn render(
+        &self,
+        delivery: &AdmittedDelivery,
+        response: HookResponse,
+    ) -> Result<Map<String, Value>, AdapterExecutionError> {
+        self.with_adapter(delivery, |native| native.to_native(response))
+    }
+
+    fn with_adapter<T>(
+        &self,
+        delivery: &AdmittedDelivery,
+        step: impl FnOnce(&dyn Native) -> Result<T, NativeError>,
+    ) -> Result<T, AdapterExecutionError> {
+        let hook_type = delivery.envelope.hook_type.as_str();
+        let cwd = delivery
+            .envelope
+            .input_data
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let local = LocalCheckout::default();
+        let mut backend = UnboundCheckoutBackend;
+        let mut reads = CheckoutReads::new(delivery.scope, cwd, &local, &mut backend);
+        let result = match self.codex {
+            Some(port) => {
+                let observations = (port.0)(delivery.scope, &delivery.adapter_delivery());
+                step(&CodexAdapter::new(
+                    hook_type,
+                    delivery.scope,
+                    &mut reads,
+                    observations.as_ref(),
+                ))
+            }
+            None => step(&ClaudeAdapter::new(hook_type, delivery.scope, &mut reads)),
+        };
+        result.map_err(|error| failed(error.to_string()))
+    }
+}
+
+/// The two adapter steps the binding runs, over either adapter.
+trait Native {
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError>;
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError>;
+}
+
+impl<A> Native for A
+where
+    A: Adapter<Event = HookEvent, Response = HookResponse, Error = NativeError>,
+{
+    fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
+        self.translate_to_hook_event(delivery)
+    }
+
+    fn to_native(&self, response: HookResponse) -> Result<Map<String, Value>, NativeError> {
+        self.translate_from_hook_response(response)
+    }
+}
+
+/// The pass's session: the header's row, only when it belongs to the admitted machine
+/// and carries this event's CLI session id and source.
+async fn bound_session(
+    rows: &HookRows<'_>,
+    header: Option<&str>,
+    machine: Uuid,
+    event: &HookEvent,
+) -> Option<Uuid> {
+    let id = Uuid::parse_str(header?).ok()?;
+    let row = rows.get(id).await.ok().flatten()?;
+    (row.machine_id == machine
+        && row.external_id == event.session_id
+        && row.source == event.source.as_str())
+    .then_some(row.id)
+}
+
+/// The hub reads resolution runs on. A failed session read answers `None`, as Python's
+/// do; the checkout read and the cwd read fail closed.
+struct BindingReads<'a> {
+    rows: &'a HookRows<'a>,
+    pool: &'a Pool,
+}
+
+impl HookProjectReads for BindingReads<'_> {
+    fn session<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Option<OwnedRow>> {
+        Box::pin(async move {
+            let id = Uuid::parse_str(session_id).ok()?;
+            owned(self.rows.get(id).await.ok().flatten())
+        })
+    }
+
+    /// Documented difference: Python's process-wide registration cache has no binding
+    /// here, so the cached read answers nothing and the hub reads below decide.
+    fn cached_session<'a>(
+        &'a self,
+        _external_id: &'a str,
+        _source: &'a str,
+    ) -> BoxFut<'a, Option<OwnedRow>> {
+        Box::pin(async { None })
+    }
+
+    /// Python's `find_active_by_external_id`, without its live-status filter until a
+    /// session reader carries it.
+    fn active_session<'a>(
+        &'a self,
+        external_id: &'a str,
+        source: &'a str,
+    ) -> BoxFut<'a, Option<OwnedRow>> {
+        Box::pin(async move {
+            let row = self
+                .rows
+                .find_by_external_id_any_project(external_id, source, Some("terminal"))
+                .await;
+            owned(row.ok().flatten())
+        })
+    }
+
+    fn recover_session<'a>(
+        &'a self,
+        external_id: &'a str,
+        source: &'a str,
+    ) -> BoxFut<'a, Option<OwnedRow>> {
+        Box::pin(async move {
+            let row = self
+                .rows
+                .recover_session(HookExternalSession {
+                    external_id,
+                    source,
+                    project_id: None,
+                    session_type: Some("terminal"),
+                })
+                .await;
+            owned(row.ok().flatten())
+        })
+    }
+
+    fn checkout_rows(&self, machine: Uuid) -> BoxFut<'_, Result<Vec<CheckoutRow>, ProjectError>> {
+        Box::pin(async move {
+            checkouts_for_machine(self.pool, machine)
+                .await
+                .map_err(|error| ProjectError::ReadUnavailable(error.to_string()))
+        })
+    }
+
+    /// Documented difference (ruling e764e5f9): no current project context binds here.
+    fn current_context(&self) -> Option<String> {
+        None
+    }
+
+    fn cwd_project(&self, cwd: &str) -> Result<String, ProjectError> {
+        project_json_id(Path::new(cwd)).ok_or_else(|| ProjectError::NoProjectJson(cwd.to_owned()))
+    }
+}
+
+fn owned(row: Option<SessionRow>) -> Option<OwnedRow> {
+    row.map(|row| OwnedRow {
+        project_id: Some(row.project_id.to_string()),
+        machine_id: Some(row.machine_id.to_string()),
+    })
+}
+
+/// Python's `find_project_root` and `get_project_context` for a hook cwd
+/// (src/gobby/utils/project_context.py:67-146): resolve the cwd, walk up to the first
+/// `.gobby/project.json`, and read its `id`, stripped and non-empty (`_as_nonempty_str`).
+/// Only `project.json` counts.
+fn project_json_id(cwd: &Path) -> Option<String> {
+    let resolved = std::fs::canonicalize(cwd)
+        .or_else(|_| std::path::absolute(cwd))
+        .ok()?;
+    let root = resolved
+        .ancestors()
+        .find(|dir| dir.join(".gobby").join("project.json").exists())?;
+    let text = std::fs::read_to_string(root.join(".gobby").join("project.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn unavailable(message: impl Into<String>) -> AdapterExecutionError {
+    AdapterExecutionError::Unavailable {
+        message: message.into(),
+    }
+}
+
+fn failed(message: impl Into<String>) -> AdapterExecutionError {
+    AdapterExecutionError::Failed {
+        message: message.into(),
     }
 }
