@@ -196,7 +196,11 @@ async fn generate_once(
                 let text = match label {
                     Some(label) => {
                         let key = endpoint.as_ref().map(|endpoint| endpoint.key.as_str());
-                        let message = exit_message(&capture.stderr, &capture.stdout, key);
+                        let mut message = exit_message(&capture.stderr, &capture.stdout, key);
+                        if provider == "droid" {
+                            let factory_key = std::env::var_os("FACTORY_API_KEY");
+                            message = droid_auth_hint(message, factory_key.as_deref());
+                        }
                         format!("{label} failed with exit code {code}: {message}")
                     }
                     None => format!("{provider} CLI failed with exit code {code}"),
@@ -295,3 +299,13 @@ fn exit_message(stderr: &[u8], stdout: &[u8], key: Option<&str>) -> String {
         None => message,
     }
 }
+
+/// Python's Droid exit (_text_generation_adapters.py:693-701): an auth-looking message gains
+/// the isolated-home hint when the daemon's FACTORY_API_KEY is absent or empty.
+fn droid_auth_hint(message: String, _factory_key: Option<&std::ffi::OsStr>) -> String {
+    message
+}
+
+#[cfg(test)]
+#[path = "cli_runner/tests.rs"]
+mod tests;

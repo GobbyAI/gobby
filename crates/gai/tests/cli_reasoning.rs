@@ -363,6 +363,25 @@ async fn droid_exit_message_uses_droid_exec_form() {
     .await;
 }
 
+#[tokio::test]
+async fn droid_auth_exit_message_follows_factory_key_environment() {
+    // The service reads the test process's FACTORY_API_KEY, so the expected text follows it:
+    // Python appends the hint exactly when the key is absent or empty (:699-700).
+    const HINT: &str = "Droid ran in an isolated temporary home; set FACTORY_API_KEY for headless \
+                        auth without reusing your real Droid session state.";
+    let hint_due = std::env::var_os("FACTORY_API_KEY").is_none_or(|key| key.is_empty());
+    let expected = if hint_due {
+        format!("Droid exec failed with exit code 1: Error: 401 Unauthorized {HINT}")
+    } else {
+        "Droid exec failed with exit code 1: Error: 401 Unauthorized".to_owned()
+    };
+    let fixture = Fixture::new(
+        "droid",
+        "launch *\nstderr Error: 401 Unauthorized\nexit 1\n",
+    );
+    assert_exit_message(&fixture, "droid", "claude-sonnet-4-6", &expected).await;
+}
+
 /// Not in Python: the endpoint key is the one credential Gobby places in a child's environment,
 /// so its value never reaches the exit message (docs/port/record.md, debt:AI-1B). The CLI
 /// writes the generated key twice on `stream`, then exits 1.
