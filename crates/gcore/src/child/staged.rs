@@ -115,7 +115,7 @@ pub(super) async fn run_shared(
     };
     drop(wait); // Close the feed gate before stopping the tree.
     let Err(stopped) = ending else {
-        let (status, cleanup) = duty.release(!return_at_exit);
+        let (status, cleanup) = duty.settle(return_at_exit).await;
         let capture = finish_readers(&stdout, &stderr, Duration::ZERO).await;
         return exited_outcome(status, capture, cleanup);
     };

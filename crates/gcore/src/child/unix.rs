@@ -501,11 +501,15 @@ mod descendants {
         }
     }
 
-    /// Add every current descendant of `root` not already tracked.
+    /// Add every current member of the group `root` leads, and every descendant of `root` and
+    /// of those members, not already tracked. A member orphaned by the leader's exit keeps the
+    /// group but has no parent link to it.
     pub(super) fn track(root: i32, tracked: &mut Vec<Tracked>) {
         let mut frontier = vec![root];
-        while let Some(parent) = frontier.pop() {
-            for pid in children(parent) {
+        let mut found = members(root);
+        found.retain(|&pid| pid != root);
+        loop {
+            for pid in found.drain(..) {
                 if let Some(start) = start_time(pid) {
                     let process = Tracked { pid, start };
                     if !tracked.contains(&process) {
@@ -514,22 +518,38 @@ mod descendants {
                     frontier.push(pid);
                 }
             }
+            let Some(parent) = frontier.pop() else {
+                return;
+            };
+            found = children(parent);
         }
     }
+
+    #[cfg(target_os = "macos")]
+    const PROC_PGRP_ONLY: u32 = 2;
 
     #[cfg(target_os = "macos")]
     const PROC_PPID_ONLY: u32 = 6;
 
     #[cfg(target_os = "macos")]
     fn children(parent: i32) -> Vec<i32> {
-        let Ok(parent) = u32::try_from(parent) else {
+        listed(PROC_PPID_ONLY, parent)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn members(group: i32) -> Vec<i32> {
+        listed(PROC_PGRP_ONLY, group)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn listed(kind: u32, id: i32) -> Vec<i32> {
+        let Ok(id) = u32::try_from(id) else {
             return Vec::new();
         };
         let mut pids = vec![0_i32; 4096];
         let size = libc::c_int::try_from(pids.len() * size_of::<i32>()).unwrap_or(0);
         // SAFETY: the buffer holds `size` bytes and the kernel writes at most that many.
-        let written =
-            unsafe { libc::proc_listpids(PROC_PPID_ONLY, parent, pids.as_mut_ptr().cast(), size) };
+        let written = unsafe { libc::proc_listpids(kind, id, pids.as_mut_ptr().cast(), size) };
         let count = usize::try_from(written).unwrap_or(0) / size_of::<i32>();
         pids.truncate(count.min(pids.len()));
         pids.retain(|&pid| pid > 0);
@@ -559,30 +579,50 @@ mod descendants {
     }
 
     #[cfg(target_os = "linux")]
-    fn stat_fields(pid: i32) -> Option<(i32, u64)> {
+    /// The parent, process group and start time `/proc/<pid>/stat` reports.
+    fn stat_fields(pid: i32) -> Option<(i32, i32, u64)> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-        Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+        Some((
+            fields.get(1)?.parse().ok()?,
+            fields.get(2)?.parse().ok()?,
+            fields.get(19)?.parse().ok()?,
+        ))
     }
 
     #[cfg(target_os = "linux")]
-    fn children(parent: i32) -> Vec<i32> {
+    fn listed(matches: impl Fn(i32, i32) -> bool) -> Vec<i32> {
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
         };
         entries
             .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-            .filter(|&pid| stat_fields(pid).is_some_and(|(ppid, _)| ppid == parent))
+            .filter(|&pid| stat_fields(pid).is_some_and(|(ppid, group, _)| matches(ppid, group)))
             .collect()
     }
 
     #[cfg(target_os = "linux")]
+    fn children(parent: i32) -> Vec<i32> {
+        listed(|ppid, _| ppid == parent)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn members(leader: i32) -> Vec<i32> {
+        listed(|_, group| group == leader)
+    }
+
+    #[cfg(target_os = "linux")]
     fn start_time(pid: i32) -> Option<u64> {
-        stat_fields(pid).map(|(_, start)| start)
+        stat_fields(pid).map(|(_, _, start)| start)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn children(_parent: i32) -> Vec<i32> {
+        Vec::new()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn members(_group: i32) -> Vec<i32> {
         Vec::new()
     }
 
