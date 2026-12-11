@@ -61,8 +61,8 @@ pub enum ObservationKind {
 }
 
 /// One observer's outcome. `Failed` is an ordinary observer failure: the dispatch records it
-/// and continues (observer_dispatch.py:78-89). `Deadline` is a database deadline or
-/// cancellation, which Python re-raises (:76-77); the read seam has no deadline outcome, so the
+/// and continues (observer_dispatch.py:81-89). `Deadline` is a database deadline or
+/// cancellation, which Python re-raises (:79-80); the read seam has no deadline outcome, so the
 /// native observers never return it. `FailedAfter` is an ordinary failure raised after the
 /// observer had already written these variables in place, which the dispatch keeps
 /// (observer_dispatch.py:71-89).

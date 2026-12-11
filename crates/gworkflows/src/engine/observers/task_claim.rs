@@ -58,7 +58,8 @@ pub(super) async fn observe(
         return match close(reads, event, variables, tool_input, tool_output, project_id).await {
             Ok(delta) if delta.is_empty() => ObserverResult::Unchanged,
             Ok(delta) => ObserverResult::Changed(delta),
-            Err(Raised) => ObserverResult::Failed,
+            Err(written) if written.is_empty() => ObserverResult::Failed,
+            Err(written) => ObserverResult::FailedAfter(written),
         };
     }
     let Some(tool @ ("create_task" | "claim_task" | "update_task")) = tool else {
@@ -143,7 +144,9 @@ pub(super) async fn observe(
     ObserverResult::ClaimObserved { delta, task_id }
 }
 
-/// The close arm (observers.py:140-184).
+/// The close arm (observers.py:140-184). A raise returns what was already written in place,
+/// which the dispatch keeps (observer_dispatch.py:71-89): the arm (:145) when it raises at :148
+/// or :168.
 async fn close(
     reads: &dyn ObserverReads,
     event: &HookEvent,
@@ -151,14 +154,17 @@ async fn close(
     tool_input: &Value,
     tool_output: &Value,
     project_id: Option<&str>,
-) -> Result<Map<String, Value>, Raised> {
-    let arguments = arguments_of(tool_input)?;
+) -> Result<Map<String, Value>, Map<String, Value>> {
+    let arguments = arguments_of(tool_input).map_err(|Raised| Map::new())?;
     if !successful_close_result(tool_output) {
         return Ok(Map::new());
     }
     let mut delta = arm_found_work_gate(event, variables);
     // `arguments.get("task_id")` (:148) raises on a truthy non-mapping, after the arm.
-    let raw_close_id = get(arguments, "task_id")?.filter(|id| truthy(id));
+    let Ok(raw_close_id) = get(arguments, "task_id") else {
+        return Err(delta);
+    };
+    let raw_close_id = raw_close_id.filter(|id| truthy(id));
     let Some(raw_close_id) = raw_close_id else {
         return Ok(delta);
     };
@@ -168,7 +174,11 @@ async fn close(
         None => resolve_ref(reads, project_id, Some(raw_close_id)).await,
     };
     if let Some(task_id) = closed_task_id {
-        delta.extend(remove_claimed_task(reads, variables, &task_id).await?);
+        // `remove_claimed_task` raises (:168) before `variables.update` (:169).
+        let Ok(merge) = remove_claimed_task(reads, variables, &task_id).await else {
+            return Err(delta);
+        };
+        delta.extend(merge);
     }
     Ok(delta)
 }
