@@ -41,6 +41,10 @@ pub enum ReadCall {
         project_id: Option<String>,
         task_ref: String,
     },
+    /// A checkout root resolution.
+    CheckoutRoot {
+        raw: String,
+    },
     /// The session's claimed-task list.
     ClaimedTasks,
     /// The session's task links.
@@ -80,6 +84,8 @@ pub struct ScriptedReads {
     /// Each by-ref task read's answer by ref, whatever the project; a ref not listed is
     /// `Missing`.
     pub task_refs: HashMap<String, Read<TaskRow>>,
+    /// Each checkout root's resolution by raw value; a root not listed resolves to itself.
+    pub roots: HashMap<String, Read<String>>,
     pub claimed_tasks: Read<Vec<TaskRow>>,
     pub task_links: Read<Vec<TaskLink>>,
     /// Each lineage check's answer by (ancestor, descendant); a pair not listed is
@@ -105,6 +111,7 @@ impl Default for ScriptedReads {
             subset: Read::Available(()),
             tasks: HashMap::new(),
             task_refs: HashMap::new(),
+            roots: HashMap::new(),
             claimed_tasks: Read::Missing,
             task_links: Read::Missing,
             ancestry: HashMap::new(),
@@ -248,6 +255,16 @@ impl ObserverReads for ScriptedReads {
         Box::pin(async move {
             self.record(ReadCall::Task { id: task_id.into() });
             self.tasks.get(task_id).cloned().unwrap_or(Read::Missing)
+        })
+    }
+
+    fn checkout_root<'a>(&'a self, raw: &'a str) -> BoxFut<'a, Read<String>> {
+        Box::pin(async move {
+            self.record(ReadCall::CheckoutRoot { raw: raw.into() });
+            self.roots
+                .get(raw)
+                .cloned()
+                .unwrap_or_else(|| Read::Available(raw.into()))
         })
     }
 

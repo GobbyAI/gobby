@@ -118,6 +118,12 @@ pub type VariableMutator<'a> = Box<dyn FnOnce(&mut Map<String, Value>) -> bool +
 ///   sequence ref within `project_id`. `Missing` for the `TaskNotFoundError` and `ValueError`
 ///   it raises for a ref it cannot resolve, `Unavailable` for a store that raised. Each caller
 ///   maps the two as its own Python except clause does.
+/// - `checkout_root(raw)` is `normalize_task_checkout_root` (workflows/task_claim_state.py:
+///   148-155): `Path(raw).expanduser()`, then `resolve(strict=False)` of an absolute result.
+///   `Missing` for a blank or relative value, which Python maps to None; a non-string is the
+///   caller's None. `Unavailable` is a raise, such as `expanduser`'s RuntimeError for a home
+///   it cannot determine (:151). It propagates out of `remove_claimed_task` and fails the
+///   task-claim tracking (workflows/observers.py:167).
 /// - `claimed_tasks_of(session_id)` is `list_tasks(claimed_by_session_id=session_id)` with
 ///   its defaults (storage/tasks/_manager.py:380-431): at most 50 tasks, in its hierarchical
 ///   order. `Unavailable` is a store that raised.
@@ -162,6 +168,7 @@ pub trait ObserverReads: Send + Sync {
         project_id: Option<&'a str>,
         task_ref: &'a str,
     ) -> BoxFut<'a, Read<TaskRow>>;
+    fn checkout_root<'a>(&'a self, raw: &'a str) -> BoxFut<'a, Read<String>>;
     fn claimed_tasks_of<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskRow>>>;
     fn session_task_links<'a>(&'a self, session_id: Uuid) -> BoxFut<'a, Read<Vec<TaskLink>>>;
     fn is_ancestor<'a>(&'a self, ancestor: Uuid, descendant: Uuid) -> BoxFut<'a, Read<bool>>;
