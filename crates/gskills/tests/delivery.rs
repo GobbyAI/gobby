@@ -1,5 +1,6 @@
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_skills::delivery::{DeliveryDocument, DeliveryTool, deliver};
+use gobby_skills::scanner::Scanner;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -129,11 +130,29 @@ fn document(name: &str, path: Option<&str>, content: &str) -> DeliveryDocument {
         path: path.map(str::to_owned),
         content: content.to_owned(),
         metadata: Value::Null,
+        source_type: None,
     }
 }
 
 fn no_tracking(_: &[String]) -> Result<(), DomainError> {
     Ok(())
+}
+
+/// One synthetic rule, so no bundled scan rule is named.
+const SCAN_RULES: &str = r#"[
+    {
+        "id": "SYNTHETIC_HIGH",
+        "severity": "HIGH",
+        "pattern": "^synthetic marker$",
+        "flags": "IGNORECASE|MULTILINE",
+        "explanation": "Synthetic high finding",
+        "category": "synthetic",
+        "remediation": "Remove the synthetic marker"
+    }
+]"#;
+
+fn scanner() -> Scanner {
+    Scanner::from_rules_json(SCAN_RULES)
 }
 
 fn stream(documents: &[DeliveryDocument], tool: DeliveryTool, first: Value) -> Vec<Value> {
@@ -150,7 +169,7 @@ fn stream_with_tracking(
     let mut request = first;
     // A progress assertion bounds any failing pagination loop.
     for _ in 0..100 {
-        let page = deliver(documents, tool, &request, &mut track);
+        let page = deliver(documents, tool, &request, &mut scanner(), &mut track);
         let next = next_cursor(&page).map(str::to_owned);
         pages.push(page);
         match next {
@@ -281,6 +300,7 @@ fn batch_markers_only_credit_completed_identities() {
         &docs,
         DeliveryTool::Entry,
         &json!({"names":["alpha","absent","alpha:references/missing.md"]}),
+        &mut scanner(),
         no_tracking,
     );
     assert_eq!(
@@ -294,6 +314,7 @@ fn batch_markers_only_credit_completed_identities() {
         &docs,
         DeliveryTool::Entry,
         &json!({"names":["beta"],"levels":{"beta":"unavailable-level"}}),
+        &mut scanner(),
         no_tracking,
     );
     assert_eq!(
@@ -311,18 +332,30 @@ fn completion_tracking_failure_keeps_the_successful_page() {
     let docs = [document("alpha", None, "Complete body.")];
     let request = json!({"name":"alpha"});
     let mut successful_calls = Vec::new();
-    let good = deliver(&docs, DeliveryTool::Entry, &request, |ids| {
-        successful_calls.push(ids.to_vec());
-        Ok(())
-    });
+    let good = deliver(
+        &docs,
+        DeliveryTool::Entry,
+        &request,
+        &mut scanner(),
+        |ids| {
+            successful_calls.push(ids.to_vec());
+            Ok(())
+        },
+    );
     let mut failed_calls = Vec::new();
-    let failed = deliver(&docs, DeliveryTool::Entry, &request, |ids| {
-        failed_calls.push(ids.to_vec());
-        Err(DomainError::new(
-            DomainErrorClass::Unavailable,
-            "tracking unavailable",
-        ))
-    });
+    let failed = deliver(
+        &docs,
+        DeliveryTool::Entry,
+        &request,
+        &mut scanner(),
+        |ids| {
+            failed_calls.push(ids.to_vec());
+            Err(DomainError::new(
+                DomainErrorClass::Unavailable,
+                "tracking unavailable",
+            ))
+        },
+    );
     assert_tracking_failure_preserves_page(&good, &failed);
     assert_eq!(successful_calls, vec![vec!["alpha".to_owned()]]);
     assert_eq!(failed_calls, successful_calls);
@@ -330,7 +363,13 @@ fn completion_tracking_failure_keeps_the_successful_page() {
 
 #[test]
 fn stateless_cursor_rejects_python_malformed_wrong_kind_and_stale_cases() {
-    let actual = deliver(&[], DeliveryTool::Entry, &json!({"cursor":""}), no_tracking);
+    let actual = deliver(
+        &[],
+        DeliveryTool::Entry,
+        &json!({"cursor":""}),
+        &mut scanner(),
+        no_tracking,
+    );
     assert_eq!(
         actual,
         json!({
@@ -347,6 +386,7 @@ fn stateless_cursor_rejects_python_malformed_wrong_kind_and_stale_cases() {
         &docs,
         DeliveryTool::Entry,
         &json!({"name":"alpha"}),
+        &mut scanner(),
         no_tracking,
     );
     let cursor = next_cursor(&first).unwrap();
@@ -354,6 +394,7 @@ fn stateless_cursor_rejects_python_malformed_wrong_kind_and_stale_cases() {
         &docs,
         DeliveryTool::Reference,
         &json!({"cursor":cursor}),
+        &mut scanner(),
         no_tracking,
     );
     assert_eq!(
@@ -370,6 +411,7 @@ fn stateless_cursor_rejects_python_malformed_wrong_kind_and_stale_cases() {
         &docs,
         DeliveryTool::Entry,
         &json!({"cursor":cursor}),
+        &mut scanner(),
         no_tracking,
     );
     assert_eq!(
@@ -445,6 +487,7 @@ fn nested_name_and_reference_identity_resolve() {
         &docs,
         DeliveryTool::Entry,
         &json!({"name":"area/topic","brief":false}),
+        &mut scanner(),
         no_tracking,
     );
     let reference = deliver(
@@ -453,6 +496,7 @@ fn nested_name_and_reference_identity_resolve() {
         &json!({
             "name":"area/topic", "path":"references/guide.md", "brief":false
         }),
+        &mut scanner(),
         no_tracking,
     );
     assert_nested_name_and_reference(&entry, &reference, "Nested guide.");
@@ -460,6 +504,7 @@ fn nested_name_and_reference_identity_resolve() {
         &docs,
         DeliveryTool::Entry,
         &json!({"names":["area/topic:references/guide.md"]}),
+        &mut scanner(),
         no_tracking,
     );
     assert_batch_stream(
@@ -547,7 +592,7 @@ fn run_table(
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for (tool, request, answer) in cases {
-        let page = deliver(documents, tool, &request, no_tracking);
+        let page = deliver(documents, tool, &request, &mut scanner(), no_tracking);
         let tool = format!("{tool:?}");
         actual.push(json!({"tool": tool, "request": request.clone(), "answer": project(&page)}));
         expected.push(json!({"tool": tool, "request": request, "answer": answer}));
@@ -1001,7 +1046,13 @@ fn level_resolution_matches_python() {
         if let Some(level) = level {
             request["level"] = json!(level);
         }
-        let page = deliver(&[doc], DeliveryTool::Entry, &request, no_tracking);
+        let page = deliver(
+            &[doc],
+            DeliveryTool::Entry,
+            &request,
+            &mut scanner(),
+            no_tracking,
+        );
         actual.push(json!({"metadata": metadata, "level": level, "answer": outcome(&page)}));
         expected.push(json!({"metadata": metadata, "level": level, "answer": answer}));
     }
@@ -1023,6 +1074,7 @@ fn reference_tracking(documents: &[DeliveryDocument], path: &str) -> Value {
             documents,
             DeliveryTool::Reference,
             &request,
+            &mut scanner(),
             |ids: &[String]| {
                 page_calls.push(ids.to_vec());
                 Ok(())
@@ -1214,6 +1266,7 @@ fn batch_invalid_identities_report_python_repr() {
                 &docs,
                 DeliveryTool::Entry,
                 &json!({"names": identities}),
+                &mut scanner(),
                 no_tracking,
             );
             at(&page, "/result/unavailable")
@@ -1415,6 +1468,7 @@ fn batch_cursor_too_large_is_internal_error() {
         &docs,
         DeliveryTool::Entry,
         &json!({"names": names}),
+        &mut scanner(),
         no_tracking,
     );
     // Python: _batch.py:69-70 raises ValueError; get_skill.py:407-408
@@ -1463,7 +1517,7 @@ fn issued_cursors_have_python_bytes() {
         .zip(&requests)
         .map(|(tool, request)| {
             at(
-                &deliver(&docs, *tool, request, no_tracking),
+                &deliver(&docs, *tool, request, &mut scanner(), no_tracking),
                 "/result/page/next_cursor",
             )
         })
@@ -2014,6 +2068,7 @@ fn manifest_page(documents: &[DeliveryDocument], brief: bool) -> Value {
         documents,
         DeliveryTool::Entry,
         &json!({"name": "mani", "brief": brief}),
+        &mut scanner(),
         no_tracking,
     )
 }

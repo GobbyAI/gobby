@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::files::{document_projection, file_type, sha256_hex};
 use crate::model::SkillSummary;
 use crate::registry::Failure;
+use crate::scanner::Scanner;
 use cursor::{BATCH_PREFIX, CursorState, Fail, Kind, View, decode_cursor};
 use page::build_content_page;
 
@@ -37,6 +38,8 @@ pub struct DeliveryDocument {
     pub path: Option<String>,
     pub content: String,
     pub metadata: Value,
+    /// The skill's `source_type`, as Python's skill row stores it.
+    pub source_type: Option<String>,
 }
 
 type Tracker<'a> = &'a mut dyn FnMut(&[String]) -> Result<(), DomainError>;
@@ -48,6 +51,7 @@ pub fn deliver(
     documents: &[DeliveryDocument],
     tool: DeliveryTool,
     request: &Value,
+    _scanner: &mut Scanner,
     mut track: impl FnMut(&[String]) -> Result<(), DomainError>,
 ) -> Value {
     let outcome = match tool {
