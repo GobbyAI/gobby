@@ -276,21 +276,127 @@ async fn agy_without_model_adds_no_model_flag() {
     assert!(!record.argv.iter().any(|arg| arg == "--model"));
 }
 
-#[tokio::test]
-async fn agy_cli_refusal_surfaces_as_generation_error() {
-    let fixture = Fixture::new("agy", "launch *\nstderr Synthetic model refused.\nexit 2\n");
+/// A non-zero exit carries the CLI's own message as Python does: stripped stderr, else
+/// stripped stdout (_text_generation_adapters.py:221-226 and, for Droid, :696-701).
+async fn assert_exit_message(fixture: &Fixture, provider: &str, model: &str, expected: &str) {
     let result = fixture
         .service
         .generate_result(TextGenerationRequest {
-            provider: Some("agy".into()),
-            model: Some("gemini-3.7-flash".into()),
+            provider: Some(provider.into()),
+            model: Some(model.into()),
             prompt: PROMPT.into(),
             ..Default::default()
         })
         .await;
     assert!(
-        matches!(result, Err(gobby_ai::llm::GenerationError::Failed(message)) if message == "agy CLI failed with exit code 2")
+        matches!(&result, Err(gobby_ai::llm::GenerationError::Failed(message)) if message == expected),
+        "{provider}: {result:?}"
     );
+}
+
+#[tokio::test]
+async fn agy_cli_refusal_surfaces_as_generation_error() {
+    let fixture = Fixture::new("agy", "launch *\nstderr Synthetic model refused.\nexit 2\n");
+    assert_exit_message(
+        &fixture,
+        "agy",
+        "gemini-3.7-flash",
+        "Antigravity CLI failed with exit code 2: Synthetic model refused.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grok_exit_message_prefers_stderr_over_stdout() {
+    let fixture = Fixture::new(
+        "grok",
+        "launch *\nstdout Synthetic progress.\nstderr Synthetic grok refusal.\nexit 3\n",
+    );
+    assert_exit_message(
+        &fixture,
+        "grok",
+        "grok-4",
+        "Grok CLI failed with exit code 3: Synthetic grok refusal.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grok_exit_without_output_ends_with_empty_message() {
+    let fixture = Fixture::new("grok", "launch *\nexit 3\n");
+    assert_exit_message(
+        &fixture,
+        "grok",
+        "grok-4",
+        "Grok CLI failed with exit code 3: ",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_exit_message_falls_back_to_stdout() {
+    let fixture = Fixture::new(
+        "codex",
+        "launch *\nread-stdin\nstdout Synthetic codex refusal.\nexit 4\n",
+    );
+    assert_exit_message(
+        &fixture,
+        "codex",
+        "gpt-5",
+        "Codex CLI failed with exit code 4: Synthetic codex refusal.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn droid_exit_message_uses_droid_exec_form() {
+    let fixture = Fixture::new(
+        "droid",
+        "launch *\nstderr Synthetic droid refusal.\nexit 5\n",
+    );
+    assert_exit_message(
+        &fixture,
+        "droid",
+        "claude-sonnet-4-6",
+        "Droid exec failed with exit code 5: Synthetic droid refusal.",
+    )
+    .await;
+}
+
+/// Not in Python: the endpoint key is the one credential Gobby places in a child's environment,
+/// so its value never reaches the exit message (docs/port/record.md, debt:AI-1B). The CLI
+/// writes the generated key twice on `stream`, then exits 1.
+async fn assert_endpoint_exit_redacts_key(stream: &str) {
+    const ENDPOINT: &str = "synthetic-endpoint";
+    let key = format!("synthetic-endpoint-credential-{}", std::process::id());
+    let prefix = format!("ai.generation.endpoints.{ENDPOINT}");
+    let fixture = Fixture::with_values(
+        "codex",
+        &format!("launch *\nread-stdin\n{stream} rejected {key}, then {key} again\nexit 1\n"),
+        json!({
+            (format!("{prefix}.api_base")): "https://synthetic-endpoint.example.test/v1",
+            (format!("{prefix}.wire_api")): "responses",
+            (format!("{prefix}.model")): "synthetic-endpoint-model",
+            (format!("{prefix}.api_key")): key,
+        }),
+    );
+    assert_exit_message(
+        &fixture,
+        &format!("endpoint:{ENDPOINT}"),
+        "synthetic-endpoint-model",
+        "Codex CLI failed with exit code 1: rejected [REDACTED], then [REDACTED] again",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_responses_endpoint_exit_message_redacts_endpoint_key_on_stderr() {
+    assert_endpoint_exit_redacts_key("stderr").await;
+}
+
+#[tokio::test]
+async fn codex_responses_endpoint_exit_message_redacts_endpoint_key_on_stdout_fallback() {
+    assert_endpoint_exit_redacts_key("stdout").await;
 }
 
 fn droid_effort_request(effort: &str) -> TextGenerationRequest {
