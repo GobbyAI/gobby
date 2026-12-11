@@ -183,10 +183,7 @@ fn launcher_requires_absolute_node() {
         env: &run.path_env(text(&run.bin)),
     });
     let error = result.expect_err("a relative node spelling is refused");
-    assert!(
-        matches!(error, CargoLaunchError::RelativeNode { .. }),
-        "{error:?}"
-    );
+    assert!(matches!(error, CargoLaunchError::RelativeNode), "{error:?}");
     assert_eq!(
         error.to_string(),
         "Node.js executable must have an absolute PATH spelling"

@@ -87,7 +87,7 @@ enum Member<'a> {
     LongFile(&'a str, &'a [u8]),
     PaxFile(&'a str, &'a [u8]),
     Raw(&'a str, u8, &'a str),
-    Header([u8; 512]),
+    Header(&'a [u8; 512]),
 }
 
 fn tarball(path: &Path, members: &[Member<'_>]) {
@@ -121,7 +121,7 @@ fn tarball(path: &Path, members: &[Member<'_>]) {
             Member::Raw(name, typeflag, linkname) => {
                 tar.extend(header(name, *typeflag, 0, linkname))
             }
-            Member::Header(block) => tar.extend(block),
+            Member::Header(block) => tar.extend(*block),
         }
     }
     tar.extend([0u8; 1024]);
@@ -467,7 +467,7 @@ fn tar_reader_refuses_size_past_block_padding() {
     block[128..136].fill(0xff);
     seal(&mut block);
     let archive = tmp.path().join("overflow.tar.gz");
-    tarball(&archive, &[Member::Header(block)]);
+    tarball(&archive, &[Member::Header(&block)]);
     let dest = tmp.path().join("dest");
     fs::create_dir_all(&dest).unwrap();
 
