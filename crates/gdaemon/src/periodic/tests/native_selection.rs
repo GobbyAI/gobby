@@ -1158,3 +1158,109 @@ async fn unready_all_native_worker_cohort_stays_python_then_is_admitted() {
         ),
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn registration_survives_relocation_without_restarting_the_job() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    const ROW: &str = "relocation-row";
+    const STEP: &str = "relocation-step";
+    const CUT: &str = "relocation-cut";
+    static PROBES: OnceLock<[ProbeNative; 2]> = OnceLock::new();
+
+    fn probes() -> &'static [ProbeNative; 2] {
+        PROBES.get_or_init(|| {
+            [
+                ProbeNative::new("opaque-old-service", SECOND),
+                ProbeNative::new("opaque-new-service", SECOND),
+            ]
+        })
+    }
+    fn old(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        assert_eq!(context.home, Path::new("/opaque-old-service"));
+        Ok(Arc::new(probes()[0].clone()))
+    }
+    fn relocated(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        assert_eq!(context.home, Path::new("/opaque-new-service"));
+        Ok(Arc::new(probes()[1].clone()))
+    }
+    fn active(id: &str, context: &NativeContext<'_>) -> bool {
+        id == CUT
+            && (context.home == Path::new("/opaque-old-service")
+                || context.home == Path::new("/opaque-new-service"))
+    }
+
+    let constructors: [crate::periodic::natives::Construct; 2] = [old, relocated];
+    let mut observations = Vec::new();
+    for (index, (construct, locator)) in constructors
+        .into_iter()
+        .zip(["/opaque-old-service", "/opaque-new-service"])
+        .enumerate()
+    {
+        let entry = NativeEntry::existing(ROW, STEP, None, false, construct).cut(CUT, active);
+        let context = NativeContext {
+            database_url: "",
+            home: Path::new(locator),
+            fence: None,
+            family: None,
+            clock: None,
+        };
+        let cut = entry.cut.as_ref().expect("the fixture declares its cut");
+        assert_eq!((entry.group, entry.step, cut.id), (ROW, STEP, CUT));
+        assert!((cut.active)(cut.id, &context));
+        let registry = Arc::new(Registry::new(vec![group(
+            ROW,
+            vec![python("before"), python(STEP), python("after")],
+        )]));
+        let step = (entry.construct)(&context).expect("construct at opaque locator");
+        registry
+            .bind_native(entry.step, step)
+            .expect("bind the stable key");
+        let worker = FakeWorker::scheduling(&[(
+            ROW,
+            5_000,
+            &["python", "native:relocation-step", "python"],
+        )]);
+        let handle = driver(&registry);
+        let origin = Instant::now();
+        attach(&handle, GENERATION + index as u64, &worker);
+        sleep(70 * SECOND).await;
+        // The predecessor is fully drained before its successor can be constructed and bound.
+        handle.drain().await;
+        let starts = worker.starts(ROW);
+        let probe = &probes()[index];
+        let began = probe
+            .began()
+            .into_iter()
+            .map(|at| at - origin)
+            .collect::<Vec<_>>();
+        let ended = probe
+            .ended()
+            .into_iter()
+            .map(|at| at - origin)
+            .collect::<Vec<_>>();
+        assert_eq!(advertised(&worker), [STEP]);
+        assert_eq!(registry.bound_natives(), [STEP]);
+        assert_eq!(probe.run_count(), 2);
+        assert_eq!(starts.len(), 4);
+        assert_eq!(starts[0].at - origin, 5 * SECOND);
+        for (iteration, pair) in starts.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!([pair[0].segment, pair[1].segment], [Some(0), Some(2)]);
+            assert!(pair[0].at - origin <= began[iteration]);
+            assert_eq!(ended[iteration] - began[iteration], SECOND);
+            assert!(ended[iteration] <= pair[1].at - origin);
+        }
+        observations.push((
+            starts
+                .iter()
+                .map(|frame| (frame.segment, frame.at - origin))
+                .collect::<Vec<_>>(),
+            began,
+            ended,
+        ));
+    }
+    // CONTROL: stable identity and exact timing/order survive construction at a different
+    // opaque locator, without any additional pass from the drained predecessor.
+    assert_eq!(observations[0], observations[1]);
+    assert_eq!([probes()[0].run_count(), probes()[1].run_count()], [2, 2]);
+    assert!(probes()[0].ended().last().unwrap() < probes()[1].began().first().unwrap());
+}

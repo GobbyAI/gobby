@@ -13,6 +13,15 @@ use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 /// Builds a native step from the lease's context.
 pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;
 
+/// Determines whether the owner's named cut is active in the trusted startup context.
+pub type CutPredicate = fn(&str, &NativeContext<'_>) -> bool;
+
+/// The stable cut identity and its owner's activation predicate.
+pub struct StepCut {
+    pub id: &'static str,
+    pub active: CutPredicate,
+}
+
 /// The steps staged together before a native binding is published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CohortPolicy {
@@ -44,6 +53,8 @@ pub struct NativeEntry {
     pub ready: Option<ReadyReceipt>,
     /// `None` leaves this step an independent binding.
     pub cohort: Option<CohortPolicy>,
+    /// The owner's explicit cut, independent of its family backend selection.
+    pub cut: Option<StepCut>,
 }
 
 impl NativeEntry {
@@ -66,6 +77,7 @@ impl NativeEntry {
             cadence: None,
             ready: None,
             cohort: None,
+            cut: None,
         }
     }
 
@@ -88,6 +100,7 @@ impl NativeEntry {
             cadence: None,
             ready: None,
             cohort: None,
+            cut: None,
         }
     }
 
@@ -119,6 +132,14 @@ impl NativeEntry {
     pub const fn atomic_row(self) -> Self {
         Self {
             cohort: Some(CohortPolicy::AtomicRow),
+            ..self
+        }
+    }
+
+    /// Declares the stable cut and its owner's activation predicate.
+    pub const fn cut(self, id: &'static str, active: CutPredicate) -> Self {
+        Self {
+            cut: Some(StepCut { id, active }),
             ..self
         }
     }

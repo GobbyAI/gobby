@@ -2057,7 +2057,10 @@ fn gated_lease() -> (Registry, [NativeEntry; 2]) {
             false,
             native_group,
             probe_native,
-        ),
+        )
+        .cut(PROBE_CUT, |id, context| {
+            id == PROBE_CUT && context.home == Path::new("/unused")
+        }),
         NativeEntry::generation(
             "probe-ungated",
             UNGATED_STEP,
@@ -3006,4 +3009,86 @@ fn ready_cohort_keeps_independent_singleton_advertised() {
             vec![STAGED_SINGLE.to_owned()],
         ],
     );
+}
+
+const PROBE_CUT: &str = "probe-cut";
+
+fn fixture_cut_active(id: &str, context: &NativeContext<'_>) -> bool {
+    // Only a synthetic startup locator is inspected, never any connection information.
+    id == PROBE_CUT && context.home == Path::new("/probe-cut-active")
+}
+
+fn cut_worker_row(cut: Option<&'static str>, active_context: bool) -> Registry {
+    let mut row = python_group(STAGED_GROUP, Vec::new());
+    row.segments = vec![SegmentSpec::Python {
+        steps: vec![STAGED_SINGLE.to_owned()],
+    }];
+    let registry = Registry::new(vec![row]);
+    let entry = NativeEntry::existing(
+        STAGED_GROUP,
+        STAGED_SINGLE,
+        Some(GATED_FAMILY.0),
+        false,
+        probe_native,
+    );
+    let entry = match cut {
+        Some(id) => entry.cut(id, fixture_cut_active),
+        None => entry,
+    };
+    let mut context = unused();
+    context.home = if active_context {
+        Path::new("/probe-cut-active")
+    } else {
+        Path::new("/probe-cut-inactive")
+    };
+    super::bind_natives(
+        &registry,
+        &[entry],
+        &context,
+        &BTreeSet::from([GATED_FAMILY.0]),
+        true,
+    );
+    registry
+}
+
+fn cut_row_state(registry: &Registry) -> (Vec<String>, Vec<SegmentSpec>) {
+    (
+        registry.bound_natives(),
+        registry.groups()[0].segments.clone(),
+    )
+}
+
+fn python_cut_row() -> (Vec<String>, Vec<SegmentSpec>) {
+    (
+        Vec::new(),
+        vec![SegmentSpec::Python {
+            steps: vec![STAGED_SINGLE.to_owned()],
+        }],
+    )
+}
+
+#[test]
+fn inactive_step_cut_in_a_native_family_stays_python() {
+    let registry = cut_worker_row(Some(PROBE_CUT), false);
+    assert_eq!(cut_row_state(&registry), python_cut_row());
+}
+
+#[test]
+fn unknown_step_cut_in_a_native_family_stays_python() {
+    let registry = cut_worker_row(Some("probe-unknown-cut"), true);
+    assert_eq!(cut_row_state(&registry), python_cut_row());
+}
+
+#[test]
+fn missing_step_cut_in_a_native_family_stays_python() {
+    let registry = cut_worker_row(None, true);
+    assert_eq!(cut_row_state(&registry), python_cut_row());
+}
+
+#[test]
+fn active_step_cut_in_a_native_family_binds() {
+    // CONTROL: a known cut with an active owner still admits the native step.
+    let registry = cut_worker_row(Some(PROBE_CUT), true);
+    assert_eq!(registry.bound_natives(), [STAGED_SINGLE]);
+    assert!(registry.statuses().refused_bindings.is_empty());
 }
