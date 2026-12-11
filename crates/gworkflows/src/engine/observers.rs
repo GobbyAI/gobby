@@ -7,8 +7,10 @@
 //! diff against the snapshot. Each observer gates on its own event types, so dispatching a kind
 //! for an event its Python observer does not run on is `Unchanged`.
 //!
-//! The dispatcher's other observers (task claim and claimed-task reconciliation, task tool
-//! binding cleanup and found work) have no kind yet.
+//! The dispatcher's other four observers are seam growth: `TaskBindings`
+//! (task_tool_bindings.py:185-208), `ClaimedTasks` (observers.py:292-388), `TaskClaim`
+//! (observers.py:119-289) and `FoundWork` (found_work_gate.py:186-215). The lifecycle does not
+//! dispatch them, and they observe nothing yet.
 
 mod commit;
 mod context;
@@ -33,7 +35,7 @@ use crate::event::HookEvent;
 
 pub use reads::{ContextConfig, ObserverReads, Read, SessionRow};
 
-/// The observer dispatch kinds: the six ordinary observers and the turn-prompt capture.
+/// The observer dispatch kinds: the six ordinary observers and the dispatcher's other five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObservationKind {
     Interrupt,
@@ -43,6 +45,10 @@ pub enum ObservationKind {
     Commit,
     Mcp,
     TurnPrompt,
+    TaskBindings,
+    ClaimedTasks,
+    TaskClaim,
+    FoundWork,
 }
 
 /// One observer's outcome. `Failed` is an ordinary observer failure: the dispatch records it
@@ -106,6 +112,11 @@ impl Observers for NativeObservers {
                 ObservationKind::Commit => commit::observe(event, variables),
                 ObservationKind::Mcp => mcp::observe(event, variables),
                 ObservationKind::TurnPrompt => turn_prompt::observe(event),
+                // Seam growth: these write nothing until their greens.
+                ObservationKind::TaskBindings
+                | ObservationKind::ClaimedTasks
+                | ObservationKind::TaskClaim
+                | ObservationKind::FoundWork => ObserverResult::Unchanged,
             }
         })
     }
