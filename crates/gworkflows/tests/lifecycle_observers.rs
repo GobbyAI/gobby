@@ -6138,3 +6138,101 @@ async fn lifecycle_keeps_a_failed_observer_delta() {
         )
     );
 }
+
+/// One claim-id row: the label, the response decision, and the claim id the outcome carries.
+type ClaimIdRow = (&'static str, HookDecision, Option<String>);
+
+async fn claim_id_outcome(
+    label: &'static str,
+    claim: Option<ObserverResult>,
+    gates: Vec<NoteGate>,
+) -> ClaimIdRow {
+    let observers = ScriptedObservers::new(claim.map(|result| (Kind::TaskClaim, result)));
+    let lifecycle = subject(Arc::new(observers));
+    let mut pass = ScriptedPass {
+        gates,
+        ..Default::default()
+    };
+    let outcome = run_case(
+        &lifecycle,
+        &hook(HookEventType::AfterTool),
+        &Map::new(),
+        &mut pass,
+    )
+    .await
+    .expect("completed fixture observation");
+    (
+        label,
+        outcome.response.decision,
+        outcome.observed_claim_task_id,
+    )
+}
+
+// The id the claim observer saw reaches the persistence fence (observers.py:256 sets
+// `event.metadata["_observed_claim_task_id"]`; hooks.py:849 hands it to the merge) whatever the
+// pass decides, and even when the observer assigned nothing.
+#[tokio::test]
+async fn lifecycle_reports_the_observed_claim_id() {
+    let gate = NoteGate {
+        name: "fixture-gate".into(),
+        reason: "Fixture observation declined".into(),
+    };
+    let observed = vec![
+        claim_id_outcome(
+            "allowed",
+            Some(claim_observed(json!({"fixture_claim": "observed"}))),
+            vec![],
+        )
+        .await,
+        claim_id_outcome(
+            "blocked by a gate",
+            Some(claim_observed(json!({"fixture_claim": "observed"}))),
+            vec![gate],
+        )
+        .await,
+        claim_id_outcome("nothing assigned", Some(claim_observed(json!({}))), vec![]).await,
+    ];
+    let expected: Vec<ClaimIdRow> = vec![
+        ("allowed", HookDecision::Allow, Some(CLAIM_TASK.into())),
+        (
+            "blocked by a gate",
+            HookDecision::Block,
+            Some(CLAIM_TASK.into()),
+        ),
+        (
+            "nothing assigned",
+            HookDecision::Allow,
+            Some(CLAIM_TASK.into()),
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// Born passing: with no claim observed (the observer unscripted, an ordinary change, or a
+// failure after writes) the outcome carries no claim id.
+#[tokio::test]
+async fn lifecycle_observed_claim_id_born_passing_controls() {
+    let observed = vec![
+        claim_id_outcome("unscripted", None, vec![]).await,
+        claim_id_outcome(
+            "changed",
+            Some(note("fixture_claim", json!("changed"))),
+            vec![],
+        )
+        .await,
+        claim_id_outcome(
+            "failed after writes",
+            Some(ObserverResult::FailedAfter(red9c_vars(
+                json!({"fixture_claim": "kept"}),
+            ))),
+            vec![],
+        )
+        .await,
+    ];
+    let expected: Vec<ClaimIdRow> = vec![
+        ("unscripted", HookDecision::Allow, None),
+        ("changed", HookDecision::Allow, None),
+        ("failed after writes", HookDecision::Allow, None),
+    ];
+    assert_eq!(observed, expected);
+}
