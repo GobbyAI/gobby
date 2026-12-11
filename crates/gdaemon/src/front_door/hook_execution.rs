@@ -25,6 +25,7 @@ use gobby_ingress::cwd_marker_checkout::{
     CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
 };
 use gobby_ingress::envelope::AdapterDelivery;
+use gobby_ingress::pipeline::receipt::ReceiptPreparation;
 use gobby_ingress::project::{
     HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
 };
@@ -62,6 +63,9 @@ pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
 
 /// The projects domain's cwd-marker checkout writer, as a context extension.
 pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
+
+/// The hub's delivery receipt preparation, as a context extension.
+pub struct ReceiptStore(pub Arc<dyn ReceiptPreparation>);
 
 /// The node checkout transport, until the node hook transport binds it. Every node read
 /// fails closed as a closed channel.
