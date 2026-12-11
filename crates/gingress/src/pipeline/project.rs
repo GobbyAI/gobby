@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use super::DispatchError;
 
+const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectSession {
     pub machine_id: Option<String>,
@@ -185,6 +187,13 @@ pub fn resolve_project<'a>(
                 }),
             };
         }
+        if cwd.is_some_and(is_contract_probe_cwd) {
+            return apply(
+                event,
+                Some(GLOBAL_PROJECT_ID.to_owned()),
+                ProjectSource::ContractProbe,
+            );
+        }
         if root {
             let project = reads.current_context().await?;
             let source = if project.is_some() {
@@ -197,6 +206,17 @@ pub fn resolve_project<'a>(
         let project = reads.local_project(cwd).await?;
         apply(event, project, ProjectSource::Cwd)
     })
+}
+
+fn is_contract_probe_cwd(cwd: &str) -> bool {
+    let path = Path::new(cwd);
+    path.is_absolute()
+        && path.components().any(|part| part.as_os_str() == "tmp")
+        && path.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|part| part.starts_with("gobby-contract-probe-"))
+        })
 }
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
