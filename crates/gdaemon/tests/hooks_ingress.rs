@@ -836,6 +836,8 @@ struct ScriptedAdapter {
     script: Mutex<VecDeque<Step>>,
     /// The admitted envelope header and platform session of each delivery, in run order.
     seen: Mutex<Vec<(Option<String>, Option<String>)>>,
+    /// The `source_event_id` each delivery's adapter view carries, in run order.
+    events: Mutex<Vec<Option<String>>>,
 }
 
 impl ScriptedAdapter {
@@ -844,7 +846,12 @@ impl ScriptedAdapter {
             calls: AtomicUsize::new(0),
             script: Mutex::new(steps.into_iter().collect()),
             seen: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
         })
+    }
+
+    fn events(&self) -> Vec<Option<String>> {
+        self.events.lock().expect("the source events").clone()
     }
 
     fn calls(&self) -> usize {
@@ -872,6 +879,13 @@ impl AdapterExecution for ScriptedAdapter {
         delivery: AdmittedDelivery,
     ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let event = delivery
+            .adapter_delivery()
+            .input_data
+            .get("source_event_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.events.lock().expect("the source events").push(event);
         self.seen
             .lock()
             .expect("the deliveries")
@@ -1792,6 +1806,59 @@ async fn live_decision_answers_only_an_evaluated_verdict() {
         observe_verdict(response, &adapter).await,
         want,
         "an envelope delivery ignores the evaluated flag"
+    );
+}
+
+/// Python names a live decision's delivery `live-<id>` (src/gobby/servers/routes/mcp/hooks.py:263)
+/// and writes it as the adapter payload's `source_event_id` (:387-390), the carrier its
+/// decision matches (:455; src/gobby/hooks/adapter_execution.py:51). A live decision has no
+/// envelope id, so it keys no envelope operation; an envelope delivery keeps its own id.
+#[tokio::test]
+async fn a_live_decision_carries_its_delivery_id() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([outcome(json!({"continue": true}), true)]);
+    let door = scripted_door(
+        &home.path,
+        Arc::clone(&adapter),
+        json!({"hooks.adapter_timeout": 5.0}),
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let session = "synthetic-live-carrier-session";
+    let live_id = "3eaf6c91-5da4-4b01-8c43-6f8ead50a194";
+    let envelope_id = "n-1767225600000-fixture-live-carrier";
+
+    let decision = envelope(HUB_MACHINE_ID, json!("PreToolUse"));
+    let response = door
+        .handle(live_post(live_id, &decision, session), peer, false)
+        .await;
+    let live = observe_verdict(response, &adapter).await;
+    assert_eq!(
+        (&live["status"], &live["verdict"]),
+        (&json!(200), &json!("evaluated")),
+        "{live}"
+    );
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let response = door
+        .handle(session_post(envelope_id, &body, session), peer, false)
+        .await;
+    let enveloped = observe_verdict(response, &adapter).await;
+    assert_eq!(enveloped["status"], json!(200), "{enveloped}");
+
+    assert_eq!(
+        adapter.seen(),
+        vec![
+            (None, Some(session.to_owned())),
+            (Some(envelope_id.to_owned()), Some(session.to_owned())),
+        ],
+        "only the envelope delivery is admitted under an envelope id"
+    );
+    assert_eq!(
+        adapter.events(),
+        vec![
+            Some(format!("live-{live_id}")),
+            Some(envelope_id.to_owned()),
+        ],
+        "the adapter sees each delivery's own id as its source event"
     );
 }
 
