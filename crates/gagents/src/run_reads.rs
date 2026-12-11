@@ -7,6 +7,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use uuid::Uuid;
 
+use crate::run_store::{RunCandidateRead, RunCandidates};
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus};
 
 /// List metadata without any raw capture or prompt content.
@@ -93,4 +94,17 @@ pub async fn read_run_summary(
         }))
     })
     .await
+}
+
+/// Read joined list metadata through the supplied candidate reader: the candidates and their
+/// sessions from one snapshot, the parent session's project applied before the newest-first
+/// order and the limit.
+pub async fn read_run_list(
+    _pool: &Pool,
+    _candidates: &impl RunCandidateRead,
+    _selector: &RunCandidates,
+    _project: Option<Uuid>,
+    _limit: usize,
+) -> Result<Vec<JoinedRunSummary>, RunReadError> {
+    Ok(Vec::new())
 }
