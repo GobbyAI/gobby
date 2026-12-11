@@ -244,6 +244,16 @@ impl<'a> HookRows<'a> {
         Ok(rows.pop())
     }
 
+    pub async fn find_active_by_external_id(
+        &self,
+        external_id: &str,
+        source: &str,
+        session_type: &str,
+    ) -> Row {
+        self.find_by_external_id_any_project(external_id, source, Some(session_type))
+            .await
+    }
+
     pub async fn get_session_id(
         &self,
         query: HookExternalSession<'_>,
