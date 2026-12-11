@@ -12,7 +12,9 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_workflows::definitions::StoredRule;
 use gobby_workflows::engine::{
-    driver::RuleDriver, native_driver::HubDriverStore, tool_class::ToolClassPolicy,
+    driver::{DriverError, RuleDriver},
+    native_driver::{DriverStore, HubDriverStore},
+    tool_class::ToolClassPolicy,
 };
 use gobby_workflows::event::{HookDecision, SessionSource};
 use serde_json::{Value, json};
@@ -79,6 +81,54 @@ fn isolated_variable_merge_preserves_unrelated_keys() {
         assert_eq!(waiting, Some(1));
         assert_eq!(before, json!({"fixture_other":"original"}));
         assert_eq!(after, json!({"fixture_other":"concurrent","fixture_seen":true}));
+    });
+}
+
+// hooks.py:62,385-386: a canceled statement (SQLSTATE 57014, psycopg `QueryCanceled`) during
+// the variable load is a database timeout, which re-raises on every event.
+#[test]
+fn isolated_canceled_variable_load_is_a_deadline() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let pool = fixture_pool(db.url());
+    let store = HubDriverStore::new(&pool);
+    fixture_runtime().block_on(async {
+        let holder = pool.get().await.expect("fixture lock holder");
+        holder
+            .batch_execute(
+                "BEGIN; RESET ROLE; LOCK TABLE session_variables IN ACCESS EXCLUSIVE MODE",
+            )
+            .await
+            .expect("hold fixture table lock");
+        let load = store.load(Uuid::from_u128(43));
+        tokio::pin!(load);
+        let wait_for_lock = async {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                interval.tick().await;
+                let waiter = holder.query_opt("SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'relation' AND l.relation = 'session_variables'::regclass AND NOT l.granted AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND a.datname = current_database() AND a.usename = session_user AND a.backend_type = 'client backend' AND a.query LIKE 'SELECT variables::text FROM session_variables%' LIMIT 1", &[]).await.expect("observe fixture lock");
+                if let Some(row) = waiter { break row.get::<_, i32>(0); }
+            }
+        };
+        let observed = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                loaded = &mut load => panic!("the load returned before reaching the fixture lock: {loaded:?}"),
+                waiter = wait_for_lock => waiter,
+            }
+        }).await;
+        let waiter = match observed {
+            Ok(waiter) => waiter,
+            Err(_) => {
+                let waiting: Vec<String> = holder.query("SELECT l.pid, a.usename::text, a.backend_type, a.query FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'relation' AND l.relation = 'session_variables'::regclass AND NOT l.granted AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND a.datname = current_database()", &[]).await.expect("list fixture lock waiters").iter().map(|row| format!("pid={} usename={:?} backend_type={:?} query={:?}", row.get::<_, i32>(0), row.get::<_, Option<String>>(1), row.get::<_, Option<String>>(2), row.get::<_, Option<String>>(3))).collect();
+                panic!("load reaches fixture lock: ungranted session_variables locks in this database: {waiting:?}");
+            }
+        };
+        let canceled: bool = holder.query_one("SELECT pg_cancel_backend($1)", &[&waiter]).await.expect("cancel fixture load").get(0);
+        assert!(canceled);
+        let loaded = tokio::time::timeout(Duration::from_secs(3), &mut load).await.expect("load returns after cancel");
+        holder.batch_execute("ROLLBACK").await.expect("release fixture table lock");
+        assert_eq!(loaded, Err(DriverError::DeadlineExceeded));
     });
 }
 
