@@ -161,5 +161,6 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         Some("runtime"),
         false,
         runtime_rotation::step,
-    ),
+    )
+    .cut(runtime_rotation::ROTATION_CUT, runtime_rotation::cut_active),
 ];

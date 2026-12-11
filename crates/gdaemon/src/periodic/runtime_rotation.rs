@@ -13,6 +13,11 @@ use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 /// The loop-list step this replaces.
 pub const ROTATION_STEP: &str = "credential-rotation";
 
+/// The cut that moves the rotation. CP-TEMPLATE-READS-CUT merged into it
+/// (docs/port/map-v2.md:29), and the runtime family's Native backend is its activation
+/// (docs/port/record.md:1825), so the family gate stays the rotation's only switch.
+pub const ROTATION_CUT: &str = "CP-TEMPLATE-CLOSE-CUT";
+
 /// The database URL holds a password, so the type has no `Debug`.
 struct RotationStep {
     database_url: String,
@@ -50,4 +55,10 @@ pub fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
         home: context.home.to_owned(),
         fence: context.fence.cloned(),
     }))
+}
+
+/// Accepts only [`ROTATION_CUT`]. It adds no second switch: the runtime family's Native
+/// backend activates the cut.
+pub fn cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
+    id == ROTATION_CUT
 }

@@ -272,8 +272,9 @@ fn bind_natives(
     }
 }
 
-/// The entry's constructed step, or None with a fixed diagnostic when the lease's hub role,
-/// the family's backend or the constructor leaves the step with the worker.
+/// The entry's constructed step, or None when the lease's hub role, the family's backend, the
+/// step's cut or the constructor leaves the step with the worker. Each refusal has a fixed
+/// diagnostic except an inactive cut on an entry with no family gate.
 fn construct(
     entry: &NativeEntry,
     context: &NativeContext<'_>,
@@ -288,15 +289,24 @@ fn construct(
         );
         return None;
     }
+    // A family-gated entry binds only with a declared cut its owner reports active; an entry
+    // with no family gate binds unless it declares a cut that is inactive.
+    let cut_active = match &entry.cut {
+        Some(cut) => (cut.active)(cut.id, context),
+        None => entry.family.is_none(),
+    };
     if let Some(family) = entry.family
-        && !native_families.contains(family)
+        && (!native_families.contains(family) || !cut_active)
     {
         tracing::info!(
             target: "gobby.lifecycle",
-            "periodic native {} unbound: family {family} does not run Native, so the \
-             worker keeps the step",
+            "periodic native {} unbound: family {family} does not run Native or the step's \
+             cut is inactive, so the worker keeps the step",
             entry.step
         );
+        return None;
+    }
+    if !cut_active {
         return None;
     }
     // A constructor's error may carry the database URL or another credential, so the
