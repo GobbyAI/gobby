@@ -1,0 +1,960 @@
+//! The adapter execution binding: an admitted Claude or Codex delivery runs through its
+//! adapter, its project and session bind the admitted machine, and the rule pass decides.
+//! Every case runs on a migrated run database on the isolated test hub.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
+    config_channel,
+};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::project::GLOBAL_PROJECT_ID;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::{
+    CodexObservationsPort, HookExecution, HookStatusSink, RulePass, UnboundCheckoutBackend,
+    project_error,
+};
+use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+use gobby_ingress::adapter_execution::{
+    AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
+};
+use gobby_ingress::adapters::Adapter;
+use gobby_ingress::adapters::claude::ClaudeAdapter;
+use gobby_ingress::adapters::codex::{CodexObservations, CommandExecutionResult, PendingShell};
+use gobby_ingress::envelope::Envelope;
+use gobby_ingress::project::ProjectError;
+use gobby_test_support::database::RunDatabase;
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::engine::driver::{
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
+    RuleDriver,
+};
+use gobby_workflows::engine::pass::Outcome;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::engine::tool_class::ToolClassPolicy;
+use gobby_workflows::event::{HookDecision, HookResponse};
+use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::fixture_database::migrated_database;
+
+const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
+const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
+const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
+const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
+const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
+const SESSION: &str = "11111111-2222-4333-8444-555555555555";
+const EXTERNAL: &str = "claude-external-1";
+const DENY_REASON: &str = "blocked by a synthetic rule";
+
+/// One migrated run database, a hub home, and a project checkout on the hub's disk.
+struct Hub {
+    _home: tempfile::TempDir,
+    home: PathBuf,
+    _project: tempfile::TempDir,
+    project_dir: String,
+    database: RunDatabase,
+    pool: Arc<Pool>,
+}
+
+impl Hub {
+    fn new(hub_machine: Option<&str>) -> Result<Self> {
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+        ensure!(
+            guard.mode == GuardMode::TestHub,
+            "use the isolated test hub"
+        );
+        let database = migrated_database(&guard)?;
+        let mut admin = connect_readwrite_without_grant(database.url())?;
+        admin.batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                ('{OWNER}', 'hook-execution@gobby.local', 'Hook Execution', 'unused');
+             INSERT INTO machines (id, owner_user_id) VALUES ('{HUB}', '{OWNER}'),
+                ('{NODE}', '{OWNER}');
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'hook-execution-hub'),
+                ('{NODE_PROJECT}', 'hook-execution-node');
+             INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES
+                ('{NODE}', '{NODE_PROJECT}', '/srv/node-app');"
+        ))?;
+        let pool = Arc::new(Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-hook-execution-test".to_owned(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?);
+        let home = tempfile::tempdir()?;
+        if let Some(machine) = hub_machine {
+            std::fs::write(home.path().join("machine_id"), machine)?;
+        }
+        let project = tempfile::tempdir()?;
+        std::fs::create_dir_all(project.path().join(".gobby"))?;
+        std::fs::write(
+            project.path().join(".gobby/project.json"),
+            json!({"id": PROJECT, "name": "hook-execution-hub"}).to_string(),
+        )?;
+        Ok(Self {
+            home: home.path().to_path_buf(),
+            _home: home,
+            project_dir: project.path().to_string_lossy().into_owned(),
+            _project: project,
+            database,
+            pool,
+        })
+    }
+
+    fn session(
+        &self,
+        id: &str,
+        external_id: &str,
+        machine: &str,
+        source: &str,
+        project: &str,
+    ) -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(self.database.url())?;
+        admin.batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+             VALUES ('{id}', '{external_id}', '{machine}', '{source}', '{project}');"
+        ))?;
+        Ok(())
+    }
+}
+
+/// What the rule pass saw of one delivery.
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    session_id: Option<Uuid>,
+    project: PassProject,
+    event_project: Option<String>,
+    deadline: Instant,
+}
+
+type Reply = fn() -> Result<DriverOutcome, DriverError>;
+
+/// A rule pass that records its input and answers a fixed reply.
+struct Recorder {
+    seen: Mutex<Option<Seen>>,
+    reply: Reply,
+    release: bool,
+}
+
+impl Recorder {
+    fn new(reply: Reply) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(None),
+            reply,
+            release: false,
+        })
+    }
+
+    fn releasing(reply: Reply) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(None),
+            reply,
+            release: true,
+        })
+    }
+
+    fn seen(&self) -> Option<Seen> {
+        self.seen.lock().ok().and_then(|seen| seen.clone())
+    }
+}
+
+impl RuleDriver for Recorder {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        if self.release {
+            input.admission.release();
+        }
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = Some(Seen {
+                session_id: input.session_id,
+                project: input.project,
+                event_project: input.event.project_id.clone(),
+                deadline: input.deadline,
+            });
+        }
+        let reply = (self.reply)();
+        Box::pin(async move { reply })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+fn decided(response: HookResponse) -> DriverOutcome {
+    DriverOutcome {
+        response,
+        eager_changes: Map::new(),
+        staged_effects: StagedEffects::default(),
+        outcome: Outcome::MatchedAllow,
+        audit_records: Vec::new(),
+    }
+}
+
+fn allow() -> Result<DriverOutcome, DriverError> {
+    Ok(decided(HookResponse::default()))
+}
+
+fn deny() -> Result<DriverOutcome, DriverError> {
+    Ok(decided(HookResponse {
+        decision: HookDecision::Deny,
+        reason: Some(DENY_REASON.to_owned()),
+        ..HookResponse::default()
+    }))
+}
+
+fn past_deadline() -> Result<DriverOutcome, DriverError> {
+    Err(DriverError::DeadlineExceeded)
+}
+
+fn staging() -> Result<DriverOutcome, DriverError> {
+    Ok(DriverOutcome {
+        staged_effects: StagedEffects {
+            pending_message_ids: Some(json!(["m-1"])),
+            ..StagedEffects::default()
+        },
+        ..decided(HookResponse::default())
+    })
+}
+
+/// Counts the releases of the delivery's admission.
+struct Released(Arc<AtomicUsize>);
+
+impl AdmissionRelease for Released {
+    fn release(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Codex observations that observe nothing.
+struct Unobserved;
+
+impl CodexObservations for Unobserved {
+    fn observed_reasoning_effort(&self, _data: &Map<String, Value>) -> Option<String> {
+        None
+    }
+
+    fn pending_shell_call(
+        &self,
+        _data: &Map<String, Value>,
+        _command: &str,
+    ) -> Option<PendingShell> {
+        None
+    }
+
+    fn command_execution_result(
+        &self,
+        _data: &Map<String, Value>,
+    ) -> Option<CommandExecutionResult> {
+        None
+    }
+}
+
+type Built = Arc<Mutex<Vec<(EpochScope, String)>>>;
+
+fn codex_port(built: &Built) -> CodexObservationsPort {
+    let built = Arc::clone(built);
+    CodexObservationsPort(Arc::new(move |scope, delivery| {
+        if let Ok(mut built) = built.lock() {
+            built.push((scope, delivery.hook_type.to_owned()));
+        }
+        Box::new(Unobserved) as Box<dyn CodexObservations>
+    }))
+}
+
+/// The handles a binding is built over; each case removes the one it tests.
+struct Parts {
+    pool: bool,
+    pass: Option<Arc<Recorder>>,
+    sink: bool,
+    codex: Option<CodexObservationsPort>,
+}
+
+impl Parts {
+    fn with(pass: &Arc<Recorder>) -> Self {
+        Self {
+            pool: true,
+            pass: Some(Arc::clone(pass)),
+            sink: true,
+            codex: None,
+        }
+    }
+}
+
+fn binding(hub: &Hub, parts: Parts) -> HookExecution {
+    let mut extensions = ContextExtensions::new();
+    if let Some(driver) = parts.pass {
+        extensions.insert(RulePass {
+            driver,
+            tool_classes: ToolClassPolicy::default(),
+        });
+    }
+    if parts.sink {
+        extensions.insert(HookStatusSink(Arc::new(|_| {})));
+    }
+    if let Some(port) = parts.codex {
+        extensions.insert(port);
+    }
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    HookExecution::new(FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: parts.pool.then(|| Arc::clone(&hub.pool)),
+        config,
+        home: hub.home.clone(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    }))
+}
+
+/// One admitted delivery from `scope`, carrying `header` as its session header.
+struct Delivery {
+    source: &'static str,
+    hook_type: &'static str,
+    scope: EpochScope,
+    header: Option<String>,
+    input: Value,
+    deadline: Instant,
+    released: Arc<AtomicUsize>,
+}
+
+impl Delivery {
+    fn claude(hook_type: &'static str, scope: EpochScope, input: Value) -> Self {
+        Self {
+            source: "claude",
+            hook_type,
+            scope,
+            header: None,
+            input,
+            deadline: Instant::now() + Duration::from_secs(30),
+            released: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn header(mut self, header: &str) -> Self {
+        self.header = Some(header.to_owned());
+        self
+    }
+
+    fn admitted(&self) -> AdmittedDelivery {
+        AdmittedDelivery {
+            envelope: Envelope {
+                hook_type: self.hook_type.to_owned(),
+                source: self.source.to_owned(),
+                input_data: self.input.clone(),
+                critical: false,
+                enqueued_at: None,
+                response_capability: json!(1),
+            },
+            admitted_header: None,
+            platform_session_id: self.header.clone(),
+            scope: self.scope,
+            deadline: self.deadline,
+            admission: Box::new(Released(Arc::clone(&self.released))),
+        }
+    }
+}
+
+fn hub_tool_call(cwd: &str) -> Value {
+    json!({
+        "session_id": EXTERNAL,
+        "cwd": cwd,
+        "machine_id": HUB,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"},
+    })
+}
+
+fn node() -> Result<EpochScope> {
+    Ok(EpochScope::Remote(Uuid::parse_str(NODE)?))
+}
+
+fn run(
+    binding: &HookExecution,
+    delivery: &Delivery,
+) -> Result<Result<AdapterOutcome, AdapterExecutionError>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(runtime.block_on(binding.execute(delivery.admitted())))
+}
+
+/// Claude's own rendering of `response` for a before-tool hook.
+fn claude_render(response: HookResponse) -> Map<String, Value> {
+    let local = LocalCheckout::default();
+    let mut backend = UnboundCheckoutBackend;
+    let mut reads = CheckoutReads::new(EpochScope::Local, "", &local, &mut backend);
+    let adapter = ClaudeAdapter::new("pre-tool-use", EpochScope::Local, &mut reads);
+    adapter
+        .translate_from_hook_response(response)
+        .unwrap_or_default()
+}
+
+fn uuid(id: &str) -> Result<Uuid> {
+    Ok(Uuid::parse_str(id)?)
+}
+
+fn unavailable(message: &str) -> Result<AdapterOutcome, AdapterExecutionError> {
+    Err(AdapterExecutionError::Unavailable {
+        message: message.to_owned(),
+    })
+}
+
+#[test]
+fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(deny);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Ok(AdapterOutcome {
+            response: claude_render(HookResponse {
+                decision: HookDecision::Deny,
+                reason: Some(DENY_REASON.to_owned()),
+                ..HookResponse::default()
+            }),
+            evaluated: true,
+        })
+    );
+    assert_eq!(
+        pass.seen(),
+        Some(Seen {
+            session_id: Some(uuid(SESSION)?),
+            project: PassProject::Project(uuid(PROJECT)?),
+            event_project: Some(PROJECT.to_owned()),
+            deadline: delivery.deadline,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_non_decision_hook_with_a_session_is_not_evaluated() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    let delivery = Delivery::claude("user-prompt-submit", EpochScope::Local, input).header(SESSION);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    Ok(())
+}
+
+#[test]
+fn a_foreign_machine_session_row_is_not_the_pass_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+    Ok(())
+}
+
+#[test]
+fn a_session_row_for_another_external_id_is_not_the_pass_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, "claude-external-other", HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+    Ok(())
+}
+
+#[test]
+fn a_session_row_from_another_source_is_not_the_pass_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "codex", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+    Ok(())
+}
+
+/// Until HOOK-1's session lookup binds, a seat whose header carries the CLI id has no
+/// bound session, and this is what carries its block: the door passes a deny through
+/// without a verdict (execute.rs:229).
+#[test]
+fn a_deny_without_a_bound_session_still_renders() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(deny);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Ok(AdapterOutcome {
+            response: claude_render(HookResponse {
+                decision: HookDecision::Deny,
+                reason: Some(DENY_REASON.to_owned()),
+                ..HookResponse::default()
+            }),
+            evaluated: false,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unparseable_session_header_runs_without_a_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header("not-a-session-uuid");
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+    Ok(())
+}
+
+/// ghook falls back to the CLI's own session id for the header (dispatch.rs:494-506).
+/// That id names no internal session row, so the pass runs with no session.
+#[test]
+fn a_header_carrying_the_cli_session_id_runs_without_a_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let cli_id = "9f8e7d6c-5b4a-4392-8a1b-0c9d8e7f6a5b";
+    hub.session(SESSION, cli_id, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["session_id"] = json!(cli_id);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, input).header(cli_id);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(pass.seen().map(|seen| seen.session_id), Some(None));
+    Ok(())
+}
+
+#[test]
+fn a_node_delivery_never_binds_a_hub_owned_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": "/srv/node-app/src",
+        "machine_id": NODE,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    let delivery = Delivery::claude("user-prompt-submit", node()?, input).header(SESSION);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(
+        pass.seen().map(|seen| (seen.session_id, seen.project)),
+        Some((None, PassProject::Project(uuid(NODE_PROJECT)?)))
+    );
+    Ok(())
+}
+
+/// Declared pin: the driver-not-called assert passes in red; the outcome assert fails first.
+#[test]
+fn a_skipped_project_allows_without_the_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(deny);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Ok(AdapterOutcome {
+            response: claude_render(HookResponse::default()),
+            evaluated: false,
+        })
+    );
+    assert_eq!(pass.seen(), None);
+    Ok(())
+}
+
+#[test]
+fn a_hub_contract_probe_runs_the_pass_for_the_global_project() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call("/tmp/gobby-contract-probe-3b/work"),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(
+        pass.seen().map(|seen| seen.project),
+        Some(PassProject::Project(uuid(GLOBAL_PROJECT_ID)?))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_hub_cwd_without_project_metadata_is_an_invalid_request() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let bare = tempfile::tempdir()?;
+    let cwd = bare.path().to_string_lossy().into_owned();
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&cwd));
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::InvalidRequest {
+            message: format!(
+                "No .gobby/project.json found in {cwd}. Run 'gobby init' in your project \
+                 directory first."
+            ),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_node_cwd_without_a_checkout_row_is_an_invalid_request() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": "/srv/elsewhere",
+        "machine_id": NODE,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hello",
+    });
+    let delivery = Delivery::claude("user-prompt-submit", node()?, input);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::InvalidRequest {
+            message: format!("checkout_read_unavailable: no_checkout_row (machine {NODE})"),
+        })
+    );
+    Ok(())
+}
+
+/// hooks.py:730 answers a project the hook cannot resolve as a refused request.
+#[test]
+fn unresolvable_projects_are_invalid_requests() {
+    let node = Uuid::from_u128(7);
+    assert_eq!(
+        [
+            project_error(&ProjectError::NoCheckoutRow { machine: node }),
+            project_error(&ProjectError::NoProjectJson("/work".to_owned())),
+        ],
+        [
+            AdapterExecutionError::InvalidRequest {
+                message: format!("checkout_read_unavailable: no_checkout_row (machine {node})"),
+            },
+            AdapterExecutionError::InvalidRequest {
+                message: "No .gobby/project.json found in /work. Run 'gobby init' in your \
+                          project directory first."
+                    .to_owned(),
+            },
+        ]
+    );
+}
+
+/// hooks.py:863 answers any other failure, an unavailable project read included, as a
+/// failed hook.
+#[test]
+fn an_unavailable_project_read_fails() {
+    assert_eq!(
+        project_error(&ProjectError::ReadUnavailable("pool closed".to_owned())),
+        AdapterExecutionError::Failed {
+            message: "project read unavailable: pool closed".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn an_unparseable_project_id_fails() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let odd = tempfile::tempdir()?;
+    std::fs::create_dir_all(odd.path().join(".gobby"))?;
+    std::fs::write(
+        odd.path().join(".gobby/project.json"),
+        json!({"id": "not-a-project-uuid"}).to_string(),
+    )?;
+    let cwd = odd.path().to_string_lossy().into_owned();
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call(&cwd));
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::Failed {
+            message: "invalid hook project id: not-a-project-uuid".to_owned(),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rule_pass_error_fails() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(past_deadline);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::Failed {
+            message: "rule pass failed: DeadlineExceeded".to_owned(),
+        })
+    );
+    Ok(())
+}
+
+/// Staged receipt effects need the receipt store (7a); until it binds they fail closed.
+#[test]
+fn staged_receipt_effects_fail_until_the_receipt_store_binds() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(staging);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::Failed {
+            message: "rule pass staged receipt effects with no receipt store bound".to_owned(),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn the_pass_holds_the_deliverys_admission() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::releasing(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome.map(|outcome| outcome.evaluated), Ok(false));
+    assert_eq!(delivery.released.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// A node tool call that needs a checkout read fails closed while the node transport is
+/// unbound (S4-HOOKS).
+#[test]
+fn a_node_tool_call_fails_closed_on_the_unbound_checkout() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": "/srv/node-app",
+        "machine_id": NODE,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "bash ./deploy.sh"},
+    });
+    let delivery = Delivery::claude("pre-tool-use", node()?, input);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(
+        outcome,
+        Err(AdapterExecutionError::Failed {
+            message: format!(
+                "Claude tool normalization failed: Read(Unavailable(CheckoutReadUnavailable \
+                 {{ code: ChannelClosed, machine_id: {NODE} }}))"
+            ),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn other_clis_are_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let binding = binding(&hub, Parts::with(&pass));
+    let mut answers = Vec::new();
+    for source in ["droid", "grok", "agy", "git"] {
+        let mut delivery = Delivery::claude("pre-tool-use", EpochScope::Local, hub_tool_call("/"));
+        delivery.source = source;
+        answers.push(run(&binding, &delivery)?);
+    }
+    assert_eq!(
+        answers,
+        vec![
+            unavailable("no adapter execution for droid"),
+            unavailable("no adapter execution for grok"),
+            unavailable("no adapter execution for agy"),
+            unavailable("no adapter execution for git"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_rule_pass_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let parts = Parts {
+        pool: true,
+        pass: None,
+        sink: true,
+        codex: None,
+    };
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert_eq!(outcome, unavailable("no rule pass is bound"));
+    Ok(())
+}
+
+#[test]
+fn a_missing_session_status_sink_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        sink: false,
+        ..Parts::with(&pass)
+    };
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert_eq!(outcome, unavailable("no session status sink is bound"));
+    Ok(())
+}
+
+#[test]
+fn a_missing_hub_pool_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        pool: false,
+        ..Parts::with(&pass)
+    };
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert_eq!(outcome, unavailable("no hub database pool is bound"));
+    Ok(())
+}
+
+/// Proposed: a hub with no readable machine id cannot bind a hub-origin delivery.
+#[test]
+fn a_hub_without_a_machine_id_is_unavailable() -> Result<()> {
+    let hub = Hub::new(None)?;
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome, unavailable("hub machine id unavailable"));
+    Ok(())
+}
+
+#[test]
+fn codex_without_observations_is_unavailable() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(allow);
+    let mut delivery = Delivery::claude(
+        "PreToolUse",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    delivery.source = "codex";
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert_eq!(outcome, unavailable("no Codex observations are bound"));
+    Ok(())
+}
+
+#[test]
+fn an_untranslated_codex_hook_answers_empty_after_building_its_observations() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = Recorder::new(deny);
+    let built: Built = Arc::default();
+    let parts = Parts {
+        codex: Some(codex_port(&built)),
+        ..Parts::with(&pass)
+    };
+    let mut delivery = Delivery::claude(
+        "NotACodexHook",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    );
+    delivery.source = "codex";
+    let outcome = run(&binding(&hub, parts), &delivery)?;
+    assert_eq!(
+        outcome,
+        Ok(AdapterOutcome {
+            response: Map::new(),
+            evaluated: false,
+        })
+    );
+    assert_eq!(
+        built.lock().ok().map(|built| built.clone()),
+        Some(vec![(EpochScope::Local, "NotACodexHook".to_owned())])
+    );
+    Ok(())
+}

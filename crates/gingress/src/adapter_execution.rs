@@ -6,7 +6,9 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value};
@@ -19,6 +21,11 @@ pub struct AdmittedDelivery {
     /// The envelope id header admission accepted, before stripping.
     pub admitted_header: Option<String>,
     pub platform_session_id: Option<String>,
+    /// The origin admission accepted. Every read the binding makes binds this machine,
+    /// never a machine the payload names.
+    pub scope: EpochScope,
+    /// The caller's adapter deadline, which the rule pass must finish before.
+    pub deadline: Instant,
     /// The session's admission, for the rule pass to give up before an external wait
     /// (Python's `release_session_admission_for_external_wait`). Releasing is idempotent,
     /// and the worker's end releases whatever is still held.
@@ -32,6 +39,8 @@ impl fmt::Debug for AdmittedDelivery {
             .field("envelope", &self.envelope)
             .field("admitted_header", &self.admitted_header)
             .field("platform_session_id", &self.platform_session_id)
+            .field("scope", &self.scope)
+            .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }
 }
