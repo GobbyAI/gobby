@@ -149,6 +149,7 @@ async fn after_tool_observation_keeps_event_kind_distinct() {
             (HookEventType::BeforeTool, Kind::Plan),
             (HookEventType::AfterTool, Kind::Interrupt),
             (HookEventType::AfterTool, Kind::Plan),
+            (HookEventType::AfterTool, Kind::TaskClaim),
             (HookEventType::AfterTool, Kind::Commit),
             (HookEventType::AfterTool, Kind::Mcp),
             (HookEventType::AfterTool, Kind::FoundWork),
@@ -170,6 +171,13 @@ async fn observers_keep_declared_order_and_deltas() {
         ),
         (Kind::TurnPrompt, note("fixture_prompt", json!("prompt"))),
         (Kind::Plan, ObserverResult::Failed),
+        (
+            Kind::TaskClaim,
+            ObserverResult::ClaimObserved {
+                delta: Map::from_iter([("fixture_claim".into(), json!("observed"))]),
+                task_id: "fixture-task-claim".into(),
+            },
+        ),
         (Kind::Commit, note("fixture_commit", json!("commit note"))),
         (Kind::Mcp, note("fixture_mcp", json!("ordinary metadata"))),
         (
@@ -210,6 +218,7 @@ async fn observers_keep_declared_order_and_deltas() {
             Kind::Context,
             Kind::Interrupt,
             Kind::Plan,
+            Kind::TaskClaim,
             Kind::Commit,
             Kind::Mcp,
             Kind::FoundWork,
@@ -233,11 +242,15 @@ async fn observers_keep_declared_order_and_deltas() {
         Some(&json!("terminal"))
     );
     assert_eq!(
-        reads[9].variables.get("fixture_commit"),
+        reads[9].variables.get("fixture_claim"),
+        Some(&json!("observed"))
+    );
+    assert_eq!(
+        reads[10].variables.get("fixture_commit"),
         Some(&json!("commit note"))
     );
     assert_eq!(
-        reads[11].variables.get("fixture_found_work"),
+        reads[12].variables.get("fixture_found_work"),
         Some(&json!("activity"))
     );
     assert_eq!(
@@ -5238,4 +5251,700 @@ async fn claimed_tasks_lineage_born_passing_controls() {
             claimed_task_call(LINEAGE_TASK),
         ]
     );
+}
+
+// Observer pair 5: the task-claim tracking after a successful task tool call
+// (workflows/observers.py:119-289). Each table function collects every row's result and calls
+// and asserts once against the full table.
+
+const CLAIM_TASK: &str = "fixture-task-claim";
+const CLAIM_HELD: &str = "fixture-task-held";
+const CLAIM_PROJECT: &str = "fixture-project";
+/// The fixture event's time, `HookEvent.timestamp.isoformat()` (found_work_gate.py:71-81).
+const CLAIM_ARMED: &str = "1970-01-01T00:00:00+00:00";
+
+type ClaimRow = (&'static str, ObserverResult, Vec<observer_reads::ReadCall>);
+/// A claim table case: label, tool, arguments, output, reads and starting variables.
+type ClaimCase<'a> = (
+    &'static str,
+    &'a str,
+    serde_json::Value,
+    serde_json::Value,
+    observer_reads::ScriptedReads,
+    &'a Map<String, serde_json::Value>,
+);
+/// A close table case: label, arguments, output, reads and starting variables.
+type CloseCase<'a> = (
+    &'static str,
+    serde_json::Value,
+    serde_json::Value,
+    observer_reads::ScriptedReads,
+    &'a Map<String, serde_json::Value>,
+);
+
+fn claim_event(
+    tool: &str,
+    arguments: serde_json::Value,
+    output: serde_json::Value,
+) -> gobby_workflows::event::HookEvent {
+    let mut event = hook(HookEventType::AfterTool);
+    event.project_id = Some(CLAIM_PROJECT.into());
+    event.data = json!({
+        "mcp_server": "gobby-tasks",
+        "mcp_tool": tool,
+        "tool_input": {"arguments": arguments},
+        "tool_output": output,
+    })
+    .as_object()
+    .cloned()
+    .expect("fixture object");
+    event
+}
+
+fn claim_row(seq_num: Option<i64>, owner: Option<&str>, closed: bool) -> observer_reads::TaskRow {
+    observer_reads::TaskRow {
+        seq_num,
+        ..claimed_task(CLAIM_TASK, owner, closed)
+    }
+}
+
+fn claim_owned(seq_num: Option<i64>) -> observer_reads::Read<observer_reads::TaskRow> {
+    let owner = observer_reads::FIXTURE_SESSION.to_string();
+    observer_reads::Read::Available(claim_row(seq_num, Some(&owner), false))
+}
+
+/// Scripted reads answering the ref `#7` with `by_ref` and the task id with `by_id`.
+fn claim_reads(
+    by_ref: observer_reads::Read<observer_reads::TaskRow>,
+    by_id: observer_reads::Read<observer_reads::TaskRow>,
+) -> observer_reads::ScriptedReads {
+    observer_reads::ScriptedReads {
+        task_refs: [("#7".to_string(), by_ref)].into_iter().collect(),
+        tasks: [(CLAIM_TASK.to_string(), by_id)].into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+async fn claim_observe(
+    reads: observer_reads::ScriptedReads,
+    event: &gobby_workflows::event::HookEvent,
+    variables: &Map<String, serde_json::Value>,
+) -> (ObserverResult, Vec<observer_reads::ReadCall>) {
+    observer_reads::observe(reads, Kind::TaskClaim, event, variables).await
+}
+
+fn claim_by_ref_call() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::TaskByRef {
+        project_id: Some(CLAIM_PROJECT.into()),
+        task_ref: "#7".into(),
+    }
+}
+
+fn claim_link_call() -> observer_reads::ReadCall {
+    observer_reads::ReadCall::LinkTask {
+        id: CLAIM_TASK.into(),
+        action: "worked_on".into(),
+    }
+}
+
+fn claim_observed(delta: serde_json::Value) -> ObserverResult {
+    ObserverResult::ClaimObserved {
+        delta: delta.as_object().cloned().expect("fixture object"),
+        task_id: CLAIM_TASK.into(),
+    }
+}
+
+/// `add_claimed_task` with the arm (task_claim_state.py:203-207, observers.py:273-276).
+fn claim_added(task_ref: &str) -> ObserverResult {
+    claim_observed(json!({
+        "_found_work_gate_armed_at": CLAIM_ARMED,
+        "task_claimed": true,
+        "claimed_tasks": {CLAIM_TASK: task_ref},
+        "active_task_id": CLAIM_TASK,
+    }))
+}
+
+#[tokio::test]
+async fn task_claim_resolves_claim_create_and_update() {
+    let empty = Map::new();
+    let held = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_HELD: "#3"},
+    }));
+    let by_ref = || claim_owned(Some(7));
+    let task_call = || claimed_task_call(CLAIM_TASK);
+    let rows: Vec<ClaimCase<'_>> = vec![
+        (
+            "claim by ref",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "claim beside a held claim",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &held,
+        ),
+        (
+            "claim with a zero seq",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(claim_owned(Some(0)), claim_owned(Some(0))),
+            &empty,
+        ),
+        (
+            "claim ref not found",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(observer_reads::Read::Missing, claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "claim ref store raised",
+            "claim_task",
+            json!({"task_id": "#7"}),
+            json!({"success": true}),
+            claim_reads(observer_reads::Read::Unavailable, claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "claim without a ref",
+            "claim_task",
+            json!({}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "create with claim",
+            "create_task",
+            json!({"claim": true}),
+            json!({"result": {"id": CLAIM_TASK}}),
+            claim_reads(by_ref(), claim_owned(None)),
+            &empty,
+        ),
+        (
+            "create without claim",
+            "create_task",
+            json!({"claim": false}),
+            json!({"result": {"id": CLAIM_TASK}}),
+            claim_reads(by_ref(), claim_owned(None)),
+            &empty,
+        ),
+        (
+            "create without an id",
+            "create_task",
+            json!({"claim": true}),
+            json!({"result": {}}),
+            claim_reads(by_ref(), claim_owned(None)),
+            &empty,
+        ),
+        (
+            "update to in progress",
+            "update_task",
+            json!({"task_id": "#7", "status": "in_progress"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "update to another status",
+            "update_task",
+            json!({"task_id": "#7", "status": "open"}),
+            json!({"success": true}),
+            claim_reads(by_ref(), claim_owned(Some(7))),
+            &empty,
+        ),
+        (
+            "update ref store raised",
+            "update_task",
+            json!({"task_id": "#7", "status": "in_progress"}),
+            json!({"success": true}),
+            claim_reads(observer_reads::Read::Unavailable, claim_owned(Some(7))),
+            &empty,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, tool, arguments, output, reads, variables) in rows {
+        let (result, calls) =
+            claim_observe(reads, &claim_event(tool, arguments, output), variables).await;
+        observed.push((label, result, calls));
+    }
+    let expected: Vec<ClaimRow> = vec![
+        (
+            "claim by ref",
+            claim_added("#7"),
+            vec![claim_by_ref_call(), task_call(), claim_link_call()],
+        ),
+        (
+            "claim beside a held claim",
+            claim_observed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3", CLAIM_TASK: "#7"},
+                "active_task_id": CLAIM_TASK,
+            })),
+            vec![claim_by_ref_call(), task_call(), claim_link_call()],
+        ),
+        (
+            "claim with a zero seq",
+            claim_added(CLAIM_TASK),
+            vec![claim_by_ref_call(), task_call(), claim_link_call()],
+        ),
+        (
+            "claim ref not found",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "claim ref store raised",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        ("claim without a ref", ObserverResult::Unchanged, vec![]),
+        (
+            "create with claim",
+            claim_added(CLAIM_TASK),
+            vec![task_call()],
+        ),
+        ("create without claim", ObserverResult::Unchanged, vec![]),
+        ("create without an id", ObserverResult::Unchanged, vec![]),
+        (
+            "update to in progress",
+            claim_added("#7"),
+            vec![claim_by_ref_call(), task_call()],
+        ),
+        (
+            "update to another status",
+            ObserverResult::Unchanged,
+            vec![],
+        ),
+        (
+            "update ref store raised",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// A lost claim: the task the tool named is gone or another session's when re-read by id
+// (observers.py:263-271). The claim is released and the id still observed; a store raise on
+// that read fails the observer (:264, a psycopg error is not caught).
+#[tokio::test]
+async fn task_claim_releases_a_lost_claim() {
+    let held = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_TASK: "#7", CLAIM_HELD: "#3"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }));
+    let sole = red9c_vars(json!({
+        "claimed_tasks": {CLAIM_TASK: "#7"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }));
+    let other = uuid::Uuid::from_u128(504).to_string();
+    let owner = observer_reads::FIXTURE_SESSION.to_string();
+    let rows = vec![
+        (
+            "another session's task",
+            observer_reads::Read::Available(claim_row(Some(7), Some(&other), false)),
+            &held,
+        ),
+        ("the task is gone", observer_reads::Read::Missing, &sole),
+        (
+            "a closed task still owned",
+            observer_reads::Read::Available(claim_row(Some(7), Some(&owner), true)),
+            &held,
+        ),
+        (
+            "the task read raised",
+            observer_reads::Read::Unavailable,
+            &held,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, by_id, variables) in rows {
+        let event = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+        let (result, calls) =
+            claim_observe(claim_reads(claim_owned(Some(7)), by_id), &event, variables).await;
+        observed.push((label, result, calls));
+    }
+    let read = || vec![claim_by_ref_call(), claimed_task_call(CLAIM_TASK)];
+    let expected: Vec<ClaimRow> = vec![
+        (
+            "another session's task",
+            claim_observed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3"},
+                "active_task_id": null,
+            })),
+            read(),
+        ),
+        (
+            "the task is gone",
+            claim_observed(json!({
+                "task_claimed": false,
+                "claimed_tasks": {},
+                "active_task_id": null,
+                "task_has_commits": false,
+            })),
+            read(),
+        ),
+        (
+            "a closed task still owned",
+            claim_observed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_TASK: "#7", CLAIM_HELD: "#3"},
+                "active_task_id": CLAIM_TASK,
+            })),
+            [read(), vec![claim_link_call()]].concat(),
+        ),
+        ("the task read raised", ObserverResult::Failed, read()),
+    ];
+    assert_eq!(observed, expected);
+}
+
+// The worked-on link after a claim_task (observers.py:282-289): a raise is logged and the
+// claim stands. Its ValueError re-raise (:286-287) is unreachable for the fixed "worked_on"
+// action, which link_task refuses only when invalid (storage/session_tasks.py:153).
+#[tokio::test]
+async fn task_claim_link_failure_keeps_the_claim() {
+    let reads = observer_reads::ScriptedReads {
+        link: observer_reads::Read::Unavailable,
+        ..claim_reads(claim_owned(Some(7)), claim_owned(Some(7)))
+    };
+    let event = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+    let observed = claim_observe(reads, &event, &Map::new()).await;
+    assert_eq!(
+        observed,
+        (
+            claim_added("#7"),
+            vec![
+                claim_by_ref_call(),
+                claimed_task_call(CLAIM_TASK),
+                claim_link_call(),
+            ]
+        )
+    );
+}
+
+// Born passing: an error output returns before any read (observers.py:189-194).
+#[tokio::test]
+async fn task_claim_error_outputs_return() {
+    let mut observed = Vec::new();
+    for tool in ["claim_task", "create_task", "update_task"] {
+        for output in [
+            json!({"error": "fixture failure"}),
+            json!({"status": "error"}),
+            json!({"result": {"error": "fixture failure"}}),
+        ] {
+            let event = claim_event(
+                tool,
+                json!({"task_id": "#7", "claim": true, "status": "in_progress"}),
+                output.clone(),
+            );
+            let reads = claim_reads(claim_owned(Some(7)), claim_owned(Some(7)));
+            let (result, calls) = claim_observe(reads, &event, &Map::new()).await;
+            observed.push((tool, output, result, calls));
+        }
+    }
+    assert!(
+        observed
+            .iter()
+            .all(|(_, _, result, calls)| *result == ObserverResult::Unchanged && calls.is_empty()),
+        "{observed:?}"
+    );
+}
+
+// Born passing: another server, another tool, or no event data observes nothing
+// (observers.py:128-136).
+#[tokio::test]
+async fn task_claim_born_passing_controls() {
+    let mut other_server = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+    other_server
+        .data
+        .insert("mcp_server".into(), json!("fixture-server"));
+    let other_tool = claim_event("list_tasks", json!({"task_id": "#7"}), json!({}));
+    let mut no_data = claim_event("claim_task", json!({"task_id": "#7"}), json!({}));
+    no_data.data = Map::new();
+    let mut observed = Vec::new();
+    for (label, event) in [
+        ("another server", other_server),
+        ("another tool", other_tool),
+        ("no event data", no_data),
+    ] {
+        let reads = claim_reads(claim_owned(Some(7)), claim_owned(Some(7)));
+        let (result, calls) = claim_observe(reads, &event, &Map::new()).await;
+        observed.push((label, result, calls));
+    }
+    assert!(
+        observed
+            .iter()
+            .all(|(_, result, calls)| *result == ObserverResult::Unchanged && calls.is_empty()),
+        "{observed:?}"
+    );
+}
+
+fn close_event(
+    arguments: serde_json::Value,
+    output: serde_json::Value,
+) -> gobby_workflows::event::HookEvent {
+    claim_event("close_task", arguments, output)
+}
+
+/// The claims held when a close names one: the closed task and another, the closed one
+/// active, the gate already armed.
+fn close_held() -> Map<String, serde_json::Value> {
+    red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_TASK: "#7", CLAIM_HELD: "#3"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_TASK,
+    }))
+}
+
+/// `remove_claimed_task` of the closed task from `close_held` with no ledgers held
+/// (task_claim_state.py:279-296): `task_edited_files` is written even when not held.
+fn close_removed() -> serde_json::Value {
+    json!({
+        "task_claimed": true,
+        "claimed_tasks": {CLAIM_HELD: "#3"},
+        "active_task_id": null,
+        "task_edited_files": {},
+    })
+}
+
+fn close_changed(delta: serde_json::Value) -> ObserverResult {
+    ObserverResult::Changed(delta.as_object().cloned().expect("fixture object"))
+}
+
+fn close_root_call(raw: &str) -> observer_reads::ReadCall {
+    observer_reads::ReadCall::CheckoutRoot { raw: raw.into() }
+}
+
+// The close arm (observers.py:140-184): a successful close arms the gate and removes the
+// closed claim, found among the held refs or else through the store, with its edit ledgers.
+// A close observes no claim id.
+#[tokio::test]
+async fn task_claim_close_removes_the_closed_claim() {
+    let held = close_held();
+    let mut unarmed = close_held();
+    unarmed.remove("_found_work_gate_armed_at");
+    let other = red9c_vars(json!({
+        "_found_work_gate_armed_at": "2026-01-01T00:00:00+00:00",
+        "claimed_tasks": {CLAIM_HELD: "#3"},
+        "task_claimed": true,
+        "active_task_id": CLAIM_HELD,
+    }));
+    let mut ledgers = close_held();
+    ledgers.extend(red9c_vars(json!({
+        "task_edited_files": {
+            CLAIM_TASK: ["x.rs"],
+            CLAIM_HELD: ["b.rs", "b.rs", "a.rs"],
+            "fixture-task-other": "not a list",
+        },
+        "task_edited_file_checkouts": {
+            CLAIM_TASK: {"/fixture/repo": ["x.rs"]},
+            CLAIM_HELD: {
+                "/fixture/repo": ["src/./a.rs", "../out.rs", "/abs.rs", "a\\b.rs", "src//a.rs"],
+                "relative": ["c.rs"],
+                "~/fixture-root": ["d.rs"],
+            },
+            "fixture-task-other": "not a dict",
+        },
+        "task_edited_file_times": {CLAIM_TASK: {"x.rs": 1.0}, CLAIM_HELD: {"a.rs": 2.0}},
+        "task_live_edit_starts": "not a dict",
+    })));
+    let resolving = || observer_reads::ScriptedReads {
+        roots: [
+            ("relative".to_string(), observer_reads::Read::Missing),
+            (
+                "~/fixture-root".to_string(),
+                observer_reads::Read::Available("/fixture/home/fixture-root".into()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let closed = || json!({"closed": true});
+    let rows: Vec<CloseCase<'_>> = vec![
+        (
+            "close by held ref",
+            json!({"task_id": "#7"}),
+            closed(),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close by bare seq",
+            json!({"task_id": "7"}),
+            closed(),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close by held id",
+            json!({"task_id": CLAIM_TASK}),
+            closed(),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close inside the result",
+            json!({"task_id": "#7"}),
+            json!({"result": {"closed": true}}),
+            Default::default(),
+            &held,
+        ),
+        (
+            "close arms the gate",
+            json!({"task_id": "#7"}),
+            closed(),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "close resolved by the store",
+            json!({"task_id": "#7"}),
+            closed(),
+            claim_reads(claim_owned(Some(7)), observer_reads::Read::Missing),
+            &other,
+        ),
+        (
+            "close ref not found",
+            json!({"task_id": "#7"}),
+            closed(),
+            claim_reads(observer_reads::Read::Missing, observer_reads::Read::Missing),
+            &other,
+        ),
+        (
+            "close ref store raised",
+            json!({"task_id": "#7"}),
+            closed(),
+            claim_reads(
+                observer_reads::Read::Unavailable,
+                observer_reads::Read::Missing,
+            ),
+            &other,
+        ),
+        (
+            "close without a ref",
+            json!({}),
+            closed(),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "close not confirmed",
+            json!({"task_id": "#7"}),
+            json!({"closed": false}),
+            Default::default(),
+            &unarmed,
+        ),
+        (
+            "close with edit ledgers",
+            json!({"task_id": "#7"}),
+            closed(),
+            resolving(),
+            &ledgers,
+        ),
+        (
+            "close root resolve raised",
+            json!({"task_id": "#7"}),
+            closed(),
+            observer_reads::ScriptedReads {
+                roots: [(
+                    "/fixture/repo".to_string(),
+                    observer_reads::Read::Unavailable,
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            &ledgers,
+        ),
+    ];
+    let mut observed: Vec<ClaimRow> = Vec::new();
+    for (label, arguments, output, reads, variables) in rows {
+        let (result, calls) =
+            claim_observe(reads, &close_event(arguments, output), variables).await;
+        observed.push((label, result, calls));
+    }
+    let mut armed_removed = close_removed();
+    armed_removed["_found_work_gate_armed_at"] = json!(CLAIM_ARMED);
+    let expected: Vec<ClaimRow> = vec![
+        ("close by held ref", close_changed(close_removed()), vec![]),
+        ("close by bare seq", close_changed(close_removed()), vec![]),
+        ("close by held id", close_changed(close_removed()), vec![]),
+        (
+            "close inside the result",
+            close_changed(close_removed()),
+            vec![],
+        ),
+        ("close arms the gate", close_changed(armed_removed), vec![]),
+        (
+            "close resolved by the store",
+            close_changed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3"},
+                "active_task_id": CLAIM_HELD,
+                "task_edited_files": {},
+            })),
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "close ref not found",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "close ref store raised",
+            ObserverResult::Unchanged,
+            vec![claim_by_ref_call()],
+        ),
+        (
+            "close without a ref",
+            close_changed(json!({"_found_work_gate_armed_at": CLAIM_ARMED})),
+            vec![],
+        ),
+        ("close not confirmed", ObserverResult::Unchanged, vec![]),
+        (
+            "close with edit ledgers",
+            close_changed(json!({
+                "task_claimed": true,
+                "claimed_tasks": {CLAIM_HELD: "#3"},
+                "active_task_id": null,
+                "task_edited_files": {CLAIM_HELD: ["a.rs", "b.rs"]},
+                "task_edited_file_checkouts": {
+                    CLAIM_HELD: {
+                        "/fixture/repo": ["a/b.rs", "src/a.rs"],
+                        "/fixture/home/fixture-root": ["d.rs"],
+                    },
+                },
+                "task_edited_file_times": {CLAIM_HELD: {"a.rs": 2.0}},
+                "task_live_edit_starts": {},
+            })),
+            vec![
+                close_root_call("/fixture/repo"),
+                close_root_call("/fixture/repo"),
+                close_root_call("relative"),
+                close_root_call("~/fixture-root"),
+            ],
+        ),
+        (
+            "close root resolve raised",
+            ObserverResult::Failed,
+            vec![close_root_call("/fixture/repo")],
+        ),
+    ];
+    assert_eq!(observed, expected);
 }
