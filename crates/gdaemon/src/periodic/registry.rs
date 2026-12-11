@@ -285,9 +285,11 @@ struct RegistryState {
     /// Groups whose owner must hold a ready receipt for the generation: a generation-native
     /// group, or a worker row whose bound cohort the receipt gates.
     readiness: BTreeMap<String, ReadyReceipt>,
-    /// Each worker row's bound cohort members, advertised only to a generation that the row's
-    /// ready receipt accepts.
-    cohorts: BTreeMap<String, Vec<String>>,
+    /// Each worker row's bound cohorts, in binding order.
+    cohorts: BTreeMap<String, Vec<Vec<String>>>,
+    /// The step whose entry declared a worker row's ready receipt. The receipt gates that
+    /// step's cohort, or the step alone; a receipt with no recorded owner gates every cohort.
+    ready_owners: BTreeMap<String, String>,
 }
 
 /// Whether a native owner holds its ready receipt for an admitted generation.
@@ -319,6 +321,7 @@ impl Registry {
                 cadences: BTreeMap::new(),
                 readiness: BTreeMap::new(),
                 cohorts: BTreeMap::new(),
+                ready_owners: BTreeMap::new(),
             }),
             capture: None,
         }
@@ -347,9 +350,18 @@ impl Registry {
         self
     }
 
-    /// Starts generation-native `group` only for a generation its owner reports ready.
+    /// Declares `group`'s ready receipt with no owner step.
+    #[cfg(test)]
     pub(crate) fn set_ready(&self, group: &str, predicate: ReadyReceipt) {
         self.state().readiness.insert(group.to_owned(), predicate);
+    }
+
+    /// Starts generation-native `group` only for a generation its owner reports ready, and
+    /// records `step`'s entry as the owner of `group`'s ready receipt.
+    pub(crate) fn set_step_ready(&self, group: &str, step: &str, predicate: ReadyReceipt) {
+        let mut state = self.state();
+        state.readiness.insert(group.to_owned(), predicate);
+        state.ready_owners.insert(group.to_owned(), step.to_owned());
     }
 
     /// The ready receipt of `group`, if its owner declared one.
@@ -455,10 +467,11 @@ impl Registry {
                 }
             }
             if row.origin == GroupOrigin::WorkerRow {
-                state.cohorts.insert(
-                    group.to_owned(),
-                    members.iter().map(|(step, _)| (*step).to_owned()).collect(),
-                );
+                state
+                    .cohorts
+                    .entry(group.to_owned())
+                    .or_default()
+                    .push(members.iter().map(|(step, _)| (*step).to_owned()).collect());
             }
         }
         for (step, native) in members {
@@ -517,16 +530,29 @@ impl Registry {
         bound
     }
 
-    /// The bound natives advertised to `generation`'s worker. A worker row's cohort whose ready
-    /// receipt refuses the generation stays with Python for that generation.
+    /// The bound natives advertised to `generation`'s worker. On a worker row whose ready
+    /// receipt refuses the generation, the receipt owner's cohort, or the owner alone, stays
+    /// with Python for that generation.
     pub(crate) fn advertised_natives(&self, generation: u64) -> Vec<String> {
         let gated: Vec<(ReadyReceipt, Vec<String>)> = {
             let state = self.state();
             state
-                .cohorts
+                .groups
                 .iter()
-                .filter_map(|(group, steps)| {
-                    state.readiness.get(group).map(|ready| (*ready, steps.clone()))
+                .filter(|row| row.origin == GroupOrigin::WorkerRow)
+                .filter_map(|row| {
+                    let ready = *state.readiness.get(&row.group)?;
+                    let cohorts = state.cohorts.get(&row.group).map(Vec::as_slice);
+                    let cohorts = cohorts.unwrap_or_default();
+                    let steps = match state.ready_owners.get(&row.group) {
+                        Some(owner) => cohorts
+                            .iter()
+                            .find(|members| members.contains(owner))
+                            .cloned()
+                            .unwrap_or_else(|| vec![owner.clone()]),
+                        None => cohorts.concat(),
+                    };
+                    Some((ready, steps))
                 })
                 .collect()
         };

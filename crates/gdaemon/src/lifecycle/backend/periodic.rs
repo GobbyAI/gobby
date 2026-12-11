@@ -318,7 +318,7 @@ fn publish_settings(registry: &Registry, entry: &NativeEntry) {
         registry.set_captured_cadence(entry.group, resolve);
     }
     if let Some(ready) = entry.ready {
-        registry.set_ready(entry.group, ready);
+        registry.set_step_ready(entry.group, entry.step, ready);
     }
 }
 
