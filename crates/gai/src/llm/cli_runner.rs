@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gobby_core::child::{
     self, CancelSignal, Capture, ChildSpec, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
 };
-use gobby_runtime::pystr::format_g;
+use gobby_runtime::pystr::{format_g, strip};
 use tokio::sync::watch;
 
 use super::adapters::claude::retry::{AttemptFailure, retry};
@@ -131,7 +131,10 @@ async fn generate_once(
         )?;
         // The endpoint key reaches only this child's environment, never its arguments.
         let extra = endpoint
-            .map(|endpoint| ProviderEnvironment::from([(KEY_VARIABLE.into(), endpoint.key.into())]))
+            .as_ref()
+            .map(|endpoint| {
+                ProviderEnvironment::from([(KEY_VARIABLE.into(), endpoint.key.clone().into())])
+            })
             .unwrap_or_default();
         let prepared = prepare_child(state, provider, cwd.path(), args, extra)
             .await?
@@ -181,9 +184,24 @@ async fn generate_once(
                     .map_err(Into::into)
             }
             RunOutcome::Exited { code, capture, .. } => {
-                let mut failure = AttemptFailure::from(GenerationError::Failed(format!(
-                    "{provider} CLI failed with exit code {code}"
-                )));
+                // Python's adapter names (_text_generation_adapters.py:351, :399, :501, :701);
+                // Claude does not share that runner and keeps its own text.
+                let label = match provider {
+                    "codex" => Some("Codex CLI"),
+                    "grok" => Some("Grok CLI"),
+                    "agy" => Some("Antigravity CLI"),
+                    "droid" => Some("Droid exec"),
+                    _ => None,
+                };
+                let text = match label {
+                    Some(label) => {
+                        let key = endpoint.as_ref().map(|endpoint| endpoint.key.as_str());
+                        let message = exit_message(&capture.stderr, &capture.stdout, key);
+                        format!("{label} failed with exit code {code}: {message}")
+                    }
+                    None => format!("{provider} CLI failed with exit code {code}"),
+                };
+                let mut failure = AttemptFailure::from(GenerationError::Failed(text));
                 if provider == "claude" {
                     failure = failure
                         .classify_text(&capture.stderr)
@@ -260,4 +278,20 @@ fn prepare_real(
     extra: ProviderEnvironment,
 ) -> Result<ChildSpec<'static>, GenerationError> {
     adapters::env::prepare(provider, program, cwd, args, extra)
+}
+
+/// Python's `stderr.strip() or stdout.strip()`, each decoded with `errors="replace"`
+/// (_text_generation_adapters.py:221-226, :696-701). Not in Python: the endpoint key, the one
+/// credential Gobby places in a child's environment, is replaced with `[REDACTED]` here, where
+/// the message is built (docs/port/record.md, debt:AI-1B).
+fn exit_message(stderr: &[u8], stdout: &[u8], key: Option<&str>) -> String {
+    let decoded = |bytes: &[u8]| strip(&String::from_utf8_lossy(bytes)).to_owned();
+    let mut message = decoded(stderr);
+    if message.is_empty() {
+        message = decoded(stdout);
+    }
+    match key.filter(|key| !key.is_empty()) {
+        Some(key) => message.replace(key, "[REDACTED]"),
+        None => message,
+    }
 }
