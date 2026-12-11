@@ -164,6 +164,10 @@ async fn observers_keep_declared_order_and_deltas() {
     let observers = Arc::new(ScriptedObservers::new([
         (Kind::Interrupt, note("fixture_interrupt", json!("first"))),
         (Kind::Terminal, note("fixture_terminal", json!("terminal"))),
+        (
+            Kind::TaskBindings,
+            note("fixture_bindings", json!("cleared")),
+        ),
         (Kind::TurnPrompt, note("fixture_prompt", json!("prompt"))),
         (Kind::Plan, ObserverResult::Failed),
         (Kind::Commit, note("fixture_commit", json!("commit note"))),
@@ -200,6 +204,7 @@ async fn observers_keep_declared_order_and_deltas() {
         vec![
             Kind::Interrupt,
             Kind::Terminal,
+            Kind::TaskBindings,
             Kind::TurnPrompt,
             Kind::Plan,
             Kind::Context,
@@ -216,19 +221,23 @@ async fn observers_keep_declared_order_and_deltas() {
         Some(&json!("first"))
     );
     assert_eq!(
-        reads[3].variables.get("fixture_prompt"),
+        reads[3].variables.get("fixture_bindings"),
+        Some(&json!("cleared"))
+    );
+    assert_eq!(
+        reads[4].variables.get("fixture_prompt"),
         Some(&json!("prompt"))
     );
     assert_eq!(
-        reads[4].variables.get("fixture_terminal"),
+        reads[5].variables.get("fixture_terminal"),
         Some(&json!("terminal"))
     );
     assert_eq!(
-        reads[8].variables.get("fixture_commit"),
+        reads[9].variables.get("fixture_commit"),
         Some(&json!("commit note"))
     );
     assert_eq!(
-        reads[10].variables.get("fixture_found_work"),
+        reads[11].variables.get("fixture_found_work"),
         Some(&json!("activity"))
     );
     assert_eq!(
@@ -246,6 +255,7 @@ async fn observers_keep_declared_order_and_deltas() {
         red9d_turn_start(json!({
             "fixture_interrupt": "first",
             "fixture_terminal": "terminal",
+            "fixture_bindings": "cleared",
             "fixture_prompt": "prompt",
             "fixture_context": "last",
         }))
@@ -288,6 +298,7 @@ async fn observer_deadline_aborts_before_pass() {
         vec![
             Kind::Interrupt,
             Kind::Terminal,
+            Kind::TaskBindings,
             Kind::TurnPrompt,
             Kind::Plan
         ]
@@ -3974,6 +3985,451 @@ async fn found_work_handoff_matches_python() {
         Kind::FoundWork,
         &after(shell.clone(), None),
         &none,
+        None,
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert!(asked.is_empty());
+}
+
+// Task-binding cleanup dispatch red. The cleanup runs on the six turn and session boundaries
+// only, after Interrupt and after Terminal where Terminal runs, before Plan
+// (workflows/observer_dispatch.py:91-107; task_tool_bindings.py:194-204).
+#[tokio::test]
+async fn task_bindings_dispatch_on_boundary_events() {
+    for (kind, expected) in [
+        (
+            HookEventType::Stop,
+            vec![Kind::Interrupt, Kind::TaskBindings, Kind::Plan],
+        ),
+        (
+            HookEventType::AfterAgent,
+            vec![Kind::Interrupt, Kind::TaskBindings, Kind::Plan],
+        ),
+        (
+            HookEventType::StopFailure,
+            vec![Kind::Interrupt, Kind::TaskBindings],
+        ),
+        (
+            HookEventType::BeforeAgent,
+            vec![
+                Kind::Interrupt,
+                Kind::Terminal,
+                Kind::TaskBindings,
+                Kind::TurnPrompt,
+                Kind::Plan,
+                Kind::Context,
+            ],
+        ),
+        (
+            HookEventType::Interrupt,
+            vec![Kind::Interrupt, Kind::TaskBindings],
+        ),
+        (
+            HookEventType::SessionEnd,
+            vec![Kind::Interrupt, Kind::TaskBindings],
+        ),
+        (
+            HookEventType::SessionStart,
+            vec![Kind::Interrupt, Kind::Terminal],
+        ),
+        (HookEventType::BeforeTool, vec![Kind::Interrupt, Kind::Plan]),
+    ] {
+        let observers = Arc::new(ScriptedObservers::default());
+        let lifecycle = subject(observers.clone());
+        let mut pass = ScriptedPass::default();
+        let _ = run_case(&lifecycle, &hook(kind), &Map::new(), &mut pass).await;
+        let order: Vec<_> = observers.reads().iter().map(|read| read.kind).collect();
+        assert_eq!(order, expected, "{kind:?}");
+    }
+}
+
+// Task-binding cleanup red. At a turn or session boundary the cleanup retires abandoned tool
+// bindings, their git operation reservations and their shell snapshots in one locked
+// mutation, then re-reads the bindings into the view (task_tool_bindings.py:185-208,
+// :382-432; git_operation_ownership.py:64-93). The re-read persists only when it differs
+// from the held value (workflows/hooks.py:688, :835-850). The helpers below run the one
+// observer kind over a scripted store and return its result, the store after it, and the
+// store calls.
+
+const TASK_BINDING_KEYS: [&str; 5] = [
+    "task_tool_bindings",
+    "task_tool_turn",
+    "git_operation_ownership",
+    "claimed_shell_snapshots",
+    "worktree_shell_calls",
+];
+
+/// The cleanup's two store calls: the locked mutation, then the bindings re-read.
+fn task_binding_store_calls() -> Vec<observer_reads::ReadCall> {
+    vec![
+        observer_reads::ReadCall::Mutate {
+            keys: TASK_BINDING_KEYS.map(String::from).to_vec(),
+        },
+        observer_reads::ReadCall::Subset {
+            keys: vec!["task_tool_bindings".into()],
+        },
+    ]
+}
+
+fn task_binding_reads(variables: serde_json::Value) -> observer_reads::ScriptedReads {
+    observer_reads::ScriptedReads {
+        stored: std::sync::Mutex::new(variables.as_object().cloned().expect("fixture object")),
+        ..Default::default()
+    }
+}
+
+fn task_binding_event(kind: HookEventType) -> gobby_workflows::event::HookEvent {
+    observer_reads::event(
+        kind,
+        gobby_workflows::event::SessionSource::Claude,
+        json!({}),
+    )
+}
+
+async fn task_binding_cleanup(
+    reads: observer_reads::ScriptedReads,
+    hook: &gobby_workflows::event::HookEvent,
+    held: &Map<String, serde_json::Value>,
+) -> (
+    ObserverResult,
+    serde_json::Value,
+    Vec<observer_reads::ReadCall>,
+) {
+    let reads = Arc::new(reads);
+    let result = observer_reads::observers(reads.clone())
+        .observe(
+            Kind::TaskBindings,
+            hook,
+            held,
+            Some(observer_reads::FIXTURE_SESSION),
+        )
+        .await;
+    let after = serde_json::Value::Object(reads.stored.lock().expect("fixture stored").clone());
+    (result, after, reads.calls())
+}
+
+/// A foreground, a background, an abandoned, a finished, a not-quite-true and a non-object
+/// binding.
+fn task_binding_mix() -> serde_json::Value {
+    json!({
+        "fixture:fg": {"pending": true},
+        "fixture:bg": {"pending": true, "background": true},
+        "fixture:gone": {"abandoned": true},
+        "fixture:done": {"pending": false},
+        "fixture:one": {"pending": 1, "background": true},
+        "fixture:odd": "not a call",
+    })
+}
+
+/// What a prompt, interrupt or turn end keeps of the mix.
+fn task_binding_survivors() -> serde_json::Value {
+    json!({
+        "fixture:bg": {"pending": true, "background": true},
+        "fixture:gone": {"abandoned": true},
+    })
+}
+
+// A pending background call crosses prompt, interrupt and turn end, and an abandoned call
+// every boundary but session end. Pending and background must be JSON true; a non-object
+// binding is dropped. Every boundary but a prompt ends the turn marker (:390-420). An
+// undeclared key is untouched. Rows after the first first execute at green.
+#[tokio::test]
+async fn task_bindings_cleanup_keeps_by_boundary() {
+    for (kind, kept, turn_kept) in [
+        (HookEventType::BeforeAgent, task_binding_survivors(), true),
+        (HookEventType::Stop, task_binding_survivors(), false),
+        (HookEventType::AfterAgent, task_binding_survivors(), false),
+        (HookEventType::StopFailure, task_binding_survivors(), false),
+        (HookEventType::Interrupt, task_binding_survivors(), false),
+        (HookEventType::SessionEnd, json!({}), false),
+    ] {
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(json!({
+                "task_tool_bindings": task_binding_mix(),
+                "task_tool_turn": {"fixture": "turn"},
+                "fixture_other": "kept",
+            })),
+            &task_binding_event(kind),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(
+            result,
+            ObserverResult::Changed(Map::from_iter([(
+                "task_tool_bindings".into(),
+                kept.clone()
+            )])),
+            "{kind:?}"
+        );
+        let mut expected = json!({"task_tool_bindings": kept, "fixture_other": "kept"});
+        if turn_kept {
+            expected["task_tool_turn"] = json!({"fixture": "turn"});
+        }
+        assert_eq!(after, expected, "{kind:?}");
+        assert_eq!(calls, task_binding_store_calls(), "{kind:?}");
+    }
+}
+
+// The re-read persists only when it differs from the held value (hooks.py:835-850): an equal
+// re-read is Unchanged though the store was cleaned, and a differing one is Changed.
+#[tokio::test]
+async fn task_bindings_cleanup_rereads_only_a_difference() {
+    let held = red9c_vars(json!({"task_tool_bindings": task_binding_survivors()}));
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &held,
+    )
+    .await;
+    assert_eq!(
+        after,
+        json!({"task_tool_bindings": task_binding_survivors()})
+    );
+    assert_eq!(calls, task_binding_store_calls());
+    assert_eq!(result, ObserverResult::Unchanged);
+
+    let held = red9c_vars(json!({"task_tool_bindings": {"fixture:stale": {"pending": true}}}));
+    let (result, _, _) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &held,
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": task_binding_survivors()}))
+    );
+}
+
+// A non-object bindings value reads as no calls: with nothing to retire nothing is written
+// and the value comes back as stored, and a turn end rewrites it as an empty map. An empty
+// store writes nothing and re-reads nothing to assign.
+#[tokio::test]
+async fn task_bindings_cleanup_non_object_and_empty_store() {
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": "fixture text"})),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": "fixture text"}))
+    );
+    assert_eq!(after, json!({"task_tool_bindings": "fixture text"}));
+    assert_eq!(calls, task_binding_store_calls());
+
+    let (result, after, _) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": "fixture text", "task_tool_turn": 1})),
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": {}}))
+    );
+    assert_eq!(after, json!({"task_tool_bindings": {}}));
+
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({})),
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(calls, task_binding_store_calls());
+    assert_eq!(after, json!({}));
+    assert_eq!(result, ObserverResult::Unchanged);
+}
+
+// Reservations of calls no kept binding owns are cancelled: a prior proof is restored, a
+// pending one with none is dropped, an idle one stays, and pending is truthy rather than JSON
+// true. A non-object entry is skipped.
+#[tokio::test]
+async fn task_bindings_cleanup_retires_operations() {
+    let live = json!({"fixture:live": {"pending": true, "background": true}});
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({
+            "task_tool_bindings": live,
+            "git_operation_ownership": {
+                "root-live": {"call_id": "live", "pending": true},
+                "root-gone": {"call_id": "gone", "pending": true},
+                "root-prior": {
+                    "call_id": "prior",
+                    "pending": "yes",
+                    "previous": {"call_id": "older", "pending": false},
+                },
+                "root-idle": {"call_id": "idle", "pending": false},
+                "root-odd": "not an entry",
+            },
+        })),
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        after["git_operation_ownership"],
+        json!({
+            "root-live": {"call_id": "live", "pending": true},
+            "root-prior": {"call_id": "older", "pending": false},
+            "root-idle": {"call_id": "idle", "pending": false},
+            "root-odd": "not an entry",
+        })
+    );
+    assert_eq!(after["task_tool_bindings"], live);
+    assert_eq!(calls, task_binding_store_calls());
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": live}))
+    );
+}
+
+// Shell snapshots keep only the live call ids, and a non-object snapshot value is left alone.
+// A retirement alone is enough to write.
+#[tokio::test]
+async fn task_bindings_cleanup_prunes_shell_snapshots() {
+    let (result, after, _) = task_binding_cleanup(
+        task_binding_reads(json!({
+            "task_tool_bindings": {"fixture:live": {"pending": true, "background": true}},
+            "claimed_shell_snapshots": {"live": 1, "old": 2},
+            "worktree_shell_calls": "not a map",
+        })),
+        &task_binding_event(HookEventType::BeforeAgent),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(after["claimed_shell_snapshots"], json!({"live": 1}));
+    assert_eq!(after["worktree_shell_calls"], json!("not a map"));
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": {
+            "fixture:live": {"pending": true, "background": true},
+        }}))
+    );
+}
+
+// A reservation without a call_id (KeyError) or with an unhashable one (TypeError) raises
+// inside the mutation: the observer fails, nothing is written and nothing is re-read.
+#[tokio::test]
+async fn task_bindings_cleanup_raising_reservation_fails() {
+    for entry in [
+        json!({"pending": true}),
+        json!({"call_id": ["x"], "pending": true}),
+    ] {
+        let variables = json!({
+            "task_tool_bindings": {"fixture:fg": {"pending": true}},
+            "git_operation_ownership": {"root": entry},
+        });
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(variables.clone()),
+            &task_binding_event(HookEventType::Stop),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Failed, "{entry}");
+        assert_eq!(after, variables, "{entry}");
+        assert_eq!(calls, task_binding_store_calls()[..1].to_vec(), "{entry}");
+    }
+}
+
+// A store that raises fails the observer: on the mutation nothing is re-read, and a failed
+// re-read comes after the cleanup was written.
+#[tokio::test]
+async fn task_bindings_cleanup_store_failure_fails() {
+    let (result, after, calls) = task_binding_cleanup(
+        observer_reads::ScriptedReads {
+            mutate: observer_reads::Read::Unavailable,
+            ..task_binding_reads(json!({"task_tool_bindings": task_binding_mix()}))
+        },
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+    assert_eq!(after, json!({"task_tool_bindings": task_binding_mix()}));
+    assert_eq!(calls, task_binding_store_calls()[..1].to_vec());
+
+    let (result, after, calls) = task_binding_cleanup(
+        observer_reads::ScriptedReads {
+            subset: observer_reads::Read::Unavailable,
+            ..task_binding_reads(json!({"task_tool_bindings": task_binding_mix()}))
+        },
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Failed);
+    assert_eq!(
+        after,
+        json!({"task_tool_bindings": task_binding_survivors()})
+    );
+    assert_eq!(calls, task_binding_store_calls());
+}
+
+// A false subagent marker does not skip the cleanup (task_tool_bindings.py:192).
+#[tokio::test]
+async fn task_bindings_cleanup_false_subagent_marker_proceeds() {
+    let mut hook = task_binding_event(HookEventType::Stop);
+    hook.metadata
+        .insert("_native_subagent_binding".into(), json!(false));
+    let (result, _, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &hook,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        observer_reads::changed(json!({"task_tool_bindings": task_binding_survivors()}))
+    );
+    assert_eq!(calls, task_binding_store_calls());
+}
+
+// Born passing: a native subagent binding is skipped (:192), any other event called directly
+// makes no store call (:194-204), and with no verified session id (ruling S2) nothing is
+// asked. Each holds at red, where the kind is still Unchanged.
+#[tokio::test]
+async fn task_bindings_cleanup_born_passing_controls() {
+    let mut subagent = task_binding_event(HookEventType::Stop);
+    subagent
+        .metadata
+        .insert("_native_subagent_binding".into(), json!(true));
+    let (result, after, calls) = task_binding_cleanup(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        &subagent,
+        &Map::new(),
+    )
+    .await;
+    assert_eq!(result, ObserverResult::Unchanged);
+    assert_eq!(after, json!({"task_tool_bindings": task_binding_mix()}));
+    assert!(calls.is_empty());
+
+    for kind in [
+        HookEventType::SessionStart,
+        HookEventType::BeforeTool,
+        HookEventType::AfterTool,
+    ] {
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+            &task_binding_event(kind),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(result, ObserverResult::Unchanged, "{kind:?}");
+        assert_eq!(
+            after,
+            json!({"task_tool_bindings": task_binding_mix()}),
+            "{kind:?}"
+        );
+        assert!(calls.is_empty(), "{kind:?}");
+    }
+
+    let (result, _, asked) = observer_reads::observe_as(
+        task_binding_reads(json!({"task_tool_bindings": task_binding_mix()})),
+        Kind::TaskBindings,
+        &task_binding_event(HookEventType::Stop),
+        &Map::new(),
         None,
     )
     .await;
