@@ -39,6 +39,62 @@ fn serve_logs_unavailable_singleton() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn s11_rejects_unverified_claim_before_startup() -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for (args, fd) in [
+        (&["serve"][..], "s11-invalid-fd"),
+        (&["schema", "version", "--json"][..], "3"),
+    ] {
+        let home = tempfile::tempdir()?;
+        let bootstrap = concat!(
+            "mode: standalone\n",
+            "daemon_port: 0\n",
+            "websocket_port: 0\n",
+            "database_url: postgresql://gobby_test@127.0.0.1:1/gobby_test\n"
+        );
+        let bootstrap_path = home.path().join("bootstrap.yaml");
+        std::fs::write(&bootstrap_path, bootstrap)?;
+        let output = Command::cargo_bin("gdaemon")?
+            .args(args)
+            .env_clear()
+            .env("GOBBY_HOME", home.path())
+            .env("GOBBY_SINGLETON_LOCK_FD", fd)
+            .env("GOBBY_SINGLETON_LOCK_ROLE", "maintenance")
+            .env("GOBBY_SINGLETON_LOCK_GENERATION", "1")
+            .current_dir(home.path())
+            .timeout(std::time::Duration::from_secs(10))
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        let fixed_diagnostic = stderr.lines().any(|line| {
+            matches!(
+                line,
+                "inherited singleton claim could not be verified"
+                    | "Error: inherited singleton claim could not be verified"
+            )
+        });
+        // The fixed refusal must precede PID, sidecar and signing-material writes.
+        let entries = std::fs::read_dir(home.path())?
+            .map(|entry| entry.map(|file| file.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let home_unchanged = entries == [std::ffi::OsString::from("bootstrap.yaml")]
+            && std::fs::read(&bootstrap_path)? == bootstrap.as_bytes();
+        if output.status.success()
+            || !fixed_diagnostic
+            || !output.stdout.is_empty()
+            || !home_unchanged
+        {
+            failures.push(format!(
+                "{args:?}: exited {}, home entries {entries:?}, stderr: {stderr}",
+                output.status
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "bad handoff:\n{}", failures.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn verify_connection_failure_is_retryable_and_redacted() -> anyhow::Result<()> {
     let output = Command::cargo_bin("gdaemon")?

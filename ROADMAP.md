@@ -280,7 +280,9 @@ claimed; S2.3 is the template.
 
 Stage 2 has started early under Lane 5: S2.1 #21557 async Postgres has
 completed #23081 pool/budget work, and S2.8 #21565 has completed #23207
-terminal-family crate work. The stage-level S1 edge remains; individual
+terminal-family crate work. S2.5 #21562 has its dormant session lookup, list,
+usage, detail and checkout reads in `gsessions` (#25994); Python serves them
+until the wave cuts. The stage-level S1 edge remains; individual
 dependency-ready work can proceed while Stage 1 is open (decision 21).
 
 Edges: `S2` ← `S1`; `S2.3` ← `S1.5`, `S2.1`;

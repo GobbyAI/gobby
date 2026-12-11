@@ -5,11 +5,11 @@ use super::pyre::{py_splitlines, py_strip};
 use regex::Regex;
 use std::sync::LazyLock;
 
-static APPLY_PATCH_FILE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static APPLY_PATCH_FILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A\*\*\* (?:Update|Add|Delete) File: (?P<path>.+)\n?\z")
         .expect("apply_patch file pattern")
 });
-static APPLY_PATCH_MOVE: LazyLock<Regex> =
+pub(crate) static APPLY_PATCH_MOVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A\*\*\* Move to: (.+)\n?\z").expect("apply_patch move pattern"));
 
 /// Python `posixpath.normpath`.

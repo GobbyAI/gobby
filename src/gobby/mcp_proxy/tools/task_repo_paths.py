@@ -366,7 +366,10 @@ def _is_same_or_descendant(
     candidate_stat: os.stat_result,
     root_stat: os.stat_result,
 ) -> bool:
-    current = candidate
+    # Climb the candidate with its `..` folded. Every component was checked to be a real
+    # directory and never a symlink, so the folded path names the same directory and its
+    # parents are the real ancestors; a lexical parent of `root/../outside` is `root`.
+    current = Path(os.path.normpath(candidate))
     current_stat = candidate_stat
     while True:
         if _same_inode(current_stat, root_stat):

@@ -1,13 +1,20 @@
 //! Terminal authority and retention exist only while the native runtime is active.
 
 #[cfg(test)]
+mod after_admission_tests;
+#[cfg(test)]
 #[path = "../tests/fixtures/host_process.rs"]
 mod host_process_fixture;
+pub(crate) mod terminal_effects;
+mod terminal_ws;
 
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::stop::budget::{T4_SERVICES, by_end};
+use crate::nodes::NativeRoutes;
+use crate::startup::StartForm;
+use crate::startup::sequence::AfterAdmissionStep;
 use crate::websocket::transport::NativeWs;
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::HubDatabaseBootstrap;
@@ -18,14 +25,18 @@ use gobby_core::family::lifecycle::{
 use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
 use gobby_terminals::family::{RouteLatch, SupervisorMode};
+use gobby_terminals::host::HostOptions;
 use gobby_terminals::write_api::{Route, TokenSlot};
+use gobby_terminals::ws::{HostAttach, TerminalHandle};
 use std::{future::Future, path::Path, sync::Arc};
+use terminal_ws::{bind_terminal_ws, serves_terminal_ws};
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
+    terminal_ws: Option<Arc<TerminalHandle>>,
     /// The families this lease activated, deactivated at stop.
     activated: Vec<ActivationEntry<FrontDoorState>>,
 }
@@ -46,6 +57,7 @@ impl ActiveServices {
         home: &Path,
         token: TokenSlot,
         families: &ProcessFamilies,
+        native_routes: &NativeRoutes,
         fence: Option<WriteFence>,
     ) -> Result<Self> {
         let mode = terminals.select(crate::front_door::routes::terminal_route(
@@ -56,8 +68,11 @@ impl ActiveServices {
             retention_stop,
             retention: None,
             terminals: None,
+            terminal_ws: None,
             activated: Vec::new(),
         };
+        let terminal_ws = serves_terminal_ws(families, mode);
+        let mut host = None;
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
             let pools =
@@ -69,12 +84,17 @@ impl ActiveServices {
                     terminals,
                     &pools.active,
                     home,
-                    &machine,
+                    (&machine, native_routes),
                     (writes, authority),
                     token,
                     &families.ctx,
                 )
                 .await?;
+            }
+            if terminal_ws {
+                host = HostOptions::from_pool(&pools.active, home, machine.clone())
+                    .await?
+                    .map(HostAttach::new);
             }
             services.retention = Some(tokio::spawn(crate::retention::run(
                 pools.active,
@@ -104,6 +124,10 @@ impl ActiveServices {
             }
         }
         services.activated = families.activation.clone();
+        if terminal_ws {
+            services.terminal_ws = bind_terminal_ws(families, host);
+        }
+        run_after_admission(&families.ctx, fence).await;
         Ok(services)
     }
 
@@ -130,6 +154,11 @@ impl ActiveServices {
         };
         let deadline = Instant::now() + FAMILY_STOP_BUDGET;
         let deadline = end.map_or(deadline, |end| deadline.min(end));
+        if let Some(lease) = self.terminal_ws.as_ref().and_then(|handle| handle.retire())
+            && by_end(Some(deadline), lease.settle()).await.is_none()
+        {
+            left("the terminal WebSocket lease")?;
+        }
         let failures = deactivate_families(&self.activated, mode, deadline).await;
         for failure in &failures {
             tracing::warn!(
@@ -224,7 +253,7 @@ async fn start_terminal_host(
     terminals: &RouteLatch,
     active: &Pool,
     home: &Path,
-    machine: &str,
+    (machine, native_routes): (&str, &NativeRoutes),
     (writes, authority): (Pool, Pool),
     token: TokenSlot,
     ctx: &FamilyContext,
@@ -234,6 +263,10 @@ async fn start_terminal_host(
     else {
         return Ok(None);
     };
+    let nodes = match native_routes {
+        NativeRoutes::Hub(nodes) => Some(Arc::clone(nodes)),
+        NativeRoutes::Standalone(_) => None,
+    };
     let family = gobby_terminals::family::TerminalFamily::new(
         terminals,
         options.clone(),
@@ -241,12 +274,33 @@ async fn start_terminal_host(
             authority,
         )),
     )
-    .with_write_route(&options, Arc::new(writes), token);
+    .with_write_route(
+        &options,
+        Arc::new(writes),
+        token,
+        machine.parse()?,
+        Arc::new(terminal_effects::NodeRuntime(nodes)),
+    );
     if let Err(error) = family.start().await {
         let line = report_terminal_host_failure(ctx, &error.to_string());
         tracing::warn!(target: "gobby.daemon", "{line}");
     }
     Ok(Some(family))
+}
+
+/// Runs the no-worker form's [`AfterAdmissionStep`] under the lifetime's admitted fence. A
+/// worker-form start, a context with no form or step, and a lifetime with no fence run nothing.
+/// The step's error is logged and never ends the lifetime.
+async fn run_after_admission(ctx: &FamilyContext, fence: Option<WriteFence>) {
+    if ctx.extension::<StartForm>().as_deref() != Some(&StartForm::NoWorker) {
+        return;
+    }
+    let (Some(step), Some(fence)) = (ctx.extension::<AfterAdmissionStep>(), fence) else {
+        return;
+    };
+    if let Err(error) = (step.0)(fence).await {
+        tracing::warn!(target: "gobby.daemon", "after-admission step failed: {error:#}");
+    }
 }
 
 /// Marks the terminal host degraded after its start failed and returns the line that
@@ -259,8 +313,12 @@ pub(crate) fn report_terminal_host_failure(ctx: &FamilyContext, error: &str) -> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use gobby_core::bootstrap::RouteBackend;
     use gobby_terminals::host::{EpochAuthority, EpochBinding, HostFailure, HostOptions};
+    use gobby_terminals::ws::TerminalLease;
+    use serde_json::Value;
     use std::{pin::Pin, time::Duration};
+    use uuid::Uuid;
 
     #[test]
     fn report_terminal_host_failure_marks_and_returns_line() {
@@ -270,6 +328,128 @@ pub(crate) mod tests {
 
         assert_eq!(line, "gdaemon terminal host: boom");
         assert!(ctx.degraded().contains("gterm_host"));
+    }
+
+    struct NoFrames;
+
+    impl gobby_core::family::FramePublisher for NoFrames {
+        fn publish_frames(
+            &self,
+            _: &Value,
+            _: Vec<String>,
+        ) -> std::result::Result<(), gobby_core::family::PublishRefused> {
+            Err(gobby_core::family::PublishRefused)
+        }
+    }
+
+    /// A process with a terminal handle, a serve pool that is never connected, and the
+    /// terminal family activated as `backend`.
+    fn terminal_process(backend: RouteBackend) -> Result<ProcessFamilies> {
+        terminal_process_with(backend, gobby_core::family::Extensions::new())
+    }
+
+    /// [`terminal_process`] with `extensions` in its context beside the terminal handle.
+    pub(super) fn terminal_process_with(
+        backend: RouteBackend,
+        mut extensions: gobby_core::family::Extensions,
+    ) -> Result<ProcessFamilies> {
+        use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
+        extensions.insert(TerminalHandle::default());
+        let pool = Pool::build(
+            "postgresql://fixture@127.0.0.1:1/fixture",
+            gobby_core::postgres_pool::PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-terminal-ws-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let family = crate::front_door::routes::FAMILIES
+            .iter()
+            .copied()
+            .find(|family| family.name() == gobby_terminals::FAMILY_NAME)
+            .context("the terminal family is registered")?;
+        Ok(ProcessFamilies {
+            ctx: FamilyContext::new(ContextParts {
+                publisher: Arc::new(NoFrames),
+                backend: None,
+                lease: None,
+                budget: None,
+                serve_pool: Some(Arc::new(pool)),
+                config,
+                home: std::path::PathBuf::new(),
+                degraded: Default::default(),
+                config_publisher,
+                startup: None,
+                extensions,
+            }),
+            activation: vec![ActivationEntry { family, backend }],
+            config_read: true,
+            start_warnings: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_terminal_lease_is_bound_at_start_and_settled_at_stop() -> Result<()> {
+        use gobby_terminals::family::WsRoutes;
+        use gobby_terminals::leases::{Error, Requester, Viewer};
+        use gobby_terminals::repository::Backend;
+        let home = tempfile::tempdir()?;
+        for (route, backend, bound) in [
+            (RouteBackend::Proxy, RouteBackend::Native, true),
+            (RouteBackend::Proxy, RouteBackend::Proxy, false),
+            // Python no longer owns the host, so the write route owns its registry.
+            (RouteBackend::Native, RouteBackend::Native, false),
+        ] {
+            let families = terminal_process(backend)?;
+            let handle = families
+                .ctx
+                .extension::<TerminalHandle>()
+                .context("the process has a terminal handle")?;
+            let mut bootstrap =
+                gobby_core::bootstrap::parse_hub_database_bootstrap("bind_host: 127.0.0.1\n")?
+                    .context("fixture bootstrap")?;
+            let name = gobby_terminals::FAMILY_NAME.to_owned();
+            bootstrap.front_door.routes.insert(name, route);
+            let latch = RouteLatch::new(route, WsRoutes::Registered)?;
+            let token = TokenSlot::default();
+            let services = ActiveServices::start(
+                &bootstrap,
+                &latch,
+                home.path(),
+                token,
+                &families,
+                &NativeRoutes::default(),
+                None,
+            )
+            .await?;
+            let lease = handle.current();
+            assert_eq!(lease.is_some(), bound, "{route:?} {backend:?}");
+            let requester = Requester {
+                connection: Uuid::from_u128(1),
+                caller: Uuid::nil(),
+            };
+            let attach = async |lease: &TerminalLease| {
+                let terminal = Uuid::from_u128(3);
+                lease
+                    .registry()
+                    .attach(terminal, requester, Viewer::Web, Backend::Native)
+                    .await
+            };
+            if let Some(lease) = &lease {
+                attach(lease).await?;
+            }
+            services.stop(false, None).await?;
+            assert!(handle.current().is_none(), "{route:?} {backend:?}");
+            if let Some(lease) = lease {
+                assert!(matches!(attach(&lease).await, Err(Error::AdmissionClosed)));
+                assert!(
+                    lease.registry().close_admission().await.is_empty(),
+                    "the stop finalized the live attachment"
+                );
+            }
+        }
+        Ok(())
     }
 
     struct EmptyAuthority;
@@ -348,6 +528,7 @@ pub(crate) mod tests {
             retention_stop: watch::channel(false).0,
             retention,
             terminals,
+            terminal_ws: None,
             activated: Vec::new(),
         }
     }

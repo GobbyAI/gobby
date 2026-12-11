@@ -355,8 +355,21 @@ pub(super) fn overlay_all(
 /// that is not an object, is wrapped with its error snippet; a failed object answers itself
 /// with `success` false; a success that does not report `success: true` is wrapped.
 pub(super) fn shaped(context: &FamilyContext, result: Value, tool_result: bool) -> Value {
+    let failed = classify_raw_tool_result(&result).status == ToolOutcomeStatus::Failed;
+    count(
+        context,
+        if failed {
+            Counter::Failed
+        } else {
+            Counter::Succeeded
+        },
+    );
+    shape(result, tool_result)
+}
+
+/// [`shaped`] without the counters, for replays that compare a route's answer.
+pub(crate) fn shape(result: Value, tool_result: bool) -> Value {
     if classify_raw_tool_result(&result).status == ToolOutcomeStatus::Failed {
-        count(context, Counter::Failed);
         return match result {
             Value::Object(mut failed) if !tool_result => {
                 failed.insert("success".into(), Value::Bool(false));
@@ -369,7 +382,6 @@ pub(super) fn shaped(context: &FamilyContext, result: Value, tool_result: bool) 
             }),
         };
     }
-    count(context, Counter::Succeeded);
     if result.get("success") == Some(&Value::Bool(true)) && !tool_result {
         return result;
     }

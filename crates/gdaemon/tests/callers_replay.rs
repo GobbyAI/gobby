@@ -36,7 +36,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -1232,7 +1232,7 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
             for claim in family.route_claims() {
                 // An upgrade row that names no path takes every WebSocket upgrade; a signed route
                 // is never one, so only a row naming a path is read for upgrades.
-                let names_path = !matches!(claim.path, PathMatch::Any);
+                let names_path = claim.path.names_path();
                 if claim.matches(&method, route, false)
                     || (names_path && claim.matches(&method, route, true))
                 {
@@ -1342,7 +1342,7 @@ fn unbound_grant_claims(
                 claimed.push((family.name(), path, "preflight"));
             }
             for claim in family.route_claims() {
-                let names_path = !matches!(claim.path, PathMatch::Any);
+                let names_path = claim.path.names_path();
                 if claim.matches(&method, path, false)
                     || (names_path && claim.matches(&method, path, true))
                 {

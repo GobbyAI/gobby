@@ -24,6 +24,7 @@ from gobby.cli.daemon_singleton import (
 from gobby.cli.exposure_config import read_exposure_config
 from gobby.config.bootstrap import BootstrapConfigError, load_bootstrap, node_daemon_refusal
 from gobby.config.logging import RUNTIME_LOG_FILENAME, resolved_log_path
+from gobby.paths import get_package_root
 from gobby.runner_pid_file import cancel_service_reservation, convert_held_claim_to_reservation
 from gobby.ui_exposure import reconcile_exposures
 from gobby.utils.dependency_requirements import (
@@ -303,6 +304,7 @@ def _launch_direct_runner(
 
     env = os.environ.copy()
     env["GOBBY_HOME"] = str(gobby_dir)
+    env["GOBBY_PACKAGE_WEB_DIR"] = str(get_package_root() / "ui" / "web")
     env["GOBBY_SERVICE_LAUNCH"] = "1"
     env["GOBBY_BACKEND_COMMAND"] = json.dumps(backend_command)
     env.pop("GOBBY_SINGLETON_LOCK_FD", None)

@@ -1,0 +1,560 @@
+//! Parity tests for the shared daemon Git runner (`src/gobby/utils/daemon_git.py`).
+//!
+//! Per OS: the process fixtures are POSIX shell scripts on a temporary PATH, so this
+//! target runs on macOS and Linux. The Windows direct-child leg is unproven here and
+//! is recorded for post-port smoke.
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gobby_core::daemon_git::{
+    DaemonGit, GIT_OPTIONAL_LOCKS_ENV, GitOutcome, GitRequest, MAX_STREAM_STDERR_BYTES,
+    STREAM_CHUNK_BYTES, SpawnFailure, spawn_environment,
+};
+
+/// Python's unreaped-child grace (`daemon_git.py:86`), used as the test's wait bound.
+const REAP_GRACE: Duration = Duration::from_secs(3);
+const LONG: Duration = Duration::from_secs(30);
+
+const FAKE_GIT: &str = r#"#!/bin/sh
+dir="$GOBBY_PROBE_DIR"
+echo "$$" >> "$dir/spawns"
+case "$3" in
+  probe)
+    for arg in "$@"; do printf '%s\n' "$arg"; done > "$dir/argv"
+    printf '%s' "${GIT_OPTIONAL_LOCKS-unset}" > "$dir/optional_locks"
+    printf '%s' "${GOBBY_PROBE_VALUE-unset}" > "$dir/probe_value"
+    printf '%s' "${GOBBY_BASE_ONLY-unset}" > "$dir/base_only"
+    pwd -P > "$dir/pwd"
+    ;;
+  fail)
+    printf 'boom\n' >&2
+    exit 3
+    ;;
+  bytes|bytesfail)
+    /usr/bin/yes abcdefg | /usr/bin/head -c 204800
+    /usr/bin/yes e | /usr/bin/head -c 70000 >&2
+    [ "$3" = bytesfail ] && exit 4
+    ;;
+  echo)
+    /bin/cat
+    ;;
+  sleep)
+    /bin/sleep 30 &
+    echo "$!" > "$dir/grandchild"
+    echo "$$" > "$dir/leader"
+    wait
+    ;;
+  detach)
+    /bin/sleep 30 &
+    echo "$!" > "$dir/grandchild"
+    echo "$$" > "$dir/leader"
+    ;;
+esac
+exit 0
+"#;
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    bin: PathBuf,
+    probe: PathBuf,
+    repo: PathBuf,
+    empty: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("temp dir");
+        let bin = root.path().join("bin");
+        let probe = root.path().join("probe");
+        let repo = root.path().join("repo");
+        let empty = root.path().join("empty");
+        for dir in [&bin, &probe, &repo, &empty] {
+            std::fs::create_dir(dir).expect("fixture dir");
+        }
+        let git = bin.join("git");
+        std::fs::write(&git, FAKE_GIT).expect("fake git");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        Self {
+            _root: root,
+            bin,
+            probe,
+            repo,
+            empty,
+        }
+    }
+
+    fn base(&self, extra: &[(&str, &str)]) -> DaemonGit {
+        let mut vars = vec![
+            (OsString::from("PATH"), self.bin.clone().into_os_string()),
+            (
+                OsString::from("GOBBY_PROBE_DIR"),
+                self.probe.clone().into_os_string(),
+            ),
+        ];
+        vars.extend(
+            extra
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        DaemonGit::with_environment(vars)
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.probe.join(name))
+            .unwrap_or_else(|error| panic!("probe file {name}: {error}"))
+    }
+
+    fn spawn_count(&self) -> usize {
+        std::fs::read_to_string(self.probe.join("spawns"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+}
+
+fn request(cwd: impl Into<PathBuf>, args: &[&str], timeout: Duration) -> GitRequest {
+    GitRequest::new(cwd, args.iter().copied(), timeout)
+}
+
+fn value<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.to_str().expect("utf-8 env value"))
+}
+
+fn exited_ok(outcome: &GitOutcome) -> bool {
+    matches!(outcome, GitOutcome::Exited { code: 0, .. })
+}
+
+/// Compare an exit without dumping large byte buffers on failure.
+fn check_exited(outcome: &GitOutcome, code: i32, stdout: &[u8], stderr: &[u8]) {
+    let GitOutcome::Exited {
+        code: actual,
+        stdout: out,
+        stderr: err,
+    } = outcome
+    else {
+        panic!("expected exit {code}: {outcome:?}");
+    };
+    assert_eq!(*actual, code);
+    assert!(
+        out == stdout,
+        "stdout {} bytes, expected {}",
+        out.len(),
+        stdout.len()
+    );
+    assert!(
+        err == stderr,
+        "stderr {} bytes, expected {}",
+        err.len(),
+        stderr.len()
+    );
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks whether `pid` exists; it delivers nothing.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+async fn wait_dead(pid: i32) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < REAP_GRACE {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    !pid_alive(pid)
+}
+
+async fn wait_for_file(path: &Path) -> String {
+    let start = Instant::now();
+    while start.elapsed() < LONG {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && text.ends_with('\n')
+        {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} never appeared", path.display());
+}
+
+#[tokio::test]
+async fn git_argv_cwd_and_env_match_python() {
+    let fx = Fixture::new();
+    let git = fx.base(&[
+        ("GOBBY_PROBE_VALUE", "inherited"),
+        ("GOBBY_BASE_ONLY", "1"),
+        (GIT_OPTIONAL_LOCKS_ENV, "1"),
+    ]);
+
+    // Inherited environment: `git -C <abspath cwd> args`, no shell and no chdir
+    // (daemon_git.py:104-131, 325-329).
+    let outcome = git
+        .run(request(&fx.repo, &["probe", "--flag", "a b"], LONG))
+        .await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    let repo = fx.repo.to_str().unwrap();
+    assert_eq!(fx.read("argv"), format!("-C\n{repo}\nprobe\n--flag\na b\n"));
+    assert_eq!(fx.read("optional_locks"), "0");
+    assert_eq!(fx.read("probe_value"), "inherited");
+    let parent = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert_eq!(fx.read("pwd").trim_end(), parent.to_str().unwrap());
+
+    // A relative cwd becomes os.path.abspath(cwd), normalized but not resolved.
+    let outcome = git.run(request("tests/../src", &["probe"], LONG)).await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    let expected = std::env::current_dir().unwrap().join("src");
+    assert_eq!(
+        fx.read("argv"),
+        format!("-C\n{}\nprobe\n", expected.to_str().unwrap())
+    );
+
+    // A trusted explicit environment replaces the inherited one and still disables
+    // optional locks (V1).
+    let explicit = request(&fx.repo, &["probe"], LONG).with_env([
+        ("PATH", fx.bin.to_str().unwrap()),
+        ("GOBBY_PROBE_DIR", fx.probe.to_str().unwrap()),
+        ("GOBBY_PROBE_VALUE", "explicit"),
+    ]);
+    let outcome = git.run(explicit).await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    assert_eq!(fx.read("optional_locks"), "0");
+    assert_eq!(fx.read("probe_value"), "explicit");
+    assert_eq!(fx.read("base_only"), "unset");
+    assert_eq!(fx.spawn_count(), 3);
+
+    // The pure policy: PATH fallback only when git does not resolve (git.py:139-153).
+    let empty = fx.empty.to_str().unwrap();
+    let os = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    };
+    let fallback = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+    let env = spawn_environment(
+        &os(&[("PATH", &format!("{empty}::{empty}")), ("KEEP", "k")]),
+        None,
+    );
+    assert_eq!(
+        value(&env, "PATH"),
+        Some(format!("{empty}:{empty}:{fallback}").as_str())
+    );
+    assert_eq!(value(&env, "KEEP"), Some("k"));
+    assert_eq!(value(&env, GIT_OPTIONAL_LOCKS_ENV), Some("0"));
+    // An empty PATH never resolves (`shutil.which` returns None for PATH=''). An absent
+    // PATH searches CS_PATH instead, so it is not this case.
+    let env = spawn_environment(&os(&[("PATH", ""), ("KEEP", "k")]), None);
+    assert_eq!(value(&env, "PATH"), Some(fallback));
+    let bin = fx.bin.to_str().unwrap();
+    let env = spawn_environment(&os(&[("PATH", bin), (GIT_OPTIONAL_LOCKS_ENV, "1")]), None);
+    assert_eq!(value(&env, "PATH"), Some(bin));
+    assert_eq!(value(&env, GIT_OPTIONAL_LOCKS_ENV), Some("0"));
+    let explicit = os(&[("PATH", empty), ("ONLY", "e")]);
+    let env = spawn_environment(&os(&[("PATH", bin), ("KEEP", "k")]), Some(&explicit));
+    assert_eq!(value(&env, "PATH"), Some(empty));
+    assert_eq!(value(&env, "ONLY"), Some("e"));
+    assert_eq!(value(&env, "KEEP"), None);
+    assert_eq!(value(&env, GIT_OPTIONAL_LOCKS_ENV), Some("0"));
+}
+
+#[tokio::test]
+async fn git_missing_cwd_has_distinct_mapping() {
+    let fx = Fixture::new();
+    let git = fx.base(&[]);
+    let outcome = git.run(request(&fx.repo, &["fail"], LONG)).await;
+    assert_eq!(
+        outcome,
+        GitOutcome::Exited {
+            code: 3,
+            stdout: Vec::new(),
+            stderr: b"boom\n".to_vec(),
+        }
+    );
+    assert_eq!(fx.spawn_count(), 1);
+
+    // A missing directory, or a path that is not one, never spawns (daemon_git.py:118-120).
+    let missing = fx.repo.join("absent");
+    let outcome = git.run(request(&missing, &["probe"], LONG)).await;
+    let GitOutcome::SpawnFailed(failure) = outcome else {
+        panic!("missing cwd: {outcome:?}");
+    };
+    assert_eq!(failure, SpawnFailure::MissingCwd(missing.clone()));
+    assert_eq!(
+        failure.to_string(),
+        format!(
+            "[Errno 2] No such file or directory: '{}'",
+            missing.display()
+        )
+    );
+    let file = fx.repo.join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let outcome = git.run(request(&file, &["probe"], LONG)).await;
+    assert_eq!(
+        outcome,
+        GitOutcome::SpawnFailed(SpawnFailure::MissingCwd(file))
+    );
+
+    // Missing Git is distinct; an explicit env gets no PATH fallback (git.py:139-142).
+    let no_git = request(&fx.repo, &["probe"], LONG).with_env([
+        ("PATH", fx.empty.to_str().unwrap()),
+        ("GOBBY_PROBE_DIR", fx.probe.to_str().unwrap()),
+    ]);
+    let outcome = git.run(no_git.clone()).await;
+    let GitOutcome::SpawnFailed(failure) = outcome else {
+        panic!("missing git: {outcome:?}");
+    };
+    assert_eq!(failure, SpawnFailure::MissingExecutable("git".into()));
+    assert_eq!(
+        failure.to_string(),
+        "[Errno 2] No such file or directory: 'git'"
+    );
+
+    // The cwd check precedes executable resolution.
+    let both = GitRequest {
+        cwd: missing.clone(),
+        ..no_git
+    };
+    assert_eq!(
+        git.run(both).await,
+        GitOutcome::SpawnFailed(SpawnFailure::MissingCwd(missing))
+    );
+    let stream = git
+        .stream_bytes(request(fx.repo.join("absent"), &["bytes"], LONG), |_| {
+            Ok::<(), ()>(())
+        })
+        .await;
+    assert_eq!(
+        stream,
+        Ok(GitOutcome::SpawnFailed(SpawnFailure::MissingCwd(
+            fx.repo.join("absent")
+        )))
+    );
+    assert_eq!(fx.spawn_count(), 1);
+}
+
+#[tokio::test]
+async fn git_stream_and_stderr_limits_match_python() {
+    let fx = Fixture::new();
+    let git = fx.base(&[]);
+    let stdout: Vec<u8> = b"abcdefg\n".iter().copied().cycle().take(204_800).collect();
+    let stderr: Vec<u8> = b"e\n".iter().copied().cycle().take(70_000).collect();
+
+    // `run` returns complete output and feeds stdin (daemon_git.py:621-662).
+    let outcome = git.run(request(&fx.repo, &["bytes"], LONG)).await;
+    check_exited(&outcome, 0, &stdout, &stderr);
+    let echo = request(&fx.repo, &["echo"], LONG).with_stdin(b"hello\n".to_vec());
+    let outcome = git.run(echo).await;
+    assert_eq!(
+        outcome,
+        GitOutcome::Exited {
+            code: 0,
+            stdout: b"hello\n".to_vec(),
+            stderr: Vec::new(),
+        }
+    );
+
+    // `stream_bytes` spools, then delivers 64 KiB chunks and keeps 64 KiB of stderr
+    // (daemon_git.py:665-730).
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let outcome = git
+        .stream_bytes(request(&fx.repo, &["bytes"], LONG), |chunk| {
+            chunks.push(chunk.to_vec());
+            Ok::<(), ()>(())
+        })
+        .await
+        .expect("consumer accepts");
+    check_exited(&outcome, 0, &[], &stderr[..MAX_STREAM_STDERR_BYTES]);
+    let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+    assert_eq!(
+        sizes,
+        [
+            STREAM_CHUNK_BYTES,
+            STREAM_CHUNK_BYTES,
+            STREAM_CHUNK_BYTES,
+            8_192
+        ]
+    );
+    assert!(chunks.concat() == stdout, "streamed bytes differ");
+
+    // A nonzero exit consumes nothing and keeps the capped stderr.
+    let mut calls = 0;
+    let outcome = git
+        .stream_bytes(request(&fx.repo, &["bytesfail"], LONG), |_| {
+            calls += 1;
+            Ok::<(), ()>(())
+        })
+        .await
+        .expect("consumer is never called");
+    check_exited(&outcome, 4, &[], &stderr[..MAX_STREAM_STDERR_BYTES]);
+    assert_eq!(calls, 0);
+
+    // A consumer error stops delivery and reaches the caller.
+    let mut calls = 0;
+    let outcome = git
+        .stream_bytes(request(&fx.repo, &["bytes"], LONG), |_| {
+            calls += 1;
+            Err("stop")
+        })
+        .await;
+    assert_eq!(outcome, Err("stop"));
+    assert_eq!(calls, 1);
+    // Two `run` calls and three `stream_bytes` calls each spawn once.
+    assert_eq!(fx.spawn_count(), 5);
+}
+
+#[tokio::test]
+async fn git_timeout_cancellation_and_reaping_match_python() {
+    let fx = Fixture::new();
+    let git = fx.base(&[]);
+
+    // Timeout kills the owned process group and reaps the leader before returning
+    // (daemon_git.py:557-590, 776-789).
+    let timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    let outcome = git.run(request(&fx.repo, &["sleep"], timeout)).await;
+    let elapsed = started.elapsed();
+    let GitOutcome::TimedOut {
+        timeout: reported,
+        stderr,
+    } = outcome
+    else {
+        panic!("timeout: {outcome:?}");
+    };
+    assert_eq!(reported, timeout);
+    let leader: i32 = fx.read("leader").trim().parse().unwrap();
+    let grandchild: i32 = fx.read("grandchild").trim().parse().unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "Git timed out: phase=running pid={leader} elapsed_seconds="
+        )),
+        "{stderr}"
+    );
+    for field in [" spawn_seconds=", " running_seconds=", " cleanup_seconds="] {
+        assert!(stderr.contains(field), "{stderr}");
+    }
+    assert!(
+        elapsed >= timeout && elapsed < timeout + REAP_GRACE,
+        "{elapsed:?}"
+    );
+    assert!(!pid_alive(leader), "leader {leader} not reaped");
+    assert!(
+        wait_dead(grandchild).await,
+        "grandchild {grandchild} survived"
+    );
+
+    // A non-positive timeout returns at once and never spawns (daemon_git.py:322-323).
+    let spawns = fx.spawn_count();
+    let outcome = git.run(request(&fx.repo, &["sleep"], Duration::ZERO)).await;
+    assert_eq!(
+        outcome,
+        GitOutcome::TimedOut {
+            timeout: Duration::ZERO,
+            stderr: String::new(),
+        }
+    );
+    let outcome = git
+        .stream_bytes(request(&fx.repo, &["bytes"], Duration::ZERO), |_| {
+            Ok::<(), ()>(())
+        })
+        .await;
+    assert_eq!(
+        outcome,
+        Ok(GitOutcome::TimedOut {
+            timeout: Duration::ZERO,
+            stderr: String::new(),
+        })
+    );
+    assert_eq!(fx.spawn_count(), spawns);
+
+    // Caller cancellation kills and reaps the group (daemon_git.py:596-605).
+    std::fs::remove_file(fx.probe.join("leader")).unwrap();
+    std::fs::remove_file(fx.probe.join("grandchild")).unwrap();
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(1),
+        git.run(request(&fx.repo, &["sleep"], LONG)),
+    )
+    .await;
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    let leader: i32 = wait_for_file(&fx.probe.join("leader"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let grandchild: i32 = wait_for_file(&fx.probe.join("grandchild"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wait_dead(leader).await,
+        "leader {leader} survived cancellation"
+    );
+    assert!(
+        wait_dead(grandchild).await,
+        "grandchild {grandchild} survived cancellation"
+    );
+}
+
+/// `communicate` owns the child until both pipes close (daemon_git.py:637-641). When the
+/// leader exits and a descendant keeps its inherited pipes, the deadline and caller
+/// cancellation still kill the owned group.
+#[tokio::test]
+async fn git_pipe_holders_stay_owned_until_the_pipes_close() {
+    let fx = Fixture::new();
+    let git = fx.base(&[]);
+
+    let timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    let outcome = git.run(request(&fx.repo, &["detach"], timeout)).await;
+    let elapsed = started.elapsed();
+    let GitOutcome::TimedOut {
+        timeout: reported,
+        stderr,
+    } = outcome
+    else {
+        panic!("timeout: {outcome:?}");
+    };
+    assert_eq!(reported, timeout);
+    let leader: i32 = fx.read("leader").trim().parse().unwrap();
+    let grandchild: i32 = fx.read("grandchild").trim().parse().unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "Git timed out: phase=running pid={leader} elapsed_seconds="
+        )),
+        "{stderr}"
+    );
+    assert!(
+        elapsed >= timeout && elapsed < timeout + REAP_GRACE,
+        "{elapsed:?}"
+    );
+    assert!(!pid_alive(leader), "leader {leader} not reaped");
+    assert!(
+        wait_dead(grandchild).await,
+        "grandchild {grandchild} survived the deadline"
+    );
+
+    std::fs::remove_file(fx.probe.join("leader")).unwrap();
+    std::fs::remove_file(fx.probe.join("grandchild")).unwrap();
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(1),
+        git.run(request(&fx.repo, &["detach"], LONG)),
+    )
+    .await;
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    let grandchild: i32 = wait_for_file(&fx.probe.join("grandchild"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wait_dead(grandchild).await,
+        "grandchild {grandchild} survived cancellation"
+    );
+}

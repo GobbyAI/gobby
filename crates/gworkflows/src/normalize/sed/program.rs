@@ -98,11 +98,30 @@ fn skip(program: &[char], index: &mut usize, set: &str) {
     }
 }
 
+/// What a program's executed commands do (`SedExecution`), over both regex readings.
+#[derive(Debug, Default)]
+pub(crate) struct SedExecution {
+    /// Shell commands run by `e command` and by a literal `s///e` replacement, once each.
+    pub(crate) commands: Vec<String>,
+    /// An executed command reads the pattern space.
+    pub(crate) reads_pattern: bool,
+    /// An `s///e` runs text this reading cannot know.
+    pub(crate) unknown_execution: bool,
+    pub(crate) substitutes: bool,
+    pub(crate) pattern_modified: bool,
+}
+
 /// Destinations and whether any program behavior remains unproven.
 ///
 /// File arguments consume the rest of their line, including semicolons. Ambiguous
-/// grammar and executable `e` commands fail closed.
-fn program_write_paths(program: &[char], regex_brackets: bool, bsd: bool) -> (Vec<String>, bool) {
+/// grammar and executable `e` commands fail closed, unless `execution` collects what
+/// executed commands do.
+fn program_write_paths(
+    program: &[char],
+    regex_brackets: bool,
+    bsd: bool,
+    mut execution: Option<&mut SedExecution>,
+) -> (Vec<String>, bool) {
     let mut paths: Vec<String> = Vec::new();
     let mut index = 0;
     while index < program.len() {
@@ -130,6 +149,11 @@ fn program_write_paths(program: &[char], regex_brackets: bool, bsd: bool) -> (Ve
         index += 1;
         let mut command = command;
         if "{}dDgGhHnNpPxz=F".contains(command) {
+            if let Some(execution) = execution.as_deref_mut()
+                && "gGhHNxz".contains(command)
+            {
+                execution.pattern_modified = true;
+            }
             continue;
         }
         if command == '#' {
@@ -142,26 +166,62 @@ fn program_write_paths(program: &[char], regex_brackets: bool, bsd: bool) -> (Ve
             }
             let delimiter = program[index];
             index += 1;
-            for section in 0..2 {
+            let mut sections = [String::new(), String::new()];
+            for (section, slot) in sections.iter_mut().enumerate() {
                 let brackets = regex_brackets && command == 's' && section == 0;
+                let begin = index;
                 let Some(end) = delimited_end(program, index, delimiter, brackets) else {
                     return (paths, !bsd);
                 };
+                *slot = text(program, begin, end - 1);
                 index = end;
             }
             if command == 'y' {
+                if let Some(execution) = execution.as_deref_mut() {
+                    execution.pattern_modified = true;
+                }
                 continue;
             }
+            let [pattern, replacement] = sections;
+            let flags_start = index;
+            let mut executes = false;
             while index < program.len() && !";\n}".contains(program[index]) {
                 let flag = program[index];
                 if flag == 'w' {
                     break;
                 }
-                // Without an execution collector an `e` flag stays unproven.
-                if flag == 'e' || (!py_isdigit(flag) && !"gpIiMm \t".contains(flag)) {
+                if flag == 'e' {
+                    // Without an execution collector an `e` flag stays unproven.
+                    let Some(execution) = execution.as_deref_mut() else {
+                        return (paths, !bsd);
+                    };
+                    executes = true;
+                    execution.substitutes = true;
+                    if replacement.contains(['&', '\\']) {
+                        execution.unknown_execution = true;
+                    } else {
+                        execution.commands.push(replacement.clone());
+                    }
+                    execution.reads_pattern |= pattern != "^.*$";
+                    index += 1;
+                    continue;
+                }
+                if !py_isdigit(flag) && !"gpIiMm \t".contains(flag) {
                     return (paths, !bsd);
                 }
                 index += 1;
+            }
+            if let Some(execution) = execution.as_deref_mut() {
+                if executes
+                    && program[flags_start..index]
+                        .iter()
+                        .any(|&flag| "Mm".contains(flag))
+                {
+                    execution.unknown_execution = true;
+                }
+                if !executes {
+                    execution.pattern_modified = true;
+                }
             }
             if program.get(index) != Some(&'w') {
                 continue;
@@ -227,7 +287,21 @@ fn program_write_paths(program: &[char], regex_brackets: bool, bsd: bool) -> (Ve
                     index += 1;
                 }
             }
-            'e' => return (paths, !bsd),
+            'e' => {
+                let Some(execution) = execution.as_deref_mut() else {
+                    return (paths, !bsd);
+                };
+                let end = line_end(program, index);
+                let operand = text(program, index, end);
+                let operand = operand.trim_matches(py_isspace);
+                // An empty operand executes the pattern space; keep a semicolon suffix
+                // conservatively as pattern execution too.
+                execution.reads_pattern |= operand.is_empty() || operand.starts_with(';');
+                if !operand.is_empty() {
+                    execution.commands.push(operand.to_owned());
+                }
+                index = end;
+            }
             // Unsupported command letters fail during compilation. Keep any earlier w
             // targets (BSD may open them while compiling), but execution cannot reach
             // later commands. A literal file word such as f.py is not a script.
@@ -240,10 +314,22 @@ fn program_write_paths(program: &[char], regex_brackets: bool, bsd: bool) -> (Ve
 /// Union GNU and BSD regex readings; either unproven reading fails closed.
 pub(crate) fn sed_write_paths(program: &str, bsd: bool) -> (Vec<String>, bool) {
     let program: Vec<char> = program.chars().collect();
-    let (plain, plain_unknown) = program_write_paths(&program, false, bsd);
-    let (bracket, bracket_unknown) = program_write_paths(&program, true, bsd);
+    let (plain, plain_unknown) = program_write_paths(&program, false, bsd, None);
+    let (bracket, bracket_unknown) = program_write_paths(&program, true, bsd, None);
     (
         unique(plain.into_iter().chain(bracket)),
         plain_unknown || bracket_unknown,
     )
+}
+
+/// What `program`'s executed commands do under either regex reading (`sed_execution`).
+pub(crate) fn sed_execution(program: &str) -> SedExecution {
+    let program: Vec<char> = program.chars().collect();
+    let mut execution = SedExecution::default();
+    for brackets in [false, true] {
+        program_write_paths(&program, brackets, false, Some(&mut execution));
+    }
+    execution.commands = unique(std::mem::take(&mut execution.commands));
+    execution.unknown_execution |= execution.substitutes && execution.pattern_modified;
+    execution
 }

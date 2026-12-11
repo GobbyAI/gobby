@@ -87,6 +87,155 @@ def _rust_pid_claim_peer() -> Path:
     return target / "debug/examples/pid_claim_fixture"
 
 
+_S11_FD = "GOBBY_SINGLETON_LOCK_FD"
+_S11_ROLE = "GOBBY_SINGLETON_LOCK_ROLE"
+_S11_GENERATION = "GOBBY_SINGLETON_LOCK_GENERATION"
+_S11_REFUSAL = b"inherited singleton claim could not be verified"
+_S11_DEADLINE = 10
+_S11_UNIX = pytest.mark.skipif(os.name != "posix", reason="requires Unix descriptor passing")
+
+
+def _s11_peer(
+    pid_file: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    pass_fds: tuple[int, ...] = (),
+    relay: bool = False,
+) -> subprocess.Popen[bytes]:
+    peer = _rust_pid_claim_peer()
+    assert peer.is_file(), "build the Rust pid_claim_fixture example before these tests"
+    command = [str(peer), str(pid_file), *args]
+    if relay:
+        # An intermediate process can pass the description but is not the recorded holder.
+        command = [
+            sys.executable,
+            "-I",
+            "-c",
+            "import os, subprocess, sys; "
+            "sys.exit(subprocess.call(sys.argv[1:], "
+            "pass_fds=(int(os.environ['GOBBY_SINGLETON_LOCK_FD']),)))",
+            *command,
+        ]
+    return subprocess.Popen(  # nosec B603 - the isolated test peer requires pass_fds
+        command,
+        env={"GOBBY_HOME": str(pid_file.parent), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        | (env or {}),
+        pass_fds=pass_fds,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+
+
+def _s11_line(child: subprocess.Popen[bytes]) -> bytes:
+    assert child.stdout is not None
+    ready, _, _ = select.select([child.stdout], [], [], _S11_DEADLINE)
+    assert ready, "fixture did not reach its barrier"
+    return child.stdout.readline()
+
+
+def _s11_ready(child: subprocess.Popen[bytes]) -> bytes:
+    line = _s11_line(child)
+    if not line:
+        _, errors = child.communicate(timeout=_S11_DEADLINE)
+        assert line.startswith(b"ready "), errors.decode()
+    assert line.startswith(b"ready "), line
+    return line
+
+
+def _s11_lock_path(pid_file: Path) -> Path:
+    return pid_file.with_name(f"{pid_file.name}.lock")
+
+
+def _s11_proof(fd: int, generation: int) -> dict[str, str]:
+    return {_S11_FD: str(fd), _S11_ROLE: "maintenance", _S11_GENERATION: str(generation)}
+
+
+def _s11_assert_busy(path: Path) -> None:
+    import fcntl
+
+    with path.open("rb+") as separate, pytest.raises(BlockingIOError):
+        fcntl.flock(separate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _s11_snapshot(paths: tuple[Path, ...]) -> tuple[tuple[str, bytes | str], ...]:
+    snapshots: list[tuple[str, bytes | str]] = []
+    for path in paths:
+        if path.is_symlink():
+            snapshots.append(("symlink", os.readlink(path)))
+        elif path.is_dir():
+            snapshots.append(("directory", b""))
+        elif path.exists():
+            snapshots.append(("file", path.read_bytes()))
+        else:
+            snapshots.append(("absent", b""))
+    return tuple(snapshots)
+
+
+def _s11_refused(child: subprocess.Popen[bytes], stdout: bytes, stderr: bytes) -> None:
+    assert child.returncode != 0, (stdout, stderr)
+    assert stdout == b""
+    assert stderr.rstrip(b"\n") in (_S11_REFUSAL, b"Error: " + _S11_REFUSAL), stderr
+
+
+@_S11_UNIX
+@pytest.mark.parametrize("inherit", [False, True], ids=["fresh", "inherited-wide-generation"])
+def test_s11_adopts_python_claim_and_seals_descendants(tmp_path: Path, inherit: bool) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    reader, writer = os.pipe()
+    descendant = None
+    child = None
+    try:
+        with ExitStack() as stack:
+            env = {}
+            pass_fds: tuple[int, ...] = (reader,)
+            generation = 0
+            producer = None
+            if inherit:
+                producer = claim_pid_file(pid_file, role="maintenance")
+                assert producer is not None
+                stack.callback(producer.release)
+                record = decode_record(lock_path.read_bytes())
+                assert record is not None
+                generation = 2**64
+                lock_path.write_bytes(encode_record({**record, "generation": generation}))
+                env = producer.inherit_environment() | {
+                    _S11_ROLE: "maintenance",
+                    _S11_GENERATION: str(generation),
+                }
+                pass_fds += (producer.fileno(),)
+            child = _s11_peer(pid_file, "descendant", str(reader), env=env, pass_fds=pass_fds)
+            _s11_ready(child)
+            descendant_line = _s11_line(child).split()
+            assert descendant_line[0:1] == [b"descendant"]
+            descendant = psutil.Process(int(descendant_line[1]))
+            assert _s11_line(child) == b"barrier\n"
+            if producer is not None:
+                producer.detach()
+            _s11_assert_busy(lock_path)
+            adopted = decode_record(lock_path.read_bytes())
+            assert adopted is not None
+            assert adopted["role"] == adopted["state"] == "daemon"
+            assert adopted["pid"] == child.pid
+            assert adopted["generation"] == generation + 1
+            assert int(pid_file.read_bytes()) == child.pid
+            output, errors = child.communicate(timeout=_S11_DEADLINE)
+            assert child.returncode == 0, (output, errors)
+            assert descendant.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+            replacement = claim_pid_file(pid_file)
+            assert replacement is not None
+            replacement.release()
+    finally:
+        os.close(reader)
+        os.close(writer)
+        if child is not None:
+            child.communicate(timeout=_S11_DEADLINE)
+        if descendant is not None:
+            descendant.wait(timeout=_S11_DEADLINE)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Rust flock capability is Unix-only")
 @pytest.mark.parametrize("role", ["daemon", "maintenance"])
 def test_probe_reports_gdaemon_claim(tmp_path: Path, role: str) -> None:
@@ -131,6 +280,34 @@ def test_probe_reports_gdaemon_claim(tmp_path: Path, role: str) -> None:
         child.communicate(timeout=10)
 
 
+@_S11_UNIX
+def test_s11_service_reservation_stays_separate_from_direct_inheritance(tmp_path: Path) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    reservation = reserve_service_start(pid_file, backend="launchd")
+    nonce_path = Path(reservation.nonce_path)
+    paths = (pid_file, _s11_lock_path(pid_file), nonce_path)
+    service = {"GOBBY_SERVICE_LAUNCH": "1", "GOBBY_SERVICE_NONCE": reservation.nonce_path}
+    try:
+        before = _s11_snapshot(paths)
+        conflict = _s11_peer(pid_file, env=service | _s11_proof(2**30, 1))
+        output, errors = conflict.communicate(timeout=_S11_DEADLINE)
+        assert _s11_snapshot(paths) == before
+        _s11_refused(conflict, output, errors)
+        request = _s11_peer(pid_file, env=service)
+        try:
+            _s11_ready(request)
+            assert not nonce_path.exists()
+            probe = probe_daemon_lock(pid_file)
+            assert probe.state is ProbeState.DAEMON
+            assert probe.pid == request.pid
+            assert probe.generation == 2
+        finally:
+            output, errors = request.communicate(timeout=_S11_DEADLINE)
+            assert request.returncode == 0, (output, errors)
+    finally:
+        cancel_service_reservation(pid_file)
+
+
 @pytest.mark.parametrize(
     ("status", "expected"),
     [(psutil.STATUS_RUNNING, True), (psutil.STATUS_ZOMBIE, False)],
@@ -139,6 +316,430 @@ def test_pid_liveness_distinguishes_exited_owners(status: str, expected: bool) -
     with patch("gobby.runner_pid_file.psutil.Process") as process:
         process.return_value.status.return_value = status
         assert _pid_is_alive(12345) is expected
+
+
+@_S11_UNIX
+@pytest.mark.parametrize(
+    "case",
+    [
+        "bare-fd",
+        "malformed",
+        "incomplete",
+        "unopened",
+        "standard-fd",
+        "unrelated-inode",
+        "separate-description",
+        "unlocked",
+        "replaced-path",
+        "absent-sidecar",
+        "symlink",
+        "foreign-home",
+        "wrong-parent",
+        "wrong-boot",
+        "wrong-role",
+        "wrong-generation",
+        "checksum",
+        "transitioning",
+        "service-marker",
+        "sibling",
+        "descendant",
+        "replay",
+        "unrelated-presenter",
+        "publication-failed",
+        "rust-producer-detach",
+    ],
+)
+def test_s11_refuses_unverified_inheritance_without_writes(tmp_path: Path, case: str) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    foreign_home = tmp_path / "foreign"
+    foreign_home.mkdir()
+    foreign_pid = foreign_home / "gobby.pid"
+    foreign_pid.write_bytes(b"foreign-pid")
+    foreign_lock = _s11_lock_path(foreign_pid)
+    paths: tuple[Path, ...] = (pid_file, lock_path, foreign_pid, foreign_lock)
+    with ExitStack() as stack:
+        foreign = claim_pid_file(foreign_pid, role="maintenance")
+        assert foreign is not None
+        stack.callback(foreign.release)
+        foreign_before = _s11_snapshot(paths[2:])
+        if case == "rust-producer-detach":
+            _s11_assert_rust_producer_detaches(pid_file)
+            assert _s11_snapshot(paths[2:]) == foreign_before
+            _s11_assert_busy(foreign_lock)
+            return
+        if case == "unrelated-presenter":
+            _s11_assert_unrelated_presenter(pid_file, paths)
+            return
+
+        producer = claim_pid_file(pid_file, role="maintenance")
+        assert producer is not None
+        stack.callback(producer.release)
+        generation = producer.generation
+        fd = producer.fileno()
+        pass_fds: tuple[int, ...] = (fd,)
+        proof = _s11_proof(fd, generation)
+        retained = lock_path
+        must_stay_held = True
+        if case == "bare-fd":
+            proof = producer.inherit_environment()
+        elif case == "incomplete":
+            del proof[_S11_GENERATION]
+        elif case == "malformed":
+            producer.release()
+            proof[_S11_FD] = "s11-invalid-fd"
+            pass_fds = ()
+            must_stay_held = False
+        elif case in {"standard-fd", "unopened"}:
+            proof[_S11_FD] = "0" if case == "standard-fd" else str(2**30)
+            pass_fds = ()
+        elif case in {"separate-description", "unlocked", "unrelated-inode"}:
+            fd_path = lock_path
+            if case == "unlocked":
+                producer.release()
+                must_stay_held = False
+            if case == "unrelated-inode":
+                fd_path = tmp_path / "unrelated"
+                fd_path.write_bytes(b"other")
+                paths += (fd_path,)
+            separate = stack.enter_context(fd_path.open("rb+"))
+            proof[_S11_FD] = str(separate.fileno())
+            pass_fds = (separate.fileno(),)
+        elif case in {"replaced-path", "absent-sidecar", "symlink"}:
+            retained = lock_path.with_suffix(".old")
+            lock_path.rename(retained)
+            paths += (retained,)
+            if case == "replaced-path":
+                lock_path.write_bytes(retained.read_bytes())
+                lock_path.chmod(0o600)
+            if case == "symlink":
+                lock_path.symlink_to(foreign_lock)
+        elif case == "foreign-home":
+            proof = _s11_proof(foreign.fileno(), foreign.generation)
+            pass_fds = (foreign.fileno(),)
+        elif case == "wrong-generation":
+            proof[_S11_GENERATION] = str(generation + 1)
+        elif case == "service-marker":
+            proof["GOBBY_SERVICE_LAUNCH"] = "1"
+        elif case in {"wrong-parent", "wrong-role", "wrong-boot", "transitioning", "checksum"}:
+            _s11_replace_record(lock_path, case)
+        elif case in {"sibling", "replay"}:
+            first = _s11_peer(pid_file, env=proof, pass_fds=pass_fds)
+            stack.callback(first.communicate, timeout=_S11_DEADLINE)
+            _s11_ready(first)
+            if case == "replay":
+                output, errors = first.communicate(timeout=_S11_DEADLINE)
+                assert first.returncode == 0, (output, errors)
+                must_stay_held = False
+        elif case == "publication-failed":
+            pid_file.mkdir()
+
+        before = _s11_snapshot(paths)
+        child = _s11_peer(pid_file, env=proof, pass_fds=pass_fds, relay=case == "descendant")
+        stdout, stderr = child.communicate(timeout=_S11_DEADLINE)
+        if case == "publication-failed":
+            assert _s11_snapshot(paths) == (before[0], ("file", b""), *before[2:])
+            probe = probe_daemon_lock(pid_file)
+            assert probe.state is ProbeState.TRANSITIONING
+            assert probe.pid is None
+        else:
+            assert _s11_snapshot(paths) == before
+        if must_stay_held:
+            _s11_assert_busy(retained)
+        _s11_assert_busy(foreign_lock)
+        _s11_refused(child, stdout, stderr)
+        if case == "publication-failed":
+            producer.release()
+            acquired = claim_pid_file(pid_file, role="maintenance")
+            assert acquired is not None
+            acquired.release()
+
+
+def _s11_replace_record(lock_path: Path, case: str) -> None:
+    record = decode_record(lock_path.read_bytes())
+    assert record is not None
+    updates: dict[str, dict[str, object]] = {
+        "wrong-parent": {"pid": 1},
+        "wrong-role": {"role": "daemon", "state": "daemon"},
+        "wrong-boot": {"boot_id": "boot:s11-other"},
+        "transitioning": {"role": "transitioning", "state": "transitioning"},
+        "checksum": {},
+    }
+    raw = encode_record(record | updates[case])
+    if case == "checksum":
+        raw = raw.replace(b'"maintenance"', b'"invalid"', 1)
+    lock_path.write_bytes(raw)
+
+
+def _s11_assert_rust_producer_detaches(pid_file: Path) -> None:
+    producer = _s11_peer(pid_file, "produce")
+    try:
+        banner = _s11_ready(producer).split()
+        assert _s11_line(producer) == b"producer barrier\n"
+        _s11_assert_busy(_s11_lock_path(pid_file))
+        record = decode_record(_s11_lock_path(pid_file).read_bytes())
+        assert record is not None
+        assert record["pid"] == int(banner[1])
+        assert record["role"] == "daemon"
+        assert record["generation"] == 2
+        output, errors = producer.communicate(timeout=_S11_DEADLINE)
+        assert producer.returncode == 0, (output, errors)
+        acquired = claim_pid_file(pid_file)
+        assert acquired is not None
+        acquired.release()
+    finally:
+        producer.communicate(timeout=_S11_DEADLINE)
+
+
+def _s11_assert_unrelated_presenter(pid_file: Path, paths: tuple[Path, ...]) -> None:
+    holder = _s11_peer(pid_file, "maintenance")
+    try:
+        banner = _s11_ready(holder).split()
+        before = _s11_snapshot(paths)
+        child = _s11_peer(pid_file, env=_s11_proof(int(banner[2]), 1))
+        stdout, stderr = child.communicate(timeout=_S11_DEADLINE)
+        assert _s11_snapshot(paths) == before
+        for lock in (paths[1], paths[3]):
+            _s11_assert_busy(lock)
+        _s11_refused(child, stdout, stderr)
+    finally:
+        output, errors = holder.communicate(timeout=_S11_DEADLINE)
+        assert holder.returncode == 0, (output, errors)
+
+
+def _s11_assert_maintenance_refused(pid_file: Path, label: str, *, lock_held: bool) -> None:
+    lock_path = _s11_lock_path(pid_file)
+    paths = (pid_file, lock_path, service_nonce_path(pid_file))
+    before = _s11_snapshot(paths)
+    attempt = _s11_peer(pid_file, "maintenance")
+    output, errors = attempt.communicate(timeout=_S11_DEADLINE)
+    assert _s11_snapshot(paths) == before
+    if lock_held:
+        _s11_assert_busy(lock_path)
+    assert attempt.returncode != 0, (output, errors)
+    assert output == b"", "a refused operation reached its effect"
+    assert errors == f"Error: {label}\n".encode()
+
+
+@_S11_UNIX
+@pytest.mark.parametrize("incumbent", ["daemon", "maintenance", "reservation"])
+def test_s11_maintenance_refuses_held_before_effects(tmp_path: Path, incumbent: str) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    if incumbent == "reservation":
+        reserve_service_start(pid_file, backend="launchd")
+        try:
+            _s11_assert_maintenance_refused(pid_file, "unverified", lock_held=False)
+        finally:
+            cancel_service_reservation(pid_file)
+        return
+
+    holder = _s11_peer(pid_file, incumbent)
+    try:
+        _s11_ready(holder)
+        label = "verified_daemon" if incumbent == "daemon" else "unverified"
+        _s11_assert_maintenance_refused(pid_file, label, lock_held=True)
+    finally:
+        output, errors = holder.communicate(timeout=_S11_DEADLINE)
+        assert holder.returncode == 0, (output, errors)
+
+
+@_S11_UNIX
+@pytest.mark.parametrize(
+    "record_kind", ["verified", "mismatched-pid", "unreadable", "transitioning"]
+)
+def test_s11_maintenance_distinguishes_verified_daemon_from_unknown(
+    tmp_path: Path, record_kind: str
+) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    holder = _s11_peer(pid_file)
+    try:
+        _s11_ready(holder)
+        if record_kind == "unreadable":
+            lock_path.write_bytes(b"\xff")
+        elif record_kind != "verified":
+            record = decode_record(lock_path.read_bytes())
+            assert record is not None
+            if record_kind == "transitioning":
+                record["role"] = record["state"] = "transitioning"
+            else:
+                record["pid"] = os.getpid()
+            lock_path.write_bytes(encode_record(record))
+        label = "verified_daemon" if record_kind == "verified" else "unverified"
+        _s11_assert_maintenance_refused(pid_file, label, lock_held=True)
+    finally:
+        output, errors = holder.communicate(timeout=_S11_DEADLINE)
+        assert holder.returncode == 0, (output, errors)
+
+
+@_S11_UNIX
+@pytest.mark.parametrize("effect", ["success", "error", "expired-reservation"])
+def test_s11_maintenance_holds_until_effect_returns(tmp_path: Path, effect: str) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    expected_generation = 1
+    if effect == "expired-reservation":
+        reserve_service_start(pid_file, backend="launchd")
+        reserved = decode_record(lock_path.read_bytes())
+        assert reserved is not None
+        payload = reserved["reservation"]
+        assert isinstance(payload, dict)
+        expected_generation = reserved["generation"] + 1
+        reserved["reservation"] = {**payload, "issued_at": 0.0}
+        lock_path.write_bytes(encode_record(reserved))
+        assert service_nonce_path(pid_file).is_file()
+
+    mode = "maintenance-fail" if effect == "error" else "maintenance"
+    holder = _s11_peer(pid_file, mode)
+    try:
+        _s11_ready(holder)
+        assert not pid_file.exists()
+        assert not service_nonce_path(pid_file).exists()
+        raw = lock_path.read_bytes()
+        acquired = decode_record(raw)
+        assert acquired is not None
+        assert acquired["role"] == acquired["state"] == "maintenance"
+        assert acquired["pid"] == holder.pid
+        assert acquired["generation"] == expected_generation
+        assert acquired["reservation"] is None
+
+        contender = _s11_peer(pid_file, "maintenance")
+        output, errors = contender.communicate(timeout=_S11_DEADLINE)
+        assert contender.returncode != 0, (output, errors)
+        assert output == b""
+        assert lock_path.read_bytes() == raw
+        assert not pid_file.exists()
+        _s11_assert_busy(lock_path)
+    finally:
+        output, errors = holder.communicate(timeout=_S11_DEADLINE)
+    if effect == "error":
+        assert holder.returncode != 0
+        assert (output, errors) == (b"", b"Error: fixture effect failed\n")
+    else:
+        assert holder.returncode == 0, (output, errors)
+
+    replacement = claim_pid_file(pid_file, role="maintenance")
+    assert replacement is not None
+    replacement.release()
+    assert not pid_file.exists()
+
+
+@_S11_UNIX
+@pytest.mark.parametrize("mode", ["daemon", "reserve-service"])
+@pytest.mark.parametrize("prior", ["zombie", "live", "unverified"])
+def test_s11_daemon_and_reservation_admit_zombie_prior_pid(
+    tmp_path: Path, mode: str, prior: str
+) -> None:
+    prior_home = tmp_path / "prior"
+    prior_home.mkdir()
+    prior_pid_file = prior_home / "gobby.pid"
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    original = _s11_peer(prior_pid_file)
+    try:
+        _s11_ready(original)
+        process = psutil.Process(original.pid)
+        if prior == "zombie":
+            assert original.stdin is not None
+            original.stdin.write(b"release\n")
+            original.stdin.flush()
+            assert _s11_line(original) == b"", "original fixture did not exit cleanly"
+            exited = os.waitid(os.P_PID, original.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None
+            assert exited.si_status == 0
+            assert process.status() == psutil.STATUS_ZOMBIE
+        else:
+            assert process.is_running()
+            assert process.status() != psutil.STATUS_ZOMBIE
+
+        pid_file.write_bytes(prior_pid_file.read_bytes())
+        lock_path.touch(mode=0o600)
+        if prior != "unverified":
+            lock_path.write_bytes(_s11_lock_path(prior_pid_file).read_bytes())
+        paths = (pid_file, lock_path, service_nonce_path(pid_file))
+        before = _s11_snapshot(paths)
+        # A zombie must remain unreaped until after the successor tests that PID.
+        attempt = _s11_peer(pid_file, mode)
+        output, errors = attempt.communicate(timeout=_S11_DEADLINE)
+        if prior != "zombie":
+            assert attempt.returncode != 0, (output, errors)
+            assert output == b""
+            assert _s11_snapshot(paths) == before
+        else:
+            assert attempt.returncode == 0, (output, errors)
+            record = decode_record(lock_path.read_bytes())
+            assert record is not None
+            if mode == "reserve-service":
+                assert output == b"reserved\n"
+                assert record["state"] == "reservation"
+                assert probe_daemon_lock(pid_file).state is ProbeState.LIVE_RESERVATION
+                cancel_service_reservation(pid_file)
+            else:
+                assert output.startswith(b"ready ")
+                assert record["state"] == "daemon"
+                assert record["pid"] == attempt.pid
+                assert int(pid_file.read_bytes()) == attempt.pid
+    finally:
+        output, errors = original.communicate(timeout=_S11_DEADLINE)
+        assert original.returncode == 0, (output, errors)
+
+
+def _s11_open_lock_fds(pid: int, lock_path: Path) -> set[int]:
+    target = str(lock_path.resolve())
+    return {entry.fd for entry in psutil.Process(pid).open_files() if entry.path == target}
+
+
+@_S11_UNIX
+@pytest.mark.parametrize(
+    ("role", "relationship", "label"),
+    [
+        ("daemon", "same-path", b"held_by_this_process"),
+        ("maintenance", "same-path", b"held_by_this_process"),
+        ("daemon", "released", b"acquired"),
+        ("maintenance", "other-path", b"acquired"),
+    ],
+)
+def test_s11_maintenance_reuses_only_live_same_path_claim(
+    tmp_path: Path, role: str, relationship: str, label: bytes
+) -> None:
+    pid_file = tmp_path / "gobby.pid"
+    lock_path = _s11_lock_path(pid_file)
+    held_path = pid_file
+    if relationship == "other-path":
+        other = tmp_path / "other"
+        other.mkdir()
+        held_path = other / "gobby.pid"
+    held_lock = _s11_lock_path(held_path)
+
+    child = _s11_peer(pid_file, "same-process", str(held_path), role, relationship)
+    try:
+        guard = _s11_line(child).split()
+        assert len(guard) == 4 and guard[:2] == [b"guard", b"ready"]
+        assert int(guard[2]) == child.pid
+        initial_fds = _s11_open_lock_fds(child.pid, held_lock)
+        assert initial_fds == (set() if relationship == "released" else {int(guard[3])})
+        initial_pid = _s11_snapshot((pid_file,))
+        initial_hold = _s11_snapshot((held_path, held_lock))
+        assert child.stdin is not None
+        child.stdin.write(b"admit\n")
+        child.stdin.flush()
+        ready = _s11_ready(child).split()
+        assert ready[3:] == [label]
+        assert _s11_snapshot((pid_file,)) == initial_pid
+        assert _s11_open_lock_fds(child.pid, lock_path) == {int(ready[2])}
+        if relationship != "released":
+            assert _s11_snapshot((held_path, held_lock)) == initial_hold
+            assert _s11_open_lock_fds(child.pid, held_lock) == initial_fds
+            _s11_assert_busy(held_lock)
+        if label == b"acquired":
+            record = decode_record(lock_path.read_bytes())
+            assert record is not None
+            assert record["role"] == "maintenance"
+            assert record["generation"] == (2 if relationship == "released" else 1)
+            _s11_assert_busy(lock_path)
+    finally:
+        output, errors = child.communicate(timeout=_S11_DEADLINE)
+    assert child.returncode == 0, (output, errors)
 
 
 @pytest.mark.parametrize(

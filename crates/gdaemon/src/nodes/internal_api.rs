@@ -1,6 +1,6 @@
 //! Loopback-only backend bridge. Parsing rejects malformed commands; execution
 //! admission (including credentials and sandbox policy) remains on the node.
-use super::NativeRoutes;
+use super::{HubNodes, NativeRoutes};
 use crate::{
     front_door::{auth::AuthState, health::json_response},
     node_commands::{
@@ -17,6 +17,7 @@ use std::{net::SocketAddr, time::Duration};
 use uuid::Uuid;
 
 const PREFIX: &str = "/api/internal/nodes/";
+pub(crate) const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
 
 pub fn is_route(path: &str) -> bool {
     path.starts_with(PREFIX)
@@ -44,7 +45,7 @@ struct CommandRequest {
 }
 
 fn default_timeout() -> u64 {
-    30_000
+    DEFAULT_COMMAND_TIMEOUT_MS
 }
 
 fn failure(request_id: Uuid, code: &str, stage: Option<Stage>) -> ReplyFrame {
@@ -116,19 +117,7 @@ pub async fn handle(
     })) else {
         return invalid_request();
     };
-    let reply = match nodes.registry.command_sender(machine) {
-        None => failure(id, "node_offline", Some(Stage::None)),
-        Some(sender) => match tokio::time::timeout(
-            Duration::from_millis(body.timeout_ms),
-            sender.request(id, frame),
-        )
-        .await
-        {
-            Ok(Some(reply)) => reply,
-            Ok(None) => failure(id, "channel_closed", None),
-            Err(_) => failure(id, "node_timeout", None),
-        },
-    };
+    let reply = dispatch(Some(nodes), machine, id, frame, body.timeout_ms).await;
     match serde_json::to_value(reply) {
         Ok(reply) => json_response(StatusCode::OK, reply, true),
         Err(error) => {
@@ -142,5 +131,23 @@ pub async fn handle(
                 true,
             )
         }
+    }
+}
+
+/// Submit a command whose caller has already passed its admission checks.
+pub(crate) async fn dispatch(
+    nodes: Option<&HubNodes>,
+    machine: Uuid,
+    id: Uuid,
+    frame: CommandFrame,
+    timeout_ms: u64,
+) -> ReplyFrame {
+    let Some(sender) = nodes.and_then(|nodes| nodes.registry.command_sender(machine)) else {
+        return failure(id, "node_offline", Some(Stage::None));
+    };
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), sender.request(id, frame)).await {
+        Ok(Some(reply)) => reply,
+        Ok(None) => failure(id, "channel_closed", None),
+        Err(_) => failure(id, "node_timeout", None),
     }
 }
