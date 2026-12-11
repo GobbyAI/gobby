@@ -1,0 +1,192 @@
+//! UTF-8 document drafts attached to one mailbox message.
+
+use serde_json::{Value, json};
+
+pub const MAX_ATTACHMENT_BYTES: usize = 256 * 1024;
+pub const MAX_FILENAME_LENGTH: usize = 255;
+
+/// Typed refusal returned before a mailbox message is persisted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AttachmentError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// A document prepared for storage, with a summary that omits its contents.
+pub struct AttachmentDraft<'a> {
+    filename: &'a str,
+    media_type: &'a str,
+    content: &'a str,
+    size_bytes: usize,
+    sha256: String,
+}
+
+impl<'a> AttachmentDraft<'a> {
+    pub fn build(
+        filename: &'a str,
+        media_type: &'a str,
+        content: &'a str,
+    ) -> Result<Self, AttachmentError> {
+        Ok(Self {
+            filename,
+            media_type,
+            content,
+            size_bytes: 0,
+            sha256: String::new(),
+        })
+    }
+
+    pub fn content(&self) -> &str {
+        self.content
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({
+            "filename": self.filename,
+            "media_type": self.media_type,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_utf8_byte_count_and_digest_without_content_in_summary() {
+        let content = "# Review\n\nLooks good. Café ☕\n";
+        let draft =
+            AttachmentDraft::build("review.md", "text/markdown", content).expect("valid document");
+        assert_eq!(
+            draft.summary(),
+            json!({
+                "filename": "review.md",
+                "media_type": "text/markdown",
+                "size_bytes": 32,
+                "sha256": "721b40d8edb32be6668bbd4f43735b55327df81361cf7af17b51ec4e5bb99623",
+            })
+        );
+        assert_eq!(draft.content(), content);
+    }
+
+    #[test]
+    fn accepts_document_at_the_byte_cap() {
+        let content = "x".repeat(MAX_ATTACHMENT_BYTES);
+        let draft =
+            AttachmentDraft::build("review.txt", "text/plain", &content).expect("document at cap");
+        assert_eq!(draft.summary()["size_bytes"], MAX_ATTACHMENT_BYTES);
+    }
+
+    fn refusal(result: Result<AttachmentDraft<'_>, AttachmentError>) -> AttachmentError {
+        match result {
+            Err(error) => error,
+            Ok(_) => unreachable!("document should have been refused"),
+        }
+    }
+
+    #[test]
+    fn rejects_document_one_byte_over_cap() {
+        let content = "x".repeat(MAX_ATTACHMENT_BYTES + 1);
+        let result = AttachmentDraft::build("review.txt", "text/plain", &content);
+        assert!(result.is_err());
+        let error = refusal(result);
+        assert_eq!(error.code, "attachment_too_large");
+        assert_eq!(
+            error.message,
+            "document is 262145 bytes; the limit is 262144 bytes."
+        );
+    }
+
+    #[test]
+    fn rejects_multibyte_document_over_cap() {
+        let content = "é".repeat(MAX_ATTACHMENT_BYTES / 2 + 1);
+        let result = AttachmentDraft::build("review.txt", "text/plain", &content);
+        assert!(result.is_err());
+        let error = refusal(result);
+        assert_eq!(error.code, "attachment_too_large");
+        assert_eq!(
+            error.message,
+            "document is 262146 bytes; the limit is 262144 bytes."
+        );
+    }
+
+    #[test]
+    fn rejects_empty_document() {
+        for content in ["", " \t\n", "\u{2003}", "\u{1c}"] {
+            let result = AttachmentDraft::build("review.md", "text/markdown", content);
+            assert!(result.is_err());
+            let error = refusal(result);
+            assert_eq!(error.code, "attachment_empty");
+            assert_eq!(error.message, "document is required.");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_filename() {
+        let overlong = "é".repeat(MAX_FILENAME_LENGTH + 1);
+        for filename in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../document.md",
+            "reports/review.md",
+            "reports\\review.md",
+            "bad\nname.md",
+            "tab\tname.md",
+            "bad\u{7f}.md",
+            &overlong,
+        ] {
+            let result = AttachmentDraft::build(filename, "text/markdown", "body");
+            assert!(result.is_err());
+            let error = refusal(result);
+            assert_eq!(error.code, "attachment_invalid_filename");
+            assert_eq!(
+                error.message,
+                "filename must be a plain name of at most 255 characters with no path separators or control characters."
+            );
+        }
+        let at_cap = "é".repeat(MAX_FILENAME_LENGTH);
+        assert!(AttachmentDraft::build(&at_cap, "text/plain", "body").is_ok());
+    }
+
+    #[test]
+    fn rejects_other_media_types() {
+        for media_type in ["", "application/pdf", "text/html", "TEXT/PLAIN"] {
+            let result = AttachmentDraft::build("document.txt", media_type, "body");
+            assert!(result.is_err());
+            let error = refusal(result);
+            assert_eq!(error.code, "attachment_invalid_media_type");
+            assert_eq!(
+                error.message,
+                "media_type must be one of: text/plain, text/markdown."
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_order_matches_python() {
+        let over_cap_blank = " ".repeat(MAX_ATTACHMENT_BYTES + 1);
+        for (filename, media_type, content, expected_code) in [
+            ("", "text/html", "body", "attachment_invalid_filename"),
+            (
+                "document.txt",
+                "text/html",
+                "",
+                "attachment_invalid_media_type",
+            ),
+            (
+                "document.txt",
+                "text/plain",
+                over_cap_blank.as_str(),
+                "attachment_empty",
+            ),
+        ] {
+            let result = AttachmentDraft::build(filename, media_type, content);
+            assert!(result.is_err());
+            assert_eq!(refusal(result).code, expected_code);
+        }
+    }
+}
