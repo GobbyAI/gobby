@@ -105,6 +105,12 @@ def test_custom_row_cannot_write_project_policy_even_by_set_variable() -> None:
     assert _writable(PROJECT_POLICY, _rule(source="custom", tags=["user"]), "set_variable") is False
 
 
+def test_step_handler_cannot_write_the_denial_counts() -> None:
+    """A step handler's set_variable has no rule row behind it."""
+    name = "_enforcement_denial_counts"
+    assert rule_variable_is_writable(name, None, writer="set_variable") is False
+
+
 def test_refused_project_policy_write_leaves_variables_unchanged() -> None:
     variables: dict[str, Any] = {PROJECT_POLICY: {"security_paths": ["safe"]}}
 

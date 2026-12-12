@@ -396,10 +396,16 @@ def test_hook_variables_cannot_borrow_another_definition_grant(sessions: Session
 
 
 @pytest.mark.parametrize(
-    "name", ["_agent_workspace_dir", "_agent_workspace_epic_dir", "_agent_workspace_persistent"]
+    "name",
+    [
+        "_agent_workspace_dir",
+        "_agent_workspace_epic_dir",
+        "_agent_workspace_persistent",
+        "_enforcement_denial_counts",
+    ],
 )
 @pytest.mark.parametrize("scope", ["session", "step"])
-def test_native_mutation_cannot_rebind_workspace(
+def test_native_mutation_cannot_change_a_runtime_variable(
     sessions: SessionManager, name: str, scope: Literal["session", "step"]
 ) -> None:
     _definition(sessions.db, "custom-seat", granted=True)

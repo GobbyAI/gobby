@@ -779,6 +779,7 @@ fn reserved_variable_write_is_refused() {
         "is_subagent",
         "subagent_count",
         "is_spawned_agent",
+        "_enforcement_denial_counts",
         "_agent_workspace_sample",
         "_last_blocked_sample",
         "edit_write_sample",

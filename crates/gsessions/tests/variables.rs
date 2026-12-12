@@ -164,7 +164,7 @@ fn reserved_writers_are_narrow() -> Result<()> {
 #[test]
 fn set_variable_cannot_change_what_tool_checks_trust() -> Result<()> {
     with_session("active", async |pool| {
-        let write = async |name: &str, value: Value| {
+        let write = async |name: &str, value: Value, scope: VariableScope| {
             set_variable(
                 &pool,
                 &OwnStepPhase,
@@ -173,13 +173,14 @@ fn set_variable_cannot_change_what_tool_checks_trust() -> Result<()> {
                     name,
                     value,
                     target: SESSION,
-                    scope: VariableScope::Session,
+                    scope,
                 },
             )
             .await
         };
         // The caller may write variables, so a refusal below comes from the name.
-        assert_eq!(write("sample", json!(1)).await?["success"], json!(true));
+        let sample = write("sample", json!(1), VariableScope::Session).await?;
+        assert_eq!(sample["success"], json!(true));
         let original = variables(&pool, SESSION).await?;
 
         let mut mismatches = Vec::new();
@@ -189,15 +190,20 @@ fn set_variable_cannot_change_what_tool_checks_trust() -> Result<()> {
             ("is_subagent", json!(false)),
             ("subagent_count", json!(0)),
             ("is_spawned_agent", json!(false)),
+            ("_enforcement_denial_counts", json!({})),
         ] {
             let expected = json!({"success": false, "error": format!(
                 "Rule enforced by Gobby: [native-variable-authority]\n\
                  Native set_variable may not change the reserved variable '{name}'. \
                  set_variable remains available for other permitted variables."
             )});
-            let result = write(name, value).await?;
-            if result != expected {
-                mismatches.push(format!("{name}: observed {result}, expected {expected}"));
+            for scope in [VariableScope::Session, VariableScope::Step] {
+                let result = write(name, value.clone(), scope).await?;
+                if result != expected {
+                    mismatches.push(format!(
+                        "{name} at {scope:?}: observed {result}, expected {expected}"
+                    ));
+                }
             }
         }
         ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
