@@ -592,6 +592,52 @@ fn observations_are_bounded_and_redacted() -> Result<()> {
     Ok(())
 }
 
+/// Operator ruling, 2026-12-11: a transcript path whose last component is a symbolic link
+/// is refused. Python follows it.
+#[cfg(unix)]
+#[test]
+fn readers_refuse_linked_transcripts_and_archives() -> Result<()> {
+    use gobby_sessions::transcripts::gzip_seek::write_blocked_gzip;
+
+    let home = TestHome::new()?;
+    let live = home.0.join("live.jsonl");
+    let text = "{\"type\":\"user\"}\n";
+    fs::write(&live, text)?;
+    let archive = home.0.join("archive.jsonl.gz");
+    write_blocked_gzip(&mut text.as_bytes(), &archive, 65536)?;
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (name, target) in [("linked.jsonl", &live), ("linked.jsonl.gz", &archive)] {
+        let path = home.0.join(name);
+        std::os::unix::fs::symlink(target, &path)?;
+        let request = WindowRequest {
+            order: WindowOrder::Head,
+            offset: 0,
+            limit: 10,
+            max_span: None,
+        };
+        // The archive window runs last: it may rewrite an archive that has no seek index.
+        let outcomes = [
+            (
+                "flat",
+                read_flat(&path, CliFormat::Claude, SESSION, 10).map(|_| ()),
+            ),
+            ("summary", read_summary(&path, 10).map(|_| ())),
+            (
+                "window",
+                render_window(&path, CliFormat::Claude, SESSION, request, None).map(|_| ()),
+            ),
+        ];
+        for (reader, outcome) in outcomes {
+            actual.push((name, reader, outcome.map_err(|error| error.kind())));
+            expected.push((name, reader, Err::<(), _>(std::io::ErrorKind::InvalidInput)));
+        }
+    }
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
 const PYTHON_SUPPLEMENTAL: &str = r#"
 {
   "utf8": {

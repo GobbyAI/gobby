@@ -756,6 +756,7 @@ fn primary_and_archive_open_report_missing_and_unreadable() -> Result<()> {
     Ok(())
 }
 
+/// A linked archive has no modification time. Other stat failures still make the reference unreadable.
 #[cfg(unix)]
 #[test]
 fn archive_stat_failure_is_unreadable() -> Result<()> {
@@ -764,7 +765,13 @@ fn archive_stat_failure_is_unreadable() -> Result<()> {
     let receipt = reference_cases()?;
     let fixture = ReferenceFixture::new(&receipt)?;
     symlink("loop.jsonl.gz", fixture.archive_dir.join("loop.jsonl.gz"))?;
-    let session = row(receipt.local, Some(&fixture.primary), "loop");
+    let linked = row(receipt.local, Some(&fixture.primary), "loop");
+    assert_eq!(
+        from_row(&fixture, &receipt, &linked).map(|reference| reference.archive_mtime),
+        Ok(None),
+    );
+    let too_long = "a".repeat(300);
+    let session = row(receipt.local, Some(&fixture.primary), &too_long);
     assert_eq!(
         from_row(&fixture, &receipt, &session).err(),
         Some(expected_reference_failure(

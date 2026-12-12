@@ -3860,7 +3860,10 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:SES-3A -->
-- Transcript opener limitation (operator ruling, 2026-12-11): the Rust reader refuses a final-component symlink or fails closed on platforms without a supported opener. This check applies only to the last path component and provides no guarantee about ancestor components. Python stays as it is until SES-3A replaces that path.
+- Transcript opener limitation (operator ruling, 2026-12-11): Rust refuses final-component symlinks in raw downloads, status, rendering and restore, and fails closed on platforms without a supported opener. Ancestor components are outside this check. Python still follows the link until SES-3A replaces that path.
+- Droid settings limitation (coordinator ruling, 2026-12-11): the Rust Droid parser ignores a settings file whose last path component is a symlink, as if the file were missing. Python follows the link.
+- Archive directory on read (coordinator ruling, 2026-12-11): transcript status, the raw download and the MCP status tool do not create a missing archive directory and answer that there is no archive. Python creates the directory on every read. Restore creates it in both.
+- Transcript index cache limitation (2026-12-11): the cached-window reader opens the daemon's own index, journal and checkpoint files (crates/gsessions/src/transcripts/index_journal.rs) without the regular-file check. Status and uncached rendering do not read that cache.
 <!-- gport:end debt:SES-3A -->
 
 ### SES-3B: SES-3B: session messages, token events, summaries, the sessions jobs and the message processor

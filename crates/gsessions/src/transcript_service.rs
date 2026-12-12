@@ -7,7 +7,7 @@
 //! one of the host's permits, taken for one step and released when that step ends, so no
 //! permit is held while a response waits on its client.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use crate::transcripts::index::build_index;
 use crate::transcripts::paths::{DiscoveryContext, DiscoveryOptions, find_transcript_on_disk};
 use crate::transcripts::raw_read::{
     TranscriptReference, TranscriptReferenceError, TranscriptRoots, archive_file_name,
-    archive_lines,
+    archive_lines, open_regular_io, regular_file_metadata,
 };
 use crate::transcripts::reader::{TranscriptCounts, cli_format, strict_live_counts};
 use crate::transcripts::render::RenderedMessage;
@@ -133,8 +133,8 @@ impl Owned {
         archive_file_name(&self.row.external_id).map(|name| self.archive_root.join(name))
     }
 
-    /// Python creates the root on every call; here only once ownership is proven.
-    pub(crate) fn create_root(&self) -> io::Result<()> {
+    /// Prepare the archive root for restore after ownership is proven.
+    fn create_root(&self) -> io::Result<()> {
         fs::create_dir_all(&self.archive_root)
     }
 
@@ -197,7 +197,6 @@ pub(crate) async fn rich_status(
     let session_id = reference.to_owned();
     host.blocking(move || inspect(&owned, &session_id))
         .await
-        .and_then(|inspected| inspected)
         .map_err(|_| StatusFailed)
 }
 
@@ -216,23 +215,24 @@ fn missing_status(session_id: &str) -> Value {
     })
 }
 
-fn inspect(owned: &Owned, session_id: &str) -> io::Result<Value> {
-    owned.create_root()?;
+fn inspect(owned: &Owned, session_id: &str) -> Value {
     let live = live_path(&owned.row);
-    let archive = owned.archive_file().filter(|path| path.is_file());
+    let archive = owned
+        .archive_file()
+        .filter(|path| regular_file_metadata(path).is_some());
     let source = owned.row.source.as_str();
     let counts = match (&live, &archive) {
         (Some(path), _) => strict_live_counts(path, Some(source), session_id),
         (None, Some(path)) => archive_counts(path, source, session_id),
         (None, None) => TranscriptCounts::default(),
     };
-    Ok(final_status(
+    final_status(
         session_id,
         source,
         live.is_some(),
         archive.is_some(),
         counts,
-    ))
+    )
 }
 
 /// The recorded live transcript, else one re-derived on disk. A re-derived path counts only
@@ -244,7 +244,7 @@ fn live_path(row: &SessionRow) -> Option<PathBuf> {
         .as_deref()
         .filter(|path| !path.is_empty() && *path != MISSING_TRANSCRIPT_PATH)
         .map(PathBuf::from);
-    if let Some(path) = recorded.filter(|path| path.is_file()) {
+    if let Some(path) = recorded.filter(|path| regular_file_metadata(path).is_some()) {
         return Some(path);
     }
     let source = Some(row.source.as_str())
@@ -259,15 +259,13 @@ fn live_path(row: &SessionRow) -> Option<PathBuf> {
         find_transcript_on_disk(&std::env::home_dir()?, source, &row.external_id, options)
             .ok()
             .flatten()?;
-    fs::metadata(&derived)
-        .is_ok_and(|metadata| metadata.is_file())
-        .then_some(derived)
+    regular_file_metadata(&derived).map(|_| derived)
 }
 
 fn archive_counts(path: &Path, stored_source: &str, session_id: &str) -> TranscriptCounts {
     let read = || -> io::Result<TranscriptCounts> {
         let invalid = |_| io::Error::from(io::ErrorKind::InvalidData);
-        let sample = archive_lines(File::open(path)?)
+        let sample = archive_lines(open_regular_io(path)?)
             .take(SOURCE_SAMPLE_LINES)
             .collect::<Result<Vec<_>, _>>()
             .map_err(invalid)?;
@@ -379,8 +377,8 @@ pub async fn get_rendered_messages(
     tokio::task::spawn_blocking(move || {
         let path = reference
             .map(|reference| reference.primary)
-            .filter(|path| path.is_file())
-            .or_else(|| archive.filter(|path| path.is_file()));
+            .filter(|path| regular_file_metadata(path).is_some())
+            .or_else(|| archive.filter(|path| regular_file_metadata(path).is_some()));
         let Some(path) = path else {
             return Ok(Vec::new());
         };
@@ -394,13 +392,14 @@ pub async fn get_rendered_messages(
 }
 
 fn effective_source(path: &Path, stored_source: &str) -> io::Result<String> {
+    let file = open_regular_io(path)?;
     let sample = if path.extension().is_some_and(|extension| extension == "gz") {
-        archive_lines(File::open(path)?)
+        archive_lines(file)
             .take(SOURCE_SAMPLE_LINES)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?
     } else {
-        BufReader::new(File::open(path)?)
+        BufReader::new(file)
             .lines()
             .take(SOURCE_SAMPLE_LINES)
             .collect::<io::Result<Vec<_>>>()?
