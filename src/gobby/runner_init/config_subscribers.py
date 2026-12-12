@@ -240,6 +240,7 @@ _PER_OPERATION_ROUTES: Mapping[str, _ConsumerRoute] = {
         "operation ConfigRuntime.capture",
     ),
     "session_lifecycle": _route("session lifecycle", "operation ConfigRuntime.capture"),
+    "codex_hook_observations": _route("Codex hook observations", "operation ConfigRuntime.capture"),
     "session_summary": _route("session summary", "operation ConfigRuntime.capture"),
     "skill_description": _route("skill description", "operation ConfigRuntime.capture"),
     "skills": _route("skill operations", "operation ConfigRuntime.capture"),
