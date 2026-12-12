@@ -234,6 +234,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             allow_evaluations: Vec::new(),
             gates: Vec::new(),
             blocked_tool: String::new(),
+            full_pass_step: None,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -269,6 +270,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             let step = outcome
                 .eager_changes
                 .get("current_step")
+                .or(runner.full_pass_step.as_ref())
                 .or_else(|| snapshot.get("current_step"))
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -374,6 +376,7 @@ struct Runner<'d, S, T> {
     allow_evaluations: Vec<AllowEvaluation>,
     gates: Vec<BlockGate>,
     blocked_tool: String,
+    full_pass_step: Option<Value>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -393,6 +396,10 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
                 PassProject::GlobalOnly => None,
                 PassProject::Project(id) => Some(id),
             };
+            // Keep the lifecycle's projected step for audit, including after replay.
+            if mode == PassMode::Full {
+                self.full_pass_step = variables.get("current_step").cloned();
+            }
             // Facts reach conditions only; the pass reports only its own writes.
             let mut scope = variables.clone();
             scope.extend(
