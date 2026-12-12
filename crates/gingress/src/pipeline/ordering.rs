@@ -20,7 +20,7 @@ use super::{
     DispatchError,
     compaction::{CompactionOwnership, CompactionReader, claude_subagent},
     health::{HealthMonitor, ensure_daemon_ready},
-    project::{ProjectReads, ProjectSource, resolve_project},
+    project::{ProjectReads, ProjectResolution, ProjectSource, pin_project, resolve_project},
     response::complete_response,
 };
 use crate::{
@@ -100,6 +100,34 @@ pub enum HookCallerScope {
     },
 }
 
+impl HookCallerScope {
+    fn admitted_project(self, event: &HookEvent) -> Result<Option<Uuid>, DispatchError> {
+        let Self::Project {
+            caller_project,
+            admitted_project,
+        } = self
+        else {
+            return Ok(None);
+        };
+        if admitted_project != Some(caller_project) {
+            return Err(DispatchError::CallerScopeRefused);
+        }
+        let matches_project = |id: &str| Uuid::try_parse(id).is_ok_and(|id| id == caller_project);
+        if event
+            .project_id
+            .as_deref()
+            .is_some_and(|id| !matches_project(id))
+        {
+            return Err(DispatchError::CallerScopeRefused);
+        }
+        match event.data.get("project_id") {
+            None | Some(serde_json::Value::Null) => Ok(admitted_project),
+            Some(serde_json::Value::String(id)) if matches_project(id) => Ok(admitted_project),
+            Some(_) => Err(DispatchError::CallerScopeRefused),
+        }
+    }
+}
+
 pub struct AdmittedDelivery<'a> {
     pub event: &'a mut HookEvent,
     pub scope: EpochScope,
@@ -124,24 +152,31 @@ impl HookManager {
             let AdmittedDelivery {
                 event,
                 scope,
-                caller: _,
+                caller,
                 received_at,
                 deadline,
                 admission,
             } = delivery;
+            let project = caller
+                .ok_or(DispatchError::CallerScopeRefused)?
+                .admitted_project(event)?;
+            if let Some(project) = project {
+                pin_project(event, project);
+            }
             // The shared M7 producer runs at the admitted boundary, before any
             // session preparation or collaborator sees this event.
             correlate_hook_lifecycle(event);
             let route = self
                 .compaction
-                .route(event, scope, received_at, ports.transcript)
+                .route_in_project(event, scope, project, received_at, ports.transcript)
                 .await?;
             if route.held {
                 return Ok(HookResponse::default());
             }
             let mut replayed_context = Vec::new();
             for mut replay in route.replays {
-                match dispatch_routed(ports, &mut replay, scope, deadline, admission).await {
+                match dispatch_routed(ports, &mut replay, scope, project, deadline, admission).await
+                {
                     Ok(response) if replay.event_type == HookEventType::SessionStart => {
                         replayed_context.extend(response.context_contributors());
                     }
@@ -152,17 +187,17 @@ impl HookManager {
                     ),
                 }
             }
-            let mut response = match dispatch_routed(ports, event, scope, deadline, admission).await
-            {
-                Err(DispatchError::Handler(HandlerError::Ingress { reason })) => {
-                    return Ok(HookResponse {
-                        decision: HookDecision::Block,
-                        reason: Some(reason),
-                        ..Default::default()
-                    });
-                }
-                result => result?,
-            };
+            let mut response =
+                match dispatch_routed(ports, event, scope, project, deadline, admission).await {
+                    Err(DispatchError::Handler(HandlerError::Ingress { reason })) => {
+                        return Ok(HookResponse {
+                            decision: HookDecision::Block,
+                            reason: Some(reason),
+                            ..Default::default()
+                        });
+                    }
+                    result => result?,
+                };
             response.add_context(replayed_context, true);
             Ok(response)
         })
@@ -180,6 +215,7 @@ async fn dispatch_routed(
     ports: &DispatchPorts<'_>,
     event: &mut HookEvent,
     scope: EpochScope,
+    admitted_project: Option<Uuid>,
     deadline: Instant,
     admission: &mut dyn AdmissionRelease,
 ) -> Result<HookResponse, DispatchError> {
@@ -197,7 +233,13 @@ async fn dispatch_routed(
     if start && let Some(response) = ports.sessions.prepare(event, scope, deadline).await? {
         return Ok(response);
     }
-    let project = resolve_project(event, scope, ports.hub_machine, ports.project_reads).await?;
+    let project = match admitted_project {
+        Some(project) => ProjectResolution {
+            project: pin_project(event, project),
+            source: ProjectSource::Explicit,
+        },
+        None => resolve_project(event, scope, ports.hub_machine, ports.project_reads).await?,
+    };
     if project.source == ProjectSource::Skipped {
         return Ok(HookResponse::default());
     }

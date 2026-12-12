@@ -49,7 +49,14 @@ pub struct CompactionRoute {
 
 #[derive(Default)]
 pub struct CompactionOwnership {
-    sessions: HashMap<(Option<String>, String), SessionState>,
+    sessions: HashMap<CompactionKey, SessionState>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct CompactionKey {
+    remote_machine: Option<Uuid>,
+    project: Option<Uuid>,
+    session: String,
 }
 
 #[derive(Default)]
@@ -104,15 +111,29 @@ impl CompactionOwnership {
         received_at: OffsetDateTime,
         reader: &'a dyn CompactionReader,
     ) -> BoxFut<'a, Result<CompactionRoute, DispatchError>> {
+        self.route_in_project(event, scope, None, received_at, reader)
+    }
+
+    pub(super) fn route_in_project<'a>(
+        &'a mut self,
+        event: &'a mut HookEvent,
+        scope: EpochScope,
+        project: Option<Uuid>,
+        received_at: OffsetDateTime,
+        reader: &'a dyn CompactionReader,
+    ) -> BoxFut<'a, Result<CompactionRoute, DispatchError>> {
         Box::pin(async move {
             if !main_claude(event) {
                 return Ok(CompactionRoute::default());
             }
-            let remote = match scope {
-                EpochScope::Local => None,
-                EpochScope::Remote(machine) => Some(machine.to_string()),
+            let key = CompactionKey {
+                remote_machine: match scope {
+                    EpochScope::Local => None,
+                    EpochScope::Remote(machine) => Some(machine),
+                },
+                project,
+                session: event.session_id.clone(),
             };
-            let key = (remote, event.session_id.clone());
             let compaction = matches!(
                 event.event_type,
                 HookEventType::PreCompact | HookEventType::PostCompact

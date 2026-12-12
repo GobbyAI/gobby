@@ -135,6 +135,8 @@ fn manager_keeps_compaction_state_separate_for_admitted_projects() {
             )),
             Ok(HookResponse::default())
         );
+        assert_eq!(delivery.project_id, Some(project.to_string()));
+        assert_eq!(delivery.data["project_id"], json!(project));
     }
     assert!(script.calls.lock().unwrap().is_empty());
 }
